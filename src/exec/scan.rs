@@ -56,6 +56,26 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    /// The value of a column if it is `NULL` or fits an `i64`.
+    #[inline]
+    fn int(&self, idx: usize) -> Result<Option<i64>, NotInt> {
+        match &self.cells {
+            Cells::Values(values) => match values[idx] {
+                Value::Null => Ok(None),
+                Value::TinyInt(n) => Ok(Some(n.into())),
+                Value::SmallInt(n) => Ok(Some(n.into())),
+                Value::Int(n) => Ok(Some(n.into())),
+                Value::BigInt(n) => Ok(Some(n)),
+                _ => Err(NotInt),
+            },
+            Cells::Encoded { row, .. } => match row.column(idx) {
+                Ok(ValueRef::Null) => Ok(None),
+                Ok(ValueRef::Int(n)) => Ok(Some(n)),
+                _ => Err(NotInt),
+            },
+        }
+    }
+
     #[inline]
     pub(super) fn column(&self, idx: usize) -> Result<EvalValue<'a>, SqlError> {
         match &self.cells {
@@ -778,7 +798,41 @@ enum Node<'e> {
         text: Option<Collation>,
     },
     Bool(Box<Pred<'e>>),
+    /// An integer calculation, and its general form for the rows that it is not enough for.
+    Int(IntNode, Box<Node<'e>>),
     Interpreted(&'e Expr<'e>),
+}
+
+/// A calculation with integer columns that stays within `i64`.
+enum IntNode {
+    Const(i64),
+    Column(usize),
+    Arith(BinaryOp, Box<(IntNode, IntNode)>),
+}
+
+/// A value that an [`IntNode`] cannot work with: an overflow, a large unsigned number or something
+/// else that the general form has to deal with.
+struct NotInt;
+
+impl IntNode {
+    fn eval(&self, row: &RowRef<'_>) -> Result<Option<i64>, NotInt> {
+        match self {
+            Self::Const(n) => Ok(Some(*n)),
+            Self::Column(idx) => row.int(*idx),
+            Self::Arith(op, operands) => {
+                let (Some(l), Some(r)) = (operands.0.eval(row)?, operands.1.eval(row)?) else {
+                    return Ok(None);
+                };
+                let result = match op {
+                    BinaryOp::Add => l.checked_add(r),
+                    BinaryOp::Sub => l.checked_sub(r),
+                    BinaryOp::Mul => l.checked_mul(r),
+                    _ => None,
+                };
+                result.map(Some).ok_or(NotInt)
+            }
+        }
+    }
 }
 
 /// A condition on a row.
@@ -806,6 +860,13 @@ enum Pred<'e> {
         right: Node<'e>,
         collation: Collation,
         span: Span,
+    },
+    IntCompare {
+        op: BinaryOp,
+        left: IntNode,
+        right: IntNode,
+        /// The same comparison for the rows that integers are not enough for.
+        general: Box<Pred<'e>>,
     },
     Between {
         value: Node<'e>,
@@ -890,6 +951,11 @@ impl<'e> Node<'e> {
                     None => value,
                 })
             }
+            Self::Int(int, general) => match int.eval(row) {
+                Ok(Some(n)) => Ok(EvalValue::Int(n.into())),
+                Ok(None) => Ok(EvalValue::Null),
+                Err(NotInt) => general.eval(row, env),
+            },
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
@@ -913,6 +979,9 @@ impl<'e> Node<'e> {
 impl Pred<'_> {
     fn eval(&self, row: &RowRef<'_>, env: &Env<'_>) -> Result<TriBool, SqlError> {
         let int = |column: usize| -> Result<Option<i128>, SqlError> {
+            if let Ok(n) = row.int(column) {
+                return Ok(n.map(i128::from));
+            }
             match row.column(column)? {
                 EvalValue::Int(n) => Ok(Some(n)),
                 EvalValue::UInt(n) => Ok(Some(i128::from(n))),
@@ -963,6 +1032,23 @@ impl Pred<'_> {
                 *collation,
                 *span,
             )?,
+            Self::IntCompare {
+                op,
+                left,
+                right,
+                general,
+            } => match (left.eval(row), right.eval(row)) {
+                (Ok(Some(l)), Ok(Some(r))) => TriBool::from_bool(match op {
+                    BinaryOp::Eq | BinaryOp::NullSafeEq => l == r,
+                    BinaryOp::Neq => l != r,
+                    BinaryOp::Lt => l < r,
+                    BinaryOp::LtEq => l <= r,
+                    BinaryOp::Gt => l > r,
+                    BinaryOp::GtEq => l >= r,
+                    _ => return general.eval(row, env),
+                }),
+                _ => general.eval(row, env)?,
+            },
             Self::Between {
                 value,
                 low,
@@ -1136,7 +1222,7 @@ fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
 }
 
 /// Whether `test` holds for `expr` or anything in it, not counting subqueries.
-fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
+pub(super) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
     let mut found = test(&expr.kind);
     if !found {
         for_each_operand(expr, &mut |e| found = found || expr_any(e, test));
@@ -1266,6 +1352,66 @@ impl<'c> Compiler<'c> {
     }
 
     fn node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {
+        let node = self.general_node(expr)?;
+        Some(match node {
+            Node::Arith { .. } => match self.int_node(&node) {
+                Some(int) => Node::Int(int, Box::new(node)),
+                None => node,
+            },
+            node => node,
+        })
+    }
+
+    fn int_node(&self, node: &Node<'_>) -> Option<IntNode> {
+        match node {
+            Node::Const(EvalValue::Int(n)) => i64::try_from(*n).ok().map(IntNode::Const),
+            Node::Column(idx) => {
+                let (_, column) = find_col_def_by_global(self.env.scope, *idx)?;
+                (column.col_type.is_integer()).then_some(IntNode::Column(*idx))
+            }
+            Node::Arith {
+                op, left, right, ..
+            } => {
+                let operands = (self.int_node(left)?, self.int_node(right)?);
+                Some(IntNode::Arith(*op, Box::new(operands)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The comparison of `left` with `right`, done with integers where that is possible.
+    fn compare<'e>(
+        &self,
+        op: BinaryOp,
+        left: Node<'e>,
+        right: Node<'e>,
+        collation: Collation,
+        span: Span,
+    ) -> Pred<'e> {
+        let split = |node: Node<'e>| match node {
+            Node::Int(int, general) => (Some(int), *general),
+            node => (self.int_node(&node), node),
+        };
+        let ((left_int, left), (right_int, right)) = (split(left), split(right));
+        let general = Pred::Compare {
+            op,
+            left,
+            right,
+            collation,
+            span,
+        };
+        match (left_int, right_int) {
+            (Some(left), Some(right)) => Pred::IntCompare {
+                op,
+                left,
+                right,
+                general: Box::new(general),
+            },
+            _ => general,
+        }
+    }
+
+    fn general_node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {
         if let Some(value) = self.constant(expr) {
             return Some(Node::Const(value));
         }
@@ -1301,8 +1447,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(self.node(left)?),
-                right: Box::new(self.node(right)?),
+                left: Box::new(self.general_node(left)?),
+                right: Box::new(self.general_node(right)?),
                 span: expr.span,
             }),
             ExprKind::Case {
@@ -1402,13 +1548,7 @@ impl<'c> Compiler<'c> {
                 Some(
                     self.int_range(*op, &l, &r)
                         .or_else(|| self.int_range(swap_sides(*op), &r, &l))
-                        .unwrap_or(Pred::Compare {
-                            op: *op,
-                            left: l,
-                            right: r,
-                            collation,
-                            span: expr.span,
-                        }),
+                        .unwrap_or_else(|| self.compare(*op, l, r, collation, expr.span)),
                 )
             }
             ExprKind::Between {
@@ -1476,7 +1616,10 @@ impl<'c> Compiler<'c> {
                 pattern,
                 escape,
                 negated,
-            } if self.needs_only_the_row(expr) => {
+            } => {
+                if !self.needs_only_the_row(expr) {
+                    return None;
+                }
                 let interpreted = Some(Pred::Interpreted(expr));
                 let collation = self.collation(&[value, pattern], expr.span)?;
                 let Some(EvalValue::Text(pattern)) = self.constant(pattern) else {
@@ -1502,6 +1645,7 @@ impl<'c> Compiler<'c> {
                     expr,
                 })
             }
+            // `node` calls back for the kinds above, so none of them may end up here.
             _ => match self.node(expr)? {
                 Node::Interpreted(_) => Some(Pred::Interpreted(expr)),
                 node => Some(Pred::Truth(node, expr.span)),
@@ -1685,6 +1829,11 @@ pub(super) struct GroupPlan<'e> {
 }
 
 impl<'e> GroupPlan<'e> {
+    /// Whether the result is a number of rows, whatever is in them.
+    pub(super) fn only_counts_rows(&self) -> bool {
+        self.keys.is_empty() && self.aggregates.iter().all(|a| a.arg.is_none())
+    }
+
     /// Returns `None` if the query has a part that needs all rows of a group at hand.
     pub(super) fn new(
         compiler: &Compiler<'_>,
@@ -1943,6 +2092,7 @@ pub(super) struct Groups<'p, 'e> {
     accumulators: Vec<Accumulator>,
     /// For each aggregate.
     seen: Vec<SeenValues>,
+    memory: Charge,
 }
 
 /// Groups with their aggregates computed, sorted by group key.
@@ -1950,10 +2100,15 @@ pub(super) struct GroupedRows {
     /// The first row of each group; the only group of a query without `GROUP BY` can have none.
     pub(super) first_rows: Vec<Vec<Vec<Value>>>,
     pub(super) aggregates: WindowResults,
+    /// To be kept as long as the rest.
+    pub(super) memory: Charge,
 }
 
+/// Bytes that a hash table has for an entry besides what the entry points to.
+const TABLE_ENTRY_BYTES: usize = 32;
+
 impl<'p, 'e> Groups<'p, 'e> {
-    pub(super) fn new(plan: &'p GroupPlan<'e>) -> Self {
+    pub(super) fn new(plan: &'p GroupPlan<'e>, ctx: EvalCtx<'_>) -> Self {
         let mut groups = Self {
             plan,
             key: Vec::new(),
@@ -1966,6 +2121,7 @@ impl<'p, 'e> Groups<'p, 'e> {
                 .iter()
                 .map(|_| SeenValues::default())
                 .collect(),
+            memory: memory_charge(ctx),
         };
         if plan.keys.is_empty() {
             groups.start_accumulators();
@@ -1981,6 +2137,15 @@ impl<'p, 'e> Groups<'p, 'e> {
                 AggFunc::Min | AggFunc::Max => Accumulator::Extreme(None),
                 _ => Accumulator::Count(0),
             }));
+    }
+
+    /// Counts `rows` rows that were not looked at. For [`GroupPlan::only_counts_rows`].
+    pub(super) fn add_counted(&mut self, rows: u64) {
+        for acc in &mut self.accumulators {
+            if let Accumulator::Count(n) = acc {
+                *n += rows;
+            }
+        }
     }
 
     /// Adds a row. Returns `false` if it has a value that cannot be a key here; the groups are
@@ -2004,8 +2169,15 @@ impl<'p, 'e> Groups<'p, 'e> {
                     let Ok(group) = u32::try_from(self.first_rows.len()) else {
                         return Ok(false);
                     };
+                    let first_row = row.to_values()?;
+                    self.memory.add(
+                        self.key.len()
+                            + TABLE_ENTRY_BYTES
+                            + estimate_row_bytes(&first_row)
+                            + self.plan.aggregates.len() * size_of::<Accumulator>(),
+                    )?;
                     self.numbers.insert(self.key.as_slice().into(), group);
-                    self.first_rows.push(row.to_values()?);
+                    self.first_rows.push(first_row);
                     self.start_accumulators();
                     group
                 }
@@ -2042,7 +2214,7 @@ impl<'p, 'e> Groups<'p, 'e> {
                 match seen.insert(group, &value, aggregate.collation) {
                     None => return Ok(false),
                     Some(false) => continue,
-                    Some(true) => {}
+                    Some(true) => self.memory.add(seen.key.len() + TABLE_ENTRY_BYTES)?,
                 }
             }
             match acc {
@@ -2072,10 +2244,19 @@ impl<'p, 'e> Groups<'p, 'e> {
                         }
                     };
                     if better {
-                        *best = Some(match arg {
+                        let value = match arg {
                             Node::Column(idx) => row.column_value(*idx, aggregate.expr.span)?,
                             _ => value.to_sql_value(aggregate.expr.span)?,
-                        });
+                        };
+                        let size = |value: &Value| estimate_row_bytes(std::slice::from_ref(value));
+                        let before = best.as_ref().map_or(0, size);
+                        let after = size(&value);
+                        if after > before {
+                            self.memory.add(after - before)?;
+                        } else {
+                            self.memory.sub(before - after);
+                        }
+                        *best = Some(value);
                     }
                 }
             }
@@ -2123,6 +2304,7 @@ impl<'p, 'e> Groups<'p, 'e> {
             vec![first_rows]
         };
         Ok(GroupedRows {
+            memory: self.memory,
             first_rows,
             aggregates: WindowResults {
                 values,
@@ -2303,7 +2485,7 @@ pub(super) fn scan_base_table<'e>(
         && unchecked.is_empty()
         && let Some(plan) = GroupPlan::new(&compiler, stmt, items)
     {
-        let mut groups = Groups::new(&plan);
+        let mut groups = Groups::new(&plan, env.ctx);
         let mut supported = true;
         let (mut read, mut kept) = (0, 0);
         let scanned = scan.run(sq.store, env.ctx, compiler.width(), &mut |row| {
@@ -2345,13 +2527,39 @@ pub(super) fn scan_base_table<'e>(
     }))
 }
 
+/// Reads a table and keeps the rows that meet all `terms`, in the scope of that table alone.
+/// Returns `None` if the normal path has to do it.
+pub(super) fn read_table(
+    store: &mut QueryStore<'_>,
+    scan: &Scan<'_>,
+    terms: &[&Expr<'_>],
+    env: Env<'_>,
+) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
+    let compiler = Compiler::new(env);
+    let Some(filter) = compiler.filter(None, terms) else {
+        return Ok(None);
+    };
+    let found_keys = match scan.method {
+        AccessMethod::FullScan | AccessMethod::CoveringPkScan => {
+            scan.only_found_keys(store, &filter)?
+        }
+        _ => None,
+    };
+    let scan = &Scan {
+        method: found_keys.as_ref().unwrap_or(scan.method),
+        ..*scan
+    };
+    let found = scan.filtered(store, &compiler, &filter, None, None)?;
+    Ok(found.map(|found| found.rows))
+}
+
 /// Groups rows that have been read already. Returns `None` if the normal path has to do it.
 pub(super) fn group_rows(
     rows: &[Vec<Value>],
     plan: &GroupPlan<'_>,
     env: &Env<'_>,
 ) -> Result<Option<GroupedRows>, SqlError> {
-    let mut groups = Groups::new(plan);
+    let mut groups = Groups::new(plan, env.ctx);
     for (i, row) in rows.iter().enumerate() {
         if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
             env.ctx.check_cancelled()?;

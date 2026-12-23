@@ -11,8 +11,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use crate::error::{ErrorCategory, SqlError};
 use crate::hash_join::{HashJoinKey, HashJoinKeyPart};
@@ -40,6 +40,9 @@ pub const DEFAULT_GRACE_PARTITIONS: usize = 16;
 
 /// Maximum recursive re-partitioning depth for skewed Grace hash joins.
 pub const MAX_GRACE_DEPTH: usize = 4;
+
+/// Lowest per-query memory limit, whatever `max_spill_bytes` is.
+const MIN_QUERY_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Buffered I/O wrapper size for spill files.
 const SPILL_IO_BUF_BYTES: usize = 16 * 1024;
@@ -107,6 +110,8 @@ pub struct SpillBudget {
     merge_passes: AtomicU64,
     tmp_disk_tables: AtomicU64,
     spill_ops: AtomicU64,
+    /// Bytes of rows the statement is holding in memory.
+    memory_bytes: AtomicU64,
 }
 
 impl SpillBudget {
@@ -120,11 +125,39 @@ impl SpillBudget {
             merge_passes: AtomicU64::new(0),
             tmp_disk_tables: AtomicU64::new(0),
             spill_ops: AtomicU64::new(0),
+            memory_bytes: AtomicU64::new(0),
         }
     }
 
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
+    }
+
+    /// Per-query limit on rows buffered in memory: four times `max_spill_bytes`
+    /// (1 GiB with the default), never under 16 MiB.
+    pub fn memory_limit(&self) -> u64 {
+        self.max_bytes.saturating_mul(4).max(MIN_QUERY_MEMORY_BYTES)
+    }
+
+    /// Accounts for `bytes` about to be buffered in memory. Fails with error 1038 when the
+    /// statement would hold more than [`Self::memory_limit`].
+    pub fn charge_memory(&self, bytes: u64) -> Result<(), SqlError> {
+        let held = self
+            .memory_bytes
+            .fetch_add(bytes, AtomicOrdering::Relaxed)
+            .saturating_add(bytes);
+        if held > self.memory_limit() {
+            self.release_memory(bytes);
+            return Err(out_of_sort_memory(format!(
+                "Out of sort memory; the query needs more than its memory limit of {} bytes",
+                self.memory_limit()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn release_memory(&self, bytes: u64) {
+        self.memory_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
     }
 
     pub fn live_bytes(&self) -> u64 {
@@ -231,6 +264,56 @@ impl SpillBudget {
     }
 }
 
+/// Memory that a statement is using, counted in its budget until this is dropped.
+#[derive(Debug)]
+pub struct Charge {
+    budget: Arc<SpillBudget>,
+    bytes: u64,
+}
+
+/// What [`Charge::grow_to`] adds at once, so that not every row costs an update.
+const CHARGE_STEP_BYTES: u64 = 64 * 1024;
+
+impl Charge {
+    pub fn new(budget: Arc<SpillBudget>) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    pub fn add(&mut self, bytes: usize) -> Result<(), SqlError> {
+        self.budget.charge_memory(bytes as u64)?;
+        self.bytes += bytes as u64;
+        Ok(())
+    }
+
+    pub fn sub(&mut self, bytes: usize) {
+        let bytes = (bytes as u64).min(self.bytes);
+        self.budget.release_memory(bytes);
+        self.bytes -= bytes;
+    }
+
+    pub fn rows(&mut self, rows: &[Vec<Value>]) -> Result<(), SqlError> {
+        self.add(rows.iter().map(|row| estimate_row_bytes(row)).sum())
+    }
+
+    /// Counts at least `bytes` in all.
+    pub fn grow_to(&mut self, bytes: usize) -> Result<(), SqlError> {
+        let more = (bytes as u64).saturating_sub(self.bytes);
+        if more == 0 {
+            return Ok(());
+        }
+        let more = more.max(CHARGE_STEP_BYTES);
+        self.budget.charge_memory(more)?;
+        self.bytes += more;
+        Ok(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.budget.release_memory(self.bytes);
+    }
+}
+
 /// Snapshot of spill metrics produced by a query execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpillStatsSnapshot {
@@ -244,7 +327,7 @@ pub struct SpillStatsSnapshot {
 /// Private per-query spill directory created lazily on first disk spill and removed on drop.
 #[derive(Debug)]
 pub struct SpillArena {
-    budget: SpillBudget,
+    budget: Arc<SpillBudget>,
     dir: OnceLock<PathBuf>,
     next_file_id: AtomicU64,
 }
@@ -252,13 +335,13 @@ pub struct SpillArena {
 impl SpillArena {
     pub fn new(max_bytes: u64) -> Self {
         Self {
-            budget: SpillBudget::new(max_bytes),
+            budget: Arc::new(SpillBudget::new(max_bytes)),
             dir: OnceLock::new(),
             next_file_id: AtomicU64::new(1),
         }
     }
 
-    pub fn budget(&self) -> &SpillBudget {
+    pub fn budget(&self) -> &Arc<SpillBudget> {
         &self.budget
     }
 
@@ -1382,16 +1465,176 @@ pub fn hash_join_key_u64(key: &HashJoinKey, depth: usize) -> u64 {
     h
 }
 
+/// One level of Grace hash partitioning: the build rows are written first, then probe rows
+/// one at a time, both split by key hash into `DEFAULT_GRACE_PARTITIONS` spill files.
+pub struct GracePartitions<'a> {
+    arena: &'a SpillArena,
+    depth: usize,
+    build: Vec<Option<SpillRunRef<'a>>>,
+    build_bytes: Vec<usize>,
+    multi_hash: Vec<bool>,
+    probe: Vec<Option<SpillFile<'a>>>,
+    next: usize,
+}
+
+/// A build partition loaded back into memory, with the probe rows that hash to it.
+pub struct GracePartition<'a> {
+    pub build_rows: Vec<Vec<Value>>,
+    /// `None` when no probe row hashed to this partition.
+    pub probe: Option<SpillReader<'a>>,
+    /// The build side is over the memory budget and another level can split it.
+    pub can_split: bool,
+}
+
+impl<'a> GracePartitions<'a> {
+    /// Partitions `build_rows`. Rows without a key go to `no_key`.
+    pub fn new(
+        arena: &'a SpillArena,
+        build_rows: Vec<Vec<Value>>,
+        depth: usize,
+        build_key: &dyn Fn(&[Value]) -> Option<HashJoinKey>,
+        no_key: &mut dyn FnMut(Vec<Value>) -> Result<(), SqlError>,
+        check_cancelled: &mut dyn FnMut() -> Result<(), SqlError>,
+    ) -> Result<Self, SqlError> {
+        if depth == 0 {
+            arena.budget.record_tmp_disk_table();
+            arena.budget.record_spill_op();
+        }
+        let k = DEFAULT_GRACE_PARTITIONS;
+        let mut parts: Vec<Option<SpillFile<'a>>> = (0..k).map(|_| None).collect();
+        let mut build_bytes = vec![0usize; k];
+        let mut hashes: Vec<Option<u64>> = vec![None; k];
+        let mut multi_hash = vec![false; k];
+
+        for (idx, row) in build_rows.into_iter().enumerate() {
+            if (idx & 0xFF) == 0 {
+                check_cancelled()?;
+            }
+            if let Some(key) = build_key(&row) {
+                let h = hash_join_key_u64(&key, depth);
+                let p = (h as usize) % k;
+                if parts[p].is_none() {
+                    parts[p] = Some(arena.create_file("ghj_b")?);
+                    arena.budget.record_run();
+                }
+                if let Some(prev_h) = hashes[p] {
+                    if prev_h != h {
+                        multi_hash[p] = true;
+                    }
+                } else {
+                    hashes[p] = Some(h);
+                }
+                build_bytes[p] = build_bytes[p].saturating_add(estimate_row_bytes(&row));
+                parts[p].as_mut().expect("created").write_row(&row)?;
+            } else {
+                no_key(row)?;
+            }
+        }
+
+        // Close all build partition writers immediately before opening probe writers or
+        // recursing, keeping peak open FDs strictly `<= DEFAULT_GRACE_PARTITIONS` per level.
+        let mut build = Vec::with_capacity(k);
+        for bf in parts {
+            build.push(match bf {
+                Some(f) => Some(f.finish_closed()?),
+                None => None,
+            });
+        }
+        Ok(Self {
+            arena,
+            depth,
+            build,
+            build_bytes,
+            multi_hash,
+            probe: (0..k).map(|_| None).collect(),
+            next: 0,
+        })
+    }
+
+    /// Stores one probe row. Returns `false` when no build row can match it (no key, or an
+    /// empty build partition); the row is then not stored.
+    pub fn push_probe(
+        &mut self,
+        row: &[Value],
+        key: Option<HashJoinKey>,
+    ) -> Result<bool, SqlError> {
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        let p = (hash_join_key_u64(&key, self.depth) as usize) % DEFAULT_GRACE_PARTITIONS;
+        if self.build[p].is_none() {
+            return Ok(false);
+        }
+        if self.probe[p].is_none() {
+            self.probe[p] = Some(self.arena.create_file("ghj_p")?);
+        }
+        self.probe[p].as_mut().expect("created").write_row(row)?;
+        Ok(true)
+    }
+
+    /// Loads the next non-empty build partition. Call after the last `push_probe`.
+    pub fn next_partition(
+        &mut self,
+        mem_budget_bytes: usize,
+        check_cancelled: &mut dyn FnMut() -> Result<(), SqlError>,
+    ) -> Result<Option<GracePartition<'a>>, SqlError> {
+        while self.next < DEFAULT_GRACE_PARTITIONS {
+            let p = self.next;
+            self.next += 1;
+            check_cancelled()?;
+            let probe_file = self.probe[p].take();
+            let Some(b_ref) = self.build[p].take() else {
+                continue;
+            };
+            let probe_ref = match probe_file {
+                Some(f) => Some(f.finish_closed()?),
+                None => None,
+            };
+            let build_disk_bytes = b_ref.bytes_charged();
+            let can_split = self.build_bytes[p] > mem_budget_bytes
+                && self.multi_hash[p]
+                && self.depth < MAX_GRACE_DEPTH;
+            // Check on-disk partition byte cap before loading the build rows into RAM.
+            // Single-hash skewed partitions cannot split further by re-hashing; allow them to
+            // proceed when their actual encoded size fits within `arena.budget.max_bytes()`.
+            if !can_split && build_disk_bytes > self.arena.budget.max_bytes() {
+                return Err(out_of_sort_memory(format!(
+                    "Out of sort memory; skewed Grace hash partition ({build_disk_bytes} bytes) exceeds spill budget ({} bytes)",
+                    self.arena.budget.max_bytes()
+                )));
+            }
+            let mut br = b_ref.open()?;
+            let mut build_rows = Vec::new();
+            while let Some(r) = br.read_row()? {
+                if (build_rows.len() & 0xFF) == 0 {
+                    check_cancelled()?;
+                }
+                build_rows.push(r);
+            }
+            drop(br);
+            let probe = match probe_ref {
+                Some(r) => Some(r.open()?),
+                None => None,
+            };
+            return Ok(Some(GracePartition {
+                build_rows,
+                probe,
+                can_split,
+            }));
+        }
+        Ok(None)
+    }
+}
+
 /// Partitioned Grace hash join driver.
 ///
-/// Splits `build_rows` and `probe_rows` into `DEFAULT_GRACE_PARTITIONS` CRC32-framed spill
-/// files keyed by canonical `HashJoinKey` hash, preserving `NULL`/unmatched rows in dedicated
-/// files so `INNER`, `LEFT`, `LEFT ANTI`, and `RIGHT` semantics match in-memory execution
+/// Splits `build_rows` and `probe_rows` with [`GracePartitions`], preserving `NULL`/unmatched
+/// rows so `INNER`, `LEFT`, `LEFT ANTI`, and `RIGHT` semantics match in-memory execution
 /// exactly. Re-partitions recursively up to `MAX_GRACE_DEPTH` when a build partition exceeds
 /// `mem_budget_bytes`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_grace_hash_join<'a, KB, KP, JP, UP, UB, FC>(
-    arena: &'a SpillArena,
+pub fn run_grace_hash_join<KB, KP, JP, UP, UB, FC>(
+    arena: &SpillArena,
     mem_budget_bytes: usize,
     build_rows: Vec<Vec<Value>>,
     probe_rows: Vec<Vec<Value>>,
@@ -1413,122 +1656,31 @@ where
     UB: FnMut(Vec<Value>) -> Result<(), SqlError>,
     FC: FnMut() -> Result<(), SqlError>,
 {
-    if depth == 0 {
-        arena.budget.record_tmp_disk_table();
-        arena.budget.record_spill_op();
-    }
-    let k = DEFAULT_GRACE_PARTITIONS;
-    let mut build_parts: Vec<Option<SpillFile<'a>>> = (0..k).map(|_| None).collect();
-    let mut build_part_bytes = vec![0usize; k];
-    let mut build_part_hashes: Vec<Option<u64>> = vec![None; k];
-    let mut build_part_multi_hash = vec![false; k];
-
-    for (idx, row) in build_rows.into_iter().enumerate() {
-        if (idx & 0xFF) == 0 {
-            check_cancelled()?;
-        }
-        if let Some(key) = build_key(&row) {
-            let h = hash_join_key_u64(&key, depth);
-            let p = (h as usize) % k;
-            if build_parts[p].is_none() {
-                build_parts[p] = Some(arena.create_file("ghj_b")?);
-                arena.budget.record_run();
+    let mut parts = GracePartitions::new(
+        arena,
+        build_rows,
+        depth,
+        build_key,
+        &mut |row| {
+            if keep_unmatched_build {
+                emit_unmatched_build(row)?;
             }
-            if let Some(prev_h) = build_part_hashes[p] {
-                if prev_h != h {
-                    build_part_multi_hash[p] = true;
-                }
-            } else {
-                build_part_hashes[p] = Some(h);
-            }
-            build_part_bytes[p] = build_part_bytes[p].saturating_add(estimate_row_bytes(&row));
-            build_parts[p].as_mut().expect("created").write_row(&row)?;
-        } else if keep_unmatched_build {
-            emit_unmatched_build(row)?;
-        }
-    }
-
-    // Close all build partition writers immediately before opening probe writers or recursing,
-    // keeping peak open FDs strictly `<= DEFAULT_GRACE_PARTITIONS` across all recursion depths.
-    let mut build_refs: Vec<Option<SpillRunRef<'a>>> = Vec::with_capacity(k);
-    for bf in build_parts {
-        build_refs.push(match bf {
-            Some(f) => Some(f.finish_closed()?),
-            None => None,
-        });
-    }
-
-    let mut probe_parts: Vec<Option<SpillFile<'a>>> = (0..k).map(|_| None).collect();
+            Ok(())
+        },
+        check_cancelled,
+    )?;
     for (idx, row) in probe_rows.into_iter().enumerate() {
         if (idx & 0xFF) == 0 {
             check_cancelled()?;
         }
-        if let Some(key) = probe_key(&row) {
-            let h = hash_join_key_u64(&key, depth);
-            let p = (h as usize) % k;
-            if build_refs[p].is_none() {
-                // No build row can match this partition.
-                if keep_unmatched_probe {
-                    emit_unmatched_probe(row)?;
-                }
-                continue;
-            }
-            if probe_parts[p].is_none() {
-                probe_parts[p] = Some(arena.create_file("ghj_p")?);
-            }
-            probe_parts[p].as_mut().expect("created").write_row(&row)?;
-        } else if keep_unmatched_probe {
+        if !parts.push_probe(&row, probe_key(&row))? && keep_unmatched_probe {
             emit_unmatched_probe(row)?;
         }
     }
-
-    let mut probe_refs: Vec<Option<SpillRunRef<'a>>> = Vec::with_capacity(k);
-    for pf in probe_parts {
-        probe_refs.push(match pf {
-            Some(f) => Some(f.finish_closed()?),
-            None => None,
-        });
-    }
-
-    for p in 0..k {
-        check_cancelled()?;
-        let Some(b_ref) = build_refs[p].take() else {
-            probe_refs[p] = None;
-            continue;
-        };
-        let p_ref_opt = probe_refs[p].take();
-        if p_ref_opt.is_none() && !keep_unmatched_build {
-            drop(b_ref);
-            continue;
-        }
-        let build_disk_bytes = b_ref.bytes_charged();
-        let can_recurse = build_part_bytes[p] > mem_budget_bytes
-            && build_part_multi_hash[p]
-            && depth < MAX_GRACE_DEPTH;
-        // Check on-disk partition byte cap before loading `b_rows` / `p_rows` into RAM.
-        // Single-hash skewed partitions cannot split further by re-hashing; allow them to
-        // proceed when their actual encoded on-disk size fits within `arena.budget.max_bytes()`.
-        if !can_recurse && build_disk_bytes > arena.budget.max_bytes() {
-            return Err(out_of_sort_memory(format!(
-                "Out of sort memory; skewed Grace hash partition ({build_disk_bytes} bytes) exceeds spill budget ({} bytes)",
-                arena.budget.max_bytes()
-            )));
-        }
-        let mut br = b_ref.open()?;
-        let mut b_rows = Vec::new();
-        let mut b_read = 0usize;
-        while let Some(r) = br.read_row()? {
-            if (b_read & 0xFF) == 0 {
-                check_cancelled()?;
-            }
-            b_read = b_read.wrapping_add(1);
-            b_rows.push(r);
-        }
-        drop(br);
-
-        let Some(p_ref) = p_ref_opt else {
+    while let Some(part) = parts.next_partition(mem_budget_bytes, check_cancelled)? {
+        let Some(mut reader) = part.probe else {
             if keep_unmatched_build {
-                for (i, r) in b_rows.into_iter().enumerate() {
+                for (i, r) in part.build_rows.into_iter().enumerate() {
                     if (i & 0xFF) == 0 {
                         check_cancelled()?;
                     }
@@ -1537,23 +1689,20 @@ where
             }
             continue;
         };
-        let mut pr = p_ref.open()?;
         let mut p_rows = Vec::new();
-        let mut p_read = 0usize;
-        while let Some(r) = pr.read_row()? {
-            if (p_read & 0xFF) == 0 {
+        while let Some(r) = reader.read_row()? {
+            if (p_rows.len() & 0xFF) == 0 {
                 check_cancelled()?;
             }
-            p_read = p_read.wrapping_add(1);
             p_rows.push(r);
         }
-        drop(pr);
+        drop(reader);
 
-        if can_recurse {
+        if part.can_split {
             run_grace_hash_join(
                 arena,
                 mem_budget_bytes,
-                b_rows,
+                part.build_rows,
                 p_rows,
                 keep_unmatched_probe,
                 keep_unmatched_build,
@@ -1566,7 +1715,7 @@ where
                 check_cancelled,
             )?;
         } else {
-            join_partition(b_rows, p_rows)?;
+            join_partition(part.build_rows, p_rows)?;
         }
     }
     Ok(())

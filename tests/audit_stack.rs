@@ -743,3 +743,28 @@ fn very_long_input() {
         assert_eq!(run(s, "SELECT 1"), Ok(vec!["1".to_owned()]));
     });
 }
+
+/// A joined row passes through the tables one inside the other, and the innermost condition can
+/// hold the next query. The joined tables therefore count as levels.
+#[test]
+fn wide_joins_inside_each_other() {
+    on_connection_stack(|s| {
+        run(s, "CREATE TABLE one (id INT PRIMARY KEY, v INT)").unwrap();
+        run(s, "INSERT INTO one VALUES (1, 0)").unwrap();
+        let nested = |queries: usize| {
+            let mut sql = "SELECT 1".to_owned();
+            for q in 0..queries {
+                let tables: Vec<String> = (1..=61).map(|t| format!("one q{q}t{t}")).collect();
+                // The last table's column keeps the condition from being checked before the last.
+                sql = format!(
+                    "SELECT COUNT(*) FROM {} WHERE q{q}t61.v = ({sql}) - 1",
+                    tables.join(" JOIN ")
+                );
+            }
+            sql
+        };
+        assert_eq!(run(s, &nested(30)), Ok(vec!["1".to_owned()]));
+        assert_eq!(run(s, &nested(45)), Err(1436));
+        assert_eq!(run(s, "SELECT 1"), Ok(vec!["1".to_owned()]));
+    });
+}

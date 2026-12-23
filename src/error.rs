@@ -91,6 +91,17 @@ impl SqlError {
         )
     }
 
+    /// MySQL `ER_TOO_MANY_TABLES`.
+    pub fn too_many_tables(limit: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1116,
+            "HY000",
+            format!("Too many tables; MySQL can only use {limit} tables in a join"),
+            span,
+        )
+    }
+
     /// MySQL `ER_TOO_HIGH_LEVEL_OF_NESTING_FOR_SELECT`.
     pub fn select_nesting(span: Option<Span>) -> Self {
         Self::new(

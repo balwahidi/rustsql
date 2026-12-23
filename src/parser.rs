@@ -28,6 +28,9 @@ use crate::types::ColumnType;
 /// sized for this. About MySQL 8.4's own limit at its default `thread_stack`.
 pub const MAX_EXPR_DEPTH: usize = 2500;
 
+/// Tables that one query block may join, as in MySQL.
+pub const MAX_JOIN_TABLES: usize = 61;
+
 /// Parses a single SQL statement under the provided `SessionConfig` bounds and SQL modes.
 ///
 /// Enforces `max_sql_bytes`, `max_nesting`, `MAX_EXPR_DEPTH`, single-statement input (optional single trailing `;`),
@@ -2000,6 +2003,9 @@ impl<'a> Parser<'a> {
             None
         };
 
+        // The executor calls each joined table from the one before, and any expression of the
+        // query from the last, so the tables are levels too.
+        self.grow(self.peak + joins.len())?;
         Ok(SelectStmt {
             ctes: Vec::new(),
             distinct,
@@ -2113,8 +2119,19 @@ impl<'a> Parser<'a> {
                 natural,
                 using_cols,
             });
+            self.check_join_tables(&joins)?;
         }
         Ok(joins)
+    }
+
+    fn check_join_tables(&self, joins: &[JoinClause<'a>]) -> Result<(), SqlError> {
+        if joins.len() >= MAX_JOIN_TABLES {
+            return Err(SqlError::too_many_tables(
+                MAX_JOIN_TABLES,
+                Some(self.current.span),
+            ));
+        }
+        Ok(())
     }
 
     /// Peeks past any leading `(` tokens starting at `self.current.span.start` to decide whether
@@ -2339,6 +2356,7 @@ impl<'a> Parser<'a> {
         }
         let more_joins = self.parse_joins()?;
         joins.extend(more_joins);
+        self.check_join_tables(&joins)?;
         Ok((from, joins))
     }
 
