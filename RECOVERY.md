@@ -123,7 +123,7 @@ rustsql serve --port 3306 --user root --database app \
   --data-dir ./mydb --wal-archive-dir ./wal-archive --backup-dir ./backups
 ```
 
-The account created at first startup holds every privilege with `GRANT OPTION` but not `SUPER`. It can grant `SUPER` to itself once; the grant persists in `rustsql.auth`:
+The account created at first startup holds every privilege with `GRANT OPTION` but not `SUPER`. It may grant `SUPER` to itself. This is needed only once, as the grant persists in `rustsql.auth`:
 
 ```sql
 GRANT SUPER ON *.* TO 'root'@'127.0.0.1';
