@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls_pemfile::Item;
@@ -20,6 +21,7 @@ use crate::protocol::{
     encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int, write_lenenc_str,
     write_packet,
 };
+use crate::runtime_config::RuntimeConfig;
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, MICROS_PER_DAY, MICROS_PER_SEC, Value, bit_to_be_bytes,
     datetime_to_ymdhms_us, days_to_ymd, format_time_fsp, parse_date_str, parse_datetime_str,
@@ -60,8 +62,70 @@ pub const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
 pub const MYSQL_TYPE_BLOB: u8 = 0xFC;
 pub const MYSQL_TYPE_STRING: u8 = 0xFE;
 
-/// Default maximum number of live prepared statements per connection.
-pub const DEFAULT_MAX_PREPARED_STMTS: usize = 256;
+/// Default `max_prepared_stmt_count`: the live prepared statements of a whole server.
+pub const DEFAULT_MAX_PREPARED_STMTS: usize = 16_382;
+/// Largest `max_prepared_stmt_count` that MySQL accepts.
+pub const MAX_PREPARED_STMT_COUNT: usize = 4_194_304;
+/// Most statement text that the prepared statements of one server keep. The count alone would
+/// allow 16,382 statements of `max_allowed_packet` bytes each.
+const MAX_PREPARED_SQL_BYTES: usize = 1024 * 1024 * 1024;
+
+/// What the prepared statements of all connections of a server use.
+#[derive(Debug, Default)]
+pub struct PreparedStmtGauge {
+    count: AtomicUsize,
+    sql_bytes: AtomicUsize,
+}
+
+impl PreparedStmtGauge {
+    /// Live prepared statements (`Prepared_stmt_count`).
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        sql_bytes: usize,
+        max_count: usize,
+    ) -> Result<PreparedStmtSlot, SqlError> {
+        let below = |limit: usize, more: usize| {
+            move |used: usize| used.checked_add(more).filter(|&total| total <= limit)
+        };
+        self.count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, below(max_count, 1))
+            .map_err(|_| SqlError::max_prepared_stmts_exceeded(max_count))?;
+        // Dropping the slot gives both back, so it is made before the second reservation.
+        let mut slot = PreparedStmtSlot {
+            gauge: Arc::clone(self),
+            sql_bytes: 0,
+        };
+        self.sql_bytes
+            .fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                below(MAX_PREPARED_SQL_BYTES, sql_bytes),
+            )
+            .map_err(|_| SqlError::prepared_statements_out_of_memory(MAX_PREPARED_SQL_BYTES))?;
+        slot.sql_bytes = sql_bytes;
+        Ok(slot)
+    }
+}
+
+/// One statement's share of the [`PreparedStmtGauge`].
+#[derive(Debug)]
+struct PreparedStmtSlot {
+    gauge: Arc<PreparedStmtGauge>,
+    sql_bytes: usize,
+}
+
+impl Drop for PreparedStmtSlot {
+    fn drop(&mut self) {
+        self.gauge.count.fetch_sub(1, Ordering::AcqRel);
+        self.gauge
+            .sql_bytes
+            .fetch_sub(self.sql_bytes, Ordering::AcqRel);
+    }
+}
 
 /// One prepared statement registered on a single connection.
 #[derive(Debug, Clone)]
@@ -76,6 +140,7 @@ pub struct PreparedStatement {
     /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
     pub cached_param_types: Option<Vec<(u8, u8)>>,
     long_data: LongData,
+    _slot: Option<Arc<PreparedStmtSlot>>,
 }
 
 /// Parameter values sent ahead of an execution with `COM_STMT_SEND_LONG_DATA`.
@@ -102,6 +167,8 @@ pub struct PreparedStmtStore {
     next_id: u32,
     stmts: HashMap<u32, PreparedStatement>,
     pending_long_data: usize,
+    /// The server's count of statements and where its limit is set.
+    server: Option<(Arc<PreparedStmtGauge>, RuntimeConfig)>,
 }
 
 impl Default for PreparedStmtStore {
@@ -117,7 +184,18 @@ impl PreparedStmtStore {
             next_id: 1,
             stmts: HashMap::new(),
             pending_long_data: 0,
+            server: None,
         }
+    }
+
+    /// Counts the statements against the `max_prepared_stmt_count` of `config` as well.
+    pub(crate) fn counted_in(
+        mut self,
+        gauge: Arc<PreparedStmtGauge>,
+        config: RuntimeConfig,
+    ) -> Self {
+        self.server = Some((gauge, config));
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -147,6 +225,12 @@ impl PreparedStmtStore {
         if self.stmts.len() >= self.max_stmts {
             return Err(SqlError::max_prepared_stmts_exceeded(self.max_stmts));
         }
+        let slot = match &self.server {
+            Some((gauge, config)) => Some(Arc::new(
+                gauge.reserve(sql.len(), config.max_prepared_stmt_count())?,
+            )),
+            None => None,
+        };
         let stmt_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.stmts.insert(
@@ -159,6 +243,7 @@ impl PreparedStmtStore {
                 num_cols,
                 cached_param_types: None,
                 long_data: LongData::default(),
+                _slot: slot,
             },
         );
         Ok(stmt_id)

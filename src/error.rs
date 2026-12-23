@@ -608,6 +608,17 @@ impl SqlError {
         )
     }
 
+    /// MySQL 8.4 `1229 / HY000` — `SET SESSION` of a variable that only has a global value.
+    pub fn variable_is_global(var: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1229,
+            "HY000",
+            format!("Variable '{var}' is a GLOBAL variable and should be set with SET GLOBAL"),
+            span,
+        )
+    }
+
     /// MySQL 8.4 `1238 / HY000` — assigning to a read-only variable.
     pub fn variable_is_readonly(var: &str, span: Option<Span>) -> Self {
         Self::new(
@@ -732,6 +743,18 @@ impl SqlError {
             1243,
             "HY000",
             format!("Unknown prepared statement handler ({stmt_id}) given to mysqld_stmt_execute"),
+            None,
+        )
+    }
+
+    pub fn prepared_statements_out_of_memory(max_bytes: usize) -> Self {
+        Self::new(
+            ErrorCategory::Storage,
+            1037,
+            "HY001",
+            format!(
+                "Out of memory for prepared statements: their text would exceed {max_bytes} bytes; close some"
+            ),
             None,
         )
     }

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use crate::binary_proto::PreparedStmtGauge;
 use crate::catalog::SharedCatalog;
 use crate::json::write_json_escaped_str;
 use crate::lexer::{Lexer, TokenKind};
@@ -1106,6 +1107,7 @@ struct ObservabilityInner {
     slow_log_file: Option<PathBuf>,
     digests: Mutex<DigestTable>,
     slow_log: Mutex<Option<SlowLogSink>>,
+    prepared_stmts: Arc<PreparedStmtGauge>,
 }
 
 /// Streaming Prometheus 0.0.4 text writer (auto-prefixed with `rustsql_`, zero intermediate
@@ -1169,6 +1171,7 @@ impl ObservabilityRegistry {
                 slow_log_file: path,
                 digests: Mutex::new(DigestTable::default()),
                 slow_log: Mutex::new(sink),
+                prepared_stmts: Arc::default(),
             }),
         })
     }
@@ -1176,6 +1179,11 @@ impl ObservabilityRegistry {
     /// Infallible registry with the slow-query log disabled (embedded sessions and unit tests).
     pub fn new_default() -> Self {
         Self::new(None).expect("slow-log-free registry construction is infallible")
+    }
+
+    /// The count of prepared statements shared by the connections of the server.
+    pub(crate) fn prepared_stmt_gauge(&self) -> Arc<PreparedStmtGauge> {
+        Arc::clone(&self.inner.prepared_stmts)
     }
 
     pub fn uptime_seconds(&self) -> f64 {
@@ -1412,6 +1420,7 @@ impl ObservabilityRegistry {
             spill_operations_total: c.spill_operations_total.load(Relaxed),
             created_tmp_disk_tables_total: c.created_tmp_disk_tables_total.load(Relaxed),
             sort_merge_passes_total: c.sort_merge_passes_total.load(Relaxed),
+            prepared_stmt_count: self.inner.prepared_stmts.count(),
         }
     }
 
@@ -1627,6 +1636,7 @@ impl ObservabilityRegistry {
         push("Innodb_row_lock_waits", locks.total_lock_waits);
         push("Max_used_connections", snap.max_used_connections);
         push("Plan_cache_hits", snap.plan_cache_hits_total);
+        push("Prepared_stmt_count", snap.prepared_stmt_count as u64);
         push("Plan_cache_misses", snap.plan_cache_misses_total);
         push("Queries", snap.queries_total);
         push("Questions", snap.questions_total);
@@ -1698,6 +1708,7 @@ pub struct RegistryCounterSnapshot {
     pub spill_operations_total: u64,
     pub created_tmp_disk_tables_total: u64,
     pub sort_merge_passes_total: u64,
+    pub prepared_stmt_count: usize,
 }
 
 impl RegistryCounterSnapshot {

@@ -747,6 +747,7 @@ pub struct SessionConfig {
     pub slow_query_log_enabled: bool,
     // Block N1: server-scope dynamic config synced live from `RuntimeConfig`.
     pub server_max_connections: usize,
+    pub server_max_prepared_stmt_count: usize,
     pub server_max_execution_time_ms: u64,
     pub server_lock_wait_timeout_secs: u64,
     pub server_cte_max_recursion_depth: u32,
@@ -822,6 +823,7 @@ impl Default for SessionConfig {
             server_long_query_time_us: crate::observability::DEFAULT_LONG_QUERY_TIME_US,
             slow_query_log_enabled: false,
             server_max_connections: crate::server::DEFAULT_MAX_CONNECTIONS,
+            server_max_prepared_stmt_count: crate::binary_proto::DEFAULT_MAX_PREPARED_STMTS,
             server_max_execution_time_ms: 0,
             server_lock_wait_timeout_secs: DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
             server_cte_max_recursion_depth: DEFAULT_CTE_MAX_RECURSION_DEPTH as u32,
@@ -1961,6 +1963,7 @@ impl Session {
                 .as_ref()
                 .map_or(snap.long_query_time_us, |reg| reg.long_query_time_us());
             self.config.server_max_connections = snap.max_connections;
+            self.config.server_max_prepared_stmt_count = snap.max_prepared_stmt_count;
             self.config.server_max_execution_time_ms = snap.max_execution_time_ms;
             self.config.server_lock_wait_timeout_secs = snap.innodb_lock_wait_timeout_secs;
             self.config.server_cte_max_recursion_depth = snap.cte_max_recursion_depth;
@@ -5999,6 +6002,11 @@ impl Session {
                                 crate::runtime_config::DynamicGlobalValue::LocalInfile(b) => {
                                     staged_config.local_infile = b;
                                 }
+                                crate::runtime_config::DynamicGlobalValue::MaxPreparedStmtCount(
+                                    n,
+                                ) => {
+                                    staged_config.server_max_prepared_stmt_count = n;
+                                }
                                 crate::runtime_config::DynamicGlobalValue::MaxAllowedPacket(n) => {
                                     staged_config.max_packet_bytes = n;
                                     staged_config.max_sql_bytes = n;
@@ -6190,6 +6198,21 @@ impl Session {
                 let enabled = parse_bool_setting("local_infile", val, false, span)?;
                 require_persist_enabled()?;
                 Ok(DynamicGlobalValue::LocalInfile(enabled))
+            }
+            "max_prepared_stmt_count" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let n = parse_u64_setting(
+                    "max_prepared_stmt_count",
+                    val,
+                    crate::binary_proto::DEFAULT_MAX_PREPARED_STMTS as u64,
+                    0,
+                    crate::binary_proto::MAX_PREPARED_STMT_COUNT as u64,
+                    span,
+                )? as usize;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::MaxPreparedStmtCount(n))
             }
             "max_allowed_packet" => {
                 if !self.caller_is_super_or_admin() {
@@ -14184,6 +14207,7 @@ fn apply_sysvar_assignment(
             cfg.long_query_time_us = parse_long_query_time_us(val, span)?;
             Ok(())
         }
+        "max_prepared_stmt_count" => Err(SqlError::variable_is_global(&lower, Some(span))),
         // Block O / N1: read-only / global-only server-scope variables — never silently ignored (1238/HY000).
         "slow_query_log"
         | "slow_query_log_file"

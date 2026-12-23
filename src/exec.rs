@@ -2991,6 +2991,11 @@ pub fn resolve_sysvar(
             ctx.config.cte_max_recursion_depth as i128
         };
         Ok((ColumnType::BigInt, EvalValue::Int(depth)))
+    } else if name.eq_ignore_ascii_case("max_prepared_stmt_count") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(ctx.config.server_max_prepared_stmt_count as i128),
+        ))
     } else if name.eq_ignore_ascii_case("max_connections") {
         Ok((
             ColumnType::BigInt,
@@ -3199,6 +3204,10 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
         (
             "max_heap_table_size",
             ctx.config.max_heap_table_size.to_string(),
+        ),
+        (
+            "max_prepared_stmt_count",
+            ctx.config.server_max_prepared_stmt_count.to_string(),
         ),
         ("net_read_timeout", ctx.config.net_read_timeout.to_string()),
         (

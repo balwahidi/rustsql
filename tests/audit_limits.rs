@@ -295,7 +295,6 @@ fn statements_are_accepted_up_to_max_allowed_packet() {
         .unwrap();
     let params: Vec<Param<'_>> = (0..600).map(|_| Param::Inline(TYPE_STRING, b"1")).collect();
     assert_eq!(c.execute(id, &params).map(|rows| rows.len()), Ok(1));
-    // The column of a long expression has a short name, as in MySQL.
 
     // More than 16 MiB - 1 arrives as several packets.
     for size in [0x00FF_FFFF - 40, 20 << 20, 34 << 20] {
@@ -436,4 +435,50 @@ fn long_statement_text_is_not_kept_whole() {
         let few = format!("INSERT INTO t VALUES {}{tail}", values_list(1));
         assert_eq!(normalize_sql_digest(&many), normalize_sql_digest(&few));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Prepared statements
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prepared_statements_are_counted_by_max_prepared_stmt_count() {
+    let server = server(None);
+    let port = server.port();
+    let mut a = Client::connect(port);
+    assert_eq!(a.query("SELECT @@max_prepared_stmt_count"), one(16_382));
+    assert_eq!(
+        a.query("SHOW VARIABLES LIKE 'max_prepared_stmt_count'"),
+        Ok(vec![vec!["max_prepared_stmt_count".into(), "16382".into()]])
+    );
+    let ids: Vec<u32> = (0..600).map(|_| a.prepare("SELECT 1").unwrap()).collect();
+    let live = |c: &mut Client| {
+        c.query("SHOW GLOBAL STATUS LIKE 'Prepared_stmt_count'")
+            .map(|rows| rows[0][1].parse::<usize>().unwrap())
+    };
+    assert_eq!(live(&mut a), Ok(600));
+
+    // The limit counts the statements of all connections.
+    assert_eq!(a.query("SET max_prepared_stmt_count = 5"), Err(1229));
+    assert_eq!(a.query("SET GLOBAL max_prepared_stmt_count = 602"), OK);
+    let mut b = Client::connect(port);
+    assert_eq!(b.query("SELECT @@global.max_prepared_stmt_count"), one(602));
+    b.prepare("SELECT 1").unwrap();
+    b.prepare("SELECT 1").unwrap();
+    assert_eq!(b.prepare("SELECT 1"), Err(1461));
+
+    // A closed statement gives its place back. The close has no reply.
+    a.close_stmt(ids[0]);
+    assert_eq!(a.query("SELECT 1"), one(1));
+    b.prepare("SELECT 1").unwrap();
+    assert_eq!(b.prepare("SELECT 1"), Err(1461));
+
+    // So does a closed connection.
+    drop(a);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while live(&mut b) != Ok(3) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", live(&mut b));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    b.prepare("SELECT 1").unwrap();
 }

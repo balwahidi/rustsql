@@ -12,8 +12,8 @@ use subtle::ConstantTimeEq;
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
-    COM_STMT_SEND_LONG_DATA, DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore,
-    decode_stmt_execute_full, write_binary_resultset, write_stmt_prepare_response,
+    COM_STMT_SEND_LONG_DATA, PreparedStmtStore, decode_stmt_execute_full, write_binary_resultset,
+    write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
@@ -2952,7 +2952,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     session.set_observability(ctx.observability.clone());
     session.record_bytes_received(handshake_bytes_in);
     session.record_bytes_sent(handshake_bytes_out);
-    let mut prepared_stmts = PreparedStmtStore::new(DEFAULT_MAX_PREPARED_STMTS);
+    // The limit is the server's `max_prepared_stmt_count`, so one connection has none of its own.
+    let prepared_stmt_gauge = ctx.observability.prepared_stmt_gauge();
+    let mut prepared_stmts = PreparedStmtStore::new(usize::MAX)
+        .counted_in(Arc::clone(&prepared_stmt_gauge), ctx.runtime_config.clone());
     let mut pkt_reader = PacketReader::new();
     let configured_read_timeout = conn.read_timeout().ok().flatten();
     let kill_poll_slice = Duration::from_millis(25);
@@ -3175,11 +3178,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 session.record_session_simple_command(SimpleCommand::StmtPrepare);
                 match std::str::from_utf8(body) {
                     Ok(sql) => {
-                        if prepared_stmts.len() >= DEFAULT_MAX_PREPARED_STMTS {
+                        // Checked again when the statement is stored, but refuse before parsing.
+                        let max_stmts = ctx.runtime_config.max_prepared_stmt_count();
+                        if prepared_stmt_gauge.count() >= max_stmts {
                             ctx.observability.record_command_error();
                             session.record_session_error();
-                            let err =
-                                SqlError::max_prepared_stmts_exceeded(DEFAULT_MAX_PREPARED_STMTS);
+                            let err = SqlError::max_prepared_stmts_exceeded(max_stmts);
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
                                 encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
                             });
