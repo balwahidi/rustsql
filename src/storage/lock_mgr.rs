@@ -278,6 +278,9 @@ impl RowLockEntry {
 struct LockManagerState {
     locks: HashMap<LockKey, RowLockEntry>,
     held_by: HashMap<u64, Vec<LockKey>>,
+    /// Keys of `held_by` that do not count against `max_locks_per_tx`: the shared locks a child row
+    /// takes on what its foreign keys refer to.
+    reference_keys: HashMap<u64, HashSet<LockKey>>,
     waiting_for: HashMap<u64, LockKey>,
     waiter_slots: HashMap<u64, Arc<WaiterSlot>>,
     deadlocks_detected: u64,
@@ -286,6 +289,29 @@ struct LockManagerState {
     /// Block O: cumulative blocked microseconds across all transactions.
     total_lock_wait_us: u64,
     max_lock_wait_us: u64,
+}
+
+impl LockManagerState {
+    fn counted_locks(&self, tx_id: u64) -> usize {
+        let held = self.held_by.get(&tx_id).map_or(0, Vec::len);
+        held.saturating_sub(self.reference_keys.get(&tx_id).map_or(0, HashSet::len))
+    }
+
+    fn holds(&self, tx_id: u64, key: &LockKey, mode: LockMode) -> bool {
+        self.locks
+            .get(key)
+            .and_then(|entry| entry.holders.get(&tx_id))
+            .is_some_and(|&held| held == LockMode::Exclusive || mode == LockMode::Shared)
+    }
+
+    fn forget_reference(&mut self, tx_id: u64, key: &LockKey) {
+        if let Some(keys) = self.reference_keys.get_mut(&tx_id) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.reference_keys.remove(&tx_id);
+            }
+        }
+    }
 }
 
 /// Block O: bounded point-in-time row for `performance_schema.data_locks`.
@@ -520,6 +546,57 @@ impl RowLockManager {
         out
     }
 
+    /// Whether `tx_id` holds `key` in a mode at least as strong as `mode`.
+    pub fn holds(&self, tx_id: u64, key: &LockKey, mode: LockMode) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.holds(tx_id, key, mode)
+    }
+
+    /// Whether a transaction other than `tx_id` holds `key` exclusively.
+    pub fn write_locked_by_other(&self, tx_id: u64, key: &LockKey) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.locks.get(key).is_some_and(|entry| {
+            entry
+                .holders
+                .iter()
+                .any(|(&holder, &mode)| holder != tx_id && mode == LockMode::Exclusive)
+        })
+    }
+
+    /// Takes a shared lock on a row or unique entry that a foreign key refers to. Unlike other
+    /// locks it does not count against the per-transaction limit: a child row takes at most one per
+    /// foreign key, and the row itself is already counted.
+    pub fn acquire_reference(
+        &self,
+        tx_id: u64,
+        key: LockKey,
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> (Result<AcquireResult, SqlError>, u64) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.holds(tx_id, &key, LockMode::Shared) {
+                return (Ok(AcquireResult::AlreadyHeld), 0);
+            }
+            st.reference_keys
+                .entry(tx_id)
+                .or_default()
+                .insert(key.clone());
+        }
+        let out = self.acquire_mode_cancellable_timed(
+            tx_id,
+            key.clone(),
+            LockMode::Shared,
+            timeout,
+            cancel_flag,
+        );
+        if out.0.is_err() {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.forget_reference(tx_id, &key);
+        }
+        out
+    }
+
     /// Non-blocking lock acquisition for `NOWAIT` and `SKIP LOCKED`.
     pub fn try_acquire_lock(
         &self,
@@ -545,7 +622,7 @@ impl RowLockManager {
             // Not yet held by `tx_id`: compatible iff requesting Shared, all holders are Shared,
             // and no conflicting waiter is queued ahead.
             if mode == LockMode::Shared && entry.waiters.is_empty() && entry.all_shared() {
-                let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+                let held_count = st.counted_locks(tx_id);
                 if held_count >= self.max_locks_per_tx {
                     return Err(SqlError::lock_table_full());
                 }
@@ -561,7 +638,7 @@ impl RowLockManager {
             return Ok(TryLockResult::Contended);
         }
 
-        let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+        let held_count = st.counted_locks(tx_id);
         if held_count >= self.max_locks_per_tx {
             return Err(SqlError::lock_table_full());
         }
@@ -643,7 +720,7 @@ impl RowLockManager {
                     is_upgrade = true;
                 } else if mode == LockMode::Shared && entry.waiters.is_empty() && entry.all_shared()
                 {
-                    let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+                    let held_count = st.counted_locks(tx_id);
                     if held_count >= self.max_locks_per_tx {
                         return (Err(SqlError::lock_table_full()), 0);
                     }
@@ -656,7 +733,7 @@ impl RowLockManager {
                     return (Ok(AcquireResult::NewlyAcquired), 0);
                 }
             } else {
-                let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+                let held_count = st.counted_locks(tx_id);
                 if held_count >= self.max_locks_per_tx {
                     return (Err(SqlError::lock_table_full()), 0);
                 }
@@ -668,7 +745,7 @@ impl RowLockManager {
 
             // Contended: verify per-tx lock cap before waiting (upgrades keep same key count).
             if !is_upgrade {
-                let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+                let held_count = st.counted_locks(tx_id);
                 if held_count >= self.max_locks_per_tx {
                     return (Err(SqlError::lock_table_full()), 0);
                 }
@@ -906,6 +983,7 @@ impl RowLockManager {
             if remove_tx_entry {
                 st.held_by.remove(&tx_id);
             }
+            st.forget_reference(tx_id, key);
             release_holder_and_handoff_locked(&mut st, tx_id, key)
         };
         for next_slot in to_notify {
@@ -929,6 +1007,7 @@ impl RowLockManager {
                 wake_list.extend(grant_eligible_waiters_locked(&mut st, &awaited));
             }
             st.waiter_slots.remove(&tx_id);
+            st.reference_keys.remove(&tx_id);
 
             if let Some(keys) = st.held_by.remove(&tx_id) {
                 for key in keys {
@@ -1161,6 +1240,31 @@ mod tests {
             table_id: 1,
             key: id.to_be_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn reference_locks_do_not_count_against_the_lock_limit() {
+        let mgr = RowLockManager::with_max_locks_per_tx(2);
+        let tx = mgr.alloc_tx_id();
+        let wait = Duration::from_secs(1);
+        let reference = |id| mgr.acquire_reference(tx, pk(id), wait, None).0.unwrap();
+
+        assert!(mgr.acquire(tx, pk(1), wait).unwrap());
+        assert_eq!(reference(2), AcquireResult::NewlyAcquired);
+        assert_eq!(reference(3), AcquireResult::NewlyAcquired);
+        assert_eq!(reference(1), AcquireResult::AlreadyHeld);
+        assert!(mgr.holds(tx, &pk(2), LockMode::Shared));
+        assert!(!mgr.holds(tx, &pk(2), LockMode::Exclusive));
+        assert!(mgr.acquire(tx, pk(4), wait).unwrap());
+        assert_eq!(mgr.acquire(tx, pk(5), wait).unwrap_err().errno, 1206);
+
+        // Releasing a reference gives nothing back to the limit.
+        mgr.release_key(tx, &pk(2));
+        assert_eq!(mgr.acquire(tx, pk(5), wait).unwrap_err().errno, 1206);
+        mgr.release_key(tx, &pk(4));
+        assert!(mgr.acquire(tx, pk(5), wait).unwrap());
+        mgr.release_all(tx);
+        assert_eq!(mgr.metrics().active_locks, 0);
     }
 
     #[test]

@@ -2818,6 +2818,11 @@ pub struct ConcurrencyMetrics {
 ///
 /// Obeys the strict Stage 6 + Block R2 global lock hierarchy:
 /// `L_backup (hot_backup_lock) -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io; BackupWalTap::inner is a leaf under L4)`.
+///
+/// Foreign keys are enforced with L1 locks: a child write holds a shared lock on the referenced
+/// primary or unique key entry until its transaction ends, and a statement that removes such an
+/// entry locks it exclusively. Both wait with L2 released and check the constraint after the grant;
+/// under L2 the lock manager is only asked questions that cannot block.
 #[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
