@@ -7,13 +7,19 @@
 //! charged to the statement's memory limit.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ops::Range;
 
+pub(super) use self::driver::expects_hash;
+use self::driver::{Driver, Switch, lookups_worth_a_hash, read_table};
+use super::ordered::IndexCursor;
 use super::scan::RowRef;
+use super::scan::batches::{TableRead, TableRows, write_columns};
 use super::*;
 use crate::hash_join::canonicalize_hash_key_from_slice;
 use crate::spill::GracePartitions;
 
+mod driver;
 mod sinks;
 pub(super) use sinks::{CollectSink, GroupSink, ProjectSink, TextSink};
 
@@ -172,7 +178,7 @@ impl On<'_> {
 
 struct HashOp<'p> {
     /// Rows of this step's table.
-    rows: Vec<Vec<Value>>,
+    rows: TableRows,
     table: HashJoinTable,
     /// Key columns in the incoming row buffer, or `None` when the keys are expressions.
     probe_cols: Option<Vec<usize>>,
@@ -183,6 +189,8 @@ struct HashOp<'p> {
     /// Every probe value has the column's declared type, so a miss needs no second look.
     typed_probe: bool,
     probe_vals: Vec<Value>,
+    /// For the rows, if they were read while others were already joined.
+    memory: Option<Charge>,
 }
 
 struct PkOp<'p> {
@@ -222,6 +230,8 @@ struct SecOp<'p> {
 /// joined partition by partition once the input is complete.
 struct GraceOp<'a> {
     parts: GracePartitions<'a>,
+    /// Columns of this step's table that its rows hold.
+    columns: Vec<usize>,
     /// RIGHT JOIN rows whose key is NULL.
     unkeyed: Vec<Vec<Value>>,
     build_cols: Vec<usize>,
@@ -234,7 +244,7 @@ struct GraceOp<'a> {
 }
 
 enum Op<'p> {
-    Loop(Vec<Vec<Value>>),
+    Loop(TableRows),
     Hash(Box<HashOp<'p>>),
     Pk(Box<PkOp<'p>>),
     Sec(Box<SecOp<'p>>),
@@ -283,6 +293,8 @@ struct Step<'p> {
     chain: Option<usize>,
     /// RIGHT JOIN LATERAL after a comma: its rows depend on the tables before the comma.
     refresh: Option<Refresh<'p>>,
+    /// Set while rows are looked up in an index and hashing the table is another way.
+    switch: Option<Box<Switch<'p>>>,
     stats: Stats,
 }
 
@@ -325,7 +337,7 @@ fn refresh_chain(
         refresh.memory.rows(&rows)?;
         step.stats.inner_hits += rows.len() as u64;
         step.matched = vec![false; rows.len()];
-        step.op = Op::Loop(rows);
+        step.op = Op::Loop(TableRows::of(rows, step.cols.len()));
     }
     Ok(())
 }
@@ -384,6 +396,15 @@ fn feed(
     let Some((step, rest)) = steps.split_first_mut() else {
         return sink.push(env, row);
     };
+    if step
+        .switch
+        .as_ref()
+        .is_some_and(|s| step.stats.probes >= s.after)
+        && let Some(switch) = step.switch.take()
+        && let Some(op) = switch.hash(env, &mut step.stats)?
+    {
+        step.op = op;
+    }
     let Step {
         cols,
         nulls,
@@ -432,7 +453,7 @@ fn feed(
                 sink.add(rows.len());
             } else {
                 for (i, cand) in rows.iter().enumerate() {
-                    assign(&mut row[cols.clone()], cand);
+                    write_columns(rows.columns(), cand, &mut row[cols.clone()]);
                     candidate!(i, on);
                 }
             }
@@ -473,7 +494,7 @@ fn feed(
                 // A value the hash cannot represent: compare this row with every candidate.
                 stats.fell_back = true;
                 for (i, cand) in hash.rows.iter().enumerate() {
-                    assign(&mut row[cols.clone()], cand);
+                    write_columns(hash.rows.columns(), cand, &mut row[cols.clone()]);
                     candidate!(i, on);
                 }
             } else if unfiltered && hash.exact && matches!(kind, Kind::Inner | Kind::Left) {
@@ -484,7 +505,7 @@ fn feed(
                 found = !hits.is_empty();
             } else {
                 for &i in hits {
-                    assign(&mut row[cols.clone()], &hash.rows[i]);
+                    hash.rows.write(i, &mut row[cols.clone()]);
                     if hash.exact {
                         env.tick()?;
                         found = true;
@@ -827,13 +848,13 @@ fn finish(
             Op::Hash(hash) => &hash.rows,
             _ => continue,
         };
-        for (i, cand) in rows.iter().enumerate() {
+        for i in 0..rows.len() {
             env.tick()?;
             if std::mem::replace(&mut step.matched[i], false) {
                 continue;
             }
             set_null(&mut row[step.nulls.clone()]);
-            assign(&mut row[step.cols.clone()], cand);
+            rows.write(i, &mut row[step.cols.clone()]);
             if emit(&step.filters, &mut step.stats.counts, rest, row, env, sink)? == Flow::Stop {
                 return Ok(Flow::Stop);
             }
@@ -845,6 +866,8 @@ fn finish(
 /// What a spilled hash join does with each loaded partition.
 struct GraceJoin<'x, 'p> {
     cols: Range<usize>,
+    /// Columns of this step's table that its rows hold.
+    columns: &'x [usize],
     nulls: Range<usize>,
     kind: Kind,
     on: &'x On<'p>,
@@ -872,7 +895,7 @@ impl GraceJoin<'_, '_> {
         sink: &mut dyn Sink,
     ) -> Result<Flow, SqlError> {
         set_null(&mut row[self.nulls.clone()]);
-        assign(&mut row[self.cols.clone()], build);
+        write_columns(self.columns, build, &mut row[self.cols.clone()]);
         self.emit(rest, row, env, sink)
     }
 
@@ -959,7 +982,8 @@ impl GraceJoin<'_, '_> {
                     assign(&mut row[..p_row.len()], &p_row);
                     for &i in hits {
                         env.tick()?;
-                        assign(&mut row[self.cols.clone()], &part.build_rows[i]);
+                        let build = &part.build_rows[i];
+                        write_columns(self.columns, build, &mut row[self.cols.clone()]);
                         if exact || self.on.matches(env, row)? {
                             found = true;
                             matched[i] = true;
@@ -1004,6 +1028,7 @@ fn finish_grace(
     };
     let mut join = GraceJoin {
         cols: step.cols.clone(),
+        columns: &grace.columns,
         nulls: step.nulls.clone(),
         kind: step.kind,
         on: &step.on,
@@ -1040,6 +1065,12 @@ pub(super) struct JoinQuery<'q> {
     pub(super) post_terms: &'q [(usize, &'q Expr<'q>)],
     /// Keep nested-loop row order (user variables are assigned along the way).
     pub(super) preserve_order: bool,
+    /// The driving table's rows come in the order of the result.
+    pub(super) keep_order: bool,
+    /// The sink is likely to stop after the first rows.
+    pub(super) first_rows: bool,
+    /// The conditions on the first table alone, for the case that it is read here.
+    pub(super) base_terms: &'q [&'q Expr<'q>],
     pub(super) collect_timing: bool,
 }
 
@@ -1059,30 +1090,39 @@ impl StepBuild {
     fn hash_op<'p>(
         &mut self,
         env: &mut JoinEnv<'_, '_>,
-        rows: Vec<Vec<Value>>,
+        rows: TableRows,
         keys: &'p [HashJoinKeySpec<'p>],
-        build_cols: Vec<usize>,
-        probe_cols: Option<Vec<usize>>,
+        side: HashSide,
         exact: bool,
-        typed_build: bool,
-        typed_probe: bool,
         spill: Option<(&'p SpillArena, usize, bool)>,
         stats: &mut Stats,
-    ) -> Result<Result<Op<'p>, Vec<Vec<Value>>>, SqlError> {
+    ) -> Result<Result<Op<'p>, TableRows>, SqlError> {
+        let HashSide {
+            build_cols,
+            probe_cols,
+            typed_build,
+            typed_probe,
+        } = side;
+        // Where the rows have the key.
+        let build_cols: Vec<usize> = build_cols
+            .into_iter()
+            .map(|c| rows.position(c).expect("key columns are read"))
+            .collect();
         let domains: Vec<HashJoinDomain> = keys.iter().map(|k| k.domain).collect();
         let ctx = env.ctx;
         if let Some((arena, live, keep_unkeyed)) = spill
             && typed_build
             && typed_probe
             && let Some(probe_cols) = probe_cols.clone()
-            && estimate_rows_bytes(&rows) > self.tmp_limit
+            && rows.bytes() > self.tmp_limit
         {
             let start = self.collect_timing.then(Instant::now);
             let mut unkeyed = Vec::new();
-            let bytes = estimate_rows_bytes(&rows);
+            let bytes = rows.bytes();
+            let columns = rows.columns().to_vec();
             let parts = GracePartitions::new(
                 arena,
-                rows,
+                rows.into_rows(),
                 0,
                 &|r| canonicalize_hash_key_from_slice(r, &build_cols, &domains),
                 &mut |r| {
@@ -1099,6 +1139,7 @@ impl StepBuild {
             stats.build = start.map(|s| OpTiming::from_elapsed(s.elapsed(), 0, 1));
             return Ok(Ok(Op::Grace(Box::new(GraceOp {
                 parts,
+                columns,
                 unkeyed,
                 build_cols,
                 probe_cols,
@@ -1110,7 +1151,8 @@ impl StepBuild {
         }
         let start = self.collect_timing.then(Instant::now);
         let mut table = HashJoinTable::with_domains(&domains, rows.len());
-        for (i, cand) in rows.iter().enumerate() {
+        for i in 0..rows.len() {
+            let cand = rows.row(i);
             env.tick()?;
             if !table.insert_from_slice(cand, &build_cols, &domains, i)
                 && !typed_build
@@ -1133,6 +1175,7 @@ impl StepBuild {
             exact,
             typed_probe,
             probe_vals: Vec::new(),
+            memory: None,
         }))))
     }
 }
@@ -1144,75 +1187,52 @@ fn is_typed_table(bt: &BoundTable) -> bool {
     )
 }
 
-/// Reads one table of a join and keeps the rows that meet `terms`, which are about it alone.
-fn read_joined_table(
-    env: &mut JoinEnv<'_, '_>,
-    bt: &BoundTable,
-    method: &AccessMethod,
-    needed: Option<u64>,
-    terms: &[&Expr<'_>],
-    collect_timing: bool,
-) -> Result<(Vec<Vec<Value>>, OpTiming), SqlError> {
-    let start = collect_timing.then(Instant::now);
-    let timing = |rows: &[Vec<Value>]| {
-        start.map_or_else(OpTiming::default, |start| {
-            OpTiming::from_elapsed(start.elapsed(), rows.len() as u64, 1)
-        })
-    };
-    if terms.is_empty() {
-        let rows = execute_base_access(env.store, bt, method, needed, None, None, false)?;
-        let timing = timing(&rows);
-        return Ok((rows, timing));
-    }
-    let local = single_table_eval_scope(bt);
-    let table = scan::Scan { bt, method, needed };
-    let table_env = scan::Env {
-        scope: &local,
-        outer: env.outer_ctx,
-        ctx: env.ctx,
-        params: env.params,
-    };
-    let rows = match scan::read_table(env.store, &table, terms, table_env)? {
-        Some(rows) => rows,
-        None => {
-            let mut kept = execute_base_access(env.store, bt, method, needed, None, None, false)?;
-            for term in terms {
-                let mut failure = None;
-                kept.retain(|row| {
-                    failure.is_none()
-                        && env
-                            .tick()
-                            .and_then(|()| {
-                                let src = EvalSource::Row(row);
-                                env.is_true(term, &local, src, None, "where clause")
-                            })
-                            .unwrap_or_else(|err| {
-                                failure = Some(err);
-                                false
-                            })
-                });
-                if let Some(err) = failure {
-                    return Err(err);
-                }
-            }
-            kept
+/// Which columns of a hash join are compared.
+struct HashSide {
+    /// Columns of the hashed table.
+    build_cols: Vec<usize>,
+    /// Columns of the incoming row, or `None` when the keys are expressions.
+    probe_cols: Option<Vec<usize>>,
+    /// Every value has the type its column declares.
+    typed_build: bool,
+    typed_probe: bool,
+}
+
+impl HashSide {
+    /// For hashing the table that the keys call the inner one.
+    fn new(bt: &BoundTable, keys: &[HashJoinKeySpec<'_>]) -> Self {
+        let float = keys.iter().any(|k| k.domain == HashJoinDomain::Float);
+        let probe_cols: Option<Vec<usize>> = keys.iter().map(|k| k.outer_col_global).collect();
+        Self {
+            build_cols: keys.iter().map(|k| k.inner_col_idx).collect(),
+            typed_build: !float && is_typed_table(bt),
+            typed_probe: !float
+                && probe_cols.is_some()
+                && keys.iter().all(|k| k.outer_is_schema_typed),
+            probe_cols,
         }
-    };
-    let timing = timing(&rows);
-    Ok((rows, timing))
+    }
+}
+
+/// Where the rows of the first table come from.
+pub(super) enum Source {
+    /// They have been read, and meet the conditions on that table.
+    Rows(Vec<Vec<Value>>),
+    /// The table, by the planned method.
+    Table,
+    /// An index that has them in the order of the result.
+    Index(IndexCursor),
 }
 
 /// Joins the planned tables and pushes every joined row into `sink`.
 ///
-/// `source` holds the first table's rows with its WHERE conjuncts applied; it is `None` for a
-/// reordered join, whose driving table is read here. Returns the WHERE positions that hash
-/// keys or pushed filters already enforce.
+/// Rows that have been read are only given if the join is not reordered.
 pub(super) fn run_join<'q>(
     env: &mut JoinEnv<'_, '_>,
     q: &JoinQuery<'q>,
-    source: Option<Vec<Vec<Value>>>,
+    source: Source,
     sink: &mut dyn Sink,
-    mut telemetry: Option<&mut QueryExecTelemetry>,
+    telemetry: Option<&mut QueryExecTelemetry>,
 ) -> Result<(), SqlError> {
     let plan = q.plan;
     let stmt = q.stmt;
@@ -1227,8 +1247,6 @@ pub(super) fn run_join<'q>(
     // Planned data for a reordered join; steps borrow from both.
     let rplan;
     let mut reordered_methods = Vec::new();
-    // The first step's table must not take over as the driving table.
-    let mut drive_as_written = false;
     if reordered {
         rplan = Some(build_reordered_join_plan(
             env.store, stmt, plan, ctx, params,
@@ -1253,17 +1271,6 @@ pub(super) fn run_join<'q>(
                 )
             };
             let mut planned = plan_step(&step.compact_scope)?;
-            // A primary-key probe finds at most one row, but a secondary-index probe would
-            // return rows in index order. Plan such a step without secondary indexes, so that
-            // a hash join or a scan keeps table order.
-            if matches!(planned.method, JoinAccessMethod::SecondaryRef { .. }) {
-                let mut scope = step.compact_scope.clone();
-                scope.tables[step.compact_idx].schema.indexes.clear();
-                planned = plan_step(&scope)?;
-                if join_idx == 0 {
-                    drive_as_written = true;
-                }
-            }
             // Key columns are numbered in the permuted scope; the row buffer is not permuted.
             let canonical = |col: &mut Option<usize>| {
                 if let Some(col) = col.as_mut() {
@@ -1278,16 +1285,21 @@ pub(super) fn run_join<'q>(
                         - table.col_offset;
                 }
             };
-            match &mut planned.method {
-                JoinAccessMethod::HashJoin { keys, .. } => {
-                    for key in keys {
-                        canonical(&mut key.outer_col_global);
+            for method in planned.hash.iter_mut().chain([&mut planned.method]) {
+                match method {
+                    JoinAccessMethod::HashJoin { keys, .. } => {
+                        for key in keys {
+                            canonical(&mut key.outer_col_global);
+                        }
                     }
+                    JoinAccessMethod::PrimaryEqRef {
+                        outer_col_global, ..
+                    }
+                    | JoinAccessMethod::SecondaryRef {
+                        outer_col_global, ..
+                    } => canonical(outer_col_global),
+                    JoinAccessMethod::NestedLoopScan => {}
                 }
-                JoinAccessMethod::PrimaryEqRef {
-                    outer_col_global, ..
-                } => canonical(outer_col_global),
-                JoinAccessMethod::SecondaryRef { .. } | JoinAccessMethod::NestedLoopScan => {}
             }
             reordered_methods.push(planned);
         }
@@ -1296,34 +1308,53 @@ pub(super) fn run_join<'q>(
     }
 
     let t_start = q.collect_timing.then(Instant::now);
-    let mut source_charge = memory_charge(ctx);
     let t0 = plan.exec_order.first().copied().unwrap_or(0);
     let t0_bt = &plan.scope.tables[t0];
     let mut source_cols = t0_bt.col_offset..t0_bt.col_offset + t0_bt.schema.columns.len();
 
-    let mut source = match (source, &rplan) {
-        (Some(rows), _) => rows,
-        (None, Some(rplan)) => {
-            let (rows, timing) = read_joined_table(
-                env,
-                t0_bt,
-                &rplan.driving_plan.method,
-                needed_cols_to_mask(&plan.needed[t0], source_cols.len()),
-                &rplan.driving_terms,
-                q.collect_timing,
-            )?;
-            if let Some(tel) = telemetry.as_deref_mut() {
-                if !rplan.driving_terms.is_empty() {
-                    let kept = rows.len() as u64;
-                    tel.base_filter = Some(OpTiming::from_elapsed(Duration::ZERO, kept, 1));
-                }
-                tel.base_scan = timing;
-            }
-            rows
-        }
-        (None, None) => Vec::new(),
+    // Scopes of a single table, for conditions on that table alone.
+    let (first_scope, streamed_scope) = (OnceCell::new(), OnceCell::new());
+    let first_env = scan::Env {
+        scope: &plan.scope,
+        outer: env.outer_ctx,
+        ctx,
+        params,
     };
-    source_charge.rows(&source)?;
+    let mut driver = match source {
+        Source::Rows(rows) => Driver::of(TableRows::of(rows, source_cols.len()), ctx)?,
+        source => {
+            let (method, terms, scope) = match &rplan {
+                Some(rplan) => (
+                    &rplan.driving_plan.method,
+                    rplan.driving_terms.as_slice(),
+                    first_scope.get_or_init(|| single_table_eval_scope(t0_bt)),
+                ),
+                None => (&plan.base.method, q.base_terms, &plan.scope),
+            };
+            // An index that has all columns is read as a whole.
+            let method = match method {
+                AccessMethod::CoveringIndexScan { .. } if q.first_rows => &AccessMethod::FullScan,
+                _ => method,
+            };
+            let table = TableRead {
+                bt: t0_bt,
+                method,
+                needed: &plan.needed[t0],
+                terms,
+                env: scan::Env { scope, ..first_env },
+            };
+            match (source, &plan.first_rows) {
+                (Source::Index(cursor), Some(first)) => {
+                    Driver::in_order(cursor, &table, first.wanted)
+                }
+                _ => Driver::open(env, &table, q.first_rows)?,
+            }
+        }
+    };
+    let filtered_source = rplan
+        .as_ref()
+        .map_or(!q.base_terms.is_empty(), |r| !r.driving_terms.is_empty());
+    let started = driver.start(env)?;
 
     let join_types: Vec<JoinType> = if reordered {
         vec![JoinType::Inner; stmt.joins.len()]
@@ -1332,8 +1363,17 @@ pub(super) fn run_join<'q>(
     };
     let has_right = join_types.contains(&JoinType::Right);
     // Nothing can come out: do not read (or lock) the other tables.
-    if source.is_empty() && !has_right {
+    if !started && !has_right {
         if let Some(tel) = telemetry {
+            let planned_hash = |step: usize| {
+                let planned = if reordered {
+                    &reordered_methods[step]
+                } else {
+                    &plan.joins[step]
+                };
+                matches!(planned.method, JoinAccessMethod::HashJoin { .. })
+            };
+            record_source(tel, &driver, filtered_source);
             for join_idx in 0..stmt.joins.len() {
                 tel.joins.push(JoinExecTelemetry {
                     join_idx,
@@ -1343,6 +1383,7 @@ pub(super) fn run_join<'q>(
                     built_on_left: false,
                     hash_distinct_keys: 0,
                     fell_back_to_nested_loop: false,
+                    hashed: planned_hash(join_idx),
                 });
             }
         }
@@ -1389,16 +1430,37 @@ pub(super) fn run_join<'q>(
         .collect();
     let mut steps: Vec<Step<'_>> = Vec::with_capacity(stmt.joins.len());
     let mut live = source_cols.end;
+    // About how many rows are going to be joined with each table.
+    let source_rows = if driver.is_done() {
+        driver.rows.len() as f64
+    } else if q.first_rows || filtered_source || !t0_bt.is_user_table() {
+        0.0
+    } else {
+        env.store.estimated_row_count(&t0_bt.table_name)? as f64
+    };
+    // The first table while the rows of the second one are driving.
+    let mut hashed_source = None;
 
     for join_idx in 0..stmt.joins.len() {
-        let (target, method) = match &rplan {
+        let (target, planned) = match &rplan {
             Some(r) => (
                 r.steps[join_idx].orig_table_idx,
-                &reordered_methods[join_idx].method,
+                &reordered_methods[join_idx],
             ),
-            None => (join_idx + 1, &plan.joins[join_idx].method),
+            None => (join_idx + 1, &plan.joins[join_idx]),
         };
         let bt = &plan.scope.tables[target];
+        let needed = &plan.needed[target];
+        let worth_a_hash = match &planned.hash {
+            Some(_) if !q.preserve_order => {
+                lookups_worth_a_hash(env.store, bt, &planned.method, needed.len(), tmp_limit)?
+            }
+            _ => f64::INFINITY,
+        };
+        let method = match &planned.hash {
+            Some(hash) if source_rows > worth_a_hash => hash,
+            _ => &planned.method,
+        };
         let width = bt.schema.columns.len();
         let cols = bt.col_offset..bt.col_offset + width;
         let join_clause = &stmt.joins[join_idx];
@@ -1433,7 +1495,10 @@ pub(super) fn run_join<'q>(
         };
         // A probe does not load the table, so a reordered step's single-table conjuncts, which
         // loading would apply, join the condition.
-        let probes = matches!(method, JoinAccessMethod::PrimaryEqRef { .. });
+        let probes = matches!(
+            method,
+            JoinAccessMethod::PrimaryEqRef { .. } | JoinAccessMethod::SecondaryRef { .. }
+        );
         let probe_terms: &[&Expr<'_>] = match &rplan {
             Some(r) if probes => &r.steps[join_idx].ti_only_terms,
             _ => &[],
@@ -1463,7 +1528,7 @@ pub(super) fn run_join<'q>(
                 scope: on_env.scope,
             },
         };
-        let needed = needed_cols_to_mask(&plan.needed[target], width);
+        let needed_mask = needed_cols_to_mask(needed, width);
         let mut load_terms: Vec<&Expr<'_>> = match &rplan {
             Some(r) => r.steps[join_idx].ti_only_terms.clone(),
             None => q.inner_only_terms[join_idx].clone(),
@@ -1483,23 +1548,48 @@ pub(super) fn run_join<'q>(
                     && cannot_fail(term, on_env.scope, params)
             }));
         }
+        // WHERE conjuncts on this table alone are kept for joined rows when it is planned for
+        // lookups. Reading all of it applies them first.
+        if rplan.is_none() && kind == Kind::Inner && !has_right && !probes && planned.hash.is_some()
+        {
+            for &(w_idx, term) in q.post_terms {
+                let mut tables = HashSet::new();
+                if cannot_fail(term, &plan.scope, params)
+                    && collect_expr_table_refs(term, &plan.scope, &mut tables, &mut Vec::new())
+                        .is_ok()
+                    && tables.iter().eq([&target])
+                {
+                    load_terms.push(term);
+                    enforced.insert(w_idx);
+                }
+            }
+        }
         let mut stats = Stats::default();
         let mut refresh = None;
 
         let load = |env: &mut JoinEnv<'_, '_>,
                     build: &mut StepBuild,
                     stats: &mut Stats|
-         -> Result<Vec<Vec<Value>>, SqlError> {
-            let (rows, timing) = read_joined_table(
-                env,
+         -> Result<TableRows, SqlError> {
+            let start = Instant::now();
+            let scope = single_table_eval_scope(bt);
+            let table = TableRead {
                 bt,
-                &AccessMethod::FullScan,
+                method: &AccessMethod::FullScan,
                 needed,
-                &load_terms,
-                q.collect_timing,
-            )?;
-            build.charge.rows(&rows)?;
-            stats.scan = Some(timing);
+                terms: &load_terms,
+                env: scan::Env {
+                    scope: &scope,
+                    ..first_env
+                },
+            };
+            let (rows, _) = read_table(env, &table, usize::MAX)?;
+            build.charge.add(rows.bytes())?;
+            stats.scan = Some(OpTiming::from_elapsed(
+                start.elapsed(),
+                rows.len() as u64,
+                1,
+            ));
             Ok(rows)
         };
 
@@ -1521,7 +1611,7 @@ pub(super) fn run_join<'q>(
                     width: plan.scope.tables[comma + 1].col_offset,
                     memory: memory_charge(ctx),
                 });
-                Op::Loop(Vec::new())
+                Op::Loop(TableRows::new([]))
             } else if join_type == JoinType::Right {
                 // A RIGHT JOIN's lateral table cannot use the left side: read it once.
                 let rows = execute_query_body_inner(
@@ -1537,7 +1627,7 @@ pub(super) fn run_join<'q>(
                 .rows;
                 build.charge.rows(&rows)?;
                 stats.scan = Some(OpTiming::from_elapsed(Duration::ZERO, rows.len() as u64, 1));
-                Op::Loop(rows)
+                Op::Loop(TableRows::of(rows, width))
             } else {
                 Op::Lateral {
                     query,
@@ -1551,41 +1641,59 @@ pub(super) fn run_join<'q>(
                     exact_on,
                     from_where_terms,
                 } => {
-                    let mut rows = load(env, &mut build, &mut stats)?;
-                    let float = keys.iter().any(|k| k.domain == HashJoinDomain::Float);
-                    let typed_inner = !float && is_typed_table(bt);
-                    let mut build_cols: Vec<usize> = keys.iter().map(|k| k.inner_col_idx).collect();
-                    let mut probe_cols: Option<Vec<usize>> =
-                        keys.iter().map(|k| k.outer_col_global).collect();
-                    let mut typed_outer = !float
-                        && probe_cols.is_some()
-                        && keys.iter().all(|k| k.outer_is_schema_typed);
-                    let mut typed_build = typed_inner;
-
+                    let mut side = HashSide::new(bt, keys);
                     // For the first join, hash the smaller side and drive from the other.
-                    let loaded = rows.len();
+                    let mut rows = None;
                     if join_idx == 0
                         && !q.preserve_order
-                        && !drive_as_written
+                        && !q.keep_order
+                        && !q.first_rows
                         && matches!(kind, Kind::Inner | Kind::Right)
                         && first_chain_end > 0
-                        && let Some(left) = &probe_cols
-                        && (source.len() < loaded
-                            || (kind == Kind::Right && source.len() == loaded))
+                        && let Some(left) = &side.probe_cols
                     {
-                        let local: Vec<usize> =
-                            left.iter().map(|&c| c - source_cols.start).collect();
+                        let inner_rows = if bt.is_user_table() {
+                            env.store.estimated_row_count(&bt.table_name)?
+                        } else {
+                            bound_table_row_count(env.store, bt)?
+                        } as usize;
+                        if source_rows <= inner_rows as f64 {
+                            driver.fill(env, inner_rows + 1)?;
+                        }
+                        let local: Vec<usize> = left
+                            .iter()
+                            .filter_map(|&c| driver.rows.position(c - source_cols.start))
+                            .collect();
                         let domains: Vec<HashJoinDomain> = keys.iter().map(|k| k.domain).collect();
-                        if typed_outer
-                            || !source
-                                .iter()
-                                .any(|r| slice_has_unexpected_non_null_key(r, &local, &domains))
+                        if driver.is_done()
+                            && driver.rows.len() <= inner_rows
+                            && (side.typed_probe
+                                || !driver.rows.iter().any(|r| {
+                                    slice_has_unexpected_non_null_key(r, &local, &domains)
+                                }))
                         {
-                            let inner_probe = build_cols.iter().map(|&c| c + cols.start).collect();
-                            std::mem::swap(&mut rows, &mut source);
-                            probe_cols = Some(inner_probe);
-                            build_cols = local;
-                            std::mem::swap(&mut typed_build, &mut typed_outer);
+                            side = HashSide {
+                                probe_cols: Some(
+                                    side.build_cols.iter().map(|&c| c + cols.start).collect(),
+                                ),
+                                build_cols: left.iter().map(|&c| c - source_cols.start).collect(),
+                                typed_build: side.typed_probe,
+                                typed_probe: side.typed_build,
+                            };
+                            let scope = streamed_scope.get_or_init(|| single_table_eval_scope(bt));
+                            let table = TableRead {
+                                bt,
+                                method: &AccessMethod::FullScan,
+                                needed,
+                                terms: &load_terms,
+                                env: scan::Env { scope, ..first_env },
+                            };
+                            let streamed = Driver::open(env, &table, false)?;
+                            let mut first = std::mem::replace(&mut driver, streamed);
+                            let taken = first.take_rows();
+                            build.charge.add(taken.bytes())?;
+                            rows = Some(taken);
+                            hashed_source = Some(first);
                             stats.built_on_left = true;
                             // This step now writes the first table and the source this one.
                             if kind == Kind::Right {
@@ -1594,6 +1702,10 @@ pub(super) fn run_join<'q>(
                             nulls = source_cols.clone();
                         }
                     }
+                    let rows = match rows {
+                        Some(rows) => rows,
+                        None => load(env, &mut build, &mut stats)?,
+                    };
                     let (step_cols, driving_cols) = if stats.built_on_left {
                         (source_cols.clone(), cols.clone())
                     } else {
@@ -1604,23 +1716,12 @@ pub(super) fn run_join<'q>(
                     let subquery = join_clause.on.as_ref().is_some_and(expr_has_subquery);
                     let spill = ctx
                         .spill_arena
-                        .filter(|_| build.can_spill && !subquery)
+                        .filter(|_| build.can_spill && !q.first_rows && !subquery)
                         .map(|arena| (arena, live, kind == Kind::Right));
-                    let exact = *exact_on;
-                    match build.hash_op(
-                        env,
-                        rows,
-                        keys,
-                        build_cols,
-                        probe_cols,
-                        exact,
-                        typed_build,
-                        typed_outer,
-                        spill,
-                        &mut stats,
-                    )? {
+                    let typed = side.typed_build && side.typed_probe;
+                    match build.hash_op(env, rows, keys, side, *exact_on, spill, &mut stats)? {
                         Ok(op) => {
-                            if typed_build && typed_outer {
+                            if typed {
                                 enforced.extend(from_where_terms.iter().copied());
                             }
                             steps.push(Step {
@@ -1633,6 +1734,7 @@ pub(super) fn run_join<'q>(
                                 matched: Vec::new(),
                                 chain: None,
                                 refresh: None,
+                                switch: None,
                                 op,
                                 stats,
                             });
@@ -1665,7 +1767,7 @@ pub(super) fn run_join<'q>(
                         );
                         needed_cols_to_mask(&without_on, width)
                     } else {
-                        needed
+                        needed_mask
                     };
                     let roots = if !*covering || anti_probe {
                         env.store.resolve_fast_pk_lookup(&bt.table_name)?
@@ -1708,7 +1810,7 @@ pub(super) fn run_join<'q>(
                         bt,
                         idx_pos: *idx_pos,
                         key_sources,
-                        needed,
+                        needed: needed_mask,
                         covering: *covering,
                         anti: anti_probe,
                         prefix: Vec::with_capacity(64),
@@ -1721,6 +1823,22 @@ pub(super) fn run_join<'q>(
             Op::Loop(rows) if kind == Kind::Right => vec![false; rows.len()],
             _ => Vec::new(),
         };
+        let switch = match (&planned.hash, &op) {
+            (Some(JoinAccessMethod::HashJoin { keys, exact_on, .. }), Op::Pk(_) | Op::Sec(_))
+                if worth_a_hash.is_finite() =>
+            {
+                Some(Box::new(Switch {
+                    after: worth_a_hash as u64,
+                    bt,
+                    needed,
+                    keys,
+                    exact: *exact_on && probe_terms.is_empty(),
+                    terms: load_terms,
+                    max_bytes: tmp_limit,
+                }))
+            }
+            _ => None,
+        };
         steps.push(Step {
             join_idx,
             cols,
@@ -1732,6 +1850,7 @@ pub(super) fn run_join<'q>(
             op,
             chain: None,
             refresh,
+            switch,
             stats,
         });
         live = live.max(plan.scope.tables[target].col_offset + width);
@@ -1779,15 +1898,18 @@ pub(super) fn run_join<'q>(
 
     let mut row = vec![Value::Null; plan.scope.total_cols];
     let mut flow = Flow::Continue;
-    for src in source {
-        env.tick()?;
-        for (d, s) in row[source_cols.clone()].iter_mut().zip(src) {
-            *d = s;
+    // The rows of a table that took the place of the first one are still to be read.
+    let mut goes_on = driver.start(env)?;
+    'rows: while goes_on {
+        for i in 0..driver.rows.len() {
+            env.tick()?;
+            driver.rows.take(i, &mut row[source_cols.clone()]);
+            flow = feed(&mut steps, &mut row, env, sink)?;
+            if flow == Flow::Stop {
+                break 'rows;
+            }
         }
-        flow = feed(&mut steps, &mut row, env, sink)?;
-        if flow == Flow::Stop {
-            break;
-        }
+        goes_on = driver.next_batch(env)?;
     }
     if flow == Flow::Continue {
         finish(&mut steps, first_chain_end, &mut row, env, sink)?;
@@ -1795,6 +1917,12 @@ pub(super) fn run_join<'q>(
 
     if let (Some(tel), Some(start)) = (telemetry, t_start) {
         let elapsed = start.elapsed();
+        if let Some(first) = &hashed_source {
+            steps[0].stats.scan = Some(driver.timing().1);
+            record_source(tel, first, filtered_source);
+        } else {
+            record_source(tel, &driver, filtered_source);
+        }
         if steps.iter().any(|s| !s.filters.is_empty()) {
             let kept = steps.last().map_or(0, |s| s.stats.counts.kept);
             tel.post_filter = Some(OpTiming::from_elapsed(elapsed, kept, 1));
@@ -1813,8 +1941,18 @@ pub(super) fn run_join<'q>(
                 built_on_left: stats.built_on_left,
                 hash_distinct_keys: stats.distinct_keys,
                 fell_back_to_nested_loop: stats.fell_back,
+                hashed: matches!(step.op, Op::Hash(_) | Op::Grace(_)),
             });
         }
     }
     Ok(())
+}
+
+/// Notes how the first table was read, if that was done here.
+fn record_source(tel: &mut QueryExecTelemetry, source: &Driver<'_, '_>, filtered: bool) {
+    let (read, kept) = source.timing();
+    tel.base_scan = read;
+    if filtered {
+        tel.base_filter = Some(kept);
+    }
 }

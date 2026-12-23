@@ -12,7 +12,7 @@ use crate::storage::ordered::{IndexBatch, IndexRead, RowTest, read_index_in_memo
 type Bound = Option<(Vec<u8>, bool)>;
 
 /// What to read, in primary key order (`index: None`) or in the order of a secondary index.
-struct CursorSpec {
+pub(super) struct CursorSpec {
     table: String,
     index: Option<usize>,
     lower: Bound,
@@ -28,7 +28,7 @@ struct CursorSpec {
 
 /// A read of one table in index order, in the statement's own view of the table: committed rows,
 /// overlaid with the versions its snapshot sees and with its own uncommitted writes.
-struct IndexCursor {
+pub(super) struct IndexCursor {
     spec: CursorSpec,
     /// Every entry of the range has been read from the store.
     done: bool,
@@ -46,7 +46,11 @@ struct Merge {
 }
 
 impl QueryStore<'_> {
-    fn read_index(&mut self, table: &str, read: &IndexRead<'_>) -> Result<IndexBatch, SqlError> {
+    pub(super) fn read_index(
+        &mut self,
+        table: &str,
+        read: &IndexRead<'_>,
+    ) -> Result<IndexBatch, SqlError> {
         match self {
             Self::Persistent { store, overlay, .. } => store
                 .read_index_in_tx(*overlay, table, read)
@@ -75,7 +79,10 @@ impl QueryStore<'_> {
 
 impl IndexCursor {
     /// `None` when the statement's view of the table cannot be read in index order.
-    fn open(store: &mut QueryStore<'_>, mut spec: CursorSpec) -> Result<Option<Self>, SqlError> {
+    pub(super) fn open(
+        store: &mut QueryStore<'_>,
+        mut spec: CursorSpec,
+    ) -> Result<Option<Self>, SqlError> {
         let changes = store.snapshot_change_flags(&spec.table)?;
         let Some((table_id, has_local, has_history, snap)) =
             changes.filter(|&(_, local, history, _)| local || history)
@@ -234,7 +241,7 @@ impl IndexCursor {
 
     /// The next rows in index order: at most `want` of them, or all of them for `None`. Rows that
     /// fail `test` may be left out.
-    fn next_rows(
+    pub(super) fn next_rows(
         &mut self,
         store: &mut QueryStore<'_>,
         want: Option<u64>,
@@ -307,12 +314,12 @@ impl IndexCursor {
 
 /// Rows read from an [`IndexCursor`].
 #[derive(Default)]
-struct Rows {
-    rows: Vec<Vec<Value>>,
+pub(super) struct Rows {
+    pub(super) rows: Vec<Vec<Value>>,
     /// Entries read for them.
-    read: u64,
+    pub(super) read: u64,
     /// The range is used up.
-    last: bool,
+    pub(super) last: bool,
 }
 
 /// Fewer row lookups than this are never a reason to leave an index.
@@ -331,9 +338,41 @@ pub(super) struct Select<'q> {
     pub params: &'q [Value],
 }
 
+/// A table to read in the order of one of its keys.
+pub(super) struct Target<'q> {
+    pub bt: &'q BoundTable,
+    /// Its position in the scope.
+    pub idx: usize,
+    pub needed: &'q HashSet<usize>,
+    /// How the planner reads it to find the rows that meet `terms`.
+    pub method: &'q AccessMethod,
+    /// Conditions that all its rows in the result meet.
+    pub terms: Vec<&'q Expr<'q>>,
+    pub scope: &'q QueryScope,
+    pub ctx: EvalCtx<'q>,
+    pub params: &'q [Value],
+}
+
 impl Select<'_> {
     fn table(&self) -> &BoundTable {
         &self.plan.scope.tables[0]
+    }
+
+    fn target(&self) -> Target<'_> {
+        let mut terms = Vec::new();
+        if let Some(w) = &self.stmt.where_clause {
+            flatten_and_terms(w, &mut terms);
+        }
+        Target {
+            bt: self.table(),
+            idx: 0,
+            needed: &self.plan.needed[0],
+            method: &self.plan.base.method,
+            terms,
+            scope: &self.plan.scope,
+            ctx: self.ctx,
+            params: self.params,
+        }
     }
 
     /// Whether the statement reads one table and leaving rows of it unread cannot be observed.
@@ -464,28 +503,25 @@ fn constant_of_type(expr: &Expr<'_>, col_type: ColumnType, params: &[Value]) -> 
     }
 }
 
-/// What the `WHERE` clause says about single columns.
-struct Conditions {
+/// What the conditions on a table say about single columns.
+pub(super) struct Conditions {
     columns: BTreeMap<usize, ColConstraint>,
-    /// The columns of the conditions, when `columns` expresses the whole clause exactly.
+    /// The columns of the conditions, when `columns` expresses all of them exactly.
     exact: Option<BTreeSet<usize>>,
 }
 
 impl Conditions {
-    fn of(q: &Select<'_>) -> Result<Self, SqlError> {
-        let schema = &q.table().schema;
+    pub(super) fn of(table: &Target<'_>) -> Result<Self, SqlError> {
+        let schema = &table.bt.schema;
         let mut predicates: BTreeMap<usize, Vec<ColPred>> = BTreeMap::new();
         let mut exact = Some(BTreeSet::new());
-        let mut terms = Vec::new();
-        if let Some(w) = &q.stmt.where_clause {
-            flatten_and_terms(w, &mut terms);
-        }
-        for term in terms {
+        for &term in &table.terms {
             if !compares_with_constant(term) {
                 exact = None;
                 continue;
             }
-            let found = extract_table_predicates(term, &q.plan.scope, 0, q.ctx, q.params)?;
+            let found =
+                extract_table_predicates(term, table.scope, table.idx, table.ctx, table.params)?;
             // A condition that yields fewer predicates than it has was not fully understood.
             let (constants, expected): (Vec<&Expr<'_>>, usize) = match &term.kind {
                 ExprKind::IsNull { .. } => (Vec::new(), 1),
@@ -500,7 +536,7 @@ impl Conditions {
                 list.len() == expected
                     && constants
                         .iter()
-                        .all(|c| constant_of_type(c, schema.columns[col].col_type, q.params))
+                        .all(|c| constant_of_type(c, schema.columns[col].col_type, table.params))
             });
             match (column, exact.as_mut()) {
                 (Some((&col, _)), Some(exact)) => {
@@ -730,8 +766,7 @@ pub(super) struct OrderedPlan {
 }
 
 impl OrderedPlan {
-    fn cursor(&self, q: &Select<'_>, skip: u64) -> CursorSpec {
-        let bt = q.table();
+    pub(super) fn cursor(&self, bt: &BoundTable, needed: &HashSet<usize>, skip: u64) -> CursorSpec {
         CursorSpec {
             table: bt.table_name.clone(),
             index: self.index,
@@ -739,7 +774,7 @@ impl OrderedPlan {
             upper: self.upper.clone(),
             reverse: self.reverse,
             covering: self.covering,
-            needed_mask: needed_cols_to_mask(&q.plan.needed[0], bt.schema.columns.len()),
+            needed_mask: needed_cols_to_mask(needed, bt.schema.columns.len()),
             distinct_cols: (self.prefix > 0).then_some(self.prefix),
             skip,
         }
@@ -800,20 +835,20 @@ impl OrderedPlan {
 /// whatever the planner uses to narrow the read. `direction` also sees the columns that have one
 /// value in every row.
 fn choose_key(
-    q: &Select<'_>,
+    table: &Target<'_>,
     conditions: &Conditions,
     direction: impl Fn(&Key, &BTreeSet<usize>) -> Option<bool>,
 ) -> Option<OrderedPlan> {
-    let bt = q.table();
+    let bt = table.bt;
     let schema = &bt.schema;
-    let (planner_key, used) = planner_use(&q.plan.base.method)?;
+    let (planner_key, used) = planner_use(table.method)?;
     let used: &[usize] = match planner_key {
         Some(Some(i)) => schema.indexes.get(i)?.columns.get(..used)?,
         Some(None) => schema.pk_cols().get(..used)?,
         None => &[],
     };
     let fixed_cols = conditions.fixed();
-    let needed = &q.plan.needed[0];
+    let needed = table.needed;
     let mut best: Option<OrderedPlan> = None;
     for key in keys_of(bt) {
         let Some(reverse) = direction(&key, &fixed_cols) else {
@@ -876,6 +911,18 @@ fn order_columns(q: &Select<'_>) -> Option<Vec<(usize, bool)>> {
         .collect()
 }
 
+/// The key that returns the rows of a table sorted by the columns of `order`, which are given
+/// with whether each is descending.
+pub(super) fn choose_order(
+    table: &Target<'_>,
+    conditions: &Conditions,
+    order: &[(usize, bool)],
+) -> Option<OrderedPlan> {
+    choose_key(table, conditions, |key, fixed| {
+        key_order(&table.bt.schema, key, fixed, order)
+    })
+}
+
 /// How to answer the `ORDER BY` of `q` from an index instead of sorting.
 pub(super) fn plan_order(q: &Select<'_>) -> Result<Option<OrderedPlan>, SqlError> {
     if q.stmt.order_by.is_empty()
@@ -888,14 +935,11 @@ pub(super) fn plan_order(q: &Select<'_>) -> Result<Option<OrderedPlan>, SqlError
     let Some(order) = order_columns(q) else {
         return Ok(None);
     };
-    let conditions = Conditions::of(q)?;
-    let schema = &q.table().schema;
-    Ok(choose_key(q, &conditions, |key, fixed| {
-        key_order(schema, key, fixed, &order)
-    })
-    // Without a LIMIT every row in the range is read: looking each one up is only worth it
-    // when the planner would do the same.
-    .filter(|p| q.stmt.limit.is_some() || !p.lookups || p.by_planner))
+    let table = q.target();
+    Ok(choose_order(&table, &Conditions::of(&table)?, &order)
+        // Without a LIMIT every row in the range is read: looking each one up is only worth it
+        // when the planner would do the same.
+        .filter(|p| q.stmt.limit.is_some() || !p.lookups || p.by_planner))
 }
 
 /// Whether equal values of the column can differ, so that it matters which row supplies one.
@@ -997,7 +1041,7 @@ fn distinct_key(
     if wanted.is_empty() || (folds && ties_out_of_scan_order(bt)) {
         return None;
     }
-    let plan = choose_key(q, conditions, |key, fixed_cols| {
+    let plan = choose_key(&q.target(), conditions, |key, fixed_cols| {
         // A single-column primary key has no values to skip.
         if key.index.is_none() && schema.pk_cols().len() == 1 {
             return None;
@@ -1041,7 +1085,7 @@ fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
         let (Some(cols), Some(order)) = (cols, order_columns(q)) else {
             return Ok(None);
         };
-        let conditions = Conditions::of(q)?;
+        let conditions = Conditions::of(&q.target())?;
         return Ok(distinct_key(q, &conditions, &cols, &order)
             .map(|(prefix, plan)| Summary::Values(prefix, plan)));
     }
@@ -1066,7 +1110,7 @@ fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
         })
         .collect();
     if let Some(counted) = counted {
-        let conditions = Conditions::of(q)?;
+        let conditions = Conditions::of(&q.target())?;
         let fixed = conditions.fixed();
         let counts = counted
             .into_iter()
@@ -1105,7 +1149,7 @@ fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
     {
         return Ok(None);
     }
-    let conditions = Conditions::of(q)?;
+    let conditions = Conditions::of(&q.target())?;
     let fixed = conditions.fixed();
     let plans = extremes
         .into_iter()
@@ -1113,7 +1157,7 @@ fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
             if fixed.contains(&col) {
                 return None;
             }
-            let mut plan = choose_key(q, &conditions, |key, fixed| {
+            let mut plan = choose_key(&q.target(), &conditions, |key, fixed| {
                 key_order(schema, key, fixed, &[(col, max)])
             })?;
             plan.skip_nulls(schema);
@@ -1158,7 +1202,11 @@ fn read_matching(
 
     // The store can skip rows unseen only when every entry of the range is a result row.
     let (skipped_by_store, mut to_skip) = if plan.exact { (offset, 0) } else { (0, offset) };
-    let Some(mut cursor) = IndexCursor::open(store, plan.cursor(q, skipped_by_store))? else {
+    let Some(mut cursor) = IndexCursor::open(
+        store,
+        plan.cursor(q.table(), &q.plan.needed[0], skipped_by_store),
+    )?
+    else {
         return Ok(None);
     };
     let filter = q.stmt.where_clause.as_ref().and_then(|w| {
@@ -1296,7 +1344,9 @@ fn summarize(
         Summary::Counts(counts) => {
             let mut row = Vec::with_capacity(counts.len());
             for (cols, plan) in counts {
-                let Some(mut cursor) = IndexCursor::open(store, plan.cursor(q, 0))? else {
+                let Some(mut cursor) =
+                    IndexCursor::open(store, plan.cursor(q.table(), &q.plan.needed[0], 0))?
+                else {
                     return Ok(None);
                 };
                 q.ctx.check_cancelled()?;
@@ -1327,7 +1377,9 @@ fn summarize(
                 return Ok(Some((Vec::new(), 0)));
             }
             plan.prefix = prefix;
-            let Some(mut cursor) = IndexCursor::open(store, plan.cursor(q, 0))? else {
+            let Some(mut cursor) =
+                IndexCursor::open(store, plan.cursor(q.table(), &q.plan.needed[0], 0))?
+            else {
                 return Ok(None);
             };
             let rows = cursor.next_rows(store, ask, None)?.rows;
@@ -1477,16 +1529,14 @@ struct Described {
 }
 
 impl Described {
-    fn of(q: &Select<'_>, plan: &OrderedPlan) -> Self {
-        let bt = q.table();
+    /// `filtered`: there are conditions on the rows.
+    fn of(bt: &BoundTable, needed: &HashSet<usize>, plan: &OrderedPlan, filtered: bool) -> Self {
         let schema = &bt.schema;
         let bounded = plan.fixed + usize::from(plan.range);
         let used = if bounded > 0 { bounded } else { plan.key.own };
         let primary_holds_all = plan.index.is_none()
             && bt.layout_mode == TableLayoutMode::Clustered
-            && q.plan.needed[0]
-                .iter()
-                .all(|c| schema.pk_cols().contains(c));
+            && needed.iter().all(|c| schema.pk_cols().contains(c));
         Self {
             access_type: if plan.range {
                 "range"
@@ -1504,10 +1554,90 @@ impl Described {
                 .sum(),
             refs: if plan.range { 0 } else { plan.fixed },
             // A range is checked against its rows again, as MySQL reports it.
-            filtered: q.stmt.where_clause.is_some() && (!plan.exact || plan.range),
+            filtered: filtered && (!plan.exact || plan.range),
             covering: plan.covering || primary_holds_all,
         }
     }
+
+    /// The last column of the `EXPLAIN` row.
+    fn extras(&self, plan: &OrderedPlan) -> Vec<&'static str> {
+        let mut extras = Vec::new();
+        if self.filtered {
+            extras.push("Using where");
+        }
+        if plan.reverse {
+            extras.push("Backward index scan");
+        }
+        if self.covering {
+            extras.push("Using index");
+        }
+        extras
+    }
+
+    /// The columns `key`, `key_len` and `ref`.
+    fn key_columns(&self) -> [Value; 3] {
+        [
+            Value::Text(self.key.clone()),
+            Value::Text(self.key_len.to_string()),
+            if self.refs > 0 {
+                Value::Text(vec!["const"; self.refs].join(","))
+            } else {
+                Value::Null
+            },
+        ]
+    }
+
+    fn node(self, alias: &str, plan: &OrderedPlan, rows: f64, skip_scan: bool) -> PlanNode {
+        let index = if self.covering {
+            "Covering index"
+        } else {
+            "Index"
+        };
+        let read = match self.access_type {
+            _ if skip_scan => "skip scan for deduplication",
+            "range" => "range scan",
+            "ref" => "lookup",
+            _ => "scan",
+        };
+        let reverse = if plan.reverse { " (reverse)" } else { "" };
+        let op = format!("{index} {read} on {alias} using {}{reverse}", self.key);
+        PlanNode::new(op, 0.35 + rows * 0.1, rows).with_table_meta(
+            alias.to_owned(),
+            self.access_type,
+            Some(self.key),
+            Some(self.key_len.to_string()),
+        )
+    }
+}
+
+/// How `EXPLAIN` shows the first table of a join that is read in the order of the result: the
+/// columns from `type` to `Extra`.
+pub(super) fn describe_first_table(
+    bt: &BoundTable,
+    needed: &HashSet<usize>,
+    plan: &OrderedPlan,
+    wanted: usize,
+    filtered: bool,
+) -> (&'static str, Value, Value, Value, Value, Vec<&'static str>) {
+    let described = Described::of(bt, needed, plan, filtered);
+    let [key, key_len, refs] = described.key_columns();
+    let rows = Value::BigInt(wanted as i64);
+    let extras = described.extras(plan);
+    (described.access_type, key, key_len, refs, rows, extras)
+}
+
+/// The same for `EXPLAIN FORMAT=TREE`.
+pub(super) fn first_table_node(
+    bt: &BoundTable,
+    needed: &HashSet<usize>,
+    plan: &OrderedPlan,
+    wanted: usize,
+) -> PlanNode {
+    let described = Described::of(bt, needed, plan, false);
+    let extras = described.extras(plan);
+    described
+        .node(&bt.alias, plan, wanted as f64, false)
+        .with_extra(extras.into_iter().map(str::to_owned).collect())
 }
 
 /// How many entries the read is expected to visit.
@@ -1550,39 +1680,27 @@ pub(super) fn explain_row(
         Read::InOrder(plan) => (plan, false),
         Read::SkipScan(plan) => (plan, true),
     };
-    let described = Described::of(q, plan);
-    let mut extras = Vec::new();
-    if described.filtered {
-        extras.push("Using where");
+    let filtered = q.stmt.where_clause.is_some();
+    let mut described = Described::of(q.table(), &q.plan.needed[0], plan, filtered);
+    let mut extras = described.extras(plan);
+    if skip_scan {
+        described.access_type = "range";
+        described.refs = 0;
+        if described.covering {
+            extras.pop();
+            extras.push("Using index for group-by");
+        }
     }
-    if plan.reverse {
-        extras.push("Backward index scan");
-    }
-    if described.covering {
-        extras.push(if skip_scan {
-            "Using index for group-by"
-        } else {
-            "Using index"
-        });
-    }
-    let refs = if skip_scan { 0 } else { described.refs };
+    let [key, key_len, refs] = described.key_columns();
     Ok(Some(vec![
         Value::BigInt(id),
         text(select_type),
         text(&q.table().alias),
-        text(if skip_scan {
-            "range"
-        } else {
-            described.access_type
-        }),
+        text(described.access_type),
         possible_keys.clone(),
-        text(&described.key),
-        text(&described.key_len.to_string()),
-        if refs > 0 {
-            text(&vec!["const"; refs].join(","))
-        } else {
-            Value::Null
-        },
+        key,
+        key_len,
+        refs,
         Value::BigInt(expected_rows(store, q, plan)? as i64),
         if extras.is_empty() {
             Value::Null
@@ -1619,38 +1737,18 @@ pub(super) fn explain_tree(
             })),
         Read::InOrder(plan) | Read::SkipScan(plan) => {
             let skip_scan = matches!(read, Read::SkipScan(_));
-            let described = Described::of(q, plan);
-            let index = if described.covering {
-                "Covering index"
-            } else {
-                "Index"
-            };
-            let mut op = match (skip_scan, described.access_type) {
-                (true, _) => format!("{index} skip scan for deduplication on {alias}"),
-                (false, "range") => format!("{index} range scan on {alias}"),
-                (false, "ref") => format!("{index} lookup on {alias}"),
-                (false, _) => format!("{index} scan on {alias}"),
-            };
-            op.push_str(&format!(" using {}", described.key));
-            if plan.reverse {
-                op.push_str(" (reverse)");
-            }
+            let where_clause = q.stmt.where_clause.as_ref();
+            let mut described =
+                Described::of(q.table(), &q.plan.needed[0], plan, where_clause.is_some());
+            let filtered = described.filtered;
             let rows = expected_rows(store, q, plan)? as f64;
-            let mut node = PlanNode::new(op, 0.35 + rows * 0.1, rows)
-                .with_table_meta(
-                    alias.clone(),
-                    if skip_scan {
-                        "range"
-                    } else {
-                        described.access_type
-                    },
-                    Some(described.key),
-                    Some(described.key_len.to_string()),
-                )
+            if skip_scan {
+                described.access_type = "range";
+            }
+            let mut node = described
+                .node(alias, plan, rows, skip_scan)
                 .with_actual_opt(actual);
-            if described.filtered
-                && let Some(w) = &q.stmt.where_clause
-            {
+            if filtered && let Some(w) = where_clause {
                 let condition = format_expr_brief(w, Some(&q.plan.scope));
                 node = PlanNode::new(format!("Filter: ({condition})"), node.cost, rows)
                     .with_attached_condition(condition)

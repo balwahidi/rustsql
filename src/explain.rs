@@ -165,6 +165,8 @@ pub struct JoinExecTelemetry {
     pub built_on_left: bool,
     pub hash_distinct_keys: usize,
     pub fell_back_to_nested_loop: bool,
+    /// The table was hashed in the end, whether or not that was planned.
+    pub hashed: bool,
 }
 
 /// End-to-end query execution telemetry collected when `EXPLAIN ANALYZE` is
@@ -186,7 +188,6 @@ pub struct QueryExecTelemetry {
     /// The statement was answered by reading an index in order, without scanning the table.
     pub used_index_order: bool,
     pub used_streaming_agg: bool,
-    pub used_streaming_join: bool,
     pub spilled_bytes: u64,
     pub spill_runs: u64,
     pub total_output_rows: u64,
@@ -1228,7 +1229,6 @@ mod tests {
         assert!(tel.limit.is_none());
         assert!(!tel.used_covering_count);
         assert!(!tel.used_streaming_agg);
-        assert!(!tel.used_streaming_join);
         assert_eq!(tel.total_output_rows, 0);
         assert!(tel.total_ms.abs() < 1e-9);
 

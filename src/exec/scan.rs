@@ -8,6 +8,7 @@
 //! the interpreter, so results are the same. Callers get `None` or `false` for the shapes this
 //! module leaves to the normal path.
 
+pub(super) mod batches;
 mod membership;
 
 use std::cell::OnceCell;
@@ -34,6 +35,8 @@ const CANCEL_CHECK_ROWS: u64 = 256;
 /// A row during a scan, encoded or decoded.
 pub(super) struct RowRef<'a> {
     cells: Cells<'a>,
+    /// Where the row stands in the table. Empty for rows of which nobody asks.
+    key: &'a [u8],
     /// The decoded form of an encoded row, made when the interpreter needs it.
     decoded: OnceCell<Vec<Value>>,
 }
@@ -53,8 +56,13 @@ impl<'a> RowRef<'a> {
     pub(super) fn values(row: &'a [Value]) -> Self {
         Self {
             cells: Cells::Values(row),
+            key: &[],
             decoded: OnceCell::new(),
         }
+    }
+
+    fn at(self, key: &'a [u8]) -> Self {
+        Self { key, ..self }
     }
 
     /// The value of a column if it is `NULL` or fits an `i64`.
@@ -147,6 +155,7 @@ impl<'a> RowRef<'a> {
                 columns,
                 needed,
             },
+            key: &[],
             decoded: OnceCell::new(),
         })
     }
@@ -331,89 +340,98 @@ impl Scan<'_> {
             return Ok(false);
         }
 
-        let schema = &self.bt.schema;
-        let columns = &schema.columns;
-        let key_columns = primary_key_columns(schema);
-        let mut starts = Vec::with_capacity(width);
         for range in ranges {
-            let mut merge = changes.as_ref().map(|c| ChangeMerge::new(c, range));
-            let mut stopped = false;
-            match store {
-                QueryStore::Persistent { store, overlay, .. } => {
-                    // A snapshot's changes apply to the committed table.
-                    let overlay = overlay.filter(|_| changes.is_none());
-                    let mut failure = None;
-                    let mut visit_entry = |key: &[u8], bytes: &[u8]| -> Result<bool, SqlError> {
-                        if let Some(merge) = &mut merge {
-                            let step = if in_key_order {
-                                merge.before(key, visit)?
-                            } else {
-                                let row = decode_row_projected(bytes, columns, key_columns, None)?;
-                                merge.unordered(schema, &row.unwrap_or_default())?
-                            };
-                            match step {
-                                Step::Visit => {}
-                                Step::Skip => return Ok(true),
-                                Step::Stop => return Ok(false),
-                            }
-                        }
-                        visit(RowRef::encoded(
-                            bytes,
-                            columns,
-                            self.needed,
-                            width,
-                            &mut starts,
-                        )?)
-                    };
-                    store.visit_encoded_rows(
-                        overlay,
-                        name,
-                        range.start.as_deref(),
-                        range.start_inc,
-                        range.end.as_deref(),
-                        range.end_inc,
-                        &mut |key, bytes| {
-                            let go_on = visit_entry(key, bytes).unwrap_or_else(|err| {
-                                failure = Some(err);
-                                false
-                            });
-                            stopped |= !go_on;
-                            Ok(go_on)
-                        },
-                    )?;
-                    if let Some(err) = failure {
-                        return Err(err);
-                    }
-                }
-                QueryStore::InMemory { tables, .. } => {
-                    let Some(table) = tables.get(name) else {
-                        return Err(SqlError::unknown_table(name, None));
-                    };
-                    if let Some(bounds) = key_bounds(range) {
-                        for (key, row) in table.rows.range::<[u8], _>(bounds) {
-                            let step = match merge.as_mut() {
-                                None => Step::Visit,
-                                Some(merge) if in_key_order => merge.before(key, visit)?,
-                                Some(merge) => merge.unordered(schema, row)?,
-                            };
-                            let go_on = match step {
-                                Step::Visit => visit(RowRef::values(row))?,
-                                Step::Skip => true,
-                                Step::Stop => false,
-                            };
-                            if !go_on {
-                                stopped = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if stopped || !merge.map_or(Ok(true), |m| m.rest(visit))? {
+            if !self.visit_range(store, changes.as_ref(), range, in_key_order, width, visit)? {
                 break;
             }
         }
         Ok(true)
+    }
+
+    /// Passes the rows of one range of the table to `visit`. Returns `false` once that has.
+    fn visit_range(
+        &self,
+        store: &mut QueryStore<'_>,
+        changes: Option<&Changes<'_>>,
+        range: &KeyRange,
+        in_key_order: bool,
+        width: usize,
+        visit: &mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
+    ) -> Result<bool, SqlError> {
+        let name = &self.bt.table_name;
+        let schema = &self.bt.schema;
+        let columns = &schema.columns;
+        let key_columns = primary_key_columns(schema);
+        let mut starts = Vec::with_capacity(width);
+        let mut merge = changes.map(|c| ChangeMerge::new(c, range));
+        let mut stopped = false;
+        match store {
+            QueryStore::Persistent { store, overlay, .. } => {
+                // A snapshot's changes apply to the committed table.
+                let overlay = overlay.filter(|_| changes.is_none());
+                let mut failure = None;
+                let mut visit_entry = |key: &[u8], bytes: &[u8]| -> Result<bool, SqlError> {
+                    if let Some(merge) = &mut merge {
+                        let step = if in_key_order {
+                            merge.before(key, visit)?
+                        } else {
+                            let row = decode_row_projected(bytes, columns, key_columns, None)?;
+                            merge.unordered(schema, &row.unwrap_or_default())?
+                        };
+                        match step {
+                            Step::Visit => {}
+                            Step::Skip => return Ok(true),
+                            Step::Stop => return Ok(false),
+                        }
+                    }
+                    let row = RowRef::encoded(bytes, columns, self.needed, width, &mut starts)?;
+                    visit(row.at(key))
+                };
+                store.visit_encoded_rows(
+                    overlay,
+                    name,
+                    range.start.as_deref(),
+                    range.start_inc,
+                    range.end.as_deref(),
+                    range.end_inc,
+                    &mut |key, bytes| {
+                        let go_on = visit_entry(key, bytes).unwrap_or_else(|err| {
+                            failure = Some(err);
+                            false
+                        });
+                        stopped |= !go_on;
+                        Ok(go_on)
+                    },
+                )?;
+                if let Some(err) = failure {
+                    return Err(err);
+                }
+            }
+            QueryStore::InMemory { tables, .. } => {
+                let Some(table) = tables.get(name) else {
+                    return Err(SqlError::unknown_table(name, None));
+                };
+                if let Some(bounds) = key_bounds(range) {
+                    for (key, row) in table.rows.range::<[u8], _>(bounds) {
+                        let step = match merge.as_mut() {
+                            None => Step::Visit,
+                            Some(merge) if in_key_order => merge.before(key, visit)?,
+                            Some(merge) => merge.unordered(schema, row)?,
+                        };
+                        let go_on = match step {
+                            Step::Visit => visit(RowRef::values(row).at(key))?,
+                            Step::Skip => true,
+                            Step::Stop => false,
+                        };
+                        if !go_on {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(!stopped && merge.map_or(Ok(true), |m| m.rest(visit))?)
     }
 
     /// The index that has every needed column, if it is read instead of the table, and the ranges of
@@ -738,7 +756,7 @@ impl<'c, 'a> ChangeMerge<'c, 'a> {
         };
         while let Some((changed_key, row)) = changes.next_if(|(k, _)| k.as_slice() <= key) {
             if let Some(row) = row
-                && !visit(RowRef::values(row))?
+                && !visit(RowRef::values(row).at(changed_key))?
             {
                 return Ok(Step::Stop);
             }
@@ -754,13 +772,10 @@ impl<'c, 'a> ChangeMerge<'c, 'a> {
         self,
         visit: &mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
     ) -> Result<bool, SqlError> {
-        for row in self
-            .rest
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, row)| row.as_ref())
-        {
-            if !visit(RowRef::values(row))? {
+        for (key, row) in self.rest.into_iter().flatten() {
+            if let Some(row) = row
+                && !visit(RowRef::values(row).at(key))?
+            {
                 return Ok(false);
             }
         }
@@ -2551,32 +2566,6 @@ pub(super) fn scan_base_table<'e>(
         read: found.read,
         kept: found.passed,
     }))
-}
-
-/// Reads a table and keeps the rows that meet all `terms`, in the scope of that table alone.
-/// Returns `None` if the normal path has to do it.
-pub(super) fn read_table(
-    store: &mut QueryStore<'_>,
-    scan: &Scan<'_>,
-    terms: &[&Expr<'_>],
-    env: Env<'_>,
-) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
-    let compiler = Compiler::new(env);
-    let Some(filter) = compiler.filter(None, terms) else {
-        return Ok(None);
-    };
-    let found_keys = match scan.method {
-        AccessMethod::FullScan | AccessMethod::CoveringPkScan => {
-            scan.only_found_keys(store, &filter)?
-        }
-        _ => None,
-    };
-    let scan = &Scan {
-        method: found_keys.as_ref().unwrap_or(scan.method),
-        ..*scan
-    };
-    let found = scan.filtered(store, &compiler, &filter, None, None)?;
-    Ok(found.map(|found| found.rows))
 }
 
 /// Groups rows that have been read already. Returns `None` if the normal path has to do it.

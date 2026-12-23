@@ -1136,12 +1136,9 @@ fn audit_r1_plan_cache_prepare_db_and_reorder_barriers_and_explain() {
         "expected Join reorder extra: {:?}",
         ex_trad[0]
     );
-    assert!(
-        val_to_string(&ex_trad[1][9]).contains("hash join")
-            || val_to_string(&ex_trad[1][9]).contains("reordered"),
-        "expected join method extra: {:?}",
-        ex_trad[1]
-    );
+    // The few rows of small_t are looked up in big_t.
+    assert_eq!(ex_trad[1][3], Value::Text("eq_ref".to_owned()));
+    assert_eq!(ex_trad[1][5], Value::Text("PRIMARY".to_owned()));
 
     let (_, ex_tree) = query_rows(&mut s, &format!("EXPLAIN FORMAT=TREE {base_join}"));
     let tree_txt = val_to_string(&ex_tree[0][0]);

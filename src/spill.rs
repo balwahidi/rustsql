@@ -1551,7 +1551,7 @@ impl<'a> GracePartitions<'a> {
     /// Partitions `build_rows`. Rows without a key go to `no_key`.
     pub fn new(
         arena: &'a SpillArena,
-        build_rows: Vec<Vec<Value>>,
+        build_rows: impl IntoIterator<Item = Vec<Value>>,
         depth: usize,
         build_key: &dyn Fn(&[Value]) -> Option<HashJoinKey>,
         no_key: &mut dyn FnMut(Vec<Value>) -> Result<(), SqlError>,

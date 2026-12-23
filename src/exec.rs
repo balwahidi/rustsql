@@ -1,4 +1,5 @@
 mod correlated;
+mod first_rows;
 mod functions;
 mod operators;
 mod ordered;
@@ -74,8 +75,8 @@ use crate::storage::mvcc::{
 };
 use crate::storage::tx::TxOverlay;
 use crate::storage::{
-    PersistentStore, PkRowChunk, ResolvedPkLookup, ResolvedSecLookup, TableLayoutMode,
-    WireTextRowBatch, build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
+    PersistentStore, ResolvedPkLookup, ResolvedSecLookup, TableLayoutMode, WireTextRowBatch,
+    build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, F32_TEXT_WIDTH, F64_COLUMN_TEXT_WIDTH, F64_TEXT_WIDTH,
@@ -763,41 +764,6 @@ impl<'a> QueryStore<'a> {
         };
         store
             .secondary_prefix_exists_by_root(*overlay, roots, prefix)
-            .map_err(SqlError::from)
-    }
-
-    fn can_fast_chunk_pk(&self, name: &str) -> Result<bool, SqlError> {
-        if !matches!(self, Self::Persistent { .. }) {
-            return Ok(false);
-        }
-        if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
-            && (has_local || has_hist)
-        {
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    fn pk_chunk_projected(
-        &mut self,
-        name: &str,
-        after_raw_pk: Option<&[u8]>,
-        needed_mask: Option<u64>,
-        filter: Option<RowColFilter>,
-        chunk_limit: usize,
-    ) -> Result<PkRowChunk, SqlError> {
-        let Self::Persistent { store, overlay, .. } = self else {
-            unreachable!("pk_chunk_projected is only called when can_fast_chunk_pk is true");
-        };
-        store
-            .scan_pk_chunk_projected_in_tx(
-                *overlay,
-                name,
-                after_raw_pk,
-                needed_mask,
-                filter,
-                chunk_limit,
-            )
             .map_err(SqlError::from)
     }
 
@@ -18227,6 +18193,8 @@ struct JoinStepPlan<'a> {
     join_type: JoinType,
     on_chain_start: usize,
     method: JoinAccessMethod<'a>,
+    /// The hash join for the same condition when `method` looks rows up, for many rows.
+    hash: Option<JoinAccessMethod<'a>>,
     possible_keys: Vec<String>,
 }
 
@@ -18241,6 +18209,8 @@ struct QueryPlan<'a> {
     has_distinct: bool,
     /// Execution permutation of `0..scope.tables.len()` (identity unless pure INNER join reordered).
     exec_order: Vec<usize>,
+    /// Set if the first table of `exec_order` is read in the order of the result.
+    first_rows: Option<first_rows::FirstRows>,
 }
 
 const CBO_MIN_TABLE_ROWS: u64 = 64;
@@ -19645,6 +19615,11 @@ pub fn plan_dml_row_ranges(
     let bt = &scope.tables[0];
     // Reading the whole table reports an error in the clause for the right row, if at all.
     let plan = plan_base_table(bt, Some(where_expr), &scope, &every_col, ctx, params).ok()?;
+    access_ranges(plan.method)
+}
+
+/// The keys that an access method reads, or `None` if that is every one.
+fn access_ranges(method: AccessMethod) -> Option<RowRanges> {
     let prefix_range = |prefix: Vec<u8>| {
         let end = next_prefix_key(&prefix);
         vec![KeyRange {
@@ -19654,7 +19629,7 @@ pub fn plan_dml_row_ranges(
             end_inc: false,
         }]
     };
-    let (idx_pos, ranges) = match plan.method {
+    let (idx_pos, ranges) = match method {
         AccessMethod::Impossible => (None, Vec::new()),
         AccessMethod::PrimaryConst { raw_pk, .. } => (
             None,
@@ -20390,6 +20365,7 @@ fn plan_join_step<'a>(
             join_type,
             on_chain_start,
             method: JoinAccessMethod::NestedLoopScan,
+            hash: None,
             possible_keys: Vec::new(),
         });
     }
@@ -20780,17 +20756,15 @@ fn plan_join_step<'a>(
         }
     }
 
-    let method = if let Some((_, _, m)) = best {
-        m
-    } else if !hash_keys.is_empty() {
-        let exact_on = on_terms_count == on_keys_matched_count;
-        JoinAccessMethod::HashJoin {
-            keys: hash_keys,
-            exact_on,
-            from_where_terms,
-        }
-    } else {
-        JoinAccessMethod::NestedLoopScan
+    let hash = (!hash_keys.is_empty()).then_some(JoinAccessMethod::HashJoin {
+        keys: hash_keys,
+        exact_on: on_terms_count == on_keys_matched_count,
+        from_where_terms,
+    });
+    let (method, hash) = match (best, hash) {
+        (Some((_, _, lookup)), hash) => (lookup, hash),
+        (None, Some(hash)) => (hash, None),
+        (None, None) => (JoinAccessMethod::NestedLoopScan, None),
     };
 
     Ok(JoinStepPlan {
@@ -20798,6 +20772,7 @@ fn plan_join_step<'a>(
         join_type,
         on_chain_start,
         method,
+        hash,
         possible_keys,
     })
 }
@@ -24618,6 +24593,7 @@ fn build_plan<'a>(
         has_order_by: !stmt.order_by.is_empty(),
         has_distinct: stmt.distinct,
         exec_order,
+        first_rows: None,
     })
 }
 
@@ -27452,7 +27428,7 @@ fn execute_select_once(
     )?;
     let bound = bind_select_refs(stmt, &expanded, Some(&scope))?;
     let stmt = bound.as_ref().unwrap_or(stmt);
-    let plan = build_plan(
+    let mut plan = build_plan(
         scope,
         stmt,
         &expanded,
@@ -27463,6 +27439,9 @@ fn execute_select_once(
         params,
         depth,
     )?;
+    if outer_ctx.is_none() && !exists_early_stop {
+        first_rows::plan_first_rows(store, stmt, &expanded, &mut plan, ctx, params)?;
+    }
     let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
     let derived_collations: Vec<DerivedCollation> =
@@ -27667,9 +27646,13 @@ fn execute_select_once(
     }
     let post_join_terms: Vec<&Expr<'_>> = post_join_terms_indexed.iter().map(|&(_, e)| e).collect();
 
+    // The join reads its first table itself, a batch of rows at a time, unless conditions on that
+    // table have subqueries or variables are assigned along the way.
+    let join_reads_base = !stmt.joins.is_empty() && !has_join_or_where_user_var_assign;
+
     // Push a single `col IS NULL` / `col IS NOT NULL` base filter directly into raw-byte row scan
     // (skip when WHERE/ON assigns user variables so predicate evaluation order stays strictly left-to-right).
-    let pushed_base_filter = if has_join_or_where_user_var_assign {
+    let pushed_base_filter = if has_join_or_where_user_var_assign || join_reads_base {
         None
     } else {
         extract_raw_col_filter(&mut base_only_terms, &plan.scope)
@@ -27733,17 +27716,7 @@ fn execute_select_once(
             &aliases,
             true,
         );
-    let join_early_limit: Option<usize> = if join_preserves_order
-        && !query_has_user_var_assign
-        && is_identity_order(&plan.exec_order)
-    {
-        resolved_limit.map(|l| l.offset.saturating_add(l.count))
-    } else {
-        None
-    };
-
-    // For a single-table exact/tie-group query OR a LEFT JOIN with PrimaryEqRef where all base
-    // WHERE terms were pushed into the scan filter, push LIMIT into the base B+ tree scan!
+    // For a single-table exact/tie-group query, push LIMIT into the base B+ tree scan.
     let mut base_pushdown_limit = if query_has_user_var_assign || has_lateral_join {
         None
     } else {
@@ -27751,16 +27724,7 @@ fn execute_select_once(
             BaseScanOrderMode::ExactOrder | BaseScanOrderMode::PrefixTieGroup => {
                 resolved_limit.map(|l| l.offset.saturating_add(l.count))
             }
-            BaseScanOrderMode::None => {
-                if join_early_limit.is_some()
-                    && base_only_terms.is_empty()
-                    && plan.joins[0].join_type == JoinType::Left
-                {
-                    join_early_limit
-                } else {
-                    None
-                }
-            }
+            BaseScanOrderMode::None => None,
         }
     };
     if let Some(target) = exists_stop_limit
@@ -27784,61 +27748,6 @@ fn execute_select_once(
         needed_cols_to_mask(&needed_post_filter, base_bt.schema.columns.len())
     } else {
         needed_cols_to_mask(&plan.needed[0], base_bt.schema.columns.len())
-    };
-
-    // Detect single-join streaming chunked execution with LIMIT (covers anti-joins like
-    // `wide_items LEFT JOIN orders ON o.item_id = w.id WHERE o.id IS NULL ORDER BY w.id LIMIT 50`
-    // and filtered indexed joins without scanning the entire outer table upfront!).
-    let single_join_anti_term: Option<usize> =
-        if stmt.joins.len() == 1 && plan.joins[0].join_type == JoinType::Left {
-            detect_anti_join_term(&post_join_terms, 1, &plan.scope.tables[1], &plan.scope)
-        } else {
-            None
-        };
-    let single_join_at_most_one = stmt.joins.len() == 1
-        && (single_join_anti_term.is_some()
-            || matches!(
-                plan.joins[0].method,
-                JoinAccessMethod::PrimaryEqRef { .. }
-                    | JoinAccessMethod::SecondaryRef {
-                        is_eq_ref: true,
-                        ..
-                    }
-            ));
-    let streaming_join_limit: Option<usize> = if stmt.joins.len() == 1
-        && outer_ctx.is_none()
-        && !has_lateral_join
-        && is_identity_order(&plan.exec_order)
-        && !single_join_has_subq
-        && !query_has_user_var_assign
-        && base_bt.is_user_table()
-        && plan.scope.tables[1].is_user_table()
-        && base_pushdown_limit.is_none()
-        && !plan.has_group_or_agg
-        && !plan.has_window
-        && !stmt.distinct
-        && stmt.having.is_none()
-        && base_bt.schema.pk_index.is_some()
-        && matches!(
-            plan.base.method,
-            AccessMethod::FullScan | AccessMethod::CoveringPkScan
-        )
-        && matches!(
-            plan.joins[0].method,
-            JoinAccessMethod::PrimaryEqRef { .. } | JoinAccessMethod::SecondaryRef { .. }
-        )
-        && order_by_matches_base_col(
-            &stmt.order_by,
-            base_bt.schema.pk_index,
-            &plan.scope,
-            &aliases,
-            single_join_at_most_one,
-        )
-        && store.can_fast_chunk_pk(&base_bt.table_name)?
-    {
-        resolved_limit.map(|l| l.offset.saturating_add(l.count))
-    } else {
-        None
     };
 
     // Only defer projection when every SELECT item is side-effect-free and infallible
@@ -27928,7 +27837,6 @@ fn execute_select_once(
         _ => None,
     };
 
-    let mut streaming_join_ordered = false;
     let row_env = scan::Env {
         scope: &plan.scope,
         outer: outer_ctx,
@@ -27942,256 +27850,66 @@ fn execute_select_once(
     let mut _joined_memory: Option<Charge> = None;
     let mut combined_rows: Vec<Vec<Value>> = Vec::new();
 
-    if let Some(target_limit) = streaming_join_limit {
-        let t_sj = collect_timing.then(Instant::now);
-        combined_rows = execute_streaming_single_join(
-            store,
-            stmt,
-            &expanded,
-            &plan,
-            base_needed_mask,
-            pushed_base_filter,
-            &base_only_terms,
-            &post_join_terms,
-            single_join_anti_term,
-            target_limit,
-            ctx,
-            params,
-        )?;
-        if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_sj) {
-            let elapsed = start.elapsed();
-            let nrows = combined_rows.len() as u64;
-            tel.used_streaming_join = true;
-            tel.base_scan = OpTiming::from_elapsed(elapsed, nrows, 1);
-            if !base_only_terms.is_empty() {
-                tel.base_filter = Some(OpTiming::from_elapsed(Duration::ZERO, nrows, 1));
-            }
-            tel.joins.push(JoinExecTelemetry {
-                join_idx: 0,
-                build_timing: None,
-                probe_timing: OpTiming::from_elapsed(elapsed, nrows, 1),
-                inner_scan_timing: OpTiming::from_elapsed(elapsed, nrows, nrows.max(1)),
-                built_on_left: false,
-                hash_distinct_keys: 0,
-                fell_back_to_nested_loop: false,
-            });
-            if !post_join_terms.is_empty() {
-                tel.post_filter = Some(OpTiming::from_elapsed(Duration::ZERO, nrows, 1));
-            }
-        }
-        streaming_join_ordered = true;
-    } else {
-        // A reordered join reads its driving table in the pipeline.
-        let reordered = !stmt.joins.is_empty() && !is_identity_order(&plan.exec_order);
-        if !reordered {
-            // 1. Scan base table using chosen access method, projection mask, pushed filter, and limit!
-            let t_base = collect_timing.then(Instant::now);
-            let one_pass = if base_pushdown_limit.is_none() && !query_has_user_var_assign {
-                let foldable = plan.has_group_or_agg
-                    && !plan.has_window
-                    && stmt.joins.is_empty()
-                    && exists_target_rows.is_none();
-                scan::scan_base_table(
-                    &mut SubqueryExecCtx {
-                        store,
-                        outer: outer_ctx,
-                        ctes: active_ctes,
-                        depth,
-                        cache: &mut subq_cache,
-                        uncorrelated: &uncorrelated,
-                    },
-                    stmt,
-                    foldable.then_some(expanded.as_slice()),
-                    &scan::Scan {
-                        bt: base_bt,
-                        method: &plan.base.method,
-                        needed: base_needed_mask,
-                    },
-                    pushed_base_filter,
-                    &base_only_terms,
-                    exists_stop_limit.filter(|_| stmt.joins.is_empty()),
-                    first_rows,
-                    text_output.filter(|_| {
-                        stmt.joins.is_empty()
-                            && resolved_limit.is_none()
-                            && (stmt.order_by.is_empty()
-                                || base_order_mode == BaseScanOrderMode::ExactOrder)
-                    }),
-                    row_env,
-                )?
-            } else {
-                None
-            };
-            // Terms that are still to be evaluated row by row.
-            let mut row_terms = base_only_terms.clone();
-            if let Some(scanned) = one_pass {
-                if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
-                    tel.base_scan = OpTiming::from_elapsed(start.elapsed(), scanned.read, 1);
-                    if !base_only_terms.is_empty() {
-                        tel.base_filter =
-                            Some(OpTiming::from_elapsed(Duration::ZERO, scanned.kept, 1));
-                    }
-                }
-                row_terms = scanned.unchecked;
-                only_first_rows = scanned.only_first;
-                combined_rows = match scanned.rows {
-                    scan::ScannedRows::Rows(rows) => rows,
-                    scan::ScannedRows::Groups(groups) => {
-                        folded = Some(groups);
-                        Vec::new()
-                    }
-                    scan::ScannedRows::Text => {
-                        return Ok(QueryRows {
-                            columns,
-                            untyped_nulls,
-                            derived_collations,
-                            rows: Vec::new(),
-                        });
-                    }
-                };
-            } else {
-                combined_rows = execute_base_access(
+    // A reordered join reads its driving table in the pipeline.
+    let reordered = !stmt.joins.is_empty() && !is_identity_order(&plan.exec_order);
+    let join_reads_base = reordered || join_reads_base && !query_has_user_var_assign;
+    if !join_reads_base {
+        // 1. Scan base table using chosen access method, projection mask, pushed filter, and limit!
+        let t_base = collect_timing.then(Instant::now);
+        let one_pass = if base_pushdown_limit.is_none() && !query_has_user_var_assign {
+            let foldable = plan.has_group_or_agg
+                && !plan.has_window
+                && stmt.joins.is_empty()
+                && exists_target_rows.is_none();
+            scan::scan_base_table(
+                &mut SubqueryExecCtx {
                     store,
-                    base_bt,
-                    &plan.base.method,
-                    base_needed_mask,
-                    pushed_base_filter,
-                    base_pushdown_limit,
-                    base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
-                )?;
-                if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
-                    tel.base_scan =
-                        OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
-                }
-            }
-
-            if !row_terms.is_empty() {
-                let t_bf = collect_timing.then(Instant::now);
-                let mut filtered = Vec::with_capacity(combined_rows.len());
-                for (row_idx, row) in combined_rows.into_iter().enumerate() {
-                    // Stage 7:
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let mut keep = true;
-                    for term in &row_terms {
-                        let mut sq = SubqueryExecCtx {
-                            store,
-                            outer: outer_ctx,
-                            ctes: active_ctes,
-                            depth,
-                            cache: &mut subq_cache,
-                            uncorrelated: &uncorrelated,
-                        };
-                        if !eval_bool_with_upsert(
-                            term,
-                            Some(&plan.scope),
-                            EvalSource::Row(&row),
-                            None,
-                            ctx,
-                            params,
-                            "where clause",
-                            None,
-                            Some(&mut sq),
-                        )?
-                        .is_true()
-                        {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if keep {
-                        filtered.push(row);
-                        if let Some(target) = exists_stop_limit
-                            && stmt.joins.is_empty()
-                            && filtered.len() >= target
-                        {
-                            break;
-                        }
-                    }
-                }
-                combined_rows = filtered;
-                if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_bf) {
-                    tel.base_filter = Some(OpTiming::from_elapsed(
-                        start.elapsed(),
-                        combined_rows.len() as u64,
-                        1,
-                    ));
-                }
-            }
-        }
-
-        // 2. Join. Rows flow from one table to the next; only the sink keeps any.
-        if !stmt.joins.is_empty() {
-            let query = JoinQuery {
+                    outer: outer_ctx,
+                    ctes: active_ctes,
+                    depth,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                },
                 stmt,
-                expanded: &expanded,
-                plan: &plan,
-                inner_only_terms: &inner_only_terms,
-                post_terms: &post_join_terms_indexed,
-                preserve_order: query_has_user_var_assign,
-                collect_timing,
-            };
-            let source = (!reordered).then(|| std::mem::take(&mut combined_rows));
-            let mut env = JoinEnv {
-                store,
-                outer_ctx,
-                active_ctes,
-                depth,
-                subq_cache: &mut subq_cache,
-                uncorrelated: &uncorrelated,
-                ctx,
-                params,
-                scope: &plan.scope,
-                ticks: 0,
-            };
-            let row_by_row =
-                !plan.has_window && exists_target_rows.is_none() && !query_has_user_var_assign;
-            let in_order = stmt.order_by.is_empty() || join_preserves_order;
-            let group_plan =
-                if row_by_row && plan.has_group_or_agg && *joined_rows == JoinedRows::MayGroup {
-                    scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
-                } else {
-                    None
-                };
-            let project = if row_by_row && !plan.has_group_or_agg {
-                // Nothing can fail in a row that is not among the first ones, so it need not be
-                // projected.
-                let order_columns = (defer_projection && order_by_safe_to_skip)
-                    .then(|| order_cols.iter().copied().collect())
-                    .flatten();
-                ProjectSink::new(
-                    stmt,
-                    &expanded,
-                    &aliases,
-                    &columns,
-                    if in_order && !stmt.distinct {
-                        Vec::new()
-                    } else {
-                        order_terms.clone()
-                    },
-                    resolved_limit.map(|l| (l.offset, l.count)),
-                    order_columns.filter(|_| stmt.having.is_none()),
-                    ctx,
-                )
-            } else {
-                None
-            };
-
-            // The operators above a join run while it does, so their times include it.
-            t_top = collect_timing.then(Instant::now);
-            if let Some(group_plan) = &group_plan {
-                let mut sink = GroupSink::new(group_plan, stmt, &expanded, row_env);
-                run_join(
-                    &mut env,
-                    &query,
-                    source,
-                    &mut sink,
-                    telemetry.as_deref_mut(),
-                )?;
-                folded = sink.finish()?;
-                if folded.is_none() {
-                    *joined_rows = JoinedRows::CannotGroup;
+                foldable.then_some(expanded.as_slice()),
+                &scan::Scan {
+                    bt: base_bt,
+                    method: &plan.base.method,
+                    needed: base_needed_mask,
+                },
+                pushed_base_filter,
+                &base_only_terms,
+                exists_stop_limit.filter(|_| stmt.joins.is_empty()),
+                first_rows,
+                text_output.filter(|_| {
+                    stmt.joins.is_empty()
+                        && resolved_limit.is_none()
+                        && (stmt.order_by.is_empty()
+                            || base_order_mode == BaseScanOrderMode::ExactOrder)
+                }),
+                row_env,
+            )?
+        } else {
+            None
+        };
+        // Terms that are still to be evaluated row by row.
+        let mut row_terms = base_only_terms.clone();
+        if let Some(scanned) = one_pass {
+            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
+                tel.base_scan = OpTiming::from_elapsed(start.elapsed(), scanned.read, 1);
+                if !base_only_terms.is_empty() {
+                    tel.base_filter = Some(OpTiming::from_elapsed(Duration::ZERO, scanned.kept, 1));
+                }
+            }
+            row_terms = scanned.unchecked;
+            only_first_rows = scanned.only_first;
+            combined_rows = match scanned.rows {
+                scan::ScannedRows::Rows(rows) => rows,
+                scan::ScannedRows::Groups(groups) => {
+                    folded = Some(groups);
+                    Vec::new()
+                }
+                scan::ScannedRows::Text => {
                     return Ok(QueryRows {
                         columns,
                         untyped_nulls,
@@ -28199,63 +27917,225 @@ fn execute_select_once(
                         rows: Vec::new(),
                     });
                 }
-            } else if let Some(output) = text_output.filter(|_| row_by_row && in_order) {
-                let limit = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
-                output.write(|batch| {
-                    let mut sink = TextSink::new(output, batch, limit, ctx);
-                    run_join(&mut env, &query, source, &mut sink, None)?;
-                    Ok(true)
-                })?;
+            };
+        } else {
+            combined_rows = execute_base_access(
+                store,
+                base_bt,
+                &plan.base.method,
+                base_needed_mask,
+                pushed_base_filter,
+                base_pushdown_limit,
+                base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
+            )?;
+            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
+                tel.base_scan =
+                    OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
+            }
+        }
+
+        if !row_terms.is_empty() {
+            let t_bf = collect_timing.then(Instant::now);
+            let mut filtered = Vec::with_capacity(combined_rows.len());
+            for (row_idx, row) in combined_rows.into_iter().enumerate() {
+                // Stage 7:
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let mut keep = true;
+                for term in &row_terms {
+                    let mut sq = SubqueryExecCtx {
+                        store,
+                        outer: outer_ctx,
+                        ctes: active_ctes,
+                        depth,
+                        cache: &mut subq_cache,
+                        uncorrelated: &uncorrelated,
+                    };
+                    if !eval_bool_with_upsert(
+                        term,
+                        Some(&plan.scope),
+                        EvalSource::Row(&row),
+                        None,
+                        ctx,
+                        params,
+                        "where clause",
+                        None,
+                        Some(&mut sq),
+                    )?
+                    .is_true()
+                    {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    filtered.push(row);
+                    if let Some(target) = exists_stop_limit
+                        && stmt.joins.is_empty()
+                        && filtered.len() >= target
+                    {
+                        break;
+                    }
+                }
+            }
+            combined_rows = filtered;
+            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_bf) {
+                tel.base_filter = Some(OpTiming::from_elapsed(
+                    start.elapsed(),
+                    combined_rows.len() as u64,
+                    1,
+                ));
+            }
+        }
+    }
+
+    // 2. Join. Rows flow from one table to the next; only the sink keeps any.
+    if !stmt.joins.is_empty() {
+        let row_by_row =
+            !plan.has_window && exists_target_rows.is_none() && !query_has_user_var_assign;
+        let in_index_order = match &plan.first_rows {
+            Some(first_rows) if row_by_row => first_rows.open(store, &plan)?,
+            _ => None,
+        };
+        let in_order = stmt.order_by.is_empty() || join_preserves_order || in_index_order.is_some();
+        let query = JoinQuery {
+            stmt,
+            expanded: &expanded,
+            plan: &plan,
+            inner_only_terms: &inner_only_terms,
+            post_terms: &post_join_terms_indexed,
+            preserve_order: query_has_user_var_assign,
+            keep_order: join_preserves_order,
+            first_rows: exists_stop_limit.is_some()
+                || in_order && row_by_row && first_rows::may_stop_early(stmt, &plan),
+            base_terms: &base_only_terms,
+            collect_timing,
+        };
+        let source = match in_index_order {
+            Some(cursor) => join_pipeline::Source::Index(cursor),
+            None if join_reads_base => join_pipeline::Source::Table,
+            None => join_pipeline::Source::Rows(std::mem::take(&mut combined_rows)),
+        };
+        let mut env = JoinEnv {
+            store,
+            outer_ctx,
+            active_ctes,
+            depth,
+            subq_cache: &mut subq_cache,
+            uncorrelated: &uncorrelated,
+            ctx,
+            params,
+            scope: &plan.scope,
+            ticks: 0,
+        };
+        let group_plan =
+            if row_by_row && plan.has_group_or_agg && *joined_rows == JoinedRows::MayGroup {
+                scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
+            } else {
+                None
+            };
+        let project = if row_by_row && !plan.has_group_or_agg {
+            // Nothing can fail in a row that is not among the first ones, so it need not be
+            // projected.
+            let order_columns = (defer_projection && order_by_safe_to_skip)
+                .then(|| order_cols.iter().copied().collect())
+                .flatten();
+            ProjectSink::new(
+                stmt,
+                &expanded,
+                &aliases,
+                &columns,
+                if in_order && !stmt.distinct {
+                    Vec::new()
+                } else {
+                    order_terms.clone()
+                },
+                resolved_limit.map(|l| (l.offset, l.count)),
+                order_columns.filter(|_| stmt.having.is_none()),
+                ctx,
+            )
+        } else {
+            None
+        };
+
+        // The operators above a join run while it does, so their times include it.
+        t_top = collect_timing.then(Instant::now);
+        if let Some(group_plan) = &group_plan {
+            let mut sink = GroupSink::new(group_plan, stmt, &expanded, row_env);
+            run_join(
+                &mut env,
+                &query,
+                source,
+                &mut sink,
+                telemetry.as_deref_mut(),
+            )?;
+            folded = sink.finish()?;
+            if folded.is_none() {
+                *joined_rows = JoinedRows::CannotGroup;
                 return Ok(QueryRows {
                     columns,
                     untyped_nulls,
                     derived_collations,
                     rows: Vec::new(),
                 });
-            } else if let Some(mut sink) = project {
-                run_join(
-                    &mut env,
-                    &query,
-                    source,
-                    &mut sink,
-                    telemetry.as_deref_mut(),
-                )?;
-                let done = sink.finish(ctx)?;
-                if let Some(tel) = telemetry {
-                    let rows = done.rows.len() as u64;
-                    let timing = || t_top.map(|s| OpTiming::from_elapsed(s.elapsed(), rows, 1));
-                    if done.sorted {
-                        tel.sort = timing();
-                        tel.used_top_k_sort = done.used_top_k;
-                    }
-                    if done.distinct {
-                        tel.distinct = timing();
-                    }
-                    if resolved_limit.is_some() {
-                        tel.limit = timing();
-                    }
-                    tel.total_output_rows = rows;
-                    tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
-                }
-                return Ok(QueryRows {
-                    columns,
-                    untyped_nulls,
-                    derived_collations,
-                    rows: done.rows,
-                });
-            } else {
-                let mut sink = CollectSink::new(exists_stop_limit, ctx);
-                run_join(
-                    &mut env,
-                    &query,
-                    source,
-                    &mut sink,
-                    telemetry.as_deref_mut(),
-                )?;
-                let (rows, memory) = sink.finish();
-                combined_rows = rows;
-                _joined_memory = Some(memory);
             }
+        } else if let Some(output) = text_output.filter(|_| row_by_row && in_order) {
+            let limit = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
+            output.write(|batch| {
+                let mut sink = TextSink::new(output, batch, limit, ctx);
+                run_join(&mut env, &query, source, &mut sink, None)?;
+                Ok(true)
+            })?;
+            return Ok(QueryRows {
+                columns,
+                untyped_nulls,
+                derived_collations,
+                rows: Vec::new(),
+            });
+        } else if let Some(mut sink) = project {
+            run_join(
+                &mut env,
+                &query,
+                source,
+                &mut sink,
+                telemetry.as_deref_mut(),
+            )?;
+            let done = sink.finish(ctx)?;
+            if let Some(tel) = telemetry {
+                let rows = done.rows.len() as u64;
+                let timing = || t_top.map(|s| OpTiming::from_elapsed(s.elapsed(), rows, 1));
+                if done.sorted {
+                    tel.sort = timing();
+                    tel.used_top_k_sort = done.used_top_k;
+                }
+                if done.distinct {
+                    tel.distinct = timing();
+                }
+                if resolved_limit.is_some() {
+                    tel.limit = timing();
+                }
+                tel.total_output_rows = rows;
+                tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
+            }
+            return Ok(QueryRows {
+                columns,
+                untyped_nulls,
+                derived_collations,
+                rows: done.rows,
+            });
+        } else {
+            let mut sink = CollectSink::new(exists_stop_limit, ctx);
+            run_join(
+                &mut env,
+                &query,
+                source,
+                &mut sink,
+                telemetry.as_deref_mut(),
+            )?;
+            let (rows, memory) = sink.finish();
+            combined_rows = rows;
+            _joined_memory = Some(memory);
         }
     }
 
@@ -28302,8 +28182,7 @@ fn execute_select_once(
     let already_ordered = (base_order_mode == BaseScanOrderMode::ExactOrder
         && !plan.has_group_or_agg
         && !plan.has_window)
-        || join_preserves_order
-        || streaming_join_ordered;
+        || join_preserves_order;
 
     let tmp_limit = ctx
         .config
@@ -32389,476 +32268,6 @@ fn detect_anti_join_term(
     None
 }
 
-/// Streams a single PK-ordered `JOIN` (especially `LEFT JOIN ... WHERE inner.pk IS NULL LIMIT K`)
-/// in small PK chunks so `LIMIT` queries stop as soon as `target_limit` surviving rows are found
-/// without scanning the entire outer table upfront!
-#[allow(clippy::too_many_arguments)]
-fn execute_streaming_single_join(
-    store: &mut QueryStore<'_>,
-    stmt: &SelectStmt<'_>,
-    expanded: &[ExpandedSelectItem<'_>],
-    plan: &QueryPlan<'_>,
-    base_needed_mask: Option<u64>,
-    pushed_base_filter: Option<RowColFilter>,
-    base_only_terms: &[&Expr<'_>],
-    post_join_terms: &[&Expr<'_>],
-    anti_join_term_idx: Option<usize>,
-    target_limit: usize,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-) -> Result<Vec<Vec<Value>>, SqlError> {
-    if target_limit == 0 {
-        return Ok(Vec::new());
-    }
-    let base_bt = &plan.scope.tables[0];
-    let step = &plan.joins[0];
-    let join_clause = &stmt.joins[0];
-    let inner_bt = &plan.scope.tables[1];
-    let inner_width = inner_bt.schema.columns.len();
-    let is_anti_join = anti_join_term_idx.is_some();
-    let on_scope = if join_clause.on.is_some() {
-        on_clause_scope(&plan.scope, step.on_chain_start..=1)
-    } else {
-        ScopeRef::Borrowed(&plan.scope)
-    };
-
-    let (fast_pk_roots, fast_sec_roots, inner_needed_mask) = match &step.method {
-        JoinAccessMethod::PrimaryEqRef {
-            exact_on, covering, ..
-        } => {
-            let roots = if !*covering || (is_anti_join && *exact_on) {
-                store.resolve_fast_pk_lookup(&inner_bt.table_name)?
-            } else {
-                None
-            };
-            let mask = if *exact_on {
-                let needed_no_on =
-                    collect_inner_needed_without_this_on(stmt, expanded, &plan.scope, 0, 1);
-                needed_cols_to_mask(&needed_no_on, inner_width)
-            } else {
-                needed_cols_to_mask(&plan.needed[1], inner_width)
-            };
-            (roots, None, mask)
-        }
-        JoinAccessMethod::SecondaryRef {
-            idx_pos, exact_on, ..
-        } => {
-            let sec_roots = if is_anti_join && *exact_on {
-                store.resolve_fast_sec_lookup(&inner_bt.table_name, *idx_pos)?
-            } else {
-                None
-            };
-            let mask = needed_cols_to_mask(&plan.needed[1], inner_width);
-            (None, sec_roots, mask)
-        }
-        JoinAccessMethod::HashJoin { .. } | JoinAccessMethod::NestedLoopScan => {
-            unreachable!("streaming join requires indexed probe")
-        }
-    };
-
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(target_limit.min(1024));
-    let mut cursor: Option<Vec<u8>> = None;
-    let mut chunk_size = if is_anti_join {
-        target_limit.saturating_add(target_limit / 2).clamp(48, 256)
-    } else {
-        target_limit.clamp(32, 256)
-    };
-    let mut prefix_buf = Vec::with_capacity(64);
-    let mut checks: usize = 0;
-
-    let eval_post_join = |row: &[Value], skip_term: Option<usize>| -> Result<bool, SqlError> {
-        for (idx, term) in post_join_terms.iter().enumerate() {
-            if skip_term == Some(idx) {
-                continue;
-            }
-            if !eval_bool_inner(
-                term,
-                Some(&plan.scope),
-                EvalSource::Row(row),
-                None,
-                ctx,
-                params,
-                "where clause",
-            )?
-            .is_true()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-
-    while out_rows.len() < target_limit {
-        ctx.check_cancelled()?;
-        let (chunk, next_cursor) = store.pk_chunk_projected(
-            &base_bt.table_name,
-            cursor.as_deref(),
-            base_needed_mask,
-            pushed_base_filter,
-            chunk_size,
-        )?;
-
-        for mut outer in chunk {
-            checks = checks.wrapping_add(1);
-            if (checks & 0xFF) == 0 {
-                ctx.check_cancelled()?;
-            }
-            if out_rows.len() >= target_limit {
-                break;
-            }
-
-            if !base_only_terms.is_empty() {
-                let mut keep = true;
-                for term in base_only_terms {
-                    if !eval_bool_inner(
-                        term,
-                        Some(&plan.scope),
-                        EvalSource::Row(&outer),
-                        None,
-                        ctx,
-                        params,
-                        "where clause",
-                    )?
-                    .is_true()
-                    {
-                        keep = false;
-                        break;
-                    }
-                }
-                if !keep {
-                    continue;
-                }
-            }
-
-            match &step.method {
-                JoinAccessMethod::PrimaryEqRef {
-                    outer_expr,
-                    outer_col_global,
-                    exact_on,
-                    covering,
-                    ..
-                } => {
-                    let pk_col = inner_bt.schema.pk_index.expect("PrimaryEqRef has PK");
-                    let pk_type = inner_bt.schema.columns[pk_col].col_type;
-
-                    if is_anti_join
-                        && *exact_on
-                        && let Some(og) = *outer_col_global
-                    {
-                        let exists =
-                            if let Some(pk_bytes) = encode_raw_pk_zero_alloc(pk_type, &outer[og]) {
-                                if let Some(roots) = fast_pk_roots {
-                                    store.pk_exists_by_roots(roots, pk_bytes.as_slice())?
-                                } else {
-                                    store
-                                        .pk_get_projected(
-                                            &inner_bt.table_name,
-                                            pk_bytes.as_slice(),
-                                            Some(0),
-                                        )?
-                                        .is_some()
-                                }
-                            } else {
-                                false
-                            };
-                        if !exists {
-                            outer.resize(outer.len() + inner_width, Value::Null);
-                            if eval_post_join(&outer, anti_join_term_idx)? {
-                                out_rows.push(outer);
-                            }
-                        }
-                        continue;
-                    }
-
-                    let inner_row_opt: Option<Vec<Value>> = if let Some(og) = *outer_col_global
-                        && *exact_on
-                        && !*covering
-                    {
-                        if let Some(pk_bytes) = encode_raw_pk_zero_alloc(pk_type, &outer[og]) {
-                            if let Some(roots) = fast_pk_roots {
-                                store.pk_get_by_roots_projected(
-                                    roots,
-                                    &inner_bt.schema.columns,
-                                    pk_bytes.as_slice(),
-                                    inner_needed_mask,
-                                )?
-                            } else {
-                                store.pk_get_projected(
-                                    &inner_bt.table_name,
-                                    pk_bytes.as_slice(),
-                                    inner_needed_mask,
-                                )?
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        let ev = eval_expr_inner(
-                            outer_expr,
-                            Some(on_scope.as_ref()),
-                            EvalSource::Row(&outer),
-                            None,
-                            ctx,
-                            params,
-                            "on clause",
-                        )?;
-                        match classify_bound_const(pk_type, &ev, outer_expr.span)? {
-                            BoundConst::Exact(v) => {
-                                let pk_col_def =
-                                    &inner_bt.schema.columns[inner_bt.schema.pk_index.unwrap()];
-                                if let Ok(raw_pk) = encode_raw_pk_val(pk_col_def, &v) {
-                                    if *covering {
-                                        store
-                                            .pk_range(
-                                                &inner_bt.table_name,
-                                                Some(&raw_pk),
-                                                true,
-                                                Some(&raw_pk),
-                                                true,
-                                                true,
-                                            )?
-                                            .into_iter()
-                                            .next()
-                                    } else if let Some(roots) = fast_pk_roots {
-                                        store.pk_get_by_roots_projected(
-                                            roots,
-                                            &inner_bt.schema.columns,
-                                            &raw_pk,
-                                            inner_needed_mask,
-                                        )?
-                                    } else {
-                                        store.pk_get_projected(
-                                            &inner_bt.table_name,
-                                            &raw_pk,
-                                            inner_needed_mask,
-                                        )?
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                    };
-
-                    if let Some(cand) = inner_row_opt {
-                        let outer_len = outer.len();
-                        outer.extend(cand);
-                        let passed = if *exact_on {
-                            true
-                        } else if let Some(ref on_expr) = join_clause.on {
-                            eval_bool_inner(
-                                on_expr,
-                                Some(on_scope.as_ref()),
-                                EvalSource::Row(&outer),
-                                None,
-                                ctx,
-                                params,
-                                "on clause",
-                            )?
-                            .is_true()
-                        } else {
-                            true
-                        };
-                        if passed {
-                            if !is_anti_join && eval_post_join(&outer, None)? {
-                                out_rows.push(outer);
-                            }
-                            continue;
-                        }
-                        outer.truncate(outer_len);
-                    }
-                    if plan.joins[0].join_type == JoinType::Left {
-                        outer.resize(outer.len() + inner_width, Value::Null);
-                        if eval_post_join(&outer, anti_join_term_idx)? {
-                            out_rows.push(outer);
-                        }
-                    }
-                }
-                JoinAccessMethod::SecondaryRef {
-                    idx_pos,
-                    key_sources,
-                    outer_col_global,
-                    exact_on,
-                    covering,
-                    ..
-                } => {
-                    let idx_def = &inner_bt.schema.indexes[*idx_pos];
-                    if is_anti_join
-                        && *exact_on
-                        && let Some(og) = *outer_col_global
-                    {
-                        let lead_col_def = &inner_bt.schema.columns[idx_def.columns[0]];
-                        let exists =
-                            if encode_sec_prefix_val(&mut prefix_buf, lead_col_def, &outer[og]) {
-                                if let Some(roots) = fast_sec_roots {
-                                    store.sec_prefix_exists_by_root(roots, &prefix_buf)?
-                                } else {
-                                    let end = next_prefix_key(&prefix_buf);
-                                    !store
-                                        .sec_range_projected(
-                                            &inner_bt.table_name,
-                                            *idx_pos,
-                                            Some(&prefix_buf),
-                                            true,
-                                            end.as_deref(),
-                                            false,
-                                            true,
-                                            Some(0),
-                                            None,
-                                            Some(1),
-                                            false,
-                                        )?
-                                        .is_empty()
-                                }
-                            } else {
-                                false
-                            };
-                        if !exists {
-                            outer.resize(outer.len() + inner_width, Value::Null);
-                            if eval_post_join(&outer, anti_join_term_idx)? {
-                                out_rows.push(outer);
-                            }
-                        }
-                        continue;
-                    }
-
-                    prefix_buf.clear();
-                    let mut valid = true;
-                    if *exact_on && let Some(og) = *outer_col_global {
-                        let lead_col_def = &inner_bt.schema.columns[idx_def.columns[0]];
-                        valid = encode_sec_prefix_val(&mut prefix_buf, lead_col_def, &outer[og]);
-                    } else {
-                        for (k_i, src) in key_sources.iter().enumerate() {
-                            let col_idx = idx_def.columns[k_i];
-                            let col_type = inner_bt.schema.columns[col_idx].col_type;
-                            let val_opt = match src {
-                                JoinKeySource::ConstVal(v) => Some(v.clone()),
-                                JoinKeySource::OuterExpr(oe) => {
-                                    let ev = eval_expr_inner(
-                                        oe,
-                                        Some(on_scope.as_ref()),
-                                        EvalSource::Row(&outer),
-                                        None,
-                                        ctx,
-                                        params,
-                                        "on clause",
-                                    )?;
-                                    match classify_bound_const(col_type, &ev, oe.span)? {
-                                        BoundConst::Exact(v) => Some(v),
-                                        _ => None,
-                                    }
-                                }
-                            };
-                            match val_opt {
-                                Some(v)
-                                    if encode_index_col(
-                                        &mut prefix_buf,
-                                        &inner_bt.schema.columns[col_idx],
-                                        &v,
-                                    )
-                                    .is_ok() => {}
-                                _ => {
-                                    valid = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    let hits = if valid {
-                        let end = next_prefix_key(&prefix_buf);
-                        store.sec_range_projected(
-                            &inner_bt.table_name,
-                            *idx_pos,
-                            Some(&prefix_buf),
-                            true,
-                            end.as_deref(),
-                            false,
-                            *covering,
-                            inner_needed_mask,
-                            None,
-                            None,
-                            false,
-                        )?
-                    } else {
-                        Vec::new()
-                    };
-
-                    if !hits.is_empty() {
-                        ctx.check_cancelled()?;
-                    }
-
-                    let mut matched_any = false;
-                    for cand in hits {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut joined = Vec::with_capacity(outer.len() + inner_width);
-                        joined.extend_from_slice(&outer);
-                        joined.extend(cand);
-                        let passed = if *exact_on {
-                            true
-                        } else if let Some(ref on_expr) = join_clause.on {
-                            eval_bool_inner(
-                                on_expr,
-                                Some(on_scope.as_ref()),
-                                EvalSource::Row(&joined),
-                                None,
-                                ctx,
-                                params,
-                                "on clause",
-                            )?
-                            .is_true()
-                        } else {
-                            true
-                        };
-                        if passed {
-                            matched_any = true;
-                            if is_anti_join {
-                                break;
-                            }
-                            if eval_post_join(&joined, None)? {
-                                out_rows.push(joined);
-                                if out_rows.len() >= target_limit {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if !matched_any
-                        && plan.joins[0].join_type == JoinType::Left
-                        && out_rows.len() < target_limit
-                    {
-                        outer.resize(outer.len() + inner_width, Value::Null);
-                        if eval_post_join(&outer, anti_join_term_idx)? {
-                            out_rows.push(outer);
-                        }
-                    }
-                }
-                JoinAccessMethod::HashJoin { .. } | JoinAccessMethod::NestedLoopScan => {
-                    unreachable!()
-                }
-            }
-        }
-
-        if out_rows.len() >= target_limit {
-            break;
-        }
-        match next_cursor {
-            Some(pk) => {
-                cursor = Some(pk);
-                chunk_size = chunk_size.saturating_mul(2).min(4096);
-            }
-            None => break,
-        }
-    }
-
-    ctx.check_cancelled()?;
-    Ok(out_rows)
-}
-
 fn try_fast_covering_count(
     store: &mut QueryStore<'_>,
     bt: &BoundTable,
@@ -33487,7 +32896,7 @@ fn explain_select_rows(
         )?;
         let bound = bind_select_refs(stmt, &expanded, Some(&scope))?;
         let stmt = bound.as_ref().unwrap_or(stmt);
-        let plan = build_plan(
+        let mut plan = build_plan(
             scope,
             stmt,
             &expanded,
@@ -33498,6 +32907,9 @@ fn explain_select_rows(
             params,
             depth,
         )?;
+        if outer.is_none() {
+            first_rows::plan_first_rows(store, stmt, &expanded, &mut plan, ctx, params)?;
+        }
 
         let mut main_rows = Vec::with_capacity(plan.scope.tables.len());
 
@@ -33706,8 +33118,20 @@ fn explain_select_rows(
             let rplan = build_reordered_join_plan(store, stmt, &plan, ctx, params)?;
             let driving_bt = &plan.scope.tables[rplan.driving_table_idx];
             let driving_rows = bound_table_row_count(store, driving_bt)?;
-            let (access_type, key, key_len, ref_col, est_rows, mut rextras) =
-                describe_base_access_traditional(driving_bt, &rplan.driving_plan, driving_rows);
+            let filtered = !rplan.driving_terms.is_empty();
+            let (access_type, key, key_len, ref_col, est_rows, mut rextras) = match &plan.first_rows
+            {
+                Some(first) => ordered::describe_first_table(
+                    driving_bt,
+                    &plan.needed[rplan.driving_table_idx],
+                    &first.read,
+                    first.wanted,
+                    filtered,
+                ),
+                None => {
+                    describe_base_access_traditional(driving_bt, &rplan.driving_plan, driving_rows)
+                }
+            };
             let rposs = if rplan.driving_plan.possible_keys.is_empty() {
                 Value::Null
             } else {
@@ -33716,10 +33140,10 @@ fn explain_select_rows(
             if plan.has_group_or_agg || plan.has_distinct || plan.has_window {
                 rextras.push("Using temporary");
             }
-            if plan.has_order_by {
+            if plan.has_order_by && plan.first_rows.is_none() {
                 rextras.push("Using filesort");
             }
-            if !rplan.driving_terms.is_empty() && !rextras.contains(&"Using where") {
+            if filtered && !rextras.contains(&"Using where") {
                 rextras.push("Using where");
             }
             rextras.push("Join reorder");
@@ -33735,6 +33159,7 @@ fn explain_select_rows(
                 rplan
                     .driving_plan
                     .est_rows
+                    .filter(|_| plan.first_rows.is_none())
                     .map_or(est_rows, |r| Value::BigInt(r.round().max(0.0) as i64)),
                 Value::Text(rextras.join("; ")),
             ]);
@@ -33749,26 +33174,47 @@ fn explain_select_rows(
                 if !step.ti_only_terms.is_empty() || !step.ready_join_terms.is_empty() {
                     ex.push("Using where");
                 }
-                if step.uses_hash_join {
-                    ex.push("Using join buffer (hash join)");
-                } else {
-                    ex.push("Using join buffer (reordered)");
+                let lookup = step.lookup.as_ref().filter(|_| !step.uses_hash_join);
+                match lookup {
+                    Some(lookup) if lookup.covering => ex.push("Using index"),
+                    Some(_) => {}
+                    None if step.uses_hash_join => ex.push("Using join buffer (hash join)"),
+                    None => ex.push("Using join buffer (reordered)"),
                 }
                 ex.push("Join reorder");
                 main_rows.push(vec![
                     Value::BigInt(id),
                     Value::Text(eff_select_type.to_owned()),
                     Value::Text(bt.alias.clone()),
-                    Value::Text("ALL".to_owned()),
+                    Value::Text(lookup.map_or("ALL", |l| l.access_type).to_owned()),
                     jposs,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::BigInt(step.est_rows.round().max(0.0) as i64),
+                    lookup.map_or(Value::Null, |l| Value::Text(l.key.clone())),
+                    lookup.map_or(Value::Null, |l| Value::Text(l.key_len.to_string())),
+                    lookup.map_or(Value::Null, |l| Value::Text(l.refs.join(","))),
+                    Value::BigInt(lookup.map_or(step.est_rows, |l| l.est_rows).round() as i64),
                     Value::Text(ex.join("; ")),
                 ]);
             }
         } else {
+            let (access_type, key, key_len, ref_col, est_rows, extras) = match &plan.first_rows {
+                Some(first) => ordered::describe_first_table(
+                    base_bt,
+                    &plan.needed[0],
+                    &first.read,
+                    first.wanted,
+                    plan.base.has_where,
+                ),
+                None => (
+                    access_type,
+                    key,
+                    key_len,
+                    ref_col,
+                    plan.base
+                        .est_rows
+                        .map_or(est_rows, |r| Value::BigInt(r.round().max(0.0) as i64)),
+                    extras,
+                ),
+            };
             main_rows.push(vec![
                 Value::BigInt(id),
                 Value::Text(eff_select_type.to_owned()),
@@ -33778,9 +33224,7 @@ fn explain_select_rows(
                 key,
                 key_len,
                 ref_col,
-                plan.base
-                    .est_rows
-                    .map_or(est_rows, |r| Value::BigInt(r.round().max(0.0) as i64)),
+                est_rows,
                 if extras.is_empty() {
                     Value::Null
                 } else {
@@ -33815,47 +33259,34 @@ fn explain_select_rows(
                         &plan.scope,
                     )
                     .is_some();
-                let (jtype, jkey, jklen, jref, jrows, jextra) = match &step.method {
-                    JoinAccessMethod::PrimaryEqRef {
-                        ref_label,
-                        covering,
-                        ..
-                    } => {
-                        let klen = pk_prefix_key_len(&bt.schema, bt.schema.pk_cols().len());
-                        (
-                            "eq_ref",
-                            Value::Text("PRIMARY".to_owned()),
-                            Value::Text(klen.to_string()),
-                            Value::Text(ref_label.clone()),
-                            Value::BigInt(1),
-                            if *covering {
-                                Value::Text("Using index".to_owned())
-                            } else {
-                                Value::Null
-                            },
-                        )
+                let method = match &step.hash {
+                    Some(hash)
+                        if join_pipeline::expects_hash(
+                            store,
+                            stmt,
+                            &plan,
+                            step,
+                            step.join_idx + 1,
+                            &plan.base,
+                            ctx,
+                        )? =>
+                    {
+                        hash
                     }
-                    JoinAccessMethod::SecondaryRef {
-                        idx_pos,
-                        key_sources,
-                        is_eq_ref,
-                        ref_labels,
-                        covering,
-                        ..
-                    } => {
-                        let idx = &bt.schema.indexes[*idx_pos];
-                        let klen = index_prefix_key_len(&bt.schema, idx, key_sources.len());
+                    _ => &step.method,
+                };
+                let lookup = LookupMeta::of(bt, method, total_inner as f64);
+                let (jtype, jkey, jklen, jref, jrows, jextra) = match method {
+                    JoinAccessMethod::PrimaryEqRef { .. }
+                    | JoinAccessMethod::SecondaryRef { .. } => {
+                        let lookup = lookup.expect("the method is a lookup");
                         (
-                            if *is_eq_ref { "eq_ref" } else { "ref" },
-                            Value::Text(idx.name.clone()),
-                            Value::Text(klen.to_string()),
-                            Value::Text(ref_labels.join(",")),
-                            Value::BigInt(if *is_eq_ref {
-                                1
-                            } else {
-                                (total_inner / 10).max(1) as i64
-                            }),
-                            if *covering {
+                            lookup.access_type,
+                            Value::Text(lookup.key),
+                            Value::Text(lookup.key_len.to_string()),
+                            Value::Text(lookup.refs.join(",")),
+                            Value::BigInt(lookup.est_rows as i64),
+                            if lookup.covering {
                                 Value::Text("Using index".to_owned())
                             } else {
                                 Value::Null
@@ -34409,7 +33840,7 @@ fn build_select_plan_tree(
     )?;
     let bound = bind_select_refs(stmt, &expanded, Some(&scope))?;
     let stmt = bound.as_ref().unwrap_or(stmt);
-    let plan = build_plan(
+    let mut plan = build_plan(
         scope,
         stmt,
         &expanded,
@@ -34420,6 +33851,9 @@ fn build_select_plan_tree(
         params,
         depth,
     )?;
+    if outer.is_none() {
+        first_rows::plan_first_rows(store, stmt, &expanded, &mut plan, ctx, params)?;
+    }
     let aliases = AliasMap::new(&expanded);
     let select = ordered::Select {
         stmt,
@@ -34869,6 +34303,13 @@ fn build_select_plan_tree(
     }
     .with_possible_keys(plan.base.possible_keys.clone())
     .with_actual_opt(telemetry.map(|t| t.base_scan.to_actual_stats()));
+    // The first table as it is read in the order of the result.
+    let first_table = plan.first_rows.as_ref().map(|first| {
+        let table = plan.exec_order[0];
+        let bt = &plan.scope.tables[table];
+        ordered::first_table_node(bt, &plan.needed[table], &first.read, first.wanted)
+            .with_actual_opt(telemetry.map(|t| t.base_scan.to_actual_stats()))
+    });
 
     let mut enforced_where_terms: HashSet<usize> = HashSet::new();
     let (cur_node_base, reordered_used) = if !is_identity_order(&plan.exec_order) {
@@ -34879,14 +34320,17 @@ fn build_select_plan_tree(
         let mut rnode = build_base_access_plan_node(driving_bt, &rplan.driving_plan, driving_rows)
             .with_possible_keys(rplan.driving_plan.possible_keys.clone())
             .with_actual_opt(telemetry.map(|t| t.base_scan.to_actual_stats()));
-        if !rnode.extra.iter().any(|e| e == "Join reorder") {
-            rnode.extra.push("Join reorder".to_owned());
-        }
         if let Some(est) = rplan.driving_plan.est_rows {
             rnode.est_rows = est;
         }
         if let Some(cost) = rplan.driving_plan.est_cost {
             rnode.cost = cost;
+        }
+        if let Some(first) = first_table {
+            rnode = first.with_possible_keys(rplan.driving_plan.possible_keys.clone());
+        }
+        if !rnode.extra.iter().any(|e| e == "Join reorder") {
+            rnode.extra.push("Join reorder".to_owned());
         }
         let show_driving_filter = match telemetry {
             Some(t) => t.base_filter.is_some(),
@@ -34916,7 +34360,7 @@ fn build_select_plan_tree(
         for (step_pos, step) in rplan.steps.iter().enumerate() {
             let bt = &plan.scope.tables[step.orig_table_idx];
             let jtel = telemetry.and_then(|t| t.joins.iter().find(|j| j.join_idx == step_pos));
-            let used_hj = step.uses_hash_join && !jtel.is_some_and(|j| j.fell_back_to_nested_loop);
+            let used_hj = jtel.map_or(step.uses_hash_join, |j| j.hashed);
             if used_hj {
                 let key_cond = step
                     .hash_join_labels
@@ -34980,18 +34424,26 @@ fn build_select_plan_tree(
                 }
                 rnode = jnode;
             } else {
-                let mut right_node = PlanNode::new(
-                    format!("Table scan on {}", bt.alias),
-                    step.est_cost,
-                    step.est_rows,
-                )
-                .with_table_meta(bt.alias.clone(), "ALL", None, None)
-                .with_possible_keys(step.join_possible_keys.clone())
-                .with_extra(vec![
-                    "Using join buffer (reordered)".to_owned(),
-                    "Join reorder".to_owned(),
-                ])
-                .with_actual_opt(jtel.map(|j| j.inner_scan_timing.to_actual_stats()));
+                let mut right_node = match &step.lookup {
+                    Some(lookup) => lookup
+                        .node(&bt.alias)
+                        .push_extra("Join reorder")
+                        .with_actual_opt(
+                            jtel.map(|j| j.inner_scan_timing.to_per_loop_actual_stats()),
+                        ),
+                    None => PlanNode::new(
+                        format!("Table scan on {}", bt.alias),
+                        step.est_cost,
+                        step.est_rows,
+                    )
+                    .with_table_meta(bt.alias.clone(), "ALL", None, None)
+                    .with_extra(vec![
+                        "Using join buffer (reordered)".to_owned(),
+                        "Join reorder".to_owned(),
+                    ])
+                    .with_actual_opt(jtel.map(|j| j.inner_scan_timing.to_actual_stats())),
+                }
+                .with_possible_keys(step.join_possible_keys.clone());
                 if !step.ti_only_terms.is_empty() {
                     let icond = format_terms_brief(&step.ti_only_terms, Some(&plan.scope));
                     let est = (right_node.est_rows * 0.33)
@@ -35021,6 +34473,9 @@ fn build_select_plan_tree(
         }
         if let Some(cost) = plan.base.est_cost {
             bnode.cost = cost;
+        }
+        if let Some(first) = first_table {
+            bnode = first.with_possible_keys(plan.base.possible_keys.clone());
         }
         (bnode, false)
     };
@@ -35080,88 +34535,24 @@ fn build_select_plan_tree(
             && !has_later_right
             && detect_anti_join_term(&post_join_terms, target_idx, inner_bt, &plan.scope).is_some();
 
-        match &step.method {
-            JoinAccessMethod::PrimaryEqRef {
-                ref_label,
-                covering,
-                ..
-            } => {
-                let klen = pk_prefix_key_len(&inner_bt.schema, inner_bt.schema.pk_cols().len());
-                let inner_op = if *covering {
-                    format!("Covering index lookup on {inner_alias} using PRIMARY ({ref_label})")
-                } else {
-                    format!("Index lookup on {inner_alias} using PRIMARY ({ref_label})")
-                };
-                let mut ex = Vec::new();
-                if *covering {
-                    ex.push("Using index".to_owned());
-                }
-                let inner_node = PlanNode::new(inner_op, 0.35, 1.0)
-                    .with_table_meta(
-                        inner_alias.clone(),
-                        "eq_ref",
-                        Some("PRIMARY".to_owned()),
-                        Some(klen.to_string()),
-                    )
-                    .with_ref_cols(vec![ref_label.clone()])
-                    .with_possible_keys(step.possible_keys.clone())
-                    .with_extra(ex)
-                    .with_actual_opt(jtel.map(|j| j.inner_scan_timing.to_per_loop_actual_stats()));
-
-                let join_op = match (step.join_type, is_anti) {
-                    (JoinType::Left, true) => "Nested loop antijoin",
-                    (JoinType::Left, false) => "Nested loop left join",
-                    (JoinType::Right, _) => "Nested loop right join",
-                    (JoinType::Inner | JoinType::Cross, _) => "Nested loop inner join",
-                };
-                let est = cur_node.est_rows;
-                let cost = cur_node.cost + cur_node.est_rows * 0.35;
-                cur_node = PlanNode::new(join_op, cost, est)
-                    .with_actual_opt(jtel.map(|j| j.probe_timing.to_actual_stats()))
-                    .with_children([cur_node, inner_node]);
+        let hashed = match jtel {
+            Some(j) => j.hashed || j.fell_back_to_nested_loop,
+            None => {
+                join_pipeline::expects_hash(store, stmt, &plan, step, target_idx, &plan.base, ctx)?
             }
-            JoinAccessMethod::SecondaryRef {
-                idx_pos,
-                key_sources,
-                is_eq_ref,
-                ref_labels,
-                covering,
-                ..
-            } => {
-                let idx = &inner_bt.schema.indexes[*idx_pos];
-                let klen = index_prefix_key_len(&inner_bt.schema, idx, key_sources.len());
-                let inner_est = if *is_eq_ref {
-                    1.0
-                } else {
-                    (total_inner / 10.0).max(1.0)
-                };
-                let inner_op = if *covering {
-                    format!(
-                        "Covering index lookup on {inner_alias} using {} ({})",
-                        idx.name,
-                        ref_labels.join(", ")
-                    )
-                } else {
-                    format!(
-                        "Index lookup on {inner_alias} using {} ({})",
-                        idx.name,
-                        ref_labels.join(", ")
-                    )
-                };
-                let mut ex = Vec::new();
-                if *covering {
-                    ex.push("Using index".to_owned());
-                }
-                let inner_node = PlanNode::new(inner_op, (inner_est * 0.35).max(0.35), inner_est)
-                    .with_table_meta(
-                        inner_alias.clone(),
-                        if *is_eq_ref { "eq_ref" } else { "ref" },
-                        Some(idx.name.clone()),
-                        Some(klen.to_string()),
-                    )
-                    .with_ref_cols(ref_labels.clone())
+        };
+        let method = step
+            .hash
+            .as_ref()
+            .filter(|_| hashed)
+            .unwrap_or(&step.method);
+        match method {
+            JoinAccessMethod::PrimaryEqRef { .. } | JoinAccessMethod::SecondaryRef { .. } => {
+                let lookup =
+                    LookupMeta::of(inner_bt, method, total_inner).expect("the method is a lookup");
+                let inner_node = lookup
+                    .node(inner_alias)
                     .with_possible_keys(step.possible_keys.clone())
-                    .with_extra(ex)
                     .with_actual_opt(jtel.map(|j| j.inner_scan_timing.to_per_loop_actual_stats()));
 
                 let join_op = match (step.join_type, is_anti) {
@@ -35170,7 +34561,7 @@ fn build_select_plan_tree(
                     (JoinType::Right, _) => "Nested loop right join",
                     (JoinType::Inner | JoinType::Cross, _) => "Nested loop inner join",
                 };
-                let est = cur_node.est_rows * inner_est;
+                let est = cur_node.est_rows * lookup.est_rows;
                 let cost = cur_node.cost + cur_node.est_rows * inner_node.cost;
                 cur_node = PlanNode::new(join_op, cost, est)
                     .with_actual_opt(jtel.map(|j| j.probe_timing.to_actual_stats()))
@@ -35407,7 +34798,7 @@ fn build_select_plan_tree(
         && !plan.has_group_or_agg
         && !plan.has_window)
         || join_early_ordered
-        || telemetry.is_some_and(|t| t.used_streaming_join);
+        || plan.first_rows.is_some();
 
     let show_sort = match telemetry {
         Some(t) => t.sort.is_some(),
@@ -37837,6 +37228,83 @@ fn build_base_access_plan_node(
     }
 }
 
+/// How a step of a join looks rows up in an index, in the terms of `EXPLAIN`.
+struct LookupMeta {
+    access_type: &'static str,
+    key: String,
+    key_len: usize,
+    refs: Vec<String>,
+    est_rows: f64,
+    covering: bool,
+}
+
+impl LookupMeta {
+    /// `None` if `method` is not a lookup. `total` is the number of rows of the table.
+    fn of(bt: &BoundTable, method: &JoinAccessMethod<'_>, total: f64) -> Option<Self> {
+        Some(match method {
+            JoinAccessMethod::PrimaryEqRef {
+                ref_label,
+                covering,
+                ..
+            } => Self {
+                access_type: "eq_ref",
+                key: "PRIMARY".to_owned(),
+                key_len: pk_prefix_key_len(&bt.schema, bt.schema.pk_cols().len()),
+                refs: vec![ref_label.clone()],
+                est_rows: 1.0,
+                covering: *covering,
+            },
+            JoinAccessMethod::SecondaryRef {
+                idx_pos,
+                key_sources,
+                is_eq_ref,
+                ref_labels,
+                covering,
+                ..
+            } => {
+                let idx = &bt.schema.indexes[*idx_pos];
+                Self {
+                    access_type: if *is_eq_ref { "eq_ref" } else { "ref" },
+                    key: idx.name.clone(),
+                    key_len: index_prefix_key_len(&bt.schema, idx, key_sources.len()),
+                    refs: ref_labels.clone(),
+                    est_rows: if *is_eq_ref {
+                        1.0
+                    } else {
+                        (total / 10.0).max(1.0)
+                    },
+                    covering: *covering,
+                }
+            }
+            JoinAccessMethod::HashJoin { .. } | JoinAccessMethod::NestedLoopScan => return None,
+        })
+    }
+
+    fn node(&self, alias: &str) -> PlanNode {
+        let prefix = if self.covering {
+            "Covering index"
+        } else {
+            "Index"
+        };
+        let refs = self.refs.join(", ");
+        let op = format!("{prefix} lookup on {alias} using {} ({refs})", self.key);
+        let extra = if self.covering {
+            vec!["Using index".to_owned()]
+        } else {
+            Vec::new()
+        };
+        PlanNode::new(op, (self.est_rows * 0.35).max(0.35), self.est_rows)
+            .with_table_meta(
+                alias.to_owned(),
+                self.access_type,
+                Some(self.key.clone()),
+                Some(self.key_len.to_string()),
+            )
+            .with_ref_cols(self.refs.clone())
+            .with_extra(extra)
+    }
+}
+
 struct ReorderedStepMeta<'a> {
     orig_table_idx: usize,
     compact_idx: usize,
@@ -37845,6 +37313,9 @@ struct ReorderedStepMeta<'a> {
     ready_join_terms: Vec<&'a Expr<'a>>,
     synth_on: Option<Expr<'static>>,
     join_possible_keys: Vec<String>,
+    /// How rows are looked up in an index, if they can be.
+    lookup: Option<LookupMeta>,
+    /// The table is, or rather would be, hashed.
     uses_hash_join: bool,
     hash_join_labels: Vec<(String, String)>,
     est_rows: f64,
@@ -37980,32 +37451,27 @@ fn build_reordered_join_plan<'a>(
         remaining = next_remaining;
 
         let synth_on = combine_and_exprs(&ready_join_terms);
-        let (uses_hash_join, hash_join_labels, join_possible_keys) = {
-            let step_plan = plan_join_step(
-                step_pos - 1,
-                0,
-                step_pos,
-                JoinType::Inner,
-                synth_on.as_ref(),
-                &compact_scope,
-                &compact_scope,
-                true,
-                true,
-                &[],
-                &plan.needed[ti],
-                ctx,
-                params,
-            )?;
-            let (uses_hj, hj_labels) = match &step_plan.method {
-                JoinAccessMethod::HashJoin { keys, .. } => (
-                    true,
-                    keys.iter()
-                        .map(|k| (k.outer_label.clone(), k.inner_label.clone()))
-                        .collect(),
-                ),
-                _ => (false, Vec::new()),
-            };
-            (uses_hj, hj_labels, step_plan.possible_keys)
+        let step_plan = plan_join_step(
+            step_pos - 1,
+            0,
+            step_pos,
+            JoinType::Inner,
+            synth_on.as_ref(),
+            &compact_scope,
+            &compact_scope,
+            true,
+            true,
+            &[],
+            &plan.needed[ti],
+            ctx,
+            params,
+        )?;
+        let hash_join_labels = match step_plan.hash.as_ref().unwrap_or(&step_plan.method) {
+            JoinAccessMethod::HashJoin { keys, .. } => keys
+                .iter()
+                .map(|k| (k.outer_label.clone(), k.inner_label.clone()))
+                .collect(),
+            _ => Vec::new(),
         };
         let est_rows = ti_bt_orig
             .table_stats
@@ -38014,6 +37480,14 @@ fn build_reordered_join_plan<'a>(
                 s.row_count as f64
             });
         let est_cost = est_rows * 0.35 + 0.25;
+        let lookup = LookupMeta::of(ti_bt_orig, &step_plan.method, est_rows);
+        let uses_hash_join = match &step_plan.method {
+            JoinAccessMethod::HashJoin { .. } => true,
+            _ => {
+                join_pipeline::expects_hash(store, stmt, plan, &step_plan, ti, &driving_plan, ctx)?
+            }
+        };
+        let join_possible_keys = step_plan.possible_keys;
         steps.push(ReorderedStepMeta {
             orig_table_idx: ti,
             compact_idx: step_pos,
@@ -38022,6 +37496,7 @@ fn build_reordered_join_plan<'a>(
             ready_join_terms,
             synth_on,
             join_possible_keys,
+            lookup,
             uses_hash_join,
             hash_join_labels,
             est_rows,
