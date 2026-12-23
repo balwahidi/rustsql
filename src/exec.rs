@@ -9292,6 +9292,21 @@ fn registry_result_type(
     params: &[Value],
     depth: usize,
 ) -> Result<functions::ResultType, SqlError> {
+    let types = arg_types(args, scope, store, outer, ctes, ctx, params, depth)?;
+    (f.result)(&types)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arg_types<'e, 'a>(
+    args: &'e [Expr<'a>],
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<Vec<functions::ArgType<'e, 'a>>, SqlError> {
     let mut types = Vec::with_capacity(args.len());
     for expr in args {
         let (col, not_null) = infer_expr_type(expr, scope, store, outer, ctes, ctx, params, depth)?;
@@ -9302,7 +9317,7 @@ fn registry_result_type(
             collation: infer_expr_collation(expr, scope, None, ctx)?,
         });
     }
-    (f.result)(&types)
+    Ok(types)
 }
 
 /// Adds to the metadata of a result column what only a registry function knows.

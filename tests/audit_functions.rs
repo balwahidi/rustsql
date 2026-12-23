@@ -331,3 +331,48 @@ fn abs_ceil_floor_round_read_strings_as_doubles() {
     assert_eq!(run(&mut s, "SELECT ABS('2abc')"), "2");
     assert_eq!(warning_codes(&s), [1292]);
 }
+
+#[test]
+fn comparison_functions() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("GREATEST(1,5,3)", "5"),
+            ("LEAST(1,5,3)", "1"),
+            ("GREATEST(1,NULL,3)", "NULL"),
+            ("GREATEST('a' COLLATE utf8mb4_0900_ai_ci,'B')", "B"),
+            ("GREATEST(1,2.5)", "2.5"),
+            ("LEAST(1,2.5e0)", "1"),
+            ("GREATEST('10',9)", "9"),
+            ("LEAST('10',9)", "10"),
+            ("GREATEST(1,18446744073709551615)", "18446744073709551615"),
+            ("GREATEST(1.50,1.5,2)", "2.00"),
+            ("GREATEST('abc',_binary'ABD')", "x616263"),
+            (
+                "GREATEST(CAST('2024-01-01' AS DATE),CAST('2023-01-01' AS DATE))",
+                "2024-01-01",
+            ),
+            (
+                "LEAST(CAST('2024-01-01' AS DATE),'2023-01-01')",
+                "2023-01-01",
+            ),
+            (
+                "GREATEST(CAST('2024-01-01' AS DATETIME),CAST('2024-01-02' AS DATE))",
+                "2024-01-02 00:00:00",
+            ),
+            ("GREATEST(CAST('2024-01-01' AS DATE),20250101)", "20250101"),
+            ("GREATEST(1)", "E1582"),
+            ("INTERVAL(23,1,15,17,30)", "3"),
+            ("INTERVAL(10,1,10,100,1000)", "2"),
+            ("INTERVAL(22,23,30,44,200)", "0"),
+            ("INTERVAL(NULL,1)", "-1"),
+            ("INTERVAL(5,1,NULL,10)", "2"),
+            ("INTERVAL(2.5,1,2,3)", "2"),
+            ("INTERVAL('3',1,2,4)", "2"),
+            ("ISNULL(1/0)", "1"),
+            ("ISNULL(NULL)", "1"),
+            ("ISNULL(0)", "0"),
+        ],
+    );
+}

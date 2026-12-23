@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 use super::*;
 
+mod compare;
 mod numeric;
 mod state;
 
@@ -199,7 +200,7 @@ impl PartialEq for Function {
 
 impl Eq for Function {}
 
-const FAMILIES: &[&[Function]] = &[numeric::FUNCTIONS];
+const FAMILIES: &[&[Function]] = &[numeric::FUNCTIONS, compare::FUNCTIONS];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {
     static BY_NAME: OnceLock<HashMap<&'static str, &'static Function>> = OnceLock::new();
@@ -319,6 +320,20 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
             .find(|&(at, c)| !(c.is_ascii_digit() || (at == 0 && (c == '-' || c == '+'))))
             .map_or(trimmed.len(), |(at, _)| at);
         trimmed[..end].parse().unwrap_or(0)
+    }
+
+    /// The types of the arguments, for an `eval` that must treat them as `result` does.
+    pub(super) fn arg_types(&self) -> Result<Vec<ArgType<'a, 'a>>, SqlError> {
+        arg_types(
+            self.args,
+            self.scope,
+            None,
+            None,
+            None,
+            self.ctx,
+            self.params,
+            0,
+        )
     }
 
     /// All argument values, or `None` if one is `NULL`.
