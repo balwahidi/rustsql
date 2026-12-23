@@ -55,6 +55,13 @@ fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     rows
 }
 
+fn text(value: &Value) -> String {
+    match value {
+        Value::Text(s) => s.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -487,4 +494,118 @@ fn indexed_order_matches_sorting_on_disk() {
     let dir = TempDir::new();
     let sc = SharedCatalog::open(&dir.0).unwrap();
     differential(&sc, 0x5EED_0002, true);
+}
+
+/// The `type`, `key` and `Extra` of the only row of `EXPLAIN`.
+fn explain(s: &mut Session, sql: &str) -> (String, String, String) {
+    let plan = rows(s, &format!("EXPLAIN {sql}"));
+    assert_eq!(plan.len(), 1, "{sql}: {plan:?}");
+    (text(&plan[0][3]), text(&plan[0][5]), text(&plan[0][9]))
+}
+
+#[test]
+fn the_shapes_that_an_index_answers_are_not_sorted() {
+    let mut s = session(&SharedCatalog::new());
+    let mut rng = Rng(3);
+    setup(&mut s, &mut rng);
+    for (sql, kind, key, extra) in [
+        (
+            "SELECT id, name FROM items ORDER BY price DESC LIMIT 20",
+            "index",
+            "k_price",
+            "Backward index scan",
+        ),
+        (
+            "SELECT id FROM items ORDER BY id LIMIT 20 OFFSET 500",
+            "index",
+            "PRIMARY",
+            "Using index",
+        ),
+        (
+            "SELECT id, name FROM items ORDER BY id DESC LIMIT 20",
+            "index",
+            "PRIMARY",
+            "Backward index scan",
+        ),
+        (
+            "SELECT id FROM items WHERE cat = 5 ORDER BY id DESC LIMIT 5",
+            "ref",
+            "k_cat",
+            "Backward index scan; Using index",
+        ),
+        (
+            "SELECT * FROM items WHERE cat = 5 ORDER BY price LIMIT 5",
+            "ref",
+            "k_cat_price",
+            "Null",
+        ),
+        (
+            "SELECT * FROM items WHERE qty = 3 ORDER BY price DESC LIMIT 5",
+            "index",
+            "k_price",
+            "Using where; Backward index scan",
+        ),
+        (
+            "SELECT id, price FROM items WHERE price < 50 ORDER BY price DESC, id DESC LIMIT 5",
+            "range",
+            "k_price",
+            "Using where; Backward index scan; Using index",
+        ),
+        (
+            "SELECT DISTINCT cat FROM items",
+            "range",
+            "k_cat",
+            "Using index for group-by",
+        ),
+        (
+            "SELECT COUNT(DISTINCT cat) FROM items",
+            "range",
+            "k_cat",
+            "Using index for group-by",
+        ),
+        (
+            "SELECT MIN(price), MAX(price) FROM items",
+            "Null",
+            "Null",
+            "Select tables optimized away",
+        ),
+        (
+            "SELECT MAX(id) FROM items",
+            "Null",
+            "Null",
+            "Select tables optimized away",
+        ),
+        (
+            "SELECT MAX(price) FROM items WHERE cat = 5",
+            "Null",
+            "Null",
+            "Select tables optimized away",
+        ),
+    ] {
+        assert_eq!(
+            explain(&mut s, sql),
+            (kind.to_owned(), key.to_owned(), extra.to_owned()),
+            "{sql}"
+        );
+    }
+    let tree = rows(
+        &mut s,
+        "EXPLAIN ANALYZE SELECT id, name FROM items ORDER BY price DESC LIMIT 20",
+    );
+    let tree = text(&tree[0][0]);
+    assert!(
+        tree.contains("Index scan on items using k_price (reverse)"),
+        "{tree}"
+    );
+    assert!(!tree.contains("Sort"), "{tree}");
+    assert!(!tree.contains("rows=1200"), "{tree}");
+    for sql in [
+        "SELECT MIN(price), MAX(price) FROM items",
+        "SELECT COUNT(DISTINCT cat) FROM items",
+        "SELECT id FROM items WHERE price < 50 ORDER BY price DESC, id DESC LIMIT 5",
+    ] {
+        let tree = text(&rows(&mut s, &format!("EXPLAIN ANALYZE {sql}"))[0][0]);
+        assert!(!tree.contains("never executed"), "{sql}: {tree}");
+        assert!(!tree.contains("Table scan"), "{sql}: {tree}");
+    }
 }

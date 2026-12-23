@@ -1100,8 +1100,24 @@ fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
     Ok(plans.map(Summary::Extremes))
 }
 
+/// Looking up a large part of the table row by row is slower than reading all of it: whether the
+/// read would do that to find `count` rows after `offset`.
+fn too_many_lookups(
+    store: &mut QueryStore<'_>,
+    q: &Select<'_>,
+    plan: &OrderedPlan,
+    offset: u64,
+    count: Option<u64>,
+) -> Result<bool, SqlError> {
+    let Some(count) = count.filter(|_| plan.lookups && !plan.by_planner) else {
+        return Ok(false);
+    };
+    let fetched = count.saturating_add(if plan.exact { 0 } else { offset });
+    Ok(fetched > LOOKUP_FLOOR && fetched > store.primary_entries(&q.table().table_name)? / 4)
+}
+
 /// Reads rows in the order of `plan` and passes those that meet `WHERE` to `emit`, after the
-/// first `offset` of them and at most `count`. Returns how many rows were looked at; `None`:
+/// first `offset` of them. Returns how many rows were read and how many of those met `WHERE` and at most `count`. Returns how many rows were looked at; `None`:
 /// the statement has to be answered the usual way.
 fn read_matching(
     store: &mut QueryStore<'_>,
@@ -1110,16 +1126,12 @@ fn read_matching(
     offset: u64,
     count: Option<u64>,
     emit: &mut dyn FnMut(&[Value]) -> Result<(), SqlError>,
-) -> Result<Option<u64>, SqlError> {
+) -> Result<Option<(u64, u64)>, SqlError> {
     let bt = q.table();
-    // Looking up a large part of the table row by row is slower than reading all of it.
-    let unnarrowed_lookups = plan.lookups && !plan.by_planner;
-    if unnarrowed_lookups && let Some(count) = count {
-        let fetched = count.saturating_add(if plan.exact { 0 } else { offset });
-        if fetched > LOOKUP_FLOOR && fetched > store.primary_entries(&bt.table_name)? / 4 {
-            return Ok(None);
-        }
+    if too_many_lookups(store, q, plan, offset, count)? {
+        return Ok(None);
     }
+    let unnarrowed_lookups = plan.lookups && !plan.by_planner;
 
     // The store can skip rows unseen only when every entry of the range is a result row.
     let (skipped_by_store, mut to_skip) = if plan.exact { (offset, 0) } else { (0, offset) };
@@ -1128,6 +1140,7 @@ fn read_matching(
     };
     let mut wanted = count;
     let mut examined = 0u64;
+    let mut matched = 0u64;
     let mut budget = None;
     let mut chunk = count.map_or(MAX_CHUNK, |c| c.saturating_add(to_skip).clamp(1, MAX_CHUNK));
     while wanted != Some(0) {
@@ -1156,6 +1169,7 @@ fn read_matching(
                 }
                 continue;
             }
+            matched += 1;
             if to_skip > 0 {
                 to_skip -= 1;
                 continue;
@@ -1186,7 +1200,7 @@ fn read_matching(
         }
         chunk = chunk.saturating_mul(2).min(MAX_CHUNK);
     }
-    Ok(Some(examined))
+    Ok(Some((examined, matched)))
 }
 
 /// Result rows and how many index entries were read for them.
@@ -1207,7 +1221,7 @@ fn summarize(
             let mut group: Vec<Vec<Value>> = Vec::with_capacity(extremes.len());
             for ((col, max), mut plan) in extremes {
                 let mut found = None;
-                let Some(examined) = read_matching(store, q, &plan, 0, Some(1), &mut |row| {
+                let Some((examined, _)) = read_matching(store, q, &plan, 0, Some(1), &mut |row| {
                     found = Some(row.to_vec());
                     Ok(())
                 })?
@@ -1223,10 +1237,11 @@ fn summarize(
                     if !plan.restart_at(&bt.schema, &last[col]) {
                         return Ok(None);
                     }
-                    let Some(examined) = read_matching(store, q, &plan, 0, Some(1), &mut |row| {
-                        found = Some(row.to_vec());
-                        Ok(())
-                    })?
+                    let Some((examined, _)) =
+                        read_matching(store, q, &plan, 0, Some(1), &mut |row| {
+                            found = Some(row.to_vec());
+                            Ok(())
+                        })?
                     else {
                         return Ok(None);
                     };
@@ -1297,13 +1312,15 @@ pub(super) fn try_select(
     let limit = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()?;
     let offset = limit.map_or(0, |l| l.offset);
     let count = limit.map(|l| l.count);
+    let mut matched = 0;
+    let mut aggregated = None;
     let (out, examined) = if let Some(plan) = plan_order(q)? {
         let mut out = Vec::new();
         let examined = if count == Some(0) {
             0
         } else {
             let count = count.map(|c| c as u64);
-            let Some(examined) =
+            let Some((examined, met)) =
                 read_matching(store, q, &plan, offset as u64, count, &mut |row| {
                     out.push(eval_expanded_row(
                         q.expanded,
@@ -1318,6 +1335,7 @@ pub(super) fn try_select(
             else {
                 return Ok(None);
             };
+            matched = met;
             examined
         };
         (out, examined)
@@ -1325,6 +1343,9 @@ pub(super) fn try_select(
         let Some((rows, examined)) = summarize(store, q, summary)? else {
             return Ok(None);
         };
+        if q.plan.has_group_or_agg {
+            aggregated = Some(rows.len() as u64);
+        }
         let rows = rows
             .into_iter()
             .skip(offset)
@@ -1336,9 +1357,288 @@ pub(super) fn try_select(
     };
     if let Some(telemetry) = telemetry {
         let elapsed = started.map_or(Duration::ZERO, |s| s.elapsed());
+        telemetry.used_index_order = true;
         telemetry.base_scan = OpTiming::from_elapsed(elapsed, examined, 1);
+        telemetry.base_filter = q
+            .stmt
+            .where_clause
+            .as_ref()
+            .map(|_| OpTiming::from_elapsed(elapsed, matched, 1));
+        telemetry.group_agg = aggregated.map(|rows| OpTiming::from_elapsed(elapsed, rows, 1));
+        telemetry.limit = q
+            .stmt
+            .limit
+            .map(|_| OpTiming::from_elapsed(elapsed, out.len() as u64, 1));
         telemetry.total_output_rows = out.len() as u64;
         telemetry.total_ms = duration_ms(elapsed);
     }
     Ok(Some(out))
+}
+
+/// The read that `EXPLAIN` shows for a `SELECT` that [`try_select`] answers from an index.
+enum Read {
+    /// `MIN` and `MAX` read off the ends of indexes.
+    OptimizedAway,
+    /// Rows in index order.
+    InOrder(OrderedPlan),
+    /// One entry per distinct value.
+    SkipScan(OrderedPlan),
+}
+
+fn shown_read(store: &mut QueryStore<'_>, q: &Select<'_>) -> Result<Option<Read>, SqlError> {
+    if let Some(plan) = plan_order(q)? {
+        let limit = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()?;
+        let too_many = limit.is_some_and(|l| l.count > 0)
+            && too_many_lookups(
+                store,
+                q,
+                &plan,
+                limit.map_or(0, |l| l.offset as u64),
+                limit.map(|l| l.count as u64),
+            )?;
+        return Ok((!too_many).then_some(Read::InOrder(plan)));
+    }
+    let read = match plan_summary(q)? {
+        None => None,
+        Some(Summary::Extremes(mut plans)) => {
+            if plans.iter().all(|(_, p)| p.exact) {
+                Some(Read::OptimizedAway)
+            } else {
+                plans.pop().map(|(_, p)| Read::InOrder(p))
+            }
+        }
+        Some(Summary::Counts(mut plans)) => plans.pop().map(|(_, p)| Read::SkipScan(p)),
+        Some(Summary::Values(_, plan)) => Some(Read::SkipScan(plan)),
+    };
+    // With uncommitted or newer versions of its rows the table is not skip-scanned.
+    if matches!(read, Some(Read::SkipScan(_)))
+        && matches!(
+            store.snapshot_change_flags(&q.table().table_name)?,
+            Some((_, local, history, _)) if local || history
+        )
+    {
+        return Ok(None);
+    }
+    Ok(read)
+}
+
+/// What the plan reads, in the terms of `EXPLAIN`.
+struct Described {
+    access_type: &'static str,
+    key: String,
+    key_len: usize,
+    /// How many leading key columns are compared with a constant.
+    refs: usize,
+    /// Whether some rows that are read are dropped by `WHERE`.
+    filtered: bool,
+    covering: bool,
+}
+
+impl Described {
+    fn of(q: &Select<'_>, plan: &OrderedPlan) -> Self {
+        let bt = q.table();
+        let schema = &bt.schema;
+        let bounded = plan.fixed + usize::from(plan.range);
+        let used = if bounded > 0 { bounded } else { plan.key.own };
+        let primary_holds_all = plan.index.is_none()
+            && bt.layout_mode == TableLayoutMode::Clustered
+            && q.plan.needed[0]
+                .iter()
+                .all(|c| schema.pk_cols().contains(c));
+        Self {
+            access_type: if plan.range {
+                "range"
+            } else if plan.fixed > 0 {
+                "ref"
+            } else {
+                "index"
+            },
+            key: plan
+                .index
+                .map_or_else(|| "PRIMARY".to_owned(), |i| schema.indexes[i].name.clone()),
+            key_len: plan.key.cols[..used]
+                .iter()
+                .map(|&c| col_type_key_len(&schema.columns[c]))
+                .sum(),
+            refs: if plan.range { 0 } else { plan.fixed },
+            // A range is checked against its rows again, as MySQL reports it.
+            filtered: q.stmt.where_clause.is_some() && (!plan.exact || plan.range),
+            covering: plan.covering || primary_holds_all,
+        }
+    }
+}
+
+/// How many entries the read is expected to visit.
+fn expected_rows(
+    store: &mut QueryStore<'_>,
+    q: &Select<'_>,
+    plan: &OrderedPlan,
+) -> Result<u64, SqlError> {
+    if plan.by_planner
+        && let Some(rows) = q.plan.base.est_rows
+    {
+        return Ok(rows.round().max(0.0) as u64);
+    }
+    let table = bound_table_row_count(store, q.table())?;
+    let limit = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()?;
+    Ok(limit.map_or(table, |l| {
+        table.min((l.offset.saturating_add(l.count)) as u64)
+    }))
+}
+
+/// The `EXPLAIN` row of a `SELECT` answered from an index, if this one is.
+pub(super) fn explain_row(
+    store: &mut QueryStore<'_>,
+    q: &Select<'_>,
+    id: i64,
+    select_type: &str,
+    possible_keys: &Value,
+) -> Result<Option<Vec<Value>>, SqlError> {
+    let Some(read) = shown_read(store, q)? else {
+        return Ok(None);
+    };
+    let text = |s: &str| Value::Text(s.to_owned());
+    let (plan, skip_scan) = match &read {
+        Read::OptimizedAway => {
+            let mut row = vec![Value::BigInt(id), text(select_type)];
+            row.resize(9, Value::Null);
+            row.push(text("Select tables optimized away"));
+            return Ok(Some(row));
+        }
+        Read::InOrder(plan) => (plan, false),
+        Read::SkipScan(plan) => (plan, true),
+    };
+    let described = Described::of(q, plan);
+    let mut extras = Vec::new();
+    if described.filtered {
+        extras.push("Using where");
+    }
+    if plan.reverse {
+        extras.push("Backward index scan");
+    }
+    if described.covering {
+        extras.push(if skip_scan {
+            "Using index for group-by"
+        } else {
+            "Using index"
+        });
+    }
+    let refs = if skip_scan { 0 } else { described.refs };
+    Ok(Some(vec![
+        Value::BigInt(id),
+        text(select_type),
+        text(&q.table().alias),
+        text(if skip_scan {
+            "range"
+        } else {
+            described.access_type
+        }),
+        possible_keys.clone(),
+        text(&described.key),
+        text(&described.key_len.to_string()),
+        if refs > 0 {
+            text(&vec!["const"; refs].join(","))
+        } else {
+            Value::Null
+        },
+        Value::BigInt(expected_rows(store, q, plan)? as i64),
+        if extras.is_empty() {
+            Value::Null
+        } else {
+            text(&extras.join("; "))
+        },
+    ]))
+}
+
+/// The `EXPLAIN FORMAT=TREE` of a `SELECT` answered from an index, if this one is. With
+/// `telemetry`, as the statement actually ran.
+pub(super) fn explain_tree(
+    store: &mut QueryStore<'_>,
+    q: &Select<'_>,
+    telemetry: Option<&QueryExecTelemetry>,
+) -> Result<Option<PlanNode>, SqlError> {
+    if telemetry.is_some_and(|t| !t.used_index_order) {
+        return Ok(None);
+    }
+    let Some(read) = shown_read(store, q)? else {
+        return Ok(None);
+    };
+    let alias = &q.table().alias;
+    let actual = telemetry.map(|t| t.base_scan.to_actual_stats());
+    let mut node = match &read {
+        Read::OptimizedAway => PlanNode::new("Rows fetched before execution", 0.0, 1.0)
+            .with_extra(vec!["Select tables optimized away".to_owned()])
+            .with_actual_opt(telemetry.map(|t| {
+                OpTiming {
+                    rows: 1,
+                    ..t.base_scan
+                }
+                .to_actual_stats()
+            })),
+        Read::InOrder(plan) | Read::SkipScan(plan) => {
+            let skip_scan = matches!(read, Read::SkipScan(_));
+            let described = Described::of(q, plan);
+            let index = if described.covering {
+                "Covering index"
+            } else {
+                "Index"
+            };
+            let mut op = match (skip_scan, described.access_type) {
+                (true, _) => format!("{index} skip scan for deduplication on {alias}"),
+                (false, "range") => format!("{index} range scan on {alias}"),
+                (false, "ref") => format!("{index} lookup on {alias}"),
+                (false, _) => format!("{index} scan on {alias}"),
+            };
+            op.push_str(&format!(" using {}", described.key));
+            if plan.reverse {
+                op.push_str(" (reverse)");
+            }
+            let rows = expected_rows(store, q, plan)? as f64;
+            let mut node = PlanNode::new(op, 0.35 + rows * 0.1, rows)
+                .with_table_meta(
+                    alias.clone(),
+                    if skip_scan {
+                        "range"
+                    } else {
+                        described.access_type
+                    },
+                    Some(described.key),
+                    Some(described.key_len.to_string()),
+                )
+                .with_actual_opt(actual);
+            if described.filtered
+                && let Some(w) = &q.stmt.where_clause
+            {
+                let condition = format_expr_brief(w, Some(&q.plan.scope));
+                node = PlanNode::new(format!("Filter: ({condition})"), node.cost, rows)
+                    .with_attached_condition(condition)
+                    .with_actual_opt(
+                        telemetry
+                            .and_then(|t| t.base_filter.as_ref().map(OpTiming::to_actual_stats)),
+                    )
+                    .with_child(node);
+            }
+            node
+        }
+    };
+    if q.plan.has_group_or_agg {
+        node = PlanNode::new("Aggregate", node.cost, 1.0)
+            .with_actual_opt(
+                telemetry.and_then(|t| t.group_agg.as_ref().map(OpTiming::to_actual_stats)),
+            )
+            .with_child(node);
+    }
+    if let Some(limit) = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()? {
+        let op = if limit.offset > 0 {
+            format!("Limit/Offset: {}/{} row(s)", limit.count, limit.offset)
+        } else {
+            format!("Limit: {} row(s)", limit.count)
+        };
+        node = PlanNode::new(op, node.cost, node.est_rows.min(limit.count as f64))
+            .with_actual_opt(
+                telemetry.and_then(|t| t.limit.as_ref().map(OpTiming::to_actual_stats)),
+            )
+            .with_child(node);
+    }
+    Ok(Some(node))
 }

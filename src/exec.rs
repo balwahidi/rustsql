@@ -36200,7 +36200,23 @@ fn explain_select_rows(
             extras.push("Using filesort");
         }
 
-        if !is_identity_order(&plan.exec_order) {
+        let aliases = AliasMap::new(&expanded);
+        let select = ordered::Select {
+            stmt,
+            plan: &plan,
+            expanded: &expanded,
+            aliases: &aliases,
+            ctx,
+            params,
+        };
+        let from_index = if outer.is_none() {
+            ordered::explain_row(store, &select, id, eff_select_type, &poss)?
+        } else {
+            None
+        };
+        if let Some(row) = from_index {
+            main_rows.push(row);
+        } else if !is_identity_order(&plan.exec_order) {
             let rplan = build_reordered_join_plan(store, stmt, &plan, ctx, params)?;
             let driving_bt = &plan.scope.tables[rplan.driving_table_idx];
             let driving_rows = bound_table_row_count(store, driving_bt)?;
@@ -36927,6 +36943,19 @@ fn build_select_plan_tree(
         depth,
     )?;
     let aliases = AliasMap::new(&expanded);
+    let select = ordered::Select {
+        stmt,
+        plan: &plan,
+        expanded: &expanded,
+        aliases: &aliases,
+        ctx,
+        params,
+    };
+    if outer.is_none()
+        && let Some(node) = ordered::explain_tree(store, &select, telemetry)?
+    {
+        return Ok(node.with_select_meta(id, eff_select_type));
+    }
 
     let base_bt = &plan.scope.tables[0];
     let base_alias = &base_bt.alias;
