@@ -1,6 +1,7 @@
 mod correlated;
 mod ordered;
 mod scan;
+mod sort;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -20642,21 +20643,8 @@ fn execute_recursive_cte(
                 (o.direction, c)
             })
             .collect();
-        let cmp = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| {
-            for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
-                let ord = sql_cmp_values_with_collation(va, vb, coll);
-                let directed = match dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
-                if directed != Ordering::Equal {
-                    return directed;
-                }
-            }
-            Ordering::Equal
-        };
         let keep = resolved_limit.map(|lim| lim.offset.saturating_add(lim.count));
-        sort_query_pairs(&mut rows_with_keys, keep, ctx, cmp)?;
+        sort_query_pairs(&mut rows_with_keys, keep, ctx, &dirs)?;
         total_rows = rows_with_keys.into_iter().map(|(r, _)| r).collect();
     }
     if let Some(lim) = resolved_limit {
@@ -24275,8 +24263,28 @@ fn sort_query_pairs(
     rows: &mut Vec<SortPair>,
     keep: Option<usize>,
     ctx: EvalCtx<'_>,
-    cmp: impl Fn(&SortPair, &SortPair) -> Ordering,
+    terms: &[sort::SortTerm],
 ) -> Result<bool, SqlError> {
+    if let Some(sorted) =
+        sort::sort_rows(rows.len(), terms, keep, ctx, |row, term| &rows[row].1[term])?
+    {
+        *rows = sort::take_rows(rows, &sorted.order);
+        return Ok(sorted.top_k);
+    }
+    // Values of different kinds are compared pair by pair.
+    let cmp = |a: &SortPair, b: &SortPair| {
+        for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(terms) {
+            let ord = sql_cmp_values_with_collation(va, vb, coll);
+            let directed = match dir {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
+            };
+            if directed != Ordering::Equal {
+                return directed;
+            }
+        }
+        Ordering::Equal
+    };
     let budget = ctx.config.sort_buffer_size;
     if let Some(k) = keep
         && top_k_fits(rows, k, budget, |(r, keys)| {
@@ -25183,21 +25191,8 @@ fn execute_union_inner(
                     (o.direction, c)
                 })
                 .collect();
-            let cmp = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| {
-                for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
-                    let ord = sql_cmp_values_with_collation(va, vb, coll);
-                    let directed = match dir {
-                        SortDirection::Asc => ord,
-                        SortDirection::Desc => ord.reverse(),
-                    };
-                    if directed != Ordering::Equal {
-                        return directed;
-                    }
-                }
-                Ordering::Equal
-            };
             let keep = resolved_limit.map(|lim| lim.offset.saturating_add(lim.count));
-            used_top_k = sort_query_pairs(&mut rows_with_keys, keep, ctx, cmp)?;
+            used_top_k = sort_query_pairs(&mut rows_with_keys, keep, ctx, &dirs)?;
             rows = rows_with_keys.into_iter().map(|(r, _)| r).collect();
         }
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_sort) {
@@ -25228,58 +25223,6 @@ fn execute_union_inner(
         derived_collations,
         rows,
     })
-}
-
-struct DirectTopKEntry<'a> {
-    row_idx: usize,
-    rows: &'a [Vec<Value>],
-    specs: &'a [(usize, SortDirection, Collation)],
-}
-
-impl DirectTopKEntry<'_> {
-    #[inline]
-    fn cmp_rows(
-        a_idx: usize,
-        b_idx: usize,
-        rows: &[Vec<Value>],
-        specs: &[(usize, SortDirection, Collation)],
-    ) -> Ordering {
-        let ra = &rows[a_idx];
-        let rb = &rows[b_idx];
-        for &(col_idx, dir, coll) in specs {
-            let ord = sql_cmp_values_with_collation(&ra[col_idx], &rb[col_idx], coll);
-            let directed = match dir {
-                SortDirection::Asc => ord,
-                SortDirection::Desc => ord.reverse(),
-            };
-            if directed != Ordering::Equal {
-                return directed;
-            }
-        }
-        a_idx.cmp(&b_idx)
-    }
-}
-
-impl PartialEq for DirectTopKEntry<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.row_idx == other.row_idx
-    }
-}
-
-impl Eq for DirectTopKEntry<'_> {}
-
-impl Ord for DirectTopKEntry<'_> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        Self::cmp_rows(self.row_idx, other.row_idx, self.rows, self.specs)
-    }
-}
-
-impl PartialOrd for DirectTopKEntry<'_> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 struct ExprTopKEntry<'a> {
@@ -26134,6 +26077,75 @@ fn execute_select_inner(
         });
     }
 
+    // Only defer projection when every SELECT item is side-effect-free and infallible
+    // (no scalar subqueries, casts, functions, arithmetic, or user-var assignments) so runtime
+    // errors on discarded rows (e.g. scalar subquery cardinality 1242) are never hidden!
+    let expr_is_infallible_simple = |e: &Expr<'_>| {
+        matches!(
+            &e.kind,
+            ExprKind::NullLit
+                | ExprKind::BoolLit(_)
+                | ExprKind::IntLit(_)
+                | ExprKind::DecLit(_)
+                | ExprKind::StrLit(_)
+                | ExprKind::HexLit(_)
+                | ExprKind::BitLit(_, _)
+                | ExprKind::Placeholder(_)
+                | ExprKind::Column { .. }
+                | ExprKind::SysVar { .. }
+                | ExprKind::UserVar(_)
+                | ExprKind::CurrentUser
+                | ExprKind::ConnectionId
+        )
+    };
+    let select_projection_safe_to_defer = expanded.iter().all(|it| match it.kind {
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => true,
+        ExpandedSelectKind::Expr(e) => expr_is_infallible_simple(e),
+    });
+    let order_by_safe_to_skip = stmt
+        .order_by
+        .iter()
+        .all(|ob| expr_is_infallible_simple(&ob.expr));
+    let order_has_user_var_assign = stmt
+        .order_by
+        .iter()
+        .any(|ob| expr_has_user_var_assign(&ob.expr));
+    let defer_projection = select_projection_safe_to_defer && !order_has_user_var_assign;
+    let order_cols: Vec<Option<usize>> = stmt
+        .order_by
+        .iter()
+        .map(|ob| resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause"))
+        .collect();
+    let order_terms: Vec<sort::SortTerm> = stmt
+        .order_by
+        .iter()
+        .map(|ob| {
+            let c = infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
+                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+            (ob.direction, c)
+        })
+        .collect();
+    // `ORDER BY` columns with a `LIMIT`: rows that cannot be in the result need not leave the scan.
+    let first_columns: Option<Vec<usize>> = (stmt.joins.is_empty()
+        && base_order_mode == BaseScanOrderMode::None
+        && !plan.has_group_or_agg
+        && !plan.has_window
+        && !stmt.distinct
+        && stmt.having.is_none()
+        && exists_target_rows.is_none()
+        && defer_projection)
+        .then(|| order_cols.iter().copied().collect())
+        .flatten();
+    let first_rows = match (&first_columns, resolved_limit) {
+        (Some(columns), Some(lim)) if !columns.is_empty() && lim.count > 0 => Some(scan::First {
+            keep: lim.offset.saturating_add(lim.count),
+            columns,
+            terms: &order_terms,
+        }),
+        _ => None,
+    };
+    let mut only_first_rows = false;
+
     let mut post_join_applied = false;
     let mut streaming_join_ordered = false;
     let mut enforced_where_terms: HashSet<usize> = HashSet::new();
@@ -26230,6 +26242,7 @@ fn execute_select_inner(
                 pushed_base_filter,
                 &base_only_terms,
                 exists_stop_limit.filter(|_| stmt.joins.is_empty()),
+                first_rows,
                 row_env,
             )?
         } else {
@@ -26245,6 +26258,7 @@ fn execute_select_inner(
                 }
             }
             row_terms = scanned.unchecked;
+            only_first_rows = scanned.only_first;
             combined_rows = match scanned.rows {
                 scan::ScannedRows::Rows(rows) => rows,
                 scan::ScannedRows::Groups(groups) => {
@@ -27913,40 +27927,7 @@ fn execute_select_inner(
     }
 
     // Fast Streaming Bounded Top-K Heap Sort (`ORDER BY ... LIMIT K` where `2*K < N && K <= 8192`):
-    // scans all rows with zero allocations on direct columns and projects ONLY the `<= lim.count`
-    // winning rows. Only defer projection when every SELECT item is side-effect-free and infallible
-    // (no scalar subqueries, casts, functions, arithmetic, or user-var assignments) so runtime
-    // errors on discarded rows (e.g. scalar subquery cardinality 1242) are never hidden!
-    let expr_is_infallible_simple = |e: &Expr<'_>| {
-        matches!(
-            &e.kind,
-            ExprKind::NullLit
-                | ExprKind::BoolLit(_)
-                | ExprKind::IntLit(_)
-                | ExprKind::DecLit(_)
-                | ExprKind::StrLit(_)
-                | ExprKind::HexLit(_)
-                | ExprKind::BitLit(_, _)
-                | ExprKind::Placeholder(_)
-                | ExprKind::Column { .. }
-                | ExprKind::SysVar { .. }
-                | ExprKind::UserVar(_)
-                | ExprKind::CurrentUser
-                | ExprKind::ConnectionId
-        )
-    };
-    let select_projection_safe_to_defer = expanded.iter().all(|it| match it.kind {
-        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => true,
-        ExpandedSelectKind::Expr(e) => expr_is_infallible_simple(e),
-    });
-    let order_by_safe_to_skip = stmt
-        .order_by
-        .iter()
-        .all(|ob| expr_is_infallible_simple(&ob.expr));
-    let order_has_user_var_assign = stmt
-        .order_by
-        .iter()
-        .any(|ob| expr_has_user_var_assign(&ob.expr));
+    // projects ONLY the `<= lim.count` winning rows.
     if !already_ordered
         && !stmt.order_by.is_empty()
         && !stmt.distinct
@@ -28009,19 +27990,10 @@ fn execute_select_inner(
             });
         }
         let keep_k = lim.offset.saturating_add(lim.count);
-        let order_cols: Vec<Option<usize>> = stmt
-            .order_by
-            .iter()
-            .map(|ob| resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause"))
-            .collect();
-
-        let defer_projection = select_projection_safe_to_defer && !order_has_user_var_assign;
         let budget = ctx.config.sort_buffer_size;
-        let fits = if defer_projection && order_cols.iter().all(Option::is_some) {
-            // Direct entries borrow the input and order specs. Only the heap
-            // entries themselves consume per-winner sort memory.
+        let direct = defer_projection && order_cols.iter().all(Option::is_some);
+        let fits = if direct {
             should_use_top_k(combined_rows.len(), keep_k)
-                && keep_k <= budget / std::mem::size_of::<DirectTopKEntry<'_>>()
         } else {
             top_k_fits(&combined_rows, keep_k, budget, |r| estimate_row_bytes(r))
         };
@@ -28031,16 +28003,6 @@ fn execute_select_inner(
                 // Bounded-memory eager Top-K heap: evaluates EVERY row's SELECT & ORDER BY
                 // (preserving all subquery/cast/arithmetic errors and @user_var assignments)
                 // while retaining at most `keep_k` projected rows in memory instead of O(N)!
-                let dirs: Vec<(SortDirection, Collation)> = stmt
-                    .order_by
-                    .iter()
-                    .map(|ob| {
-                        let c =
-                            infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
-                                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
-                        (ob.direction, c)
-                    })
-                    .collect();
                 let mut heap: BinaryHeap<EagerTopKEntry<'_>> =
                     BinaryHeap::with_capacity(keep_k + 1);
                 for (row_idx, row) in combined_rows.iter().enumerate() {
@@ -28078,7 +28040,7 @@ fn execute_select_inner(
                             keys: sort_keys,
                             proj,
                             row_idx,
-                            dirs: &dirs,
+                            dirs: &order_terms,
                         });
                     } else {
                         let beats = {
@@ -28088,7 +28050,7 @@ fn execute_select_inner(
                                 row_idx,
                                 &worst.keys,
                                 worst.row_idx,
-                                &dirs,
+                                &order_terms,
                             ) == Ordering::Less
                         };
                         if beats {
@@ -28127,60 +28089,23 @@ fn execute_select_inner(
                     rows,
                 });
             }
-            let winner_indices: Vec<usize> = if order_cols.iter().all(Option::is_some) {
-                // Zero-allocation direct-column bounded max-heap!
-                let order_specs: Vec<(usize, SortDirection, Collation)> = order_cols
-                    .into_iter()
-                    .zip(stmt.order_by.iter())
-                    .map(|(col_opt, ob)| {
-                        let c =
-                            infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
-                                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
-                        (col_opt.expect("all Some"), ob.direction, c)
-                    })
-                    .collect();
-                let mut heap: BinaryHeap<DirectTopKEntry<'_>> = BinaryHeap::with_capacity(keep_k);
-                for row_idx in 0..combined_rows.len() {
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if heap.len() < keep_k {
-                        heap.push(DirectTopKEntry {
-                            row_idx,
-                            rows: &combined_rows,
-                            specs: &order_specs,
-                        });
-                    } else {
-                        let worst_idx = heap.peek().expect("heap non-empty").row_idx;
-                        if DirectTopKEntry::cmp_rows(
-                            row_idx,
-                            worst_idx,
-                            &combined_rows,
-                            &order_specs,
-                        ) == Ordering::Less
-                        {
-                            heap.peek_mut().expect("heap non-empty").row_idx = row_idx;
-                        }
-                    }
-                }
-                heap.into_sorted_vec()
+            let sorted = if direct {
+                let value = |row: usize, term: usize| {
+                    order_cols[term].map_or(&Value::Null, |col| &combined_rows[row][col])
+                };
+                sort::sort_rows(combined_rows.len(), &order_terms, Some(keep_k), ctx, value)?
+            } else {
+                None
+            };
+            let winner_indices: Vec<usize> = if let Some(sorted) = sorted {
+                sorted
+                    .order
                     .into_iter()
                     .skip(lim.offset)
-                    .take(lim.count)
-                    .map(|e| e.row_idx)
+                    .map(|row| row as usize)
                     .collect()
             } else {
                 // General ORDER BY expressions with reusable candidate key buffer!
-                let dirs: Vec<(SortDirection, Collation)> = stmt
-                    .order_by
-                    .iter()
-                    .map(|ob| {
-                        let c =
-                            infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
-                                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
-                        (ob.direction, c)
-                    })
-                    .collect();
                 let mut heap: BinaryHeap<ExprTopKEntry<'_>> = BinaryHeap::with_capacity(keep_k + 1);
                 let mut cand_keys: Vec<Value> = Vec::with_capacity(stmt.order_by.len());
                 for (row_idx, row) in combined_rows.iter().enumerate() {
@@ -28221,7 +28146,7 @@ fn execute_select_inner(
                         heap.push(ExprTopKEntry {
                             keys: pushed,
                             row_idx,
-                            dirs: &dirs,
+                            dirs: &order_terms,
                         });
                     } else {
                         let beats = {
@@ -28231,7 +28156,7 @@ fn execute_select_inner(
                                 row_idx,
                                 &worst.keys,
                                 worst.row_idx,
-                                &dirs,
+                                &order_terms,
                             ) == Ordering::Less
                         };
                         if beats {
@@ -28346,9 +28271,17 @@ fn execute_select_inner(
             }
             Ordering::Equal
         };
+        let terms: Vec<sort::SortTerm> = order_specs.iter().map(|&(_, d, c)| (d, c)).collect();
         if combined_rows.len() > 1 {
             let keep = resolved_limit.map(|lim| lim.offset.saturating_add(lim.count));
-            if let Some(k) = keep
+            if let Some(sorted) =
+                sort::sort_rows(combined_rows.len(), &terms, keep, ctx, |row, term| {
+                    &combined_rows[row][order_specs[term].0]
+                })?
+            {
+                used_top_k = sorted.top_k;
+                combined_rows = sort::take_rows(&mut combined_rows, &sorted.order);
+            } else if let Some(k) = keep
                 && top_k_fits(&combined_rows, k, ctx.config.sort_buffer_size, |r| {
                     estimate_row_bytes(r)
                 })
@@ -28397,7 +28330,7 @@ fn execute_select_inner(
         }
         if let Some(tel) = telemetry.as_deref_mut() {
             tel.sort = sort_timing;
-            tel.used_top_k_sort = used_top_k;
+            tel.used_top_k_sort = used_top_k || only_first_rows;
             if resolved_limit.is_some() {
                 tel.limit =
                     t_lim.map(|s| OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1));
@@ -28958,23 +28891,10 @@ fn execute_select_inner(
         let t_sort = collect_timing.then(Instant::now);
         let mut used_top_k = false;
         if rows_with_keys.len() > 1 {
-            let cmp = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| {
-                for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(order_dirs.iter()) {
-                    let ord = sql_cmp_values_with_collation(va, vb, coll);
-                    let directed = match dir {
-                        SortDirection::Asc => ord,
-                        SortDirection::Desc => ord.reverse(),
-                    };
-                    if directed != Ordering::Equal {
-                        return directed;
-                    }
-                }
-                Ordering::Equal
-            };
             let keep = resolved_limit
                 .filter(|_| !stmt.distinct)
                 .map(|lim| lim.offset.saturating_add(lim.count));
-            used_top_k = sort_query_pairs(&mut rows_with_keys, keep, ctx, cmp)?;
+            used_top_k = sort_query_pairs(&mut rows_with_keys, keep, ctx, &order_dirs)?;
         }
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_sort) {
             tel.sort = Some(OpTiming::from_elapsed(
@@ -28982,7 +28902,7 @@ fn execute_select_inner(
                 rows_with_keys.len() as u64,
                 1,
             ));
-            tel.used_top_k_sort = used_top_k;
+            tel.used_top_k_sort = used_top_k || only_first_rows;
         }
     }
 

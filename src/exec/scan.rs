@@ -13,6 +13,7 @@ mod membership;
 use std::cell::OnceCell;
 
 use self::membership::{Candidate, Membership};
+use super::sort::FirstRows;
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
@@ -55,7 +56,7 @@ impl<'a> RowRef<'a> {
     }
 
     #[inline]
-    fn column(&self, idx: usize) -> Result<EvalValue<'a>, SqlError> {
+    pub(super) fn column(&self, idx: usize) -> Result<EvalValue<'a>, SqlError> {
         match &self.cells {
             Cells::Values(values) => Ok(value_to_eval(&values[idx])),
             Cells::Encoded { row, columns, .. } => Ok(match row.column(idx)? {
@@ -181,8 +182,22 @@ pub(super) struct Scan<'a> {
     pub(super) needed: Option<u64>,
 }
 
-/// Rows that passed a filter, and the number of rows read.
-type FilteredRows = (Vec<Vec<Value>>, u64);
+/// Rows that passed a filter.
+struct FilteredRows {
+    rows: Vec<Vec<Value>>,
+    read: u64,
+    /// Rows that passed. More than there are `rows` if some could not be in the result.
+    passed: u64,
+}
+
+/// The first rows of an `ORDER BY` over columns are all that is wanted.
+#[derive(Clone, Copy)]
+pub(super) struct First<'a> {
+    pub(super) keep: usize,
+    /// The columns, one for each term.
+    pub(super) columns: &'a [usize],
+    pub(super) terms: &'a [sort::SortTerm],
+}
 
 impl Scan<'_> {
     /// Passes every row to `visit` until it returns `false`. Returns `false`, having visited
@@ -416,6 +431,7 @@ impl Scan<'_> {
         compiler: &Compiler<'_>,
         filter: &RowFilter<'_>,
         limit: Option<usize>,
+        first: Option<First<'_>>,
     ) -> Result<Option<FilteredRows>, SqlError> {
         let env = &compiler.env;
         // An index has an order of its own, and may not have the primary key.
@@ -433,6 +449,25 @@ impl Scan<'_> {
         };
         let mut rows = Vec::new();
         let mut read = 0;
+        // Rows that are sorted below arrive in another order than equal ones have to keep.
+        if let Some(first) = first.filter(|_| in_key_order) {
+            for &column in first.columns {
+                compiler.column(column);
+            }
+            let budget = env.ctx.config.sort_buffer_size;
+            let mut kept = FirstRows::new(first.keep, first.columns, first.terms, budget);
+            let mut passed = 0;
+            let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
+                read += 1;
+                if filter.matches(&row, env)? {
+                    passed += 1;
+                    kept.add(row)?;
+                }
+                Ok(true)
+            })?;
+            let rows = kept.into_rows();
+            return Ok(scanned.then_some(FilteredRows { rows, read, passed }));
+        }
         let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
             read += 1;
             if filter.matches(&row, env)? {
@@ -449,7 +484,8 @@ impl Scan<'_> {
             keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
             rows = keyed.into_iter().map(|(_, row)| row).collect();
         }
-        Ok(scanned.then_some((rows, read)))
+        let passed = rows.len() as u64;
+        Ok(scanned.then_some(FilteredRows { rows, read, passed }))
     }
 
     /// Whether rows are stored by their key. Otherwise the table has row ids of its own, and its
@@ -1607,7 +1643,7 @@ enum Accumulator {
 /// Kinds of values that are only equal to values of the same kind when they are keys. A column of
 /// keys that mixes them is left to the interpreter.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyKind {
+pub(super) enum KeyKind {
     Int,
     Year,
     Bit,
@@ -1627,7 +1663,7 @@ const KEY_DECIMAL_SCALE: u8 = MAX_DECIMAL_VALUE_SCALE;
 
 /// Appends bytes that are equal for equal keys and that sort like the keys do. Returns `false` for
 /// a value that has no such form, or that is not of the same kind as the ones before it.
-fn append_key(
+pub(super) fn append_key(
     value: &EvalValue<'_>,
     collation: Collation,
     kind: &mut Option<KeyKind>,
@@ -1968,6 +2004,8 @@ pub(super) struct Scanned<'e> {
     pub(super) read: u64,
     /// Rows that passed the filter.
     pub(super) kept: u64,
+    /// Rows that cannot be among the first ones wanted may be missing.
+    pub(super) only_first: bool,
 }
 
 /// Rows read to see whether there are enough of them to run a subquery once for all.
@@ -2026,6 +2064,7 @@ pub(super) fn scan_base_table<'e>(
     pushed_filter: Option<RowColFilter>,
     terms: &[&'e Expr<'e>],
     limit: Option<usize>,
+    first: Option<First<'_>>,
     env: Env<'_>,
 ) -> Result<Option<Scanned<'e>>, SqlError> {
     let is_table_scan = matches!(
@@ -2053,8 +2092,8 @@ pub(super) fn scan_base_table<'e>(
     if !candidates.is_empty() {
         let mut trial = FIRST_TRIAL_ROWS;
         loop {
-            let found = scan.filtered(sq.store, &compiler, &filter, Some(trial))?;
-            let Some((rows, read)) = found else {
+            let found = scan.filtered(sq.store, &compiler, &filter, Some(trial), None)?;
+            let Some(FilteredRows { rows, read, .. }) = found else {
                 return Ok(None);
             };
             if rows.len() < trial {
@@ -2064,6 +2103,7 @@ pub(super) fn scan_base_table<'e>(
                     rows: ScannedRows::Rows(rows),
                     unchecked,
                     read,
+                    only_first: false,
                 }));
             }
             let mut enough = true;
@@ -2104,20 +2144,23 @@ pub(super) fn scan_base_table<'e>(
                 unchecked,
                 read,
                 kept,
+                only_first: false,
             }));
         }
     }
-    if filter.0.len() == usize::from(pushed_filter.is_some()) {
+    let first = first.filter(|_| unchecked.is_empty());
+    if first.is_none() && filter.0.len() == usize::from(pushed_filter.is_some()) {
         // Every row is needed as it is.
         return Ok(None);
     }
     let limit = limit.filter(|_| unchecked.is_empty());
-    let found = scan.filtered(sq.store, &compiler, &filter, limit)?;
-    Ok(found.map(|(rows, read)| Scanned {
-        kept: rows.len() as u64,
-        rows: ScannedRows::Rows(rows),
+    let found = scan.filtered(sq.store, &compiler, &filter, limit, first)?;
+    Ok(found.map(|found| Scanned {
+        only_first: found.rows.len() as u64 != found.passed,
+        rows: ScannedRows::Rows(found.rows),
         unchecked,
-        read,
+        read: found.read,
+        kept: found.passed,
     }))
 }
 

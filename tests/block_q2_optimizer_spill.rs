@@ -1205,7 +1205,7 @@ fn audit_r1_distinct_ordered_spill_skew_crosstype_errors_cancel_and_union_ea() {
                 } else {
                     format!("'K{:02}'", i % 10)
                 };
-                format!("({i}, {k}, '{}')", "p".repeat(80))
+                format!("({i}, {k}, '{}')", "p".repeat(110))
             })
             .collect();
         for chunk in rows.chunks(20) {

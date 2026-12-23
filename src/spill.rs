@@ -8,7 +8,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -33,7 +33,7 @@ pub const MIN_TMP_TABLE_SIZE: usize = 1_024;
 pub const MAX_TMP_TABLE_SIZE: usize = 1_073_741_824;
 
 /// Maximum number of sorted runs merged in a single k-way merge pass.
-const MAX_MERGE_FAN_IN: usize = 64;
+pub const MAX_MERGE_FAN_IN: usize = 64;
 
 /// Default number of partitions for Grace hash join.
 pub const DEFAULT_GRACE_PARTITIONS: usize = 16;
@@ -461,9 +461,30 @@ impl<'a> SpillFile<'a> {
         })
     }
 
-    /// Flushes and closes the writer, transitioning into an RAII [`SpillReader`].
-    pub fn finish_for_read(self) -> Result<SpillReader<'a>, SqlError> {
-        self.finish_closed()?.open()
+    /// Where the next record will start. See [`SpillReader::seek_record`].
+    pub fn position(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Flushes the writer and reads the file from its start through the same handle.
+    pub fn finish_for_read(mut self) -> Result<SpillReader<'a>, SqlError> {
+        let writer = self.file.take().expect("spill file open");
+        // On an error, `SpillFile::drop` deletes the file and releases its charge.
+        let file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)
+            .and_then(|mut file| file.seek(SeekFrom::Start(0)).map(|_| file))
+            .map_err(|err| spill_io_err(format!("spill flush failed: {err}")))?;
+        self.removed = true;
+        Ok(SpillReader {
+            path: std::mem::take(&mut self.path),
+            reader: Some(BufReader::with_capacity(SPILL_IO_BUF_BYTES, file)),
+            bytes_charged: self.bytes_written,
+            file_len: self.bytes_written,
+            bytes_read: 0,
+            removed: false,
+            arena: self.arena,
+        })
     }
 }
 
@@ -550,6 +571,23 @@ pub struct SpillReader<'a> {
 }
 
 impl SpillReader<'_> {
+    /// Makes the record that starts at `position` the next one to read.
+    pub fn seek_record(&mut self, position: u64) -> Result<(), SqlError> {
+        if position == self.bytes_read {
+            return Ok(());
+        }
+        let r = self.reader.as_mut().expect("spill reader open");
+        r.seek(SeekFrom::Start(position))
+            .map_err(|err| spill_io_err(format!("spill seek failed: {err}")))?;
+        self.bytes_read = position;
+        Ok(())
+    }
+
+    /// Where the next record starts.
+    pub fn position(&self) -> u64 {
+        self.bytes_read
+    }
+
     /// Reads and CRC32-verifies the next framed record, returning `Ok(None)` at clean EOF.
     pub fn read_record(&mut self) -> Result<Option<Vec<u8>>, SqlError> {
         let remaining = self.file_len.saturating_sub(self.bytes_read);
