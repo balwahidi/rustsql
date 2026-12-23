@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use rustsql::ast::Statement;
+use rustsql::server::CONNECTION_THREAD_STACK_BYTES;
 use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
 use rustsql::{
     AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
@@ -1120,6 +1121,24 @@ fn script_is_strictly_readonly(statements: &[&str], config: &SessionConfig) -> b
 }
 
 fn main() -> ExitCode {
+    // `import`, `dump` and recovery parse stored SQL as deeply as a connection does, which the
+    // platform's main thread (1 MiB on Windows) cannot hold.
+    let cli = thread::Builder::new()
+        .name("rustsql-main".to_owned())
+        .stack_size(CONNECTION_THREAD_STACK_BYTES)
+        .spawn(run_cli);
+    match cli {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(e) => {
+            eprintln!("error: could not start the main thread: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> ExitCode {
     let cmd = match parse_args() {
         Ok(cmd) => cmd,
         Err(msg) => {
