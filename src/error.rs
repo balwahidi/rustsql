@@ -148,6 +148,28 @@ impl SqlError {
         )
     }
 
+    #[must_use]
+    pub fn cannot_group_on(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1056,
+            "42000",
+            format!("Can't group on '{name}'"),
+            span,
+        )
+    }
+
+    #[must_use]
+    pub fn positional_window_order(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3592,
+            "HY000",
+            "Window '<unnamed window>': ORDER BY or PARTITION BY uses legacy position indication which is not supported, use expression.",
+            span,
+        )
+    }
+
     pub fn ambiguous_column(column: &str, context: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::UnknownColumn,

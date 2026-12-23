@@ -2756,7 +2756,8 @@ impl<'a> EvalSource<'a> {
     }
 }
 
-/// Optional map from `SELECT` output aliases to their expressions (used in `HAVING` and `ORDER BY`).
+/// The select items that `ExprKind::SelectRef` points at (used in `GROUP BY`, `HAVING` and
+/// `ORDER BY`), with their already computed values where the row has been projected.
 struct AliasMap<'a> {
     items: &'a [ExpandedSelectItem<'a>],
     projected: Option<&'a [Value]>,
@@ -2778,18 +2779,6 @@ impl<'a> AliasMap<'a> {
             items: self.items,
             projected: Some(projected),
         }
-    }
-
-    fn find(&self, name: &str) -> Option<&'a ExpandedSelectItem<'a>> {
-        self.items
-            .iter()
-            .find(|it| it.alias_name.eq_ignore_ascii_case(name))
-    }
-
-    fn find_index(&self, name: &str) -> Option<usize> {
-        self.items
-            .iter()
-            .position(|it| it.alias_name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -2847,6 +2836,349 @@ enum ExpandedSelectKind<'a> {
     ColumnGlobal(usize),
     Coalesced(usize),
     Expr(&'a Expr<'a>),
+}
+
+// ============================================================================
+// Binding GROUP BY / HAVING / ORDER BY to select items
+// ============================================================================
+
+/// The 0-based index of the item at 1-based `position`, or `1054` when there is none.
+fn position_index(
+    position: u64,
+    items: usize,
+    context: &str,
+    span: Span,
+) -> Result<usize, SqlError> {
+    usize::try_from(position)
+        .ok()
+        .filter(|p| (1..=items).contains(p))
+        .map(|p| p - 1)
+        .ok_or_else(|| SqlError::unknown_column(&position.to_string(), context, Some(span)))
+}
+
+/// What a column reference in this query's own `FROM` clause stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FromColumn {
+    Physical(usize),
+    Coalesced(usize),
+}
+
+impl FromColumn {
+    fn of_item(item: &ExpandedSelectItem<'_>) -> Option<Self> {
+        match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g) => Some(Self::Physical(g)),
+            ExpandedSelectKind::Coalesced(cc) => Some(Self::Coalesced(cc)),
+            ExpandedSelectKind::Expr(_) => None,
+        }
+    }
+}
+
+/// A `GROUP BY` item that is a plain column: `HAVING` sees it by name, ahead of any alias.
+struct GroupedColumn<'a> {
+    name: String,
+    column: Option<FromColumn>,
+    expr: Expr<'a>,
+}
+
+struct SelectBinder<'s, 'i> {
+    items: &'s [ExpandedSelectItem<'i>],
+    scope: Option<&'s QueryScope>,
+}
+
+impl SelectBinder<'_, '_> {
+    /// MySQL's select-list lookup: an expression wins over plain columns of the same name, and
+    /// two different columns under one name are ambiguous.
+    fn find_item(&self, name: &Ident<'_>, context: &str) -> Result<Option<usize>, SqlError> {
+        let mut found: Option<usize> = None;
+        let mut ambiguous = false;
+        for (idx, item) in self.items.iter().enumerate() {
+            if !item.alias_name.eq_ignore_ascii_case(name.name.as_ref()) {
+                continue;
+            }
+            let is_column = match item.kind {
+                ExpandedSelectKind::Expr(e) => matches!(e.kind, ExprKind::Column { .. }),
+                _ => true,
+            };
+            if !is_column {
+                return Ok(Some(idx));
+            }
+            match found {
+                None => found = Some(idx),
+                Some(prev) => {
+                    ambiguous |=
+                        FromColumn::of_item(&self.items[prev]) != FromColumn::of_item(item);
+                }
+            }
+        }
+        if ambiguous {
+            return Err(SqlError::ambiguous_column(
+                name.name.as_ref(),
+                context,
+                Some(name.span),
+            ));
+        }
+        Ok(found)
+    }
+
+    /// `Ok(None)` when the reference is not a column of this query's `FROM`; `Err` when it is
+    /// ambiguous (1052).
+    fn resolve_from(
+        &self,
+        schema: Option<&Ident<'_>>,
+        table: Option<&Ident<'_>>,
+        column: &Ident<'_>,
+        context: &str,
+    ) -> Result<Option<FromColumn>, SqlError> {
+        let Some(sc) = self.scope else {
+            return Ok(None);
+        };
+        match sc.resolve_column_or_coalesced(schema, table, column, context) {
+            Ok(ResolvedCol::Physical { global_idx, .. }) => {
+                Ok(Some(FromColumn::Physical(global_idx)))
+            }
+            Ok(ResolvedCol::Coalesced(cc)) => Ok(Some(FromColumn::Coalesced(cc))),
+            Err(e) if e.errno == 1052 => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn check_groupable(&self, idx: usize, span: Span) -> Result<(), SqlError> {
+        let item = &self.items[idx];
+        match item.kind {
+            ExpandedSelectKind::Expr(e) if expr_has_aggregate(e) || expr_has_window(e) => {
+                Err(SqlError::cannot_group_on(&item.alias_name, Some(span)))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A top-level `GROUP BY` item: a position, a name (a column of `FROM` before an alias), or
+    /// an expression.
+    fn bind_group_item(&self, expr: &mut Expr<'_>) -> Result<bool, SqlError> {
+        const CONTEXT: &str = "group statement";
+        let idx = if let Some(n) = expr.positional_literal() {
+            position_index(n, self.items.len(), CONTEXT, expr.span)?
+        } else if let ExprKind::Column {
+            schema: None,
+            table: None,
+            column,
+        } = &expr.kind
+        {
+            let alias = self.find_item(column, CONTEXT)?;
+            match (self.resolve_from(None, None, column, CONTEXT), alias) {
+                (Ok(None) | Err(_), Some(idx)) => idx,
+                (Err(e), None) => return Err(e),
+                _ => return Ok(false),
+            }
+        } else {
+            return self.bind_nested(expr, None, CONTEXT);
+        };
+        self.check_groupable(idx, expr.span)?;
+        expr.kind = ExprKind::SelectRef(idx);
+        Ok(true)
+    }
+
+    fn bind_order_item(&self, expr: &mut Expr<'_>) -> Result<bool, SqlError> {
+        const CONTEXT: &str = "order clause";
+        let idx = if let Some(n) = expr.positional_literal() {
+            position_index(n, self.items.len(), CONTEXT, expr.span)?
+        } else if let ExprKind::Column {
+            schema: None,
+            table: None,
+            column,
+        } = &expr.kind
+        {
+            // A select item comes before a column of `FROM`.
+            let Some(idx) = self.find_item(column, CONTEXT)? else {
+                return Ok(false);
+            };
+            let item = FromColumn::of_item(&self.items[idx]);
+            if item.is_some()
+                && matches!(self.resolve_from(None, None, column, CONTEXT), Ok(c) if c == item)
+            {
+                return Ok(false);
+            }
+            idx
+        } else {
+            return self.bind_nested(expr, None, CONTEXT);
+        };
+        expr.kind = ExprKind::SelectRef(idx);
+        Ok(true)
+    }
+
+    /// Names inside an expression. Without `having` a column of `FROM` comes first and an alias
+    /// is the fallback. In `HAVING` only grouped columns and select items are visible.
+    fn bind_nested<'a>(
+        &self,
+        expr: &mut Expr<'a>,
+        having: Option<&[GroupedColumn<'a>]>,
+        context: &str,
+    ) -> Result<bool, SqlError> {
+        let span = expr.span;
+        let mut changed = false;
+        let mut bind = |child: &mut Expr<'a>| {
+            changed |= self.bind_nested(child, having, context)?;
+            Ok::<(), SqlError>(())
+        };
+        match &mut expr.kind {
+            ExprKind::Column { .. } => {}
+            // Arguments of an aggregate are evaluated per row, where only columns are visible.
+            ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => return Ok(false),
+            // MySQL does not let a window specification see select aliases.
+            ExprKind::Window { args, .. } => {
+                args.iter_mut().try_for_each(bind)?;
+                return Ok(changed);
+            }
+            _ => {
+                expr.for_each_child_mut(&mut bind)?;
+                return Ok(changed);
+            }
+        }
+        let ExprKind::Column {
+            schema,
+            table,
+            column,
+        } = &expr.kind
+        else {
+            return Ok(false);
+        };
+        let bare = schema.is_none() && table.is_none();
+        let from = self.resolve_from(schema.as_deref(), table.as_ref(), column, context);
+        let Some(grouped) = having else {
+            return match from? {
+                None if bare => Ok(match self.find_item(column, context)? {
+                    Some(idx) => {
+                        expr.kind = ExprKind::SelectRef(idx);
+                        true
+                    }
+                    None => false,
+                }),
+                _ => Ok(false),
+            };
+        };
+        let from_column = from.as_ref().ok().copied().flatten();
+        if let Some(g) = grouped.iter().find(|g| {
+            g.name.eq_ignore_ascii_case(column.name.as_ref()) && (bare || g.column == from_column)
+        }) {
+            if from.is_ok() {
+                return Ok(false);
+            }
+            // Ambiguous in `FROM`, but `GROUP BY` says which one is meant.
+            expr.kind = g.expr.kind.clone();
+            return Ok(true);
+        }
+        if bare && let Some(idx) = self.find_item(column, context)? {
+            if from_column.is_some() && FromColumn::of_item(&self.items[idx]) == from_column {
+                return Ok(false);
+            }
+            expr.kind = ExprKind::SelectRef(idx);
+            return Ok(true);
+        }
+        // Not a column of this `FROM`: an outer reference, or unknown and reported by validation.
+        let Some(found) = from? else {
+            return Ok(false);
+        };
+        let visible = !bare
+            && self.items.iter().any(|item| match (item.kind, found) {
+                (ExpandedSelectKind::Coalesced(cc), FromColumn::Physical(g)) => self
+                    .scope
+                    .is_some_and(|sc| sc.coalesced_cols[cc].phys_globals.contains(&g)),
+                _ => FromColumn::of_item(item) == Some(found),
+            });
+        if visible {
+            Ok(false)
+        } else {
+            let display = format_qualified_col(schema.as_deref(), table.as_ref(), column);
+            Err(SqlError::unknown_column(&display, context, Some(span)))
+        }
+    }
+}
+
+/// Turns positions and alias names in `GROUP BY`, `HAVING` and `ORDER BY` into
+/// `ExprKind::SelectRef`, following MySQL's lookup order for each clause, so that every column
+/// name left behind means a column. Returns `None` when the statement needs no rewriting.
+fn bind_select_refs<'a>(
+    stmt: &SelectStmt<'a>,
+    items: &[ExpandedSelectItem<'_>],
+    scope: Option<&QueryScope>,
+) -> Result<Option<SelectStmt<'a>>, SqlError> {
+    if stmt.group_by.is_empty() && stmt.having.is_none() && stmt.order_by.is_empty() {
+        return Ok(None);
+    }
+    let binder = SelectBinder { items, scope };
+    let mut changed = false;
+
+    let mut group_by = stmt.group_by.clone();
+    for g in &mut group_by {
+        changed |= binder.bind_group_item(g)?;
+    }
+
+    let mut having = stmt.having.clone();
+    if let Some(h) = &mut having {
+        let grouped: Vec<GroupedColumn<'a>> = group_by
+            .iter()
+            .filter_map(|g| match &g.kind {
+                ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                } => Some(GroupedColumn {
+                    name: column.name.to_string(),
+                    column: binder
+                        .resolve_from(schema.as_deref(), table.as_ref(), column, "group statement")
+                        .ok()
+                        .flatten(),
+                    expr: g.clone(),
+                }),
+                // Grouped through an alias or position: `HAVING` also sees the column itself.
+                ExprKind::SelectRef(idx) => {
+                    let column = FromColumn::of_item(&items[*idx])?;
+                    let name = match column {
+                        FromColumn::Physical(g_idx) => {
+                            find_col_def_by_global(scope?, g_idx)?.1.name.clone()
+                        }
+                        FromColumn::Coalesced(cc) => scope?.coalesced_cols[cc].name.clone(),
+                    };
+                    Some(GroupedColumn {
+                        name,
+                        column: Some(column),
+                        expr: g.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        changed |= binder.bind_nested(h, Some(&grouped), "having clause")?;
+    }
+
+    let mut order_by = stmt.order_by.clone();
+    for ob in &mut order_by {
+        changed |= binder.bind_order_item(&mut ob.expr)?;
+    }
+
+    Ok(changed.then(|| SelectStmt {
+        group_by,
+        having,
+        order_by,
+        ..stmt.clone()
+    }))
+}
+
+/// Whether `ORDER BY` names a position or a select alias, so that sorting table rows by it
+/// directly (the single-table locking-read path) would be wrong.
+pub(crate) fn order_by_refers_to_select_list(stmt: &SelectStmt<'_>) -> bool {
+    stmt.order_by.iter().any(|ob| {
+        ob.expr.positional_literal().is_some()
+            || matches!(
+                &ob.expr.kind,
+                ExprKind::Column { schema: None, table: None, column }
+                    if stmt.projection.iter().any(|p| matches!(
+                        p,
+                        SelectProjectionItem::Expr { alias: Some(a), .. }
+                            if a.name.eq_ignore_ascii_case(column.name.as_ref())
+                    ))
+            )
+    })
 }
 
 // ============================================================================
@@ -5485,6 +5817,8 @@ pub fn sort_keyed_join_rows_for_select(
         params,
         0,
     )?;
+    let bound = bind_select_refs(stmt, &expanded, Some(scope))?;
+    let stmt = bound.as_ref().unwrap_or(stmt);
     let aliases = AliasMap::new(&expanded);
     let mut uncorrelated = HashSet::new();
     for item in &expanded {
@@ -5584,6 +5918,8 @@ pub fn execute_select_from_locked_rows(
         params,
         0,
     )?;
+    let bound = bind_select_refs(stmt, &expanded, Some(scope))?;
+    let stmt = bound.as_ref().unwrap_or(stmt);
     let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
     let aliases = AliasMap::new(&expanded);
 
@@ -6060,6 +6396,7 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
         ExprKind::UnaryPos(e)
@@ -6147,6 +6484,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
         ExprKind::UnaryPos(e)
@@ -6219,6 +6557,7 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
@@ -6300,6 +6639,7 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
@@ -6386,6 +6726,7 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
@@ -6529,6 +6870,7 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
@@ -6826,6 +7168,7 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
         ExprKind::CurrentUser => "current_user()".to_owned(),
         ExprKind::ConnectionId => "connection_id()".to_owned(),
         ExprKind::DefaultVal => "DEFAULT".to_owned(),
+        ExprKind::SelectRef(idx) => format!("select item {}", idx + 1),
     }
 }
 
@@ -7001,6 +7344,7 @@ fn collect_expr_outer_table_refs_best_effort(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
@@ -7328,6 +7672,7 @@ fn collect_expr_table_refs(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => Ok(()),
         ExprKind::UnaryPos(e)
@@ -7842,6 +8187,12 @@ fn validate_expr_full(
     depth: usize,
 ) -> Result<(), SqlError> {
     match &expr.kind {
+        ExprKind::SelectRef(idx) => match aliases.map(|am| &am.items[*idx].kind) {
+            Some(&ExpandedSelectKind::Expr(e)) if !allow_windows && expr_has_window(e) => {
+                Err(SqlError::window_not_allowed(context, Some(expr.span)))
+            }
+            _ => Ok(()),
+        },
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
@@ -7906,19 +8257,6 @@ fn validate_expr_full(
                         context,
                         Some(column.span),
                     ));
-                }
-                return Ok(());
-            }
-            if col_schema.is_none()
-                && table.is_none()
-                && let Some(am) = aliases
-                && let Some(item) = am.find(column.name.as_ref())
-            {
-                if !allow_windows
-                    && let ExpandedSelectKind::Expr(e) = item.kind
-                    && expr_has_window(e)
-                {
-                    return Err(SqlError::window_not_allowed(context, Some(column.span)));
                 }
                 return Ok(());
             }
@@ -9233,6 +9571,11 @@ fn infer_expr_type(
                 Some(column.span),
             ))
         }
+        // Only the executor's binder makes these, in clauses that are never typed on their own.
+        ExprKind::SelectRef(_) => Err(SqlError::unsupported(
+            "Select item reference outside its select list",
+            Some(expr.span),
+        )),
         ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
             let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
             let out_ct = match ct {
@@ -10157,54 +10500,14 @@ fn infer_expr_collation(
             CastType::Char(_) => Ok(conn_coercible),
             _ => Ok(numeric),
         },
+        ExprKind::SelectRef(idx) => {
+            Ok(aliases.map_or(conn_coercible, |am| am.items[*idx].derived_collation))
+        }
         ExprKind::Column {
             schema,
             table,
             column,
         } => {
-            if schema.is_none()
-                && table.is_none()
-                && let Some(am) = aliases
-                && let Some(idx) = am.find_index(column.name.as_ref())
-            {
-                return match am.items[idx].kind {
-                    ExpandedSelectKind::Expr(e) => infer_expr_collation(e, scope, None, ctx),
-                    ExpandedSelectKind::ColumnGlobal(g_idx) => {
-                        if let Some(sc) = scope
-                            && let Some((_, col_def)) = find_col_def_by_global(sc, g_idx)
-                        {
-                            if col_def.col_type.is_text_like() {
-                                Ok(DerivedCollation {
-                                    collation: col_def.collation,
-                                    coercibility: Coercibility::Implicit,
-                                })
-                            } else if matches!(
-                                col_def.col_type,
-                                ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
-                            ) {
-                                Ok(DerivedCollation {
-                                    collation: Collation::Binary,
-                                    coercibility: Coercibility::Implicit,
-                                })
-                            } else {
-                                Ok(numeric)
-                            }
-                        } else {
-                            Ok(conn_coercible)
-                        }
-                    }
-                    ExpandedSelectKind::Coalesced(cc_idx) => {
-                        if let Some(sc) = scope {
-                            Ok(coalesced_col_derived_collation(
-                                sc,
-                                &sc.coalesced_cols[cc_idx],
-                            ))
-                        } else {
-                            Ok(conn_coercible)
-                        }
-                    }
-                };
-            }
             if let Some(sc) = scope
                 && let Ok(resolved) = sc.resolve_column_or_coalesced(
                     schema.as_deref(),
@@ -10342,49 +10645,43 @@ fn infer_expr_temporal_fsp(
         ExprKind::DecLit(d) => d.split_once('.').map_or(0, |(_, f)| {
             f.bytes().take_while(|b| b.is_ascii_digit()).count().min(6) as u8
         }),
+        ExprKind::SelectRef(idx) => aliases.map_or(0, |am| match am.items[*idx].kind {
+            ExpandedSelectKind::Expr(e) => {
+                infer_expr_temporal_fsp(e, scope, None, store, outer, ctes, ctx, params, depth)
+            }
+            ExpandedSelectKind::ColumnGlobal(g_idx) => scope
+                .and_then(|sc| find_col_def_by_global(sc, g_idx))
+                .filter(|(_, c)| {
+                    matches!(
+                        c.col_type,
+                        ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                    )
+                })
+                .map_or(0, |(_, c)| c.temporal_fsp.min(6)),
+            ExpandedSelectKind::Coalesced(cc_idx) => scope.map_or(0, |sc| {
+                sc.coalesced_cols[cc_idx]
+                    .phys_locs
+                    .iter()
+                    .map(|&(ti, li)| {
+                        let c = &sc.tables[ti].schema.columns[li];
+                        if matches!(
+                            c.col_type,
+                            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        ) {
+                            c.temporal_fsp.min(6)
+                        } else {
+                            0
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }),
+        }),
         ExprKind::Column {
             schema,
             table,
             column,
         } => {
-            if schema.is_none()
-                && table.is_none()
-                && let Some(am) = aliases
-                && let Some(idx) = am.find_index(column.name.as_ref())
-            {
-                return match am.items[idx].kind {
-                    ExpandedSelectKind::Expr(e) => infer_expr_temporal_fsp(
-                        e, scope, None, store, outer, ctes, ctx, params, depth,
-                    ),
-                    ExpandedSelectKind::ColumnGlobal(g_idx) => scope
-                        .and_then(|sc| find_col_def_by_global(sc, g_idx))
-                        .filter(|(_, c)| {
-                            matches!(
-                                c.col_type,
-                                ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
-                            )
-                        })
-                        .map_or(0, |(_, c)| c.temporal_fsp.min(6)),
-                    ExpandedSelectKind::Coalesced(cc_idx) => scope.map_or(0, |sc| {
-                        sc.coalesced_cols[cc_idx]
-                            .phys_locs
-                            .iter()
-                            .map(|&(ti, li)| {
-                                let c = &sc.tables[ti].schema.columns[li];
-                                if matches!(
-                                    c.col_type,
-                                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
-                                ) {
-                                    c.temporal_fsp.min(6)
-                                } else {
-                                    0
-                                }
-                            })
-                            .max()
-                            .unwrap_or(0)
-                    }),
-                };
-            }
             if let Some(sc) = scope
                 && let Ok(resolved) = sc.resolve_column_or_coalesced(
                     schema.as_deref(),
@@ -12336,6 +12633,7 @@ fn collect_uncorrelated_in_expr(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
@@ -15426,6 +15724,46 @@ fn eval_expr_with_upsert<'a>(
                 Ok(value_to_eval(val))
             }
         }
+        ExprKind::SelectRef(idx) => {
+            let idx = *idx;
+            let Some(am) = aliases else {
+                return Err(SqlError::unsupported(
+                    "Select item reference outside its select list",
+                    Some(expr.span),
+                ));
+            };
+            if let Some(val) = am.projected.and_then(|p| p.get(idx)) {
+                return Ok(value_to_eval(val));
+            }
+            match am.items[idx].kind {
+                ExpandedSelectKind::ColumnGlobal(g_idx) => match src.base() {
+                    BaseEvalSource::Row(r) => Ok(value_to_eval(&r[g_idx])),
+                    BaseEvalSource::Group(rows) => match rows.first() {
+                        Some(r) => Ok(value_to_eval(&r[g_idx])),
+                        None => Ok(EvalValue::Null),
+                    },
+                    BaseEvalSource::None => Ok(EvalValue::Null),
+                },
+                ExpandedSelectKind::Coalesced(cc_idx) => match (scope, src.base()) {
+                    (Some(sc), BaseEvalSource::Row(r)) => Ok(value_to_eval(eval_coalesced_ref(
+                        r,
+                        &sc.coalesced_cols[cc_idx].phys_globals,
+                    ))),
+                    (Some(sc), BaseEvalSource::Group(rows)) => {
+                        Ok(rows.first().map_or(EvalValue::Null, |r| {
+                            value_to_eval(eval_coalesced_ref(
+                                r,
+                                &sc.coalesced_cols[cc_idx].phys_globals,
+                            ))
+                        }))
+                    }
+                    _ => Ok(EvalValue::Null),
+                },
+                ExpandedSelectKind::Expr(e) => {
+                    eval_expr_with_upsert(e, scope, src, None, ctx, params, context, upsert, subq)
+                }
+            }
+        }
         ExprKind::Column {
             schema,
             table,
@@ -15445,42 +15783,6 @@ fn eval_expr_with_upsert<'a>(
                     ));
                 };
                 return Ok(value_to_eval(&u.inserted_row[local_idx]));
-            }
-            if schema.is_none()
-                && table.is_none()
-                && let Some(am) = aliases
-                && let Some(idx) = am.find_index(column.name.as_ref())
-            {
-                if let Some(val) = am.projected.and_then(|p| p.get(idx)) {
-                    return Ok(value_to_eval(val));
-                }
-                return match am.items[idx].kind {
-                    ExpandedSelectKind::ColumnGlobal(g_idx) => match src.base() {
-                        BaseEvalSource::Row(r) => Ok(value_to_eval(&r[g_idx])),
-                        BaseEvalSource::Group(rows) => match rows.first() {
-                            Some(r) => Ok(value_to_eval(&r[g_idx])),
-                            None => Ok(EvalValue::Null),
-                        },
-                        BaseEvalSource::None => Ok(EvalValue::Null),
-                    },
-                    ExpandedSelectKind::Coalesced(cc_idx) => match (scope, src.base()) {
-                        (Some(sc), BaseEvalSource::Row(r)) => Ok(value_to_eval(
-                            eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals),
-                        )),
-                        (Some(sc), BaseEvalSource::Group(rows)) => {
-                            Ok(rows.first().map_or(EvalValue::Null, |r| {
-                                value_to_eval(eval_coalesced_ref(
-                                    r,
-                                    &sc.coalesced_cols[cc_idx].phys_globals,
-                                ))
-                            }))
-                        }
-                        _ => Ok(EvalValue::Null),
-                    },
-                    ExpandedSelectKind::Expr(e) => eval_expr_with_upsert(
-                        e, scope, src, None, ctx, params, context, upsert, subq,
-                    ),
-                };
             }
             if let Some(sc) = scope {
                 match sc.resolve_column_or_coalesced(
@@ -16691,44 +16993,42 @@ fn eval_projected_with_subq<'a>(
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<Value, SqlError> {
     // Preserve exact column Value variant (e.g. Value::Int vs Value::BigInt) on direct column refs.
+    if let ExprKind::SelectRef(idx) = expr.kind
+        && let Some(am) = aliases
+    {
+        if let Some(val) = am.projected.and_then(|p| p.get(idx)) {
+            return Ok(val.clone());
+        }
+        return match am.items[idx].kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => match src.base() {
+                BaseEvalSource::Row(r) => Ok(r[g_idx].clone()),
+                BaseEvalSource::Group(rows) => {
+                    Ok(rows.first().map_or(Value::Null, |r| r[g_idx].clone()))
+                }
+                BaseEvalSource::None => Ok(Value::Null),
+            },
+            ExpandedSelectKind::Coalesced(cc_idx) => match (scope, src.base()) {
+                (Some(sc), BaseEvalSource::Row(r)) => {
+                    Ok(eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals).clone())
+                }
+                (Some(sc), BaseEvalSource::Group(rows)) => {
+                    Ok(rows.first().map_or(Value::Null, |r| {
+                        eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals).clone()
+                    }))
+                }
+                _ => Ok(Value::Null),
+            },
+            ExpandedSelectKind::Expr(e) => {
+                eval_projected_with_subq(e, scope, src, None, ctx, params, context, subq)
+            }
+        };
+    }
     if let ExprKind::Column {
         schema,
         table,
         column,
     } = &expr.kind
     {
-        if schema.is_none()
-            && table.is_none()
-            && let Some(am) = aliases
-            && let Some(idx) = am.find_index(column.name.as_ref())
-        {
-            if let Some(val) = am.projected.and_then(|p| p.get(idx)) {
-                return Ok(val.clone());
-            }
-            return match am.items[idx].kind {
-                ExpandedSelectKind::ColumnGlobal(g_idx) => match src.base() {
-                    BaseEvalSource::Row(r) => Ok(r[g_idx].clone()),
-                    BaseEvalSource::Group(rows) => {
-                        Ok(rows.first().map_or(Value::Null, |r| r[g_idx].clone()))
-                    }
-                    BaseEvalSource::None => Ok(Value::Null),
-                },
-                ExpandedSelectKind::Coalesced(cc_idx) => match (scope, src.base()) {
-                    (Some(sc), BaseEvalSource::Row(r)) => {
-                        Ok(eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals).clone())
-                    }
-                    (Some(sc), BaseEvalSource::Group(rows)) => {
-                        Ok(rows.first().map_or(Value::Null, |r| {
-                            eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals).clone()
-                        }))
-                    }
-                    _ => Ok(Value::Null),
-                },
-                ExpandedSelectKind::Expr(e) => {
-                    eval_projected_with_subq(e, scope, src, None, ctx, params, context, subq)
-                }
-            };
-        }
         if let Some(sc) = scope {
             match sc.resolve_column_or_coalesced(schema.as_deref(), table.as_ref(), column, context)
             {
@@ -19390,6 +19690,7 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
         ExprKind::UnaryPos(e)
@@ -22369,31 +22670,25 @@ fn record_expr_deps_with_aliases(
     needed: &mut [HashSet<usize>],
 ) {
     match &expr.kind {
+        ExprKind::SelectRef(idx) => match aliases.map(|am| &am.items[*idx].kind) {
+            Some(&ExpandedSelectKind::ColumnGlobal(g_idx)) => {
+                record_global_col(g_idx, scope, needed);
+            }
+            Some(&ExpandedSelectKind::Coalesced(cc_idx)) => {
+                for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                    needed[ti].insert(li);
+                }
+            }
+            Some(&ExpandedSelectKind::Expr(e)) => {
+                record_expr_deps_with_aliases(e, scope, None, needed);
+            }
+            None => {}
+        },
         ExprKind::Column {
             schema,
             table,
             column,
         } => {
-            if schema.is_none()
-                && table.is_none()
-                && let Some(am) = aliases
-                && let Some(item) = am.find(column.name.as_ref())
-            {
-                match item.kind {
-                    ExpandedSelectKind::ColumnGlobal(g_idx) => {
-                        record_global_col(g_idx, scope, needed);
-                    }
-                    ExpandedSelectKind::Coalesced(cc_idx) => {
-                        for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
-                            needed[ti].insert(li);
-                        }
-                    }
-                    ExpandedSelectKind::Expr(e) => {
-                        record_expr_deps_with_aliases(e, scope, None, needed);
-                    }
-                }
-                return;
-            }
             if let Ok(resolved) = scope.resolve_column_or_coalesced(
                 schema.as_deref(),
                 table.as_ref(),
@@ -23409,14 +23704,8 @@ fn validate_union_order_by(
     let union_schema = schema_from_column_metas("", output_cols, None, false)?;
     let union_scope = QueryScope::single_table(union_schema, TableLayoutMode::RowId, false);
     for ob in order_by {
-        if let ExprKind::IntLit(n) = ob.expr.kind {
-            if n < 1 || (n as usize) > output_cols.len() {
-                return Err(SqlError::unknown_column(
-                    &n.to_string(),
-                    "order clause",
-                    Some(ob.expr.span),
-                ));
-            }
+        if let Some(n) = ob.expr.positional_literal() {
+            position_index(n, output_cols.len(), "order clause", ob.expr.span)?;
             continue;
         }
         validate_expr_full(
@@ -23508,6 +23797,8 @@ fn validate_select_inner(
             params,
             depth,
         )?;
+        let bound = bind_select_refs(stmt, &expanded, None)?;
+        let stmt = bound.as_ref().unwrap_or(stmt);
         let aliases = AliasMap::new(&expanded);
         if let Some(ref w) = stmt.where_clause {
             validate_expr_full(
@@ -23597,6 +23888,8 @@ fn validate_select_inner(
         params,
         depth,
     )?;
+    let bound = bind_select_refs(stmt, &expanded, Some(&scope))?;
+    let stmt = bound.as_ref().unwrap_or(stmt);
     let aliases = AliasMap::new(&expanded);
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
@@ -23820,38 +24113,35 @@ fn resolve_order_by_base_col(
     scope: &QueryScope,
     aliases: &AliasMap<'_>,
 ) -> Option<usize> {
-    let ExprKind::Column {
-        schema,
-        table,
-        column,
-    } = &item.expr.kind
-    else {
-        return None;
-    };
-    if schema.is_none()
-        && table.is_none()
-        && let Some(alias_item) = aliases.find(column.name.as_ref())
-    {
-        return match alias_item.kind {
-            ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
-            ExpandedSelectKind::Coalesced(_) => None,
-            ExpandedSelectKind::Expr(e) => {
-                if let ExprKind::Column {
-                    schema: es,
-                    table: et,
-                    column: ec,
-                } = &e.kind
-                {
-                    match scope.resolve_column(es.as_deref(), et.as_ref(), ec, "order clause") {
-                        Ok((0, local_idx, _)) => Some(local_idx),
-                        _ => None,
+    let (schema, table, column) = match &item.expr.kind {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => (schema, table, column),
+        ExprKind::SelectRef(idx) => {
+            return match aliases.items[*idx].kind {
+                ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
+                ExpandedSelectKind::Coalesced(_) => None,
+                ExpandedSelectKind::Expr(e) => {
+                    if let ExprKind::Column {
+                        schema: es,
+                        table: et,
+                        column: ec,
+                    } = &e.kind
+                    {
+                        match scope.resolve_column(es.as_deref(), et.as_ref(), ec, "order clause") {
+                            Ok((0, local_idx, _)) => Some(local_idx),
+                            _ => None,
+                        }
+                    } else {
+                        None
                     }
-                } else {
-                    None
                 }
-            }
-        };
-    }
+            };
+        }
+        _ => return None,
+    };
     match scope.resolve_column(schema.as_deref(), table.as_ref(), column, "order clause") {
         Ok((0, local_idx, _)) => Some(local_idx),
         _ => None,
@@ -23946,6 +24236,9 @@ pub fn try_execute_select_wire_text(
         let scope = build_query_scope_readonly(&qs, None, stmt, None, ctx, params, 0)?;
         let expanded =
             expand_select_projection(stmt, Some(&scope), Some(&qs), None, None, ctx, params, 0)?;
+        if bind_select_refs(stmt, &expanded, Some(&scope))?.is_some() {
+            return Ok(None);
+        }
         let plan = build_plan(scope, stmt, &expanded, &qs, None, None, ctx, params, 0)?;
         (expanded, plan)
     };
@@ -24986,8 +25279,8 @@ fn execute_union_inner(
                 }
                 let mut keys = Vec::with_capacity(stmt.order_by.len());
                 for ob in &stmt.order_by {
-                    let k = if let ExprKind::IntLit(n) = ob.expr.kind {
-                        row[(n as usize) - 1].clone()
+                    let k = if let Some(n) = ob.expr.positional_literal() {
+                        row[position_index(n, row.len(), "order clause", ob.expr.span)?].clone()
                     } else {
                         let mut sq = SubqueryExecCtx {
                             store,
@@ -25016,9 +25309,8 @@ fn execute_union_inner(
                 .order_by
                 .iter()
                 .map(|o| {
-                    let c = if let ExprKind::IntLit(n) = o.expr.kind
-                        && n >= 1
-                        && let Some(meta) = output_cols.get((n as usize) - 1)
+                    let c = if let Some(n) = o.expr.positional_literal()
+                        && let Some(meta) = output_cols.get((n as usize).wrapping_sub(1))
                     {
                         if meta.col_type.is_text_like() {
                             Collation::from_wire_id(meta.collation_id)
@@ -25267,6 +25559,8 @@ fn execute_select_inner(
             params,
             depth,
         )?;
+        let bound = bind_select_refs(stmt, &expanded, None)?;
+        let stmt = bound.as_ref().unwrap_or(stmt);
         let aliases = AliasMap::new(&expanded);
         if let Some(ref w) = stmt.where_clause {
             validate_expr_full(
@@ -25572,6 +25866,8 @@ fn execute_select_inner(
         params,
         depth,
     )?;
+    let bound = bind_select_refs(stmt, &expanded, Some(&scope))?;
+    let stmt = bound.as_ref().unwrap_or(stmt);
     let plan = build_plan(
         scope,
         stmt,
@@ -27727,6 +28023,7 @@ fn execute_select_inner(
                 | ExprKind::BitLit(_, _)
                 | ExprKind::Placeholder(_)
                 | ExprKind::Column { .. }
+                | ExprKind::SelectRef(_)
                 | ExprKind::SysVar { .. }
                 | ExprKind::UserVar(_)
                 | ExprKind::CurrentUser
@@ -28938,6 +29235,7 @@ fn collect_window_exprs<'a>(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
@@ -31513,39 +31811,35 @@ fn order_by_item_is_base_col(
     if item.direction != SortDirection::Asc {
         return false;
     }
-    let ExprKind::Column {
-        schema,
-        table,
-        column,
-    } = &item.expr.kind
-    else {
-        return false;
-    };
-    // Guard against a SELECT output alias shadowing a base table column name!
-    if schema.is_none()
-        && table.is_none()
-        && let Some(alias_item) = aliases.find(column.name.as_ref())
-    {
-        return match alias_item.kind {
-            ExpandedSelectKind::ColumnGlobal(g_idx) => g_idx == expected_col,
-            ExpandedSelectKind::Coalesced(_) => false,
-            ExpandedSelectKind::Expr(e) => {
-                if let ExprKind::Column {
-                    schema: es,
-                    table: et,
-                    column: ec,
-                } = &e.kind
-                {
-                    matches!(
-                        scope.resolve_column(es.as_deref(), et.as_ref(), ec, "order clause"),
-                        Ok((0, local_idx, _)) if local_idx == expected_col
-                    )
-                } else {
-                    false
+    let (schema, table, column) = match &item.expr.kind {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => (schema, table, column),
+        ExprKind::SelectRef(idx) => {
+            return match aliases.items[*idx].kind {
+                ExpandedSelectKind::ColumnGlobal(g_idx) => g_idx == expected_col,
+                ExpandedSelectKind::Coalesced(_) => false,
+                ExpandedSelectKind::Expr(e) => {
+                    if let ExprKind::Column {
+                        schema: es,
+                        table: et,
+                        column: ec,
+                    } = &e.kind
+                    {
+                        matches!(
+                            scope.resolve_column(es.as_deref(), et.as_ref(), ec, "order clause"),
+                            Ok((0, local_idx, _)) if local_idx == expected_col
+                        )
+                    } else {
+                        false
+                    }
                 }
-            }
-        };
-    }
+            };
+        }
+        _ => return false,
+    };
     matches!(
         scope.resolve_column(schema.as_deref(), table.as_ref(), column, "order clause"),
         Ok((0, local_idx, _)) if local_idx == expected_col
@@ -32516,38 +32810,35 @@ fn resolve_col_or_alias_global(
     aliases: &AliasMap<'_>,
     context: &str,
 ) -> Option<usize> {
-    let ExprKind::Column {
-        schema,
-        table,
-        column,
-    } = &expr.kind
-    else {
-        return None;
-    };
-    if schema.is_none()
-        && table.is_none()
-        && let Some(item) = aliases.find(column.name.as_ref())
-    {
-        return match item.kind {
-            ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
-            ExpandedSelectKind::Coalesced(_) => None,
-            ExpandedSelectKind::Expr(e) => {
-                if let ExprKind::Column {
-                    schema: es,
-                    table: et,
-                    column: ec,
-                } = &e.kind
-                {
-                    scope
-                        .resolve_column(es.as_deref(), et.as_ref(), ec, context)
-                        .ok()
-                        .map(|(_, _, g)| g)
-                } else {
-                    None
+    let (schema, table, column) = match &expr.kind {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => (schema, table, column),
+        ExprKind::SelectRef(idx) => {
+            return match aliases.items[*idx].kind {
+                ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
+                ExpandedSelectKind::Coalesced(_) => None,
+                ExpandedSelectKind::Expr(e) => {
+                    if let ExprKind::Column {
+                        schema: es,
+                        table: et,
+                        column: ec,
+                    } = &e.kind
+                    {
+                        scope
+                            .resolve_column(es.as_deref(), et.as_ref(), ec, context)
+                            .ok()
+                            .map(|(_, _, g)| g)
+                    } else {
+                        None
+                    }
                 }
-            }
-        };
-    }
+            };
+        }
+        _ => return None,
+    };
     scope
         .resolve_column(schema.as_deref(), table.as_ref(), column, context)
         .ok()
@@ -35718,7 +36009,7 @@ fn explain_select_rows(
     };
 
     let mut out_rows = if stmt.from.is_none() {
-        let _ = expand_select_projection(
+        let expanded = expand_select_projection(
             stmt,
             None,
             Some(store),
@@ -35728,6 +36019,7 @@ fn explain_select_rows(
             params,
             depth,
         )?;
+        bind_select_refs(stmt, &expanded, None)?;
         vec![vec![
             Value::BigInt(id),
             Value::Text(eff_select_type.to_owned()),
@@ -35753,6 +36045,8 @@ fn explain_select_rows(
             params,
             depth,
         )?;
+        let bound = bind_select_refs(stmt, &expanded, Some(&scope))?;
+        let stmt = bound.as_ref().unwrap_or(stmt);
         let plan = build_plan(
             scope,
             stmt,
@@ -36526,6 +36820,8 @@ fn build_select_plan_tree(
             params,
             depth,
         )?;
+        let bound = bind_select_refs(stmt, &expanded, None)?;
+        let stmt = bound.as_ref().unwrap_or(stmt);
         let aliases = AliasMap::new(&expanded);
         if let Some(ref w) = stmt.where_clause {
             validate_expr_full(
@@ -36667,6 +36963,8 @@ fn build_select_plan_tree(
         params,
         depth,
     )?;
+    let bound = bind_select_refs(stmt, &expanded, Some(&scope))?;
+    let stmt = bound.as_ref().unwrap_or(stmt);
     let plan = build_plan(
         scope,
         stmt,
@@ -38120,6 +38418,7 @@ fn check_expr_disallowed_constructs(
         | ExprKind::UserVar(_)
         | ExprKind::AssignUserVar { .. }
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
@@ -39479,6 +39778,7 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)

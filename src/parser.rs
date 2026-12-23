@@ -1435,6 +1435,21 @@ impl<'a> Parser<'a> {
         Ok(order_by)
     }
 
+    /// `UPDATE` / `DELETE` have no select list, so MySQL reads `ORDER BY 1` as an unknown column.
+    fn parse_dml_order_by_clause(&mut self) -> Result<Vec<OrderByItem<'a>>, SqlError> {
+        let order_by = self.parse_order_by_clause()?;
+        for item in &order_by {
+            if let Some(n) = item.expr.positional_literal() {
+                return Err(SqlError::unknown_column(
+                    &n.to_string(),
+                    "order clause",
+                    Some(item.expr.span),
+                ));
+            }
+        }
+        Ok(order_by)
+    }
+
     fn parse_limit_param(&mut self, label: &str) -> Result<LimitParam, SqlError> {
         if matches!(self.current.kind, TokenKind::Question) {
             let tok = self.advance()?;
@@ -3538,7 +3553,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let order_by = self.parse_order_by_clause()?;
+        let order_by = self.parse_dml_order_by_clause()?;
         let limit_span = self.current.span;
         let limit = if self.consume_kw("LIMIT")? {
             Some(self.parse_limit_param("LIMIT")?)
@@ -3641,7 +3656,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let order_by = self.parse_order_by_clause()?;
+            let order_by = self.parse_dml_order_by_clause()?;
             let limit = if self.consume_kw("LIMIT")? {
                 Some(self.parse_limit_param("LIMIT")?)
             } else {
@@ -5929,7 +5944,24 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                let order_by = self.parse_order_by_clause()?;
+                let mut order_by = self.parse_order_by_clause()?;
+                for item in &mut order_by {
+                    let Some(n) = item.expr.positional_literal() else {
+                        continue;
+                    };
+                    let arg = usize::try_from(n)
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| exprs.get(i));
+                    let Some(arg) = arg else {
+                        return Err(SqlError::unknown_column(
+                            &n.to_string(),
+                            "order clause",
+                            Some(item.expr.span),
+                        ));
+                    };
+                    item.expr = arg.clone();
+                }
                 let separator = if self.consume_kw("SEPARATOR")? {
                     let tok = self.expect_kind("separator string literal", |k| {
                         matches!(k, TokenKind::StrLit(_))
@@ -6537,6 +6569,13 @@ impl<'a> Parser<'a> {
                 }
             }
             let order_by = self.parse_order_by_clause()?;
+            if let Some(expr) = partition_by
+                .iter()
+                .chain(order_by.iter().map(|o| &o.expr))
+                .find(|e| e.positional_literal().is_some())
+            {
+                return Err(SqlError::positional_window_order(Some(expr.span)));
+            }
             let frame = if self.is_kw("ROWS") || self.is_kw("RANGE") {
                 let unit_span = self.current.span;
                 let unit = if self.consume_kw("ROWS")? {

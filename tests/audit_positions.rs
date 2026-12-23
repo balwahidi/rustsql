@@ -1,0 +1,402 @@
+//! Queries that used to return wrong rows without an error. Every expected value here was read
+//! from MySQL 8.4.9:
+//! 1. positional `ORDER BY` / `GROUP BY`
+//! 2. name resolution between table columns and select aliases
+
+use rustsql::{QueryOutput, Session, Value};
+
+fn session(setup: &[&str]) -> Session {
+    let mut s = Session::new();
+    for sql in setup {
+        s.execute_one(sql)
+            .unwrap_or_else(|e| panic!("setup `{sql}`: {e:?}"));
+    }
+    s
+}
+
+fn text_rows(rows: &[Vec<Value>]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect()
+}
+
+fn output(s: &mut Session, sql: &str) -> (Vec<String>, Vec<u16>, Vec<String>) {
+    match s
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("`{sql}`: {} {}", e.errno, e.message))
+    {
+        QueryOutput::Rows { columns, rows } => (
+            columns.iter().map(|c| c.name.clone()).collect(),
+            columns.iter().map(|c| c.collation_id).collect(),
+            text_rows(&rows),
+        ),
+        other => panic!("expected rows for `{sql}`, got {other:?}"),
+    }
+}
+
+#[track_caller]
+fn check(s: &mut Session, sql: &str, expected: &[&str]) {
+    assert_eq!(output(s, sql).2, expected, "rows of `{sql}`");
+}
+
+#[track_caller]
+fn check_err(s: &mut Session, sql: &str, errno: u16, message: &str) {
+    match s.execute_one(sql) {
+        Ok(out) => panic!("expected errno {errno} for `{sql}`, got {out:?}"),
+        Err(e) => {
+            assert_eq!(e.errno, errno, "errno of `{sql}`: {}", e.message);
+            assert!(
+                e.message.contains(message),
+                "message of `{sql}`: {}",
+                e.message
+            );
+        }
+    }
+}
+
+const POSITION_SETUP: &[&str] = &[
+    "create table t (id int primary key, a int, b int, c varchar(10), key ka (a))",
+    "insert into t values (1,3,10,'x'),(2,1,30,'y'),(3,2,20,'z'),(4,1,5,'x')",
+];
+
+#[test]
+fn order_by_position_refers_to_select_item() {
+    let mut s = session(POSITION_SETUP);
+    check(
+        &mut s,
+        "select b, a from t order by 2 desc, 1",
+        &["10,3", "20,2", "5,1", "30,1"],
+    );
+    check(
+        &mut s,
+        "select * from t order by 3 desc limit 2",
+        &["2,1,30,y", "3,2,20,z"],
+    );
+    check(
+        &mut s,
+        "select t.*, a from t order by 2, 1 limit 3",
+        &["2,1,30,y,1", "4,1,5,x,1", "3,2,20,z,2"],
+    );
+    // Secondary-index order with LIMIT must pick the rows of the selected column.
+    check(&mut s, "select a from t order by 1 limit 2", &["1", "1"]);
+    check(
+        &mut s,
+        "select a, b from t order by +2 limit 2",
+        &["1,5", "3,10"],
+    );
+    check(
+        &mut s,
+        "select a, b from t order by (2) limit 2",
+        &["1,5", "3,10"],
+    );
+    // Anything that is not a bare unsigned integer is a constant.
+    check(
+        &mut s,
+        "select id, b from t order by 1+1 limit 2",
+        &["1,10", "2,30"],
+    );
+    check(
+        &mut s,
+        "select id, b from t order by '1' limit 2",
+        &["1,10", "2,30"],
+    );
+    check(
+        &mut s,
+        "select distinct a, c from t order by 2 desc, 1",
+        &["2,z", "1,y", "1,x", "3,x"],
+    );
+    check_err(
+        &mut s,
+        "select id from t order by 2",
+        1054,
+        "Unknown column '2' in 'order clause'",
+    );
+    check_err(
+        &mut s,
+        "select id from t order by 0",
+        1054,
+        "Unknown column '0' in 'order clause'",
+    );
+    check_err(
+        &mut s,
+        "select 1 order by 2",
+        1054,
+        "Unknown column '2' in 'order clause'",
+    );
+    for sql in [
+        "select id from t order by 9 limit 1",
+        "select id from t where id = 1 order by 9",
+        "select id from t order by 9 for update",
+        "select * from (select id, a from t order by 3) x",
+        "select exists(select id, a from t order by 3)",
+    ] {
+        check_err(&mut s, sql, 1054, "in 'order clause'");
+    }
+    match s.execute_with_params(
+        "select id, b from t order by ? limit 2",
+        &[Value::BigInt(2)],
+    ) {
+        Ok(QueryOutput::Rows { rows, .. }) => assert_eq!(text_rows(&rows), ["1,10", "2,30"]),
+        other => panic!("a parameter is never a position: {other:?}"),
+    }
+}
+
+#[test]
+fn group_by_position_refers_to_select_item() {
+    let mut s = session(POSITION_SETUP);
+    check(
+        &mut s,
+        "select a, count(*) from t group by 1 order by 1",
+        &["1,2", "2,1", "3,1"],
+    );
+    check(
+        &mut s,
+        "select c, sum(b) from t group by 1 order by 2 desc",
+        &["y,30", "z,20", "x,15"],
+    );
+    check_err(
+        &mut s,
+        "select id from t group by 2",
+        1054,
+        "Unknown column '2' in 'group statement'",
+    );
+    check_err(
+        &mut s,
+        "select count(*) from t group by 1",
+        1056,
+        "Can't group on 'count(*)'",
+    );
+    check_err(
+        &mut s,
+        "select a, count(*)+1 from t group by 2",
+        1056,
+        "Can't group on 'count(*)+1'",
+    );
+}
+
+#[test]
+fn positions_in_subqueries_views_sets_and_group_concat() {
+    let mut s = session(POSITION_SETUP);
+    check(
+        &mut s,
+        "select x.a from (select a, b from t order by 2 desc limit 3) x order by 1",
+        &["1", "2", "3"],
+    );
+    check(
+        &mut s,
+        "select id, (select b from t u order by 1 desc limit 1) as m from t order by 2, 1 limit 1",
+        &["1,30"],
+    );
+    check(
+        &mut s,
+        "with q as (select a, b from t order by 2 desc) select * from q order by 2 limit 2",
+        &["1,5", "3,10"],
+    );
+    check(
+        &mut s,
+        "select a from t union select b from t order by 1 desc limit 3",
+        &["30", "20", "10"],
+    );
+    check(
+        &mut s,
+        "(select a from t) union all (select id from t) order by +1 limit 4",
+        &["1", "1", "1", "2"],
+    );
+    check(
+        &mut s,
+        "select group_concat(id, b order by 2) from t",
+        &["45,110,320,230"],
+    );
+    check(
+        &mut s,
+        "select group_concat(a, ':', b order by 1, 3 desc) from t",
+        &["1:30,1:5,2:20,3:10"],
+    );
+    check(
+        &mut s,
+        "select group_concat(b order by 1 desc separator '|') from t",
+        &["30|20|10|5"],
+    );
+    check_err(
+        &mut s,
+        "select group_concat(b order by 2) from t",
+        1054,
+        "Unknown column '2' in 'order clause'",
+    );
+
+    s.execute_one("create view v as select a, b from t order by 2 desc")
+        .unwrap();
+    check(&mut s, "select * from v", &["1,30", "2,20", "3,10", "1,5"]);
+    s.execute_one("create view v2 as select c, count(*) as n from t group by 1")
+        .unwrap();
+    check(
+        &mut s,
+        "select * from v2 order by 1",
+        &["x,2", "y,1", "z,1"],
+    );
+    check_err(
+        &mut s,
+        "create view v3 as select * from t order by 9",
+        1054,
+        "Unknown column '9' in 'order clause'",
+    );
+    check_err(
+        &mut s,
+        "create view v4 as select count(*) from t group by 1",
+        1056,
+        "Can't group on 'count(*)'",
+    );
+}
+
+#[test]
+fn positions_are_rejected_in_windows_and_dml() {
+    let mut s = session(POSITION_SETUP);
+    for sql in [
+        "select row_number() over (order by 1) from t",
+        "select sum(a) over (partition by 1) from t",
+    ] {
+        check_err(&mut s, sql, 3592, "legacy position indication");
+    }
+    check(
+        &mut s,
+        "select id, row_number() over (order by 1+1, id) as r from t order by 1 limit 2",
+        &["1,1", "2,2"],
+    );
+    for sql in [
+        "delete from t order by 1 limit 1",
+        "update t set b = b order by 1",
+    ] {
+        check_err(&mut s, sql, 1054, "Unknown column '1' in 'order clause'");
+    }
+    check(&mut s, "select count(*) from t", &["4"]);
+}
+
+#[test]
+fn group_by_prefers_table_columns_and_order_by_prefers_aliases() {
+    let mut s = session(POSITION_SETUP);
+    // GROUP BY: a column of the FROM tables wins over an alias.
+    check(
+        &mut s,
+        "select a as id, count(*) from t group by id order by 1, 2",
+        &["1,1", "1,1", "2,1", "3,1"],
+    );
+    check(
+        &mut s,
+        "select b as a, count(*) from t group by a order by 1",
+        &["10,1", "20,1", "30,2"],
+    );
+    check(
+        &mut s,
+        "select a as x, count(*) from t group by x order by x",
+        &["1,2", "2,1", "3,1"],
+    );
+    // ORDER BY: a bare name is a select alias first, a name inside an expression a column first.
+    check(
+        &mut s,
+        "select -a as a from t order by a limit 2",
+        &["-3", "-2"],
+    );
+    check(
+        &mut s,
+        "select id, -a as a from t order by a, id limit 2",
+        &["1,-3", "3,-2"],
+    );
+    check(
+        &mut s,
+        "select -a as a from t order by a+0 limit 2",
+        &["-1", "-1"],
+    );
+    check(
+        &mut s,
+        "select a+0 as b from t order by b limit 2",
+        &["1", "1"],
+    );
+    check(
+        &mut s,
+        "select id as k, -id as k from t order by k limit 2",
+        &["4,-4", "3,-3"],
+    );
+    check_err(
+        &mut s,
+        "select a, b as a from t order by a",
+        1052,
+        "Column 'a' in order clause is ambiguous",
+    );
+    check_err(
+        &mut s,
+        "select a, b as a from t group by a",
+        1052,
+        "Column 'a' in group statement is ambiguous",
+    );
+    check_err(
+        &mut s,
+        "select c as k, id as k from t order by k",
+        1052,
+        "Column 'k' in order clause is ambiguous",
+    );
+
+    s.execute_one("create table u (id int primary key, a int)")
+        .unwrap();
+    s.execute_one("insert into u values (1,7),(2,8)").unwrap();
+    check(
+        &mut s,
+        "select t.a from t join u on t.id=u.id order by a",
+        &["1", "3"],
+    );
+    check_err(
+        &mut s,
+        "select t.a as x from t join u on t.id=u.id order by a",
+        1052,
+        "Column 'a' in order clause is ambiguous",
+    );
+    check_err(
+        &mut s,
+        "select t.a as x from t join u on t.id=u.id group by a",
+        1052,
+        "Column 'a' in group statement is ambiguous",
+    );
+}
+
+#[test]
+fn having_sees_group_columns_and_select_items_only() {
+    let mut s = session(POSITION_SETUP);
+    check_err(
+        &mut s,
+        "select id from t having a > 2",
+        1054,
+        "Unknown column 'a' in 'having clause'",
+    );
+    check_err(
+        &mut s,
+        "select count(*) from t having a > 2",
+        1054,
+        "Unknown column 'a' in 'having clause'",
+    );
+    check(
+        &mut s,
+        "select a as x, count(*) from t group by x having x > 1 order by 1",
+        &["2,1", "3,1"],
+    );
+    check(
+        &mut s,
+        "select id, id*10 as a from t having a > 15 order by 1",
+        &["2,20", "3,30", "4,40"],
+    );
+    // The grouped column wins over the alias of the same name.
+    check(
+        &mut s,
+        "select -id as id from t group by id having id < 0",
+        &[],
+    );
+    check(
+        &mut s,
+        "select c, sum(b) as s from t group by c having s > 10 order by 1",
+        &["x,15", "y,30", "z,20"],
+    );
+    check(&mut s, "select * from t having a > 2", &["1,3,10,x"]);
+}

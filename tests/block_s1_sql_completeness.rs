@@ -520,10 +520,11 @@ fn s1_natural_using_joins_and_right_join_lateral() {
         );
 
         // Chained USING: a RIGHT JOIN b USING (id) JOIN c USING (id)
+        // (`ORDER BY id` is ambiguous here in MySQL 8.4: four select items are named `id`.)
         assert_eq!(
             query_rows(
                 s,
-                "SELECT id, l.id, r.id, r2.id FROM l RIGHT JOIN r USING (id) JOIN r2 USING (id) ORDER BY id;"
+                "SELECT id, l.id, r.id, r2.id FROM l RIGHT JOIN r USING (id) JOIN r2 USING (id) ORDER BY 1;"
             ),
             vec![
                 vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1)],
