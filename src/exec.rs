@@ -37,7 +37,7 @@ use crate::parser::{MAX_STORED_SQL_BYTES, parse_expr_standalone, parse_query_bod
 use crate::regex::{RegexFlags, regex_is_match};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
 use crate::spill::{
-    ExternalPairSorter, SpillArena, estimate_row_bytes, run_grace_hash_join, run_spilled_distinct,
+    ExternalPairSorter, SpillArena, SpillBudget, estimate_row_bytes, run_spilled_distinct,
     run_spilled_group_by,
 };
 use crate::stats::{
@@ -61,6 +61,11 @@ use crate::types::{
     normalize_f32, normalize_f64, parse_date_str, parse_datetime_str, parse_time_str,
     parse_year_i64, parse_year_str, pow10_i128, sql_cmp_values_with_collation, time_to_parts,
     truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
+};
+
+mod join_pipeline;
+use join_pipeline::{
+    AggregateSink, CollectSink, Env, JoinQuery, ProjectSink, run_join, streamable_aggregates,
 };
 
 /// Read-only execution context carrying session flags and session-scoped user variables.
@@ -2681,6 +2686,8 @@ fn expr_ptr_key(expr: &Expr<'_>) -> usize {
 /// (`expr_ptr_key(window_expr)`) and indexed by post-`HAVING` row/group index `0..N`.
 struct WindowResults {
     values: HashMap<usize, Vec<Value>>,
+    /// Aggregates accumulated while the rows were produced, indexed by group.
+    aggregates: HashMap<usize, Vec<AggResult>>,
     /// Row/group permutation produced by the last window function that specified `PARTITION BY`
     /// or `ORDER BY` (matching MySQL 8.4's default output order when no outer `ORDER BY` exists).
     last_order: Option<Vec<usize>>,
@@ -2739,6 +2746,18 @@ impl<'a> EvalSource<'a> {
     fn group_rows(self) -> Option<&'a [Vec<Value>]> {
         match self.base() {
             BaseEvalSource::Group(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn aggregate_result(self, expr: &Expr<'_>) -> Option<&'a AggResult> {
+        match self {
+            Self::Windowed { window, .. } => window
+                .results
+                .aggregates
+                .get(&expr_ptr_key(expr))
+                .and_then(|results| results.get(window.row_idx)),
             _ => None,
         }
     }
@@ -15979,6 +15998,13 @@ fn eval_expr_with_upsert<'a>(
             distinct,
             args,
         } => {
+            if let Some(result) = src.aggregate_result(expr) {
+                return Ok(match result {
+                    AggResult::Value(Value::Null) => EvalValue::Null,
+                    AggResult::Value(v) => value_to_eval(v).into_owned(),
+                    AggResult::Eval(v) => v.clone(),
+                });
+            }
             let Some(group_rows) = src.group_rows() else {
                 return Err(SqlError::syntax(
                     "Invalid use of group function",
@@ -16053,76 +16079,6 @@ fn eval_f64_arith(op: BinaryOp, a: f64, b: f64) -> f64 {
     })
 }
 
-fn eval_value_binary_arith(
-    lv: &Value,
-    rv: &Value,
-    op: BinaryOp,
-    span: Span,
-) -> Result<EvalValue<'static>, SqlError> {
-    let l = value_to_eval(lv);
-    let r = value_to_eval(rv);
-    if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
-        return Ok(EvalValue::Null);
-    }
-    if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
-        || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
-    {
-        let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
-            return Err(SqlError::type_error(
-                "Arithmetic operators require numeric operands",
-                Some(span),
-            ));
-        };
-        return Ok(EvalValue::Float(eval_f64_arith(op, a, b)));
-    }
-    if matches!(l, EvalValue::Decimal(_)) || matches!(r, EvalValue::Decimal(_)) {
-        let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) else {
-            return Err(SqlError::type_error(
-                "Arithmetic operators require numeric operands",
-                Some(span),
-            ));
-        };
-        let res = match op {
-            BinaryOp::Add => a.checked_add(b),
-            BinaryOp::Sub => a.checked_sub(b),
-            BinaryOp::Mul => a.checked_mul(b),
-            _ => unreachable!(),
-        };
-        return res.map(EvalValue::Decimal).ok_or_else(|| {
-            SqlError::scalar_out_of_range("Decimal arithmetic overflow", Some(span))
-        });
-    }
-    if let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) {
-        let any_uint = matches!(l, EvalValue::UInt(_)) || matches!(r, EvalValue::UInt(_));
-        let res = match op {
-            BinaryOp::Add => a.checked_add(b),
-            BinaryOp::Sub => a.checked_sub(b),
-            BinaryOp::Mul => a.checked_mul(b),
-            _ => unreachable!(),
-        };
-        match res {
-            Some(v) if any_uint && (v < 0 || v > i128::from(u64::MAX)) => {
-                Err(SqlError::unsigned_out_of_range(
-                    "BIGINT UNSIGNED value is out of range",
-                    Some(span),
-                ))
-            }
-            Some(v) if any_uint => Ok(EvalValue::UInt(v as u64)),
-            Some(v) => Ok(EvalValue::Int(v)),
-            None => Err(if any_uint {
-                SqlError::unsigned_out_of_range("BIGINT UNSIGNED value is out of range", Some(span))
-            } else {
-                SqlError::scalar_out_of_range("Integer arithmetic overflow", Some(span))
-            }),
-        }
-    } else {
-        Err(SqlError::type_error(
-            "Arithmetic operators require numeric operands",
-            Some(span),
-        ))
-    }
-}
-
 #[derive(Clone, Copy)]
 enum SumAcc {
     Empty,
@@ -16132,19 +16088,6 @@ enum SumAcc {
 }
 
 impl SumAcc {
-    fn add_binary(
-        &mut self,
-        lv: &Value,
-        rv: &Value,
-        op: BinaryOp,
-        bin_span: Span,
-        span: Span,
-    ) -> Result<(), SqlError> {
-        let ev = eval_value_binary_arith(lv, rv, op, bin_span)?;
-        self.add_eval(&ev, "SUM", span)?;
-        Ok(())
-    }
-
     fn from_eval(
         val: &EvalValue<'_>,
         func_name: &str,
@@ -16320,6 +16263,224 @@ impl SumAcc {
     }
 }
 
+/// The part of one aggregate call that is the same for every group.
+struct AggSpec<'a> {
+    func: AggFunc,
+    distinct: bool,
+    arg: Option<&'a Expr<'a>>,
+    /// Row position of an argument that is a plain column.
+    column: Option<usize>,
+    /// Orders MIN/MAX values and tells DISTINCT values apart.
+    collation: Collation,
+    span: Span,
+}
+
+impl<'a> AggSpec<'a> {
+    fn new(
+        func: AggFunc,
+        distinct: bool,
+        args: &'a [Expr<'a>],
+        scope: Option<&QueryScope>,
+        ctx: EvalCtx<'_>,
+        span: Span,
+    ) -> Result<Self, SqlError> {
+        let arg = args.first();
+        let column = match (arg.map(|a| &a.kind), scope) {
+            (
+                Some(ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                }),
+                Some(scope),
+            ) => match scope.resolve_column_or_coalesced(
+                schema.as_deref(),
+                table.as_ref(),
+                column,
+                "field list",
+            ) {
+                Ok(ResolvedCol::Physical { global_idx, .. }) => Some(global_idx),
+                _ => None,
+            },
+            _ => None,
+        };
+        let collation = match arg {
+            Some(a) if distinct || matches!(func, AggFunc::Min | AggFunc::Max) => {
+                infer_expr_collation(a, scope, None, ctx)?.collation
+            }
+            _ => Collation::Binary,
+        };
+        Ok(Self {
+            func,
+            distinct,
+            arg,
+            column,
+            collation,
+            span,
+        })
+    }
+}
+
+/// Running COUNT/SUM/AVG/MIN/MAX of one group.
+struct AggState {
+    count: u64,
+    sum: SumAcc,
+    best: Option<Value>,
+    seen: Option<BTreeSet<GroupKey>>,
+}
+
+/// A finished aggregate.
+#[derive(Clone)]
+enum AggResult {
+    /// MIN/MAX keep the column's own value.
+    Value(Value),
+    Eval(EvalValue<'static>),
+}
+
+impl AggState {
+    fn new(spec: &AggSpec<'_>) -> Self {
+        Self {
+            count: 0,
+            sum: SumAcc::Empty,
+            best: None,
+            seen: spec.distinct.then(BTreeSet::new),
+        }
+    }
+
+    /// Accumulates one row. Returns the bytes newly held for it.
+    fn add(
+        &mut self,
+        spec: &AggSpec<'_>,
+        row: &[Value],
+        scope: Option<&QueryScope>,
+        ctx: EvalCtx<'_>,
+        params: &[Value],
+        subq: Option<&mut SubqueryExecCtx<'_, '_>>,
+    ) -> Result<usize, SqlError> {
+        let Some(arg) = spec.arg else {
+            self.count += 1; // COUNT(*)
+            return Ok(0);
+        };
+        match spec.func {
+            AggFunc::Min | AggFunc::Max => {
+                let computed;
+                let value = match spec.column {
+                    Some(i) => &row[i],
+                    None => {
+                        computed = eval_projected_with_subq(
+                            arg,
+                            scope,
+                            EvalSource::Row(row),
+                            None,
+                            ctx,
+                            params,
+                            "field list",
+                            subq,
+                        )?;
+                        &computed
+                    }
+                };
+                if matches!(value, Value::Null) {
+                    return Ok(0);
+                }
+                let better = self.best.as_ref().is_none_or(|best| {
+                    let wanted = if spec.func == AggFunc::Min {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    };
+                    sql_cmp_values_with_collation(value, best, spec.collation) == wanted
+                });
+                if better {
+                    self.best = Some(value.clone());
+                }
+                Ok(0)
+            }
+            AggFunc::Count if self.seen.is_some() => {
+                let value = eval_projected_with_subq(
+                    arg,
+                    scope,
+                    EvalSource::Row(row),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                    subq,
+                )?;
+                Ok(match &mut self.seen {
+                    Some(seen) if !matches!(value, Value::Null) => {
+                        insert_distinct(seen, value, spec.collation)
+                    }
+                    _ => 0,
+                })
+            }
+            _ => {
+                let value = match spec.column {
+                    Some(i) => value_to_eval(&row[i]),
+                    None => eval_expr_with_upsert(
+                        arg,
+                        scope,
+                        EvalSource::Row(row),
+                        None,
+                        ctx,
+                        params,
+                        "field list",
+                        None,
+                        subq,
+                    )?,
+                };
+                if matches!(value, EvalValue::Null) {
+                    return Ok(0);
+                }
+                let mut held = 0;
+                if let Some(seen) = &mut self.seen {
+                    held = insert_distinct(seen, value.to_sql_value(arg.span)?, spec.collation);
+                    if held == 0 {
+                        return Ok(0);
+                    }
+                }
+                match spec.func {
+                    AggFunc::Count => self.count += 1,
+                    AggFunc::Sum => {
+                        self.sum.add_eval(&value, "SUM", spec.span)?;
+                    }
+                    _ => {
+                        if self.sum.add_eval(&value, "AVG", spec.span)? {
+                            self.count += 1;
+                        }
+                    }
+                }
+                Ok(held)
+            }
+        }
+    }
+
+    fn finish(self, spec: &AggSpec<'_>) -> Result<AggResult, SqlError> {
+        Ok(match spec.func {
+            AggFunc::Min | AggFunc::Max => AggResult::Value(self.best.unwrap_or(Value::Null)),
+            AggFunc::Sum => AggResult::Eval(self.sum.finalize_sum_eval()),
+            AggFunc::Avg => AggResult::Eval(self.sum.finalize_avg_eval(self.count, spec.span)?),
+            _ => {
+                let count = match self.seen {
+                    Some(seen) => seen.len() as i128,
+                    None => i128::from(self.count),
+                };
+                AggResult::Eval(EvalValue::Int(count))
+            }
+        })
+    }
+}
+
+/// Adds a DISTINCT aggregate argument; returns its size if it is new, otherwise 0.
+fn insert_distinct(seen: &mut BTreeSet<GroupKey>, value: Value, collation: Collation) -> usize {
+    let bytes = estimate_row_bytes(std::slice::from_ref(&value));
+    if seen.insert(GroupKey::with_collation(value, collation)) {
+        bytes
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_aggregate(
     func: AggFunc,
@@ -16334,162 +16495,19 @@ fn eval_aggregate(
 ) -> Result<EvalValue<'static>, SqlError> {
     match func {
         AggFunc::CountStar => Ok(EvalValue::Int(group_rows.len() as i128)),
-        AggFunc::Count => {
-            let arg_expr = args.first().expect("COUNT(expr) has argument");
-            if distinct {
-                let mut seen: BTreeSet<GroupKey> = BTreeSet::new();
-                for (row_idx, r) in group_rows.iter().enumerate() {
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let v = eval_projected_with_subq(
-                        arg_expr,
-                        scope,
-                        EvalSource::Row(r),
-                        None,
-                        ctx,
-                        params,
-                        "field list",
-                        subq.as_deref_mut(),
-                    )?;
-                    if !matches!(v, Value::Null) {
-                        let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
-                        seen.insert(GroupKey::with_collation(v, coll));
-                    }
-                }
-                Ok(EvalValue::Int(seen.len() as i128))
-            } else {
-                let mut count = 0i128;
-                for (row_idx, r) in group_rows.iter().enumerate() {
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let v = eval_expr_with_upsert(
-                        arg_expr,
-                        scope,
-                        EvalSource::Row(r),
-                        None,
-                        ctx,
-                        params,
-                        "field list",
-                        None,
-                        subq.as_deref_mut(),
-                    )?;
-                    if !matches!(v, EvalValue::Null) {
-                        count += 1;
-                    }
-                }
-                Ok(EvalValue::Int(count))
-            }
-        }
-        AggFunc::Sum => {
-            let arg_expr = args.first().expect("SUM(expr) has argument");
-            let mut acc = SumAcc::Empty;
-            let mut seen: Option<BTreeSet<GroupKey>> = distinct.then(BTreeSet::new);
+        AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
+            let spec = AggSpec::new(func, distinct, args, scope, ctx, span)?;
+            let mut state = AggState::new(&spec);
             for (row_idx, r) in group_rows.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
-                if matches!(v, EvalValue::Null) {
-                    continue;
-                }
-                if let Some(ref mut s) = seen {
-                    let sql_v = v.to_sql_value(arg_expr.span)?;
-                    let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
-                    if !s.insert(GroupKey::with_collation(sql_v, coll)) {
-                        continue;
-                    }
-                }
-                let _ = acc.add_eval(&v, "SUM", span)?;
+                state.add(&spec, r, scope, ctx, params, subq.as_deref_mut())?;
             }
-            Ok(acc.finalize_sum_eval())
-        }
-        AggFunc::Avg => {
-            let arg_expr = args.first().expect("AVG(expr) has argument");
-            let mut acc = SumAcc::Empty;
-            let mut count = 0u64;
-            let mut seen: Option<BTreeSet<GroupKey>> = distinct.then(BTreeSet::new);
-            for (row_idx, r) in group_rows.iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
-                if matches!(v, EvalValue::Null) {
-                    continue;
-                }
-                if let Some(ref mut s) = seen {
-                    let sql_v = v.to_sql_value(arg_expr.span)?;
-                    let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
-                    if !s.insert(GroupKey::with_collation(sql_v, coll)) {
-                        continue;
-                    }
-                }
-                if acc.add_eval(&v, "AVG", span)? {
-                    count += 1;
-                }
-            }
-            acc.finalize_avg_eval(count, span)
-        }
-        AggFunc::Min | AggFunc::Max => {
-            let arg_expr = args.first().expect("MIN/MAX has argument");
-            let agg_coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
-            let mut best: Option<Value> = None;
-            for (row_idx, r) in group_rows.iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let v = eval_projected_with_subq(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    subq.as_deref_mut(),
-                )?;
-                if matches!(v, Value::Null) {
-                    continue;
-                }
-                match &best {
-                    None => best = Some(v),
-                    Some(cur) => {
-                        let ord = sql_cmp_values_with_collation(&v, cur, agg_coll);
-                        let better = match func {
-                            AggFunc::Min => ord == Ordering::Less,
-                            AggFunc::Max => ord == Ordering::Greater,
-                            _ => unreachable!(),
-                        };
-                        if better {
-                            best = Some(v);
-                        }
-                    }
-                }
-            }
-            Ok(match best {
-                None | Some(Value::Null) => EvalValue::Null,
-                Some(v) => value_to_eval(&v).into_owned(),
+            Ok(match state.finish(&spec)? {
+                AggResult::Value(Value::Null) => EvalValue::Null,
+                AggResult::Value(v) => value_to_eval(&v).into_owned(),
+                AggResult::Eval(v) => v,
             })
         }
         AggFunc::JsonArrayAgg => {
@@ -16821,6 +16839,9 @@ fn eval_projected_with_subq<'a>(
         };
         return Ok(v.clone());
     }
+    if let Some(AggResult::Value(v)) = src.aggregate_result(expr) {
+        return Ok(v.clone());
+    }
     // Preserve original column Value variant for MIN/MAX on a direct column.
     if let ExprKind::Aggregate {
         func: func @ (AggFunc::Min | AggFunc::Max),
@@ -16993,6 +17014,9 @@ struct BaseTablePlan {
 #[derive(Debug, Clone)]
 struct JoinStepPlan<'a> {
     join_idx: usize,
+    /// The join type to execute: an outer join whose unmatched rows cannot survive runs as an
+    /// inner join.
+    join_type: JoinType,
     on_chain_start: usize,
     method: JoinAccessMethod<'a>,
     possible_keys: Vec<String>,
@@ -17177,8 +17201,9 @@ fn table_has_sec_index_leading_on(bt: &BoundTable, cols: &HashSet<usize>) -> boo
 
 /// Computes a cost-based execution order for pure `INNER`/`CROSS` join queries.
 ///
-/// Returns the identity permutation `[0, 1, ..., n-1]` whenever safety barriers apply
-/// or when no participating table has `ANALYZE TABLE` statistics.
+/// Returns the identity permutation `[0, 1, ..., n-1]` whenever safety barriers apply.
+/// When no participating table has `ANALYZE TABLE` statistics, only [`const_table_order`]
+/// reorders, and only when the result does not show the join order.
 #[allow(clippy::too_many_arguments)]
 fn compute_inner_join_exec_order<'a>(
     stmt: &'a SelectStmt<'a>,
@@ -17186,6 +17211,7 @@ fn compute_inner_join_exec_order<'a>(
     all_inner_joins: bool,
     has_comma_then_right: bool,
     query_has_user_var_assign: bool,
+    order_is_hidden: bool,
     where_terms: &[&'a Expr<'a>],
     ctx: EvalCtx<'_>,
     params: &[Value],
@@ -17211,9 +17237,32 @@ fn compute_inner_join_exec_order<'a>(
             })
         })
         || !scope.tables.iter().all(BoundTable::is_user_table)
-        || !scope.tables.iter().any(|bt| bt.table_stats.is_some())
     {
         return identity;
+    }
+    // Reordering a join that was not reordered before (without statistics, or written as an
+    // outer join) must not let a condition see rows that would make it fail.
+    let analyzed = scope.tables.iter().any(|bt| bt.table_stats.is_some());
+    let written_inner = stmt
+        .joins
+        .iter()
+        .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
+    if !analyzed || !written_inner {
+        let mut terms: Vec<&Expr<'_>> = where_terms.to_vec();
+        for on in stmt.joins.iter().filter_map(|j| j.on.as_ref()) {
+            flatten_and_terms(on, &mut terms);
+        }
+        if !terms.iter().all(|&term| cannot_fail(term, scope, params)) {
+            return identity;
+        }
+    }
+    if !analyzed {
+        // Without statistics only a query whose result does not show the order in which
+        // rows were joined is reordered.
+        return order_is_hidden
+            .then(|| const_table_order(stmt, scope, where_terms))
+            .flatten()
+            .unwrap_or(identity);
     }
 
     let base_rows: Vec<f64> = (0..n)
@@ -17413,6 +17462,78 @@ fn compute_inner_join_exec_order<'a>(
         cur_card = oc;
     }
     order
+}
+
+/// MySQL reads first the tables that a constant pins to one row by a primary or unique key,
+/// so that their values narrow the other tables. Returns that order followed by the tables
+/// reachable over equalities, or `None` when there is no such table or the order as written
+/// already starts with them.
+fn const_table_order<'a>(
+    stmt: &'a SelectStmt<'a>,
+    scope: &QueryScope,
+    where_terms: &[&'a Expr<'a>],
+) -> Option<Vec<usize>> {
+    let mut terms: Vec<&Expr<'_>> = where_terms.to_vec();
+    for join in &stmt.joins {
+        if let Some(on) = &join.on {
+            flatten_and_terms(on, &mut terms);
+        }
+    }
+    let column = |expr: &Expr<'_>| match &expr.kind {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => scope
+            .resolve_column(schema.as_deref(), table.as_ref(), column, "join order")
+            .ok()
+            .map(|(table, column, _)| (table, column)),
+        _ => None,
+    };
+    let is_constant = |expr: &Expr<'_>| {
+        matches!(
+            expr.kind,
+            ExprKind::IntLit(_) | ExprKind::StrLit(_) | ExprKind::Placeholder(_)
+        )
+    };
+    let mut pinned: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = &term.kind
+        else {
+            continue;
+        };
+        match (column(left), column(right)) {
+            (Some((a, _)), Some((b, _))) if a != b => edges.push((a, b)),
+            (Some((table, col)), None) if is_constant(right) => {
+                pinned[table].insert(col);
+            }
+            (None, Some((table, col))) if is_constant(left) => {
+                pinned[table].insert(col);
+            }
+            _ => {}
+        }
+    }
+    let mut order: Vec<usize> = (0..scope.tables.len())
+        .filter(|&t| table_has_unique_or_pk_on(&scope.tables[t], &pinned[t]))
+        .collect();
+    if order.is_empty() || order.iter().enumerate().all(|(i, &t)| i == t) {
+        return None;
+    }
+    while order.len() < scope.tables.len() {
+        let next = (0..scope.tables.len()).find(|t| {
+            !order.contains(t)
+                && edges.iter().any(|&(a, b)| {
+                    (a == *t && order.contains(&b)) || (b == *t && order.contains(&a))
+                })
+        })?;
+        order.push(next);
+    }
+    Some(order)
 }
 
 fn flatten_and_terms<'a>(expr: &'a Expr<'a>, out: &mut Vec<&'a Expr<'a>>) {
@@ -18964,6 +19085,7 @@ fn plan_join_step<'a>(
     {
         return Ok(JoinStepPlan {
             join_idx,
+            join_type,
             on_chain_start,
             method: JoinAccessMethod::NestedLoopScan,
             possible_keys: Vec::new(),
@@ -19370,6 +19492,7 @@ fn plan_join_step<'a>(
 
     Ok(JoinStepPlan {
         join_idx,
+        join_type,
         on_chain_start,
         method,
         possible_keys,
@@ -21338,13 +21461,15 @@ fn table_nullable_from_joins(joins: &[JoinClause<'_>], t_idx: usize) -> bool {
 
 /// Returns `true` when `joins` contains a comma join followed by a `RIGHT JOIN` in the same
 /// comma-separated join chain (which requires comma-precedence join partitioning).
-fn has_comma_then_right_join(joins: &[JoinClause<'_>]) -> bool {
+fn has_comma_then_right_join(joins: &[JoinClause<'_>], types: &[JoinType]) -> bool {
     joins.iter().enumerate().any(|(i, j)| {
         j.is_comma
-            && joins[i + 1..]
+            && joins
                 .iter()
-                .take_while(|k| !k.is_comma)
-                .any(|k| k.join_type == JoinType::Right)
+                .zip(types)
+                .skip(i + 1)
+                .take_while(|(k, _)| !k.is_comma)
+                .any(|(_, &t)| t == JoinType::Right)
     })
 }
 
@@ -22649,6 +22774,339 @@ fn collect_all_needed_cols(
     needed
 }
 
+/// Join types to execute. When WHERE, or a later join condition, cannot be true for the NULL
+/// row an outer join would add, that join returns the same rows as an inner join, which the
+/// planner can reorder and drive through indexes.
+fn effective_join_types(stmt: &SelectStmt<'_>, scope: &QueryScope) -> Vec<JoinType> {
+    let mut types: Vec<JoinType> = stmt.joins.iter().map(|j| j.join_type).collect();
+    let assigns = stmt
+        .joins
+        .iter()
+        .filter_map(|j| j.on.as_ref())
+        .chain(stmt.where_clause.as_ref())
+        .any(expr_has_user_var_assign);
+    if assigns {
+        return types;
+    }
+    // Table index of the first table of each join's comma-separated chain.
+    let mut chain_start = Vec::with_capacity(stmt.joins.len());
+    let mut start = 0;
+    for (j_idx, join) in stmt.joins.iter().enumerate() {
+        if join.is_comma {
+            start = j_idx + 1;
+        }
+        chain_start.push(start);
+    }
+    let mut where_terms = Vec::new();
+    if let Some(w) = &stmt.where_clause {
+        flatten_and_terms(w, &mut where_terms);
+    }
+    // Later joins first: a join that becomes inner filters the joins before it.
+    for k in (0..stmt.joins.len()).rev() {
+        if stmt.joins[k].table.lateral {
+            continue;
+        }
+        let nulled = match types[k] {
+            JoinType::Left => k + 1..k + 2,
+            JoinType::Right => chain_start[k]..k + 1,
+            _ => continue,
+        };
+        let rejected = where_terms
+            .iter()
+            .any(|term| rejects_nulls(term, scope, &nulled))
+            || (k + 1..stmt.joins.len()).any(|later| {
+                // A LEFT JOIN's condition does not filter the rows on its left.
+                if types[later] == JoinType::Left || chain_start[later] != chain_start[k] {
+                    return false;
+                }
+                let using = scope.using_conds.get(later).and_then(Option::as_ref);
+                if using.is_some_and(|cond| {
+                    cond.pairs.iter().any(|pair| {
+                        matches!(pair.left_globals[..], [global] if scope
+                            .tables
+                            .iter()
+                            .rposition(|t| t.col_offset <= global)
+                            .is_some_and(|t| nulled.contains(&t)))
+                    })
+                }) {
+                    return true;
+                }
+                stmt.joins[later].on.as_ref().is_some_and(|on| {
+                    let on_scope = on_clause_scope(scope, chain_start[later]..=later + 1);
+                    rejects_nulls(on, on_scope.as_ref(), &nulled)
+                })
+            });
+        if rejected {
+            types[k] = JoinType::Inner;
+        }
+    }
+    types
+}
+
+/// Evaluating this on any combination of rows cannot raise an error: comparisons, `IS NULL`,
+/// `IN`, `BETWEEN`, `LIKE` and their `AND`/`OR`/`NOT` over columns, literals and parameters that
+/// compare with each other. Only such a condition may be given combinations it would not have seen in join order.
+fn cannot_fail(expr: &Expr<'_>, scope: &QueryScope, params: &[Value]) -> bool {
+    #[derive(PartialEq)]
+    enum Class<'v> {
+        Null,
+        Number,
+        /// A string literal or string parameter, which takes the type of the other side.
+        Literal(&'v str),
+        Text(Collation),
+        Temporal(ColumnType),
+    }
+    fn class<'v>(e: &'v Expr<'_>, scope: &QueryScope, params: &'v [Value]) -> Option<Class<'v>> {
+        match &e.kind {
+            ExprKind::NullLit => Some(Class::Null),
+            ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::BoolLit(_) => Some(Class::Number),
+            ExprKind::StrLit(s) => Some(Class::Literal(s)),
+            ExprKind::Placeholder(idx) => match params.get(*idx)? {
+                Value::Null => Some(Class::Null),
+                Value::TinyInt(_)
+                | Value::SmallInt(_)
+                | Value::Int(_)
+                | Value::BigInt(_)
+                | Value::UInt(_)
+                | Value::Float(_)
+                | Value::Decimal(_) => Some(Class::Number),
+                Value::Text(s) => Some(Class::Literal(s)),
+                _ => None,
+            },
+            ExprKind::Column {
+                schema,
+                table,
+                column,
+            } => {
+                let (table, local, _) = scope
+                    .resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
+                    .ok()?;
+                let column = &scope.tables[table].schema.columns[local];
+                match column.col_type {
+                    ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
+                        Some(Class::Text(column.collation))
+                    }
+                    ty @ (ColumnType::Date
+                    | ColumnType::DateTime
+                    | ColumnType::Timestamp
+                    | ColumnType::Time) => Some(Class::Temporal(ty)),
+                    ColumnType::TinyInt
+                    | ColumnType::TinyIntUnsigned
+                    | ColumnType::SmallInt
+                    | ColumnType::SmallIntUnsigned
+                    | ColumnType::MediumInt
+                    | ColumnType::MediumIntUnsigned
+                    | ColumnType::Int
+                    | ColumnType::IntUnsigned
+                    | ColumnType::BigInt
+                    | ColumnType::BigIntUnsigned
+                    | ColumnType::Float
+                    | ColumnType::Double
+                    | ColumnType::Decimal { .. }
+                    | ColumnType::Year => Some(Class::Number),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let class = |e| class(e, scope, params);
+    // Whether a string can be read as a value of the type on the other side.
+    let reads_as = |s: &str, other: &Class<'_>| match other {
+        Class::Null | Class::Literal(_) | Class::Text(_) => true,
+        Class::Number => DecimalVal::parse_str(s).is_ok(),
+        Class::Temporal(ColumnType::Date) => {
+            parse_date_str(s).is_ok() || parse_datetime_str(s).is_ok()
+        }
+        Class::Temporal(ColumnType::DateTime | ColumnType::Timestamp) => {
+            parse_datetime_str(s).is_ok()
+        }
+        Class::Temporal(_) => false,
+    };
+    let comparable = |a, b| match (class(a), class(b)) {
+        (Some(Class::Literal(s)), Some(other)) | (Some(other), Some(Class::Literal(s))) => {
+            reads_as(s, &other)
+        }
+        (Some(Class::Null), Some(_)) | (Some(_), Some(Class::Null)) => true,
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            left,
+            right,
+        } => cannot_fail(left, scope, params) && cannot_fail(right, scope, params),
+        ExprKind::Binary {
+            op:
+                BinaryOp::Eq
+                | BinaryOp::NullSafeEq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq,
+            left,
+            right,
+        } => comparable(left, right),
+        ExprKind::Not(inner) => cannot_fail(inner, scope, params),
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape: None,
+            ..
+        } => matches!(
+            (class(expr), class(pattern)),
+            (Some(Class::Text(_)), Some(Class::Literal(_)))
+        ),
+        ExprKind::IsNull { expr, .. } => class(expr).is_some(),
+        ExprKind::Between {
+            expr, low, high, ..
+        } => comparable(expr, low) && comparable(expr, high),
+        ExprKind::InList { expr, list, .. } => list.iter().all(|item| comparable(expr, item)),
+        _ => false,
+    }
+}
+
+/// `predicate` cannot be true when every column of the `nulled` tables is NULL.
+fn rejects_nulls(
+    predicate: &Expr<'_>,
+    scope: &QueryScope,
+    nulled: &std::ops::Range<usize>,
+) -> bool {
+    let null = |e: &Expr<'_>| null_when(e, scope, nulled);
+    let rejects = |e: &Expr<'_>| rejects_nulls(e, scope, nulled);
+    match &predicate.kind {
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => rejects(left) || rejects(right),
+        ExprKind::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } => rejects(left) && rejects(right),
+        ExprKind::IsNull {
+            expr,
+            negated: true,
+        } => null(expr),
+        ExprKind::Not(inner) => match &inner.kind {
+            ExprKind::IsNull {
+                expr,
+                negated: false,
+            } => null(expr),
+            _ => null(inner),
+        },
+        ExprKind::InList { expr, .. } => null(expr),
+        ExprKind::InSubquery {
+            expr,
+            negated: false,
+            ..
+        } => null(expr),
+        ExprKind::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            if *negated {
+                null(expr) || (null(low) && null(high))
+            } else {
+                null(expr) || null(low) || null(high)
+            }
+        }
+        _ => null(predicate),
+    }
+}
+
+/// `expr` is NULL when every column of the `nulled` tables is NULL. Anything that can turn NULL
+/// into a value (`<=>`, `IS NULL`, `COALESCE`, `IF`, `CASE`, ...) answers `false`.
+fn null_when(expr: &Expr<'_>, scope: &QueryScope, nulled: &std::ops::Range<usize>) -> bool {
+    let null = |e: &Expr<'_>| null_when(e, scope, nulled);
+    match &expr.kind {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => matches!(
+            scope.resolve_column_or_coalesced(
+                schema.as_deref(),
+                table.as_ref(),
+                column,
+                "where clause",
+            ),
+            Ok(ResolvedCol::Physical { table_idx, .. }) if nulled.contains(&table_idx)
+        ),
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
+        | ExprKind::Not(e)
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
+        | ExprKind::InList { expr: e, .. }
+        | ExprKind::Between {
+            expr: e,
+            negated: false,
+            ..
+        } => null(e),
+        // FALSE AND NULL is FALSE and TRUE OR NULL is TRUE: both sides have to be NULL.
+        ExprKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            left,
+            right,
+        } => null(left) && null(right),
+        ExprKind::Binary {
+            op: BinaryOp::NullSafeEq,
+            ..
+        } => false,
+        ExprKind::Binary { left, right, .. } => null(left) || null(right),
+        ExprKind::DateAddSub { base, amount, .. } => null(base) || null(amount),
+        ExprKind::Like { expr, pattern, .. } | ExprKind::Regexp { expr, pattern, .. } => {
+            null(expr) || null(pattern)
+        }
+        ExprKind::FuncCall { name, args } => {
+            const NULL_IN_NULL_OUT: [&str; 29] = [
+                "ABS",
+                "CEIL",
+                "CEILING",
+                "FLOOR",
+                "ROUND",
+                "MOD",
+                "UPPER",
+                "UCASE",
+                "LOWER",
+                "LCASE",
+                "LENGTH",
+                "CHAR_LENGTH",
+                "CHARACTER_LENGTH",
+                "TRIM",
+                "LTRIM",
+                "RTRIM",
+                "SUBSTRING",
+                "SUBSTR",
+                "LEFT",
+                "RIGHT",
+                "REPLACE",
+                "REVERSE",
+                "CONCAT",
+                "YEAR",
+                "MONTH",
+                "DAY",
+                "HOUR",
+                "MINUTE",
+                "SECOND",
+            ];
+            NULL_IN_NULL_OUT
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f))
+                && args.iter().any(null)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_plan<'a>(
     scope: QueryScope,
@@ -22762,7 +23220,8 @@ fn build_plan<'a>(
     }
 
     let needed = collect_all_needed_cols(stmt, expanded, &scope);
-    let has_right_join = stmt.joins.iter().any(|j| j.join_type == JoinType::Right);
+    let join_types = effective_join_types(stmt, &scope);
+    let has_right_join = join_types.contains(&JoinType::Right);
     let has_join_or_where_user_var_assign = stmt
         .joins
         .iter()
@@ -22785,11 +23244,10 @@ fn build_plan<'a>(
         params,
     )?;
 
-    let all_inner_joins = stmt
-        .joins
+    let all_inner_joins = join_types
         .iter()
-        .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
-    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
+        .all(|t| matches!(t, JoinType::Inner | JoinType::Cross));
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins, &join_types);
     let mut where_terms: Vec<&'a Expr<'a>> = Vec::new();
     if all_inner_joins
         && !stmt.joins.is_empty()
@@ -22816,7 +23274,7 @@ fn build_plan<'a>(
             j_idx,
             plan_chain_t0,
             t_idx,
-            join.join_type,
+            join_types[j_idx],
             join.on.as_ref(),
             on_scope.as_ref(),
             &scope,
@@ -22870,6 +23328,8 @@ fn build_plan<'a>(
         all_inner_joins && outer.is_none(),
         has_comma_then_right,
         query_has_user_var_assign,
+        // Accumulated groups come out in key order; GROUP_CONCAT and the like would not.
+        has_group_or_agg && streamable_aggregates(stmt, expanded).is_some(),
         &where_terms,
         ctx,
         params,
@@ -24133,6 +24593,23 @@ fn top_k_fits<T>(rows: &[T], k: usize, budget: usize, size: impl Fn(&T) -> usize
 }
 
 type SortPair = (Vec<Value>, Vec<Value>);
+
+/// Direction and collation of each ORDER BY key.
+fn order_by_directions(
+    stmt: &SelectStmt<'_>,
+    scope: &QueryScope,
+    aliases: &AliasMap<'_>,
+    ctx: EvalCtx<'_>,
+) -> Vec<(SortDirection, Collation)> {
+    stmt.order_by
+        .iter()
+        .map(|o| {
+            let c = infer_expr_collation(&o.expr, Some(scope), Some(aliases), ctx)
+                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+            (o.direction, c)
+        })
+        .collect()
+}
 
 /// Apply LIMIT after sorting. Only select in memory when a small top-k fits;
 /// a large LIMIT must not disable the spill budget.
@@ -25685,17 +26162,17 @@ fn execute_select_inner(
     // before joining!
     // Note: if ANY later join is a RIGHT JOIN, table 0 becomes nullable (NULL-extended on
     // unmatched right rows), so WHERE predicates MUST NOT be pushed into the base table scan!
-    let all_inner_joins = stmt
-        .joins
+    let join_types: Vec<JoinType> = plan.joins.iter().map(|s| s.join_type).collect();
+    let all_inner_joins = join_types
         .iter()
-        .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
-    let has_right_join = stmt.joins.iter().any(|j| j.join_type == JoinType::Right);
+        .all(|t| matches!(t, JoinType::Inner | JoinType::Cross));
+    let has_right_join = join_types.contains(&JoinType::Right);
     let has_natural_or_using = stmt
         .joins
         .iter()
         .any(|j| j.natural || !j.using_cols.is_empty());
     let has_lateral_join = stmt.joins.iter().any(|j| j.table.lateral);
-    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins, &join_types);
     let on_has_user_var_assign = stmt
         .joins
         .iter()
@@ -25852,7 +26329,7 @@ fn execute_select_inner(
             BaseScanOrderMode::None => {
                 if join_early_limit.is_some()
                     && base_only_terms.is_empty()
-                    && stmt.joins[0].join_type == JoinType::Left
+                    && plan.joins[0].join_type == JoinType::Left
                 {
                     join_early_limit
                 } else {
@@ -25888,7 +26365,7 @@ fn execute_select_inner(
     // `wide_items LEFT JOIN orders ON o.item_id = w.id WHERE o.id IS NULL ORDER BY w.id LIMIT 50`
     // and filtered indexed joins without scanning the entire outer table upfront!).
     let single_join_anti_term: Option<usize> =
-        if stmt.joins.len() == 1 && stmt.joins[0].join_type == JoinType::Left {
+        if stmt.joins.len() == 1 && plan.joins[0].join_type == JoinType::Left {
             detect_anti_join_term(&post_join_terms, 1, &plan.scope.tables[1], &plan.scope)
         } else {
             None
@@ -25939,58 +26416,12 @@ fn execute_select_inner(
         None
     };
 
-    // Fast streaming single-join Hash Join + ungrouped aggregate path (avoids materializing joined rows!).
-    if stmt.joins.len() == 1
-        && outer_ctx.is_none()
-        && !has_lateral_join
-        && exists_target_rows.is_none()
-        && !query_has_user_var_assign
-        && let Some(rows) = try_execute_streaming_hash_join_ungrouped_agg(
-            store,
-            stmt,
-            &expanded,
-            &plan,
-            base_needed_mask,
-            pushed_base_filter,
-            &base_only_terms,
-            &inner_only_terms[0],
-            &post_join_terms_indexed,
-            ctx,
-            params,
-            telemetry.as_deref_mut(),
-        )?
-    {
-        return Ok(QueryRows {
-            columns,
-            untyped_nulls,
-            derived_collations,
-            rows,
-        });
-    }
-
-    let mut post_join_applied = false;
     let mut streaming_join_ordered = false;
-    let mut enforced_where_terms: HashSet<usize> = HashSet::new();
-    let mut combined_rows: Vec<Vec<Value>>;
+    let mut combined_rows: Vec<Vec<Value>> = Vec::new();
+    // Projected rows and sort keys of the groups, when they were accumulated while joining.
+    let mut accumulated: Option<Vec<SortPair>> = None;
 
-    if !stmt.joins.is_empty() && !is_identity_order(&plan.exec_order) {
-        let (reordered_rows, enforced) = execute_reordered_inner_joins(
-            store,
-            stmt,
-            &plan,
-            outer_ctx,
-            active_ctes,
-            depth,
-            &mut subq_cache,
-            &uncorrelated,
-            ctx,
-            params,
-            telemetry.as_deref_mut(),
-            collect_timing,
-        )?;
-        enforced_where_terms.extend(enforced);
-        combined_rows = reordered_rows;
-    } else if let Some(target_limit) = streaming_join_limit {
+    if let Some(target_limit) = streaming_join_limit {
         let t_sj = collect_timing.then(Instant::now);
         combined_rows = execute_streaming_single_join(
             store,
@@ -26027,1549 +26458,234 @@ fn execute_select_inner(
                 tel.post_filter = Some(OpTiming::from_elapsed(Duration::ZERO, nrows, 1));
             }
         }
-        post_join_applied = true;
         streaming_join_ordered = true;
     } else {
-        // 1. Scan base table using chosen access method, projection mask, pushed filter, and limit!
-        let t_base = collect_timing.then(Instant::now);
-        combined_rows = execute_base_access(
-            store,
-            base_bt,
-            &plan.base.method,
-            base_needed_mask,
-            pushed_base_filter,
-            base_pushdown_limit,
-            base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
-        )?;
-        if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
-            tel.base_scan = OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
-        }
-
-        if !base_only_terms.is_empty() {
-            let t_bf = collect_timing.then(Instant::now);
-            let mut filtered = Vec::with_capacity(combined_rows.len());
-            for (row_idx, row) in combined_rows.into_iter().enumerate() {
-                // Stage 7:
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let mut keep = true;
-                for term in &base_only_terms {
-                    let mut sq = SubqueryExecCtx {
-                        store,
-                        outer: outer_ctx,
-                        ctes: active_ctes,
-                        depth,
-                        cache: &mut subq_cache,
-                        uncorrelated: &uncorrelated,
-                    };
-                    if !eval_bool_with_upsert(
-                        term,
-                        Some(&plan.scope),
-                        EvalSource::Row(&row),
-                        None,
-                        ctx,
-                        params,
-                        "where clause",
-                        None,
-                        Some(&mut sq),
-                    )?
-                    .is_true()
-                    {
-                        keep = false;
-                        break;
-                    }
-                }
-                if keep {
-                    filtered.push(row);
-                    if let Some(target) = exists_stop_limit
-                        && stmt.joins.is_empty()
-                        && filtered.len() >= target
-                    {
-                        break;
-                    }
-                }
+        // A reordered join reads its driving table in the pipeline.
+        let reordered = !stmt.joins.is_empty() && !is_identity_order(&plan.exec_order);
+        if !reordered {
+            // 1. Scan base table using chosen access method, projection mask, pushed filter, and limit!
+            let t_base = collect_timing.then(Instant::now);
+            combined_rows = execute_base_access(
+                store,
+                base_bt,
+                &plan.base.method,
+                base_needed_mask,
+                pushed_base_filter,
+                base_pushdown_limit,
+                base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
+            )?;
+            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
+                tel.base_scan =
+                    OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
             }
-            combined_rows = filtered;
-            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_bf) {
-                tel.base_filter = Some(OpTiming::from_elapsed(
-                    start.elapsed(),
-                    combined_rows.len() as u64,
-                    1,
-                ));
-            }
-        }
 
-        // 2. Execute each JOIN respecting SQL comma-join precedence: `,` has lower precedence
-        //    than explicit `JOIN`, so `FROM a, b RIGHT JOIN c ON ...` evaluates
-        //    `a CROSS JOIN (b RIGHT JOIN c ON ...)` rather than `((a CROSS JOIN b) RIGHT JOIN c)`.
-        if has_comma_then_right {
-            let t_comma = collect_timing.then(Instant::now);
-            // Partition `stmt.joins` into comma-separated join chains. Each chain executes its
-            // explicit JOINs (INNER/LEFT/RIGHT/CROSS) in isolation at its global column offset
-            // before cross-joining with the accumulated left chains.
-            let mut chain_starts: Vec<usize> = vec![0];
-            for (j_idx, jc) in stmt.joins.iter().enumerate() {
-                if jc.is_comma {
-                    chain_starts.push(j_idx + 1);
-                }
-            }
-            let total_tables = plan.scope.tables.len();
-            let mut accum_rows = combined_rows;
-
-            for (c_idx, &chain_t0) in chain_starts.iter().enumerate() {
-                let chain_t_end = chain_starts.get(c_idx + 1).copied().unwrap_or(total_tables);
-                let chain_col_offset = plan.scope.tables[chain_t0].col_offset;
-                let chain_has_lateral =
-                    (chain_t0..chain_t_end).any(|ti| ti > 0 && stmt.joins[ti - 1].table.lateral);
-
-                let eval_chain_for_prefix = |store: &mut QueryStore<'_>,
-                                             left_prefix: Option<&[Value]>,
-                                             subq_cache: &mut HashMap<
-                    (usize, usize),
-                    CachedSubquery,
-                >|
-                 -> Result<Vec<Vec<Value>>, SqlError> {
-                    let prefix_0_scope =
-                        (chain_t0 > 0).then(|| on_clause_scope(&plan.scope, 0..=(chain_t0 - 1)));
-                    let lat_outer_holder = match (prefix_0_scope.as_ref(), left_prefix) {
-                        (Some(psc), Some(lp)) => Some(OuterCtx {
-                            scope: psc.as_ref(),
-                            src: EvalSource::Row(lp),
-                            parent: outer_ctx,
-                        }),
-                        _ => None,
-                    };
-                    let eff_chain_outer = lat_outer_holder.as_ref().or(outer_ctx);
-                    let mut chain_rows: Vec<Vec<Value>> = if c_idx == 0 {
-                        Vec::new()
-                    } else {
-                        let t0_bt = &plan.scope.tables[chain_t0];
-                        let t0_width = t0_bt.schema.columns.len();
-                        let raw_t0: Vec<Vec<Value>> = if stmt.joins[chain_t0 - 1].table.lateral {
-                            let TableSource::Derived(ref lateral_qb) =
-                                stmt.joins[chain_t0 - 1].table.source
-                            else {
-                                return Err(SqlError::syntax(
-                                    "LATERAL is only supported for derived tables",
-                                    Some(stmt.joins[chain_t0 - 1].table.span),
-                                ));
-                            };
-                            execute_query_body_inner(
-                                store,
-                                lateral_qb,
-                                ctx,
-                                params,
-                                eff_chain_outer,
-                                active_ctes,
-                                depth + 1,
-                                false,
-                            )?
-                            .rows
-                        } else {
-                            let t0_mask = needed_cols_to_mask(&plan.needed[chain_t0], t0_width);
-                            match &t0_bt.source {
-                                BoundTableSource::UserTable => store.full_scan_projected(
-                                    &t0_bt.table_name,
-                                    t0_mask,
-                                    None,
-                                    None,
-                                )?,
-                                BoundTableSource::VirtualTable => store
-                                    .get_bound_virtual_table(t0_bt)
-                                    .map(|t| t.rows.values().cloned().collect())
-                                    .unwrap_or_default(),
-                                BoundTableSource::Derived { rows } => rows.clone(),
-                                BoundTableSource::Cte { rows } => (**rows).clone(),
-                            }
-                        };
-                        raw_t0
-                            .into_iter()
-                            .map(|r| {
-                                let mut padded = Vec::with_capacity(chain_col_offset + t0_width);
-                                if let Some(lp) = left_prefix {
-                                    padded.extend_from_slice(lp);
-                                } else {
-                                    padded.resize(chain_col_offset, Value::Null);
-                                }
-                                padded.extend(r);
-                                padded
-                            })
-                            .collect()
-                    };
-
-                    for target_idx in (chain_t0 + 1)..chain_t_end {
-                        let join_clause = &stmt.joins[target_idx - 1];
-                        let inner_bt = &plan.scope.tables[target_idx];
-                        let left_width = inner_bt.col_offset;
-                        let inner_width = inner_bt.schema.columns.len();
-                        let on_scope = if join_clause.on.is_some() {
-                            on_clause_scope(&plan.scope, chain_t0..=target_idx)
-                        } else {
-                            ScopeRef::Borrowed(&plan.scope)
-                        };
-                        if join_clause.table.lateral && join_clause.join_type != JoinType::Right {
-                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
-                            else {
-                                return Err(SqlError::syntax(
-                                    "LATERAL is only supported for derived tables",
-                                    Some(join_clause.table.span),
-                                ));
-                            };
-                            let prefix_scope = on_clause_scope(&plan.scope, 0..=(target_idx - 1));
-                            let mut next_rows: Vec<Vec<Value>> = Vec::new();
-                            let mut join_checks: usize = 0;
-                            for outer in &chain_rows {
-                                let row_outer = OuterCtx {
-                                    scope: prefix_scope.as_ref(),
-                                    src: EvalSource::Row(outer),
-                                    parent: outer_ctx,
-                                };
-                                let inner_qr = execute_query_body_inner(
-                                    store,
-                                    lateral_qb,
-                                    ctx,
-                                    params,
-                                    Some(&row_outer),
-                                    active_ctes,
-                                    depth + 1,
-                                    false,
-                                )?;
-                                let mut any_match = false;
-                                for cand in inner_qr.rows {
-                                    join_checks = join_checks.wrapping_add(1);
-                                    if (join_checks & 0xFF) == 0 {
-                                        ctx.check_cancelled()?;
-                                    }
-                                    let mut joined = Vec::with_capacity(left_width + inner_width);
-                                    joined.extend_from_slice(outer);
-                                    joined.extend(cand);
-                                    let matched = if let Some(ref uc) =
-                                        plan.scope.using_conds[target_idx - 1]
-                                    {
-                                        eval_join_using_cond(uc, &joined)?
-                                    } else if let Some(ref on_expr) = join_clause.on {
-                                        let mut sq = SubqueryExecCtx {
-                                            store,
-                                            outer: outer_ctx,
-                                            ctes: active_ctes,
-                                            depth,
-                                            cache: subq_cache,
-                                            uncorrelated: &uncorrelated,
-                                        };
-                                        eval_bool_with_upsert(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&joined),
-                                            None,
-                                            ctx,
-                                            params,
-                                            "on clause",
-                                            None,
-                                            Some(&mut sq),
-                                        )?
-                                        .is_true()
-                                    } else {
-                                        true
-                                    };
-                                    if matched {
-                                        any_match = true;
-                                        next_rows.push(joined);
-                                    }
-                                }
-                                if join_clause.join_type == JoinType::Left && !any_match {
-                                    let mut padded = Vec::with_capacity(left_width + inner_width);
-                                    padded.extend_from_slice(outer);
-                                    padded.resize(left_width + inner_width, Value::Null);
-                                    next_rows.push(padded);
-                                }
-                            }
-                            chain_rows = next_rows;
-                            continue;
-                        }
-                        let right_rows: Vec<Vec<Value>> = if join_clause.table.lateral {
-                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
-                            else {
-                                return Err(SqlError::syntax(
-                                    "LATERAL is only supported for derived tables",
-                                    Some(join_clause.table.span),
-                                ));
-                            };
-                            execute_query_body_inner(
-                                store,
-                                lateral_qb,
-                                ctx,
-                                params,
-                                eff_chain_outer,
-                                active_ctes,
-                                depth + 1,
-                                false,
-                            )?
-                            .rows
-                        } else {
-                            let inner_needed_mask =
-                                needed_cols_to_mask(&plan.needed[target_idx], inner_width);
-                            match &inner_bt.source {
-                                BoundTableSource::UserTable => store.full_scan_projected(
-                                    &inner_bt.table_name,
-                                    inner_needed_mask,
-                                    None,
-                                    None,
-                                )?,
-                                BoundTableSource::VirtualTable => store
-                                    .get_bound_virtual_table(inner_bt)
-                                    .map(|t| t.rows.values().cloned().collect())
-                                    .unwrap_or_default(),
-                                BoundTableSource::Derived { rows } => rows.clone(),
-                                BoundTableSource::Cte { rows } => (**rows).clone(),
-                            }
-                        };
-                        let mut matched_right = vec![false; right_rows.len()];
-                        let mut next_rows: Vec<Vec<Value>> = Vec::new();
-                        let mut join_checks: usize = 0;
-
-                        for outer in &chain_rows {
-                            let mut any_match = false;
-                            for (r_idx, cand) in right_rows.iter().enumerate() {
-                                join_checks = join_checks.wrapping_add(1);
-                                if (join_checks & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let mut joined = Vec::with_capacity(left_width + inner_width);
-                                joined.extend_from_slice(outer);
-                                joined.extend_from_slice(cand);
-                                let matched =
-                                    if let Some(ref uc) = plan.scope.using_conds[target_idx - 1] {
-                                        eval_join_using_cond(uc, &joined)?
-                                    } else if let Some(ref on_expr) = join_clause.on {
-                                        let mut sq = SubqueryExecCtx {
-                                            store,
-                                            outer: outer_ctx,
-                                            ctes: active_ctes,
-                                            depth,
-                                            cache: subq_cache,
-                                            uncorrelated: &uncorrelated,
-                                        };
-                                        eval_bool_with_upsert(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&joined),
-                                            None,
-                                            ctx,
-                                            params,
-                                            "on clause",
-                                            None,
-                                            Some(&mut sq),
-                                        )?
-                                        .is_true()
-                                    } else {
-                                        true
-                                    };
-                                if matched {
-                                    any_match = true;
-                                    matched_right[r_idx] = true;
-                                    next_rows.push(joined);
-                                }
-                            }
-                            if join_clause.join_type == JoinType::Left && !any_match {
-                                let mut padded = Vec::with_capacity(left_width + inner_width);
-                                padded.extend_from_slice(outer);
-                                padded.resize(left_width + inner_width, Value::Null);
-                                next_rows.push(padded);
-                            }
-                        }
-                        if join_clause.join_type == JoinType::Right {
-                            for (r_idx, cand) in right_rows.into_iter().enumerate() {
-                                if !matched_right[r_idx] {
-                                    let mut padded = Vec::with_capacity(left_width + inner_width);
-                                    if let Some(lp) = left_prefix {
-                                        padded.extend_from_slice(lp);
-                                        padded.resize(left_width, Value::Null);
-                                    } else {
-                                        padded.resize(left_width, Value::Null);
-                                    }
-                                    padded.extend(cand);
-                                    next_rows.push(padded);
-                                }
-                            }
-                        }
-                        chain_rows = next_rows;
+            if !base_only_terms.is_empty() {
+                let t_bf = collect_timing.then(Instant::now);
+                let mut filtered = Vec::with_capacity(combined_rows.len());
+                for (row_idx, row) in combined_rows.into_iter().enumerate() {
+                    // Stage 7:
+                    if (row_idx & 0xFF) == 0 {
+                        ctx.check_cancelled()?;
                     }
-                    Ok(chain_rows)
-                };
-
-                if c_idx == 0 {
-                    let mut chain_rows = std::mem::take(&mut accum_rows);
-                    for target_idx in (chain_t0 + 1)..chain_t_end {
-                        let join_clause = &stmt.joins[target_idx - 1];
-                        let inner_bt = &plan.scope.tables[target_idx];
-                        let left_width = inner_bt.col_offset;
-                        let inner_width = inner_bt.schema.columns.len();
-                        let on_scope = if join_clause.on.is_some() {
-                            on_clause_scope(&plan.scope, chain_t0..=target_idx)
-                        } else {
-                            ScopeRef::Borrowed(&plan.scope)
-                        };
-                        if join_clause.table.lateral && join_clause.join_type != JoinType::Right {
-                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
-                            else {
-                                return Err(SqlError::syntax(
-                                    "LATERAL is only supported for derived tables",
-                                    Some(join_clause.table.span),
-                                ));
-                            };
-                            let prefix_scope = on_clause_scope(&plan.scope, 0..=(target_idx - 1));
-                            let mut next_rows: Vec<Vec<Value>> = Vec::new();
-                            let mut join_checks: usize = 0;
-                            for outer in &chain_rows {
-                                let row_outer = OuterCtx {
-                                    scope: prefix_scope.as_ref(),
-                                    src: EvalSource::Row(outer),
-                                    parent: outer_ctx,
-                                };
-                                let inner_qr = execute_query_body_inner(
-                                    store,
-                                    lateral_qb,
-                                    ctx,
-                                    params,
-                                    Some(&row_outer),
-                                    active_ctes,
-                                    depth + 1,
-                                    false,
-                                )?;
-                                let mut any_match = false;
-                                for cand in inner_qr.rows {
-                                    join_checks = join_checks.wrapping_add(1);
-                                    if (join_checks & 0xFF) == 0 {
-                                        ctx.check_cancelled()?;
-                                    }
-                                    let mut joined = Vec::with_capacity(left_width + inner_width);
-                                    joined.extend_from_slice(outer);
-                                    joined.extend(cand);
-                                    let matched = if let Some(ref uc) =
-                                        plan.scope.using_conds[target_idx - 1]
-                                    {
-                                        eval_join_using_cond(uc, &joined)?
-                                    } else if let Some(ref on_expr) = join_clause.on {
-                                        let mut sq = SubqueryExecCtx {
-                                            store,
-                                            outer: outer_ctx,
-                                            ctes: active_ctes,
-                                            depth,
-                                            cache: &mut subq_cache,
-                                            uncorrelated: &uncorrelated,
-                                        };
-                                        eval_bool_with_upsert(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&joined),
-                                            None,
-                                            ctx,
-                                            params,
-                                            "on clause",
-                                            None,
-                                            Some(&mut sq),
-                                        )?
-                                        .is_true()
-                                    } else {
-                                        true
-                                    };
-                                    if matched {
-                                        any_match = true;
-                                        next_rows.push(joined);
-                                    }
-                                }
-                                if join_clause.join_type == JoinType::Left && !any_match {
-                                    let mut padded = Vec::with_capacity(left_width + inner_width);
-                                    padded.extend_from_slice(outer);
-                                    padded.resize(left_width + inner_width, Value::Null);
-                                    next_rows.push(padded);
-                                }
-                            }
-                            chain_rows = next_rows;
-                            continue;
-                        }
-                        let right_rows: Vec<Vec<Value>> = if join_clause.table.lateral {
-                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
-                            else {
-                                return Err(SqlError::syntax(
-                                    "LATERAL is only supported for derived tables",
-                                    Some(join_clause.table.span),
-                                ));
-                            };
-                            execute_query_body_inner(
-                                store,
-                                lateral_qb,
-                                ctx,
-                                params,
-                                outer_ctx,
-                                active_ctes,
-                                depth + 1,
-                                false,
-                            )?
-                            .rows
-                        } else {
-                            let inner_needed_mask =
-                                needed_cols_to_mask(&plan.needed[target_idx], inner_width);
-                            match &inner_bt.source {
-                                BoundTableSource::UserTable => store.full_scan_projected(
-                                    &inner_bt.table_name,
-                                    inner_needed_mask,
-                                    None,
-                                    None,
-                                )?,
-                                BoundTableSource::VirtualTable => store
-                                    .get_bound_virtual_table(inner_bt)
-                                    .map(|t| t.rows.values().cloned().collect())
-                                    .unwrap_or_default(),
-                                BoundTableSource::Derived { rows } => rows.clone(),
-                                BoundTableSource::Cte { rows } => (**rows).clone(),
-                            }
-                        };
-                        let mut matched_right = vec![false; right_rows.len()];
-                        let mut next_rows: Vec<Vec<Value>> = Vec::new();
-                        let mut join_checks: usize = 0;
-
-                        for outer in &chain_rows {
-                            let mut any_match = false;
-                            for (r_idx, cand) in right_rows.iter().enumerate() {
-                                join_checks = join_checks.wrapping_add(1);
-                                if (join_checks & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let mut joined = Vec::with_capacity(left_width + inner_width);
-                                joined.extend_from_slice(outer);
-                                joined.extend_from_slice(cand);
-                                let matched =
-                                    if let Some(ref uc) = plan.scope.using_conds[target_idx - 1] {
-                                        eval_join_using_cond(uc, &joined)?
-                                    } else if let Some(ref on_expr) = join_clause.on {
-                                        let mut sq = SubqueryExecCtx {
-                                            store,
-                                            outer: outer_ctx,
-                                            ctes: active_ctes,
-                                            depth,
-                                            cache: &mut subq_cache,
-                                            uncorrelated: &uncorrelated,
-                                        };
-                                        eval_bool_with_upsert(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&joined),
-                                            None,
-                                            ctx,
-                                            params,
-                                            "on clause",
-                                            None,
-                                            Some(&mut sq),
-                                        )?
-                                        .is_true()
-                                    } else {
-                                        true
-                                    };
-                                if matched {
-                                    any_match = true;
-                                    matched_right[r_idx] = true;
-                                    next_rows.push(joined);
-                                }
-                            }
-                            if join_clause.join_type == JoinType::Left && !any_match {
-                                let mut padded = Vec::with_capacity(left_width + inner_width);
-                                padded.extend_from_slice(outer);
-                                padded.resize(left_width + inner_width, Value::Null);
-                                next_rows.push(padded);
-                            }
-                        }
-                        if join_clause.join_type == JoinType::Right {
-                            for (r_idx, cand) in right_rows.into_iter().enumerate() {
-                                if !matched_right[r_idx] {
-                                    let mut padded = Vec::with_capacity(left_width + inner_width);
-                                    padded.resize(left_width, Value::Null);
-                                    padded.extend(cand);
-                                    next_rows.push(padded);
-                                }
-                            }
-                        }
-                        chain_rows = next_rows;
-                    }
-                    accum_rows = chain_rows;
-                } else if chain_has_lateral {
-                    let mut next_accum = Vec::new();
-                    for (left_idx, left_row) in accum_rows.iter().enumerate() {
-                        if (left_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut rows =
-                            eval_chain_for_prefix(store, Some(left_row), &mut subq_cache)?;
-                        next_accum.append(&mut rows);
-                    }
-                    accum_rows = next_accum;
-                } else {
-                    let chain_rows = eval_chain_for_prefix(store, None, &mut subq_cache)?;
-                    let mut crossed = Vec::with_capacity(accum_rows.len() * chain_rows.len());
-                    let mut checks: usize = 0;
-                    for left_row in &accum_rows {
-                        for right_chain in &chain_rows {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut row = Vec::with_capacity(right_chain.len());
-                            row.extend_from_slice(left_row);
-                            row.extend_from_slice(&right_chain[chain_col_offset..]);
-                            crossed.push(row);
-                        }
-                    }
-                    accum_rows = crossed;
-                }
-            }
-            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_comma) {
-                let elapsed = start.elapsed();
-                let nrows = accum_rows.len() as u64;
-                for step in &plan.joins {
-                    tel.joins.push(JoinExecTelemetry {
-                        join_idx: step.join_idx,
-                        build_timing: None,
-                        probe_timing: OpTiming::from_elapsed(elapsed, nrows, 1),
-                        inner_scan_timing: OpTiming::from_elapsed(elapsed, nrows, 1),
-                        built_on_left: false,
-                        hash_distinct_keys: 0,
-                        fell_back_to_nested_loop: false,
-                    });
-                }
-            }
-            combined_rows = accum_rows;
-        } else {
-            for (step, join_clause) in plan.joins.iter().zip(stmt.joins.iter()) {
-                let target_idx = step.join_idx + 1;
-                let inner_bt = &plan.scope.tables[target_idx];
-                let inner_width = inner_bt.schema.columns.len();
-                let on_scope = if join_clause.on.is_some() {
-                    on_clause_scope(&plan.scope, step.on_chain_start..=target_idx)
-                } else {
-                    ScopeRef::Borrowed(&plan.scope)
-                };
-
-                let has_later_right_join = stmt.joins[step.join_idx + 1..]
-                    .iter()
-                    .any(|j| j.join_type == JoinType::Right);
-                let is_anti_join = join_clause.join_type == JoinType::Left
-                    && !join_clause.table.lateral
-                    && !has_later_right_join
-                    && detect_anti_join_term(&post_join_terms, target_idx, inner_bt, &plan.scope)
-                        .is_some();
-
-                if join_clause.table.lateral {
-                    let TableSource::Derived(ref lateral_qb) = join_clause.table.source else {
-                        return Err(SqlError::syntax(
-                            "LATERAL is only supported for derived tables",
-                            Some(join_clause.table.span),
-                        ));
-                    };
-                    if join_clause.join_type == JoinType::Right {
-                        let left_width = inner_bt.col_offset;
-                        let t_probe = collect_timing.then(Instant::now);
-                        let inner_qr = execute_query_body_inner(
+                    let mut keep = true;
+                    for term in &base_only_terms {
+                        let mut sq = SubqueryExecCtx {
                             store,
-                            lateral_qb,
+                            outer: outer_ctx,
+                            ctes: active_ctes,
+                            depth,
+                            cache: &mut subq_cache,
+                            uncorrelated: &uncorrelated,
+                        };
+                        if !eval_bool_with_upsert(
+                            term,
+                            Some(&plan.scope),
+                            EvalSource::Row(&row),
+                            None,
                             ctx,
                             params,
-                            outer_ctx,
-                            active_ctes,
-                            depth + 1,
-                            false,
-                        )?;
-                        let right_rows = inner_qr.rows;
-                        let inner_hits = right_rows.len() as u64;
-                        let mut matched_right = vec![false; right_rows.len()];
-                        let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(right_rows.len());
-                        let mut join_checks: usize = 0;
-                        for outer in &combined_rows {
-                            for (r_idx, cand) in right_rows.iter().enumerate() {
-                                join_checks = join_checks.wrapping_add(1);
-                                if (join_checks & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let mut joined = Vec::with_capacity(left_width + inner_width);
-                                joined.extend_from_slice(outer);
-                                joined.extend_from_slice(cand);
-                                let matched =
-                                    if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
-                                        eval_join_using_cond(uc, &joined)?
-                                    } else if let Some(ref on_expr) = join_clause.on {
-                                        let mut sq = SubqueryExecCtx {
-                                            store,
-                                            outer: outer_ctx,
-                                            ctes: active_ctes,
-                                            depth,
-                                            cache: &mut subq_cache,
-                                            uncorrelated: &uncorrelated,
-                                        };
-                                        eval_bool_with_upsert(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&joined),
-                                            None,
-                                            ctx,
-                                            params,
-                                            "on clause",
-                                            None,
-                                            Some(&mut sq),
-                                        )?
-                                        .is_true()
-                                    } else {
-                                        true
-                                    };
-                                if matched {
-                                    matched_right[r_idx] = true;
-                                    next_rows.push(joined);
-                                }
-                            }
-                        }
-                        for (r_idx, cand) in right_rows.into_iter().enumerate() {
-                            if !matched_right[r_idx] {
-                                let mut padded = Vec::with_capacity(left_width + inner_width);
-                                padded.resize(left_width, Value::Null);
-                                padded.extend(cand);
-                                next_rows.push(padded);
-                            }
-                        }
-                        if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
-                            let elapsed = start.elapsed();
-                            tel.joins.push(JoinExecTelemetry {
-                                join_idx: step.join_idx,
-                                build_timing: None,
-                                probe_timing: OpTiming::from_elapsed(
-                                    elapsed,
-                                    next_rows.len() as u64,
-                                    1,
-                                ),
-                                inner_scan_timing: OpTiming::from_elapsed(elapsed, inner_hits, 1),
-                                built_on_left: false,
-                                hash_distinct_keys: 0,
-                                fell_back_to_nested_loop: false,
-                            });
-                        }
-                        combined_rows = next_rows;
-                        continue;
-                    }
-                    let t_probe = collect_timing.then(Instant::now);
-                    let outer_count = combined_rows.len() as u64;
-                    let mut inner_hits: u64 = 0;
-                    let prefix_scope = on_clause_scope(&plan.scope, 0..=step.join_idx);
-                    let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
-                    let mut join_checks: usize = 0;
-
-                    for (outer_idx, outer) in combined_rows.iter().enumerate() {
-                        if (outer_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let lat_outer = OuterCtx {
-                            scope: prefix_scope.as_ref(),
-                            src: EvalSource::Row(outer),
-                            parent: outer_ctx,
-                        };
-                        let inner_qr = execute_query_body_inner(
-                            store,
-                            lateral_qb,
-                            ctx,
-                            params,
-                            Some(&lat_outer),
-                            active_ctes,
-                            depth + 1,
-                            false,
-                        )?;
-                        inner_hits += inner_qr.rows.len() as u64;
-                        let mut matched_any = false;
-                        for cand in inner_qr.rows {
-                            join_checks = join_checks.wrapping_add(1);
-                            if (join_checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(outer.len() + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend(cand);
-                            let matched =
-                                if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
-                                    eval_join_using_cond(uc, &joined)?
-                                } else if let Some(ref on_expr) = join_clause.on {
-                                    let mut sq = SubqueryExecCtx {
-                                        store,
-                                        outer: outer_ctx,
-                                        ctes: active_ctes,
-                                        depth,
-                                        cache: &mut subq_cache,
-                                        uncorrelated: &uncorrelated,
-                                    };
-                                    eval_bool_with_upsert(
-                                        on_expr,
-                                        Some(on_scope.as_ref()),
-                                        EvalSource::Row(&joined),
-                                        None,
-                                        ctx,
-                                        params,
-                                        "on clause",
-                                        None,
-                                        Some(&mut sq),
-                                    )?
-                                    .is_true()
-                                } else {
-                                    true
-                                };
-                            if matched {
-                                matched_any = true;
-                                next_rows.push(joined);
-                            }
-                        }
-                        if !matched_any && join_clause.join_type == JoinType::Left {
-                            let mut padded = Vec::with_capacity(outer.len() + inner_width);
-                            padded.extend_from_slice(outer);
-                            padded.resize(outer.len() + inner_width, Value::Null);
-                            next_rows.push(padded);
+                            "where clause",
+                            None,
+                            Some(&mut sq),
+                        )?
+                        .is_true()
+                        {
+                            keep = false;
+                            break;
                         }
                     }
-                    if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
-                        let elapsed = start.elapsed();
-                        tel.joins.push(JoinExecTelemetry {
-                            join_idx: step.join_idx,
-                            build_timing: None,
-                            probe_timing: OpTiming::from_elapsed(
-                                elapsed,
-                                next_rows.len() as u64,
-                                1,
-                            ),
-                            inner_scan_timing: OpTiming::from_elapsed(
-                                elapsed,
-                                inner_hits,
-                                outer_count,
-                            ),
-                            built_on_left: false,
-                            hash_distinct_keys: 0,
-                            fell_back_to_nested_loop: false,
-                        });
-                    }
-                    combined_rows = next_rows;
-                    continue;
-                }
-
-                // Hash Join fast path (supports INNER, LEFT, LEFT ANTI, and RIGHT joins across
-                // UserTable, Derived, CTE, and VirtualTable!).
-                let mut fell_back_from_hash = false;
-                if let JoinAccessMethod::HashJoin {
-                    keys,
-                    exact_on,
-                    from_where_terms,
-                } = &step.method
-                {
-                    match execute_hash_join_step(
-                        store,
-                        step,
-                        join_clause,
-                        keys,
-                        *exact_on,
-                        &plan,
-                        on_scope.as_ref(),
-                        combined_rows,
-                        &inner_only_terms[step.join_idx],
-                        is_anti_join,
-                        join_early_limit,
-                        query_has_user_var_assign,
-                        outer_ctx,
-                        active_ctes,
-                        depth,
-                        &mut subq_cache,
-                        &uncorrelated,
-                        ctx,
-                        params,
-                        collect_timing,
-                    )? {
-                        HashJoinStepOutcome::Done {
-                            rows,
-                            join_telemetry,
-                        } => {
-                            combined_rows = rows;
-                            enforced_where_terms.extend(from_where_terms.iter().copied());
-                            if let (Some(tel), Some(jt)) =
-                                (telemetry.as_deref_mut(), join_telemetry)
-                            {
-                                tel.joins.push(jt);
-                            }
-                            continue;
-                        }
-                        HashJoinStepOutcome::FallbackToNestedLoop {
-                            combined_rows: orig,
-                        } => {
-                            combined_rows = orig;
-                            fell_back_from_hash = true;
-                        }
-                    }
-                }
-
-                if join_clause.join_type == JoinType::Right {
-                    let left_width = inner_bt.col_offset;
-                    let inner_needed_mask =
-                        needed_cols_to_mask(&plan.needed[target_idx], inner_width);
-                    let (right_rows, inner_scan_timing) = load_and_filter_inner_rows(
-                        store,
-                        inner_bt,
-                        target_idx,
-                        inner_needed_mask,
-                        &[],
-                        &plan.scope,
-                        ctx,
-                        params,
-                        collect_timing,
-                    )?;
-                    let t_probe = collect_timing.then(Instant::now);
-                    let mut matched_right = vec![false; right_rows.len()];
-                    let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(right_rows.len());
-                    let mut join_checks: usize = 0;
-
-                    for outer in &combined_rows {
-                        for (r_idx, cand) in right_rows.iter().enumerate() {
-                            join_checks = join_checks.wrapping_add(1);
-                            if (join_checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(cand);
-                            let matched =
-                                if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
-                                    eval_join_using_cond(uc, &joined)?
-                                } else if let Some(ref on_expr) = join_clause.on {
-                                    let mut sq = SubqueryExecCtx {
-                                        store,
-                                        outer: outer_ctx,
-                                        ctes: active_ctes,
-                                        depth,
-                                        cache: &mut subq_cache,
-                                        uncorrelated: &uncorrelated,
-                                    };
-                                    eval_bool_with_upsert(
-                                        on_expr,
-                                        Some(on_scope.as_ref()),
-                                        EvalSource::Row(&joined),
-                                        None,
-                                        ctx,
-                                        params,
-                                        "on clause",
-                                        None,
-                                        Some(&mut sq),
-                                    )?
-                                    .is_true()
-                                } else {
-                                    true
-                                };
-                            if matched {
-                                matched_right[r_idx] = true;
-                                next_rows.push(joined);
-                            }
-                        }
-                    }
-                    for (r_idx, cand) in right_rows.into_iter().enumerate() {
-                        if !matched_right[r_idx] {
-                            if (r_idx & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut padded = Vec::with_capacity(left_width + inner_width);
-                            padded.resize(left_width, Value::Null);
-                            padded.extend(cand);
-                            next_rows.push(padded);
-                        }
-                    }
-                    if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
-                        tel.joins.push(JoinExecTelemetry {
-                            join_idx: step.join_idx,
-                            build_timing: None,
-                            probe_timing: OpTiming::from_elapsed(
-                                start.elapsed(),
-                                next_rows.len() as u64,
-                                1,
-                            ),
-                            inner_scan_timing,
-                            built_on_left: false,
-                            hash_distinct_keys: 0,
-                            fell_back_to_nested_loop: fell_back_from_hash,
-                        });
-                    }
-                    combined_rows = next_rows;
-                    continue;
-                }
-
-                // Fast hoisted path for PrimaryEqRef joins (1-to-0/1): resolves B+ tree roots & MVCC
-                // cleanliness ONCE before the loop, projects only needed inner columns, moves `outer`,
-                // short-circuits anti-joins with zero-decode existence probes, and skips redundant ON
-                // re-evaluation when `exact_on` holds.
-                if let JoinAccessMethod::PrimaryEqRef {
-                    outer_expr,
-                    outer_col_global,
-                    exact_on,
-                    covering,
-                    ..
-                } = &step.method
-                {
-                    let t_probe = collect_timing.then(Instant::now);
-                    let outer_count = combined_rows.len() as u64;
-                    let mut inner_hits: u64 = 0;
-                    let pk_col = inner_bt.schema.pk_index.expect("PrimaryEqRef has PK");
-                    let pk_type = inner_bt.schema.columns[pk_col].col_type;
-                    let fast_roots = if !*covering || (is_anti_join && *exact_on) {
-                        store.resolve_fast_pk_lookup(&inner_bt.table_name)?
-                    } else {
-                        None
-                    };
-                    let inner_needed_mask = if *exact_on {
-                        let needed_no_on = collect_inner_needed_without_this_on(
-                            stmt,
-                            &expanded,
-                            &plan.scope,
-                            step.join_idx,
-                            target_idx,
-                        );
-                        needed_cols_to_mask(&needed_no_on, inner_width)
-                    } else {
-                        needed_cols_to_mask(&plan.needed[target_idx], inner_width)
-                    };
-
-                    let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(
-                        join_early_limit
-                            .map_or(combined_rows.len(), |l| l.min(combined_rows.len())),
-                    );
-                    let mut join_checks: usize = 0;
-
-                    for mut outer in combined_rows {
-                        join_checks = join_checks.wrapping_add(1);
-                        if (join_checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if let Some(lim) = join_early_limit
-                            && next_rows.len() >= lim
+                    if keep {
+                        filtered.push(row);
+                        if let Some(target) = exists_stop_limit
+                            && stmt.joins.is_empty()
+                            && filtered.len() >= target
                         {
                             break;
                         }
-
-                        // Anti-join exact_on fast path: O(log N) existence check, zero row decode!
-                        if is_anti_join
-                            && *exact_on
-                            && let Some(og) = *outer_col_global
-                        {
-                            let exists = if let Some(pk_bytes) =
-                                encode_raw_pk_zero_alloc(pk_type, &outer[og])
-                            {
-                                if let Some(roots) = fast_roots {
-                                    store.pk_exists_by_roots(roots, pk_bytes.as_slice())?
-                                } else {
-                                    store
-                                        .pk_get_projected(
-                                            &inner_bt.table_name,
-                                            pk_bytes.as_slice(),
-                                            Some(0),
-                                        )?
-                                        .is_some()
-                                }
-                            } else {
-                                false
-                            };
-                            if exists {
-                                inner_hits += 1;
-                            } else {
-                                outer.resize(outer.len() + inner_width, Value::Null);
-                                next_rows.push(outer);
-                            }
-                            continue;
-                        }
-
-                        let inner_row_opt: Option<Vec<Value>> = if let Some(og) = *outer_col_global
-                            && *exact_on
-                            && !*covering
-                        {
-                            if let Some(pk_bytes) = encode_raw_pk_zero_alloc(pk_type, &outer[og]) {
-                                if let Some(roots) = fast_roots {
-                                    store.pk_get_by_roots_projected(
-                                        roots,
-                                        &inner_bt.schema.columns,
-                                        pk_bytes.as_slice(),
-                                        inner_needed_mask,
-                                    )?
-                                } else {
-                                    store.pk_get_projected(
-                                        &inner_bt.table_name,
-                                        pk_bytes.as_slice(),
-                                        inner_needed_mask,
-                                    )?
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            let bc = {
-                                let mut sq = SubqueryExecCtx {
-                                    store,
-                                    outer: outer_ctx,
-                                    ctes: active_ctes,
-                                    depth,
-                                    cache: &mut subq_cache,
-                                    uncorrelated: &uncorrelated,
-                                };
-                                let ev = eval_expr_with_upsert(
-                                    outer_expr,
-                                    Some(on_scope.as_ref()),
-                                    EvalSource::Row(&outer),
-                                    None,
-                                    ctx,
-                                    params,
-                                    "on clause",
-                                    None,
-                                    Some(&mut sq),
-                                )?;
-                                classify_bound_const(pk_type, &ev, outer_expr.span)?
-                            };
-                            match bc {
-                                BoundConst::Exact(v) => {
-                                    let pk_col_def =
-                                        &inner_bt.schema.columns[inner_bt.schema.pk_index.unwrap()];
-                                    if let Ok(raw_pk) = encode_raw_pk_val(pk_col_def, &v) {
-                                        if *covering {
-                                            store
-                                                .pk_range(
-                                                    &inner_bt.table_name,
-                                                    Some(&raw_pk),
-                                                    true,
-                                                    Some(&raw_pk),
-                                                    true,
-                                                    true,
-                                                )?
-                                                .into_iter()
-                                                .next()
-                                        } else if let Some(roots) = fast_roots {
-                                            store.pk_get_by_roots_projected(
-                                                roots,
-                                                &inner_bt.schema.columns,
-                                                &raw_pk,
-                                                inner_needed_mask,
-                                            )?
-                                        } else {
-                                            store.pk_get_projected(
-                                                &inner_bt.table_name,
-                                                &raw_pk,
-                                                inner_needed_mask,
-                                            )?
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            }
-                        };
-
-                        if let Some(cand) = inner_row_opt {
-                            inner_hits += 1;
-                            let outer_len = outer.len();
-                            outer.extend(cand);
-                            let passed = if *exact_on {
-                                true
-                            } else if let Some(ref on_expr) = join_clause.on {
-                                let mut sq = SubqueryExecCtx {
-                                    store,
-                                    outer: outer_ctx,
-                                    ctes: active_ctes,
-                                    depth,
-                                    cache: &mut subq_cache,
-                                    uncorrelated: &uncorrelated,
-                                };
-                                eval_bool_with_upsert(
-                                    on_expr,
-                                    Some(on_scope.as_ref()),
-                                    EvalSource::Row(&outer),
-                                    None,
-                                    ctx,
-                                    params,
-                                    "on clause",
-                                    None,
-                                    Some(&mut sq),
-                                )?
-                                .is_true()
-                            } else {
-                                true
-                            };
-                            if passed {
-                                if !is_anti_join {
-                                    next_rows.push(outer);
-                                }
-                                continue;
-                            }
-                            outer.truncate(outer_len);
-                        }
-                        if join_clause.join_type == JoinType::Left {
-                            outer.resize(outer.len() + inner_width, Value::Null);
-                            next_rows.push(outer);
-                        }
-                    }
-                    if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
-                        let elapsed = start.elapsed();
-                        tel.joins.push(JoinExecTelemetry {
-                            join_idx: step.join_idx,
-                            build_timing: None,
-                            probe_timing: OpTiming::from_elapsed(
-                                elapsed,
-                                next_rows.len() as u64,
-                                1,
-                            ),
-                            inner_scan_timing: OpTiming::from_elapsed(
-                                elapsed,
-                                inner_hits,
-                                outer_count,
-                            ),
-                            built_on_left: false,
-                            hash_distinct_keys: 0,
-                            fell_back_to_nested_loop: false,
-                        });
-                    }
-                    combined_rows = next_rows;
-                    continue;
-                }
-
-                // Anti-join exact_on fast path for SecondaryRef: O(log N) secondary-index prefix
-                // existence check (zero row decode, zero primary table fetch!).
-                if is_anti_join
-                    && let JoinAccessMethod::SecondaryRef {
-                        idx_pos,
-                        outer_col_global: Some(og),
-                        exact_on: true,
-                        ..
-                    } = &step.method
-                {
-                    let t_probe = collect_timing.then(Instant::now);
-                    let outer_count = combined_rows.len() as u64;
-                    let mut inner_hits: u64 = 0;
-                    let lead_col = inner_bt.schema.indexes[*idx_pos].columns[0];
-                    let lead_col_def = &inner_bt.schema.columns[lead_col];
-                    let fast_sec = store.resolve_fast_sec_lookup(&inner_bt.table_name, *idx_pos)?;
-                    let mut prefix_buf = Vec::with_capacity(64);
-                    let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
-                    let mut join_checks: usize = 0;
-
-                    for mut outer in combined_rows {
-                        join_checks = join_checks.wrapping_add(1);
-                        if (join_checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let exists =
-                            if encode_sec_prefix_val(&mut prefix_buf, lead_col_def, &outer[*og]) {
-                                if let Some(roots) = fast_sec {
-                                    store.sec_prefix_exists_by_root(roots, &prefix_buf)?
-                                } else {
-                                    let end = next_prefix_key(&prefix_buf);
-                                    !store
-                                        .sec_range_projected(
-                                            &inner_bt.table_name,
-                                            *idx_pos,
-                                            Some(&prefix_buf),
-                                            true,
-                                            end.as_deref(),
-                                            false,
-                                            true,
-                                            Some(0),
-                                            None,
-                                            Some(1),
-                                            false,
-                                        )?
-                                        .is_empty()
-                                }
-                            } else {
-                                false
-                            };
-                        if exists {
-                            inner_hits += 1;
-                        } else {
-                            outer.resize(outer.len() + inner_width, Value::Null);
-                            next_rows.push(outer);
-                        }
-                    }
-                    if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
-                        let elapsed = start.elapsed();
-                        tel.joins.push(JoinExecTelemetry {
-                            join_idx: step.join_idx,
-                            build_timing: None,
-                            probe_timing: OpTiming::from_elapsed(
-                                elapsed,
-                                next_rows.len() as u64,
-                                1,
-                            ),
-                            inner_scan_timing: OpTiming::from_elapsed(
-                                elapsed,
-                                inner_hits,
-                                outer_count,
-                            ),
-                            built_on_left: false,
-                            hash_distinct_keys: 0,
-                            fell_back_to_nested_loop: false,
-                        });
-                    }
-                    combined_rows = next_rows;
-                    continue;
-                }
-
-                // For nested-loop full scan (or HashJoin dynamic fallback), read the inner table
-                // ONCE (applying pushed single-table inner WHERE terms!) and reuse across outer rows!
-                let inner_needed_mask = needed_cols_to_mask(&plan.needed[target_idx], inner_width);
-                let (cached_inner, inner_scan_timing_opt): (
-                    Option<Vec<Vec<Value>>>,
-                    Option<OpTiming>,
-                ) = if matches!(
-                    step.method,
-                    JoinAccessMethod::NestedLoopScan | JoinAccessMethod::HashJoin { .. }
-                ) {
-                    let (rows, timing) = load_and_filter_inner_rows(
-                        store,
-                        inner_bt,
-                        target_idx,
-                        inner_needed_mask,
-                        &inner_only_terms[step.join_idx],
-                        &plan.scope,
-                        ctx,
-                        params,
-                        collect_timing,
-                    )?;
-                    (Some(rows), Some(timing))
-                } else {
-                    (None, None)
-                };
-
-                let t_probe = collect_timing.then(Instant::now);
-                let outer_count = combined_rows.len() as u64;
-                let mut inner_hits: u64 = 0;
-                let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(
-                    join_early_limit.map_or(combined_rows.len(), |l| l.min(combined_rows.len())),
-                );
-                // Stage 7: periodic cancellation check across nested join iterations.
-                let mut join_checks: usize = 0;
-                for outer in &combined_rows {
-                    join_checks = join_checks.wrapping_add(1);
-                    if (join_checks & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if let Some(lim) = join_early_limit
-                        && next_rows.len() >= lim
-                    {
-                        break;
-                    }
-                    let candidates: Cow<'_, [Vec<Value>]> = match &step.method {
-                        JoinAccessMethod::NestedLoopScan | JoinAccessMethod::HashJoin { .. } => {
-                            Cow::Borrowed(cached_inner.as_deref().unwrap_or(&[]))
-                        }
-                        JoinAccessMethod::PrimaryEqRef { .. } => unreachable!(),
-                        JoinAccessMethod::SecondaryRef {
-                            idx_pos,
-                            key_sources,
-                            covering,
-                            ..
-                        } => {
-                            let idx_def = &inner_bt.schema.indexes[*idx_pos];
-                            let mut prefix = Vec::new();
-                            let mut valid = true;
-                            for (k_i, src) in key_sources.iter().enumerate() {
-                                let col_idx = idx_def.columns[k_i];
-                                let col_type = inner_bt.schema.columns[col_idx].col_type;
-                                let val_opt = match src {
-                                    JoinKeySource::ConstVal(v) => Some(v.clone()),
-                                    JoinKeySource::OuterExpr(oe) => {
-                                        let bc = {
-                                            let mut sq = SubqueryExecCtx {
-                                                store,
-                                                outer: outer_ctx,
-                                                ctes: active_ctes,
-                                                depth,
-                                                cache: &mut subq_cache,
-                                                uncorrelated: &uncorrelated,
-                                            };
-                                            let ev = eval_expr_with_upsert(
-                                                oe,
-                                                Some(on_scope.as_ref()),
-                                                EvalSource::Row(outer),
-                                                None,
-                                                ctx,
-                                                params,
-                                                "on clause",
-                                                None,
-                                                Some(&mut sq),
-                                            )?;
-                                            classify_bound_const(col_type, &ev, oe.span)?
-                                        };
-                                        match bc {
-                                            BoundConst::Exact(v) => Some(v),
-                                            _ => None,
-                                        }
-                                    }
-                                };
-                                match val_opt {
-                                    Some(v)
-                                        if encode_index_col(
-                                            &mut prefix,
-                                            &inner_bt.schema.columns[col_idx],
-                                            &v,
-                                        )
-                                        .is_ok() => {}
-                                    _ => {
-                                        valid = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            let hits = if valid {
-                                let end = next_prefix_key(&prefix);
-                                store.sec_range_projected(
-                                    &inner_bt.table_name,
-                                    *idx_pos,
-                                    Some(&prefix),
-                                    true,
-                                    end.as_deref(),
-                                    false,
-                                    *covering,
-                                    inner_needed_mask,
-                                    None,
-                                    None,
-                                    false,
-                                )?
-                            } else {
-                                Vec::new()
-                            };
-                            Cow::Owned(hits)
-                        }
-                    };
-                    inner_hits += candidates.len() as u64;
-
-                    let mut matched_any = false;
-                    for cand in candidates.iter() {
-                        // Stage 7:
-                        join_checks = join_checks.wrapping_add(1);
-                        if (join_checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut joined = Vec::with_capacity(outer.len() + inner_width);
-                        joined.extend_from_slice(outer);
-                        joined.extend_from_slice(cand);
-                        let matched = if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
-                            eval_join_using_cond(uc, &joined)?
-                        } else if let Some(ref on_expr) = join_clause.on {
-                            let mut sq = SubqueryExecCtx {
-                                store,
-                                outer: outer_ctx,
-                                ctes: active_ctes,
-                                depth,
-                                cache: &mut subq_cache,
-                                uncorrelated: &uncorrelated,
-                            };
-                            eval_bool_with_upsert(
-                                on_expr,
-                                Some(on_scope.as_ref()),
-                                EvalSource::Row(&joined),
-                                None,
-                                ctx,
-                                params,
-                                "on clause",
-                                None,
-                                Some(&mut sq),
-                            )?
-                            .is_true()
-                        } else {
-                            true
-                        };
-                        if matched {
-                            matched_any = true;
-                            if is_anti_join {
-                                break;
-                            }
-                            next_rows.push(joined);
-                        }
-                    }
-                    if !matched_any && join_clause.join_type == JoinType::Left {
-                        let mut padded = Vec::with_capacity(outer.len() + inner_width);
-                        padded.extend_from_slice(outer);
-                        padded.resize(outer.len() + inner_width, Value::Null);
-                        next_rows.push(padded);
                     }
                 }
-                if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
-                    let elapsed = start.elapsed();
-                    tel.joins.push(JoinExecTelemetry {
-                        join_idx: step.join_idx,
-                        build_timing: None,
-                        probe_timing: OpTiming::from_elapsed(elapsed, next_rows.len() as u64, 1),
-                        inner_scan_timing: inner_scan_timing_opt.unwrap_or_else(|| {
-                            OpTiming::from_elapsed(elapsed, inner_hits, outer_count)
-                        }),
-                        built_on_left: false,
-                        hash_distinct_keys: 0,
-                        fell_back_to_nested_loop: fell_back_from_hash,
-                    });
+                combined_rows = filtered;
+                if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_bf) {
+                    tel.base_filter = Some(OpTiming::from_elapsed(
+                        start.elapsed(),
+                        combined_rows.len() as u64,
+                        1,
+                    ));
                 }
-                combined_rows = next_rows;
             }
         }
-    }
 
-    // Apply remaining post-join WHERE conjuncts when joins were present (skipping terms already
-    // strictly enforced by HashJoin equi-join keys).
-    if !post_join_applied && !post_join_terms_indexed.is_empty() {
-        let remaining_post_terms: Vec<&Expr<'_>> = post_join_terms_indexed
-            .iter()
-            .filter(|(w_idx, _)| !enforced_where_terms.contains(w_idx))
-            .map(|&(_, e)| e)
-            .collect();
-        if !remaining_post_terms.is_empty() {
-            let t_pf = collect_timing.then(Instant::now);
-            let mut filtered = Vec::with_capacity(combined_rows.len());
-            for (row_idx, row) in combined_rows.into_iter().enumerate() {
-                // Stage 7:
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
+        // 2. Join. Rows flow from one table to the next; only the sink keeps any.
+        if !stmt.joins.is_empty() {
+            let unspilled;
+            let budget = match ctx.spill_arena {
+                Some(arena) => arena.budget(),
+                None => {
+                    unspilled = SpillBudget::new(ctx.config.max_spill_bytes);
+                    &unspilled
                 }
-                let mut keep = true;
-                for term in &remaining_post_terms {
-                    let mut sq = SubqueryExecCtx {
-                        store,
-                        outer: outer_ctx,
-                        ctes: active_ctes,
-                        depth,
-                        cache: &mut subq_cache,
-                        uncorrelated: &uncorrelated,
-                    };
-                    if !eval_bool_with_upsert(
-                        term,
-                        Some(&plan.scope),
-                        EvalSource::Row(&row),
-                        None,
-                        ctx,
-                        params,
-                        "where clause",
-                        None,
-                        Some(&mut sq),
-                    )?
-                    .is_true()
-                    {
-                        keep = false;
-                        break;
+            };
+            let query = JoinQuery {
+                stmt,
+                expanded: &expanded,
+                plan: &plan,
+                inner_only_terms: &inner_only_terms,
+                post_terms: &post_join_terms_indexed,
+                preserve_order: query_has_user_var_assign,
+                collect_timing,
+            };
+            let source = (!reordered).then(|| std::mem::take(&mut combined_rows));
+            let mut env = Env {
+                store,
+                outer_ctx,
+                active_ctes,
+                depth,
+                subq_cache: &mut subq_cache,
+                uncorrelated: &uncorrelated,
+                ctx,
+                params,
+                scope: &plan.scope,
+                ticks: 0,
+            };
+            let aggregate = if plan.has_group_or_agg
+                && !plan.has_window
+                && exists_target_rows.is_none()
+                && !query_has_user_var_assign
+            {
+                AggregateSink::new(stmt, &expanded, &aliases, &plan.scope, ctx, budget)?
+            } else {
+                None
+            };
+            let project = if !plan.has_group_or_agg
+                && !plan.has_window
+                && exists_target_rows.is_none()
+                && !query_has_user_var_assign
+            {
+                let ordered = join_preserves_order;
+                let order = if stmt.order_by.is_empty() || (ordered && !stmt.distinct) {
+                    Vec::new()
+                } else {
+                    order_by_directions(stmt, &plan.scope, &aliases, ctx)
+                };
+                // With plain columns on both sides nothing can fail, so a row outside the
+                // top rows need not be projected.
+                let plain = expanded.iter().all(|item| match item.kind {
+                    ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => true,
+                    ExpandedSelectKind::Expr(e) => matches!(e.kind, ExprKind::Column { .. }),
+                });
+                let order_columns = (plain && stmt.having.is_none() && !order.is_empty())
+                    .then(|| {
+                        stmt.order_by
+                            .iter()
+                            .map(|ob| {
+                                resolve_col_or_alias_global(
+                                    &ob.expr,
+                                    &plan.scope,
+                                    &aliases,
+                                    "order clause",
+                                )
+                            })
+                            .collect::<Option<Vec<usize>>>()
+                    })
+                    .flatten();
+                ProjectSink::new(
+                    stmt,
+                    &expanded,
+                    &aliases,
+                    &columns,
+                    order,
+                    resolved_limit.map(|l| (l.offset, l.count)),
+                    ctx.spill_arena,
+                    budget,
+                    order_columns,
+                )
+            } else {
+                None
+            };
+
+            // The operators above a join run while it does, so their times include it.
+            let t_top = collect_timing.then(Instant::now);
+            if let Some(mut sink) = aggregate {
+                run_join(
+                    &mut env,
+                    &query,
+                    source,
+                    &mut sink,
+                    telemetry.as_deref_mut(),
+                    budget,
+                )?;
+                let mut having = None;
+                let pairs = sink.finish(&mut env, stmt, &expanded, &mut having, collect_timing)?;
+                if let Some(tel) = telemetry.as_deref_mut() {
+                    let (having_timing, groups) = having.unwrap_or((None, pairs.len() as u64));
+                    tel.group_agg = t_top.map(|s| OpTiming::from_elapsed(s.elapsed(), groups, 1));
+                    tel.having_filter = having_timing;
+                    tel.used_streaming_agg = true;
+                }
+                accumulated = Some(pairs);
+            } else if let Some(mut sink) = project {
+                run_join(
+                    &mut env,
+                    &query,
+                    source,
+                    &mut sink,
+                    telemetry.as_deref_mut(),
+                    budget,
+                )?;
+                let done = sink.finish(&mut env)?;
+                if let Some(tel) = telemetry {
+                    let rows = done.rows.len() as u64;
+                    let timing = || t_top.map(|s| OpTiming::from_elapsed(s.elapsed(), rows, 1));
+                    if done.sorted {
+                        tel.sort = timing();
+                        tel.used_top_k_sort = done.used_top_k;
                     }
-                }
-                if keep {
-                    filtered.push(row);
-                    if let Some(target) = exists_stop_limit
-                        && filtered.len() >= target
-                    {
-                        break;
+                    if done.distinct {
+                        tel.distinct = timing();
                     }
+                    if resolved_limit.is_some() {
+                        tel.limit = timing();
+                    }
+                    tel.total_output_rows = rows;
+                    tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
                 }
-            }
-            combined_rows = filtered;
-            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_pf) {
-                tel.post_filter = Some(OpTiming::from_elapsed(
-                    start.elapsed(),
-                    combined_rows.len() as u64,
-                    1,
-                ));
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: done.rows,
+                });
+            } else {
+                let mut sink = CollectSink::new(exists_stop_limit, budget);
+                run_join(
+                    &mut env,
+                    &query,
+                    source,
+                    &mut sink,
+                    telemetry.as_deref_mut(),
+                    budget,
+                )?;
+                combined_rows = std::mem::take(&mut sink.rows);
             }
         }
     }
@@ -27590,7 +26706,11 @@ fn execute_select_inner(
 
     // 3. Grouping / Aggregation / HAVING / WINDOW / Projection / ORDER BY!
     // Fast single-pass streaming GROUP BY accumulator (avoids materializing per-group row lists).
-    if plan.has_group_or_agg && !plan.has_window && exists_target_rows.is_none() {
+    if accumulated.is_none()
+        && plan.has_group_or_agg
+        && !plan.has_window
+        && exists_target_rows.is_none()
+    {
         let t_agg = collect_timing.then(Instant::now);
         if let Some(mut rows) = try_execute_streaming_group_by(
             stmt,
@@ -28214,7 +27334,10 @@ fn execute_select_inner(
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     let has_win_order_key: bool;
 
-    if plan.has_group_or_agg {
+    if let Some(pairs) = accumulated {
+        rows_with_keys = pairs;
+        has_win_order_key = false;
+    } else if plan.has_group_or_agg {
         let t_grp = collect_timing.then(Instant::now);
         let groups: Vec<Vec<Vec<Value>>> = if stmt.group_by.is_empty() {
             // Ungrouped aggregate ALWAYS yields exactly 1 group (even on 0 input rows!).
@@ -28726,14 +27849,7 @@ fn execute_select_inner(
     // exact `ORDER BY` order and restores the requested order afterward.
     let order_dirs: Vec<(SortDirection, Collation)> =
         if !stmt.order_by.is_empty() && (!already_ordered || stmt.distinct) {
-            stmt.order_by
-                .iter()
-                .map(|o| {
-                    let c = infer_expr_collation(&o.expr, Some(&plan.scope), Some(&aliases), ctx)
-                        .map_or(Collation::Utf8mb4Bin, |d| d.collation);
-                    (o.direction, c)
-                })
-                .collect()
+            order_by_directions(stmt, &plan.scope, &aliases, ctx)
         } else if has_win_order_key {
             vec![(SortDirection::Asc, Collation::Binary)]
         } else {
@@ -31251,7 +30367,11 @@ fn evaluate_windows<'a>(
         }
     }
 
-    Ok(WindowResults { values, last_order })
+    Ok(WindowResults {
+        values,
+        aggregates: HashMap::new(),
+        last_order,
+    })
 }
 
 fn eval_expanded_row(
@@ -32005,7 +31125,7 @@ fn execute_streaming_single_join(
                         }
                         outer.truncate(outer_len);
                     }
-                    if join_clause.join_type == JoinType::Left {
+                    if plan.joins[0].join_type == JoinType::Left {
                         outer.resize(outer.len() + inner_width, Value::Null);
                         if eval_post_join(&outer, anti_join_term_idx)? {
                             out_rows.push(outer);
@@ -32165,7 +31285,7 @@ fn execute_streaming_single_join(
                         }
                     }
                     if !matched_any
-                        && join_clause.join_type == JoinType::Left
+                        && plan.joins[0].join_type == JoinType::Left
                         && out_rows.len() < target_limit
                     {
                         outer.resize(outer.len() + inner_width, Value::Null);
@@ -32872,16 +31992,6 @@ fn load_and_filter_inner_rows(
     Ok((rows, timing))
 }
 
-enum HashJoinStepOutcome {
-    Done {
-        rows: Vec<Vec<Value>>,
-        join_telemetry: Option<JoinExecTelemetry>,
-    },
-    FallbackToNestedLoop {
-        combined_rows: Vec<Vec<Value>>,
-    },
-}
-
 #[allow(clippy::too_many_arguments)]
 fn eval_hash_probe_keys(
     keys: &[HashJoinKeySpec<'_>],
@@ -32931,2501 +32041,6 @@ fn eval_hash_probe_keys(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_hash_join_step(
-    store: &mut QueryStore<'_>,
-    step: &JoinStepPlan<'_>,
-    join_clause: &JoinClause<'_>,
-    keys: &[HashJoinKeySpec<'_>],
-    exact_on: bool,
-    plan: &QueryPlan<'_>,
-    on_scope: &QueryScope,
-    combined_rows: Vec<Vec<Value>>,
-    inner_only_terms: &[&Expr<'_>],
-    is_anti_join: bool,
-    join_early_limit: Option<usize>,
-    preserve_outer_order: bool,
-    outer_ctx: Option<&OuterCtx<'_>>,
-    active_ctes: Option<&CteScope>,
-    depth: usize,
-    subq_cache: &mut HashMap<(usize, usize), CachedSubquery>,
-    uncorrelated: &HashSet<(usize, usize)>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    collect_timing: bool,
-) -> Result<HashJoinStepOutcome, SqlError> {
-    let target_idx = step.join_idx + 1;
-    let inner_bt = &plan.scope.tables[target_idx];
-    let left_width = inner_bt.col_offset;
-    let inner_width = inner_bt.schema.columns.len();
-    let inner_needed_mask = needed_cols_to_mask(&plan.needed[target_idx], inner_width);
-
-    let inner_cols: Vec<usize> = keys.iter().map(|k| k.inner_col_idx).collect();
-    let domains: Vec<HashJoinDomain> = keys.iter().map(|k| k.domain).collect();
-    let outer_cols_opt: Option<Vec<usize>> = keys.iter().map(|k| k.outer_col_global).collect();
-    let has_float_domain = domains.contains(&HashJoinDomain::Float);
-    let inner_schema_typed = !has_float_domain
-        && matches!(
-            inner_bt.source,
-            BoundTableSource::UserTable | BoundTableSource::VirtualTable
-        );
-    let outer_all_schema_typed = !has_float_domain
-        && outer_cols_opt.is_some()
-        && keys.iter().all(|k| k.outer_is_schema_typed);
-
-    let eval_residual_on = |joined: &[Value],
-                            store: &mut QueryStore<'_>,
-                            subq_cache: &mut HashMap<(usize, usize), CachedSubquery>|
-     -> Result<bool, SqlError> {
-        if exact_on {
-            return Ok(true);
-        }
-        let Some(ref on_expr) = join_clause.on else {
-            return Ok(true);
-        };
-        let mut sq = SubqueryExecCtx {
-            store,
-            outer: outer_ctx,
-            ctes: active_ctes,
-            depth,
-            cache: subq_cache,
-            uncorrelated,
-        };
-        Ok(eval_bool_with_upsert(
-            on_expr,
-            Some(on_scope),
-            EvalSource::Row(joined),
-            None,
-            ctx,
-            params,
-            "on clause",
-            None,
-            Some(&mut sq),
-        )?
-        .is_true())
-    };
-
-    match join_clause.join_type {
-        JoinType::Inner | JoinType::Cross => {
-            if combined_rows.is_empty() {
-                let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing: Some(OpTiming::default()),
-                    probe_timing: OpTiming::from_elapsed(Duration::ZERO, 0, 1),
-                    inner_scan_timing: OpTiming::default(),
-                    built_on_left: false,
-                    hash_distinct_keys: 0,
-                    fell_back_to_nested_loop: false,
-                });
-                return Ok(HashJoinStepOutcome::Done {
-                    rows: Vec::new(),
-                    join_telemetry,
-                });
-            }
-
-            let (inner_rows, inner_scan_timing) = load_and_filter_inner_rows(
-                store,
-                inner_bt,
-                target_idx,
-                inner_needed_mask,
-                inner_only_terms,
-                &plan.scope,
-                ctx,
-                params,
-                collect_timing,
-            )?;
-
-            if inner_rows.is_empty() {
-                let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing: Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1)),
-                    probe_timing: OpTiming::from_elapsed(Duration::ZERO, 0, 1),
-                    inner_scan_timing,
-                    built_on_left: false,
-                    hash_distinct_keys: 0,
-                    fell_back_to_nested_loop: false,
-                });
-                return Ok(HashJoinStepOutcome::Done {
-                    rows: Vec::new(),
-                    join_telemetry,
-                });
-            }
-
-            let build_on_left = !preserve_outer_order
-                && outer_cols_opt.is_some()
-                && combined_rows.len() < inner_rows.len();
-            let tmp_limit = ctx
-                .config
-                .tmp_table_size
-                .min(ctx.config.max_heap_table_size);
-            if let Some(arena) = ctx.spill_arena
-                && join_early_limit.is_none()
-                && !preserve_outer_order
-                && outer_all_schema_typed
-                && inner_schema_typed
-                && let Some(ref outer_cols) = outer_cols_opt
-                && !join_clause.on.as_ref().is_some_and(expr_has_subquery)
-            {
-                let build_bytes = if build_on_left {
-                    estimate_rows_bytes(&combined_rows)
-                } else {
-                    estimate_rows_bytes(&inner_rows)
-                };
-                if build_bytes > tmp_limit {
-                    let t_ghj = collect_timing.then(Instant::now);
-                    let rows = execute_grace_hash_join(
-                        arena,
-                        tmp_limit,
-                        JoinType::Inner,
-                        false,
-                        build_on_left,
-                        combined_rows,
-                        inner_rows,
-                        outer_cols,
-                        &inner_cols,
-                        &domains,
-                        left_width,
-                        inner_width,
-                        exact_on,
-                        join_clause.on.as_ref(),
-                        on_scope,
-                        ctx,
-                        params,
-                    )?;
-                    let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                        join_idx: step.join_idx,
-                        build_timing: t_ghj.map(|s| OpTiming::from_elapsed(s.elapsed(), 0, 1)),
-                        probe_timing: t_ghj.map_or_else(OpTiming::default, |s| {
-                            OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1)
-                        }),
-                        inner_scan_timing,
-                        built_on_left: build_on_left,
-                        hash_distinct_keys: 0,
-                        fell_back_to_nested_loop: false,
-                    });
-                    return Ok(HashJoinStepOutcome::Done {
-                        rows,
-                        join_telemetry,
-                    });
-                }
-            }
-            let t_build = collect_timing.then(Instant::now);
-
-            if !build_on_left {
-                let mut table = HashJoinTable::with_domains(&domains, inner_rows.len());
-                for (r_idx, cand) in inner_rows.iter().enumerate() {
-                    if (r_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if !table.insert_from_slice(cand, &inner_cols, &domains, r_idx)
-                        && !inner_schema_typed
-                        && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                    {
-                        return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                    }
-                }
-                let build_timing = t_build.map(|start| {
-                    OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                });
-                let distinct_keys = table.distinct_keys();
-
-                let t_probe = collect_timing.then(Instant::now);
-                let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(
-                    join_early_limit.map_or(combined_rows.len(), |l| l.min(combined_rows.len())),
-                );
-                let mut checks: usize = 0;
-
-                if let Some(ref outer_cols) = outer_cols_opt {
-                    for outer in &combined_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if let Some(lim) = join_early_limit
-                            && next_rows.len() >= lim
-                        {
-                            break;
-                        }
-                        let hits = table.probe_from_slice(outer, outer_cols, &domains);
-                        if hits.is_empty() {
-                            if !outer_all_schema_typed
-                                && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                            {
-                                return Ok(HashJoinStepOutcome::FallbackToNestedLoop {
-                                    combined_rows,
-                                });
-                            }
-                            continue;
-                        }
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(&inner_rows[r_idx]);
-                            if eval_residual_on(&joined, store, subq_cache)? {
-                                next_rows.push(joined);
-                                if let Some(lim) = join_early_limit
-                                    && next_rows.len() >= lim
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let mut probe_vals: Vec<Value> = Vec::with_capacity(keys.len());
-                    for outer in &combined_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if let Some(lim) = join_early_limit
-                            && next_rows.len() >= lim
-                        {
-                            break;
-                        }
-                        eval_hash_probe_keys(
-                            keys,
-                            outer,
-                            on_scope,
-                            &plan.scope,
-                            store,
-                            outer_ctx,
-                            active_ctes,
-                            depth,
-                            subq_cache,
-                            uncorrelated,
-                            ctx,
-                            params,
-                            &mut probe_vals,
-                        )?;
-                        let hits = table.probe_from_values(&probe_vals, &domains);
-                        if hits.is_empty() {
-                            if values_have_unexpected_non_null_key(&probe_vals, &domains) {
-                                return Ok(HashJoinStepOutcome::FallbackToNestedLoop {
-                                    combined_rows,
-                                });
-                            }
-                            continue;
-                        }
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(&inner_rows[r_idx]);
-                            if eval_residual_on(&joined, store, subq_cache)? {
-                                next_rows.push(joined);
-                                if let Some(lim) = join_early_limit
-                                    && next_rows.len() >= lim
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                    OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1)
-                });
-                let join_telemetry = collect_timing.then_some(JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing,
-                    probe_timing,
-                    inner_scan_timing,
-                    built_on_left: false,
-                    hash_distinct_keys: distinct_keys,
-                    fell_back_to_nested_loop: false,
-                });
-                Ok(HashJoinStepOutcome::Done {
-                    rows: next_rows,
-                    join_telemetry,
-                })
-            } else {
-                // Build on smaller `combined_rows`, probe with `inner_rows`!
-                let outer_cols = outer_cols_opt.as_ref().expect("checked is_some");
-                let mut table = HashJoinTable::with_domains(&domains, combined_rows.len());
-                for (l_idx, outer) in combined_rows.iter().enumerate() {
-                    if (l_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if !table.insert_from_slice(outer, outer_cols, &domains, l_idx)
-                        && !outer_all_schema_typed
-                        && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                    {
-                        return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                    }
-                }
-                let build_timing = t_build.map(|start| {
-                    OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                });
-                let distinct_keys = table.distinct_keys();
-
-                let t_probe = collect_timing.then(Instant::now);
-                let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
-                let mut checks: usize = 0;
-
-                for cand in &inner_rows {
-                    checks = checks.wrapping_add(1);
-                    if (checks & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let hits = table.probe_from_slice(cand, &inner_cols, &domains);
-                    if hits.is_empty() {
-                        if !inner_schema_typed
-                            && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                        {
-                            return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                        }
-                        continue;
-                    }
-                    for &l_idx in hits {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut joined = Vec::with_capacity(left_width + inner_width);
-                        joined.extend_from_slice(&combined_rows[l_idx]);
-                        joined.extend_from_slice(cand);
-                        if eval_residual_on(&joined, store, subq_cache)? {
-                            next_rows.push(joined);
-                        }
-                    }
-                }
-
-                let probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                    OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1)
-                });
-                let join_telemetry = collect_timing.then_some(JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing,
-                    probe_timing,
-                    inner_scan_timing,
-                    built_on_left: true,
-                    hash_distinct_keys: distinct_keys,
-                    fell_back_to_nested_loop: false,
-                });
-                Ok(HashJoinStepOutcome::Done {
-                    rows: next_rows,
-                    join_telemetry,
-                })
-            }
-        }
-        JoinType::Left => {
-            if combined_rows.is_empty() {
-                let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing: Some(OpTiming::default()),
-                    probe_timing: OpTiming::from_elapsed(Duration::ZERO, 0, 1),
-                    inner_scan_timing: OpTiming::default(),
-                    built_on_left: false,
-                    hash_distinct_keys: 0,
-                    fell_back_to_nested_loop: false,
-                });
-                return Ok(HashJoinStepOutcome::Done {
-                    rows: Vec::new(),
-                    join_telemetry,
-                });
-            }
-
-            // Never push WHERE predicates into LEFT JOIN inner table!
-            let (inner_rows, inner_scan_timing) = load_and_filter_inner_rows(
-                store,
-                inner_bt,
-                target_idx,
-                inner_needed_mask,
-                &[],
-                &plan.scope,
-                ctx,
-                params,
-                collect_timing,
-            )?;
-
-            if inner_rows.is_empty() {
-                let t_probe = collect_timing.then(Instant::now);
-                let mut next_rows = combined_rows;
-                if let Some(lim) = join_early_limit {
-                    next_rows.truncate(lim);
-                }
-                for (i, outer) in next_rows.iter_mut().enumerate() {
-                    if (i & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    outer.resize(left_width + inner_width, Value::Null);
-                }
-                let probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                    OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1)
-                });
-                let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing: Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1)),
-                    probe_timing,
-                    inner_scan_timing,
-                    built_on_left: false,
-                    hash_distinct_keys: 0,
-                    fell_back_to_nested_loop: false,
-                });
-                return Ok(HashJoinStepOutcome::Done {
-                    rows: next_rows,
-                    join_telemetry,
-                });
-            }
-
-            let tmp_limit = ctx
-                .config
-                .tmp_table_size
-                .min(ctx.config.max_heap_table_size);
-            if let Some(arena) = ctx.spill_arena
-                && join_early_limit.is_none()
-                && !preserve_outer_order
-                && outer_all_schema_typed
-                && inner_schema_typed
-                && let Some(ref outer_cols) = outer_cols_opt
-                && !join_clause.on.as_ref().is_some_and(expr_has_subquery)
-                && estimate_rows_bytes(&inner_rows) > tmp_limit
-            {
-                let t_ghj = collect_timing.then(Instant::now);
-                let rows = execute_grace_hash_join(
-                    arena,
-                    tmp_limit,
-                    JoinType::Left,
-                    is_anti_join,
-                    false,
-                    combined_rows,
-                    inner_rows,
-                    outer_cols,
-                    &inner_cols,
-                    &domains,
-                    left_width,
-                    inner_width,
-                    exact_on,
-                    join_clause.on.as_ref(),
-                    on_scope,
-                    ctx,
-                    params,
-                )?;
-                let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing: t_ghj.map(|s| OpTiming::from_elapsed(s.elapsed(), 0, 1)),
-                    probe_timing: t_ghj.map_or_else(OpTiming::default, |s| {
-                        OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1)
-                    }),
-                    inner_scan_timing,
-                    built_on_left: false,
-                    hash_distinct_keys: 0,
-                    fell_back_to_nested_loop: false,
-                });
-                return Ok(HashJoinStepOutcome::Done {
-                    rows,
-                    join_telemetry,
-                });
-            }
-            let t_build = collect_timing.then(Instant::now);
-            let mut table = HashJoinTable::with_domains(&domains, inner_rows.len());
-            for (r_idx, cand) in inner_rows.iter().enumerate() {
-                if (r_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                if !table.insert_from_slice(cand, &inner_cols, &domains, r_idx)
-                    && !inner_schema_typed
-                    && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                {
-                    return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                }
-            }
-            let build_timing = t_build.map(|start| {
-                OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-            });
-            let distinct_keys = table.distinct_keys();
-
-            let t_probe = collect_timing.then(Instant::now);
-            let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(
-                join_early_limit.map_or(combined_rows.len(), |l| l.min(combined_rows.len())),
-            );
-            let mut checks: usize = 0;
-
-            if is_anti_join && exact_on {
-                // Hash Anti-Join fast path: zero allocation for matched rows!
-                if outer_all_schema_typed {
-                    let outer_cols = outer_cols_opt.as_ref().expect("checked is_some");
-                    for mut outer in combined_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if let Some(lim) = join_early_limit
-                            && next_rows.len() >= lim
-                        {
-                            break;
-                        }
-                        if !table.contains_from_slice(&outer, outer_cols, &domains) {
-                            outer.resize(left_width + inner_width, Value::Null);
-                            next_rows.push(outer);
-                        }
-                    }
-                } else if let Some(ref outer_cols) = outer_cols_opt {
-                    for outer in &combined_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if let Some(lim) = join_early_limit
-                            && next_rows.len() >= lim
-                        {
-                            break;
-                        }
-                        if !table.contains_from_slice(outer, outer_cols, &domains) {
-                            if slice_has_unexpected_non_null_key(outer, outer_cols, &domains) {
-                                return Ok(HashJoinStepOutcome::FallbackToNestedLoop {
-                                    combined_rows,
-                                });
-                            }
-                            let mut padded = Vec::with_capacity(left_width + inner_width);
-                            padded.extend_from_slice(outer);
-                            padded.resize(left_width + inner_width, Value::Null);
-                            next_rows.push(padded);
-                        }
-                    }
-                } else {
-                    let mut probe_vals: Vec<Value> = Vec::with_capacity(keys.len());
-                    for outer in &combined_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if let Some(lim) = join_early_limit
-                            && next_rows.len() >= lim
-                        {
-                            break;
-                        }
-                        eval_hash_probe_keys(
-                            keys,
-                            outer,
-                            on_scope,
-                            &plan.scope,
-                            store,
-                            outer_ctx,
-                            active_ctes,
-                            depth,
-                            subq_cache,
-                            uncorrelated,
-                            ctx,
-                            params,
-                            &mut probe_vals,
-                        )?;
-                        if !table.contains_from_values(&probe_vals, &domains) {
-                            if values_have_unexpected_non_null_key(&probe_vals, &domains) {
-                                return Ok(HashJoinStepOutcome::FallbackToNestedLoop {
-                                    combined_rows,
-                                });
-                            }
-                            let mut padded = Vec::with_capacity(left_width + inner_width);
-                            padded.extend_from_slice(outer);
-                            padded.resize(left_width + inner_width, Value::Null);
-                            next_rows.push(padded);
-                        }
-                    }
-                }
-            } else if outer_all_schema_typed {
-                let outer_cols = outer_cols_opt.as_ref().expect("checked is_some");
-                for mut outer in combined_rows {
-                    checks = checks.wrapping_add(1);
-                    if (checks & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if let Some(lim) = join_early_limit
-                        && next_rows.len() >= lim
-                    {
-                        break;
-                    }
-                    let hits = table.probe_from_slice(&outer, outer_cols, &domains);
-                    if hits.is_empty() {
-                        outer.resize(left_width + inner_width, Value::Null);
-                        next_rows.push(outer);
-                    } else if exact_on {
-                        let last = hits.len() - 1;
-                        for (hit_i, &r_idx) in hits.iter().enumerate() {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            if hit_i == last {
-                                outer.extend_from_slice(&inner_rows[r_idx]);
-                                next_rows.push(outer);
-                                break;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(&outer);
-                            joined.extend_from_slice(&inner_rows[r_idx]);
-                            next_rows.push(joined);
-                        }
-                    } else {
-                        let mut matched_any = false;
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(&outer);
-                            joined.extend_from_slice(&inner_rows[r_idx]);
-                            if eval_residual_on(&joined, store, subq_cache)? {
-                                matched_any = true;
-                                if is_anti_join {
-                                    break;
-                                }
-                                next_rows.push(joined);
-                            }
-                        }
-                        if !matched_any {
-                            outer.resize(left_width + inner_width, Value::Null);
-                            next_rows.push(outer);
-                        }
-                    }
-                }
-            } else {
-                // Non-schema-typed or expression probe keys: borrow `combined_rows` for safe fallback!
-                let mut probe_vals: Vec<Value> = Vec::with_capacity(keys.len());
-                for outer in &combined_rows {
-                    checks = checks.wrapping_add(1);
-                    if (checks & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if let Some(lim) = join_early_limit
-                        && next_rows.len() >= lim
-                    {
-                        break;
-                    }
-                    let hits = if let Some(ref outer_cols) = outer_cols_opt {
-                        let h = table.probe_from_slice(outer, outer_cols, &domains);
-                        if h.is_empty()
-                            && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                        {
-                            return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                        }
-                        h
-                    } else {
-                        eval_hash_probe_keys(
-                            keys,
-                            outer,
-                            on_scope,
-                            &plan.scope,
-                            store,
-                            outer_ctx,
-                            active_ctes,
-                            depth,
-                            subq_cache,
-                            uncorrelated,
-                            ctx,
-                            params,
-                            &mut probe_vals,
-                        )?;
-                        let h = table.probe_from_values(&probe_vals, &domains);
-                        if h.is_empty()
-                            && values_have_unexpected_non_null_key(&probe_vals, &domains)
-                        {
-                            return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                        }
-                        h
-                    };
-
-                    if hits.is_empty() {
-                        let mut padded = Vec::with_capacity(left_width + inner_width);
-                        padded.extend_from_slice(outer);
-                        padded.resize(left_width + inner_width, Value::Null);
-                        next_rows.push(padded);
-                    } else if exact_on {
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(&inner_rows[r_idx]);
-                            next_rows.push(joined);
-                        }
-                    } else {
-                        let mut matched_any = false;
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(&inner_rows[r_idx]);
-                            if eval_residual_on(&joined, store, subq_cache)? {
-                                matched_any = true;
-                                if is_anti_join {
-                                    break;
-                                }
-                                next_rows.push(joined);
-                            }
-                        }
-                        if !matched_any {
-                            let mut padded = Vec::with_capacity(left_width + inner_width);
-                            padded.extend_from_slice(outer);
-                            padded.resize(left_width + inner_width, Value::Null);
-                            next_rows.push(padded);
-                        }
-                    }
-                }
-            }
-
-            let probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1)
-            });
-            let join_telemetry = collect_timing.then_some(JoinExecTelemetry {
-                join_idx: step.join_idx,
-                build_timing,
-                probe_timing,
-                inner_scan_timing,
-                built_on_left: false,
-                hash_distinct_keys: distinct_keys,
-                fell_back_to_nested_loop: false,
-            });
-            Ok(HashJoinStepOutcome::Done {
-                rows: next_rows,
-                join_telemetry,
-            })
-        }
-        JoinType::Right => {
-            let (right_rows, inner_scan_timing) = load_and_filter_inner_rows(
-                store,
-                inner_bt,
-                target_idx,
-                inner_needed_mask,
-                &[],
-                &plan.scope,
-                ctx,
-                params,
-                collect_timing,
-            )?;
-
-            if right_rows.is_empty() {
-                let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing: Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1)),
-                    probe_timing: OpTiming::from_elapsed(Duration::ZERO, 0, 1),
-                    inner_scan_timing,
-                    built_on_left: false,
-                    hash_distinct_keys: 0,
-                    fell_back_to_nested_loop: false,
-                });
-                return Ok(HashJoinStepOutcome::Done {
-                    rows: Vec::new(),
-                    join_telemetry,
-                });
-            }
-
-            if combined_rows.is_empty() {
-                let t_probe = collect_timing.then(Instant::now);
-                let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(right_rows.len());
-                for (r_idx, cand) in right_rows.into_iter().enumerate() {
-                    if (r_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let mut padded = Vec::with_capacity(left_width + inner_width);
-                    padded.resize(left_width, Value::Null);
-                    padded.extend(cand);
-                    next_rows.push(padded);
-                }
-                let probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                    OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1)
-                });
-                let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing: Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1)),
-                    probe_timing,
-                    inner_scan_timing,
-                    built_on_left: true,
-                    hash_distinct_keys: 0,
-                    fell_back_to_nested_loop: false,
-                });
-                return Ok(HashJoinStepOutcome::Done {
-                    rows: next_rows,
-                    join_telemetry,
-                });
-            }
-
-            let build_on_left = !preserve_outer_order
-                && outer_cols_opt.is_some()
-                && combined_rows.len() <= right_rows.len();
-            let tmp_limit = ctx
-                .config
-                .tmp_table_size
-                .min(ctx.config.max_heap_table_size);
-            if let Some(arena) = ctx.spill_arena
-                && join_early_limit.is_none()
-                && !preserve_outer_order
-                && outer_all_schema_typed
-                && inner_schema_typed
-                && let Some(ref outer_cols) = outer_cols_opt
-                && !join_clause.on.as_ref().is_some_and(expr_has_subquery)
-            {
-                let build_bytes = if build_on_left {
-                    estimate_rows_bytes(&combined_rows)
-                } else {
-                    estimate_rows_bytes(&right_rows)
-                };
-                if build_bytes > tmp_limit {
-                    let t_ghj = collect_timing.then(Instant::now);
-                    let rows = execute_grace_hash_join(
-                        arena,
-                        tmp_limit,
-                        JoinType::Right,
-                        false,
-                        build_on_left,
-                        combined_rows,
-                        right_rows,
-                        outer_cols,
-                        &inner_cols,
-                        &domains,
-                        left_width,
-                        inner_width,
-                        exact_on,
-                        join_clause.on.as_ref(),
-                        on_scope,
-                        ctx,
-                        params,
-                    )?;
-                    let join_telemetry = collect_timing.then(|| JoinExecTelemetry {
-                        join_idx: step.join_idx,
-                        build_timing: t_ghj.map(|s| OpTiming::from_elapsed(s.elapsed(), 0, 1)),
-                        probe_timing: t_ghj.map_or_else(OpTiming::default, |s| {
-                            OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1)
-                        }),
-                        inner_scan_timing,
-                        built_on_left: build_on_left,
-                        hash_distinct_keys: 0,
-                        fell_back_to_nested_loop: false,
-                    });
-                    return Ok(HashJoinStepOutcome::Done {
-                        rows,
-                        join_telemetry,
-                    });
-                }
-            }
-            let t_build = collect_timing.then(Instant::now);
-
-            if build_on_left {
-                let outer_cols = outer_cols_opt.as_ref().expect("checked is_some");
-                let mut table = HashJoinTable::with_domains(&domains, combined_rows.len());
-                for (l_idx, outer) in combined_rows.iter().enumerate() {
-                    if (l_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if !table.insert_from_slice(outer, outer_cols, &domains, l_idx)
-                        && !outer_all_schema_typed
-                        && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                    {
-                        return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                    }
-                }
-                let build_timing = t_build.map(|start| {
-                    OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                });
-                let distinct_keys = table.distinct_keys();
-
-                let t_probe = collect_timing.then(Instant::now);
-                let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(right_rows.len());
-                let mut checks: usize = 0;
-
-                for cand in &right_rows {
-                    checks = checks.wrapping_add(1);
-                    if (checks & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let hits = table.probe_from_slice(cand, &inner_cols, &domains);
-                    if hits.is_empty()
-                        && !inner_schema_typed
-                        && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                    {
-                        return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                    }
-                    let mut matched_any = false;
-                    for &l_idx in hits {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut joined = Vec::with_capacity(left_width + inner_width);
-                        joined.extend_from_slice(&combined_rows[l_idx]);
-                        joined.extend_from_slice(cand);
-                        if eval_residual_on(&joined, store, subq_cache)? {
-                            matched_any = true;
-                            next_rows.push(joined);
-                        }
-                    }
-                    if !matched_any {
-                        let mut padded = Vec::with_capacity(left_width + inner_width);
-                        padded.resize(left_width, Value::Null);
-                        padded.extend_from_slice(cand);
-                        next_rows.push(padded);
-                    }
-                }
-
-                let probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                    OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1)
-                });
-                let join_telemetry = collect_timing.then_some(JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing,
-                    probe_timing,
-                    inner_scan_timing,
-                    built_on_left: true,
-                    hash_distinct_keys: distinct_keys,
-                    fell_back_to_nested_loop: false,
-                });
-                Ok(HashJoinStepOutcome::Done {
-                    rows: next_rows,
-                    join_telemetry,
-                })
-            } else {
-                // Build on `right_rows`, probe with `combined_rows`, emit unmatched `right_rows`.
-                let mut table = HashJoinTable::with_domains(&domains, right_rows.len());
-                for (r_idx, cand) in right_rows.iter().enumerate() {
-                    if (r_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if !table.insert_from_slice(cand, &inner_cols, &domains, r_idx)
-                        && !inner_schema_typed
-                        && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                    {
-                        return Ok(HashJoinStepOutcome::FallbackToNestedLoop { combined_rows });
-                    }
-                }
-                let build_timing = t_build.map(|start| {
-                    OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                });
-                let distinct_keys = table.distinct_keys();
-
-                let t_probe = collect_timing.then(Instant::now);
-                let mut matched_right = vec![false; right_rows.len()];
-                let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(right_rows.len());
-                let mut checks: usize = 0;
-
-                if let Some(ref outer_cols) = outer_cols_opt {
-                    for outer in &combined_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let hits = table.probe_from_slice(outer, outer_cols, &domains);
-                        if hits.is_empty() {
-                            if !outer_all_schema_typed
-                                && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                            {
-                                return Ok(HashJoinStepOutcome::FallbackToNestedLoop {
-                                    combined_rows,
-                                });
-                            }
-                            continue;
-                        }
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(&right_rows[r_idx]);
-                            if eval_residual_on(&joined, store, subq_cache)? {
-                                matched_right[r_idx] = true;
-                                next_rows.push(joined);
-                            }
-                        }
-                    }
-                } else {
-                    let mut probe_vals: Vec<Value> = Vec::with_capacity(keys.len());
-                    for outer in &combined_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        eval_hash_probe_keys(
-                            keys,
-                            outer,
-                            on_scope,
-                            &plan.scope,
-                            store,
-                            outer_ctx,
-                            active_ctes,
-                            depth,
-                            subq_cache,
-                            uncorrelated,
-                            ctx,
-                            params,
-                            &mut probe_vals,
-                        )?;
-                        let hits = table.probe_from_values(&probe_vals, &domains);
-                        if hits.is_empty() {
-                            if values_have_unexpected_non_null_key(&probe_vals, &domains) {
-                                return Ok(HashJoinStepOutcome::FallbackToNestedLoop {
-                                    combined_rows,
-                                });
-                            }
-                            continue;
-                        }
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(&right_rows[r_idx]);
-                            if eval_residual_on(&joined, store, subq_cache)? {
-                                matched_right[r_idx] = true;
-                                next_rows.push(joined);
-                            }
-                        }
-                    }
-                }
-
-                for (r_idx, cand) in right_rows.into_iter().enumerate() {
-                    if !matched_right[r_idx] {
-                        if (r_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let mut padded = Vec::with_capacity(left_width + inner_width);
-                        padded.resize(left_width, Value::Null);
-                        padded.extend(cand);
-                        next_rows.push(padded);
-                    }
-                }
-
-                let probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                    OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1)
-                });
-                let join_telemetry = collect_timing.then_some(JoinExecTelemetry {
-                    join_idx: step.join_idx,
-                    build_timing,
-                    probe_timing,
-                    inner_scan_timing,
-                    built_on_left: false,
-                    hash_distinct_keys: distinct_keys,
-                    fell_back_to_nested_loop: false,
-                });
-                Ok(HashJoinStepOutcome::Done {
-                    rows: next_rows,
-                    join_telemetry,
-                })
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum HashAggItemSpec<'a> {
-    CountStar,
-    CountCol(usize),
-    CountExpr(&'a Expr<'a>),
-    SumCol(usize, Span),
-    SumColBinOp {
-        left_col: usize,
-        right_col: usize,
-        op: BinaryOp,
-        bin_span: Span,
-        sum_span: Span,
-    },
-    SumExpr(&'a Expr<'a>, Span),
-    AvgCol(usize, Span),
-    AvgExpr(&'a Expr<'a>, Span),
-    MinCol(usize, Collation),
-    MinExpr(&'a Expr<'a>, Collation),
-    MaxCol(usize, Collation),
-    MaxExpr(&'a Expr<'a>, Collation),
-}
-
-enum HashAggAcc {
-    Count(i64),
-    Sum { acc: SumAcc, span: Span },
-    Avg { acc: SumAcc, count: u64, span: Span },
-    Min(Option<Value>),
-    Max(Option<Value>),
-}
-
-impl HashAggAcc {
-    fn from_spec(spec: &HashAggItemSpec<'_>) -> Self {
-        match *spec {
-            HashAggItemSpec::CountStar
-            | HashAggItemSpec::CountCol(_)
-            | HashAggItemSpec::CountExpr(_) => Self::Count(0),
-            HashAggItemSpec::SumCol(_, span)
-            | HashAggItemSpec::SumColBinOp { sum_span: span, .. }
-            | HashAggItemSpec::SumExpr(_, span) => Self::Sum {
-                acc: SumAcc::Empty,
-                span,
-            },
-            HashAggItemSpec::AvgCol(_, span) | HashAggItemSpec::AvgExpr(_, span) => Self::Avg {
-                acc: SumAcc::Empty,
-                count: 0,
-                span,
-            },
-            HashAggItemSpec::MinCol(..) | HashAggItemSpec::MinExpr(..) => Self::Min(None),
-            HashAggItemSpec::MaxCol(..) | HashAggItemSpec::MaxExpr(..) => Self::Max(None),
-        }
-    }
-
-    #[inline]
-    fn update_split(
-        &mut self,
-        spec: &HashAggItemSpec<'_>,
-        left: &[Value],
-        right: &[Value],
-        left_width: usize,
-    ) -> Result<(), SqlError> {
-        let get_col = |g: usize| -> &Value {
-            if g < left_width {
-                &left[g]
-            } else {
-                &right[g - left_width]
-            }
-        };
-        match (self, *spec) {
-            (Self::Count(c), HashAggItemSpec::CountStar) => {
-                *c += 1;
-            }
-            (Self::Count(c), HashAggItemSpec::CountCol(col)) => {
-                if !matches!(get_col(col), Value::Null) {
-                    *c += 1;
-                }
-            }
-            (Self::Sum { acc, span }, HashAggItemSpec::SumCol(col, _)) => {
-                let _ = acc.add_value(get_col(col), "SUM", *span)?;
-            }
-            (
-                Self::Sum { acc, span },
-                HashAggItemSpec::SumColBinOp {
-                    left_col,
-                    right_col,
-                    op,
-                    bin_span,
-                    ..
-                },
-            ) => {
-                let lv = get_col(left_col);
-                let rv = get_col(right_col);
-                acc.add_binary(lv, rv, op, bin_span, *span)?;
-            }
-            (Self::Avg { acc, count, span }, HashAggItemSpec::AvgCol(col, _)) => {
-                if acc.add_value(get_col(col), "AVG", *span)? {
-                    *count += 1;
-                }
-            }
-            (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
-                let v = get_col(col);
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
-                    })
-                {
-                    *best = Some(v.clone());
-                }
-            }
-            (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
-                let v = get_col(col);
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
-                    })
-                {
-                    *best = Some(v.clone());
-                }
-            }
-            _ => unreachable!("update_split only handles column/binop/count(*) specs"),
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn update_joined(
-        &mut self,
-        spec: &HashAggItemSpec<'_>,
-        row: &[Value],
-        scope: &QueryScope,
-        ctx: EvalCtx<'_>,
-        params: &[Value],
-    ) -> Result<(), SqlError> {
-        match (self, *spec) {
-            (Self::Count(c), HashAggItemSpec::CountStar) => {
-                *c += 1;
-            }
-            (Self::Count(c), HashAggItemSpec::CountCol(col)) => {
-                if !matches!(row[col], Value::Null) {
-                    *c += 1;
-                }
-            }
-            (Self::Count(c), HashAggItemSpec::CountExpr(e)) => {
-                let ev = eval_expr_inner(
-                    e,
-                    Some(scope),
-                    EvalSource::Row(row),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-                if !matches!(ev, EvalValue::Null) {
-                    *c += 1;
-                }
-            }
-            (Self::Sum { acc, span }, HashAggItemSpec::SumCol(col, _)) => {
-                let _ = acc.add_value(&row[col], "SUM", *span)?;
-            }
-            (
-                Self::Sum { acc, span },
-                HashAggItemSpec::SumColBinOp {
-                    left_col,
-                    right_col,
-                    op,
-                    bin_span,
-                    ..
-                },
-            ) => {
-                let lv = &row[left_col];
-                let rv = &row[right_col];
-                acc.add_binary(lv, rv, op, bin_span, *span)?;
-            }
-            (Self::Sum { acc, span }, HashAggItemSpec::SumExpr(e, _)) => {
-                let ev = eval_expr_inner(
-                    e,
-                    Some(scope),
-                    EvalSource::Row(row),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-                let _ = acc.add_eval(&ev, "SUM", *span)?;
-            }
-            (Self::Avg { acc, count, span }, HashAggItemSpec::AvgCol(col, _)) => {
-                if acc.add_value(&row[col], "AVG", *span)? {
-                    *count += 1;
-                }
-            }
-            (Self::Avg { acc, count, span }, HashAggItemSpec::AvgExpr(e, _)) => {
-                let ev = eval_expr_inner(
-                    e,
-                    Some(scope),
-                    EvalSource::Row(row),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-                if acc.add_eval(&ev, "AVG", *span)? {
-                    *count += 1;
-                }
-            }
-            (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
-                let v = &row[col];
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
-                    })
-                {
-                    *best = Some(v.clone());
-                }
-            }
-            (Self::Min(best), HashAggItemSpec::MinExpr(e, coll)) => {
-                let v = eval_projected_with_subq(
-                    e,
-                    Some(scope),
-                    EvalSource::Row(row),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                )?;
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Less
-                    })
-                {
-                    *best = Some(v);
-                }
-            }
-            (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
-                let v = &row[col];
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
-                    })
-                {
-                    *best = Some(v.clone());
-                }
-            }
-            (Self::Max(best), HashAggItemSpec::MaxExpr(e, coll)) => {
-                let v = eval_projected_with_subq(
-                    e,
-                    Some(scope),
-                    EvalSource::Row(row),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                )?;
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Greater
-                    })
-                {
-                    *best = Some(v);
-                }
-            }
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-
-    fn finalize(self) -> Result<Value, SqlError> {
-        match self {
-            Self::Count(c) => Ok(Value::BigInt(c)),
-            Self::Sum { acc, span } => acc.finalize_sum_eval().to_sql_value(span),
-            Self::Avg { acc, count, span } => {
-                acc.finalize_avg_eval(count, span)?.to_sql_value(span)
-            }
-            Self::Min(v) | Self::Max(v) => Ok(v.unwrap_or(Value::Null)),
-        }
-    }
-}
-
-/// Streaming single-join Hash Join + ungrouped aggregate fast path.
-///
-/// Feeds matched rows straight into aggregate accumulators (zero per-match `Vec<Value>`
-/// materialization, and zero row copies when all aggregates are direct columns / `COUNT(*)`).
-#[allow(clippy::too_many_arguments)]
-fn try_execute_streaming_hash_join_ungrouped_agg(
-    store: &mut QueryStore<'_>,
-    stmt: &SelectStmt<'_>,
-    expanded: &[ExpandedSelectItem<'_>],
-    plan: &QueryPlan<'_>,
-    base_needed_mask: Option<u64>,
-    pushed_base_filter: Option<RowColFilter>,
-    base_only_terms: &[&Expr<'_>],
-    inner_only_terms: &[&Expr<'_>],
-    post_join_terms: &[(usize, &Expr<'_>)],
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    telemetry: Option<&mut QueryExecTelemetry>,
-) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
-    if stmt.joins.len() != 1
-        || !plan.has_group_or_agg
-        || !stmt.group_by.is_empty()
-        || plan.has_window
-        || stmt.distinct
-        || stmt.having.is_some()
-        || !stmt.order_by.is_empty()
-    {
-        return Ok(None);
-    }
-
-    let JoinAccessMethod::HashJoin {
-        keys,
-        exact_on,
-        from_where_terms,
-    } = &plan.joins[0].method
-    else {
-        return Ok(None);
-    };
-
-    let join_clause = &stmt.joins[0];
-    if join_clause
-        .on
-        .as_ref()
-        .is_some_and(|e| expr_has_subquery(e) || expr_has_user_var_assign(e))
-        || stmt
-            .where_clause
-            .as_ref()
-            .is_some_and(|e| expr_has_subquery(e) || expr_has_user_var_assign(e))
-    {
-        return Ok(None);
-    }
-
-    let mut specs = Vec::with_capacity(expanded.len());
-    for item in expanded {
-        let ExpandedSelectKind::Expr(e) = item.kind else {
-            return Ok(None);
-        };
-        let ExprKind::Aggregate {
-            func,
-            distinct: false,
-            args,
-        } = &e.kind
-        else {
-            return Ok(None);
-        };
-        match func {
-            AggFunc::CountStar => specs.push(HashAggItemSpec::CountStar),
-            AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => return Ok(None),
-            AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
-                let Some(arg_expr) = args.first() else {
-                    return Ok(None);
-                };
-                if expr_has_subquery(arg_expr)
-                    || expr_has_user_var_assign(arg_expr)
-                    || expr_has_aggregate(arg_expr)
-                {
-                    return Ok(None);
-                }
-                let col_g = if let ExprKind::Column {
-                    schema,
-                    table,
-                    column,
-                } = &arg_expr.kind
-                {
-                    plan.scope
-                        .resolve_column(schema.as_deref(), table.as_ref(), column, "field list")
-                        .ok()
-                        .map(|(_, _, g)| g)
-                } else {
-                    None
-                };
-                let arg_collation = || {
-                    infer_expr_collation(arg_expr, Some(&plan.scope), None, ctx)
-                        .map(|c| c.collation)
-                };
-                let spec = match (func, col_g) {
-                    (AggFunc::Count, Some(g)) => HashAggItemSpec::CountCol(g),
-                    (AggFunc::Count, None) => HashAggItemSpec::CountExpr(arg_expr),
-                    (AggFunc::Sum, Some(g)) => HashAggItemSpec::SumCol(g, e.span),
-                    (AggFunc::Sum, None) => {
-                        if let ExprKind::Binary {
-                            op: bin_op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul),
-                            left,
-                            right,
-                        } = &arg_expr.kind
-                            && let ExprKind::Column {
-                                schema: ls,
-                                table: lt,
-                                column: lc,
-                            } = &left.kind
-                            && let ExprKind::Column {
-                                schema: rs,
-                                table: rt,
-                                column: rc,
-                            } = &right.kind
-                            && let Ok((_, _, left_col)) = plan.scope.resolve_column(
-                                ls.as_deref(),
-                                lt.as_ref(),
-                                lc,
-                                "field list",
-                            )
-                            && let Ok((_, _, right_col)) = plan.scope.resolve_column(
-                                rs.as_deref(),
-                                rt.as_ref(),
-                                rc,
-                                "field list",
-                            )
-                        {
-                            HashAggItemSpec::SumColBinOp {
-                                left_col,
-                                right_col,
-                                op: *bin_op,
-                                bin_span: arg_expr.span,
-                                sum_span: e.span,
-                            }
-                        } else {
-                            HashAggItemSpec::SumExpr(arg_expr, e.span)
-                        }
-                    }
-                    (AggFunc::Avg, Some(g)) => HashAggItemSpec::AvgCol(g, e.span),
-                    (AggFunc::Avg, None) => HashAggItemSpec::AvgExpr(arg_expr, e.span),
-                    (AggFunc::Min, Some(g)) => HashAggItemSpec::MinCol(g, arg_collation()?),
-                    (AggFunc::Min, None) => HashAggItemSpec::MinExpr(arg_expr, arg_collation()?),
-                    (AggFunc::Max, Some(g)) => HashAggItemSpec::MaxCol(g, arg_collation()?),
-                    (AggFunc::Max, None) => HashAggItemSpec::MaxExpr(arg_expr, arg_collation()?),
-                    (AggFunc::CountStar, _) => HashAggItemSpec::CountStar,
-                    (AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg, _) => unreachable!(),
-                };
-                specs.push(spec);
-            }
-        }
-    }
-
-    let collect_timing = telemetry.is_some();
-    let t_total = collect_timing.then(Instant::now);
-
-    let base_bt = &plan.scope.tables[0];
-    let inner_bt = &plan.scope.tables[1];
-    let left_width = inner_bt.col_offset;
-    let inner_width = inner_bt.schema.columns.len();
-    let inner_needed_mask = needed_cols_to_mask(&plan.needed[1], inner_width);
-
-    let on_scope = if join_clause.on.is_some() {
-        on_clause_scope(&plan.scope, plan.joins[0].on_chain_start..=1)
-    } else {
-        ScopeRef::Borrowed(&plan.scope)
-    };
-
-    let remaining_post_terms: Vec<&Expr<'_>> = post_join_terms
-        .iter()
-        .filter(|(w_idx, _)| !from_where_terms.contains(w_idx))
-        .map(|&(_, e)| e)
-        .collect();
-    let anti_term_idx = if join_clause.join_type == JoinType::Left {
-        detect_anti_join_term(&remaining_post_terms, 1, inner_bt, &plan.scope)
-    } else {
-        None
-    };
-
-    let all_col_only = specs.iter().all(|s| {
-        matches!(
-            s,
-            HashAggItemSpec::CountStar
-                | HashAggItemSpec::CountCol(_)
-                | HashAggItemSpec::SumCol(_, _)
-                | HashAggItemSpec::SumColBinOp { .. }
-                | HashAggItemSpec::AvgCol(_, _)
-                | HashAggItemSpec::MinCol(..)
-                | HashAggItemSpec::MaxCol(..)
-        )
-    });
-    let all_count_star = specs
-        .iter()
-        .all(|s| matches!(s, HashAggItemSpec::CountStar));
-
-    let inner_cols: Vec<usize> = keys.iter().map(|k| k.inner_col_idx).collect();
-    let domains: Vec<HashJoinDomain> = keys.iter().map(|k| k.domain).collect();
-    let outer_cols_opt: Option<Vec<usize>> = keys.iter().map(|k| k.outer_col_global).collect();
-    let has_float_domain = domains.contains(&HashJoinDomain::Float);
-    let inner_schema_typed = !has_float_domain
-        && matches!(
-            inner_bt.source,
-            BoundTableSource::UserTable | BoundTableSource::VirtualTable
-        );
-    let outer_all_schema_typed = !has_float_domain
-        && outer_cols_opt.is_some()
-        && keys.iter().all(|k| k.outer_is_schema_typed);
-
-    // 1. Scan & filter base table.
-    let t_base = collect_timing.then(Instant::now);
-    let mut base_rows = execute_base_access(
-        store,
-        base_bt,
-        &plan.base.method,
-        base_needed_mask,
-        pushed_base_filter,
-        None,
-        false,
-    )?;
-    let base_scan_timing = t_base.map_or_else(OpTiming::default, |start| {
-        OpTiming::from_elapsed(start.elapsed(), base_rows.len() as u64, 1)
-    });
-
-    let base_filter_timing = if !base_only_terms.is_empty() {
-        let t_bf = collect_timing.then(Instant::now);
-        let mut filtered = Vec::with_capacity(base_rows.len());
-        for (row_idx, row) in base_rows.into_iter().enumerate() {
-            if (row_idx & 0xFF) == 0 {
-                ctx.check_cancelled()?;
-            }
-            let mut keep = true;
-            for term in base_only_terms {
-                if !eval_bool_inner(
-                    term,
-                    Some(&plan.scope),
-                    EvalSource::Row(&row),
-                    None,
-                    ctx,
-                    params,
-                    "where clause",
-                )?
-                .is_true()
-                {
-                    keep = false;
-                    break;
-                }
-            }
-            if keep {
-                filtered.push(row);
-            }
-        }
-        base_rows = filtered;
-        t_bf.map(|start| OpTiming::from_elapsed(start.elapsed(), base_rows.len() as u64, 1))
-    } else {
-        None
-    };
-
-    let mut accs: Vec<HashAggAcc> = specs.iter().map(HashAggAcc::from_spec).collect();
-    let mut joined_buf: Vec<Value> = Vec::new();
-    let null_left = vec![Value::Null; left_width];
-    let null_inner = vec![Value::Null; inner_width];
-
-    let need_buf_for_pair = !*exact_on || !remaining_post_terms.is_empty() || !all_col_only;
-    let eval_post_terms = |row: &[Value], skip_idx: Option<usize>| -> Result<bool, SqlError> {
-        for (idx, term) in remaining_post_terms.iter().enumerate() {
-            if skip_idx == Some(idx) {
-                continue;
-            }
-            if !eval_bool_inner(
-                term,
-                Some(&plan.scope),
-                EvalSource::Row(row),
-                None,
-                ctx,
-                params,
-                "where clause",
-            )?
-            .is_true()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    let eval_on_clause = |row: &[Value]| -> Result<bool, SqlError> {
-        if *exact_on {
-            return Ok(true);
-        }
-        let Some(ref on_expr) = join_clause.on else {
-            return Ok(true);
-        };
-        Ok(eval_bool_inner(
-            on_expr,
-            Some(on_scope.as_ref()),
-            EvalSource::Row(row),
-            None,
-            ctx,
-            params,
-            "on clause",
-        )?
-        .is_true())
-    };
-    let eval_probe_key_vals = |outer: &[Value], out: &mut Vec<Value>| -> Result<(), SqlError> {
-        out.clear();
-        for k in keys {
-            if let Some(g) = k.outer_col_global {
-                out.push(outer[g].clone());
-            } else {
-                let key_scope = if k.from_where {
-                    &plan.scope
-                } else {
-                    on_scope.as_ref()
-                };
-                let clause = if k.from_where {
-                    "where clause"
-                } else {
-                    "on clause"
-                };
-                out.push(eval_projected_with_subq(
-                    k.outer_expr,
-                    Some(key_scope),
-                    EvalSource::Row(outer),
-                    None,
-                    ctx,
-                    params,
-                    clause,
-                    None,
-                )?);
-            }
-        }
-        Ok(())
-    };
-
-    let mut join_emitted_rows: u64 = 0;
-    let mut post_passed_rows: u64 = 0;
-    let mut inner_scan_timing = OpTiming::default();
-    let mut build_timing: Option<OpTiming> = Some(OpTiming::default());
-    let probe_timing;
-    let mut built_on_left = false;
-    let mut hash_distinct_keys = 0usize;
-
-    let feed_pair = |left: &[Value],
-                     right: &[Value],
-                     skip_post_idx: Option<usize>,
-                     joined_buf: &mut Vec<Value>,
-                     accs: &mut [HashAggAcc],
-                     join_emitted_rows: &mut u64,
-                     post_passed_rows: &mut u64|
-     -> Result<(), SqlError> {
-        *join_emitted_rows += 1;
-        let has_remaining_post = remaining_post_terms.len() > usize::from(skip_post_idx.is_some());
-        if !has_remaining_post && all_col_only {
-            *post_passed_rows += 1;
-            for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-                acc.update_split(spec, left, right, left_width)?;
-            }
-            return Ok(());
-        }
-        joined_buf.clear();
-        joined_buf.extend_from_slice(left);
-        joined_buf.extend_from_slice(right);
-        if has_remaining_post && !eval_post_terms(joined_buf, skip_post_idx)? {
-            return Ok(());
-        }
-        *post_passed_rows += 1;
-        for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-            acc.update_joined(spec, joined_buf, &plan.scope, ctx, params)?;
-        }
-        Ok(())
-    };
-
-    match join_clause.join_type {
-        JoinType::Inner | JoinType::Cross => {
-            if !base_rows.is_empty() {
-                let (inner_rows, is_timing) = load_and_filter_inner_rows(
-                    store,
-                    inner_bt,
-                    1,
-                    inner_needed_mask,
-                    inner_only_terms,
-                    &plan.scope,
-                    ctx,
-                    params,
-                    collect_timing,
-                )?;
-                inner_scan_timing = is_timing;
-
-                if !inner_rows.is_empty() {
-                    built_on_left = outer_cols_opt.is_some() && base_rows.len() < inner_rows.len();
-                    let t_build = collect_timing.then(Instant::now);
-
-                    if !built_on_left {
-                        let mut table = HashJoinTable::with_domains(&domains, inner_rows.len());
-                        for (r_idx, cand) in inner_rows.iter().enumerate() {
-                            if (r_idx & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            if !table.insert_from_slice(cand, &inner_cols, &domains, r_idx)
-                                && !inner_schema_typed
-                                && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                            {
-                                return Ok(None);
-                            }
-                        }
-                        build_timing = t_build.map(|start| {
-                            OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                        });
-                        hash_distinct_keys = table.distinct_keys();
-
-                        let t_probe = collect_timing.then(Instant::now);
-                        let mut checks: usize = 0;
-                        let mut probe_vals: Vec<Value> = Vec::with_capacity(keys.len());
-
-                        for outer in &base_rows {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let hits = if let Some(ref outer_cols) = outer_cols_opt {
-                                let h = table.probe_from_slice(outer, outer_cols, &domains);
-                                if h.is_empty()
-                                    && !outer_all_schema_typed
-                                    && slice_has_unexpected_non_null_key(
-                                        outer, outer_cols, &domains,
-                                    )
-                                {
-                                    return Ok(None);
-                                }
-                                h
-                            } else {
-                                eval_probe_key_vals(outer, &mut probe_vals)?;
-                                let h = table.probe_from_values(&probe_vals, &domains);
-                                if h.is_empty()
-                                    && values_have_unexpected_non_null_key(&probe_vals, &domains)
-                                {
-                                    return Ok(None);
-                                }
-                                h
-                            };
-                            if hits.is_empty() {
-                                continue;
-                            }
-                            if all_count_star && !need_buf_for_pair {
-                                let n = hits.len() as i64;
-                                join_emitted_rows += hits.len() as u64;
-                                post_passed_rows += hits.len() as u64;
-                                for acc in &mut accs {
-                                    if let HashAggAcc::Count(c) = acc {
-                                        *c += n;
-                                    }
-                                }
-                                continue;
-                            }
-                            for &r_idx in hits {
-                                checks = checks.wrapping_add(1);
-                                if (checks & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let cand = &inner_rows[r_idx];
-                                if !*exact_on {
-                                    joined_buf.clear();
-                                    joined_buf.extend_from_slice(outer);
-                                    joined_buf.extend_from_slice(cand);
-                                    if !eval_on_clause(&joined_buf)? {
-                                        continue;
-                                    }
-                                    join_emitted_rows += 1;
-                                    if !remaining_post_terms.is_empty()
-                                        && !eval_post_terms(&joined_buf, None)?
-                                    {
-                                        continue;
-                                    }
-                                    post_passed_rows += 1;
-                                    for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-                                        acc.update_joined(
-                                            spec,
-                                            &joined_buf,
-                                            &plan.scope,
-                                            ctx,
-                                            params,
-                                        )?;
-                                    }
-                                } else {
-                                    feed_pair(
-                                        outer,
-                                        cand,
-                                        None,
-                                        &mut joined_buf,
-                                        &mut accs,
-                                        &mut join_emitted_rows,
-                                        &mut post_passed_rows,
-                                    )?;
-                                }
-                            }
-                        }
-                        probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                            OpTiming::from_elapsed(start.elapsed(), join_emitted_rows, 1)
-                        });
-                    } else {
-                        let outer_cols = outer_cols_opt.as_ref().expect("checked is_some");
-                        let mut table = HashJoinTable::with_domains(&domains, base_rows.len());
-                        for (l_idx, outer) in base_rows.iter().enumerate() {
-                            if (l_idx & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            if !table.insert_from_slice(outer, outer_cols, &domains, l_idx)
-                                && !outer_all_schema_typed
-                                && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                            {
-                                return Ok(None);
-                            }
-                        }
-                        build_timing = t_build.map(|start| {
-                            OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                        });
-                        hash_distinct_keys = table.distinct_keys();
-
-                        let t_probe = collect_timing.then(Instant::now);
-                        let mut checks: usize = 0;
-
-                        for cand in &inner_rows {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let hits = table.probe_from_slice(cand, &inner_cols, &domains);
-                            if hits.is_empty() {
-                                if !inner_schema_typed
-                                    && slice_has_unexpected_non_null_key(
-                                        cand,
-                                        &inner_cols,
-                                        &domains,
-                                    )
-                                {
-                                    return Ok(None);
-                                }
-                                continue;
-                            }
-                            if all_count_star && !need_buf_for_pair {
-                                let n = hits.len() as i64;
-                                join_emitted_rows += hits.len() as u64;
-                                post_passed_rows += hits.len() as u64;
-                                for acc in &mut accs {
-                                    if let HashAggAcc::Count(c) = acc {
-                                        *c += n;
-                                    }
-                                }
-                                continue;
-                            }
-                            for &l_idx in hits {
-                                checks = checks.wrapping_add(1);
-                                if (checks & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let outer = &base_rows[l_idx];
-                                if !*exact_on {
-                                    joined_buf.clear();
-                                    joined_buf.extend_from_slice(outer);
-                                    joined_buf.extend_from_slice(cand);
-                                    if !eval_on_clause(&joined_buf)? {
-                                        continue;
-                                    }
-                                    join_emitted_rows += 1;
-                                    if !remaining_post_terms.is_empty()
-                                        && !eval_post_terms(&joined_buf, None)?
-                                    {
-                                        continue;
-                                    }
-                                    post_passed_rows += 1;
-                                    for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-                                        acc.update_joined(
-                                            spec,
-                                            &joined_buf,
-                                            &plan.scope,
-                                            ctx,
-                                            params,
-                                        )?;
-                                    }
-                                } else {
-                                    feed_pair(
-                                        outer,
-                                        cand,
-                                        None,
-                                        &mut joined_buf,
-                                        &mut accs,
-                                        &mut join_emitted_rows,
-                                        &mut post_passed_rows,
-                                    )?;
-                                }
-                            }
-                        }
-                        probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                            OpTiming::from_elapsed(start.elapsed(), join_emitted_rows, 1)
-                        });
-                    }
-                } else {
-                    build_timing = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
-                    probe_timing = OpTiming::from_elapsed(Duration::ZERO, 0, 1);
-                }
-            } else {
-                probe_timing = OpTiming::from_elapsed(Duration::ZERO, 0, 1);
-            }
-        }
-        JoinType::Left => {
-            if !base_rows.is_empty() {
-                let (inner_rows, is_timing) = load_and_filter_inner_rows(
-                    store,
-                    inner_bt,
-                    1,
-                    inner_needed_mask,
-                    &[],
-                    &plan.scope,
-                    ctx,
-                    params,
-                    collect_timing,
-                )?;
-                inner_scan_timing = is_timing;
-
-                if inner_rows.is_empty() {
-                    build_timing = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
-                    let t_probe = collect_timing.then(Instant::now);
-                    for (i, outer) in base_rows.iter().enumerate() {
-                        if (i & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        feed_pair(
-                            outer,
-                            &null_inner,
-                            anti_term_idx,
-                            &mut joined_buf,
-                            &mut accs,
-                            &mut join_emitted_rows,
-                            &mut post_passed_rows,
-                        )?;
-                    }
-                    probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                        OpTiming::from_elapsed(start.elapsed(), join_emitted_rows, 1)
-                    });
-                } else {
-                    let t_build = collect_timing.then(Instant::now);
-                    let mut table = HashJoinTable::with_domains(&domains, inner_rows.len());
-                    for (r_idx, cand) in inner_rows.iter().enumerate() {
-                        if (r_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if !table.insert_from_slice(cand, &inner_cols, &domains, r_idx)
-                            && !inner_schema_typed
-                            && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    build_timing = t_build.map(|start| {
-                        OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                    });
-                    hash_distinct_keys = table.distinct_keys();
-
-                    let t_probe = collect_timing.then(Instant::now);
-                    let mut checks: usize = 0;
-                    let mut probe_vals: Vec<Value> = Vec::with_capacity(keys.len());
-
-                    for outer in &base_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if anti_term_idx.is_some() && *exact_on {
-                            let exists = if let Some(ref outer_cols) = outer_cols_opt {
-                                let ex = table.contains_from_slice(outer, outer_cols, &domains);
-                                if !ex
-                                    && !outer_all_schema_typed
-                                    && slice_has_unexpected_non_null_key(
-                                        outer, outer_cols, &domains,
-                                    )
-                                {
-                                    return Ok(None);
-                                }
-                                ex
-                            } else {
-                                eval_probe_key_vals(outer, &mut probe_vals)?;
-                                let ex = table.contains_from_values(&probe_vals, &domains);
-                                if !ex && values_have_unexpected_non_null_key(&probe_vals, &domains)
-                                {
-                                    return Ok(None);
-                                }
-                                ex
-                            };
-                            if !exists {
-                                feed_pair(
-                                    outer,
-                                    &null_inner,
-                                    anti_term_idx,
-                                    &mut joined_buf,
-                                    &mut accs,
-                                    &mut join_emitted_rows,
-                                    &mut post_passed_rows,
-                                )?;
-                            }
-                            continue;
-                        }
-
-                        let hits = if let Some(ref outer_cols) = outer_cols_opt {
-                            let h = table.probe_from_slice(outer, outer_cols, &domains);
-                            if h.is_empty()
-                                && !outer_all_schema_typed
-                                && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                            {
-                                return Ok(None);
-                            }
-                            h
-                        } else {
-                            eval_probe_key_vals(outer, &mut probe_vals)?;
-                            let h = table.probe_from_values(&probe_vals, &domains);
-                            if h.is_empty()
-                                && values_have_unexpected_non_null_key(&probe_vals, &domains)
-                            {
-                                return Ok(None);
-                            }
-                            h
-                        };
-
-                        if hits.is_empty() {
-                            feed_pair(
-                                outer,
-                                &null_inner,
-                                anti_term_idx,
-                                &mut joined_buf,
-                                &mut accs,
-                                &mut join_emitted_rows,
-                                &mut post_passed_rows,
-                            )?;
-                        } else if *exact_on {
-                            if all_count_star && !need_buf_for_pair {
-                                let n = hits.len() as i64;
-                                join_emitted_rows += hits.len() as u64;
-                                post_passed_rows += hits.len() as u64;
-                                for acc in &mut accs {
-                                    if let HashAggAcc::Count(c) = acc {
-                                        *c += n;
-                                    }
-                                }
-                            } else {
-                                for &r_idx in hits {
-                                    checks = checks.wrapping_add(1);
-                                    if (checks & 0xFF) == 0 {
-                                        ctx.check_cancelled()?;
-                                    }
-                                    feed_pair(
-                                        outer,
-                                        &inner_rows[r_idx],
-                                        None,
-                                        &mut joined_buf,
-                                        &mut accs,
-                                        &mut join_emitted_rows,
-                                        &mut post_passed_rows,
-                                    )?;
-                                }
-                            }
-                        } else {
-                            let mut matched_any = false;
-                            for &r_idx in hits {
-                                checks = checks.wrapping_add(1);
-                                if (checks & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let cand = &inner_rows[r_idx];
-                                joined_buf.clear();
-                                joined_buf.extend_from_slice(outer);
-                                joined_buf.extend_from_slice(cand);
-                                if eval_on_clause(&joined_buf)? {
-                                    matched_any = true;
-                                    if anti_term_idx.is_some() {
-                                        break;
-                                    }
-                                    join_emitted_rows += 1;
-                                    if !remaining_post_terms.is_empty()
-                                        && !eval_post_terms(&joined_buf, None)?
-                                    {
-                                        continue;
-                                    }
-                                    post_passed_rows += 1;
-                                    for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-                                        acc.update_joined(
-                                            spec,
-                                            &joined_buf,
-                                            &plan.scope,
-                                            ctx,
-                                            params,
-                                        )?;
-                                    }
-                                }
-                            }
-                            if !matched_any {
-                                feed_pair(
-                                    outer,
-                                    &null_inner,
-                                    anti_term_idx,
-                                    &mut joined_buf,
-                                    &mut accs,
-                                    &mut join_emitted_rows,
-                                    &mut post_passed_rows,
-                                )?;
-                            }
-                        }
-                    }
-                    probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                        OpTiming::from_elapsed(start.elapsed(), join_emitted_rows, 1)
-                    });
-                }
-            } else {
-                probe_timing = OpTiming::from_elapsed(Duration::ZERO, 0, 1);
-            }
-        }
-        JoinType::Right => {
-            let (right_rows, is_timing) = load_and_filter_inner_rows(
-                store,
-                inner_bt,
-                1,
-                inner_needed_mask,
-                &[],
-                &plan.scope,
-                ctx,
-                params,
-                collect_timing,
-            )?;
-            inner_scan_timing = is_timing;
-
-            if right_rows.is_empty() {
-                build_timing = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
-                probe_timing = OpTiming::from_elapsed(Duration::ZERO, 0, 1);
-            } else if base_rows.is_empty() {
-                built_on_left = true;
-                build_timing = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
-                let t_probe = collect_timing.then(Instant::now);
-                for (r_idx, cand) in right_rows.iter().enumerate() {
-                    if (r_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    feed_pair(
-                        &null_left,
-                        cand,
-                        None,
-                        &mut joined_buf,
-                        &mut accs,
-                        &mut join_emitted_rows,
-                        &mut post_passed_rows,
-                    )?;
-                }
-                probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                    OpTiming::from_elapsed(start.elapsed(), join_emitted_rows, 1)
-                });
-            } else {
-                built_on_left = outer_cols_opt.is_some() && base_rows.len() <= right_rows.len();
-                let t_build = collect_timing.then(Instant::now);
-                if built_on_left {
-                    let outer_cols = outer_cols_opt.as_ref().expect("checked is_some");
-                    let mut table = HashJoinTable::with_domains(&domains, base_rows.len());
-                    for (l_idx, outer) in base_rows.iter().enumerate() {
-                        if (l_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if !table.insert_from_slice(outer, outer_cols, &domains, l_idx)
-                            && !outer_all_schema_typed
-                            && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    build_timing = t_build.map(|start| {
-                        OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                    });
-                    hash_distinct_keys = table.distinct_keys();
-
-                    let t_probe = collect_timing.then(Instant::now);
-                    let mut checks: usize = 0;
-                    for cand in &right_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let hits = table.probe_from_slice(cand, &inner_cols, &domains);
-                        if hits.is_empty() {
-                            if !inner_schema_typed
-                                && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                            {
-                                return Ok(None);
-                            }
-                            feed_pair(
-                                &null_left,
-                                cand,
-                                None,
-                                &mut joined_buf,
-                                &mut accs,
-                                &mut join_emitted_rows,
-                                &mut post_passed_rows,
-                            )?;
-                            continue;
-                        }
-                        if *exact_on {
-                            if all_count_star && !need_buf_for_pair {
-                                let n = hits.len() as i64;
-                                join_emitted_rows += hits.len() as u64;
-                                post_passed_rows += hits.len() as u64;
-                                for acc in &mut accs {
-                                    if let HashAggAcc::Count(c) = acc {
-                                        *c += n;
-                                    }
-                                }
-                            } else {
-                                for &l_idx in hits {
-                                    checks = checks.wrapping_add(1);
-                                    if (checks & 0xFF) == 0 {
-                                        ctx.check_cancelled()?;
-                                    }
-                                    feed_pair(
-                                        &base_rows[l_idx],
-                                        cand,
-                                        None,
-                                        &mut joined_buf,
-                                        &mut accs,
-                                        &mut join_emitted_rows,
-                                        &mut post_passed_rows,
-                                    )?;
-                                }
-                            }
-                        } else {
-                            let mut matched_any = false;
-                            for &l_idx in hits {
-                                checks = checks.wrapping_add(1);
-                                if (checks & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                joined_buf.clear();
-                                joined_buf.extend_from_slice(&base_rows[l_idx]);
-                                joined_buf.extend_from_slice(cand);
-                                if eval_on_clause(&joined_buf)? {
-                                    matched_any = true;
-                                    join_emitted_rows += 1;
-                                    if !remaining_post_terms.is_empty()
-                                        && !eval_post_terms(&joined_buf, None)?
-                                    {
-                                        continue;
-                                    }
-                                    post_passed_rows += 1;
-                                    for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-                                        acc.update_joined(
-                                            spec,
-                                            &joined_buf,
-                                            &plan.scope,
-                                            ctx,
-                                            params,
-                                        )?;
-                                    }
-                                }
-                            }
-                            if !matched_any {
-                                feed_pair(
-                                    &null_left,
-                                    cand,
-                                    None,
-                                    &mut joined_buf,
-                                    &mut accs,
-                                    &mut join_emitted_rows,
-                                    &mut post_passed_rows,
-                                )?;
-                            }
-                        }
-                    }
-                    probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                        OpTiming::from_elapsed(start.elapsed(), join_emitted_rows, 1)
-                    });
-                } else {
-                    let mut table = HashJoinTable::with_domains(&domains, right_rows.len());
-                    for (r_idx, cand) in right_rows.iter().enumerate() {
-                        if (r_idx & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        if !table.insert_from_slice(cand, &inner_cols, &domains, r_idx)
-                            && !inner_schema_typed
-                            && slice_has_unexpected_non_null_key(cand, &inner_cols, &domains)
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    build_timing = t_build.map(|start| {
-                        OpTiming::from_elapsed(start.elapsed(), table.indexed_rows() as u64, 1)
-                    });
-                    hash_distinct_keys = table.distinct_keys();
-
-                    let t_probe = collect_timing.then(Instant::now);
-                    let mut matched_right = vec![false; right_rows.len()];
-                    let mut checks: usize = 0;
-                    let mut probe_vals: Vec<Value> = Vec::with_capacity(keys.len());
-
-                    for outer in &base_rows {
-                        checks = checks.wrapping_add(1);
-                        if (checks & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        let hits = if let Some(ref outer_cols) = outer_cols_opt {
-                            let h = table.probe_from_slice(outer, outer_cols, &domains);
-                            if h.is_empty()
-                                && !outer_all_schema_typed
-                                && slice_has_unexpected_non_null_key(outer, outer_cols, &domains)
-                            {
-                                return Ok(None);
-                            }
-                            h
-                        } else {
-                            eval_probe_key_vals(outer, &mut probe_vals)?;
-                            let h = table.probe_from_values(&probe_vals, &domains);
-                            if h.is_empty()
-                                && values_have_unexpected_non_null_key(&probe_vals, &domains)
-                            {
-                                return Ok(None);
-                            }
-                            h
-                        };
-                        for &r_idx in hits {
-                            checks = checks.wrapping_add(1);
-                            if (checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let cand = &right_rows[r_idx];
-                            if !*exact_on {
-                                joined_buf.clear();
-                                joined_buf.extend_from_slice(outer);
-                                joined_buf.extend_from_slice(cand);
-                                if !eval_on_clause(&joined_buf)? {
-                                    continue;
-                                }
-                                matched_right[r_idx] = true;
-                                join_emitted_rows += 1;
-                                if !remaining_post_terms.is_empty()
-                                    && !eval_post_terms(&joined_buf, None)?
-                                {
-                                    continue;
-                                }
-                                post_passed_rows += 1;
-                                for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-                                    acc.update_joined(spec, &joined_buf, &plan.scope, ctx, params)?;
-                                }
-                            } else {
-                                matched_right[r_idx] = true;
-                                feed_pair(
-                                    outer,
-                                    cand,
-                                    None,
-                                    &mut joined_buf,
-                                    &mut accs,
-                                    &mut join_emitted_rows,
-                                    &mut post_passed_rows,
-                                )?;
-                            }
-                        }
-                    }
-
-                    for (r_idx, cand) in right_rows.iter().enumerate() {
-                        if !matched_right[r_idx] {
-                            if (r_idx & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            feed_pair(
-                                &null_left,
-                                cand,
-                                None,
-                                &mut joined_buf,
-                                &mut accs,
-                                &mut join_emitted_rows,
-                                &mut post_passed_rows,
-                            )?;
-                        }
-                    }
-                    probe_timing = t_probe.map_or_else(OpTiming::default, |start| {
-                        OpTiming::from_elapsed(start.elapsed(), join_emitted_rows, 1)
-                    });
-                }
-            }
-        }
-    }
-
-    let mut out_row = Vec::with_capacity(accs.len());
-    for acc in accs {
-        out_row.push(acc.finalize()?);
-    }
-    let mut rows = vec![out_row];
-    let limit_timing = if let Some(lim) = stmt.limit.map(|l| l.resolve(params)).transpose()? {
-        let t_lim = collect_timing.then(Instant::now);
-        rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
-        t_lim.map(|start| OpTiming::from_elapsed(start.elapsed(), rows.len() as u64, 1))
-    } else {
-        None
-    };
-
-    if let Some(tel) = telemetry {
-        let total_ms = t_total.map_or(0.0, |start| duration_ms(start.elapsed()));
-        tel.base_scan = base_scan_timing;
-        tel.base_filter = base_filter_timing;
-        tel.joins.push(JoinExecTelemetry {
-            join_idx: 0,
-            build_timing,
-            probe_timing: probe_timing.clone(),
-            inner_scan_timing,
-            built_on_left,
-            hash_distinct_keys,
-            fell_back_to_nested_loop: false,
-        });
-        if !remaining_post_terms.is_empty() {
-            tel.post_filter = Some(OpTiming::with_first_row(
-                probe_timing.first_row_ms,
-                probe_timing.total_ms,
-                post_passed_rows,
-                1,
-            ));
-        }
-        tel.group_agg = Some(OpTiming::with_first_row(total_ms, total_ms, 1, 1));
-        tel.limit = limit_timing;
-        tel.used_streaming_agg = true;
-        tel.total_output_rows = rows.len() as u64;
-        tel.total_ms = total_ms;
-    }
-
-    Ok(Some(rows))
 }
 
 fn execute_base_access(
@@ -36052,10 +32667,10 @@ fn explain_select_rows(
                 } else {
                     Value::Text(step.possible_keys.join(","))
                 };
-                let has_later_right = stmt.joins[step.join_idx + 1..]
+                let has_later_right = plan.joins[step.join_idx + 1..]
                     .iter()
-                    .any(|j| j.join_type == JoinType::Right);
-                let is_anti = stmt.joins[step.join_idx].join_type == JoinType::Left
+                    .any(|s| s.join_type == JoinType::Right);
+                let is_anti = step.join_type == JoinType::Left
                     && !stmt.joins[step.join_idx].table.lateral
                     && !has_later_right
                     && detect_anti_join_term(
@@ -36833,13 +33448,13 @@ fn build_select_plan_tree(
     };
 
     // Partition WHERE predicates identically to execute_select_inner.
-    let all_inner_joins = stmt
-        .joins
+    let join_types: Vec<JoinType> = plan.joins.iter().map(|s| s.join_type).collect();
+    let all_inner_joins = join_types
         .iter()
-        .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
-    let has_right_join = stmt.joins.iter().any(|j| j.join_type == JoinType::Right);
+        .all(|t| matches!(t, JoinType::Inner | JoinType::Cross));
+    let has_right_join = join_types.contains(&JoinType::Right);
     let has_lateral_join = stmt.joins.iter().any(|j| j.table.lateral);
-    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins, &join_types);
     let on_has_user_var_assign = stmt
         .joins
         .iter()
@@ -37317,10 +33932,10 @@ fn build_select_plan_tree(
             raw_total_inner
         };
 
-        let has_later_right = stmt.joins[step.join_idx + 1..]
+        let has_later_right = plan.joins[step.join_idx + 1..]
             .iter()
-            .any(|j| j.join_type == JoinType::Right);
-        let is_anti = join_clause.join_type == JoinType::Left
+            .any(|s| s.join_type == JoinType::Right);
+        let is_anti = step.join_type == JoinType::Left
             && !join_clause.table.lateral
             && !has_later_right
             && detect_anti_join_term(&post_join_terms, target_idx, inner_bt, &plan.scope).is_some();
@@ -37353,7 +33968,7 @@ fn build_select_plan_tree(
                     .with_extra(ex)
                     .with_actual_opt(jtel.map(|j| j.inner_scan_timing.to_per_loop_actual_stats()));
 
-                let join_op = match (join_clause.join_type, is_anti) {
+                let join_op = match (step.join_type, is_anti) {
                     (JoinType::Left, true) => "Nested loop antijoin",
                     (JoinType::Left, false) => "Nested loop left join",
                     (JoinType::Right, _) => "Nested loop right join",
@@ -37409,7 +34024,7 @@ fn build_select_plan_tree(
                     .with_extra(ex)
                     .with_actual_opt(jtel.map(|j| j.inner_scan_timing.to_per_loop_actual_stats()));
 
-                let join_op = match (join_clause.join_type, is_anti) {
+                let join_op = match (step.join_type, is_anti) {
                     (JoinType::Left, true) => "Nested loop antijoin",
                     (JoinType::Left, false) => "Nested loop left join",
                     (JoinType::Right, _) => "Nested loop right join",
@@ -37481,14 +34096,14 @@ fn build_select_plan_tree(
                 )
                 .with_child(build_child);
 
-                let join_prefix = match (join_clause.join_type, is_anti) {
+                let join_prefix = match (step.join_type, is_anti) {
                     (JoinType::Left, true) => "Anti hash join",
                     (JoinType::Left, false) => "Left hash join",
                     (JoinType::Right, _) => "Right hash join",
                     (JoinType::Inner | JoinType::Cross, _) => "Inner hash join",
                 };
                 let join_op = format!("{join_prefix} {key_cond}");
-                let est = match join_clause.join_type {
+                let est = match step.join_type {
                     JoinType::Inner | JoinType::Cross => {
                         probe_child.est_rows.max(hash_build.est_rows)
                     }
@@ -37537,7 +34152,7 @@ fn build_select_plan_tree(
                     .with_child(inner_node);
                 }
 
-                let join_op = match (join_clause.join_type, is_anti) {
+                let join_op = match (step.join_type, is_anti) {
                     (JoinType::Left, true) => "Nested loop antijoin",
                     (JoinType::Left, false) => "Nested loop left join",
                     (JoinType::Right, _) => "Nested loop right join",
@@ -39672,180 +36287,6 @@ pub fn rewrite_check_constraint_table(expr_sql: &str, old_table: &str, new_table
     out
 }
 
-/// Executes a partitioned Grace hash join via [`run_grace_hash_join`], supporting `INNER`,
-/// `LEFT`, `LEFT ANTI`, and `RIGHT` joins with exact residual `ON` predicate handling.
-#[allow(clippy::too_many_arguments)]
-fn execute_grace_hash_join(
-    arena: &SpillArena,
-    mem_budget_bytes: usize,
-    join_type: JoinType,
-    is_anti_join: bool,
-    build_on_left: bool,
-    left_rows: Vec<Vec<Value>>,
-    right_rows: Vec<Vec<Value>>,
-    left_cols: &[usize],
-    right_cols: &[usize],
-    domains: &[HashJoinDomain],
-    left_width: usize,
-    inner_width: usize,
-    exact_on: bool,
-    on_expr: Option<&Expr<'_>>,
-    on_scope: &QueryScope,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-) -> Result<Vec<Vec<Value>>, SqlError> {
-    use crate::hash_join::canonicalize_hash_key_from_slice;
-
-    let (build_rows, probe_rows, build_cols, probe_cols) = if build_on_left {
-        (left_rows, right_rows, left_cols, right_cols)
-    } else {
-        (right_rows, left_rows, right_cols, left_cols)
-    };
-    let keep_unmatched_probe = if build_on_left {
-        join_type == JoinType::Right
-    } else {
-        join_type == JoinType::Left
-    };
-    let keep_unmatched_build = !build_on_left && join_type == JoinType::Right;
-
-    let out = std::cell::RefCell::new(Vec::new());
-
-    let build_key = |row: &[Value]| canonicalize_hash_key_from_slice(row, build_cols, domains);
-    let probe_key = |row: &[Value]| canonicalize_hash_key_from_slice(row, probe_cols, domains);
-
-    let mut emit_unmatched_probe = |p_row: Vec<Value>| -> Result<(), SqlError> {
-        if build_on_left {
-            // RIGHT join probed by right rows -> pad NULLs on the left.
-            let mut padded = Vec::with_capacity(left_width + inner_width);
-            padded.resize(left_width, Value::Null);
-            padded.extend(p_row);
-            out.borrow_mut().push(padded);
-        } else {
-            // LEFT / LEFT ANTI join probed by left rows -> pad NULLs on the right.
-            let mut padded = p_row;
-            padded.resize(left_width + inner_width, Value::Null);
-            out.borrow_mut().push(padded);
-        }
-        Ok(())
-    };
-
-    let mut emit_unmatched_build = |b_row: Vec<Value>| -> Result<(), SqlError> {
-        // Only possible for RIGHT join with build_on_left == false.
-        let mut padded = Vec::with_capacity(left_width + inner_width);
-        padded.resize(left_width, Value::Null);
-        padded.extend(b_row);
-        out.borrow_mut().push(padded);
-        Ok(())
-    };
-
-    let mut join_partition =
-        |b_rows: Vec<Vec<Value>>, p_rows: Vec<Vec<Value>>| -> Result<(), SqlError> {
-            let mut table = HashJoinTable::with_domains(domains, b_rows.len());
-            for (b_idx, row) in b_rows.iter().enumerate() {
-                if (b_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let _ = table.insert_from_slice(row, build_cols, domains, b_idx);
-            }
-            let mut matched_build = if keep_unmatched_build {
-                vec![false; b_rows.len()]
-            } else {
-                Vec::new()
-            };
-            let mut checks = 0usize;
-            for p_row in p_rows {
-                checks = checks.wrapping_add(1);
-                if (checks & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let hits = table.probe_from_slice(&p_row, probe_cols, domains);
-                if is_anti_join && exact_on && !hits.is_empty() {
-                    continue;
-                }
-                let mut matched_any = false;
-                for &b_idx in hits {
-                    let mut joined = Vec::with_capacity(left_width + inner_width);
-                    if build_on_left {
-                        joined.extend_from_slice(&b_rows[b_idx]);
-                        joined.extend_from_slice(&p_row);
-                    } else {
-                        joined.extend_from_slice(&p_row);
-                        joined.extend_from_slice(&b_rows[b_idx]);
-                    }
-                    let passed = if exact_on {
-                        true
-                    } else if let Some(expr) = on_expr {
-                        eval_bool_inner(
-                            expr,
-                            Some(on_scope),
-                            EvalSource::Row(&joined),
-                            None,
-                            ctx,
-                            params,
-                            "on clause",
-                        )?
-                        .is_true()
-                    } else {
-                        true
-                    };
-                    if passed {
-                        matched_any = true;
-                        if keep_unmatched_build {
-                            matched_build[b_idx] = true;
-                        }
-                        if is_anti_join {
-                            break;
-                        }
-                        out.borrow_mut().push(joined);
-                    }
-                }
-                if !matched_any && keep_unmatched_probe {
-                    if build_on_left {
-                        let mut padded = Vec::with_capacity(left_width + inner_width);
-                        padded.resize(left_width, Value::Null);
-                        padded.extend(p_row);
-                        out.borrow_mut().push(padded);
-                    } else {
-                        let mut padded = p_row;
-                        padded.resize(left_width + inner_width, Value::Null);
-                        out.borrow_mut().push(padded);
-                    }
-                }
-            }
-            if keep_unmatched_build {
-                for (b_idx, b_row) in b_rows.into_iter().enumerate() {
-                    if (b_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    if !matched_build[b_idx] {
-                        let mut padded = Vec::with_capacity(left_width + inner_width);
-                        padded.resize(left_width, Value::Null);
-                        padded.extend(b_row);
-                        out.borrow_mut().push(padded);
-                    }
-                }
-            }
-            Ok(())
-        };
-
-    run_grace_hash_join(
-        arena,
-        mem_budget_bytes,
-        build_rows,
-        probe_rows,
-        keep_unmatched_probe,
-        keep_unmatched_build,
-        0,
-        &build_key,
-        &probe_key,
-        &mut join_partition,
-        &mut emit_unmatched_probe,
-        &mut emit_unmatched_build,
-        &mut || ctx.check_cancelled(),
-    )?;
-    Ok(out.into_inner())
-}
-
 fn combine_and_exprs(terms: &[&Expr<'_>]) -> Option<Expr<'static>> {
     let mut iter = terms.iter();
     let first = (*iter.next()?).clone().into_owned();
@@ -40251,7 +36692,6 @@ struct ReorderedStepMeta<'a> {
     orig_table_idx: usize,
     compact_idx: usize,
     compact_scope: QueryScope,
-    compact_needed: Vec<HashSet<usize>>,
     ti_only_terms: Vec<&'a Expr<'a>>,
     ready_join_terms: Vec<&'a Expr<'a>>,
     synth_on: Option<Expr<'static>>,
@@ -40370,11 +36810,6 @@ fn build_reordered_join_plan<'a>(
             using_conds: Vec::new(),
             outer_ref_spans: None,
         };
-        let mut compact_needed = Vec::with_capacity(step_pos + 1);
-        for &prev_t in &order[..=step_pos] {
-            compact_needed.push(plan.needed[prev_t].clone());
-        }
-
         let mut ti_only_terms: Vec<&Expr<'_>> = Vec::new();
         let mut ready_join_terms: Vec<&Expr<'_>> = Vec::new();
         let mut next_remaining = Vec::new();
@@ -40434,7 +36869,6 @@ fn build_reordered_join_plan<'a>(
             orig_table_idx: ti,
             compact_idx: step_pos,
             compact_scope,
-            compact_needed,
             ti_only_terms,
             ready_join_terms,
             synth_on,
@@ -40453,259 +36887,6 @@ fn build_reordered_join_plan<'a>(
         steps,
         enforced_where,
     })
-}
-
-/// Executes a pure `INNER`/`CROSS` multi-table join in CBO `plan.exec_order` using a compact
-/// permuted `QueryScope`, then scatters resulting rows back into canonical lexical column order
-/// so all downstream `SELECT`/`GROUP BY`/`HAVING`/`ORDER BY`/`WINDOW` offsets stay unchanged.
-#[allow(clippy::too_many_arguments)]
-fn execute_reordered_inner_joins<'a>(
-    store: &mut QueryStore<'_>,
-    stmt: &'a SelectStmt<'a>,
-    plan: &QueryPlan<'a>,
-    outer_ctx: Option<&OuterCtx<'_>>,
-    active_ctes: Option<&CteScope>,
-    depth: usize,
-    subq_cache: &mut HashMap<(usize, usize), CachedSubquery>,
-    uncorrelated: &HashSet<(usize, usize)>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    mut telemetry: Option<&mut QueryExecTelemetry>,
-    collect_timing: bool,
-) -> Result<(Vec<Vec<Value>>, HashSet<usize>), SqlError> {
-    let rplan = build_reordered_join_plan(store, stmt, plan, ctx, params)?;
-    let order = &plan.exec_order;
-    let t0 = rplan.driving_table_idx;
-    let t0_bt_orig = &plan.scope.tables[t0];
-    let t0_width = t0_bt_orig.schema.columns.len();
-    let t0_needed_mask = needed_cols_to_mask(&plan.needed[t0], t0_width);
-    let t_base = collect_timing.then(Instant::now);
-    let mut compact_rows = execute_base_access(
-        store,
-        t0_bt_orig,
-        &rplan.driving_plan.method,
-        t0_needed_mask,
-        None,
-        None,
-        false,
-    )?;
-    if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
-        tel.base_scan = OpTiming::from_elapsed(start.elapsed(), compact_rows.len() as u64, 1);
-    }
-
-    if !rplan.driving_terms.is_empty() {
-        let t0_scope = single_table_eval_scope(t0_bt_orig);
-        let t_bf = collect_timing.then(Instant::now);
-        let mut filtered = Vec::with_capacity(compact_rows.len());
-        for (i, row) in compact_rows.into_iter().enumerate() {
-            if (i & 0xFF) == 0 {
-                ctx.check_cancelled()?;
-            }
-            let mut keep = true;
-            for term in &rplan.driving_terms {
-                if !eval_bool_inner(
-                    term,
-                    Some(&t0_scope),
-                    EvalSource::Row(&row),
-                    None,
-                    ctx,
-                    params,
-                    "where clause",
-                )?
-                .is_true()
-                {
-                    keep = false;
-                    break;
-                }
-            }
-            if keep {
-                filtered.push(row);
-            }
-        }
-        compact_rows = filtered;
-        if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_bf) {
-            tel.base_filter = Some(OpTiming::from_elapsed(
-                start.elapsed(),
-                compact_rows.len() as u64,
-                1,
-            ));
-        }
-    }
-
-    let mut compact_offs = vec![0usize];
-    let mut cur_offset = t0_width;
-
-    for (join_idx, step) in rplan.steps.iter().enumerate() {
-        let ti = step.orig_table_idx;
-        let ti_width = plan.scope.tables[ti].schema.columns.len();
-        let left_width = cur_offset;
-        compact_offs.push(cur_offset);
-        cur_offset += ti_width;
-
-        if step.uses_hash_join {
-            let synth_join_clause = JoinClause {
-                join_type: JoinType::Inner,
-                table: stmt.joins[0].table.clone(),
-                on: step.synth_on.clone(),
-                is_comma: false,
-                natural: false,
-                using_cols: Vec::new(),
-            };
-            let dummy_plan = QueryPlan {
-                scope: step.compact_scope.clone(),
-                base: BaseTablePlan {
-                    method: AccessMethod::FullScan,
-                    possible_keys: Vec::new(),
-                    has_where: false,
-                    est_rows: None,
-                    est_cost: None,
-                },
-                joins: Vec::new(),
-                needed: step.compact_needed.clone(),
-                has_group_or_agg: false,
-                has_window: false,
-                has_order_by: false,
-                has_distinct: false,
-                exec_order: (0..=step.compact_idx).collect(),
-            };
-            let step_plan = plan_join_step(
-                join_idx,
-                0,
-                step.compact_idx,
-                JoinType::Inner,
-                synth_join_clause.on.as_ref(),
-                &step.compact_scope,
-                &step.compact_scope,
-                true,
-                true,
-                &[],
-                &plan.needed[ti],
-                ctx,
-                params,
-            )?;
-            if let JoinAccessMethod::HashJoin { keys, exact_on, .. } = &step_plan.method {
-                match execute_hash_join_step(
-                    store,
-                    &step_plan,
-                    &synth_join_clause,
-                    keys,
-                    *exact_on,
-                    &dummy_plan,
-                    &step.compact_scope,
-                    compact_rows,
-                    &step.ti_only_terms,
-                    false,
-                    None,
-                    false,
-                    outer_ctx,
-                    active_ctes,
-                    depth,
-                    subq_cache,
-                    uncorrelated,
-                    ctx,
-                    params,
-                    collect_timing,
-                )? {
-                    HashJoinStepOutcome::Done {
-                        rows,
-                        join_telemetry,
-                    } => {
-                        compact_rows = rows;
-                        if let (Some(tel), Some(jt)) = (telemetry.as_deref_mut(), join_telemetry) {
-                            tel.joins.push(jt);
-                        }
-                        continue;
-                    }
-                    HashJoinStepOutcome::FallbackToNestedLoop {
-                        combined_rows: orig,
-                    } => {
-                        compact_rows = orig;
-                    }
-                }
-            }
-        }
-
-        // Nested-loop join fallback (also handles index-eligible joins on small tables cleanly
-        // with zero duplicate/missed rows!).
-        let ti_mask = needed_cols_to_mask(&plan.needed[ti], ti_width);
-        let (inner_rows, inner_scan_timing) = load_and_filter_inner_rows(
-            store,
-            &step.compact_scope.tables[step.compact_idx],
-            step.compact_idx,
-            ti_mask,
-            &step.ti_only_terms,
-            &step.compact_scope,
-            ctx,
-            params,
-            collect_timing,
-        )?;
-        let t_probe = collect_timing.then(Instant::now);
-        let mut next_rows = Vec::new();
-        let mut checks = 0usize;
-        for outer in &compact_rows {
-            for cand in &inner_rows {
-                checks = checks.wrapping_add(1);
-                if (checks & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let mut joined = Vec::with_capacity(left_width + ti_width);
-                joined.extend_from_slice(outer);
-                joined.extend_from_slice(cand);
-                let mut matched = true;
-                for term in &step.ready_join_terms {
-                    if !eval_bool_inner(
-                        term,
-                        Some(&step.compact_scope),
-                        EvalSource::Row(&joined),
-                        None,
-                        ctx,
-                        params,
-                        "on clause",
-                    )?
-                    .is_true()
-                    {
-                        matched = false;
-                        break;
-                    }
-                }
-                if matched {
-                    next_rows.push(joined);
-                }
-            }
-        }
-        if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
-            tel.joins.push(JoinExecTelemetry {
-                join_idx,
-                build_timing: None,
-                probe_timing: OpTiming::from_elapsed(start.elapsed(), next_rows.len() as u64, 1),
-                inner_scan_timing,
-                built_on_left: false,
-                hash_distinct_keys: 0,
-                fell_back_to_nested_loop: step.uses_hash_join,
-            });
-        }
-        compact_rows = next_rows;
-    }
-
-    // Scatter compact permuted rows back into canonical SQL lexical column order.
-    let total_cols = plan.scope.total_cols;
-    let mut canon_rows = Vec::with_capacity(compact_rows.len());
-    for (row_idx, mut row) in compact_rows.into_iter().enumerate() {
-        if (row_idx & 0xFF) == 0 {
-            ctx.check_cancelled()?;
-        }
-        let mut canon = vec![Value::Null; total_cols];
-        for (s, &orig_t) in order.iter().enumerate() {
-            let src_off = compact_offs[s];
-            let dst_off = plan.scope.tables[orig_t].col_offset;
-            let w = plan.scope.tables[orig_t].schema.columns.len();
-            for c in 0..w {
-                canon[dst_off + c] = std::mem::replace(&mut row[src_off + c], Value::Null);
-            }
-        }
-        canon_rows.push(canon);
-    }
-    Ok((canon_rows, rplan.enforced_where))
 }
 
 #[cfg(test)]
