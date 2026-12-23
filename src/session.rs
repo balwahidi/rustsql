@@ -13633,10 +13633,7 @@ fn compute_column_key_flag(schema: &TableSchema, col_idx: usize) -> &'static str
 
 fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
     if schema.columns[col_idx].default_current_timestamp {
-        Value::Text(match schema.columns[col_idx].temporal_fsp {
-            0 => "CURRENT_TIMESTAMP".to_owned(),
-            fsp => format!("CURRENT_TIMESTAMP({fsp})"),
-        })
+        Value::Text("CURRENT_TIMESTAMP".to_owned())
     } else if let Some(expr) = schema.columns[col_idx].default_expr() {
         Value::Text(expr.to_owned())
     } else {
