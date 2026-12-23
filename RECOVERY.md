@@ -38,6 +38,8 @@ Stop `serve` in one of these ways. Each stops accepting connections, interrupts 
 
 Statements, their values and passwords are never logged. Alert on `ERROR`.
 
+Large sorts and joins write temporary files to `rustsql_spill_*` folders in the system temporary directory and remove them when the statement ends. A folder left by a server that was killed or lost power is removed when `serve` next starts with the same temporary directory; folders of running processes are kept.
+
 ---
 
 ## 2. Automatic WAL Crash Recovery

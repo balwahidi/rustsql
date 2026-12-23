@@ -462,6 +462,13 @@ impl LoopbackServer {
                 ),
             );
         }
+        let removed = crate::spill::remove_abandoned_spill_dirs(&std::env::temp_dir());
+        if removed > 0 {
+            log::write(
+                LogLevel::Info,
+                &format!("removed {removed} spill directories left by processes that have ended"),
+            );
+        }
         // A stop file left from before is not a request. The catalog holds the directory's lock.
         if let Some(dir) = &config.data_dir {
             let _ = std::fs::remove_file(dir.join(STOP_FILE_NAME));

@@ -134,6 +134,15 @@ impl Server {
         Self { child, port }
     }
 
+    /// A server whose temporary directory is `temp`.
+    fn start_in_temp(data: &Path, temp: &Path) -> Self {
+        Self::start_with(data, |command| {
+            for name in ["TMP", "TEMP", "TMPDIR"] {
+                command.env(name, temp);
+            }
+        })
+    }
+
     fn connect(&self) -> Client {
         Client::connect(self.port)
     }
@@ -1454,4 +1463,37 @@ fn a_bound_archive_without_segments_is_told_from_an_empty_directory() {
         &PitrRestoreOptions::latest(),
     )
     .unwrap();
+}
+
+// ============================================================================
+// 10. Spill directories of dead processes are removed at startup
+// ============================================================================
+
+#[test]
+fn startup_removes_spill_directories_of_dead_processes_only() {
+    let tmp = TempDir::new("spill");
+    let spill = tmp.join("temp");
+    let dir = |name: &str| {
+        let dir = spill.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("sort_1.run"), b"rows").unwrap();
+        dir
+    };
+    // Its process died: nothing holds the lock.
+    let dead = dir("rustsql_spill_999999_1_aa");
+    fs::write(dead.join("owner.lock"), b"").unwrap();
+    // Its process lives and holds the lock.
+    let live = dir("rustsql_spill_999998_1_bb");
+    let owner = fs::File::create(live.join("owner.lock")).unwrap();
+    owner.lock().unwrap();
+    // Not known to be abandoned, or not ours.
+    let unknown = dir("rustsql_spill_999997_1_cc");
+    let foreign = dir("something_else");
+    fs::write(foreign.join("owner.lock"), b"").unwrap();
+
+    let _server = Server::start_in_temp(&tmp.join("data"), &spill);
+    assert!(!dead.exists(), "the abandoned directory is removed");
+    for kept in [&live, &unknown, &foreign] {
+        assert!(kept.join("sort_1.run").exists(), "{}", kept.display());
+    }
 }
