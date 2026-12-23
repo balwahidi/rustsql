@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashSet;
 
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
@@ -21,9 +23,14 @@ use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
 use crate::types::ColumnType;
 
+/// Tallest syntax tree (and deepest parser recursion) a statement may have. Binding, evaluation,
+/// `Clone` and `Drop` all recurse along the tree, so `server::CONNECTION_THREAD_STACK_BYTES` is
+/// sized for this. About MySQL 8.4's own limit at its default `thread_stack`.
+pub const MAX_EXPR_DEPTH: usize = 2500;
+
 /// Parses a single SQL statement under the provided `SessionConfig` bounds and SQL modes.
 ///
-/// Enforces `max_sql_bytes`, `max_nesting`, single-statement input (optional single trailing `;`),
+/// Enforces `max_sql_bytes`, `max_nesting`, `MAX_EXPR_DEPTH`, single-statement input (optional single trailing `;`),
 /// and full consumption of all tokens.
 pub fn parse_statement<'a>(
     sql: &'a str,
@@ -60,6 +67,7 @@ pub fn parse_statement_with_param_count<'a>(
         return Err(parser.unexpected_token("end of statement"));
     }
 
+    STATEMENT_HEIGHT.set(parser.peak);
     Ok((stmt, parser.next_placeholder))
 }
 
@@ -92,6 +100,14 @@ pub fn parse_query_body_standalone<'a>(
     sql: &'a str,
     config: &SessionConfig,
 ) -> Result<QueryBody<'a>, SqlError> {
+    parse_view_body(sql, config).map(|(body, _)| body)
+}
+
+/// `parse_query_body_standalone` plus the height of the tree, for `enter_view`.
+pub(crate) fn parse_view_body<'a>(
+    sql: &'a str,
+    config: &SessionConfig,
+) -> Result<(QueryBody<'a>, usize), SqlError> {
     let max_bytes = config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
     if sql.len() > max_bytes {
         return Err(SqlError::limit_exceeded(
@@ -107,7 +123,47 @@ pub fn parse_query_body_standalone<'a>(
     if !matches!(parser.current.kind, TokenKind::Eof) {
         return Err(parser.unexpected_token("end of query"));
     }
-    Ok(body)
+    Ok((body, parser.height))
+}
+
+thread_local! {
+    /// Tallest tree of the statement parsed last on this thread, which is the one running.
+    static STATEMENT_HEIGHT: Cell<usize> = const { Cell::new(0) };
+    /// Views being expanded on this thread, and the summed tree heights of their bodies.
+    static VIEW_EXPANSION: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// One level of view expansion; leaving its scope releases the level.
+pub(crate) struct ViewExpansion {
+    height: usize,
+}
+
+impl Drop for ViewExpansion {
+    fn drop(&mut self) {
+        VIEW_EXPANSION.with(|v| {
+            let (levels, height) = v.get();
+            v.set((levels - 1, height - self.height));
+        });
+    }
+}
+
+/// Views nest by name, so no single parse bounds them: a chain of views shares one level limit,
+/// and shares the tree height limit with the statement that reads it (which may call the view
+/// from the bottom of a tall expression).
+pub(crate) fn enter_view(
+    height: usize,
+    config: &SessionConfig,
+    span: Option<Span>,
+) -> Result<ViewExpansion, SqlError> {
+    let (levels, total) = VIEW_EXPANSION.with(Cell::get);
+    if levels >= config.max_nesting {
+        return Err(SqlError::select_nesting(span));
+    }
+    if STATEMENT_HEIGHT.get() + total + height > MAX_EXPR_DEPTH {
+        return Err(SqlError::stack_overrun(MAX_EXPR_DEPTH, span));
+    }
+    VIEW_EXPANSION.with(|v| v.set((levels + 1, total + height)));
+    Ok(ViewExpansion { height })
 }
 
 struct Parser<'a> {
@@ -115,8 +171,17 @@ struct Parser<'a> {
     current: Token<'a>,
     peeked: Option<Token<'a>>,
     last_token_end: usize,
+    /// Query blocks (subqueries, derived tables, CTEs) allowed inside each other.
     max_nesting: usize,
+    query_depth: usize,
+    /// Parser recursion depth.
     depth: usize,
+    /// Tree height of the expression or query returned last.
+    height: usize,
+    /// Tallest tree completed inside the node being built (see `framed`).
+    peak: usize,
+    /// The current `(` in `FROM` follows one already known not to start a query.
+    in_join_parens: bool,
     next_placeholder: usize,
 }
 
@@ -130,7 +195,11 @@ impl<'a> Parser<'a> {
             peeked: None,
             last_token_end: 0,
             max_nesting: config.max_nesting,
+            query_depth: 0,
             depth: 0,
+            height: 0,
+            peak: 0,
+            in_join_parens: false,
             next_placeholder: 0,
         })
     }
@@ -1523,12 +1592,11 @@ impl<'a> Parser<'a> {
             return Ok(ctes);
         }
         let recursive = self.consume_kw("RECURSIVE")?;
+        // A set keeps a long `WITH` list linear.
+        let mut names = HashSet::new();
         loop {
             let name = self.parse_ident()?;
-            if ctes
-                .iter()
-                .any(|prev| prev.name.name.eq_ignore_ascii_case(&name.name))
-            {
+            if !names.insert(name.name.to_ascii_lowercase()) {
                 return Err(SqlError::non_unique_table_alias(
                     &name.name,
                     Some(name.span),
@@ -1550,10 +1618,7 @@ impl<'a> Parser<'a> {
             };
             self.expect_kw("AS")?;
             let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-            self.enter_nesting(open.span)?;
-            let q_res = self.parse_query_body();
-            self.leave_nesting();
-            let query = q_res?;
+            let query = self.parse_subquery_body(open.span)?;
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             let span = Span::new(
                 name.span.start,
@@ -1633,6 +1698,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query_body(&mut self) -> Result<QueryBody<'a>, SqlError> {
+        self.framed(0, Self::parse_query_body_parts)
+    }
+
+    fn parse_query_body_parts(&mut self) -> Result<QueryBody<'a>, SqlError> {
         let ctes = self.parse_with_clause()?;
         let (first_body, first_parenthesized) = self.parse_query_term()?;
 
@@ -1790,6 +1859,7 @@ impl<'a> Parser<'a> {
                                     },
                                     span,
                                 };
+                                self.grow(0)?;
                                 let expr = self.parse_expr_with_lhs(lhs)?;
                                 let item_end = expr.span.end;
                                 let raw_text = self.lexer.source()[item_start..item_end].trim();
@@ -1815,6 +1885,7 @@ impl<'a> Parser<'a> {
                                 },
                                 span,
                             };
+                            self.grow(0)?;
                             let expr = self.parse_expr_with_lhs(lhs)?;
                             let item_end = expr.span.end;
                             let raw_text = self.lexer.source()[item_start..item_end].trim();
@@ -2021,7 +2092,7 @@ impl<'a> Parser<'a> {
         };
         let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes());
         let mut steps = 0usize;
-        while steps <= self.max_nesting + 1 {
+        while steps <= MAX_EXPR_DEPTH {
             let Ok(tok) = probe.next_token() else {
                 return false;
             };
@@ -2110,7 +2181,7 @@ impl<'a> Parser<'a> {
                     depth += 1;
                     if !saw_query_kw {
                         lead_parens += 1;
-                        if lead_parens > self.max_nesting + 1 {
+                        if lead_parens > MAX_EXPR_DEPTH {
                             return false;
                         }
                     }
@@ -2195,14 +2266,17 @@ impl<'a> Parser<'a> {
         else {
             unreachable!("attach_subquery_order_limit requires ScalarSubquery");
         };
-        let tail_order = self.parse_order_by_clause()?;
-        let tail_limit = self.parse_limit_clause()?;
-        let body = Box::new(Self::attach_query_tail(
-            *body,
-            Vec::new(),
-            tail_order,
-            tail_limit,
-        ));
+        let body = self.framed(self.height, |p| {
+            let tail_order = p.parse_order_by_clause()?;
+            let tail_limit = p.parse_limit_clause()?;
+            Ok(Self::attach_query_tail(
+                *body,
+                Vec::new(),
+                tail_order,
+                tail_limit,
+            ))
+        })?;
+        let body = Box::new(body);
         Ok(Expr {
             kind: ExprKind::ScalarSubquery(body),
             span: subq_span,
@@ -2234,8 +2308,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_from_factor(&mut self) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>, bool), SqlError> {
-        if matches!(self.current.kind, TokenKind::LParen) && !self.lparen_starts_query() {
+        if matches!(self.current.kind, TokenKind::LParen)
+            && (std::mem::take(&mut self.in_join_parens) || !self.lparen_starts_query())
+        {
             let open = self.advance()?;
+            // The probe looked past every following `(`, so its answer holds for those too.
+            // Asking again at each one would be quadratic.
+            self.in_join_parens = matches!(self.current.kind, TokenKind::LParen);
             self.enter_nesting(open.span)?;
             let res = self.parse_from_table_and_joins();
             self.leave_nesting();
@@ -2260,10 +2339,7 @@ impl<'a> Parser<'a> {
         };
         if matches!(self.current.kind, TokenKind::LParen) {
             let open = self.advance()?;
-            self.enter_nesting(open.span)?;
-            let query_res = self.parse_query_body();
-            self.leave_nesting();
-            let query = query_res?;
+            let query = self.parse_subquery_body(open.span)?;
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             let alias = self.try_parse_optional_alias()?;
             if alias.is_none() {
@@ -4825,20 +4901,83 @@ impl<'a> Parser<'a> {
 
     fn enter_nesting(&mut self, span: Span) -> Result<(), SqlError> {
         self.depth += 1;
-        if self.depth > self.max_nesting {
-            return Err(SqlError::limit_exceeded(
-                format!(
-                    "Expression nesting exceeds maximum depth of {}",
-                    self.max_nesting
-                ),
-                Some(span),
-            ));
+        if self.depth > MAX_EXPR_DEPTH {
+            return Err(SqlError::stack_overrun(MAX_EXPR_DEPTH, Some(span)));
         }
         Ok(())
     }
 
     fn leave_nesting(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// Records a node whose tallest child is `child_height` high. Every node built from parsed
+    /// children comes through here, so no tree taller than the limit is ever built.
+    fn grow(&mut self, child_height: usize) -> Result<(), SqlError> {
+        self.height = child_height + 1;
+        if self.height > MAX_EXPR_DEPTH {
+            return Err(SqlError::stack_overrun(
+                MAX_EXPR_DEPTH,
+                Some(self.current.span),
+            ));
+        }
+        self.peak = self.peak.max(self.height);
+        Ok(())
+    }
+
+    /// Builds one node over everything `parse` parses (and a child `tallest` high, if any).
+    fn framed<T>(
+        &mut self,
+        tallest: usize,
+        parse: impl FnOnce(&mut Self) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        let outer = std::mem::replace(&mut self.peak, tallest);
+        let node = parse(self)?;
+        let tallest = std::mem::replace(&mut self.peak, outer);
+        self.grow(tallest)?;
+        Ok(node)
+    }
+
+    /// Parses the query of a subquery, derived table or CTE.
+    fn parse_subquery_body(&mut self, open: Span) -> Result<QueryBody<'a>, SqlError> {
+        if self.query_depth >= self.max_nesting {
+            return Err(SqlError::select_nesting(Some(open)));
+        }
+        self.query_depth += 1;
+        self.enter_nesting(open)?;
+        let body = self.parse_query_body();
+        self.leave_nesting();
+        self.query_depth -= 1;
+        body
+    }
+
+    /// Joins an `OR` or `AND` chain into a balanced tree. Both operators are associative, the
+    /// operands keep their order, and `a OR b OR ...` stays only logarithmically tall.
+    fn balance(
+        &mut self,
+        op: BinaryOp,
+        mut operands: Vec<(Expr<'a>, usize)>,
+    ) -> Result<Expr<'a>, SqlError> {
+        while operands.len() > 1 {
+            let mut rest = std::mem::take(&mut operands).into_iter();
+            while let Some((lhs, left_height)) = rest.next() {
+                let Some((rhs, right_height)) = rest.next() else {
+                    operands.push((lhs, left_height));
+                    break;
+                };
+                self.grow(left_height.max(right_height))?;
+                let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
+                let kind = ExprKind::Binary {
+                    op,
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                };
+                operands.push((Expr { kind, span }, self.height));
+            }
+        }
+        let (expr, height) = operands.pop().expect("an operator chain has operands");
+        self.height = height;
+        Ok(expr)
     }
 
     fn parse_expr(&mut self) -> Result<Expr<'a>, SqlError> {
@@ -4924,7 +5063,9 @@ impl<'a> Parser<'a> {
                                     "parse_primary_scalar_subquery returns ScalarSubquery"
                                 );
                             };
-                            let set_body = self.parse_set_op_continuation(Vec::new(), *body)?;
+                            let set_body = self.framed(self.height, |p| {
+                                p.parse_set_op_continuation(Vec::new(), *body)
+                            })?;
                             return Ok(Expr {
                                 kind: ExprKind::ScalarSubquery(Box::new(set_body)),
                                 span: subq_span,
@@ -4987,7 +5128,9 @@ impl<'a> Parser<'a> {
                 else {
                     unreachable!();
                 };
-                match self.parse_set_op_continuation(Vec::new(), *body) {
+                match self.framed(self.height, |p| {
+                    p.parse_set_op_continuation(Vec::new(), *body)
+                }) {
                     Ok(set_body) => Expr {
                         kind: ExprKind::ScalarSubquery(Box::new(set_body)),
                         span: subq_span,
@@ -5046,6 +5189,7 @@ impl<'a> Parser<'a> {
             let rhs_res = self.parse_expr();
             self.leave_nesting();
             let rhs = rhs_res?;
+            self.grow(self.height)?;
             let span = Span::new(var_span.start, rhs.span.end, var_span.line, var_span.column);
             return Ok(Expr {
                 kind: ExprKind::AssignUserVar {
@@ -5059,6 +5203,7 @@ impl<'a> Parser<'a> {
             kind: ExprKind::UserVar(name),
             span: var_span,
         };
+        self.grow(0)?;
         self.parse_expr_with_lhs(lhs)
     }
 
@@ -5073,20 +5218,16 @@ impl<'a> Parser<'a> {
         self.parse_or_tail(and)
     }
 
-    fn parse_or_tail(&mut self, mut lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
+    fn parse_or_tail(&mut self, lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
+        if !self.is_kw("OR") {
+            return Ok(lhs);
+        }
+        let mut operands = vec![(lhs, self.height)];
         while self.consume_kw("OR")? {
             let rhs = self.parse_and()?;
-            let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::Or,
-                    left: Box::new(lhs),
-                    right: Box::new(rhs),
-                },
-                span,
-            };
+            operands.push((rhs, self.height));
         }
-        Ok(lhs)
+        self.balance(BinaryOp::Or, operands)
     }
 
     fn parse_and(&mut self) -> Result<Expr<'a>, SqlError> {
@@ -5094,20 +5235,16 @@ impl<'a> Parser<'a> {
         self.parse_and_tail(lhs)
     }
 
-    fn parse_and_tail(&mut self, mut lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
+    fn parse_and_tail(&mut self, lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
+        if !self.is_kw("AND") {
+            return Ok(lhs);
+        }
+        let mut operands = vec![(lhs, self.height)];
         while self.consume_kw("AND")? {
             let rhs = self.parse_not()?;
-            let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::And,
-                    left: Box::new(lhs),
-                    right: Box::new(rhs),
-                },
-                span,
-            };
+            operands.push((rhs, self.height));
         }
-        Ok(lhs)
+        self.balance(BinaryOp::And, operands)
     }
 
     fn parse_not(&mut self) -> Result<Expr<'a>, SqlError> {
@@ -5123,11 +5260,9 @@ impl<'a> Parser<'a> {
         if self.is_kw("EXISTS") {
             self.advance()?;
             let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-            self.enter_nesting(open.span)?;
-            let q_res = self.parse_query_body();
-            self.leave_nesting();
-            let query = q_res?;
+            let query = self.parse_subquery_body(open.span)?;
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            self.grow(self.height)?;
             return Ok(Expr {
                 kind: ExprKind::Exists {
                     query: Box::new(query),
@@ -5145,6 +5280,7 @@ impl<'a> Parser<'a> {
         let res = self.parse_not();
         self.leave_nesting();
         let inner = res?;
+        self.grow(self.height)?;
         let span = Span::new(
             not_tok.span.start,
             inner.span.end,
@@ -5166,6 +5302,7 @@ impl<'a> Parser<'a> {
         if self.consume_kw("IS")? {
             let negated = self.consume_kw("NOT")?;
             let null_span = self.expect_kw("NULL")?;
+            self.grow(self.height)?;
             let span = Span::new(
                 lhs.span.start,
                 null_span.end,
@@ -5220,6 +5357,7 @@ impl<'a> Parser<'a> {
             return self.parse_regexp(lhs, false);
         }
 
+        let lhs_height = self.height;
         let op = match self.current.kind {
             TokenKind::Eq => BinaryOp::Eq,
             TokenKind::NullSafeEq => BinaryOp::NullSafeEq,
@@ -5257,11 +5395,9 @@ impl<'a> Parser<'a> {
                 ));
             }
             let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-            self.enter_nesting(open.span)?;
-            let q_res = self.parse_query_body();
-            self.leave_nesting();
-            let query = q_res?;
+            let query = self.parse_subquery_body(open.span)?;
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            self.grow(lhs_height.max(self.height))?;
             let span = Span::new(
                 lhs.span.start,
                 close.span.end,
@@ -5279,6 +5415,7 @@ impl<'a> Parser<'a> {
             });
         }
         let rhs = self.parse_additive()?;
+        self.grow(lhs_height.max(self.height))?;
         let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
         Ok(Expr {
             kind: ExprKind::Binary {
@@ -5292,15 +5429,19 @@ impl<'a> Parser<'a> {
 
     fn parse_like(&mut self, lhs: Expr<'a>, negated: bool) -> Result<Expr<'a>, SqlError> {
         self.expect_kw("LIKE")?;
+        let mut tallest = self.height;
         let pattern = self.parse_additive()?;
+        tallest = tallest.max(self.height);
         let mut end = pattern.span.end;
         let escape = if self.consume_kw("ESCAPE")? {
             let esc = self.parse_additive()?;
+            tallest = tallest.max(self.height);
             end = esc.span.end;
             Some(Box::new(esc))
         } else {
             None
         };
+        self.grow(tallest)?;
         let span = Span::new(lhs.span.start, end, lhs.span.line, lhs.span.column);
         Ok(Expr {
             kind: ExprKind::Like {
@@ -5315,7 +5456,9 @@ impl<'a> Parser<'a> {
 
     fn parse_regexp(&mut self, lhs: Expr<'a>, negated: bool) -> Result<Expr<'a>, SqlError> {
         self.advance()?; // REGEXP or RLIKE
+        let lhs_height = self.height;
         let pattern = self.parse_additive()?;
+        self.grow(lhs_height.max(self.height))?;
         let span = Span::new(
             lhs.span.start,
             pattern.span.end,
@@ -5333,10 +5476,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_between_or_in(&mut self, lhs: Expr<'a>, negated: bool) -> Result<Expr<'a>, SqlError> {
+        let mut tallest = self.height;
         if self.consume_kw("BETWEEN")? {
             let low = self.parse_additive()?;
+            tallest = tallest.max(self.height);
             self.expect_kw("AND")?;
             let high = self.parse_additive()?;
+            self.grow(tallest.max(self.height))?;
             let span = Span::new(
                 lhs.span.start,
                 high.span.end,
@@ -5360,11 +5506,9 @@ impl<'a> Parser<'a> {
                 || (matches!(self.current.kind, TokenKind::LParen)
                     && self.lparen_starts_in_subquery())
             {
-                self.enter_nesting(open.span)?;
-                let q_res = self.parse_query_body();
-                self.leave_nesting();
-                let query = q_res?;
+                let query = self.parse_subquery_body(open.span)?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                self.grow(tallest.max(self.height))?;
                 let span = Span::new(
                     lhs.span.start,
                     close.span.end,
@@ -5380,16 +5524,21 @@ impl<'a> Parser<'a> {
                     span,
                 });
             }
+            // Items parse as full expressions, which may hold another `IN` list.
+            self.enter_nesting(open.span)?;
             let mut list = Vec::with_capacity(4);
             loop {
                 list.push(self.parse_expr()?);
+                tallest = tallest.max(self.height);
                 if matches!(self.current.kind, TokenKind::Comma) {
                     self.advance()?;
                 } else {
                     break;
                 }
             }
+            self.leave_nesting();
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            self.grow(tallest)?;
             let span = Span::new(
                 lhs.span.start,
                 close.span.end,
@@ -5408,8 +5557,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_interval_clause(&mut self) -> Result<(Expr<'a>, IntervalUnit, Span), SqlError> {
-        self.expect_kw("INTERVAL")?;
+        let keyword = self.expect_kw("INTERVAL")?;
+        // The amount may itself add another `INTERVAL`.
+        self.enter_nesting(keyword)?;
         let amount = self.parse_additive()?;
+        self.leave_nesting();
         let unit_tok = self.expect_kind("interval unit", |k| matches!(k, TokenKind::Word(_)))?;
         let TokenKind::Word(u) = unit_tok.kind else {
             unreachable!();
@@ -5456,8 +5608,10 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance()?;
+            let lhs_height = self.height;
             if self.is_kw("INTERVAL") {
                 let (amount, unit, end_span) = self.parse_interval_clause()?;
+                self.grow(lhs_height.max(self.height))?;
                 let span = Span::new(lhs.span.start, end_span.end, lhs.span.line, lhs.span.column);
                 lhs = Expr {
                     kind: ExprKind::DateAddSub {
@@ -5471,6 +5625,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let rhs = self.parse_multiplicative()?;
+            self.grow(lhs_height.max(self.height))?;
             let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
             lhs = Expr {
                 kind: ExprKind::Binary {
@@ -5499,7 +5654,9 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance()?;
+            let lhs_height = self.height;
             let rhs = self.parse_unary()?;
+            self.grow(lhs_height.max(self.height))?;
             let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
             lhs = Expr {
                 kind: ExprKind::Binary {
@@ -5531,6 +5688,7 @@ impl<'a> Parser<'a> {
         let res = self.parse_unary();
         self.leave_nesting();
         let operand = res?;
+        self.grow(self.height)?;
         let span = Span::new(
             op_tok.span.start,
             operand.span.end,
@@ -5551,6 +5709,7 @@ impl<'a> Parser<'a> {
         let res = self.parse_unary();
         self.leave_nesting();
         let operand = res?;
+        self.grow(self.height)?;
         let span = Span::new(
             op_tok.span.start,
             operand.span.end,
@@ -5571,7 +5730,12 @@ impl<'a> Parser<'a> {
         while matches!(self.current.kind, TokenKind::Arrow | TokenKind::ArrowGt) {
             let unquote = matches!(self.current.kind, TokenKind::ArrowGt);
             let op_tok = self.advance()?;
+            let lhs_height = self.height;
             let rhs = self.parse_primary()?;
+            self.grow(lhs_height.max(self.height))?;
+            if unquote {
+                self.grow(self.height)?;
+            }
             let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
             let extracted = Expr {
                 kind: ExprKind::FuncCall {
@@ -5597,6 +5761,7 @@ impl<'a> Parser<'a> {
             let Some(collation) = Collation::from_name(&coll_name) else {
                 return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
             };
+            self.grow(self.height)?;
             let span = Span::new(
                 lhs.span.start,
                 coll_span.end,
@@ -5623,11 +5788,9 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_primary_scalar_subquery(&mut self, open_span: Span) -> Result<Expr<'a>, SqlError> {
-        self.enter_nesting(open_span)?;
-        let q_res = self.parse_query_body();
-        self.leave_nesting();
-        let query = q_res?;
+        let query = self.parse_subquery_body(open_span)?;
         let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        self.grow(self.height)?;
         Ok(Expr {
             kind: ExprKind::ScalarSubquery(Box::new(query)),
             span: Span::new(
@@ -5639,8 +5802,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    #[inline(never)]
     fn parse_primary_non_paren(&mut self) -> Result<Expr<'a>, SqlError> {
+        self.framed(0, Self::parse_primary_parts)
+    }
+
+    #[inline(never)]
+    fn parse_primary_parts(&mut self) -> Result<Expr<'a>, SqlError> {
         if self.is_kw("NULL") {
             let tok = self.advance()?;
             return Ok(Expr {
@@ -5793,10 +5960,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("EXISTS") {
             let ex_tok = self.advance()?;
             let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-            self.enter_nesting(open.span)?;
-            let q_res = self.parse_query_body();
-            self.leave_nesting();
-            let query = q_res?;
+            let query = self.parse_subquery_body(open.span)?;
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             return Ok(Expr {
                 kind: ExprKind::Exists {
@@ -6783,12 +6947,18 @@ mod stack_and_ast_tests {
             .stack_size(256 * 1024)
             .spawn(|| {
                 let cfg = SessionConfig::default();
-                for n in [1, 8, 16, 24] {
+                // MySQL 8.4 accepts 96 nested parentheses; consecutive ones cost no recursion.
+                for n in [1, 8, 16, 24, 96] {
                     let s = format!("SELECT {}1{};", "(".repeat(n), ")".repeat(n));
                     assert!(parse_statement(&s, &cfg).is_ok());
                 }
-                let over_96 = format!("SELECT {}1{};", "(".repeat(96), ")".repeat(96));
-                assert!(parse_statement(&over_96, &cfg).is_err());
+                let over = MAX_EXPR_DEPTH + 1;
+                let too_deep = format!("SELECT {}1{};", "(".repeat(over), ")".repeat(over));
+                let long = SessionConfig {
+                    max_sql_bytes: too_deep.len(),
+                    ..SessionConfig::default()
+                };
+                assert_eq!(parse_statement(&too_deep, &long).unwrap_err().errno, 1436);
 
                 // Verify operator precedence inside nested parentheses is preserved identically.
                 assert!(parse_statement("SELECT ((1 + 2) * (3 + 4)) + 5;", &cfg).is_ok());

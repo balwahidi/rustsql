@@ -80,6 +80,28 @@ impl SqlError {
         Self::new(ErrorCategory::LimitExceeded, 1064, "42000", message, span)
     }
 
+    /// MySQL `ER_STACK_OVERRUN_NEED_MORE`: the statement nests deeper than a thread stack allows.
+    pub fn stack_overrun(limit: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1436,
+            "HY000",
+            format!("Thread stack overrun: statement nests deeper than {limit} levels"),
+            span,
+        )
+    }
+
+    /// MySQL `ER_TOO_HIGH_LEVEL_OF_NESTING_FOR_SELECT`.
+    pub fn select_nesting(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1473,
+            "HY000",
+            "Too high level of nesting for select",
+            span,
+        )
+    }
+
     pub fn unsupported(message: impl Into<String>, span: Option<Span>) -> Self {
         Self::new(ErrorCategory::Unsupported, 1235, "42000", message, span)
     }
@@ -814,6 +836,19 @@ impl SqlError {
             "HY000",
             format!(
                 "Recursive query aborted after {iterations} iterations. Try increasing @@cte_max_recursion_depth to a larger value."
+            ),
+            span,
+        )
+    }
+
+    /// MySQL 8.4 answers 3687 from the 100th nested group on.
+    pub fn regex_too_deep(limit: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            3687,
+            "HY000",
+            format!(
+                "Internal error in the regular expression library: groups nest deeper than {limit}"
             ),
             span,
         )

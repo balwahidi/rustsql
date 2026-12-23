@@ -33,7 +33,10 @@ use crate::json::{
     parse_json_path, require_single_target_path,
 };
 use crate::lexer::{Lexer, TokenKind};
-use crate::parser::{MAX_STORED_SQL_BYTES, parse_expr_standalone, parse_query_body_standalone};
+use crate::parser::{
+    MAX_STORED_SQL_BYTES, enter_view, parse_expr_standalone, parse_query_body_standalone,
+    parse_view_body,
+};
 use crate::regex::{RegexFlags, regex_is_match};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
 use crate::spill::{
@@ -4206,6 +4209,9 @@ pub fn coerce_for_column(
         ColumnType::Json => match val {
             EvalValue::Json(s) => {
                 let parsed = parse_json(&s, None).map_err(|err| {
+                    if err.errno == 3157 {
+                        return err;
+                    }
                     SqlError::invalid_json_text(
                         format!(
                             "Invalid JSON text for column '{}' at row {row_num}: {}",
@@ -4218,6 +4224,9 @@ pub fn coerce_for_column(
             }
             EvalValue::Text(s) => {
                 let parsed = parse_json(&s, None).map_err(|err| {
+                    if err.errno == 3157 {
+                        return err;
+                    }
                     SqlError::invalid_json_text(
                         format!(
                             "Invalid JSON text for column '{}' at row {row_num}: {}",
@@ -6669,6 +6678,24 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
         ExprKind::UnaryNeg(e) => format!("-{}", format_expr_brief(e, scope)),
         ExprKind::UnaryBinary(e) => format!("binary {}", format_expr_brief(e, scope)),
         ExprKind::Not(e) => format!("(not {})", format_expr_brief(e, scope)),
+        // As in MySQL, one pair of parentheses around a whole `AND` or `OR` chain.
+        ExprKind::Binary {
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            ..
+        } => {
+            let mut terms = Vec::new();
+            flatten_chain(expr, *op, &mut terms);
+            let terms: Vec<String> = terms
+                .into_iter()
+                .map(|t| format_expr_brief(t, scope))
+                .collect();
+            let separator = if *op == BinaryOp::And {
+                " and "
+            } else {
+                " or "
+            };
+            format!("({})", terms.join(separator))
+        }
         ExprKind::Binary { op, left, right } => {
             let op_str = match op {
                 BinaryOp::Add => "+",
@@ -8652,13 +8679,7 @@ fn validate_expr_full(
         }
         ExprKind::ScalarSubquery(query) => {
             if depth + 1 > ctx.config.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!(
-                        "Expression nesting exceeds maximum depth of {}",
-                        ctx.config.max_nesting
-                    ),
-                    Some(expr.span),
-                ));
+                return Err(SqlError::select_nesting(Some(expr.span)));
             }
             let Some(st) = store else {
                 return Err(SqlError::unsupported(
@@ -8680,13 +8701,7 @@ fn validate_expr_full(
         }
         ExprKind::Exists { query, .. } => {
             if depth + 1 > ctx.config.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!(
-                        "Expression nesting exceeds maximum depth of {}",
-                        ctx.config.max_nesting
-                    ),
-                    Some(expr.span),
-                ));
+                return Err(SqlError::select_nesting(Some(expr.span)));
             }
             let Some(st) = store else {
                 return Err(SqlError::unsupported(
@@ -8724,13 +8739,7 @@ fn validate_expr_full(
                 depth,
             )?;
             if depth + 1 > ctx.config.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!(
-                        "Expression nesting exceeds maximum depth of {}",
-                        ctx.config.max_nesting
-                    ),
-                    Some(expr.span),
-                ));
+                return Err(SqlError::select_nesting(Some(expr.span)));
             }
             let Some(st) = store else {
                 return Err(SqlError::unsupported(
@@ -9272,13 +9281,7 @@ fn infer_expr_type(
         }
         ExprKind::ScalarSubquery(query) => {
             if depth + 1 > ctx.config.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!(
-                        "Expression nesting exceeds maximum depth of {}",
-                        ctx.config.max_nesting
-                    ),
-                    Some(expr.span),
-                ));
+                return Err(SqlError::select_nesting(Some(expr.span)));
             }
             let Some(st) = store else {
                 return Err(SqlError::unsupported(
@@ -10066,6 +10069,9 @@ fn eval_to_json_doc(
 ) -> Result<JsonValue, SqlError> {
     match val {
         EvalValue::Json(s) | EvalValue::Text(s) => parse_json(s, Some(span)).map_err(|err| {
+            if err.errno == 3157 {
+                return err;
+            }
             SqlError::invalid_json_text_in_param(
                 format!(
                     "Invalid JSON text in argument {arg_pos} to function {func_name}: {}",
@@ -11730,6 +11736,9 @@ fn eval_cast_value(
             EvalValue::Json(s) => Ok(EvalValue::Json(Cow::Owned(s.as_ref().to_owned()))),
             EvalValue::Text(s) => {
                 let parsed = parse_json(s, Some(span)).map_err(|err| {
+                    if err.errno == 3157 {
+                        return err;
+                    }
                     SqlError::invalid_json_text_in_param(
                         format!(
                             "Invalid JSON text in argument 1 to function cast_as_json: {}",
@@ -11931,13 +11940,7 @@ fn eval_scalar_subquery_val(
         ));
     };
     if sq.depth + 1 > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            Some(expr_span),
-        ));
+        return Err(SqlError::select_nesting(Some(expr_span)));
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
@@ -12001,13 +12004,7 @@ fn eval_exists_subquery(
         ));
     };
     if sq.depth + 1 > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            Some(expr_span),
-        ));
+        return Err(SqlError::select_nesting(Some(expr_span)));
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
@@ -12066,13 +12063,7 @@ fn eval_in_subquery(
         ));
     };
     if sq.depth + 1 > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            Some(expr_span),
-        ));
+        return Err(SqlError::select_nesting(Some(expr_span)));
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
@@ -12219,13 +12210,7 @@ fn eval_quantified_subquery(
         ));
     };
     if sq.depth + 1 > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            Some(expr_span),
-        ));
+        return Err(SqlError::select_nesting(Some(expr_span)));
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
@@ -14881,7 +14866,11 @@ fn eval_scalar_func<'a>(
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Json(_) => Ok(EvalValue::Int(1)),
-                EvalValue::Text(s) => Ok(EvalValue::Int(i128::from(parse_json(&s, None).is_ok()))),
+                // Too deep a document is an error here, not "invalid" (MySQL 3157).
+                EvalValue::Text(s) => match parse_json(&s, Some(args[0].span)) {
+                    Err(e) if e.errno == 3157 => Err(e),
+                    parsed => Ok(EvalValue::Int(i128::from(parsed.is_ok()))),
+                },
                 _ => Ok(EvalValue::Int(0)),
             }
         }
@@ -17415,18 +17404,19 @@ fn compute_inner_join_exec_order<'a>(
     order
 }
 
-fn flatten_and_terms<'a>(expr: &'a Expr<'a>, out: &mut Vec<&'a Expr<'a>>) {
+/// Operands of an `AND` or `OR` chain, in source order.
+fn flatten_chain<'a>(expr: &'a Expr<'a>, chain: BinaryOp, out: &mut Vec<&'a Expr<'a>>) {
     match &expr.kind {
-        ExprKind::Binary {
-            op: BinaryOp::And,
-            left,
-            right,
-        } => {
-            flatten_and_terms(left, out);
-            flatten_and_terms(right, out);
+        ExprKind::Binary { op, left, right } if *op == chain => {
+            flatten_chain(left, chain, out);
+            flatten_chain(right, chain, out);
         }
         _ => out.push(expr),
     }
+}
+
+fn flatten_and_terms<'a>(expr: &'a Expr<'a>, out: &mut Vec<&'a Expr<'a>>) {
+    flatten_chain(expr, BinaryOp::And, out);
 }
 
 /// Coerces a constant comparison value against column type `col_type` for index bound construction.
@@ -20496,13 +20486,7 @@ fn materialize_ctes_validate(
     let mut scope = parent_ctes.cloned().unwrap_or_default();
     for cte in ctes {
         if depth + 1 > ctx.config.max_nesting {
-            return Err(SqlError::limit_exceeded(
-                format!(
-                    "Expression nesting exceeds maximum depth of {}",
-                    ctx.config.max_nesting
-                ),
-                Some(cte.span),
-            ));
+            return Err(SqlError::select_nesting(Some(cte.span)));
         }
         let schema = if cte.recursive
             && query_body_references_cte(&cte.query, cte.name.name.as_ref())
@@ -20542,13 +20526,7 @@ fn materialize_ctes_infer(
     let mut scope = parent_ctes.cloned().unwrap_or_default();
     for cte in ctes {
         if depth + 1 > ctx.config.max_nesting {
-            return Err(SqlError::limit_exceeded(
-                format!(
-                    "Expression nesting exceeds maximum depth of {}",
-                    ctx.config.max_nesting
-                ),
-                Some(cte.span),
-            ));
+            return Err(SqlError::select_nesting(Some(cte.span)));
         }
         let schema = if cte.recursive
             && query_body_references_cte(&cte.query, cte.name.name.as_ref())
@@ -20589,13 +20567,7 @@ fn materialize_ctes_exec(
     for cte in ctes {
         ctx.check_cancelled()?;
         if depth + 1 > ctx.config.max_nesting {
-            return Err(SqlError::limit_exceeded(
-                format!(
-                    "Expression nesting exceeds maximum depth of {}",
-                    ctx.config.max_nesting
-                ),
-                Some(cte.span),
-            ));
+            return Err(SqlError::select_nesting(Some(cte.span)));
         }
         let (schema, rows) =
             if cte.recursive && query_body_references_cte(&cte.query, cte.name.name.as_ref()) {
@@ -20856,8 +20828,9 @@ pub fn infer_view_columns(
     }
     let mut view_cfg = ctx.config.clone();
     view_cfg.database = Some(view_db.to_owned());
-    let body = parse_query_body_standalone(&view.definition_sql, &view_cfg)
+    let (body, height) = parse_view_body(&view.definition_sql, &view_cfg)
         .map_err(|_| SqlError::view_invalid(&view.name, None))?;
+    let _level = enter_view(height, &view_cfg, None)?;
     let mut next_views = ctx.active_views.to_vec();
     next_views.push(cycle_key);
     let view_ctx = EvalCtx {
@@ -20902,18 +20875,13 @@ fn bind_table_ref_readonly(
                     return Err(SqlError::view_invalid(&view.name, Some(name.span)));
                 }
                 if depth + 1 > ctx.config.max_nesting {
-                    return Err(SqlError::limit_exceeded(
-                        format!(
-                            "Expression nesting exceeds maximum depth of {}",
-                            ctx.config.max_nesting
-                        ),
-                        Some(tref.span),
-                    ));
+                    return Err(SqlError::select_nesting(Some(tref.span)));
                 }
                 let mut view_cfg = ctx.config.clone();
                 view_cfg.database = Some(view_db.clone());
-                let body = parse_query_body_standalone(&view.definition_sql, &view_cfg)
+                let (body, height) = parse_view_body(&view.definition_sql, &view_cfg)
                     .map_err(|_| SqlError::view_invalid(&view.name, Some(name.span)))?;
+                let _level = enter_view(height, &view_cfg, Some(name.span))?;
                 let mut next_views = ctx.active_views.to_vec();
                 next_views.push(cycle_key);
                 let view_ctx = EvalCtx {
@@ -20963,13 +20931,7 @@ fn bind_table_ref_readonly(
                 return Err(SqlError::derived_table_must_have_alias(Some(tref.span)));
             };
             if depth + 1 > ctx.config.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!(
-                        "Expression nesting exceeds maximum depth of {}",
-                        ctx.config.max_nesting
-                    ),
-                    Some(tref.span),
-                ));
+                return Err(SqlError::select_nesting(Some(tref.span)));
             }
             let cols =
                 validate_query_body_inner(store, query_body, ctx, params, outer, ctes, depth + 1)?;
@@ -21016,18 +20978,13 @@ fn bind_table_ref_infer(
                     return Err(SqlError::view_invalid(&view.name, Some(name.span)));
                 }
                 if depth + 1 > ctx.config.max_nesting {
-                    return Err(SqlError::limit_exceeded(
-                        format!(
-                            "Expression nesting exceeds maximum depth of {}",
-                            ctx.config.max_nesting
-                        ),
-                        Some(tref.span),
-                    ));
+                    return Err(SqlError::select_nesting(Some(tref.span)));
                 }
                 let mut view_cfg = ctx.config.clone();
                 view_cfg.database = Some(view_db.clone());
-                let body = parse_query_body_standalone(&view.definition_sql, &view_cfg)
+                let (body, height) = parse_view_body(&view.definition_sql, &view_cfg)
                     .map_err(|_| SqlError::view_invalid(&view.name, Some(name.span)))?;
+                let _level = enter_view(height, &view_cfg, Some(name.span))?;
                 let mut next_views = ctx.active_views.to_vec();
                 next_views.push(cycle_key);
                 let view_ctx = EvalCtx {
@@ -21077,13 +21034,7 @@ fn bind_table_ref_infer(
                 return Err(SqlError::derived_table_must_have_alias(Some(tref.span)));
             };
             if depth + 1 > ctx.config.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!(
-                        "Expression nesting exceeds maximum depth of {}",
-                        ctx.config.max_nesting
-                    ),
-                    Some(tref.span),
-                ));
+                return Err(SqlError::select_nesting(Some(tref.span)));
             }
             let cols =
                 infer_query_body_columns(store, query_body, ctx, params, outer, ctes, depth + 1)?;
@@ -21130,18 +21081,13 @@ fn bind_table_ref_exec(
                     return Err(SqlError::view_invalid(&view.name, Some(name.span)));
                 }
                 if depth + 1 > ctx.config.max_nesting {
-                    return Err(SqlError::limit_exceeded(
-                        format!(
-                            "Expression nesting exceeds maximum depth of {}",
-                            ctx.config.max_nesting
-                        ),
-                        Some(tref.span),
-                    ));
+                    return Err(SqlError::select_nesting(Some(tref.span)));
                 }
                 let mut view_cfg = ctx.config.clone();
                 view_cfg.database = Some(view_db.clone());
-                let body = parse_query_body_standalone(&view.definition_sql, &view_cfg)
+                let (body, height) = parse_view_body(&view.definition_sql, &view_cfg)
                     .map_err(|_| SqlError::view_invalid(&view.name, Some(name.span)))?;
+                let _level = enter_view(height, &view_cfg, Some(name.span))?;
                 let mut next_views = ctx.active_views.to_vec();
                 next_views.push(cycle_key);
                 let view_ctx = EvalCtx {
@@ -21198,13 +21144,7 @@ fn bind_table_ref_exec(
                 return Err(SqlError::derived_table_must_have_alias(Some(tref.span)));
             };
             if depth + 1 > ctx.config.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!(
-                        "Expression nesting exceeds maximum depth of {}",
-                        ctx.config.max_nesting
-                    ),
-                    Some(tref.span),
-                ));
+                return Err(SqlError::select_nesting(Some(tref.span)));
             }
             let QueryRows { columns, rows, .. } = execute_query_body_inner(
                 store,
@@ -22090,13 +22030,7 @@ fn expand_select_projection<'a>(
                 {
                     ExprKind::ScalarSubquery(query) => {
                         if depth + 1 > ctx.config.max_nesting {
-                            return Err(SqlError::limit_exceeded(
-                                format!(
-                                    "Expression nesting exceeds maximum depth of {}",
-                                    ctx.config.max_nesting
-                                ),
-                                Some(expr.span),
-                            ));
+                            return Err(SqlError::select_nesting(Some(expr.span)));
                         }
                         let Some(st) = store else {
                             return Err(SqlError::unsupported(
@@ -22971,13 +22905,7 @@ fn infer_select_columns(
     depth: usize,
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     let owned_ctes = if stmt.ctes.is_empty() {
         None
@@ -23229,13 +23157,7 @@ fn infer_select_columns(
                     }
                     ExprKind::ScalarSubquery(query) => {
                         if depth + 1 > ctx.config.max_nesting {
-                            return Err(SqlError::limit_exceeded(
-                                format!(
-                                    "Expression nesting exceeds maximum depth of {}",
-                                    ctx.config.max_nesting
-                                ),
-                                Some(expr.span),
-                            ));
+                            return Err(SqlError::select_nesting(Some(expr.span)));
                         }
                         let child_outer = scope_ref.map(|sc| OuterScope::Scope {
                             scope: sc,
@@ -23340,13 +23262,7 @@ fn infer_union_columns(
     depth: usize,
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     let owned_ctes = if stmt.ctes.is_empty() {
         None
@@ -23477,13 +23393,7 @@ fn validate_select_inner(
     depth: usize,
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     stmt.limit
         .map(|l| l.check_bound(params.len()))
@@ -23713,13 +23623,7 @@ fn validate_union_inner(
     depth: usize,
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     stmt.limit
         .map(|l| l.check_bound(params.len()))
@@ -24755,13 +24659,7 @@ fn execute_union_inner(
 ) -> Result<QueryRows, SqlError> {
     ctx.check_cancelled()?;
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
 
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
@@ -25229,13 +25127,7 @@ fn execute_select_inner(
     // Stage 7: check cancellation / deadline before starting query work.
     ctx.check_cancelled()?;
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
 
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
@@ -35692,13 +35584,7 @@ fn explain_select_rows(
     depth: usize,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     let _resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let owned_ctes = if stmt.ctes.is_empty() {
@@ -36327,13 +36213,7 @@ fn explain_query_body_rows(
     depth: usize,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     match body {
         QueryBody::Select(stmt) => explain_select_rows(
@@ -36490,13 +36370,7 @@ fn build_select_plan_tree(
     telemetry: Option<&QueryExecTelemetry>,
 ) -> Result<PlanNode, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let owned_ctes = if stmt.ctes.is_empty() {
@@ -37746,13 +37620,7 @@ fn build_union_plan_tree(
     telemetry: Option<&UnionExecTelemetry>,
 ) -> Result<PlanNode, SqlError> {
     if depth > ctx.config.max_nesting {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "Expression nesting exceeds maximum depth of {}",
-                ctx.config.max_nesting
-            ),
-            None,
-        ));
+        return Err(SqlError::select_nesting(None));
     }
     let resolved_limit = u.limit.map(|l| l.resolve(params)).transpose()?;
     let _ = validate_union_inner(store, u, ctx, params, None, ctes, depth)?;
@@ -39847,21 +39715,23 @@ fn execute_grace_hash_join(
 }
 
 fn combine_and_exprs(terms: &[&Expr<'_>]) -> Option<Expr<'static>> {
-    let mut iter = terms.iter();
-    let first = (*iter.next()?).clone().into_owned();
-    let mut acc = first;
-    for t in iter {
-        let span = acc.span;
-        acc = Expr {
-            kind: ExprKind::Binary {
-                op: BinaryOp::And,
-                left: Box::new(acc),
-                right: Box::new((*t).clone().into_owned()),
-            },
-            span,
-        };
+    // Balanced: the terms of a long `AND` chain must not become a tall tree again here.
+    if let [only] = terms {
+        return Some((*only).clone().into_owned());
     }
-    Some(acc)
+    let (left, right) = terms.split_at(terms.len() / 2);
+    if left.is_empty() {
+        return None;
+    }
+    let left = combine_and_exprs(left)?;
+    Some(Expr {
+        span: left.span,
+        kind: ExprKind::Binary {
+            op: BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(combine_and_exprs(right)?),
+        },
+    })
 }
 
 fn describe_base_access_traditional(

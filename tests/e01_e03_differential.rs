@@ -466,10 +466,11 @@ fn e03_parser_corpus_and_regressions() {
             let mut expected = parts.next().expect("expected bool") == "true";
             let sql = parts.next().expect("sql text");
             // Block B6: MySQL executable comments (`/*!...*/`, `/*!NNNNN ... */`) are now supported
-            // matching MySQL 8.4.9, while MariaDB `/*M!...*/` remains rejected.
+            // matching MySQL 8.4.9, while MariaDB `/*M!...*/` remains rejected. `deep` is 96 nested
+            // parentheses, which MySQL 8.4.9 also accepts.
             if matches!(
                 id,
-                "executable" | "future-comment" | "comment-after-literal"
+                "executable" | "future-comment" | "comment-after-literal" | "deep"
             ) {
                 expected = true;
             }
@@ -522,7 +523,7 @@ fn e03_parser_corpus_and_regressions() {
         ("comment-after-literal", true, "SELECT 'x' /*!80000 + 2 */;"),
         ("open-string", false, "SELECT 'never closed;"),
         ("open-comment", false, "SELECT 1 /* unfinished"),
-        ("deep", false, &deep_nested),
+        ("deep", true, &deep_nested),
         ("size", false, &oversized),
         // 7 new Wave A regression & Stage 1 edge cases:
         ("tab-comment", true, "SELECT 1; --\tcomment after tab"),

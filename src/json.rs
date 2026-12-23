@@ -214,15 +214,6 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize, span: Option<Span>) -> Result<JsonValue, SqlError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(SqlError::new(
-                ErrorCategory::TypeError,
-                3157,
-                "22032",
-                "The JSON document exceeds the maximum depth.",
-                span,
-            ));
-        }
         self.skip_ws();
         let Some(b) = self.peek() else {
             return Err(self.err("The document is empty.", span));
@@ -232,6 +223,14 @@ impl<'a> JsonParser<'a> {
             b't' => self.parse_true(span),
             b'f' => self.parse_false(span),
             b'"' => self.parse_string(span).map(JsonValue::String),
+            // MySQL 8.4 allows 100 arrays/objects inside each other; an empty one counts.
+            b'[' | b'{' if depth >= MAX_JSON_DEPTH => Err(SqlError::new(
+                ErrorCategory::TypeError,
+                3157,
+                "22032",
+                "The JSON document exceeds the maximum depth.",
+                span,
+            )),
             b'[' => self.parse_array(depth + 1, span),
             b'{' => self.parse_object(depth + 1, span),
             b'-' | b'0'..=b'9' => self.parse_number(span),
@@ -1186,99 +1185,101 @@ pub fn json_modify(doc: &mut JsonValue, path: &JsonPath, new_val: JsonValue, mod
     json_modify_legs(doc, &path.legs, new_val, mode);
 }
 
+/// Follows existing members and elements along `legs`. A loop, not recursion: a path from a
+/// statement or a bound parameter can be very long, and `[0]` on a scalar matches the scalar
+/// itself, so its length is not bounded by the document.
+fn json_descend<'a>(mut cur: &'a mut JsonValue, legs: &[PathLeg]) -> Option<&'a mut JsonValue> {
+    for leg in legs {
+        cur = match leg {
+            PathLeg::Member(name) => match cur {
+                JsonValue::Object(map) => map.get_mut(&JsonKey(name.clone()))?,
+                _ => return None,
+            },
+            PathLeg::ArrayIndex(idx) => match cur {
+                JsonValue::Array(items) => {
+                    let pos = idx.resolve_in_bounds(items.len())?;
+                    &mut items[pos]
+                }
+                other => {
+                    idx.resolve_in_bounds(1)?;
+                    other
+                }
+            },
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 fn json_modify_legs(
-    cur: &mut JsonValue,
+    root: &mut JsonValue,
     legs: &[PathLeg],
     new_val: JsonValue,
     mode: JsonModifyMode,
 ) {
-    let Some((first, rest)) = legs.split_first() else {
+    let Some((last, parents)) = legs.split_last() else {
         return;
     };
-    if rest.is_empty() {
-        match first {
-            PathLeg::Member(name) => {
-                if let JsonValue::Object(map) = cur {
-                    let key = JsonKey(name.clone());
-                    let exists = map.contains_key(&key);
-                    match mode {
-                        JsonModifyMode::Set => {
+    let Some(cur) = json_descend(root, parents) else {
+        return;
+    };
+    match last {
+        PathLeg::Member(name) => {
+            if let JsonValue::Object(map) = cur {
+                let key = JsonKey(name.clone());
+                let exists = map.contains_key(&key);
+                match mode {
+                    JsonModifyMode::Set => {
+                        map.insert(key, new_val);
+                    }
+                    JsonModifyMode::Insert => {
+                        if !exists {
                             map.insert(key, new_val);
                         }
-                        JsonModifyMode::Insert => {
-                            if !exists {
-                                map.insert(key, new_val);
-                            }
-                        }
-                        JsonModifyMode::Replace => {
-                            if exists {
-                                map.insert(key, new_val);
-                            }
+                    }
+                    JsonModifyMode::Replace => {
+                        if exists {
+                            map.insert(key, new_val);
                         }
                     }
                 }
-            }
-            PathLeg::ArrayIndex(idx) => match cur {
-                JsonValue::Array(items) => {
-                    let len = items.len();
-                    match idx.resolve(len) {
-                        Some(pos) if pos < len => {
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
-                                items[pos] = new_val;
-                            }
-                        }
-                        Some(_) => {
-                            // Past end of array: append for SET / INSERT, no-op for REPLACE.
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
-                                items.push(new_val);
-                            }
-                        }
-                        None => {
-                            // e.g. `last` on an empty array or `last - k` underflow: no-op.
-                        }
-                    }
-                }
-                other => {
-                    // MySQL auto-wraps non-array parent as `[other]` for `[0]` or `[>0]`:
-                    match idx.resolve(1) {
-                        Some(0) => {
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
-                                *other = new_val;
-                            }
-                        }
-                        Some(_) => {
-                            if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
-                                let prev = std::mem::replace(other, JsonValue::Null);
-                                *other = JsonValue::Array(vec![prev, new_val]);
-                            }
-                        }
-                        None => {}
-                    }
-                }
-            },
-            _ => {}
-        }
-        return;
-    }
-
-    // Intermediate navigation leg: must already exist.
-    match first {
-        PathLeg::Member(name) => {
-            if let JsonValue::Object(map) = cur
-                && let Some(child) = map.get_mut(&JsonKey(name.clone()))
-            {
-                json_modify_legs(child, rest, new_val, mode);
             }
         }
         PathLeg::ArrayIndex(idx) => match cur {
             JsonValue::Array(items) => {
-                if let Some(pos) = idx.resolve_in_bounds(items.len()) {
-                    json_modify_legs(&mut items[pos], rest, new_val, mode);
+                let len = items.len();
+                match idx.resolve(len) {
+                    Some(pos) if pos < len => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
+                            items[pos] = new_val;
+                        }
+                    }
+                    Some(_) => {
+                        // Past end of array: append for SET / INSERT, no-op for REPLACE.
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            items.push(new_val);
+                        }
+                    }
+                    None => {
+                        // e.g. `last` on an empty array or `last - k` underflow: no-op.
+                    }
                 }
             }
             other => {
-                if idx.resolve_in_bounds(1) == Some(0) {
-                    json_modify_legs(other, rest, new_val, mode);
+                // MySQL auto-wraps non-array parent as `[other]` for `[0]` or `[>0]`:
+                match idx.resolve(1) {
+                    Some(0) => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Replace) {
+                            *other = new_val;
+                        }
+                    }
+                    Some(_) => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            let prev = std::mem::replace(other, JsonValue::Null);
+                            *other = JsonValue::Array(vec![prev, new_val]);
+                        }
+                    }
+                    None => {}
                 }
             }
         },
@@ -1306,48 +1307,26 @@ pub fn json_remove(
     Ok(())
 }
 
-fn json_remove_legs(cur: &mut JsonValue, legs: &[PathLeg]) {
-    let Some((first, rest)) = legs.split_first() else {
+fn json_remove_legs(root: &mut JsonValue, legs: &[PathLeg]) {
+    let Some((last, parents)) = legs.split_last() else {
         return;
     };
-    if rest.is_empty() {
-        match first {
-            PathLeg::Member(name) => {
-                if let JsonValue::Object(map) = cur {
-                    map.remove(&JsonKey(name.clone()));
-                }
-            }
-            PathLeg::ArrayIndex(idx) => {
-                if let JsonValue::Array(items) = cur
-                    && let Some(pos) = idx.resolve_in_bounds(items.len())
-                {
-                    items.remove(pos);
-                }
-            }
-            _ => {}
-        }
+    let Some(cur) = json_descend(root, parents) else {
         return;
-    }
-    match first {
+    };
+    match last {
         PathLeg::Member(name) => {
-            if let JsonValue::Object(map) = cur
-                && let Some(child) = map.get_mut(&JsonKey(name.clone()))
-            {
-                json_remove_legs(child, rest);
+            if let JsonValue::Object(map) = cur {
+                map.remove(&JsonKey(name.clone()));
             }
         }
-        PathLeg::ArrayIndex(idx) => match cur {
-            JsonValue::Array(items) => {
-                if let Some(pos) = idx.resolve_in_bounds(items.len()) {
-                    json_remove_legs(&mut items[pos], rest);
-                }
+        PathLeg::ArrayIndex(idx) => {
+            if let JsonValue::Array(items) = cur
+                && let Some(pos) = idx.resolve_in_bounds(items.len())
+            {
+                items.remove(pos);
             }
-            other => {
-                if idx.resolve_in_bounds(1) == Some(0) {
-                    json_remove_legs(other, rest);
-                }
-            }
-        },
+        }
         _ => {}
     }
 }
