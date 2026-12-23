@@ -76,8 +76,8 @@ use crate::storage::lock_mgr::{
     SchemaReadGuard, SchemaWriteGuard, TryLockResult, TxLockToken, TxMetadataLocks,
 };
 use crate::storage::mvcc::{
-    BeforeImage, IsolationLevel, ReadViewGuard, RowMutation, TxWriteBuffer, WriteBufferSavepoint,
-    is_synthetic_heap_key,
+    BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
+    WriteBufferSavepoint, is_synthetic_heap_key,
 };
 use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
@@ -86,7 +86,7 @@ use crate::storage::{
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
-    truncate_datetime_us_to_fsp,
+    lob_max_bytes, lob_type_name, truncate_datetime_us_to_fsp,
 };
 use dml_syntax::SetSubquery;
 
@@ -779,6 +779,7 @@ pub struct SessionConfig {
     pub slow_query_log_enabled: bool,
     // Block N1: server-scope dynamic config synced live from `RuntimeConfig`.
     pub server_max_connections: usize,
+    pub server_max_prepared_stmt_count: usize,
     pub server_max_execution_time_ms: u64,
     pub server_lock_wait_timeout_secs: u64,
     pub server_cte_max_recursion_depth: u32,
@@ -834,7 +835,7 @@ impl Default for SessionConfig {
             no_auto_value_on_zero: false,
             ansi_quotes: false,
             pipes_as_concat: false,
-            max_sql_bytes: 4096,
+            max_sql_bytes: crate::protocol::DEFAULT_MAX_PACKET_BYTES,
             max_nesting: 63,
             database: Some(DEFAULT_DATABASE.to_owned()),
             connection_id: 0,
@@ -864,6 +865,7 @@ impl Default for SessionConfig {
             server_long_query_time_us: crate::observability::DEFAULT_LONG_QUERY_TIME_US,
             slow_query_log_enabled: false,
             server_max_connections: crate::server::DEFAULT_MAX_CONNECTIONS,
+            server_max_prepared_stmt_count: crate::binary_proto::DEFAULT_MAX_PREPARED_STMTS,
             server_max_execution_time_ms: 0,
             server_lock_wait_timeout_secs: DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
             server_cte_max_recursion_depth: DEFAULT_CTE_MAX_RECURSION_DEPTH as u32,
@@ -1499,7 +1501,7 @@ impl ConcurrentTx {
             metadata_locks: TxMetadataLocks::new(Arc::clone(sc.metadata_locks())),
             schema_read_guard: None,
             read_view: None,
-            write_buf: TxWriteBuffer::default(),
+            write_buf: TxWriteBuffer::new(sc.max_transaction_bytes() / 2),
             base_staged_epoch: None,
             counted_as_writer: false,
             is_autocommit,
@@ -1555,8 +1557,17 @@ impl ConcurrentTx {
         self.schema_read_guard = None;
     }
 
+    /// Fails with `1412` once the history behind this transaction's snapshot was given up.
+    fn check_read_view(&self) -> Result<(), SqlError> {
+        match &self.read_view {
+            Some(rv) if rv.is_expired() => Err(SqlError::snapshot_expired()),
+            _ => Ok(()),
+        }
+    }
+
     /// Fails with `1412` if this transaction's snapshot is older than the definition of a table.
     fn check_snapshot_covers(&self, names: &[String]) -> Result<(), SqlError> {
+        self.check_read_view()?;
         match &self.read_view {
             Some(rv) if self.metadata_locks.changed_since(names, rv.snap_seq()) => {
                 Err(SqlError::table_definition_changed())
@@ -1706,6 +1717,8 @@ pub struct Session {
 }
 
 const MAX_PREPARED_PLAN_CACHE_ENTRIES: usize = 256;
+/// Longer statements are parsed at every execution, which keeps the cache small.
+const MAX_CACHED_PLAN_SQL_BYTES: usize = 64 * 1024;
 
 /// Default and maximum `@@lock_wait_timeout` (one year, as in MySQL).
 const DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS: u64 = 31_536_000;
@@ -2012,6 +2025,7 @@ impl Session {
                 .as_ref()
                 .map_or(snap.long_query_time_us, |reg| reg.long_query_time_us());
             self.config.server_max_connections = snap.max_connections;
+            self.config.server_max_prepared_stmt_count = snap.max_prepared_stmt_count;
             self.config.server_max_execution_time_ms = snap.max_execution_time_ms;
             self.config.server_lock_wait_timeout_secs = snap.innodb_lock_wait_timeout_secs;
             self.config.server_cte_max_recursion_depth = snap.cte_max_recursion_depth;
@@ -2022,6 +2036,7 @@ impl Session {
                 self.config.isolation_level = IsolationLevel::ReadCommitted;
             }
             self.config.max_packet_bytes = snap.max_allowed_packet;
+            self.config.max_sql_bytes = snap.max_allowed_packet;
             self.config.secure_file_priv = rt
                 .secure_file_priv()
                 .filter(|_| self.caller_is_super_or_admin())
@@ -2830,10 +2845,10 @@ impl Session {
         prepare_db: Option<&str>,
         string_wire_params: &[bool],
     ) -> Result<QueryOutput, SqlError> {
-        let cache_key = PlanCacheKey {
+        let cache_key = (sql.len() <= MAX_CACHED_PLAN_SQL_BYTES).then(|| PlanCacheKey {
             sql: sql.to_owned(),
             prepare_db: prepare_db.map(str::to_owned),
-        };
+        });
 
         let staged_ddl = self.active_tx_has_staged_ddl();
         let (param_shapes, params_cacheable) = classify_param_shapes(params, string_wire_params);
@@ -2841,7 +2856,10 @@ impl Session {
         // Fast path: check prepared-statement plan cache (ALWAYS re-checking privileges!).
         if !staged_ddl
             && params_cacheable
-            && let Some(cached) = self.plan_cache.get(&cache_key).cloned()
+            && let Some(cached) = cache_key
+                .as_ref()
+                .and_then(|key| self.plan_cache.get(key))
+                .cloned()
             && cached.fingerprint == self.current_plan_fingerprint(prepare_db)
             && cached.template.param_shapes == param_shapes
             && !Self::stmt_touches_virtual_schema(&cached.stmt, prepare_db)
@@ -2906,6 +2924,7 @@ impl Session {
         };
         let height = statement_height();
         let is_cacheable_select = !staged_ddl
+            && cache_key.is_some()
             && params_cacheable
             && matches!(&stmt, Statement::Select(s) if s.into.is_empty())
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
@@ -2959,8 +2978,8 @@ impl Session {
                 r
             };
         self.active_string_wire_params.clear();
-        match (res, fingerprint) {
-            (Ok((out, Some(template))), Some(fp)) => {
+        match (res, fingerprint.zip(cache_key)) {
+            (Ok((out, Some(template))), Some((fp, cache_key))) => {
                 let owned_stmt = Arc::new(stmt.into_owned());
                 self.plan_cache.insert(
                     cache_key,
@@ -2998,6 +3017,15 @@ impl Session {
         };
 
         let res = (|| -> Result<Vec<ColumnMeta>, SqlError> {
+            if num_params > usize::from(u16::MAX) {
+                return Err(SqlError::new(
+                    crate::error::ErrorCategory::LimitExceeded,
+                    1390,
+                    "HY000",
+                    "Prepared statement contains too many placeholders",
+                    None,
+                ));
+            }
             self.check_stmt_privileges(&stmt)?;
             self.validate_prepared_stmt(&stmt, num_params)
         })();
@@ -6170,8 +6198,14 @@ impl Session {
                                 crate::runtime_config::DynamicGlobalValue::LocalInfile(b) => {
                                     staged_config.local_infile = b;
                                 }
+                                crate::runtime_config::DynamicGlobalValue::MaxPreparedStmtCount(
+                                    n,
+                                ) => {
+                                    staged_config.server_max_prepared_stmt_count = n;
+                                }
                                 crate::runtime_config::DynamicGlobalValue::MaxAllowedPacket(n) => {
                                     staged_config.max_packet_bytes = n;
+                                    staged_config.max_sql_bytes = n;
                                 }
                                 crate::runtime_config::DynamicGlobalValue::ReadOnly(b) => {
                                     staged_config.read_only = b;
@@ -6366,6 +6400,21 @@ impl Session {
                 let enabled = parse_bool_setting("local_infile", val, false, span)?;
                 require_persist_enabled()?;
                 Ok(DynamicGlobalValue::LocalInfile(enabled))
+            }
+            "max_prepared_stmt_count" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let n = parse_u64_setting(
+                    "max_prepared_stmt_count",
+                    val,
+                    crate::binary_proto::DEFAULT_MAX_PREPARED_STMTS as u64,
+                    0,
+                    crate::binary_proto::MAX_PREPARED_STMT_COUNT as u64,
+                    span,
+                )? as usize;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::MaxPreparedStmtCount(n))
             }
             "max_allowed_packet" => {
                 if !self.caller_is_super_or_admin() {
@@ -12856,10 +12905,6 @@ impl Session {
                             )
                             .map_err(SqlError::from)?;
                         }
-                        let approx_bytes = raw_pk.len() + old_row.len() * 32 + 64;
-                        sc.mvcc()
-                            .check_undo_budget(approx_bytes)
-                            .map_err(SqlError::from)?;
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
                         let before_image = BeforeImage {
                             table_id: meta.table_id,
@@ -12878,6 +12923,8 @@ impl Session {
                                 }],
                             )
                             .map_err(SqlError::from)?;
+                        sc.mvcc()
+                            .make_undo_room(std::slice::from_ref(&before_image));
                         let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
                         if let Some(ref t) = ticket {
                             sc.mvcc().stage_commit(t.commit_lsn, vec![before_image]);
@@ -13622,6 +13669,8 @@ struct StatementRead<'a> {
     view: SharedReadView<'a>,
     snapshot_guard: Option<ReadViewGuard>,
     snap_seq: Option<u64>,
+    /// Set if the history behind `snap_seq` was given up, also while the statement runs.
+    expired: Option<Arc<AtomicBool>>,
 }
 
 /// Opens the state that the next read statement of `tx` must see. `L0` must be held.
@@ -13636,6 +13685,7 @@ fn open_statement_read<'a>(
             view: sc.open_read_view(),
             snapshot_guard: None,
             snap_seq: None,
+            expired: None,
         };
     };
     let repeatable = isolation == IsolationLevel::RepeatableRead;
@@ -13649,13 +13699,16 @@ fn open_statement_read<'a>(
     let view = sc.open_read_view();
     let pinned = snapshot_guard
         .as_ref()
-        .or(tx.read_view.as_ref().filter(|_| repeatable))
-        .map(ReadViewGuard::snap_seq);
-    let snap_seq = pinned.filter(|&seq| has_own_writes || seq != view.visible_seq());
+        .or(tx.read_view.as_ref().filter(|_| repeatable));
+    let expired = pinned.map(ReadViewGuard::expiry_flag);
+    let snap_seq = pinned
+        .map(ReadViewGuard::snap_seq)
+        .filter(|&seq| has_own_writes || seq != view.visible_seq());
     StatementRead {
         view,
         snapshot_guard,
         snap_seq,
+        expired,
     }
 }
 
@@ -13670,19 +13723,30 @@ impl StatementRead<'_> {
         f: impl FnOnce(&mut QueryStore<'_>) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         debug_assert!(self.snapshot_guard.is_none() || self.snap_seq.is_some());
+        let snapshot_used = self.snap_seq.is_some();
         let snapshot = self.snap_seq.map(|snap_seq| SnapshotReadCtx {
             mvcc: sc.mvcc(),
             snap_seq,
             write_buf,
         });
-        with_catalog_query_store(
+        let result = with_catalog_query_store(
             &mut self.view,
             snapshot,
             needs_info_schema,
             user_filter,
             eval_ctx,
             f,
-        )
+        );
+        // Checked afterwards: history given up during the statement makes its rows wrong.
+        if snapshot_used
+            && self
+                .expired
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(SqlError::snapshot_expired());
+        }
+        result
     }
 }
 
@@ -13780,7 +13844,7 @@ fn format_mysql_column_def_type(col: &ColumnDef) -> String {
     }
 }
 
-const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
+const fn format_mysql_data_type(col_type: ColumnType, display_width: Option<u8>) -> &'static str {
     match col_type {
         ColumnType::TinyInt | ColumnType::TinyIntUnsigned => "tinyint",
         ColumnType::SmallInt | ColumnType::SmallIntUnsigned => "smallint",
@@ -13798,11 +13862,10 @@ const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
         ColumnType::Bit(_) => "bit",
         ColumnType::Char(_) => "char",
         ColumnType::Varchar(_) => "varchar",
-        ColumnType::Text => "text",
+        ColumnType::Text | ColumnType::Blob => lob_type_name(col_type, display_width),
         ColumnType::Enum => "enum",
         ColumnType::Set => "set",
         ColumnType::Json => "json",
-        ColumnType::Blob => "blob",
         ColumnType::VarBinary(_) => "varbinary",
         ColumnType::Binary(_) => "binary",
     }
@@ -14488,6 +14551,7 @@ fn apply_sysvar_assignment(
             cfg.long_query_time_us = parse_long_query_time_us(val, span)?;
             Ok(())
         }
+        "max_prepared_stmt_count" => Err(SqlError::variable_is_global(&lower, Some(span))),
         // Block O / N1: read-only / global-only server-scope variables — never silently ignored (1238/HY000).
         "slow_query_log"
         | "slow_query_log_file"
@@ -18136,8 +18200,10 @@ fn build_information_schema_tables(
                     let total_len = total_len as i64;
                     (Value::BigInt(total_len), Value::BigInt(total_len * 4))
                 }
-                ColumnType::Text => (Value::BigInt(65_535), Value::BigInt(65_535)),
-                ColumnType::Blob => (Value::BigInt(65_535), Value::BigInt(65_535)),
+                ColumnType::Text | ColumnType::Blob => {
+                    let max = lob_max_bytes(col.col_type, col.display_width).unwrap_or(65_535);
+                    (Value::BigInt(i64::from(max)), Value::BigInt(i64::from(max)))
+                }
                 ColumnType::VarBinary(n) | ColumnType::Binary(n) => {
                     (Value::BigInt(i64::from(n)), Value::BigInt(i64::from(n)))
                 }
@@ -18187,7 +18253,7 @@ fn build_information_schema_tables(
                 Value::BigInt((col_idx + 1) as i64),
                 format_column_default(schema, col_idx),
                 Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned()),
-                Value::Text(format_mysql_data_type(col.col_type).to_owned()),
+                Value::Text(format_mysql_data_type(col.col_type, col.display_width).to_owned()),
                 char_max,
                 char_octet,
                 num_prec,
@@ -18264,9 +18330,12 @@ fn build_information_schema_tables(
                     {
                         format!(
                             "{}({})",
-                            format_mysql_data_type(col.col_type),
+                            format_mysql_data_type(col.col_type, col.display_width),
                             col.decimals.min(6)
                         )
+                    }
+                    ColumnType::Text | ColumnType::Blob => {
+                        lob_type_name(col.col_type, col.display_width).to_owned()
                     }
                     _ => format_mysql_column_type(col.col_type),
                 };
@@ -18278,7 +18347,7 @@ fn build_information_schema_tables(
                     Value::BigInt((col_idx + 1) as i64),
                     Value::Null,
                     Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned()),
-                    Value::Text(format_mysql_data_type(col.col_type).to_owned()),
+                    Value::Text(format_mysql_data_type(col.col_type, col.display_width).to_owned()),
                     char_max,
                     char_octet,
                     num_prec,
@@ -29589,9 +29658,6 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
         let _cp_read = sc.checkpoint_gate().read();
         let mut cat = sc.lock();
         if let Some(store) = cat.persistent_store_mut() {
-            sc.mvcc()
-                .check_undo_budget(tx.write_buf.approx_bytes)
-                .map_err(SqlError::from)?;
             if let Some(expected_epoch) = tx.base_staged_epoch
                 && store.staged_epoch() != expected_epoch
             {
@@ -29603,19 +29669,20 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
             let before_images = store
                 .apply_logical_write_buffer_in_tx(&mut overlay, &tx.write_buf)
                 .map_err(SqlError::from)?;
+            // Not needed from here on, and a large commit needs the memory.
+            tx.write_buf = TxWriteBuffer::default();
+            sc.mvcc().make_undo_room(&before_images);
             let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
             if let Some(ref t) = ticket {
                 sc.mvcc().stage_commit(t.commit_lsn, before_images);
             }
             ticket
         } else {
-            sc.mvcc()
-                .check_undo_budget(tx.write_buf.approx_bytes)
-                .map_err(SqlError::from)?;
             let before_images = cat
                 .apply_logical_write_buffer_in_memory(&tx.write_buf)
                 .map_err(SqlError::from)?;
             if !before_images.is_empty() {
+                sc.mvcc().make_undo_room(&before_images);
                 sc.mvcc().commit_immediate(before_images);
             }
             None
@@ -29833,19 +29900,20 @@ fn find_unique_owner_in_concurrent_tx(
     excluded_cks: &HashSet<&[u8]>,
 ) -> Result<Option<Vec<u8>>, SqlError> {
     let idx = &schema.indexes[idx_pos];
-    if let Some(muts) = tx.write_buf.table_mutations(table_id) {
-        for (buf_ck, m) in muts {
-            if excluded_cks.contains(buf_ck.as_slice()) {
-                continue;
-            }
-            if let RowMutation::Upsert { row: buf_row, .. } = m {
-                let (buf_prefix, buf_null) =
-                    encode_index_prefix(buf_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
-                if !buf_null && buf_prefix == prefix {
-                    return Ok(Some(buf_ck.clone()));
-                }
-            }
+    let buffered = tx
+        .write_buf
+        .keys_with_prefix(table_id, idx_pos, schema, prefix)
+        .map_err(SqlError::from)?;
+    for buf_ck in buffered {
+        if excluded_cks.contains(buf_ck.as_slice()) {
+            continue;
+        }
+        if let Some(RowMutation::Upsert { row, .. }) = tx.write_buf.get_mutation(table_id, &buf_ck)
+            && !encode_index_prefix(row, &schema.columns, &idx.columns)
+                .map_err(SqlError::from)?
+                .1
+        {
+            return Ok(Some(buf_ck));
         }
     }
 
@@ -30832,16 +30900,19 @@ fn exec_insert_concurrent(
                     } else {
                         Some(sc.mvcc().register_snapshot())
                     };
-                    let snap_seq = stmt_rv
-                        .as_ref()
-                        .or(tx.read_view.as_ref())
-                        .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
+                    // Under this lock nobody commits, so the history cannot be given up later.
+                    let mut cat = sc.lock();
+                    let read_view = stmt_rv.as_ref().or(tx.read_view.as_ref());
+                    if read_view.is_some_and(ReadViewGuard::is_expired) {
+                        return Err(SqlError::snapshot_expired());
+                    }
+                    let snap_seq =
+                        read_view.map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
                     let snap_ctx = SnapshotReadCtx {
                         mvcc: sc.mvcc(),
                         snap_seq,
                         write_buf: Some(&tx.write_buf),
                     };
-                    let mut cat = sc.lock();
                     with_catalog_query_store(
                         &mut cat,
                         Some(snap_ctx),
@@ -31923,16 +31994,55 @@ impl DmlRowSource<'_> {
                 )
             })?;
         }
+        let muts = tx.write_buf.table_mutations(self.table_id);
+        let buffered_row = |m: &RowMutation| match m {
+            RowMutation::Upsert { row, .. } => Some(row.clone()),
+            RowMutation::Delete => None,
+        };
         let mut overlay: BTreeMap<Vec<u8>, Option<Vec<Value>>> = latest.clone();
-        if let Some(muts) = tx.write_buf.table_mutations(self.table_id) {
-            for (ck, m) in muts {
-                let row = match m {
-                    RowMutation::Upsert { row, .. } => Some(row.clone()),
-                    RowMutation::Delete => None,
-                };
-                overlay.insert(ck.clone(), row);
+        if let Some(muts) = muts {
+            match &ranges {
+                // Only the buffered rows that the ranges can reach: there may be very many.
+                Some(ranges) => {
+                    for (ck, row) in &mut overlay {
+                        if let Some(m) = muts.get(ck) {
+                            *row = buffered_row(m);
+                        }
+                    }
+                    for range in &ranges.ranges {
+                        let bounds = KeyBounds {
+                            start: range.start.as_deref(),
+                            start_inc: range.start_inc,
+                            end: range.end.as_deref(),
+                            end_inc: range.end_inc,
+                        };
+                        let keys = tx
+                            .write_buf
+                            .keys_in_bounds(
+                                self.table_id,
+                                ranges.idx_pos,
+                                self.schema,
+                                Some(self.layout_mode),
+                                bounds,
+                            )
+                            .map_err(SqlError::from)?;
+                        for ck in keys {
+                            let row = muts.get(&ck).and_then(buffered_row);
+                            overlay.insert(ck, row);
+                        }
+                    }
+                }
+                None => {
+                    for (ck, m) in muts {
+                        overlay.insert(ck.clone(), buffered_row(m));
+                    }
+                }
             }
         }
+        // A committed row that the transaction has its own version of is not read from disk.
+        let replaced = |ck: &Vec<u8>, overlay: &BTreeMap<Vec<u8>, Option<Vec<Value>>>| {
+            overlay.contains_key(ck) || muts.is_some_and(|m| m.contains_key(ck))
+        };
 
         let mut cache = DmlSubqueryCache::new();
         if ranges.is_none() && (stop_after.is_some() || self.scans_well_in_chunks(&view)) {
@@ -31951,7 +32061,7 @@ impl DmlRowSource<'_> {
                 let exhausted = rows.len() < chunk;
                 let last = rows.last().map(|(ck, _)| ck.clone());
                 if !overlay.is_empty() {
-                    rows.retain(|(ck, _)| !overlay.contains_key(ck));
+                    rows.retain(|(ck, _)| !replaced(ck, &overlay));
                     let from = after.map_or(Bound::Unbounded, Bound::Excluded);
                     let to = match &last {
                         Some(last) if !exhausted => Bound::Included(last.clone()),
@@ -31996,7 +32106,7 @@ impl DmlRowSource<'_> {
                 )?;
             }
         }
-        rows.retain(|(ck, _)| !overlay.contains_key(ck));
+        rows.retain(|(ck, _)| !replaced(ck, &overlay));
         rows.extend(
             overlay
                 .into_iter()

@@ -64,8 +64,9 @@ pub const BACKUP_FORMAT_VERSION_V2: u32 = 2;
 /// Current backup manifest JSON schema version (collision-free multi-DB table digest keys).
 pub const BACKUP_FORMAT_VERSION: u32 = 3;
 
-/// Maximum SQL statement byte budget used during logical dump import (supports wide rows).
-const IMPORT_MAX_SQL_BYTES: usize = 1024 * 1024;
+/// Maximum SQL statement byte budget used during logical dump import. A dump writes binary values
+/// in hex, so the statement for a value the server took is up to twice as long as the value.
+const IMPORT_MAX_SQL_BYTES: usize = 2 * crate::runtime_config::MAX_MAX_ALLOWED_PACKET + (1 << 20);
 
 static VERIFY_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

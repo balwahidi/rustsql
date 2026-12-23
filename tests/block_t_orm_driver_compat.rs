@@ -722,7 +722,7 @@ fn block_t_sqlalchemy_handshake_reflection_and_orm_flows() {
                 ("age", "int"),
                 ("balance", "decimal(12,2)"),
                 ("is_active", "tinyint(1)"),
-                ("avatar", "blob"),
+                ("avatar", "tinyblob"),
             ],
             "[{backend}] DESCRIBE sa_users mismatch"
         );
@@ -1183,7 +1183,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
             query_rows(s, "SELECT @@socket, @@max_allowed_packet, @@wait_timeout"),
             vec![vec![
                 Value::Text(String::new()),
-                Value::BigInt(1_048_576),
+                Value::BigInt(67_108_864),
                 Value::BigInt(28_800),
             ]],
             "[{backend}]"

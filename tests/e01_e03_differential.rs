@@ -486,7 +486,7 @@ fn e03_parser_corpus_and_regressions() {
 
     // 2. Always-on embedded regression cases (covers E03 key contracts + Wave A fixes in CI).
     let deep_nested = format!("SELECT {}1{};", "(".repeat(96), ")".repeat(96));
-    let oversized = format!("SELECT '{}';", "a".repeat(4100));
+    let oversized = format!("SELECT '{}';", "a".repeat(cfg.max_sql_bytes));
     let embedded_cases: Vec<(&str, bool, &str)> = vec![
         (
             "quoted",

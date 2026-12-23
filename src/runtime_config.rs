@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::binary_proto::{DEFAULT_MAX_PREPARED_STMTS, MAX_PREPARED_STMT_COUNT};
 use crate::error::SqlError;
 use crate::json::{JsonKey, JsonValue, parse_json_no_duplicates, write_json_escaped_str};
 use crate::load_data::{DEFAULT_MAX_LOAD_DATA_BYTES, validate_secure_file_priv_dir};
@@ -59,6 +60,7 @@ pub enum DynamicGlobalValue {
     CteMaxRecursionDepth(u32),
     LocalInfile(bool),
     MaxAllowedPacket(usize),
+    MaxPreparedStmtCount(usize),
     ReadOnly(bool),
     SuperReadOnly(bool),
 }
@@ -74,6 +76,7 @@ impl DynamicGlobalValue {
             Self::CteMaxRecursionDepth(_) => "cte_max_recursion_depth",
             Self::LocalInfile(_) => "local_infile",
             Self::MaxAllowedPacket(_) => "max_allowed_packet",
+            Self::MaxPreparedStmtCount(_) => "max_prepared_stmt_count",
             Self::ReadOnly(_) => "read_only",
             Self::SuperReadOnly(_) => "super_read_only",
         }
@@ -89,7 +92,7 @@ impl DynamicGlobalValue {
             Self::InnodbLockWaitTimeoutSecs(s) => s.to_string(),
             Self::CteMaxRecursionDepth(d) => d.to_string(),
             Self::LocalInfile(b) => if b { "ON" } else { "OFF" }.to_owned(),
-            Self::MaxAllowedPacket(n) => n.to_string(),
+            Self::MaxAllowedPacket(n) | Self::MaxPreparedStmtCount(n) => n.to_string(),
             Self::ReadOnly(b) | Self::SuperReadOnly(b) => if b { "ON" } else { "OFF" }.to_owned(),
         }
     }
@@ -158,6 +161,12 @@ impl DynamicGlobalValue {
                 }
                 Ok(Self::MaxAllowedPacket(n))
             }
+            "max_prepared_stmt_count" => parse_strict_canonical_u64(raw)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n <= MAX_PREPARED_STMT_COUNT)
+                .map(Self::MaxPreparedStmtCount)
+                .ok_or_else(|| format!("invalid persisted max_prepared_stmt_count value '{raw}'")),
             "read_only" => match raw {
                 "ON" => Ok(Self::ReadOnly(true)),
                 "OFF" => Ok(Self::ReadOnly(false)),
@@ -202,6 +211,7 @@ pub struct RuntimeConfigSnapshot {
     pub cte_max_recursion_depth: u32,
     pub local_infile: bool,
     pub max_allowed_packet: usize,
+    pub max_prepared_stmt_count: usize,
     pub read_only: bool,
     pub super_read_only: bool,
 }
@@ -215,6 +225,7 @@ struct RuntimeConfigInner {
     cte_max_recursion_depth: AtomicU32,
     local_infile: AtomicBool,
     max_allowed_packet: AtomicUsize,
+    max_prepared_stmt_count: AtomicUsize,
     read_only: AtomicBool,
     super_read_only: AtomicBool,
     /// Block R3: true while server is an active unpromoted standby (forbids clearing `read_only`
@@ -250,6 +261,7 @@ impl RuntimeConfig {
                 cte_max_recursion_depth: AtomicU32::new(DEFAULT_CTE_MAX_RECURSION_DEPTH),
                 local_infile: AtomicBool::new(false),
                 max_allowed_packet: AtomicUsize::new(crate::protocol::DEFAULT_MAX_PACKET_BYTES),
+                max_prepared_stmt_count: AtomicUsize::new(DEFAULT_MAX_PREPARED_STMTS),
                 read_only: AtomicBool::new(false),
                 super_read_only: AtomicBool::new(false),
                 standby_locked: AtomicBool::new(false),
@@ -294,6 +306,7 @@ impl RuntimeConfig {
             cte_max_recursion_depth: AtomicU32::new(DEFAULT_CTE_MAX_RECURSION_DEPTH),
             local_infile: AtomicBool::new(config.local_infile),
             max_allowed_packet: AtomicUsize::new(config.max_packet_bytes),
+            max_prepared_stmt_count: AtomicUsize::new(DEFAULT_MAX_PREPARED_STMTS),
             read_only: AtomicBool::new(config.replica_of.is_some()),
             super_read_only: AtomicBool::new(config.replica_of.is_some()),
             standby_locked: AtomicBool::new(config.replica_of.is_some()),
@@ -345,9 +358,15 @@ impl RuntimeConfig {
             cte_max_recursion_depth: self.inner.cte_max_recursion_depth.load(Ordering::Acquire),
             local_infile: self.inner.local_infile.load(Ordering::Acquire),
             max_allowed_packet: self.inner.max_allowed_packet.load(Ordering::Acquire),
+            max_prepared_stmt_count: self.max_prepared_stmt_count(),
             read_only: self.inner.read_only.load(Ordering::Acquire),
             super_read_only: self.inner.super_read_only.load(Ordering::Acquire),
         }
+    }
+
+    #[inline]
+    pub fn max_prepared_stmt_count(&self) -> usize {
+        self.inner.max_prepared_stmt_count.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -498,6 +517,11 @@ impl RuntimeConfig {
             }
             DynamicGlobalValue::MaxAllowedPacket(n) => {
                 self.inner.max_allowed_packet.store(n, Ordering::Release);
+            }
+            DynamicGlobalValue::MaxPreparedStmtCount(n) => {
+                self.inner
+                    .max_prepared_stmt_count
+                    .store(n, Ordering::Release);
             }
             DynamicGlobalValue::ReadOnly(b) => {
                 self.inner.read_only.store(b, Ordering::Release);

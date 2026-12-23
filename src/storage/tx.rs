@@ -25,7 +25,16 @@ use crate::storage::wal::{
 };
 
 /// Default per-transaction dirty page limit (`1024 * 8 KiB = 8 MiB`).
-pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = 1024;
+pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = DEFAULT_MAX_TRANSACTION_BYTES / PAGE_SIZE;
+
+/// How much one transaction may change (`1 GiB`, `--max-transaction-bytes`): this much in pages,
+/// and half of it in buffered rows. All of it is held in memory until the commit, several times
+/// over while the commit is written.
+pub const DEFAULT_MAX_TRANSACTION_BYTES: usize = 1 << 30;
+
+/// The largest value `--max-transaction-bytes` takes. A replica and a point-in-time restore read
+/// a whole transaction into memory, and their own limits are above this one.
+pub const MAX_TRANSACTION_BYTES: u64 = 4 << 30;
 
 /// Default WAL byte threshold triggering automatic checkpoint + WAL recycle (`64 MiB`).
 pub const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -902,8 +911,9 @@ pub struct RetainedWalSegment {
     pub bytes: Vec<u8>,
 }
 
-/// Maximum archived WAL segment size loaded into memory for replica catch-up (512 MiB).
-pub const MAX_ARCHIVED_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum archived WAL segment size loaded into memory for replica catch-up (16 GiB). One segment
+/// holds whole transactions, so it must be above [`MAX_TRANSACTION_BYTES`].
+pub const MAX_ARCHIVED_WAL_SEGMENT_BYTES: u64 = 16 << 30;
 
 /// Token returned by [`WalCoordinator::append_checkpoint_frame_and_sync`] so callers can persist
 /// `Superblock.checkpoint_lsn = cp_frame_lsn` onto Page 0 before recycling `rustsql.wal`.
@@ -2253,7 +2263,13 @@ impl WalCoordinator {
         st.next_lsn = commit_lsn + 1;
         let wal_gen = st.wal_generation;
 
-        let approx_bytes = page_frame_count * 256 + 64;
+        // Growing by doubling would need three times the size for a moment, too much for a large
+        // commit.
+        let approx_bytes = if page_frame_count > 64 {
+            page_frame_count * (PAGE_SIZE + 64)
+        } else {
+            page_frame_count * 256 + 64
+        };
         let mut wal_bytes = Vec::with_capacity(approx_bytes);
         let mut cur_lsn = first_lsn;
         let mut fpi_frames = 0u64;

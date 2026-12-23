@@ -2,11 +2,12 @@
 //! `COM_STMT_EXECUTE`, `COM_STMT_CLOSE`, `COM_STMT_RESET`), per-connection `PreparedStmtStore`,
 //! binary NULL bitmap & row codecs, and `rustls 0.23.45` (`ring` backend) TLS server config loader.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls_pemfile::Item;
@@ -14,12 +15,13 @@ use rustls_pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 
-use crate::error::SqlError;
+use crate::error::{ErrorCategory, SqlError};
 use crate::protocol::{
     CHARSET_BINARY, encode_column_definition_with_charset, encode_eof_packet,
     encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int, write_lenenc_str,
     write_packet,
 };
+use crate::runtime_config::RuntimeConfig;
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, MICROS_PER_DAY, MICROS_PER_SEC, Value, bit_to_be_bytes,
     datetime_to_ymdhms_us, days_to_ymd, format_time_fsp, parse_date_str, parse_datetime_str,
@@ -33,6 +35,7 @@ pub use crate::types::{
 // MySQL binary prepared statement & connection-reset command bytes.
 pub const COM_STMT_PREPARE: u8 = 0x16;
 pub const COM_STMT_EXECUTE: u8 = 0x17;
+pub const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
 pub const COM_STMT_CLOSE: u8 = 0x19;
 pub const COM_STMT_RESET: u8 = 0x1A;
 pub const COM_RESET_CONNECTION: u8 = 0x1F;
@@ -59,8 +62,70 @@ pub const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
 pub const MYSQL_TYPE_BLOB: u8 = 0xFC;
 pub const MYSQL_TYPE_STRING: u8 = 0xFE;
 
-/// Default maximum number of live prepared statements per connection.
-pub const DEFAULT_MAX_PREPARED_STMTS: usize = 256;
+/// Default `max_prepared_stmt_count`: the live prepared statements of a whole server.
+pub const DEFAULT_MAX_PREPARED_STMTS: usize = 16_382;
+/// Largest `max_prepared_stmt_count` that MySQL accepts.
+pub const MAX_PREPARED_STMT_COUNT: usize = 4_194_304;
+/// Most statement text that the prepared statements of one server keep. The count alone would
+/// allow 16,382 statements of `max_allowed_packet` bytes each.
+const MAX_PREPARED_SQL_BYTES: usize = 1024 * 1024 * 1024;
+
+/// What the prepared statements of all connections of a server use.
+#[derive(Debug, Default)]
+pub struct PreparedStmtGauge {
+    count: AtomicUsize,
+    sql_bytes: AtomicUsize,
+}
+
+impl PreparedStmtGauge {
+    /// Live prepared statements (`Prepared_stmt_count`).
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        sql_bytes: usize,
+        max_count: usize,
+    ) -> Result<PreparedStmtSlot, SqlError> {
+        let below = |limit: usize, more: usize| {
+            move |used: usize| used.checked_add(more).filter(|&total| total <= limit)
+        };
+        self.count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, below(max_count, 1))
+            .map_err(|_| SqlError::max_prepared_stmts_exceeded(max_count))?;
+        // Dropping the slot gives both back, so it is made before the second reservation.
+        let mut slot = PreparedStmtSlot {
+            gauge: Arc::clone(self),
+            sql_bytes: 0,
+        };
+        self.sql_bytes
+            .fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                below(MAX_PREPARED_SQL_BYTES, sql_bytes),
+            )
+            .map_err(|_| SqlError::prepared_statements_out_of_memory(MAX_PREPARED_SQL_BYTES))?;
+        slot.sql_bytes = sql_bytes;
+        Ok(slot)
+    }
+}
+
+/// One statement's share of the [`PreparedStmtGauge`].
+#[derive(Debug)]
+struct PreparedStmtSlot {
+    gauge: Arc<PreparedStmtGauge>,
+    sql_bytes: usize,
+}
+
+impl Drop for PreparedStmtSlot {
+    fn drop(&mut self) {
+        self.gauge.count.fetch_sub(1, Ordering::AcqRel);
+        self.gauge
+            .sql_bytes
+            .fetch_sub(self.sql_bytes, Ordering::AcqRel);
+    }
+}
 
 /// One prepared statement registered on a single connection.
 #[derive(Debug, Clone)]
@@ -74,7 +139,26 @@ pub struct PreparedStatement {
     pub num_cols: usize,
     /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
     pub cached_param_types: Option<Vec<(u8, u8)>>,
+    long_data: LongData,
+    _slot: Option<Arc<PreparedStmtSlot>>,
 }
+
+/// Parameter values sent ahead of an execution with `COM_STMT_SEND_LONG_DATA`.
+#[derive(Debug, Clone, Default)]
+struct LongData {
+    params: BTreeMap<u16, Vec<u8>>,
+    /// Reported by every execution until the statement is reset.
+    error: Option<SqlError>,
+}
+
+impl LongData {
+    fn len(&self) -> usize {
+        self.params.values().map(Vec::len).sum()
+    }
+}
+
+/// Most long data one connection may have waiting, over all its statements.
+const MAX_PENDING_LONG_DATA_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Per-connection prepared statement registry with bounded capacity.
 #[derive(Debug)]
@@ -82,6 +166,9 @@ pub struct PreparedStmtStore {
     max_stmts: usize,
     next_id: u32,
     stmts: HashMap<u32, PreparedStatement>,
+    pending_long_data: usize,
+    /// The server's count of statements and where its limit is set.
+    server: Option<(Arc<PreparedStmtGauge>, RuntimeConfig)>,
 }
 
 impl Default for PreparedStmtStore {
@@ -96,7 +183,19 @@ impl PreparedStmtStore {
             max_stmts,
             next_id: 1,
             stmts: HashMap::new(),
+            pending_long_data: 0,
+            server: None,
         }
+    }
+
+    /// Counts the statements against the `max_prepared_stmt_count` of `config` as well.
+    pub(crate) fn counted_in(
+        mut self,
+        gauge: Arc<PreparedStmtGauge>,
+        config: RuntimeConfig,
+    ) -> Self {
+        self.server = Some((gauge, config));
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -126,6 +225,12 @@ impl PreparedStmtStore {
         if self.stmts.len() >= self.max_stmts {
             return Err(SqlError::max_prepared_stmts_exceeded(self.max_stmts));
         }
+        let slot = match &self.server {
+            Some((gauge, config)) => Some(Arc::new(
+                gauge.reserve(sql.len(), config.max_prepared_stmt_count())?,
+            )),
+            None => None,
+        };
         let stmt_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.stmts.insert(
@@ -137,6 +242,8 @@ impl PreparedStmtStore {
                 num_params,
                 num_cols,
                 cached_param_types: None,
+                long_data: LongData::default(),
+                _slot: slot,
             },
         );
         Ok(stmt_id)
@@ -151,7 +258,11 @@ impl PreparedStmtStore {
     }
 
     pub fn remove(&mut self, stmt_id: u32) -> bool {
-        self.stmts.remove(&stmt_id).is_some()
+        let Some(stmt) = self.stmts.remove(&stmt_id) else {
+            return false;
+        };
+        self.pending_long_data -= stmt.long_data.len();
+        true
     }
 
     pub fn reset_stmt(&mut self, stmt_id: u32) -> Result<(), SqlError> {
@@ -160,11 +271,59 @@ impl PreparedStmtStore {
             .get_mut(&stmt_id)
             .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
         stmt.cached_param_types = None;
+        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
         Ok(())
     }
 
     pub fn clear(&mut self) {
         self.stmts.clear();
+        self.pending_long_data = 0;
+    }
+
+    /// Handles a `COM_STMT_SEND_LONG_DATA` body. There is no reply: an unknown statement is
+    /// ignored and any other problem is reported by the next execution.
+    pub fn send_long_data(&mut self, body: &[u8], max_allowed_packet: usize) {
+        let Some((id, rest)) = body.split_first_chunk::<4>() else {
+            return;
+        };
+        let Some((param, data)) = rest.split_first_chunk::<2>() else {
+            return;
+        };
+        let Some(stmt) = self.stmts.get_mut(&u32::from_le_bytes(*id)) else {
+            return;
+        };
+        if stmt.long_data.error.is_some() {
+            return;
+        }
+        let param = u16::from_le_bytes(*param);
+        let error = if usize::from(param) >= stmt.num_params {
+            SqlError::new(
+                ErrorCategory::Protocol,
+                1210,
+                "HY000",
+                "Incorrect arguments to mysql_stmt_precheck",
+                None,
+            )
+        } else {
+            let buffer = stmt.long_data.params.entry(param).or_default();
+            if buffer.len() + data.len() <= max_allowed_packet
+                && self.pending_long_data + data.len() <= MAX_PENDING_LONG_DATA_BYTES
+            {
+                buffer.extend_from_slice(data);
+                self.pending_long_data += data.len();
+                return;
+            }
+            SqlError::new(
+                ErrorCategory::LimitExceeded,
+                1105,
+                "HY000",
+                "Parameter of prepared statement which is set through mysql_send_long_data() is \
+                 longer than 'max_allowed_packet' bytes",
+                None,
+            )
+        };
+        self.pending_long_data -= std::mem::take(&mut stmt.long_data).len();
+        stmt.long_data.error = Some(error);
     }
 }
 
@@ -310,6 +469,15 @@ pub fn decode_stmt_execute_full(
         .get_mut(stmt_id)
         .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
 
+    if let Some(err) = &stmt.long_data.error {
+        return Err(err.clone());
+    }
+    let mut long_data = std::mem::take(&mut stmt.long_data.params);
+    store.pending_long_data -= long_data.values().map(Vec::len).sum::<usize>();
+    let stmt = store
+        .get_mut(stmt_id)
+        .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
+
     let sql = stmt.sql.clone();
     let prepare_db = stmt.prepare_db.clone();
     let num_params = stmt.num_params;
@@ -379,13 +547,6 @@ pub fn decode_stmt_execute_full(
     let mut params = Vec::with_capacity(num_params);
     let mut string_wire_raw = Vec::with_capacity(num_params);
     for (idx, &(field_type, unsigned_flag)) in param_types.iter().enumerate() {
-        let is_null = (null_bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
-        if is_null || field_type == MYSQL_TYPE_NULL {
-            params.push(Value::Null);
-            string_wire_raw.push(false);
-            continue;
-        }
-        let is_unsigned = (unsigned_flag & 0x80) != 0;
         let is_string_wire = matches!(
             field_type,
             MYSQL_TYPE_VAR_STRING
@@ -394,6 +555,20 @@ pub fn decode_stmt_execute_full(
                 | MYSQL_TYPE_ENUM
                 | MYSQL_TYPE_SET
         );
+        // Data sent ahead takes the place of the value, which is then not in this packet.
+        if let Some(data) = u16::try_from(idx).ok().and_then(|i| long_data.remove(&i)) {
+            let val = long_data_value(data, field_type)?;
+            string_wire_raw.push(is_string_wire && matches!(val, Value::Bytes(_)));
+            params.push(val);
+            continue;
+        }
+        let is_null = (null_bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
+        if is_null || field_type == MYSQL_TYPE_NULL {
+            params.push(Value::Null);
+            string_wire_raw.push(false);
+            continue;
+        }
+        let is_unsigned = (unsigned_flag & 0x80) != 0;
         let val = decode_binary_param(body, &mut pos, field_type, is_unsigned)?;
         let from_string_wire_non_utf8 = is_string_wire && matches!(val, Value::Bytes(_));
         params.push(val);
@@ -406,6 +581,37 @@ pub fn decode_stmt_execute_full(
         params,
         string_wire_raw,
     })
+}
+
+/// The value of a parameter that arrived with `COM_STMT_SEND_LONG_DATA`.
+fn long_data_value(data: Vec<u8>, field_type: u8) -> Result<Value, SqlError> {
+    match field_type {
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB => {
+            Ok(Value::Bytes(data.into_boxed_slice()))
+        }
+        MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_VARCHAR
+        | MYSQL_TYPE_ENUM
+        | MYSQL_TYPE_SET => Ok(match String::from_utf8(data) {
+            Ok(s) => Value::Text(s),
+            Err(e) => Value::Bytes(e.into_bytes().into_boxed_slice()),
+        }),
+        MYSQL_TYPE_JSON => {
+            let s = std::str::from_utf8(&data).map_err(|_| {
+                SqlError::invalid_json_text("Invalid UTF-8 in JSON parameter", None)
+            })?;
+            let canonical = crate::json::parse_and_canonicalize(s, None)?;
+            Ok(Value::Json(canonical.into_boxed_str()))
+        }
+        _ => Err(SqlError::new(
+            ErrorCategory::Protocol,
+            1835,
+            "HY000",
+            "Malformed communication packet.",
+            None,
+        )),
+    }
 }
 
 fn decode_binary_param(

@@ -520,7 +520,10 @@ fn string_results_past_max_allowed_packet_are_null_with_a_warning() {
 
 #[test]
 fn growing_strings_stop_at_max_allowed_packet() {
-    let mut s = Session::new();
+    let mut s = Session::with_config(SessionConfig {
+        max_packet_bytes: 1 << 20,
+        ..SessionConfig::default()
+    });
     for sql in [
         "SELECT CONCAT(REPEAT('a', 600000), REPEAT('a', 600000))",
         "SELECT CONCAT_WS(',', REPEAT('a', 600000), REPEAT('a', 600000))",

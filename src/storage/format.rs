@@ -41,8 +41,12 @@ pub const MAX_INLINE_VALUE_BYTES: usize = 2000;
 /// Prefix bytes stored inline inside the leaf cell when a value overflows.
 pub const OVERFLOW_INLINE_PREFIX: usize = 128;
 
-/// Upper bound on a single encoded value read from disk (prevents OOM on corrupt lengths).
-pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on a single encoded value (a row) read from disk; prevents OOM on corrupt lengths.
+/// Above the largest `max_allowed_packet`, which is what bounds the values a client can send.
+pub const MAX_VALUE_BYTES: usize = 1 << 30;
+
+/// The longest `BINARY(N)` that `CAST` builds.
+pub const MAX_CAST_BINARY_BYTES: usize = 16 * 1024 * 1024;
 
 const ROW_FORMAT_VERSION: u8 = 1;
 const VALUE_TAG_NULL: u8 = 0;
@@ -150,10 +154,6 @@ pub enum StorageError {
     },
     WalHalted(String),
     DiskFull(String),
-    UndoBudgetExceeded {
-        retained_bytes: usize,
-        max_bytes: usize,
-    },
 }
 
 impl fmt::Display for StorageError {
@@ -219,7 +219,7 @@ impl fmt::Display for StorageError {
                 max_pages,
             } => write!(
                 f,
-                "transaction dirty page count {dirty_pages} exceeds maximum limit of {max_pages} pages"
+                "transaction is too large: it needs {dirty_pages} pages of memory and may have {max_pages}; commit in smaller batches or raise --max-transaction-bytes"
             ),
             Self::WalHalted(reason) => {
                 write!(
@@ -228,13 +228,6 @@ impl fmt::Display for StorageError {
                 )
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
-            Self::UndoBudgetExceeded {
-                retained_bytes,
-                max_bytes,
-            } => write!(
-                f,
-                "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes)"
-            ),
         }
     }
 }
@@ -260,10 +253,6 @@ impl From<StorageError> for SqlError {
             StorageError::TransactionTooLarge { .. } => {
                 SqlError::new(ErrorCategory::Storage, 1197, "HY000", err.to_string(), None)
             }
-            StorageError::UndoBudgetExceeded {
-                retained_bytes,
-                max_bytes,
-            } => SqlError::undo_budget_exceeded(retained_bytes, max_bytes),
             other => SqlError::storage(other.to_string()),
         }
     }

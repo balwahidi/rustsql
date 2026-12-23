@@ -19,8 +19,8 @@ use crate::hash_join::{HashJoinKey, HashJoinKeyPart};
 use crate::storage::format::MAX_VALUE_BYTES;
 use crate::types::{DecimalVal, MAX_DECIMAL_VALUE_SCALE, Value, normalize_f32, normalize_f64};
 
-/// Default per-query spill byte cap (`256 MiB`).
-pub const DEFAULT_MAX_SPILL_BYTES: u64 = 256 * 1024 * 1024;
+/// Default per-query spill byte cap (`4 GiB`). It bounds temporary files; MySQL has only the disk.
+pub const DEFAULT_MAX_SPILL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Default `sort_buffer_size` (`256 KiB`).
 pub const DEFAULT_SORT_BUFFER_SIZE: usize = 262_144;

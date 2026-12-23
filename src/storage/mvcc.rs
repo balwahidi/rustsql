@@ -1,16 +1,21 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use crate::catalog::TableSchema;
 use crate::error::SqlError;
-use crate::storage::format::StorageError;
+use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix};
 use crate::storage::lock_mgr::{LockKey, RowLockManager};
+use crate::storage::{TableLayoutMode, build_secondary_index_key};
 use crate::types::Value;
 
-/// Default upper bound on retained in-memory MVCC undo history (`64 MiB`).
-pub const DEFAULT_MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+/// Default upper bound on retained in-memory MVCC undo history (`512 MiB`, `--max-undo-bytes`).
+pub const DEFAULT_MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
 
-/// Default upper bound on a single transaction's logical write buffer (`8 MiB`).
-pub const DEFAULT_MAX_WRITE_BUF_BYTES: usize = 8 * 1024 * 1024;
+/// Default upper bound on a single transaction's logical write buffer (`512 MiB`).
+pub const DEFAULT_MAX_WRITE_BUF_BYTES: usize =
+    crate::storage::tx::DEFAULT_MAX_TRANSACTION_BYTES / 2;
 
 /// Supported MySQL transaction isolation levels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +101,14 @@ pub struct MvccMetrics {
     pub staged_commits: usize,
 }
 
+/// The open snapshots that share one sequence number.
+#[derive(Debug, Default)]
+struct OpenSnapshot {
+    readers: usize,
+    /// Set when their versions were given up to make room.
+    expired: Arc<AtomicBool>,
+}
+
 #[derive(Debug)]
 struct MvccState {
     /// Highest durably WAL-synced (or immediately committed in-memory) sequence visible to new snapshots.
@@ -110,13 +123,15 @@ struct MvccState {
     /// Highest *published* (`<= visible_seq`) commit sequence that modified each table.
     /// Enables O(1) zero-overhead fast path when `snap_seq >= table_published_seq[table_id]`.
     table_published_seq: HashMap<u32, u64>,
-    /// Ref-counted active snapshot sequences (`snap_seq -> active_reader_count`) for O(1) oldest watermark.
-    active_snapshots: BTreeMap<u64, usize>,
+    /// Ref-counted active snapshot sequences (`snap_seq -> readers`) for O(1) oldest watermark.
+    active_snapshots: BTreeMap<u64, OpenSnapshot>,
     /// FIFO queue of staged-but-not-yet-WAL-synced commits for atomic `Publish` / `AbortDiskFull` transitions.
     staged_undo_queue: VecDeque<StagedCommitRecord>,
     retained_undo_entries: usize,
     retained_undo_bytes: usize,
     max_undo_bytes: usize,
+    /// `retained_undo_bytes` as the last [`compact_history`] left it.
+    compacted_bytes: usize,
 }
 
 impl MvccState {
@@ -132,6 +147,7 @@ impl MvccState {
             retained_undo_entries: 0,
             retained_undo_bytes: 0,
             max_undo_bytes: max_undo_bytes.max(1024),
+            compacted_bytes: 0,
         }
     }
 
@@ -142,6 +158,42 @@ impl MvccState {
             .copied()
             .unwrap_or(self.visible_seq)
             .min(self.visible_seq)
+    }
+
+    /// Records the row of `before` as commit `commit_seq` found it, and returns its key.
+    fn retain_version(
+        &mut self,
+        before: BeforeImage,
+        commit_seq: u64,
+        wal_commit_lsn: u64,
+    ) -> VersionKey {
+        let approx_bytes = estimate_undo_entry_bytes(before.key.len(), &before.prev_row);
+        let vk = VersionKey {
+            table_id: before.table_id,
+            key: before.key,
+        };
+        self.table_keys
+            .entry(vk.table_id)
+            .or_default()
+            .insert(vk.key.clone());
+        let chain = self
+            .chains
+            .entry(vk.clone())
+            .or_insert_with(|| RowVersionChain {
+                latest_commit_seq: 0,
+                undo: VecDeque::new(),
+            });
+        chain.undo.push_back(UndoEntry {
+            prev_commit_seq: chain.latest_commit_seq,
+            prev_row: before.prev_row,
+            replaced_at_seq: commit_seq,
+            wal_commit_lsn,
+            approx_bytes,
+        });
+        chain.latest_commit_seq = commit_seq;
+        self.retained_undo_entries += 1;
+        self.retained_undo_bytes += approx_bytes;
+        vk
     }
 }
 
@@ -207,7 +259,7 @@ impl MvccVersionStore {
     /// Returns live MVCC snapshot and undo-reclamation metrics.
     pub fn metrics(&self) -> MvccMetrics {
         let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let active_snapshots: usize = st.active_snapshots.values().sum();
+        let active_snapshots: usize = st.active_snapshots.values().map(|s| s.readers).sum();
         MvccMetrics {
             visible_seq: st.visible_seq,
             next_commit_seq: st.next_commit_seq,
@@ -220,45 +272,77 @@ impl MvccVersionStore {
         }
     }
 
-    /// Fails closed (`1197 / HY000`) if pushing `incoming_bytes` would breach `max_undo_bytes`.
-    pub fn check_undo_budget(&self, incoming_bytes: usize) -> Result<(), StorageError> {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let projected = st.retained_undo_bytes.saturating_add(incoming_bytes);
-        if projected > st.max_undo_bytes {
-            return Err(StorageError::UndoBudgetExceeded {
-                retained_bytes: projected,
-                max_bytes: st.max_undo_bytes,
-            });
+    /// Changes the bound on retained history (`--max-undo-bytes`).
+    pub fn set_max_undo_bytes(&self, max_undo_bytes: usize) {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .max_undo_bytes = max_undo_bytes.max(1024);
+    }
+
+    /// Makes room for the history of a commit about to be recorded. Versions that no snapshot
+    /// can see are dropped first. When that is not enough the oldest snapshots are given up, so
+    /// that it is a reader that fails and never a writer.
+    pub fn make_undo_room(&self, before_images: &[BeforeImage]) {
+        let incoming: usize = before_images
+            .iter()
+            .map(|b| estimate_undo_entry_bytes(b.key.len(), &b.prev_row))
+            .fold(0, usize::saturating_add);
+        {
+            let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if st.retained_undo_bytes.saturating_add(incoming) <= st.max_undo_bytes / 4 {
+                return;
+            }
         }
-        Ok(())
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let max = st.max_undo_bytes;
+        // Looking for versions in between visits all of history, so it waits for some growth.
+        let last = st.compacted_bytes.min(st.retained_undo_bytes);
+        if st.retained_undo_bytes.saturating_add(incoming) > (max / 4).max(last + max / 16) {
+            compact_history(&mut st);
+            st.compacted_bytes = st.retained_undo_bytes;
+        }
+        while st.retained_undo_bytes.saturating_add(incoming) > max {
+            let Some((_, oldest)) = st.active_snapshots.pop_first() else {
+                break;
+            };
+            oldest.expired.store(true, Ordering::Release);
+            purge_locked(&mut st, None);
+        }
     }
 
     /// Registers a new consistent `ReadView` pinned at the current `visible_seq`.
     /// Dropping the returned `ReadViewGuard` automatically unregisters the snapshot and triggers
     /// reclamation of any now-unreferenced undo entries.
     pub fn register_snapshot(self: &Arc<Self>) -> ReadViewGuard {
-        let snap_seq = {
+        let (snap_seq, expired) = {
             let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
             let seq = st.visible_seq;
-            *st.active_snapshots.entry(seq).or_insert(0) += 1;
-            seq
+            let open = st.active_snapshots.entry(seq).or_default();
+            open.readers += 1;
+            (seq, Arc::clone(&open.expired))
         };
         ReadViewGuard {
             snap_seq,
+            expired,
             mvcc: Arc::clone(self),
         }
     }
 
-    fn unregister_snapshot(&self, snap_seq: u64) {
+    fn unregister_snapshot(&self, snap_seq: u64, expired: &AtomicBool) {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if expired.load(Ordering::Acquire) {
+            // Already gone; a newer snapshot may be registered under the same number.
+            return;
+        }
         let was_oldest = st
             .active_snapshots
             .keys()
             .next()
             .is_some_and(|&oldest| oldest == snap_seq);
-        if let Some(cnt) = st.active_snapshots.get_mut(&snap_seq) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
+        if let Some(open) = st.active_snapshots.get_mut(&snap_seq) {
+            open.readers = open.readers.saturating_sub(1);
+            if open.readers == 0 {
                 st.active_snapshots.remove(&snap_seq);
             }
         }
@@ -281,34 +365,7 @@ impl MvccVersionStore {
 
         for bi in before_images {
             touched_set.insert(bi.table_id);
-            let approx_bytes = estimate_undo_entry_bytes(bi.key.len(), &bi.prev_row);
-            let vk = VersionKey {
-                table_id: bi.table_id,
-                key: bi.key,
-            };
-            st.table_keys
-                .entry(vk.table_id)
-                .or_default()
-                .insert(vk.key.clone());
-            let chain = st
-                .chains
-                .entry(vk.clone())
-                .or_insert_with(|| RowVersionChain {
-                    latest_commit_seq: 0,
-                    undo: VecDeque::new(),
-                });
-            let prev_commit_seq = chain.latest_commit_seq;
-            chain.undo.push_back(UndoEntry {
-                prev_commit_seq,
-                prev_row: bi.prev_row,
-                replaced_at_seq: commit_seq,
-                wal_commit_lsn,
-                approx_bytes,
-            });
-            chain.latest_commit_seq = commit_seq;
-            st.retained_undo_entries += 1;
-            st.retained_undo_bytes += approx_bytes;
-            keys.push(vk);
+            keys.push(st.retain_version(bi, commit_seq, wal_commit_lsn));
         }
 
         let touched_tables: Vec<u32> = touched_set.into_iter().collect();
@@ -426,30 +483,7 @@ impl MvccVersionStore {
             *entry = (*entry).max(commit_seq);
 
             if need_undo {
-                let approx_bytes = estimate_undo_entry_bytes(bi.key.len(), &bi.prev_row);
-                let vk = VersionKey {
-                    table_id: bi.table_id,
-                    key: bi.key,
-                };
-                st.table_keys
-                    .entry(vk.table_id)
-                    .or_default()
-                    .insert(vk.key.clone());
-                let chain = st.chains.entry(vk).or_insert_with(|| RowVersionChain {
-                    latest_commit_seq: 0,
-                    undo: VecDeque::new(),
-                });
-                let prev_commit_seq = chain.latest_commit_seq;
-                chain.undo.push_back(UndoEntry {
-                    prev_commit_seq,
-                    prev_row: bi.prev_row,
-                    replaced_at_seq: commit_seq,
-                    wal_commit_lsn: 0,
-                    approx_bytes,
-                });
-                chain.latest_commit_seq = commit_seq;
-                st.retained_undo_entries += 1;
-                st.retained_undo_bytes += approx_bytes;
+                st.retain_version(bi, commit_seq, 0);
             }
         }
 
@@ -601,10 +635,36 @@ fn purge_locked(st: &mut MvccState, budget: Option<usize>) {
     }
 }
 
+/// Drops the versions that no open snapshot can see, also those newer than the oldest snapshot.
+fn compact_history(st: &mut MvccState) {
+    let visible_seq = st.visible_seq;
+    let snapshots = &st.active_snapshots;
+    let (mut entries, mut bytes) = (0, 0);
+    for chain in st.chains.values_mut() {
+        chain.undo.retain(|e| {
+            // A version that is not published yet may still be seen by a snapshot to come.
+            let needed = e.replaced_at_seq > visible_seq
+                || snapshots
+                    .range(e.prev_commit_seq..e.replaced_at_seq)
+                    .next()
+                    .is_some();
+            if !needed {
+                entries += 1;
+                bytes += e.approx_bytes;
+            }
+            needed
+        });
+    }
+    st.retained_undo_entries = st.retained_undo_entries.saturating_sub(entries);
+    st.retained_undo_bytes = st.retained_undo_bytes.saturating_sub(bytes);
+    purge_locked(st, None);
+}
+
 /// Owned RAII snapshot handle registered in `MvccVersionStore::active_snapshots`.
 #[derive(Debug)]
 pub struct ReadViewGuard {
     snap_seq: u64,
+    expired: Arc<AtomicBool>,
     mvcc: Arc<MvccVersionStore>,
 }
 
@@ -612,11 +672,21 @@ impl ReadViewGuard {
     pub fn snap_seq(&self) -> u64 {
         self.snap_seq
     }
+
+    /// True once the history this snapshot needs was given up to make room.
+    pub fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::Acquire)
+    }
+
+    /// The flag behind [`Self::is_expired`], for a reader that does not hold the guard.
+    pub fn expiry_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.expired)
+    }
 }
 
 impl Drop for ReadViewGuard {
     fn drop(&mut self) {
-        self.mvcc.unregister_snapshot(self.snap_seq);
+        self.mvcc.unregister_snapshot(self.snap_seq, &self.expired);
     }
 }
 
@@ -649,19 +719,95 @@ impl RowMutation {
 
 #[derive(Debug)]
 struct LogicalStatementSavepoint {
-    prev_mutations: Vec<(u32, Vec<u8>, Option<RowMutation>)>,
+    journal_len: usize,
     prev_approx_bytes: usize,
     prev_next_heap_seq: u64,
     /// Row/unique locks newly acquired ONLY during this statement (released if statement errors!).
     stmt_acquired_locks: Vec<LockKey>,
 }
 
-/// Reusable snapshot of `TxWriteBuffer` captured for SQL `SAVEPOINT`.
+/// Mark in the journal of a `TxWriteBuffer`, taken for SQL `SAVEPOINT`.
 #[derive(Debug, Clone)]
 pub struct WriteBufferSavepoint {
-    tables: BTreeMap<u32, BTreeMap<Vec<u8>, RowMutation>>,
+    journal_len: usize,
     next_heap_seq: u64,
     approx_bytes: usize,
+    /// While this is held the buffer keeps what it takes to come back here.
+    _keeps_journal: Arc<()>,
+}
+
+/// What a buffered row was before a change.
+#[derive(Debug)]
+struct JournalEntry {
+    table_id: u32,
+    key: Vec<u8>,
+    prev: Option<RowMutation>,
+}
+
+impl JournalEntry {
+    fn approx_bytes(&self) -> usize {
+        self.prev
+            .as_ref()
+            .map_or(32 + self.key.len(), |m| m.approx_bytes(self.key.len()))
+    }
+}
+
+/// A key range as the index scans take it.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyBounds<'a> {
+    pub start: Option<&'a [u8]>,
+    pub start_inc: bool,
+    pub end: Option<&'a [u8]>,
+    pub end_inc: bool,
+}
+
+impl KeyBounds<'_> {
+    fn contains(&self, key: &[u8]) -> bool {
+        self.start
+            .is_none_or(|s| key > s || (self.start_inc && key == s))
+            && !self.is_past(key)
+    }
+
+    fn is_past(&self, key: &[u8]) -> bool {
+        self.end
+            .is_some_and(|e| key > e || (!self.end_inc && key == e))
+    }
+}
+
+/// `(table_id, index position, whether its keys carry the row's place)`.
+type IndexId = (u32, usize, bool);
+
+/// Buffered rows looked through one by one before an index is kept for them.
+const SCANNED_BUFFER_ROWS: usize = 64;
+
+/// The buffered rows of one table in the order of one of its indexes, kept in step with the
+/// writes. Without it a transaction slows down with every row it has written.
+#[derive(Debug)]
+struct BufferedIndex {
+    schema: Arc<TableSchema>,
+    /// `None` for an index of the indexed columns alone, without the row's place behind them.
+    layout_mode: Option<TableLayoutMode>,
+    /// `(index key, row key)`.
+    keys: BTreeSet<(Vec<u8>, Vec<u8>)>,
+}
+
+fn buffered_index_key(
+    schema: &TableSchema,
+    layout_mode: Option<TableLayoutMode>,
+    idx_pos: usize,
+    row_key: &[u8],
+    row: &[Value],
+) -> Result<Vec<u8>, StorageError> {
+    let columns = &schema.indexes[idx_pos].columns;
+    let Some(layout_mode) = layout_mode else {
+        return encode_index_prefix(row, &schema.columns, columns).map(|(prefix, _)| prefix);
+    };
+    // Rows that have no row id yet all sort as row 0.
+    let row_id = (layout_mode == TableLayoutMode::RowId).then(|| match row_key.len() {
+        8 => decode_u64_key(row_key).unwrap_or(0),
+        _ => 0,
+    });
+    build_secondary_index_key(layout_mode, schema, columns, row, row_id).map(|(key, _, _)| key)
 }
 
 /// Private per-transaction logical row overlay enabling concurrent multi-statement transactions
@@ -673,6 +819,13 @@ pub struct TxWriteBuffer {
     pub approx_bytes: usize,
     pub max_bytes: usize,
     savepoint: Option<LogicalStatementSavepoint>,
+    /// Changes to undo, for the open statement and for SQL savepoints.
+    journal: Vec<JournalEntry>,
+    journal_bytes: usize,
+    /// Cloned into every live [`WriteBufferSavepoint`].
+    journal_users: Arc<()>,
+    /// Built when first asked for.
+    indexes: Mutex<HashMap<IndexId, BufferedIndex>>,
 }
 
 impl Default for TxWriteBuffer {
@@ -689,6 +842,10 @@ impl TxWriteBuffer {
             approx_bytes: 0,
             max_bytes: max_bytes.max(1024),
             savepoint: None,
+            journal: Vec::new(),
+            journal_bytes: 0,
+            journal_users: Arc::new(()),
+            indexes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -699,18 +856,170 @@ impl TxWriteBuffer {
     /// Captures a reusable snapshot of all buffered writes for SQL `SAVEPOINT`.
     pub fn capture_savepoint(&self) -> WriteBufferSavepoint {
         WriteBufferSavepoint {
-            tables: self.tables.clone(),
+            journal_len: self.journal.len(),
             next_heap_seq: self.next_heap_seq,
             approx_bytes: self.approx_bytes,
+            _keeps_journal: Arc::clone(&self.journal_users),
         }
     }
 
     /// Restores buffered writes to a previously captured SQL `SAVEPOINT`.
     pub fn restore_savepoint(&mut self, sp: &WriteBufferSavepoint) {
-        self.tables = sp.tables.clone();
+        self.undo_to(sp.journal_len);
         self.next_heap_seq = sp.next_heap_seq;
         self.approx_bytes = sp.approx_bytes;
         self.savepoint = None;
+    }
+
+    fn has_savepoints(&self) -> bool {
+        Arc::strong_count(&self.journal_users) > 1
+    }
+
+    /// Takes back every change after the first `journal_len`, newest first.
+    fn undo_to(&mut self, journal_len: usize) {
+        while self.journal.len() > journal_len {
+            let Some(entry) = self.journal.pop() else {
+                break;
+            };
+            self.journal_bytes = self.journal_bytes.saturating_sub(entry.approx_bytes());
+            self.put(entry.table_id, entry.key, entry.prev);
+        }
+    }
+
+    fn forget_journal_if_unused(&mut self) {
+        if !self.has_savepoints() {
+            self.journal = Vec::new();
+            self.journal_bytes = 0;
+        }
+    }
+
+    /// Sets or removes a buffered row, keeping the indexes in step. Returns what was there.
+    fn put(
+        &mut self,
+        table_id: u32,
+        key: Vec<u8>,
+        new: Option<RowMutation>,
+    ) -> Option<RowMutation> {
+        let indexes = self
+            .indexes
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let indexed = indexes.keys().any(|&(t, ..)| t == table_id);
+        let index_key = indexed.then(|| key.clone());
+        let prev = match new {
+            Some(m) => self.tables.entry(table_id).or_default().insert(key, m),
+            None => {
+                let table = self.tables.get_mut(&table_id);
+                let removed = table.and_then(|t| t.remove(&key));
+                if self.tables.get(&table_id).is_some_and(BTreeMap::is_empty) {
+                    self.tables.remove(&table_id);
+                }
+                removed
+            }
+        };
+        if let Some(key) = index_key {
+            let new = self.tables.get(&table_id).and_then(|t| t.get(&key));
+            // An index that cannot follow is dropped, and rebuilt when next needed.
+            indexes.retain(|&(t, idx_pos, _), index| {
+                if t != table_id {
+                    return true;
+                }
+                let key_of = |row: &[Value]| {
+                    buffered_index_key(&index.schema, index.layout_mode, idx_pos, &key, row)
+                };
+                if let Some(RowMutation::Upsert { row, .. }) = &prev {
+                    let Ok(old) = key_of(row) else { return false };
+                    index.keys.remove(&(old, key.clone()));
+                }
+                if let Some(RowMutation::Upsert { row, .. }) = new {
+                    let Ok(added) = key_of(row) else { return false };
+                    index.keys.insert((added, key.clone()));
+                }
+                true
+            });
+        }
+        prev
+    }
+
+    /// Keys of the buffered rows whose indexed columns encode to exactly `prefix`.
+    pub fn keys_with_prefix(
+        &self,
+        table_id: u32,
+        idx_pos: usize,
+        schema: &TableSchema,
+        prefix: &[u8],
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let exactly = KeyBounds {
+            start: Some(prefix),
+            start_inc: true,
+            end: Some(prefix),
+            end_inc: true,
+        };
+        self.keys_in_bounds(table_id, Some(idx_pos), schema, None, exactly)
+    }
+
+    /// Keys of the buffered rows of a table that fall in `bounds`: of index `idx_pos`, or of the
+    /// primary key when there is none. Deleted rows are not listed.
+    pub fn keys_in_bounds(
+        &self,
+        table_id: u32,
+        idx_pos: Option<usize>,
+        schema: &TableSchema,
+        layout_mode: Option<TableLayoutMode>,
+        bounds: KeyBounds<'_>,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let Some(rows) = self.tables.get(&table_id) else {
+            return Ok(Vec::new());
+        };
+        let Some(idx_pos) = idx_pos else {
+            let from = bounds.start.map_or(Bound::Unbounded, Bound::Included);
+            return Ok(rows
+                .range::<[u8], _>((from, Bound::Unbounded))
+                .take_while(|(key, _)| !bounds.is_past(key))
+                .filter(|(key, m)| bounds.contains(key) && matches!(m, RowMutation::Upsert { .. }))
+                .map(|(key, _)| key.clone())
+                .collect());
+        };
+        let upserts = || {
+            rows.iter().filter_map(|(key, m)| match m {
+                RowMutation::Upsert { row, .. } => Some((key, row)),
+                RowMutation::Delete => None,
+            })
+        };
+        let key_of =
+            |key: &[u8], row: &[Value]| buffered_index_key(schema, layout_mode, idx_pos, key, row);
+        if rows.len() <= SCANNED_BUFFER_ROWS {
+            let mut found = Vec::new();
+            for (key, row) in upserts() {
+                if bounds.contains(&key_of(key, row)?) {
+                    found.push(key.clone());
+                }
+            }
+            return Ok(found);
+        }
+        let mut indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = match indexes.entry((table_id, idx_pos, layout_mode.is_some())) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut keys = BTreeSet::new();
+                for (key, row) in upserts() {
+                    keys.insert((key_of(key, row)?, key.clone()));
+                }
+                entry.insert(BufferedIndex {
+                    schema: Arc::new(schema.clone()),
+                    layout_mode,
+                    keys,
+                })
+            }
+        };
+        let from = (bounds.start.unwrap_or_default().to_vec(), Vec::new());
+        Ok(index
+            .keys
+            .range(from..)
+            .take_while(|(index_key, _)| !bounds.is_past(index_key))
+            .filter(|(index_key, _)| bounds.contains(index_key))
+            .map(|(_, key)| key.clone())
+            .collect())
     }
 
     pub fn has_table_writes(&self, table_id: u32) -> bool {
@@ -732,7 +1041,7 @@ impl TxWriteBuffer {
     /// Starts an O(touched-rows) statement savepoint for atomic statement-level rollback.
     pub fn begin_statement(&mut self) {
         self.savepoint = Some(LogicalStatementSavepoint {
-            prev_mutations: Vec::new(),
+            journal_len: self.journal.len(),
             prev_approx_bytes: self.approx_bytes,
             prev_next_heap_seq: self.next_heap_seq,
             stmt_acquired_locks: Vec::new(),
@@ -758,6 +1067,7 @@ impl TxWriteBuffer {
     /// Finalizes the active statement savepoint (locks remain held until tx COMMIT/ROLLBACK).
     pub fn commit_statement(&mut self) {
         self.savepoint = None;
+        self.forget_journal_if_unused();
     }
 
     /// Rolls back ONLY the changes and newly-acquired locks of the failing statement, keeping all
@@ -766,28 +1076,12 @@ impl TxWriteBuffer {
         let Some(sp) = self.savepoint.take() else {
             return;
         };
-        for (table_id, key, prev) in sp.prev_mutations.into_iter().rev() {
-            match prev {
-                Some(old_mut) => {
-                    self.tables
-                        .entry(table_id)
-                        .or_default()
-                        .insert(key, old_mut);
-                }
-                None => {
-                    if let Some(tbl) = self.tables.get_mut(&table_id) {
-                        tbl.remove(&key);
-                        if tbl.is_empty() {
-                            self.tables.remove(&table_id);
-                        }
-                    }
-                }
-            }
-        }
+        self.undo_to(sp.journal_len);
+        self.forget_journal_if_unused();
         self.approx_bytes = sp.prev_approx_bytes;
         self.next_heap_seq = sp.prev_next_heap_seq;
-        for lk in sp.stmt_acquired_locks {
-            lock_mgr.release_key(tx_id, &lk);
+        for lk in sp.stmt_acquired_locks.iter().rev() {
+            lock_mgr.release_key(tx_id, lk);
         }
     }
 
@@ -855,30 +1149,30 @@ impl TxWriteBuffer {
             .approx_bytes
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
-        if projected > self.max_bytes {
+        // What SQL savepoints keep alive counts too.
+        let kept = if self.has_savepoints() {
+            self.journal_bytes
+        } else {
+            0
+        };
+        if projected.saturating_add(kept) > self.max_bytes {
             return Err(SqlError::from(StorageError::TransactionTooLarge {
                 dirty_pages: projected.div_ceil(8192),
                 max_pages: self.max_bytes.div_ceil(8192),
             }));
         }
 
-        let prev = match new_val {
-            Some(m) => self
-                .tables
-                .entry(table_id)
-                .or_default()
-                .insert(key.clone(), m),
-            None => {
-                let removed = self.tables.get_mut(&table_id).and_then(|t| t.remove(&key));
-                if self.tables.get(&table_id).is_some_and(BTreeMap::is_empty) {
-                    self.tables.remove(&table_id);
-                }
-                removed
-            }
-        };
-
-        if let Some(sp) = &mut self.savepoint {
-            sp.prev_mutations.push((table_id, key, prev));
+        if self.savepoint.is_some() || self.has_savepoints() {
+            let prev = self.put(table_id, key.clone(), new_val);
+            let entry = JournalEntry {
+                table_id,
+                key,
+                prev,
+            };
+            self.journal_bytes += entry.approx_bytes();
+            self.journal.push(entry);
+        } else {
+            self.put(table_id, key, new_val);
         }
         self.approx_bytes = projected;
         Ok(())

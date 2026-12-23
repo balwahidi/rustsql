@@ -662,6 +662,17 @@ impl SqlError {
         )
     }
 
+    /// MySQL 8.4 `1229 / HY000` — `SET SESSION` of a variable that only has a global value.
+    pub fn variable_is_global(var: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1229,
+            "HY000",
+            format!("Variable '{var}' is a GLOBAL variable and should be set with SET GLOBAL"),
+            span,
+        )
+    }
+
     /// MySQL 8.4 `1238 / HY000` — assigning to a read-only variable.
     pub fn variable_is_readonly(var: &str, span: Option<Span>) -> Self {
         Self::new(
@@ -758,14 +769,14 @@ impl SqlError {
         )
     }
 
-    pub fn undo_budget_exceeded(retained_bytes: usize, max_bytes: usize) -> Self {
+    /// The history a transaction's snapshot needs was given up to make room for writers. MySQL
+    /// reports `1412` when a consistent snapshot can no longer be read; the message says why.
+    pub fn snapshot_expired() -> Self {
         Self::new(
-            ErrorCategory::Storage,
-            1197,
+            ErrorCategory::Unsupported,
+            1412,
             "HY000",
-            format!(
-                "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes); commit or roll back old transactions"
-            ),
+            "Snapshot too old: undo memory is full, so this read view was discarded; please retry transaction",
             None,
         )
     }
@@ -786,6 +797,18 @@ impl SqlError {
             1243,
             "HY000",
             format!("Unknown prepared statement handler ({stmt_id}) given to mysqld_stmt_execute"),
+            None,
+        )
+    }
+
+    pub fn prepared_statements_out_of_memory(max_bytes: usize) -> Self {
+        Self::new(
+            ErrorCategory::Storage,
+            1037,
+            "HY001",
+            format!(
+                "Out of memory for prepared statements: their text would exceed {max_bytes} bytes; close some"
+            ),
             None,
         )
     }

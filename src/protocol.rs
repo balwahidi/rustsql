@@ -12,8 +12,8 @@ use subtle::ConstantTimeEq;
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
-    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_full,
-    write_binary_resultset, write_stmt_prepare_response,
+    COM_STMT_SEND_LONG_DATA, PreparedStmtStore, decode_stmt_execute_full, write_binary_resultset,
+    write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
@@ -24,7 +24,7 @@ use crate::observability::{
 };
 use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
-use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value};
+use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
 
 /// Block O: records one finished statement into the server registry + session counters.
 /// Shared by `COM_QUERY` and `COM_STMT_EXECUTE` instrumentation.
@@ -177,8 +177,13 @@ pub const FIELD_FLAG_NUM: u16 = 0x8000;
 /// Default MySQL authentication plugin advertised in Stage 2.
 pub const AUTH_PLUGIN_CACHING_SHA2_PASSWORD: &str = "caching_sha2_password";
 
-/// Default maximum MySQL packet payload size (1 MiB).
-pub const DEFAULT_MAX_PACKET_BYTES: usize = 1024 * 1024;
+/// Default `max_allowed_packet` (64 MiB, as in MySQL 8.4).
+pub const DEFAULT_MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Limit on the packets of the connection phase, which anyone can send.
+const MAX_HANDSHAKE_PACKET_BYTES: usize = 1024 * 1024;
+/// Longest statement text kept for telemetry.
+const MAX_TELEMETRY_QUERY_BYTES: usize = 1024;
 
 const MAX_MYSQL_PACKET_CHUNK: usize = 0x00FF_FFFF;
 const MAX_TELEMETRY_CONNECTIONS: usize = 1024;
@@ -496,6 +501,7 @@ pub fn read_packet<R: Read>(
 
 const PACKET_READER_INITIAL_BUF: usize = 8192;
 const PACKET_READER_MAX_RETAINED_BUF: usize = 16 * 1024;
+const SPLIT_READ_STEP: usize = 256 * 1024;
 const OUT_BUF_MAX_RETAINED_CAP: usize = 64 * 1024;
 
 /// Buffered MySQL packet reader for the post-handshake command loop.
@@ -507,6 +513,29 @@ struct PacketReader {
     buf: Vec<u8>,
     pos: usize,
     filled: usize,
+    /// A payload of 16 MiB - 1 or more, which arrives as several packets, while it is put
+    /// together. Freed before the next packet is awaited.
+    split: Option<SplitPayload>,
+    /// Bytes taken from the socket, to tell a slow transfer from an idle connection.
+    received: u64,
+}
+
+struct SplitPayload {
+    data: Vec<u8>,
+    /// Bytes of the current packet still to come.
+    chunk_left: usize,
+    /// The current packet is a full one, so another follows.
+    more: bool,
+    seq: u8,
+    /// Handed to the caller.
+    complete: bool,
+}
+
+fn truncated_payload() -> PacketReadError {
+    PacketReadError::Io(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "truncated MySQL packet payload",
+    ))
 }
 
 impl PacketReader {
@@ -515,6 +544,8 @@ impl PacketReader {
             buf: vec![0u8; PACKET_READER_INITIAL_BUF],
             pos: 0,
             filled: 0,
+            split: None,
+            received: 0,
         }
     }
 
@@ -535,6 +566,7 @@ impl PacketReader {
             match reader.read(&mut self.buf[self.filled..]) {
                 Ok(n) => {
                     self.filled += n;
+                    self.received += n as u64;
                     return Ok(n);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -566,6 +598,12 @@ impl PacketReader {
         reader: &mut R,
         max_packet_bytes: usize,
     ) -> Result<Option<(u8, &[u8])>, PacketReadError> {
+        if self.split.as_ref().is_some_and(|split| split.complete) {
+            self.split = None;
+        }
+        if let Some(split) = self.split.take() {
+            return self.read_split(reader, split, max_packet_bytes);
+        }
         self.shrink_if_oversized();
         if self.filled - self.pos < 4 {
             self.compact();
@@ -591,12 +629,24 @@ impl PacketReader {
             0,
         ]) as usize;
         let seq = self.buf[hdr_start + 3];
-        if len > max_packet_bytes {
+        // MySQL refuses a payload of `max_allowed_packet` bytes or more.
+        if len >= max_packet_bytes {
             return Err(PacketReadError::TooLarge {
                 len,
                 max: max_packet_bytes,
                 seq,
             });
+        }
+        if len == MAX_MYSQL_PACKET_CHUNK {
+            self.pos += 4;
+            let split = SplitPayload {
+                data: Vec::new(),
+                chunk_left: len,
+                more: true,
+                seq,
+                complete: false,
+            };
+            return self.read_split(reader, split, max_packet_bytes);
         }
 
         let total_needed = 4 + len;
@@ -624,6 +674,88 @@ impl PacketReader {
             self.filled = 0;
         }
         Ok(Some((seq, &self.buf[payload_start..payload_end])))
+    }
+
+    /// Continues a split payload, keeping what has arrived if the read times out.
+    fn read_split<R: Read>(
+        &mut self,
+        reader: &mut R,
+        mut split: SplitPayload,
+        max_packet_bytes: usize,
+    ) -> Result<Option<(u8, &[u8])>, PacketReadError> {
+        let result = self.fill_split(reader, &mut split, max_packet_bytes);
+        let split = self.split.insert(split);
+        result?;
+        split.complete = true;
+        Ok(Some((split.seq, &split.data)))
+    }
+
+    fn fill_split<R: Read>(
+        &mut self,
+        reader: &mut R,
+        split: &mut SplitPayload,
+        max_packet_bytes: usize,
+    ) -> Result<(), PacketReadError> {
+        loop {
+            let buffered = split.chunk_left.min(self.filled - self.pos);
+            split
+                .data
+                .extend_from_slice(&self.buf[self.pos..self.pos + buffered]);
+            self.pos += buffered;
+            split.chunk_left -= buffered;
+            if split.chunk_left > 0 {
+                // Nothing is buffered any more: read straight into the payload.
+                self.pos = 0;
+                self.filled = 0;
+                let start = split.data.len();
+                split
+                    .data
+                    .resize(start + split.chunk_left.min(SPLIT_READ_STEP), 0);
+                let read = reader.read(&mut split.data[start..]);
+                split
+                    .data
+                    .truncate(start + read.as_ref().copied().unwrap_or(0));
+                match read {
+                    Ok(0) => return Err(truncated_payload()),
+                    Ok(n) => {
+                        split.chunk_left -= n;
+                        self.received += n as u64;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err.into()),
+                }
+                continue;
+            }
+            if !split.more {
+                return Ok(());
+            }
+            while self.filled - self.pos < 4 {
+                self.compact();
+                if self.read_more(reader)? == 0 {
+                    return Err(truncated_payload());
+                }
+            }
+            let header = &self.buf[self.pos..self.pos + 4];
+            let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+            let seq = header[3];
+            if seq != split.seq.wrapping_add(1) {
+                return Err(PacketReadError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MySQL packets out of order",
+                )));
+            }
+            if split.data.len() + len >= max_packet_bytes {
+                return Err(PacketReadError::TooLarge {
+                    len: split.data.len() + len,
+                    max: max_packet_bytes,
+                    seq,
+                });
+            }
+            self.pos += 4;
+            split.chunk_left = len;
+            split.more = len == MAX_MYSQL_PACKET_CHUNK;
+            split.seq = seq;
+        }
     }
 }
 
@@ -1098,8 +1230,14 @@ fn encode_column_definition_into_with_charset(
     write_lenenc_str(buf, db.as_bytes());
     write_lenenc_str(buf, col.table.as_bytes());
     write_lenenc_str(buf, col.table.as_bytes());
-    write_lenenc_str(buf, col.name.as_bytes());
-    write_lenenc_str(buf, col.name.as_bytes());
+    // MySQL cuts the name of a long expression to 255 bytes; an alias may be 256 long.
+    let name = if col.name.len() > 256 {
+        crate::auth::clip_text(&col.name, 255)
+    } else {
+        &col.name
+    };
+    write_lenenc_str(buf, name.as_bytes());
+    write_lenenc_str(buf, name.as_bytes());
     buf.push(0x0C);
 
     let text_charset = if binary_results {
@@ -1157,11 +1295,19 @@ fn encode_column_definition_into_with_charset(
         ColumnType::Bit(w) => (CHARSET_BINARY, u32::from(w), FIELD_FLAG_UNSIGNED),
         ColumnType::Char(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
         ColumnType::Varchar(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
-        ColumnType::Text => (text_charset, 65_535 * 4, text_bin_flag),
+        ColumnType::Text => {
+            // Room for the characters in 4 bytes each, except for LONGTEXT, which has no more.
+            let length = lob_max_bytes(col.col_type, col.display_width).unwrap_or(65_535);
+            (text_charset, length.saturating_mul(4), text_bin_flag)
+        }
         ColumnType::Enum => (text_charset, 255 * 4, text_bin_flag | FIELD_FLAG_ENUM),
         ColumnType::Set => (text_charset, 255 * 4, text_bin_flag | FIELD_FLAG_SET),
         ColumnType::Json => (text_charset, u32::MAX, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
-        ColumnType::Blob => (CHARSET_BINARY, 65_535, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
+        ColumnType::Blob => (
+            CHARSET_BINARY,
+            lob_max_bytes(col.col_type, col.display_width).unwrap_or(65_535),
+            FIELD_FLAG_BINARY | FIELD_FLAG_BLOB,
+        ),
         ColumnType::VarBinary(len) | ColumnType::Binary(len) => {
             (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
         }
@@ -1503,6 +1649,24 @@ impl ConnStream {
         }
     }
 
+    /// Reads and drops what a client is still sending, so that it gets as far as reading the
+    /// error instead of failing on a reset connection.
+    fn discard_input(&mut self) {
+        let sock = match self {
+            Self::Plain(tcp) => tcp,
+            Self::Tls(tls) => &mut tls.sock,
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut scratch = vec![0u8; 64 * 1024];
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            match sock.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
     fn shutdown_write_and_drain(&mut self) {
         let mut scratch = [0u8; 1024];
         match self {
@@ -1751,7 +1915,10 @@ fn handle_com_query(
         stmt_count += 1;
 
         if is_telemetry_startup_query(stmt_sql) {
-            telemetry.record_startup_query(connection_id, stmt_sql.trim().to_owned());
+            telemetry.record_startup_query(
+                connection_id,
+                crate::auth::clip_text(stmt_sql.trim(), MAX_TELEMETRY_QUERY_BYTES).to_owned(),
+            );
         }
         cancel_guard.set_command_with_mode("Query", "executing", Some(stmt_sql), nbe_before);
 
@@ -2209,7 +2376,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     handshake_bytes_out = handshake_bytes_out.saturating_add(sent);
 
     // 2. Read client HandshakeResponse41 OR 32-byte SSLRequest (seq 1).
-    let (mut last_seq, mut payload) = match read_packet(&mut conn, ctx.max_packet_bytes) {
+    let (mut last_seq, mut payload) = match read_packet(
+        &mut conn,
+        ctx.max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES),
+    ) {
         Ok(Some(pkt)) => {
             let n = (pkt.1.len() + 4) as u64;
             ctx.observability.record_bytes_in(n);
@@ -2330,7 +2500,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             tls_active = true;
 
             // Read encrypted HandshakeResponse41 (seq 2).
-            match read_packet(&mut conn, ctx.max_packet_bytes) {
+            match read_packet(
+                &mut conn,
+                ctx.max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES),
+            ) {
                 Ok(Some((seq2, payload2))) => {
                     let n = (payload2.len() + 4) as u64;
                     ctx.observability.record_bytes_in(n);
@@ -2466,7 +2639,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 return;
             };
             handshake_bytes_out = handshake_bytes_out.saturating_add(sent);
-            match read_packet(&mut conn, ctx.max_packet_bytes) {
+            match read_packet(
+                &mut conn,
+                ctx.max_packet_bytes.min(MAX_HANDSHAKE_PACKET_BYTES),
+            ) {
                 Ok(Some((seq, switch_reply))) => {
                     let n = (switch_reply.len() + 4) as u64;
                     ctx.observability.record_bytes_in(n);
@@ -2697,6 +2873,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         cte_max_recursion_depth: usize::try_from(rt_snap.cte_max_recursion_depth)
             .unwrap_or(usize::MAX),
         max_packet_bytes: rt_snap.max_allowed_packet,
+        max_sql_bytes: rt_snap.max_allowed_packet,
         ..SessionConfig::default()
     };
     let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog)
@@ -2713,7 +2890,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     session.set_observability(ctx.observability.clone());
     session.record_bytes_received(handshake_bytes_in);
     session.record_bytes_sent(handshake_bytes_out);
-    let mut prepared_stmts = PreparedStmtStore::new(DEFAULT_MAX_PREPARED_STMTS);
+    // The limit is the server's `max_prepared_stmt_count`, so one connection has none of its own.
+    let prepared_stmt_gauge = ctx.observability.prepared_stmt_gauge();
+    let mut prepared_stmts = PreparedStmtStore::new(usize::MAX)
+        .counted_in(Arc::clone(&prepared_stmt_gauge), ctx.runtime_config.clone());
     let mut pkt_reader = PacketReader::new();
     let configured_read_timeout = conn.read_timeout().ok().flatten();
     let kill_poll_slice = Duration::from_millis(25);
@@ -2726,7 +2906,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         if cancel_guard.is_killed() {
             break;
         }
-        let idle_start = std::time::Instant::now();
+        let mut idle_start = std::time::Instant::now();
+        let mut received = pkt_reader.received;
         let (seq, cmd_pkt) = loop {
             let eff_max_pkt = ctx.runtime_config.max_allowed_packet();
             match pkt_reader.read_packet(&mut conn, eff_max_pkt) {
@@ -2750,6 +2931,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         &ctx.observability,
                     );
                     session.record_bytes_sent(sent);
+                    conn.discard_input();
                     break 'cmd_loop;
                 }
                 Err(PacketReadError::Io(ref err))
@@ -2761,7 +2943,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     if cancel_guard.is_killed() {
                         break 'cmd_loop;
                     }
-                    if configured_read_timeout.is_some_and(|lim| idle_start.elapsed() >= lim) {
+                    if received != pkt_reader.received {
+                        received = pkt_reader.received;
+                        idle_start = std::time::Instant::now();
+                    } else if configured_read_timeout.is_some_and(|lim| idle_start.elapsed() >= lim)
+                    {
                         break 'cmd_loop;
                     }
                     continue;
@@ -2932,11 +3118,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 session.record_session_simple_command(SimpleCommand::StmtPrepare);
                 match std::str::from_utf8(body) {
                     Ok(sql) => {
-                        if prepared_stmts.len() >= DEFAULT_MAX_PREPARED_STMTS {
+                        // Checked again when the statement is stored, but refuse before parsing.
+                        let max_stmts = ctx.runtime_config.max_prepared_stmt_count();
+                        if prepared_stmt_gauge.count() >= max_stmts {
                             ctx.observability.record_command_error();
                             session.record_session_error();
-                            let err =
-                                SqlError::max_prepared_stmts_exceeded(DEFAULT_MAX_PREPARED_STMTS);
+                            let err = SqlError::max_prepared_stmts_exceeded(max_stmts);
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
                                 encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
                             });
@@ -3113,6 +3300,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     Ok(())
                 }
             },
+            COM_STMT_SEND_LONG_DATA => {
+                // MySQL never replies to this command, not even with an error.
+                prepared_stmts.send_long_data(body, ctx.runtime_config.max_allowed_packet());
+                continue;
+            }
             COM_STMT_CLOSE => {
                 ctx.observability
                     .record_simple_command(SimpleCommand::StmtClose);

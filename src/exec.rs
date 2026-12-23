@@ -69,7 +69,9 @@ use crate::storage::format::{
     INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, RowColFilter, decode_u64_key,
     encode_f64_key, encode_i32_key, encode_i64_key, encode_index_col, next_prefix_key,
 };
-use crate::storage::mvcc::{MvccVersionStore, RowMutation, TxWriteBuffer, VersionLookup};
+use crate::storage::mvcc::{
+    KeyBounds, MvccVersionStore, RowMutation, TxWriteBuffer, VersionLookup,
+};
 use crate::storage::tx::TxOverlay;
 use crate::storage::{
     PersistentStore, PkRowChunk, ResolvedPkLookup, ResolvedSecLookup, TableLayoutMode,
@@ -77,13 +79,13 @@ use crate::storage::{
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, F32_TEXT_WIDTH, F64_COLUMN_TEXT_WIDTH, F64_TEXT_WIDTH,
-    MAX_DECIMAL_PRECISION, MAX_DECIMAL_RESULT_SCALE, MAX_DECIMAL_SCALE, MAX_TIME_MICROS,
+    LOB_LONG, MAX_DECIMAL_PRECISION, MAX_DECIMAL_RESULT_SCALE, MAX_DECIMAL_SCALE, MAX_TIME_MICROS,
     MICROS_PER_DAY, MICROS_PER_SEC, QueryOutput, TriBool, Value, bit_to_be_bytes, compare_u64_f64,
     datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date, format_datetime, format_f32,
-    format_f32_width, format_f64, format_f64_width, format_time, normalize_f32, normalize_f64,
-    parse_date_str, parse_datetime_str, parse_time_str, parse_year_i64, parse_year_str, pow10_i128,
-    sql_cmp_values_with_collation, time_to_parts, truncate_datetime_us_to_fsp,
-    truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
+    format_f32_width, format_f64, format_f64_width, format_time, lob_max_bytes, normalize_f32,
+    normalize_f64, parse_date_str, parse_datetime_str, parse_time_str, parse_year_i64,
+    parse_year_str, pow10_i128, sql_cmp_values_with_collation, time_to_parts,
+    truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 mod join_pipeline;
@@ -974,15 +976,19 @@ impl<'a> QueryStore<'a> {
             && let Some(wb) = snap.write_buf
             && let Some(muts) = wb.table_mutations(table_id)
         {
-            for (k, m) in muts {
-                if key_in_bounds(k, start, start_inc, end, end_inc) {
-                    match m {
-                        RowMutation::Upsert { row, .. } => {
-                            map.insert(k.clone(), row.clone());
-                        }
-                        RowMutation::Delete => {
-                            map.remove(k);
-                        }
+            // The range only, not every row the transaction has written.
+            let from = start.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
+            let in_range = muts
+                .range::<[u8], _>((from, std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| end.is_none_or(|e| k.as_slice() <= e))
+                .filter(|(k, _)| key_in_bounds(k, start, start_inc, end, end_inc));
+            for (k, m) in in_range {
+                match m {
+                    RowMutation::Upsert { row, .. } => {
+                        map.insert(k.clone(), row.clone());
+                    }
+                    RowMutation::Delete => {
+                        map.remove(k);
                     }
                 }
             }
@@ -1176,19 +1182,21 @@ impl<'a> QueryStore<'a> {
             }
         }
 
-        // Source C: transaction's own uncommitted local mutations.
-        if has_local
-            && let Some(wb) = snap.write_buf
-            && let Some(muts) = wb.table_mutations(table_id)
-        {
-            for (ck, m) in muts {
-                match m {
-                    RowMutation::Upsert { row, .. } => {
-                        candidates.insert(ck.clone(), row.clone());
-                    }
-                    RowMutation::Delete => {
-                        candidates.remove(ck);
-                    }
+        // Source C: transaction's own uncommitted local mutations. Deleted rows never got into
+        // the candidates above.
+        if has_local && let Some(wb) = snap.write_buf {
+            let bounds = KeyBounds {
+                start,
+                start_inc,
+                end,
+                end_inc,
+            };
+            let keys = wb
+                .keys_in_bounds(table_id, Some(idx_pos), schema, Some(layout_mode), bounds)
+                .map_err(SqlError::from)?;
+            for ck in keys {
+                if let Some(RowMutation::Upsert { row, .. }) = wb.get_mutation(table_id, &ck) {
+                    candidates.insert(ck, row.clone());
                 }
             }
         }
@@ -2525,7 +2533,10 @@ fn schema_from_column_metas(
                 Collation::Binary
             },
             zerofill: col.zerofill,
-            display_width: col.display_width,
+            display_width: match col.col_type {
+                ColumnType::Text | ColumnType::Blob => col.display_width.or(Some(LOB_LONG)),
+                _ => col.display_width,
+            },
             enum_values: Vec::new(),
             extra: None,
         });
@@ -3494,6 +3505,11 @@ pub fn resolve_sysvar(
             ctx.config.cte_max_recursion_depth as i128
         };
         Ok((ColumnType::BigInt, EvalValue::Int(depth)))
+    } else if name.eq_ignore_ascii_case("max_prepared_stmt_count") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(ctx.config.server_max_prepared_stmt_count as i128),
+        ))
     } else if name.eq_ignore_ascii_case("max_connections") {
         Ok((
             ColumnType::BigInt,
@@ -3707,6 +3723,10 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
         (
             "max_heap_table_size",
             ctx.config.max_heap_table_size.to_string(),
+        ),
+        (
+            "max_prepared_stmt_count",
+            ctx.config.server_max_prepared_stmt_count.to_string(),
         ),
         ("net_read_timeout", ctx.config.net_read_timeout.to_string()),
         (
@@ -4158,6 +4178,30 @@ fn coerce_string_len(
     } else {
         let truncated: String = s.chars().take(max_chars).collect();
         Ok(Value::Text(truncated))
+    }
+}
+
+/// TEXT columns of a known size count bytes, as in MySQL; older ones count characters.
+fn coerce_text(
+    s: Cow<'_, str>,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    let Some(max) = lob_max_bytes(col.col_type, col.display_width) else {
+        return coerce_string_len(s, MAX_TEXT_CHARS, col, row_num, strict_mode);
+    };
+    let max = max as usize;
+    if s.len() <= max {
+        Ok(Value::Text(s.into_owned()))
+    } else if strict_mode {
+        Err(SqlError::data_too_long(&col.name, row_num))
+    } else {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(Value::Text(s[..end].to_owned()))
     }
 }
 
@@ -4732,17 +4776,13 @@ pub fn coerce_for_column(
             EvalValue::Text(s)
             | EvalValue::Json(s)
             | EvalValue::Enum { label: s, .. }
-            | EvalValue::Set { label: s, .. } => {
-                coerce_string_len(s, MAX_TEXT_CHARS, col, row_num, strict_mode)
-            }
+            | EvalValue::Set { label: s, .. } => coerce_text(s, col, row_num, strict_mode),
             EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
                 match String::from_utf8(b.into_owned()) {
-                    Ok(s) => {
-                        coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
-                    }
+                    Ok(s) => coerce_text(Cow::Owned(s), col, row_num, strict_mode),
                     Err(err) if !strict_mode => {
                         let s = String::from_utf8_lossy(err.as_bytes()).into_owned();
-                        coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
+                        coerce_text(Cow::Owned(s), col, row_num, strict_mode)
                     }
                     Err(_) => Err(SqlError::type_error(
                         format!(
@@ -4753,9 +4793,8 @@ pub fn coerce_for_column(
                     )),
                 }
             }
-            other => coerce_string_len(
+            other => coerce_text(
                 Cow::Owned(eval_value_to_string(&other)),
-                MAX_TEXT_CHARS,
                 col,
                 row_num,
                 strict_mode,
@@ -4806,7 +4845,17 @@ pub fn coerce_for_column(
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
-            Ok(Value::Bytes(bytes.into_boxed_slice()))
+            match lob_max_bytes(col.col_type, col.display_width) {
+                Some(max) if bytes.len() > max as usize => {
+                    if strict_mode {
+                        return Err(SqlError::data_too_long(&col.name, row_num));
+                    }
+                    let mut bytes = bytes;
+                    bytes.truncate(max as usize);
+                    Ok(Value::Bytes(bytes.into_boxed_slice()))
+                }
+                _ => Ok(Value::Bytes(bytes.into_boxed_slice())),
+            }
         }
         ColumnType::VarBinary(max_bytes) => {
             let mut bytes = match val {
@@ -12371,11 +12420,11 @@ fn eval_cast_value(
         CastType::Binary(max_len) => {
             let mut bytes = eval_value_to_bytes(&val).into_owned();
             if let Some(n) = max_len {
-                if (n as usize) > crate::storage::format::MAX_VALUE_BYTES {
+                if (n as usize) > crate::storage::format::MAX_CAST_BINARY_BYTES {
                     return Err(SqlError::scalar_out_of_range(
                         format!(
                             "BINARY length {n} exceeds maximum value size of {}",
-                            crate::storage::format::MAX_VALUE_BYTES
+                            crate::storage::format::MAX_CAST_BINARY_BYTES
                         ),
                         Some(span),
                     ));

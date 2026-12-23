@@ -1258,6 +1258,58 @@ impl ColumnType {
     }
 }
 
+// The size of a TEXT or BLOB column is a class kept in the column's `display_width`, which only
+// ZEROFILL integers use otherwise. It is the number of bytes MySQL gives the length of a value:
+// 1 TINY, 2 plain, 3 MEDIUM, 4 LONG. Columns of data directories from before have none, and keep
+// the limits they had.
+
+pub const LOB_TINY: u8 = 1;
+pub const LOB_PLAIN: u8 = 2;
+pub const LOB_MEDIUM: u8 = 3;
+pub const LOB_LONG: u8 = 4;
+
+/// The most bytes a TEXT or BLOB column of this class holds.
+pub const fn lob_max_bytes(col_type: ColumnType, class: Option<u8>) -> Option<u32> {
+    if !matches!(col_type, ColumnType::Text | ColumnType::Blob) {
+        return None;
+    }
+    match class {
+        Some(LOB_TINY) => Some(0xFF),
+        Some(LOB_PLAIN) => Some(0xFFFF),
+        Some(LOB_MEDIUM) => Some(0x00FF_FFFF),
+        Some(LOB_LONG) => Some(u32::MAX),
+        _ => None,
+    }
+}
+
+/// The smallest class that holds `bytes`, as for `TEXT(M)` and `BLOB(M)`.
+pub const fn lob_class_for(bytes: u64) -> u8 {
+    if bytes <= 0xFF {
+        LOB_TINY
+    } else if bytes <= 0xFFFF {
+        LOB_PLAIN
+    } else if bytes <= 0x00FF_FFFF {
+        LOB_MEDIUM
+    } else {
+        LOB_LONG
+    }
+}
+
+/// `tinytext`, `blob`, `mediumtext` and the like.
+pub const fn lob_type_name(col_type: ColumnType, class: Option<u8>) -> &'static str {
+    let text = matches!(col_type, ColumnType::Text);
+    match class {
+        Some(LOB_TINY) if text => "tinytext",
+        Some(LOB_TINY) => "tinyblob",
+        Some(LOB_MEDIUM) if text => "mediumtext",
+        Some(LOB_MEDIUM) => "mediumblob",
+        Some(LOB_LONG) if text => "longtext",
+        Some(LOB_LONG) => "longblob",
+        _ if text => "text",
+        _ => "blob",
+    }
+}
+
 /// Column metadata returned alongside row sets (preserved even on empty results).
 #[derive(Debug, Clone, Eq)]
 pub struct ColumnMeta {

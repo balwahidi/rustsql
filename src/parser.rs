@@ -21,7 +21,7 @@ use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
-use crate::types::ColumnType;
+use crate::types::{ColumnType, LOB_LONG, LOB_MEDIUM, LOB_PLAIN, LOB_TINY, lob_class_for};
 
 mod ddl;
 mod operators;
@@ -52,14 +52,7 @@ pub fn parse_statement_with_param_count<'a>(
     config: &SessionConfig,
 ) -> Result<(Statement<'a>, usize), SqlError> {
     if sql.len() > config.max_sql_bytes {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "SQL statement exceeds maximum allowed size of {} bytes (got {} bytes)",
-                config.max_sql_bytes,
-                sql.len()
-            ),
-            Some(Span::new(0, sql.len(), 1, 1)),
-        ));
+        return Err(SqlError::packet_too_large(config.max_sql_bytes));
     }
 
     let mut parser = Parser::new(sql, config)?;
@@ -3234,6 +3227,31 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The size class of `TEXT` or `BLOB`, with or without a length in units of `unit` bytes.
+    fn parse_lob_length(&mut self, type_name: &str, unit: u64) -> Result<u8, SqlError> {
+        if !matches!(self.current.kind, TokenKind::LParen) {
+            return Ok(LOB_PLAIN);
+        }
+        self.advance()?;
+        let tok = self.expect_kind("non-negative integer length", |k| {
+            matches!(k, TokenKind::IntLit(_))
+        })?;
+        let TokenKind::IntLit(raw_len) = tok.kind else {
+            unreachable!();
+        };
+        let len = u64::try_from(raw_len)
+            .ok()
+            .filter(|&len| len <= u64::from(u32::MAX))
+            .ok_or_else(|| {
+                SqlError::syntax(
+                    format!("Invalid {type_name} length {raw_len}; expected 0..=4294967295"),
+                    Some(tok.span),
+                )
+            })?;
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        Ok(lob_class_for(len * unit))
+    }
+
     fn consume_optional_display_width(&mut self) -> Result<Option<u8>, SqlError> {
         if matches!(self.current.kind, TokenKind::LParen) {
             self.advance()?;
@@ -3688,37 +3706,27 @@ impl<'a> Parser<'a> {
                 false,
                 Vec::new(),
             ))
-        } else if self.consume_kw("TEXT")?
-            || self.consume_kw("TINYTEXT")?
-            || self.consume_kw("MEDIUMTEXT")?
-            || self.consume_kw("LONGTEXT")?
-        {
-            Ok((ColumnType::Text, 0, None, false, Vec::new()))
+        } else if self.consume_kw("TEXT")? {
+            // `TEXT(M)` asks for room for M characters of up to 4 bytes each.
+            let class = self.parse_lob_length("TEXT", 4)?;
+            Ok((ColumnType::Text, 0, Some(class), false, Vec::new()))
+        } else if self.consume_kw("TINYTEXT")? {
+            Ok((ColumnType::Text, 0, Some(LOB_TINY), false, Vec::new()))
+        } else if self.consume_kw("MEDIUMTEXT")? {
+            Ok((ColumnType::Text, 0, Some(LOB_MEDIUM), false, Vec::new()))
+        } else if self.consume_kw("LONGTEXT")? {
+            Ok((ColumnType::Text, 0, Some(LOB_LONG), false, Vec::new()))
         } else if self.consume_kw("JSON")? {
             Ok((ColumnType::Json, 0, None, false, Vec::new()))
         } else if self.consume_kw("BLOB")? {
-            if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let tok = self.expect_kind("positive integer length", |k| {
-                    matches!(k, TokenKind::IntLit(_))
-                })?;
-                let TokenKind::IntLit(raw_len) = tok.kind else {
-                    unreachable!();
-                };
-                if raw_len == 0 || raw_len > 65_535 {
-                    return Err(SqlError::syntax(
-                        format!("Invalid BLOB length {raw_len}; expected 1..=65535"),
-                        Some(tok.span),
-                    ));
-                }
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            }
-            Ok((ColumnType::Blob, 0, None, false, Vec::new()))
-        } else if self.consume_kw("TINYBLOB")?
-            || self.consume_kw("MEDIUMBLOB")?
-            || self.consume_kw("LONGBLOB")?
-        {
-            Ok((ColumnType::Blob, 0, None, false, Vec::new()))
+            let class = self.parse_lob_length("BLOB", 1)?;
+            Ok((ColumnType::Blob, 0, Some(class), false, Vec::new()))
+        } else if self.consume_kw("TINYBLOB")? {
+            Ok((ColumnType::Blob, 0, Some(LOB_TINY), false, Vec::new()))
+        } else if self.consume_kw("MEDIUMBLOB")? {
+            Ok((ColumnType::Blob, 0, Some(LOB_MEDIUM), false, Vec::new()))
+        } else if self.consume_kw("LONGBLOB")? {
+            Ok((ColumnType::Blob, 0, Some(LOB_LONG), false, Vec::new()))
         } else if self.consume_kw("VARBINARY")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -7441,7 +7449,7 @@ impl<'a> Parser<'a> {
                 let TokenKind::IntLit(n) = tok.kind else {
                     unreachable!();
                 };
-                let max_bytes = crate::storage::format::MAX_VALUE_BYTES;
+                let max_bytes = crate::storage::format::MAX_CAST_BINARY_BYTES;
                 let len = u32::try_from(n)
                     .ok()
                     .filter(|&v| (v as usize) <= max_bytes)
@@ -7638,12 +7646,8 @@ mod stack_and_ast_tests {
                 .errno,
             1273
         );
-        assert_eq!(
-            parse_statement("CREATE TABLE t (b BLOB(0));", &cfg)
-                .unwrap_err()
-                .errno,
-            1064
-        );
+        // MySQL 8.4 takes `BLOB(0)` and makes a TINYBLOB of it.
+        assert!(parse_statement("CREATE TABLE t (b BLOB(0));", &cfg).is_ok());
         assert_eq!(
             parse_statement(
                 "CREATE TABLE t (ts DATETIME DEFAULT CURRENT_TIMESTAMP(7));",

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use crate::binary_proto::PreparedStmtGauge;
 use crate::catalog::SharedCatalog;
 use crate::json::write_json_escaped_str;
 use crate::lexer::{Lexer, TokenKind};
@@ -750,11 +751,25 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     let mut prefix = LitPrefix::None;
     let mut lex_failed = false;
 
+    // Rows after the first of a `VALUES` list are dropped as they are read, so that a bulk
+    // insert does not cost a token per value. What is left is bounded like MySQL's
+    // `max_digest_length` bounds its digests.
+    let mut rows = RowList::Outside;
     loop {
         match lexer.next_token() {
             Ok(tok) => {
-                if matches!(tok.kind, TokenKind::Eof) {
+                if matches!(tok.kind, TokenKind::Eof) || tokens.len() >= MAX_DIGEST_TOKENS {
                     break;
+                }
+                if let RowList::Skipping(depth) = rows {
+                    rows = match tok.kind {
+                        TokenKind::LParen => RowList::Skipping(depth + 1),
+                        TokenKind::RParen if depth == 1 => RowList::Between,
+                        TokenKind::RParen => RowList::Skipping(depth - 1),
+                        _ => rows,
+                    };
+                    prefix = LitPrefix::None;
+                    continue;
                 }
                 // Bit/hex quoted literals (`b'0101'`, `B'...'`, `x'...'`, `X'...'`).
                 if let (LitPrefix::BitOrHex(prev_end), TokenKind::StrLit(_)) = (prefix, &tok.kind)
@@ -828,6 +843,24 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                     TokenKind::Dot => Cow::Borrowed("."),
                     TokenKind::Eof => unreachable!(),
                 };
+                rows = match (rows, &tok.kind) {
+                    (RowList::Expected, TokenKind::LParen) => RowList::First(1),
+                    (RowList::First(depth), TokenKind::LParen) => RowList::First(depth + 1),
+                    (RowList::First(1), TokenKind::RParen) => RowList::Between,
+                    (RowList::First(depth), TokenKind::RParen) => RowList::First(depth - 1),
+                    (RowList::First(depth), _) => RowList::First(depth),
+                    (RowList::Expected, TokenKind::Semicolon) => RowList::Outside,
+                    (RowList::Expected, _) => RowList::Expected,
+                    (RowList::Between, TokenKind::Comma) => RowList::Comma,
+                    (RowList::Comma, TokenKind::LParen) => {
+                        // Drop the comma again, and this row.
+                        tokens.pop();
+                        rows = RowList::Skipping(1);
+                        continue;
+                    }
+                    _ if piece == "VALUES" => RowList::Expected,
+                    _ => RowList::Outside,
+                };
                 tokens.push(piece);
             }
             Err(_) => {
@@ -843,6 +876,25 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     } else {
         collapse_digest_tokens(&tokens)
     }
+}
+
+/// Longest token list a digest is made of.
+const MAX_DIGEST_TOKENS: usize = 16 * 1024;
+
+/// Where the digest lexer is in a `VALUES (..), (..)` list.
+#[derive(Clone, Copy)]
+enum RowList {
+    Outside,
+    /// After `VALUES`.
+    Expected,
+    /// Inside the first row, this many parentheses deep.
+    First(u32),
+    /// After a row.
+    Between,
+    /// After the comma that follows a row.
+    Comma,
+    /// Inside a further row.
+    Skipping(u32),
 }
 
 /// Joins normalized tokens with single spaces, collapsing `IN ( [+-]? ? , ... )` literal lists to
@@ -1006,6 +1058,7 @@ struct ObservabilityInner {
     slow_log_file: Option<PathBuf>,
     digests: Mutex<DigestTable>,
     slow_log: Mutex<Option<SlowLogSink>>,
+    prepared_stmts: Arc<PreparedStmtGauge>,
 }
 
 /// Streaming Prometheus 0.0.4 text writer (auto-prefixed with `rustsql_`, zero intermediate
@@ -1069,6 +1122,7 @@ impl ObservabilityRegistry {
                 slow_log_file: path,
                 digests: Mutex::new(DigestTable::default()),
                 slow_log: Mutex::new(sink),
+                prepared_stmts: Arc::default(),
             }),
         })
     }
@@ -1076,6 +1130,11 @@ impl ObservabilityRegistry {
     /// Infallible registry with the slow-query log disabled (embedded sessions and unit tests).
     pub fn new_default() -> Self {
         Self::new(None).expect("slow-log-free registry construction is infallible")
+    }
+
+    /// The count of prepared statements shared by the connections of the server.
+    pub(crate) fn prepared_stmt_gauge(&self) -> Arc<PreparedStmtGauge> {
+        Arc::clone(&self.inner.prepared_stmts)
     }
 
     pub fn uptime_seconds(&self) -> f64 {
@@ -1312,6 +1371,7 @@ impl ObservabilityRegistry {
             spill_operations_total: c.spill_operations_total.load(Relaxed),
             created_tmp_disk_tables_total: c.created_tmp_disk_tables_total.load(Relaxed),
             sort_merge_passes_total: c.sort_merge_passes_total.load(Relaxed),
+            prepared_stmt_count: self.inner.prepared_stmts.count(),
         }
     }
 
@@ -1527,6 +1587,7 @@ impl ObservabilityRegistry {
         push("Innodb_row_lock_waits", locks.total_lock_waits);
         push("Max_used_connections", snap.max_used_connections);
         push("Plan_cache_hits", snap.plan_cache_hits_total);
+        push("Prepared_stmt_count", snap.prepared_stmt_count as u64);
         push("Plan_cache_misses", snap.plan_cache_misses_total);
         push("Queries", snap.queries_total);
         push("Questions", snap.questions_total);
@@ -1598,6 +1659,7 @@ pub struct RegistryCounterSnapshot {
     pub spill_operations_total: u64,
     pub created_tmp_disk_tables_total: u64,
     pub sort_merge_passes_total: u64,
+    pub prepared_stmt_count: usize,
 }
 
 impl RegistryCounterSnapshot {

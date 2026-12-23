@@ -1549,6 +1549,20 @@ pub fn sanitize_sql_for_processlist(sql: &str) -> std::borrow::Cow<'_, str> {
     sanitize_sql_for_processlist_with_mode(sql, false)
 }
 
+/// Longest statement text the process list keeps (MySQL's `PROCESSLIST.INFO` is as long).
+const MAX_PROCESSLIST_INFO_BYTES: usize = 65_535;
+/// Longest statement that is redacted token by token rather than as a whole.
+const MAX_REDACTABLE_SQL_BYTES: usize = 2 * 1024 * 1024;
+
+/// The first `max` bytes of `text`, not splitting a character.
+pub(crate) fn clip_text(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Mode-aware variant of [`sanitize_sql_for_processlist`] honoring the session's
 /// `NO_BACKSLASH_ESCAPES` SQL mode so string boundaries match the SQL parser identically.
 pub fn sanitize_sql_for_processlist_with_mode(
@@ -1565,6 +1579,10 @@ pub fn sanitize_sql_for_processlist_with_mode(
         .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"));
     if !might_have_secret {
         return Cow::Borrowed(sql);
+    }
+    // Redacting needs all tokens at once, which for a huge statement is many times its size.
+    if sql.len() > MAX_REDACTABLE_SQL_BYTES {
+        return Cow::Borrowed("<redacted>");
     }
 
     let mut lexer = Lexer::new(sql, no_backslash_escapes);
@@ -1900,7 +1918,8 @@ impl CancelGuard {
         no_backslash_escapes: bool,
     ) {
         let sanitized = info.map(|sql| {
-            sanitize_sql_for_processlist_with_mode(sql, no_backslash_escapes).into_owned()
+            let text = sanitize_sql_for_processlist_with_mode(sql, no_backslash_escapes);
+            clip_text(&text, MAX_PROCESSLIST_INFO_BYTES).to_owned()
         });
         let mut guard = self
             .registry
