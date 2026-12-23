@@ -1,4 +1,5 @@
 mod correlated;
+mod functions;
 mod ordered;
 mod scan;
 mod sort;
@@ -6,6 +7,10 @@ mod text_rows;
 
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
+pub(crate) use functions::StatementOutcome;
+pub use functions::{SessionFunctions, UserLocks};
+pub(crate) use scan::expr_is_volatile;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -6783,7 +6788,9 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
                     .any(|(c, r)| expr_has_any_column(c) || expr_has_any_column(r))
                 || else_expr.as_deref().is_some_and(expr_has_any_column)
         }
-        ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_any_column),
+        ExprKind::FuncCall { name, args } => {
+            functions::is_volatile(name, args.len()) || args.iter().any(expr_has_any_column)
+        }
         ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_any_column),
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -8106,7 +8113,6 @@ enum ScalarFunc {
     Minute,
     Second,
     DateDiff,
-    LastInsertId,
     RegexpLike,
     Database,
     Version,
@@ -8141,6 +8147,8 @@ enum ScalarFunc {
     SubTime,
     Time,
     CurTime,
+    /// A function of the registry in `exec/functions/`.
+    Registry(&'static functions::Function),
 }
 
 fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
@@ -8218,8 +8226,6 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
         Some(ScalarFunc::Second)
     } else if name.eq_ignore_ascii_case("DATEDIFF") {
         Some(ScalarFunc::DateDiff)
-    } else if name.eq_ignore_ascii_case("LAST_INSERT_ID") {
-        Some(ScalarFunc::LastInsertId)
     } else if name.eq_ignore_ascii_case("REGEXP_LIKE") {
         Some(ScalarFunc::RegexpLike)
     } else if name.eq_ignore_ascii_case("DATABASE") || name.eq_ignore_ascii_case("SCHEMA") {
@@ -8274,6 +8280,8 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
         Some(ScalarFunc::TimeToSec)
     } else if name.eq_ignore_ascii_case("SEC_TO_TIME") {
         Some(ScalarFunc::SecToTime)
+    } else if name.eq_ignore_ascii_case("MID") {
+        Some(ScalarFunc::Substring)
     } else if name.eq_ignore_ascii_case("TIMEDIFF") {
         Some(ScalarFunc::TimeDiff)
     } else if name.eq_ignore_ascii_case("ADDTIME") {
@@ -8285,14 +8293,14 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
     } else if name.eq_ignore_ascii_case("CURTIME") || name.eq_ignore_ascii_case("CURRENT_TIME") {
         Some(ScalarFunc::CurTime)
     } else {
-        None
+        functions::lookup(name).map(ScalarFunc::Registry)
     }
 }
 
 impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
-            Self::CurrentDate | Self::LastInsertId | Self::Database | Self::Version => argc == 0,
+            Self::CurrentDate | Self::Database | Self::Version => argc == 0,
             Self::Now | Self::CurTime => matches!(argc, 0 | 1),
             Self::Lower
             | Self::Upper
@@ -8347,6 +8355,7 @@ impl ScalarFunc {
             Self::JsonSet | Self::JsonInsert | Self::JsonReplace => {
                 argc >= 3 && (argc - 1).is_multiple_of(2)
             }
+            Self::Registry(f) => (f.min_args..=f.max_args).contains(&argc),
         };
         if ok {
             Ok(())
@@ -8900,13 +8909,10 @@ fn validate_expr_full(
             Ok(())
         }
         ExprKind::FuncCall { name, args } => {
-            if name.eq_ignore_ascii_case("VALUES") {
-                let Some((schema, _)) = upsert_ctx else {
-                    return Err(SqlError::syntax(
-                        "VALUES() is only valid inside INSERT ... ON DUPLICATE KEY UPDATE",
-                        Some(expr.span),
-                    ));
-                };
+            // Outside an upsert `VALUES()` is `NULL`.
+            if name.eq_ignore_ascii_case("VALUES")
+                && let Some((schema, _)) = upsert_ctx
+            {
                 if args.len() != 1 {
                     return Err(SqlError::syntax(
                         "Incorrect parameter count in the call to native function 'VALUES'",
@@ -9740,6 +9746,84 @@ fn infer_common_type(
     ))
 }
 
+/// The result type of a registry function, from the types of its arguments.
+#[allow(clippy::too_many_arguments)]
+fn registry_result_type(
+    f: &functions::Function,
+    args: &[Expr<'_>],
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<functions::ResultType, SqlError> {
+    let types = arg_types(args, scope, store, outer, ctes, ctx, params, depth)?;
+    (f.result)(&types)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arg_types<'e, 'a>(
+    args: &'e [Expr<'a>],
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<Vec<functions::ArgType<'e, 'a>>, SqlError> {
+    let mut types = Vec::with_capacity(args.len());
+    for expr in args {
+        let (col, not_null) = infer_expr_type(expr, scope, store, outer, ctes, ctx, params, depth)?;
+        types.push(functions::ArgType {
+            expr,
+            col,
+            not_null,
+            collation: infer_expr_collation(expr, scope, None, ctx)?,
+        });
+    }
+    Ok(types)
+}
+
+/// Adds to the metadata of a result column what only a registry function knows.
+#[allow(clippy::too_many_arguments)]
+fn apply_registry_meta(
+    meta: &mut ColumnMeta,
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<(), SqlError> {
+    let ExprKind::FuncCall { name, args } = &expr.kind else {
+        return Ok(());
+    };
+    let Some(ScalarFunc::Registry(f)) = resolve_scalar_func(name) else {
+        return Ok(());
+    };
+    let t = registry_result_type(f, args, scope, store, outer, ctes, ctx, params, depth)?;
+    // The column of `NAME_CONST` is named after its first argument.
+    if f.names == ["NAME_CONST"] {
+        meta.name = match &args[0].kind {
+            ExprKind::StrLit(s) => s.to_string(),
+            _ => format_expr_brief(&args[0], scope),
+        };
+    }
+    meta.length = t.length;
+    if let Some(decimals) = t.decimals {
+        meta.decimals = decimals;
+    }
+    if let Some(mysql_type) = t.mysql_type {
+        meta.mysql_type = mysql_type;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_expr_type(
     expr: &Expr<'_>,
@@ -10179,6 +10263,7 @@ fn infer_expr_type(
                     let (ct, nn) =
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
                     let out = match ct {
+                        _ if functions::read_as_double(&args[0], ct) => ColumnType::Double,
                         ColumnType::Float | ColumnType::Double => ColumnType::Double,
                         // A long `DECIMAL` keeps its type. Computed expressions carry the
                         // maximum precision, which says nothing about their size.
@@ -10200,6 +10285,7 @@ fn infer_expr_type(
                     let (ct, nn) =
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
                     let out = match ct {
+                        _ if functions::read_as_double(&args[0], ct) => ColumnType::Double,
                         _ if is_approximate_type(ct) => ColumnType::Double,
                         ColumnType::Decimal { precision, scale } => {
                             ColumnType::Decimal { precision, scale }
@@ -10218,6 +10304,8 @@ fn infer_expr_type(
                         nn = nn && dnn;
                     }
                     let out = match ct {
+                        ColumnType::Time => ColumnType::BigInt,
+                        _ if functions::read_as_double(&args[0], ct) => ColumnType::Double,
                         _ if is_approximate_type(ct) => ColumnType::Double,
                         ColumnType::Decimal { precision, scale } => {
                             let out_scale = match args.get(1) {
@@ -10294,7 +10382,6 @@ fn infer_expr_type(
                 | ScalarFunc::Field
                 | ScalarFunc::DateDiff
                 | ScalarFunc::RegexpLike => Ok((ColumnType::BigInt, false)),
-                ScalarFunc::LastInsertId => Ok((ColumnType::BigInt, true)),
                 ScalarFunc::Database => Ok((ColumnType::Varchar(64), false)),
                 ScalarFunc::Version => Ok((
                     ColumnType::Varchar(SERVER_VERSION.chars().count() as u32),
@@ -10340,6 +10427,12 @@ fn infer_expr_type(
                 ScalarFunc::JsonLength
                 | ScalarFunc::JsonContains
                 | ScalarFunc::JsonContainsPath => Ok((ColumnType::BigInt, false)),
+                ScalarFunc::Registry(f) => {
+                    let t = registry_result_type(
+                        f, args, scope, store, outer, ctes, ctx, params, depth,
+                    )?;
+                    Ok((t.col, t.not_null))
+                }
             }
         }
         ExprKind::Aggregate {
@@ -10920,6 +11013,10 @@ fn derive_collation(
             };
             let Some(first) = args.first() else {
                 return Ok(match func {
+                    ScalarFunc::Registry(f) => {
+                        let connection = session_connection_collation(ctx);
+                        return functions::result_collation(f, 0, connection, |_| Ok(ignorable));
+                    }
                     ScalarFunc::Database | ScalarFunc::Version => DerivedCollation {
                         collation: session_connection_collation(ctx),
                         coercibility: Coercibility::SysConst,
@@ -10989,7 +11086,6 @@ fn derive_collation(
                 | ScalarFunc::Second
                 | ScalarFunc::Microsecond
                 | ScalarFunc::DateDiff
-                | ScalarFunc::LastInsertId
                 | ScalarFunc::RegexpLike
                 | ScalarFunc::JsonValid
                 | ScalarFunc::JsonLength
@@ -10998,6 +11094,12 @@ fn derive_collation(
                 | ScalarFunc::Strcmp
                 | ScalarFunc::FindInSet
                 | ScalarFunc::Field => Ok(numeric),
+                ScalarFunc::Registry(f) => functions::result_collation(
+                    f,
+                    args.len(),
+                    session_connection_collation(ctx),
+                    |i| derive_collation(&args[i], scope, aliases, ctx, runtime),
+                ),
             }
         }
         ExprKind::Aggregate { func, args, .. } => match func {
@@ -12652,6 +12754,8 @@ fn eval_scalar_subquery_val(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::Scalar(v)) = sq.cache.get(&key) {
         return Ok(v.clone());
     }
@@ -12702,7 +12806,7 @@ fn eval_scalar_subquery_val(
         1 => rows.pop().expect("1 row").pop().expect("1 col"),
         _ => return Err(SqlError::subquery_more_than_one_row(Some(expr_span))),
     };
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Scalar(val.clone()));
     }
     Ok(val)
@@ -12729,6 +12833,8 @@ fn eval_exists_subquery(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::Exists(b)) = sq.cache.get(&key) {
         return Ok(*b);
     }
@@ -12771,7 +12877,7 @@ fn eval_exists_subquery(
             !rows.is_empty()
         }
     };
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Exists(exists));
     }
     Ok(exists)
@@ -12802,6 +12908,8 @@ fn eval_in_subquery(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) {
         let resolved =
             resolve_binary_collation(lhs_coll, cached.rhs_collation, Some(expr_span))?.collation;
@@ -12871,7 +12979,7 @@ fn eval_in_subquery(
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
             unreachable!();
@@ -12964,6 +13072,8 @@ fn eval_quantified_subquery(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) {
         let resolved =
             resolve_binary_collation(lhs_coll, cached.rhs_collation, Some(expr_span))?.collation;
@@ -13032,7 +13142,7 @@ fn eval_quantified_subquery(
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
             unreachable!();
@@ -14466,6 +14576,24 @@ fn eval_scalar_func<'a>(
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
     match func {
+        ScalarFunc::Registry(f) => {
+            if (f.volatile)(args.len()) {
+                ctx.config.functions.count_volatile_call();
+            }
+            (f.eval)(&mut functions::Call {
+                name,
+                args,
+                span,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq,
+            })
+        }
         ScalarFunc::Coalesce => {
             for a in args {
                 let v = eval_expr_with_upsert(
@@ -14656,6 +14784,9 @@ fn eval_scalar_func<'a>(
                     return Ok(EvalValue::Null);
                 }
                 out.push_str(&argument_text(a, &v));
+                if functions::over_max_packet(ctx, "concat", out.len() as u128) {
+                    return Ok(EvalValue::Null);
+                }
             }
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
@@ -14697,6 +14828,9 @@ fn eval_scalar_func<'a>(
                 }
                 out.push_str(&argument_text(a, &v));
                 first = false;
+                if functions::over_max_packet(ctx, "concat_ws", out.len() as u128) {
+                    return Ok(EvalValue::Null);
+                }
             }
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
@@ -14846,10 +14980,16 @@ fn eval_scalar_func<'a>(
             let from = eval_value_to_string(&from_val);
             let to = eval_value_to_string(&to_val);
             if from.is_empty() {
-                Ok(EvalValue::Text(Cow::Owned(s)))
-            } else {
-                Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
+                return Ok(EvalValue::Text(Cow::Owned(s)));
             }
+            // Only a longer replacement can grow the string past the limit.
+            if to.len() > from.len() {
+                let grown = (to.len() - from.len()) as u128 * s.matches(&from).count() as u128;
+                if functions::over_max_packet(ctx, "replace", s.len() as u128 + grown) {
+                    return Ok(EvalValue::Null);
+                }
+            }
+            Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
         }
         ScalarFunc::Reverse => {
             let v = eval_expr_with_upsert(
@@ -15344,7 +15484,7 @@ fn eval_scalar_func<'a>(
             let v = eval_expr_with_upsert(
                 &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            match v {
+            match functions::numeric_argument(&args[0], v, ctx) {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => i64::try_from(n)
                     .ok()
@@ -15417,6 +15557,10 @@ fn eval_scalar_func<'a>(
                 Some(ref dv) => eval_to_int_arg(dv, args[1].span)?
                     .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
                     as i32,
+            };
+            let x_val = match x_val {
+                EvalValue::Time(_) => x_val,
+                v => functions::numeric_argument(&args[0], v, ctx),
             };
             let x_val = match x_val {
                 EvalValue::Year(y) => EvalValue::Int(i128::from(y)),
@@ -15498,7 +15642,7 @@ fn eval_scalar_func<'a>(
             let v = eval_expr_with_upsert(
                 &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            match v {
+            match functions::numeric_argument(&args[0], v, ctx) {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Int(n)),
                 EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
@@ -15640,7 +15784,6 @@ fn eval_scalar_func<'a>(
             };
             Ok(EvalValue::Int(i128::from(d1) - i128::from(d2)))
         }
-        ScalarFunc::LastInsertId => Ok(EvalValue::Int(i128::from(ctx.last_insert_id))),
         ScalarFunc::RegexpLike => {
             let v_text = eval_expr_with_upsert(
                 &args[0],
@@ -16663,13 +16806,10 @@ fn eval_expr_with_upsert<'a>(
             as_result_type(val, branches, scope, aliases, ctx, params, &mut subq)
         }
         ExprKind::FuncCall { name, args } => {
-            if name.eq_ignore_ascii_case("VALUES") {
-                let Some(u) = upsert else {
-                    return Err(SqlError::syntax(
-                        "VALUES() is only valid inside INSERT ... ON DUPLICATE KEY UPDATE",
-                        Some(expr.span),
-                    ));
-                };
+            // Outside an upsert, the registry's `VALUES` gives `NULL`.
+            if name.eq_ignore_ascii_case("VALUES")
+                && let Some(u) = upsert
+            {
                 if args.len() != 1 {
                     return Err(SqlError::syntax(
                         "Incorrect parameter count in the call to native function 'VALUES'",
@@ -23332,6 +23472,9 @@ fn expand_select_projection<'a>(
                                     not_null,
                                     false,
                                 );
+                                apply_registry_meta(
+                                    &mut meta, expr, scope, store, outer, ctes, ctx, params, depth,
+                                )?;
                                 let is_untyped_null = is_untyped_null_expr(expr, params);
                                 let derived_collation = if is_untyped_null {
                                     DerivedCollation::ignorable()
@@ -24681,6 +24824,17 @@ fn infer_select_columns(
                             |a| a.name.as_ref().to_owned(),
                         );
                         let mut meta = ColumnMeta::new(out_name, "", col_type, not_null, false);
+                        apply_registry_meta(
+                            &mut meta,
+                            expr,
+                            scope_ref,
+                            Some(store),
+                            outer,
+                            active_ctes,
+                            ctx,
+                            params,
+                            depth,
+                        )?;
                         let is_untyped_null = is_untyped_null_expr(expr, params);
                         let derived_collation = if is_untyped_null {
                             DerivedCollation::ignorable()
@@ -35623,6 +35777,7 @@ fn check_expr_disallowed_constructs(
                 || name.eq_ignore_ascii_case("CURRENT_DATE")
                 || name.eq_ignore_ascii_case("LAST_INSERT_ID")
                 || name.eq_ignore_ascii_case("VALUES")
+                || functions::lookup(name).is_some_and(|f| !f.check_ok)
             {
                 return Err(SqlError::check_constraint_disallowed(
                     constraint_name,

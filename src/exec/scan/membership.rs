@@ -426,6 +426,7 @@ impl<'e> Candidate<'e> {
                 }
             }
             _ => {
+                let volatile_calls = env.ctx.config.functions.volatile_calls();
                 let found = execute_query_body_inner(
                     sq.store,
                     self.query,
@@ -436,6 +437,10 @@ impl<'e> Candidate<'e> {
                     sq.depth + 1,
                     false,
                 )?;
+                // Its rows are others for each outer row.
+                if env.ctx.config.functions.volatile_calls() != volatile_calls {
+                    return Ok(None);
+                }
                 let [meta] = found.columns.as_slice() else {
                     return Ok(None);
                 };

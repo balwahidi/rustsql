@@ -1165,6 +1165,9 @@ fn encode_column_definition_into_with_charset(
             (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
         }
     };
+    if let Some(length) = col.length {
+        column_length = length;
+    }
     if col.unsigned {
         flags |= FIELD_FLAG_UNSIGNED;
     }
@@ -2694,6 +2697,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     if let Some(backup_dir) = ctx.backup_base_dir {
         session = session.with_backup_dir(backup_dir);
     }
+    session.set_client_address(&ctx.peer_addr);
     session.set_observability(ctx.observability.clone());
     session.record_bytes_received(handshake_bytes_in);
     session.record_bytes_sent(handshake_bytes_out);

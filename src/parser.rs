@@ -5859,6 +5859,87 @@ impl<'a> Parser<'a> {
         self.framed(0, Self::parse_primary_parts)
     }
 
+    /// The arguments of the function `fname`, after its `(`. Returns the name the call is
+    /// evaluated under: syntax of its own, such as `TRIM(LEADING .. FROM ..)`, gets a name with a
+    /// space, which no SQL can spell as a function name.
+    #[inline(never)]
+    fn parse_call_args(&mut self, fname: &'a str) -> Result<(&'a str, Vec<Expr<'a>>), SqlError> {
+        let is = |name: &str| fname.eq_ignore_ascii_case(name);
+        let mut args = Vec::new();
+        if matches!(self.current.kind, TokenKind::RParen) {
+            return Ok((fname, args));
+        }
+        if is("POSITION") {
+            args.push(self.parse_additive()?);
+            self.expect_kw("IN")?;
+            args.push(self.parse_expr()?);
+            return Ok(("LOCATE", args));
+        }
+        if is("TRIM") {
+            let side = if self.consume_kw("LEADING")? {
+                Some("TRIM LEADING")
+            } else if self.consume_kw("TRAILING")? {
+                Some("TRIM TRAILING")
+            } else if self.consume_kw("BOTH")? {
+                Some("TRIM BOTH")
+            } else {
+                None
+            };
+            // `[remstr] FROM str`, evaluated as `(str [, remstr])`.
+            let first = match side {
+                Some(_) if self.is_kw("FROM") => None,
+                _ => Some(self.parse_expr()?),
+            };
+            if side.is_some() {
+                self.expect_kw("FROM")?;
+            } else if !self.consume_kw("FROM")? {
+                args.extend(first);
+                return self.parse_more_args(fname, args);
+            }
+            args.push(self.parse_expr()?);
+            args.extend(first);
+            return Ok((side.unwrap_or("TRIM BOTH"), args));
+        }
+        args.push(self.parse_expr()?);
+        if (is("SUBSTR") || is("SUBSTRING") || is("MID")) && self.consume_kw("FROM")? {
+            args.push(self.parse_expr()?);
+            if self.consume_kw("FOR")? {
+                args.push(self.parse_expr()?);
+            }
+            return Ok((fname, args));
+        }
+        let (name, args) = self.parse_more_args(fname, args)?;
+        if is("CHAR") && self.consume_kw("USING")? {
+            let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+            let binary = cs.eq_ignore_ascii_case("binary");
+            let utf8 = ["utf8mb4", "utf8mb3", "utf8"]
+                .iter()
+                .any(|n| cs.eq_ignore_ascii_case(n));
+            if !binary && !utf8 {
+                return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
+            }
+            let name = if binary {
+                "CHAR BINARY"
+            } else {
+                "CHAR UTF8MB4"
+            };
+            return Ok((name, args));
+        }
+        Ok((name, args))
+    }
+
+    fn parse_more_args(
+        &mut self,
+        fname: &'a str,
+        mut args: Vec<Expr<'a>>,
+    ) -> Result<(&'a str, Vec<Expr<'a>>), SqlError> {
+        while matches!(self.current.kind, TokenKind::Comma) {
+            self.advance()?;
+            args.push(self.parse_expr()?);
+        }
+        Ok((fname, args))
+    }
+
     #[inline(never)]
     fn parse_primary_parts(&mut self) -> Result<Expr<'a>, SqlError> {
         if self.is_kw("NULL") {
@@ -6435,26 +6516,13 @@ impl<'a> Parser<'a> {
                 };
                 let open = self.advance()?; // '('
                 self.enter_nesting(open.span)?;
-                let args_res: Result<Vec<Expr<'a>>, SqlError> = (|| {
-                    let mut args = Vec::new();
-                    if !matches!(self.current.kind, TokenKind::RParen) {
-                        loop {
-                            args.push(self.parse_expr()?);
-                            if matches!(self.current.kind, TokenKind::Comma) {
-                                self.advance()?;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(args)
-                })();
+                let call_res = self.parse_call_args(fname);
                 self.leave_nesting();
-                let args = args_res?;
+                let (name, args) = call_res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                 return Ok(Expr {
                     kind: ExprKind::FuncCall {
-                        name: Cow::Borrowed(fname),
+                        name: Cow::Borrowed(name),
                         args,
                     },
                     span: Span::new(

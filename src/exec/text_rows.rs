@@ -134,7 +134,17 @@ fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: &EvalValue<
                 Err(_) => write_lenenc_str(out, shown.to_string().as_bytes()),
             }
         }
-        EvalValue::Float(v) => write_lenenc_str(out, Value::Float(*v).to_string().as_bytes()),
+        EvalValue::Float(v) => {
+            // A function result with a fixed number of decimals, such as `PI()`.
+            let decimals = meta
+                .filter(|meta| meta.length.is_some() && meta.decimals < 31)
+                .map(|meta| usize::from(meta.decimals));
+            let text = match decimals {
+                Some(decimals) => format!("{v:.decimals$}"),
+                None => Value::Float(*v).to_string(),
+            };
+            write_lenenc_str(out, text.as_bytes());
+        }
         EvalValue::Float32(v) => write_lenenc_str(out, Value::Float32(*v).to_string().as_bytes()),
         EvalValue::Date(days) => write_lenenc_str(out, format_date(*days).as_bytes()),
         EvalValue::DateTime(us) => write_lenenc_str(out, format_datetime(*us).as_bytes()),

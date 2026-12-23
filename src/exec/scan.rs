@@ -1311,7 +1311,8 @@ impl<'c> Compiler<'c> {
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
                     | ExprKind::SelectRef(_)
-            )
+            ) || matches!(kind, ExprKind::FuncCall { name, args }
+                if functions::is_volatile(name, args.len()))
         });
         if varies {
             return None;
@@ -2569,4 +2570,12 @@ pub(super) fn group_rows(
         }
     }
     groups.finish().map(Some)
+}
+
+/// Whether `expr` calls a function that must be evaluated each time.
+pub(crate) fn expr_is_volatile(expr: &Expr<'_>) -> bool {
+    expr_any(expr, &|kind| {
+        matches!(kind, ExprKind::FuncCall { name, args }
+            if functions::is_volatile(name, args.len()))
+    })
 }

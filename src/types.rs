@@ -1278,6 +1278,8 @@ pub struct ColumnMeta {
     pub is_enum: bool,
     pub is_set: bool,
     pub auto_increment: bool,
+    /// Wire length of a result column, where it differs from the length of `col_type`.
+    pub length: Option<u32>,
 }
 
 impl PartialEq for ColumnMeta {
@@ -1296,6 +1298,7 @@ impl PartialEq for ColumnMeta {
             && self.is_enum == other.is_enum
             && self.is_set == other.is_set
             && self.auto_increment == other.auto_increment
+            && self.length == other.length
     }
 }
 
@@ -1328,6 +1331,7 @@ impl ColumnMeta {
             is_enum: matches!(col_type, ColumnType::Enum),
             is_set: matches!(col_type, ColumnType::Set),
             auto_increment: false,
+            length: None,
         }
     }
 

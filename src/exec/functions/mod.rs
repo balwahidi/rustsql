@@ -1,0 +1,453 @@
+//! Function registry: the built-in functions that are not `ScalarFunc` variants.
+//!
+//! To add a function, add one `Function` entry to the `FUNCTIONS` table of its family file (or a
+//! new family file, listed in `FAMILIES`). `src/exec.rs` finds it by name and does the rest:
+//! `result` gives the column type (a text result is `Varchar(chars)`, a binary one
+//! `VarBinary(bytes)`), `collation` how the result's collation is derived, `volatile` keeps it from
+//! being folded, used as an index bound or cached, and `eval` computes one row. Arguments are
+//! evaluated only when `eval` asks for them.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use super::*;
+
+mod compare;
+mod hash;
+mod info;
+mod locks;
+mod misc;
+mod numeric;
+mod regexp;
+mod state;
+mod string;
+
+pub use locks::UserLocks;
+pub use state::SessionFunctions;
+pub(crate) use state::StatementOutcome;
+pub(super) use string::over_max_packet;
+
+/// What type inference knows about one argument.
+pub(super) struct ArgType<'e, 'a> {
+    pub expr: &'e Expr<'a>,
+    pub col: ColumnType,
+    pub not_null: bool,
+    pub collation: DerivedCollation,
+}
+
+impl ArgType<'_, '_> {
+    /// MySQL's `max_char_length` of the argument.
+    pub(super) fn chars(&self) -> u32 {
+        match &self.expr.kind {
+            ExprKind::IntLit(n) => return n.to_string().len() as u32 + u32::from(*n >= 0),
+            ExprKind::DecLit(raw) => return raw.len() as u32 + 1,
+            ExprKind::StrLit(s) => return s.chars().count() as u32,
+            ExprKind::NullLit => return 0,
+            _ => {}
+        }
+        match self.col {
+            ColumnType::Varchar(n)
+            | ColumnType::Char(n)
+            | ColumnType::VarBinary(n)
+            | ColumnType::Binary(n) => n,
+            ColumnType::Text | ColumnType::Blob => 65_535,
+            ColumnType::Json => u32::MAX / 4,
+            ColumnType::TinyInt => 4,
+            ColumnType::TinyIntUnsigned => 3,
+            ColumnType::SmallInt => 6,
+            ColumnType::SmallIntUnsigned => 5,
+            ColumnType::MediumInt => 9,
+            ColumnType::MediumIntUnsigned => 8,
+            ColumnType::Int => 11,
+            ColumnType::IntUnsigned => 10,
+            ColumnType::BigInt | ColumnType::BigIntUnsigned => 20,
+            ColumnType::Float => 12,
+            ColumnType::Double => 22,
+            ColumnType::Decimal { precision, .. } => u32::from(precision) + 2,
+            ColumnType::Date | ColumnType::Time => 10,
+            ColumnType::DateTime | ColumnType::Timestamp => 19,
+            ColumnType::Year => 4,
+            ColumnType::Bit(w) => u32::from(w),
+            ColumnType::Enum | ColumnType::Set => 255,
+        }
+    }
+
+    pub(super) fn is_binary(&self) -> bool {
+        is_binary_collation(self.collation)
+    }
+}
+
+/// Whether a derived collation is that of a binary string, not of a number or `NULL`.
+pub(super) fn is_binary_collation(c: DerivedCollation) -> bool {
+    c.collation == Collation::Binary
+        && !matches!(
+            c.coercibility,
+            Coercibility::Numeric | Coercibility::Ignorable
+        )
+}
+
+/// Column metadata of a result.
+#[derive(Clone, Copy)]
+pub(super) struct ResultType {
+    pub col: ColumnType,
+    pub not_null: bool,
+    /// Wire length, where it differs from the length of `col`.
+    pub length: Option<u32>,
+    pub decimals: Option<u8>,
+    pub mysql_type: Option<u8>,
+}
+
+impl ResultType {
+    pub(super) fn new(col: ColumnType, not_null: bool) -> Self {
+        Self {
+            col,
+            not_null,
+            length: None,
+            decimals: None,
+            mysql_type: None,
+        }
+    }
+
+    pub(super) fn len(mut self, length: u32) -> Self {
+        self.length = Some(length);
+        self
+    }
+
+    pub(super) fn decimals(mut self, decimals: u8) -> Self {
+        self.decimals = Some(decimals);
+        self
+    }
+
+    /// A `DOUBLE` as MySQL describes one of its math functions.
+    pub(super) fn double(not_null: bool) -> Self {
+        Self::new(ColumnType::Double, not_null).len(23)
+    }
+
+    /// A signed `BIGINT` of `digits` display characters.
+    pub(super) fn int(digits: u32, not_null: bool) -> Self {
+        Self::new(ColumnType::BigInt, not_null).len(digits)
+    }
+}
+
+/// How `infer_expr_collation` derives the collation of a result.
+#[derive(Clone, Copy)]
+pub(super) enum CollationRule {
+    /// The result is not a string.
+    Numeric,
+    /// A string with the collation of the string arguments that this selects by position, or of
+    /// the connection if none of those is a string.
+    Text(fn(usize) -> bool),
+}
+
+/// The collation of a call of `f`; `arg` gives the collation of an argument.
+pub(super) fn result_collation(
+    f: &Function,
+    argc: usize,
+    connection: Collation,
+    mut arg: impl FnMut(usize) -> Result<DerivedCollation, SqlError>,
+) -> Result<DerivedCollation, SqlError> {
+    let CollationRule::Text(uses) = f.collation else {
+        return Ok(DerivedCollation::new(
+            Collation::Binary,
+            Coercibility::Numeric,
+        ));
+    };
+    let mut all = DerivedCollation::ignorable();
+    for i in (0..argc).filter(|&i| uses(i)) {
+        let c = arg(i)?;
+        if c.coercibility != Coercibility::Numeric {
+            all = resolve_binary_collation(all, c, None)?;
+        }
+    }
+    Ok(if all.coercibility == Coercibility::Ignorable {
+        DerivedCollation::new(connection, Coercibility::Coercible)
+    } else {
+        all
+    })
+}
+
+pub(super) struct Function {
+    /// Upper case.
+    pub names: &'static [&'static str],
+    pub min_args: usize,
+    pub max_args: usize,
+    /// Whether a call with this many arguments can give another value each time it is evaluated.
+    pub volatile: fn(usize) -> bool,
+    /// Whether a `CHECK` constraint may use it.
+    pub check_ok: bool,
+    pub collation: CollationRule,
+    pub result: fn(&[ArgType<'_, '_>]) -> Result<ResultType, SqlError>,
+    pub eval: for<'c, 'a> fn(&mut Call<'c, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError>,
+}
+
+impl Function {
+    /// A deterministic function of its arguments with a numeric result.
+    pub(super) const PURE: Function = Function {
+        names: &[],
+        min_args: 0,
+        max_args: 0,
+        volatile: |_| false,
+        check_ok: true,
+        collation: CollationRule::Numeric,
+        result: |_| Ok(ResultType::new(ColumnType::BigInt, false)),
+        eval: |_| Ok(EvalValue::Null),
+    };
+}
+
+impl std::fmt::Debug for Function {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.names.first().unwrap_or(&""))
+    }
+}
+
+impl PartialEq for Function {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Function {}
+
+const FAMILIES: &[&[Function]] = &[
+    numeric::FUNCTIONS,
+    compare::FUNCTIONS,
+    string::FUNCTIONS,
+    regexp::FUNCTIONS,
+    hash::FUNCTIONS,
+    info::FUNCTIONS,
+    misc::FUNCTIONS,
+    locks::FUNCTIONS,
+];
+
+pub(super) fn lookup(name: &str) -> Option<&'static Function> {
+    static BY_NAME: OnceLock<HashMap<&'static str, &'static Function>> = OnceLock::new();
+    let by_name = BY_NAME.get_or_init(|| {
+        FAMILIES
+            .iter()
+            .flat_map(|family| family.iter())
+            .flat_map(|f| f.names.iter().map(move |n| (*n, f)))
+            .collect()
+    });
+    let mut upper = [0u8; 40];
+    let upper = upper.get_mut(..name.len())?;
+    upper.copy_from_slice(name.as_bytes());
+    upper.make_ascii_uppercase();
+    by_name.get(std::str::from_utf8(upper).ok()?).copied()
+}
+
+/// One evaluation of a function call, for one row.
+pub(super) struct Call<'c, 'a, 'u, 's, 'q> {
+    pub name: &'c str,
+    pub args: &'a [Expr<'a>],
+    pub span: Span,
+    pub scope: Option<&'c QueryScope>,
+    pub src: EvalSource<'a>,
+    pub aliases: Option<&'c AliasMap<'a>>,
+    pub ctx: EvalCtx<'c>,
+    pub params: &'a [Value],
+    pub context: &'c str,
+    pub upsert: Option<UpsertEvalCtx<'a, 'u>>,
+    pub subq: Option<&'c mut SubqueryExecCtx<'s, 'q>>,
+}
+
+impl<'a> Call<'_, 'a, '_, '_, '_> {
+    pub(super) fn value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
+        eval_expr_with_upsert(
+            &self.args[i],
+            self.scope,
+            self.src,
+            self.aliases,
+            self.ctx,
+            self.params,
+            self.context,
+            self.upsert,
+            self.subq.as_deref_mut(),
+        )
+    }
+
+    pub(super) fn warn(&self, code: u16, message: String) {
+        self.ctx.config.functions.warn(code, message);
+    }
+
+    /// The call as an error message shows it.
+    pub(super) fn text_of_call(&self) -> String {
+        let args: Vec<String> = self
+            .args
+            .iter()
+            .map(|a| format_expr_brief(a, self.scope))
+            .collect();
+        format!("{}({})", self.name.to_ascii_lowercase(), args.join(","))
+    }
+
+    pub(super) fn out_of_range(&self, what: &str) -> SqlError {
+        SqlError::unsigned_out_of_range(
+            format!("{what} value is out of range in '{}'", self.text_of_call()),
+            Some(self.span),
+        )
+    }
+
+    /// The string form of the value of argument `i`.
+    pub(super) fn text_of(&self, i: usize, v: &EvalValue<'_>) -> String {
+        argument_text(&self.args[i], v)
+    }
+
+    pub(super) fn bytes_of(&self, i: usize, v: &EvalValue<'_>) -> Vec<u8> {
+        match v {
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.to_vec(),
+            EvalValue::Bit { value, width } => bit_to_be_bytes(*value, *width),
+            v => self.text_of(i, v).into_bytes(),
+        }
+    }
+
+    /// Whether the string `v` of argument `i` is read as a number: a hexadecimal or bit literal.
+    fn is_number_literal(&self, i: usize) -> bool {
+        is_number_literal(&self.args[i])
+    }
+
+    /// The value of argument `i` as a `DOUBLE`, with MySQL's warning for a string that is not
+    /// a number. `NULL` gives 0.
+    pub(super) fn real(&self, i: usize, v: &EvalValue<'_>) -> f64 {
+        double_of(&self.args[i], v, self.ctx)
+    }
+
+    /// The value of argument `i` as an integer: numbers are rounded, strings read up to the
+    /// first other character. `NULL` gives 0.
+    pub(super) fn integer(&self, i: usize, v: &EvalValue<'_>) -> i128 {
+        match v {
+            EvalValue::Int(n) => *n,
+            EvalValue::UInt(u) => i128::from(*u),
+            EvalValue::Decimal(d) => d.to_i128_rounded(),
+            EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
+                self.leading_integer(i, v)
+            }
+            EvalValue::Bytes(_) if !self.is_number_literal(i) => self.leading_integer(i, v),
+            v => self.real(i, v).round_ties_even() as i128,
+        }
+    }
+
+    fn leading_integer(&self, i: usize, v: &EvalValue<'_>) -> i128 {
+        let text = self.text_of(i, v);
+        let trimmed = text.trim();
+        if let Ok(n) = trimmed.parse::<i128>() {
+            return n;
+        }
+        self.warn(1292, format!("Truncated incorrect INTEGER value: '{text}'"));
+        let end = trimmed
+            .char_indices()
+            .find(|&(at, c)| !(c.is_ascii_digit() || (at == 0 && (c == '-' || c == '+'))))
+            .map_or(trimmed.len(), |(at, _)| at);
+        trimmed[..end].parse().unwrap_or(0)
+    }
+
+    /// The types of the arguments, for an `eval` that must treat them as `result` does.
+    pub(super) fn arg_types(&self) -> Result<Vec<ArgType<'a, 'a>>, SqlError> {
+        arg_types(
+            self.args,
+            self.scope,
+            None,
+            None,
+            None,
+            self.ctx,
+            self.params,
+            0,
+        )
+    }
+
+    /// All argument values, or `None` if one is `NULL`.
+    pub(super) fn non_null_values(&mut self) -> Result<Option<Vec<EvalValue<'a>>>, SqlError> {
+        let mut out = Vec::with_capacity(self.args.len());
+        for i in 0..self.args.len() {
+            let v = self.value(i)?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(None);
+            }
+            out.push(v);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Whether the call `name(..)` with `argc` arguments must be evaluated each time.
+pub(super) fn is_volatile(name: &str, argc: usize) -> bool {
+    lookup(name).is_some_and(|f| (f.volatile)(argc))
+}
+
+fn is_number_literal(expr: &Expr<'_>) -> bool {
+    matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..))
+}
+
+fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> f64 {
+    let warn = |text: &str| {
+        let message = format!("Truncated incorrect DOUBLE value: '{text}'");
+        ctx.config.functions.warn(1292, message);
+    };
+    match v {
+        EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {}
+        EvalValue::Bytes(_) if !is_number_literal(arg) => {}
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
+            // `2024-01-02 03:04:05` is the number 20240102030405.
+            let digits: String = eval_value_to_string(v)
+                .char_indices()
+                .filter(|&(at, c)| c.is_ascii_digit() || c == '.' || (c == '-' && at == 0))
+                .map(|(_, c)| c)
+                .collect();
+            return digits.parse().unwrap_or(0.0);
+        }
+        v => return eval_as_f64(v).unwrap_or(0.0),
+    }
+    let text = argument_text(arg, v);
+    match text.trim().parse::<f64>() {
+        Ok(f) if f.is_finite() => f,
+        _ => {
+            if !text.trim().is_empty() {
+                warn(&text);
+            }
+            parse_leading_f64_mysql(&text)
+        }
+    }
+}
+
+/// A string, temporal or hexadecimal argument of `ABS`, `CEIL`, `FLOOR` or `ROUND` as the number
+/// MySQL computes with.
+pub(super) fn numeric_argument<'a>(
+    arg: &Expr<'_>,
+    v: EvalValue<'a>,
+    ctx: EvalCtx<'_>,
+) -> EvalValue<'a> {
+    match v {
+        EvalValue::Bytes(ref b) if is_number_literal(arg) => {
+            EvalValue::UInt(b.iter().fold(0, |acc, &b| acc << 8 | u64::from(b)))
+        }
+        EvalValue::Text(_)
+        | EvalValue::Json(_)
+        | EvalValue::Bytes(_)
+        | EvalValue::RawStringBytes(_)
+        | EvalValue::Date(_)
+        | EvalValue::DateTime(_)
+        | EvalValue::Time(_) => EvalValue::Float(double_of(arg, &v, ctx)),
+        v => v,
+    }
+}
+
+/// Whether [`numeric_argument`] makes a `DOUBLE` of arguments of this type.
+pub(super) fn read_as_double(arg: &Expr<'_>, col: ColumnType) -> bool {
+    // MySQL types the result for a literal `NULL` as `DOUBLE`.
+    if matches!(arg.kind, ExprKind::NullLit) {
+        return true;
+    }
+    !is_number_literal(arg)
+        && matches!(
+            col,
+            ColumnType::Varchar(_)
+                | ColumnType::Char(_)
+                | ColumnType::Text
+                | ColumnType::VarBinary(_)
+                | ColumnType::Binary(_)
+                | ColumnType::Blob
+                | ColumnType::Json
+                | ColumnType::Date
+                | ColumnType::DateTime
+                | ColumnType::Timestamp
+                | ColumnType::Time
+        )
+}
