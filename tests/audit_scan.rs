@@ -492,6 +492,178 @@ fn tables_in_memory_give_the_same_results() {
     compare_in(&SharedCatalog::new(), "in memory");
 }
 
+/// Conditions with subqueries on every column type, that depend on the row through `=` or not at all.
+fn set_queries() -> Vec<(String, String)> {
+    let mut conditions = Vec::new();
+    let columns = NAMES.split(", ").filter(|c| *c != "js");
+    for c in columns {
+        conditions.extend([
+            format!("EXISTS (SELECT 1 FROM wide w WHERE w.{c} = t.{c} AND w.id < 60)"),
+            format!("NOT EXISTS (SELECT 1 FROM heap h WHERE h.{c} = t.{c} AND h.ti = t.ti)"),
+            format!("{c} IN (SELECT {c} FROM wide WHERE id < 60 AND {c} IS NOT NULL)"),
+            format!("NOT {c} IN (SELECT w.{c} FROM wide w WHERE w.y = t.y)"),
+        ]);
+    }
+    conditions.extend(
+        [
+            // Types that differ.
+            "i IN (SELECT de FROM heap)",
+            "de IN (SELECT i FROM heap)",
+            "de = ANY (SELECT ti FROM heap WHERE ti = de)",
+            "fl IN (SELECT db FROM wide)",
+            "bu IN (SELECT i FROM heap)",
+            "i IN (SELECT bu FROM heap)",
+            "dt IN (SELECT ts FROM wide)",
+            "EXISTS (SELECT 1 FROM wide w WHERE w.ts = t.dt)",
+            "vc IN (SELECT vb FROM wide)",
+            "bn IN (SELECT vc FROM wide)",
+            "i IN (SELECT vc FROM wide)",
+            "id IN (SELECT i + 1 FROM heap)",
+            // NULL on either side, and no rows at all.
+            "ti NOT IN (SELECT ti FROM heap)",
+            "ti NOT IN (SELECT ti FROM heap WHERE ti IS NOT NULL)",
+            "ti NOT IN (SELECT ti FROM heap WHERE id < 0)",
+            "ti NOT IN (SELECT h.ti FROM heap h WHERE h.su = t.su AND h.id < 90)",
+            "ti <> ALL (SELECT ti FROM heap WHERE id < 40 AND ti > 0)",
+            // Several conditions, some of which have no set.
+            "i > 0 AND id IN (SELECT i FROM heap) AND EXISTS (SELECT 1 FROM wide w WHERE w.y = t.y)",
+            "ti > 5 AND EXISTS (SELECT 1 FROM heap h WHERE h.ti < t.ti AND h.su = t.su)",
+            "id < 3 AND EXISTS (SELECT 1 FROM heap h WHERE h.id = t.id)",
+            "id = 5 AND EXISTS (SELECT 1 FROM heap h WHERE h.id = t.id)",
+            "EXISTS (SELECT 1 FROM heap h JOIN wide w ON w.id = h.id WHERE h.ti = t.ti AND w.y > 2000)",
+            "EXISTS (SELECT 1 FROM heap h WHERE h.ti = t.ti LIMIT 3)",
+            "ti IN (SELECT h.ti FROM heap h WHERE h.y = t.y ORDER BY h.id LIMIT 3)",
+            "ti IN (SELECT DISTINCT ti FROM heap ORDER BY ti LIMIT 4)",
+            "ti IN (SELECT ti FROM heap WHERE id < 9 UNION SELECT ti FROM wide WHERE id < 9)",
+            "ti IN (SELECT MAX(h.ti) FROM heap h GROUP BY h.y)",
+            "ti IN (SELECT h.ti + t.ti FROM heap h WHERE h.y = t.y)",
+            "(ti IN (SELECT ti FROM heap WHERE id < 9) OR y = 2001)",
+            "EXISTS (SELECT 1 FROM heap h WHERE h.i = t.i AND EXISTS (SELECT 1 FROM wide w WHERE w.id = h.id))",
+            "id IN (SELECT h.id FROM heap h WHERE h.ti IN (SELECT w.ti FROM wide w WHERE w.y = t.y))",
+            "js IN (SELECT js FROM heap)",
+        ]
+        .map(str::to_owned),
+    );
+    conditions
+        .into_iter()
+        .flat_map(|condition| {
+            [
+                (
+                    "id, vc".to_owned(),
+                    format!("t WHERE {condition} ORDER BY id"),
+                ),
+                (
+                    "COUNT(*), MIN(id), MAX(vc)".to_owned(),
+                    format!("t WHERE {condition}"),
+                ),
+                // An index has all columns.
+                (
+                    "COUNT(*), SUM(id)".to_owned(),
+                    format!("small t WHERE {}", condition.replace("js", "vb")),
+                ),
+            ]
+        })
+        .collect()
+}
+
+/// Runs queries as they are, and in a session that evaluates every subquery for every row.
+fn check_sets(s: &mut Session, reference: &mut Session, label: &str) {
+    let outcome = |s: &mut Session, sql: &str| match s.execute_one(sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => Ok(rows),
+        Ok(_) => panic!("{sql}: no rows"),
+        Err(e) => {
+            assert_ne!(e.errno, 1064, "{sql}: {}", e.message);
+            Err(format!("{} {}", e.errno, e.message))
+        }
+    };
+    let mut failures = String::new();
+    let (mut found, mut errors) = (0, 0);
+    let queries = set_queries();
+    for (items, rest) in &queries {
+        let sql = format!("SELECT {items} FROM {rest}");
+        let (fast, slow) = (outcome(s, &sql), outcome(reference, &sql));
+        errors += usize::from(slow.is_err());
+        found += usize::from(slow.as_ref().is_ok_and(|rows| match rows.first() {
+            Some(row) => row[0] != Value::BigInt(0),
+            None => false,
+        }));
+        if fast != slow {
+            let show = |r: &Result<Vec<Vec<Value>>, String>| match r {
+                Ok(rows) => format!("{} rows: {:?}", rows.len(), &rows[..rows.len().min(4)]),
+                Err(e) => format!("error {e}"),
+            };
+            writeln!(
+                failures,
+                "[{label}] {sql}\n  sets:   {}\n  normal: {}",
+                show(&fast),
+                show(&slow)
+            )
+            .unwrap();
+        }
+    }
+    assert!(failures.is_empty(), "{failures}");
+    assert!(
+        found * 2 > queries.len() && errors * 8 < queries.len(),
+        "[{label}] {found} of {} queries return rows, {errors} fail",
+        queries.len()
+    );
+}
+
+#[test]
+fn subqueries_as_sets_give_the_same_results_on_stored_tables() {
+    let dir = TempDir::new();
+    compare_sets(&SharedCatalog::open(&dir.0).unwrap(), "stored");
+}
+
+#[test]
+fn subqueries_as_sets_give_the_same_results_in_memory() {
+    compare_sets(&SharedCatalog::new(), "in memory");
+}
+
+fn compare_sets(sc: &SharedCatalog, label: &str) {
+    let mut a = session(sc);
+    load(&mut a);
+    exec(&mut a, "DELETE FROM t WHERE id > 200");
+    // Their numbers go down from 1000.
+    exec(&mut a, "DELETE FROM heap WHERE id <= 900");
+    exec(&mut a, "DELETE FROM wide WHERE id <= 900");
+    exec(&mut a, "UPDATE heap SET id = 1001 - id");
+    exec(&mut a, "UPDATE wide SET id = 1001 - id");
+    exec(
+        &mut a,
+        &format!("CREATE TABLE small (id INT PRIMARY KEY, {COLUMNS})"),
+    );
+    exec(&mut a, "INSERT INTO small SELECT * FROM t");
+    for c in NAMES.split(", ").filter(|c| !matches!(*c, "id" | "js")) {
+        exec(&mut a, &format!("CREATE INDEX k_{c} ON small ({c})"));
+    }
+    exec(&mut a, "CREATE INDEX k_ti_y ON heap (ti, y)");
+    exec(&mut a, "CREATE INDEX k_i ON wide (i)");
+    let reference = |sc: &SharedCatalog| {
+        let mut s = session(sc);
+        s.config_mut().force_full_scan = true;
+        s
+    };
+    check_sets(&mut a, &mut reference(sc), label);
+
+    exec(&mut a, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
+    let mut before = reference(sc);
+    exec(&mut before, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
+    let mut r = Random(99);
+    let mut b = session(sc);
+    for table in ["t", "heap", "wide", "small"] {
+        exec(&mut b, &format!("DELETE FROM {table} WHERE id % 7 = 1"));
+        exec(
+            &mut b,
+            &format!("UPDATE {table} SET ti = 3, i = id WHERE id % 5 = 0"),
+        );
+        insert(&mut b, table, &mut r, [9000, 9001].into_iter());
+    }
+    check_sets(&mut a, &mut before, &format!("{label}, snapshot"));
+    exec(&mut a, "COMMIT");
+    check_sets(&mut a, &mut reference(sc), &format!("{label}, later"));
+}
+
 #[test]
 fn an_aggregate_of_no_rows_is_one_row() {
     let dir = TempDir::new();

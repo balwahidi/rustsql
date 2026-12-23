@@ -19,7 +19,7 @@ use crate::hash_join::{
 /// Index lookups before a hash table is considered. The threshold doubles after each try.
 const FIRST_HASH_CHECK: u64 = 128;
 /// A hash table pays off when the inner table has at most this many rows per lookup so far.
-const HASH_ROWS_PER_PROBE: u64 = 8;
+pub(super) const HASH_ROWS_PER_PROBE: u64 = 8;
 /// Largest number of inner rows kept in memory for one subquery.
 const MAX_HASHED_ROWS: usize = 2_000_000;
 
@@ -84,6 +84,8 @@ pub(super) struct CorrelatedQuery {
     probe: Option<IndexProbe>,
     has_aggregate: bool,
     projects_outer: bool,
+    /// The column that is selected, if the select list is a column.
+    selected: Option<usize>,
     collation: DerivedCollation,
     state: RefCell<State>,
 }
@@ -118,22 +120,32 @@ pub(super) fn run(
     if ctx.config.force_full_scan {
         return Ok(None);
     }
-    let prepared = match sq.cache.get(&key) {
-        Some(CachedSubquery::Correlated(prepared)) => prepared.clone(),
-        _ => {
-            let prepared = CorrelatedQuery::prepare(sq, stmt, outer, want, ctx, params)
-                .ok()
-                .flatten()
-                .map(Rc::new);
-            sq.cache
-                .insert(key, CachedSubquery::Correlated(prepared.clone()));
-            prepared
-        }
-    };
-    match prepared {
+    match prepared(sq, key, stmt, outer, want, ctx, params) {
         Some(prepared) => prepared.run(sq, stmt, outer, want, ctx, params),
         None => Ok(None),
     }
+}
+
+/// The subquery at `key`, prepared for any outer row. The values of the outer row are not used.
+pub(super) fn prepared(
+    sq: &mut SubqueryExecCtx<'_, '_>,
+    key: (usize, usize),
+    stmt: &SelectStmt<'_>,
+    outer: &OuterCtx<'_>,
+    want: Want,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Option<Rc<CorrelatedQuery>> {
+    if let Some(CachedSubquery::Correlated(prepared)) = sq.cache.get(&key) {
+        return prepared.clone();
+    }
+    let prepared = CorrelatedQuery::prepare(sq, stmt, outer, want, ctx, params)
+        .ok()
+        .flatten()
+        .map(Rc::new);
+    sq.cache
+        .insert(key, CachedSubquery::Correlated(prepared.clone()));
+    prepared
 }
 
 impl CorrelatedQuery {
@@ -220,6 +232,7 @@ impl CorrelatedQuery {
         }
 
         let mut projects_outer = false;
+        let mut selected = None;
         let mut collation = DerivedCollation::ignorable();
         if want == Want::Values {
             let [item] = expanded.as_slice() else {
@@ -229,6 +242,7 @@ impl CorrelatedQuery {
             match item.kind {
                 ExpandedSelectKind::ColumnGlobal(g) => {
                     needed_cols.insert(g);
+                    selected = Some(g);
                 }
                 ExpandedSelectKind::Expr(e) => {
                     let Some(u) = uses(e, &scope, &outer_scope)? else {
@@ -236,6 +250,9 @@ impl CorrelatedQuery {
                     };
                     if expr_has_window(e) {
                         return Ok(None);
+                    }
+                    if matches!(e.kind, ExprKind::Column { .. }) {
+                        selected = u.inner.first().copied();
                     }
                     needed_cols.extend(u.inner);
                     projects_outer = u.outer;
@@ -283,9 +300,69 @@ impl CorrelatedQuery {
             probe,
             has_aggregate,
             projects_outer,
+            selected,
             collation,
             state: RefCell::default(),
         }))
+    }
+
+    /// Whether the outer row matters through the key terms only, so that sets of the inner values
+    /// answer the condition.
+    pub(super) fn is_set_lookup(&self, stmt: &SelectStmt<'_>, want: Want) -> bool {
+        self.mixed_terms.is_empty()
+            && !self.has_aggregate
+            && !self.projects_outer
+            && (want == Want::Exists || (stmt.limit.is_none() && self.selected.is_some()))
+    }
+
+    /// The inner table, if it is the only one and the key terms are found through an index.
+    pub(super) fn indexed_table(&self) -> Option<&BoundTable> {
+        self.probe.as_ref().map(|_| &self.scope.tables[0])
+    }
+
+    /// Type and collation of the column that is selected.
+    pub(super) fn selected_column(&self) -> Option<(ColumnType, DerivedCollation)> {
+        let (_, column) = find_col_def_by_global(&self.scope, self.selected?)?;
+        Some((column.col_type, self.collation))
+    }
+
+    /// The outer sides of the key terms.
+    pub(super) fn outer_keys<'t>(
+        &self,
+        terms: &[&'t Expr<'t>],
+    ) -> Vec<(&'t Expr<'t>, HashJoinDomain)> {
+        self.keys
+            .iter()
+            .filter_map(|key| match &terms[key.term].kind {
+                ExprKind::Binary { left, right, .. } => {
+                    let outer_side = if key.outer_is_left { left } else { right };
+                    Some((&**outer_side, key.domain))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The inner sides of the key terms, and then the selected column if `with_value`, of all rows
+    /// that some outer row can match. Returns `None` if there are too many.
+    pub(super) fn set_rows(
+        &self,
+        sq: &mut SubqueryExecCtx<'_, '_>,
+        stmt: &SelectStmt<'_>,
+        terms: &[&Expr<'_>],
+        with_value: bool,
+        ctx: EvalCtx<'_>,
+        params: &[Value],
+    ) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
+        let selected = self.selected.filter(|_| with_value);
+        let cols: Vec<usize> = self
+            .keys
+            .iter()
+            .map(|k| k.global_col)
+            .chain(selected)
+            .collect();
+        let rows = self.inner_rows(sq, stmt, terms, &cols, ctx, params)?;
+        Ok((rows.len() <= MAX_HASHED_ROWS).then_some(rows))
     }
 
     fn run(
@@ -494,24 +571,24 @@ impl CorrelatedQuery {
         state.hashed.clone()
     }
 
-    /// Runs the subquery without its outer terms and groups the rows by key.
-    fn build_hash(
+    /// The given columns of the inner rows that pass the terms without outer columns.
+    fn inner_rows(
         &self,
         sq: &mut SubqueryExecCtx<'_, '_>,
         stmt: &SelectStmt<'_>,
         terms: &[&Expr<'_>],
+        cols: &[usize],
         ctx: EvalCtx<'_>,
         params: &[Value],
-    ) -> Result<Option<HashedRows>, SqlError> {
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
         let span = Span::new(0, 0, 0, 0);
         let ident = |name: &str| Ident {
             name: Cow::Owned(name.to_owned()),
             quoted: true,
             span,
         };
-        let cols: Vec<usize> = self.needed_cols.iter().copied().collect();
         let mut projection = Vec::with_capacity(cols.len());
-        for &global in &cols {
+        for &global in cols {
             let (bt, col) = find_col_def_by_global(&self.scope, global)
                 .ok_or_else(|| SqlError::unsupported("unknown column", None))?;
             projection.push(SelectProjectionItem::Expr {
@@ -527,32 +604,21 @@ impl CorrelatedQuery {
                 raw_text: Cow::Borrowed(""),
             });
         }
-        let where_clause =
-            self.inner_terms
-                .iter()
-                .map(|&i| terms[i].clone())
-                .reduce(|left, right| Expr {
-                    span,
-                    kind: ExprKind::Binary {
-                        op: BinaryOp::And,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                    },
-                });
+        let inner_terms: Vec<&Expr<'_>> = self.inner_terms.iter().map(|&i| terms[i]).collect();
         let inner = SelectStmt {
             ctes: Vec::new(),
             distinct: false,
             projection,
             from: stmt.from.clone(),
             joins: stmt.joins.clone(),
-            where_clause,
+            where_clause: combine_and_exprs(&inner_terms),
             group_by: Vec::new(),
             having: None,
             order_by: Vec::new(),
             limit: None,
             lock: None,
         };
-        let found = execute_select_inner(
+        Ok(execute_select_inner(
             sq.store,
             &inner,
             ctx,
@@ -563,7 +629,20 @@ impl CorrelatedQuery {
             false,
             None,
         )?
-        .rows;
+        .rows)
+    }
+
+    /// Runs the subquery without its outer terms and groups the rows by key.
+    fn build_hash(
+        &self,
+        sq: &mut SubqueryExecCtx<'_, '_>,
+        stmt: &SelectStmt<'_>,
+        terms: &[&Expr<'_>],
+        ctx: EvalCtx<'_>,
+        params: &[Value],
+    ) -> Result<Option<HashedRows>, SqlError> {
+        let cols: Vec<usize> = self.needed_cols.iter().copied().collect();
+        let found = self.inner_rows(sq, stmt, terms, &cols, ctx, params)?;
         if found.len() > MAX_HASHED_ROWS {
             return Ok(None);
         }

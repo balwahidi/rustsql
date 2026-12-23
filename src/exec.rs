@@ -26192,7 +26192,14 @@ fn execute_select_inner(
                 && stmt.joins.is_empty()
                 && exists_target_rows.is_none();
             scan::scan_base_table(
-                store,
+                &mut SubqueryExecCtx {
+                    store,
+                    outer: outer_ctx,
+                    ctes: active_ctes,
+                    depth,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                },
                 stmt,
                 foldable.then_some(expanded.as_slice()),
                 &scan::Scan {
@@ -26208,7 +26215,8 @@ fn execute_select_inner(
         } else {
             None
         };
-        let base_filtered = one_pass.is_some();
+        // Terms that are still to be evaluated row by row.
+        let mut row_terms = base_only_terms.clone();
         if let Some(scanned) = one_pass {
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
                 tel.base_scan = OpTiming::from_elapsed(start.elapsed(), scanned.read, 1);
@@ -26216,6 +26224,7 @@ fn execute_select_inner(
                     tel.base_filter = Some(OpTiming::from_elapsed(Duration::ZERO, scanned.kept, 1));
                 }
             }
+            row_terms = scanned.unchecked;
             combined_rows = match scanned.rows {
                 scan::ScannedRows::Rows(rows) => rows,
                 scan::ScannedRows::Groups(groups) => {
@@ -26239,7 +26248,7 @@ fn execute_select_inner(
             }
         }
 
-        if !base_filtered && !base_only_terms.is_empty() {
+        if !row_terms.is_empty() {
             let t_bf = collect_timing.then(Instant::now);
             let mut filtered = Vec::with_capacity(combined_rows.len());
             for (row_idx, row) in combined_rows.into_iter().enumerate() {
@@ -26248,7 +26257,7 @@ fn execute_select_inner(
                     ctx.check_cancelled()?;
                 }
                 let mut keep = true;
-                for term in &base_only_terms {
+                for term in &row_terms {
                     let mut sq = SubqueryExecCtx {
                         store,
                         outer: outer_ctx,

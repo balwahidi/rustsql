@@ -8,8 +8,11 @@
 //! the interpreter, so results are the same. Callers get `None` or `false` for the shapes this
 //! module leaves to the normal path.
 
+mod membership;
+
 use std::cell::OnceCell;
 
+use self::membership::{Candidate, Membership};
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
@@ -158,6 +161,9 @@ pub(super) struct Scan<'a> {
     pub(super) needed: Option<u64>,
 }
 
+/// Rows that passed a filter, and the number of rows read.
+type FilteredRows = (Vec<Vec<Value>>, u64);
+
 impl Scan<'_> {
     /// Passes every row to `visit` until it returns `false`. Returns `false`, having visited
     /// nothing, if the access method is not one that this module reads.
@@ -213,16 +219,56 @@ impl Scan<'_> {
             end: None,
             end_inc: true,
         }];
-        let ranges: &[KeyRange] = match self.method {
-            AccessMethod::FullScan | AccessMethod::CoveringPkScan => &whole_table,
-            AccessMethod::PrimaryRange { ranges, .. } => ranges,
-            _ => return Ok(false),
-        };
         let name = &self.bt.table_name;
         let changes = store
             .snapshot_change_flags(name)?
             .filter(|&(_, has_local, has_history, _)| has_local || has_history)
             .map(|(table_id, _, has_history, snap)| Changes::new(table_id, has_history, snap));
+        let ranges: &[KeyRange] = match self.method {
+            AccessMethod::FullScan | AccessMethod::CoveringPkScan => &whole_table,
+            AccessMethod::PrimaryRange { ranges, .. } => ranges,
+            _ => {
+                let Some((idx_pos, ranges)) = self.covering_index() else {
+                    return Ok(false);
+                };
+                if changes.is_none()
+                    && let QueryStore::Persistent { store, overlay, .. } = store
+                {
+                    for range in ranges.as_deref().unwrap_or(&whole_table) {
+                        let mut stopped = false;
+                        let mut failure = None;
+                        store.visit_index_rows(
+                            *overlay,
+                            name,
+                            idx_pos,
+                            range.start.as_deref(),
+                            range.start_inc,
+                            range.end.as_deref(),
+                            range.end_inc,
+                            &mut |row| {
+                                let go_on = visit(RowRef::values(row)).unwrap_or_else(|err| {
+                                    failure = Some(err);
+                                    false
+                                });
+                                stopped |= !go_on;
+                                Ok(go_on)
+                            },
+                        )?;
+                        if let Some(err) = failure {
+                            return Err(err);
+                        }
+                        if stopped {
+                            break;
+                        }
+                    }
+                    return Ok(true);
+                }
+                if ranges.is_some() {
+                    return Ok(false);
+                }
+                &whole_table
+            }
+        };
         let in_key_order = self.in_key_order(store);
         if !in_key_order && matches!(self.method, AccessMethod::PrimaryRange { .. }) {
             return Ok(false);
@@ -313,6 +359,79 @@ impl Scan<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// The index that has every needed column, if it is read instead of the table, and the ranges of
+    /// it that are read, or `None` for all of it.
+    fn covering_index(&self) -> Option<(usize, Option<Cow<'_, [KeyRange]>>)> {
+        match self.method {
+            AccessMethod::CoveringIndexScan { idx_pos } => Some((*idx_pos, None)),
+            AccessMethod::SecondaryRange {
+                idx_pos,
+                ranges,
+                covering: true,
+                ..
+            } => Some((*idx_pos, Some(Cow::Borrowed(ranges)))),
+            AccessMethod::SecondaryRef {
+                idx_pos,
+                prefix,
+                covering: true,
+                ..
+            } => {
+                let range = KeyRange {
+                    start: Some(prefix.clone()),
+                    start_inc: true,
+                    end: next_prefix_key(prefix),
+                    end_inc: false,
+                };
+                Some((*idx_pos, Some(Cow::Owned(vec![range]))))
+            }
+            _ => None,
+        }
+    }
+
+    /// Up to `limit` rows that pass the filter, in key order, and the number of rows read. Returns
+    /// `None` if the access method is not one that this module reads.
+    fn filtered(
+        &self,
+        store: &mut QueryStore<'_>,
+        compiler: &Compiler<'_>,
+        filter: &RowFilter<'_>,
+        limit: Option<usize>,
+    ) -> Result<Option<FilteredRows>, SqlError> {
+        let env = &compiler.env;
+        // An index has an order of its own, and may not have the primary key.
+        let in_key_order = self.covering_index().is_some() || self.in_key_order(store);
+        let schema = &self.bt.schema;
+        let scan = Scan {
+            needed: if in_key_order {
+                self.needed
+            } else {
+                // The key is needed for sorting.
+                self.needed
+                    .and_then(|needed| Some(needed | primary_key_columns(schema)?))
+            },
+            ..*self
+        };
+        let mut rows = Vec::new();
+        let mut read = 0;
+        let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
+            read += 1;
+            if filter.matches(&row, env)? {
+                rows.push(row.into_values()?);
+            }
+            Ok(limit.is_none_or(|limit| rows.len() < limit))
+        })?;
+        if !in_key_order {
+            // The normal path gives rows in this order.
+            let mut keyed = rows
+                .into_iter()
+                .map(|row| Ok((encode_raw_pk(schema, &row)?, row)))
+                .collect::<Result<Vec<_>, SqlError>>()?;
+            keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            rows = keyed.into_iter().map(|(_, row)| row).collect();
+        }
+        Ok(scanned.then_some((rows, read)))
     }
 
     /// Whether rows are stored by their key. Otherwise the table has row ids of its own, and its
@@ -542,6 +661,8 @@ enum Pred<'e> {
         expr: &'e Expr<'e>,
     },
     Truth(Node<'e>, Span),
+    /// A subquery condition.
+    Member(Box<Membership<'e>>),
     Interpreted(&'e Expr<'e>),
 }
 
@@ -706,6 +827,7 @@ impl Pred<'_> {
                 _ => interpret_condition(expr, row, env)?,
             },
             Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, *span)?,
+            Self::Member(membership) => membership.eval(row, env)?,
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
     }
@@ -885,6 +1007,17 @@ impl<'c> Compiler<'c> {
             .chain(terms.iter().map(|term| self.pred(term)))
             .collect::<Option<_>>()
             .map(RowFilter)
+    }
+
+    /// The outer side of a correlated subquery's key term.
+    fn outer_key<'e>(&self, expr: &'e Expr<'e>, domain: HashJoinDomain) -> Option<Node<'e>> {
+        let node = self.node(expr)?;
+        let known = match &node {
+            Node::Column(_) => self.column_type(&node).is_some(),
+            Node::Const(value) => membership::is_in_domain(value, domain),
+            _ => false,
+        };
+        known.then_some(node)
     }
 
     fn column(&self, idx: usize) -> Node<'static> {
@@ -1810,20 +1943,27 @@ pub(super) enum ScannedRows {
     Groups(GroupedRows),
 }
 
-pub(super) struct Scanned {
+pub(super) struct Scanned<'e> {
     pub(super) rows: ScannedRows,
+    /// `WHERE` terms that the rows have not been checked against.
+    pub(super) unchecked: Vec<&'e Expr<'e>>,
     /// Rows read.
     pub(super) read: u64,
     /// Rows that passed the filter.
     pub(super) kept: u64,
 }
 
+/// Rows read to see whether there are enough of them to run a subquery once for all.
+const FIRST_TRIAL_ROWS: usize = 2;
+/// How much longer each trial is than the one before.
+const TRIAL_GROWTH: usize = 8;
+
 /// Reads the first table of a query, filters its rows and, if the select list is given, groups
 /// them. Without grouping at most `limit` rows are returned. Returns `None` if the normal path has
 /// to do it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scan_base_table<'e>(
-    store: &mut QueryStore<'_>,
+    sq: &mut SubqueryExecCtx<'_, '_>,
     stmt: &'e SelectStmt<'e>,
     grouped_items: Option<&[ExpandedSelectItem<'e>]>,
     scan: &Scan<'_>,
@@ -1831,24 +1971,70 @@ pub(super) fn scan_base_table<'e>(
     terms: &[&'e Expr<'e>],
     limit: Option<usize>,
     env: Env<'_>,
-) -> Result<Option<Scanned>, SqlError> {
-    if !matches!(
+) -> Result<Option<Scanned<'e>>, SqlError> {
+    let is_table_scan = matches!(
         scan.method,
         AccessMethod::FullScan | AccessMethod::CoveringPkScan | AccessMethod::PrimaryRange { .. }
-    ) {
+    );
+    if !is_table_scan && scan.covering_index().is_none() {
         return Ok(None);
     }
     let compiler = Compiler::new(env);
-    let Some(filter) = compiler.filter(pushed_filter, terms) else {
+    let (with_subquery, simple): (Vec<_>, Vec<_>) =
+        terms.iter().partition(|term| expr_has_subquery(term));
+    let Some(mut filter) = compiler.filter(pushed_filter, &simple) else {
         return Ok(None);
     };
-    let (mut read, mut kept) = (0, 0);
+
+    let mut unchecked = Vec::new();
+    let mut candidates = Vec::new();
+    for term in with_subquery {
+        match Candidate::new(term, sq, &env) {
+            Some(candidate) => candidates.push((term, candidate)),
+            None => unchecked.push(term),
+        }
+    }
+    if !candidates.is_empty() {
+        let mut trial = FIRST_TRIAL_ROWS;
+        loop {
+            let found = scan.filtered(sq.store, &compiler, &filter, Some(trial))?;
+            let Some((rows, read)) = found else {
+                return Ok(None);
+            };
+            if rows.len() < trial {
+                unchecked.extend(candidates.iter().map(|(term, _)| *term));
+                return Ok(Some(Scanned {
+                    kept: rows.len() as u64,
+                    rows: ScannedRows::Rows(rows),
+                    unchecked,
+                    read,
+                }));
+            }
+            let mut enough = true;
+            for (_, candidate) in &candidates {
+                enough = enough && candidate.pays_off(trial as u64, sq.store, env.ctx)?;
+            }
+            if enough {
+                break;
+            }
+            trial *= TRIAL_GROWTH;
+        }
+        for (term, candidate) in candidates {
+            match candidate.build(sq, &compiler)? {
+                Some(pred) => filter.0.push(pred),
+                None => unchecked.push(term),
+            }
+        }
+    }
+
     if let Some(items) = grouped_items
+        && unchecked.is_empty()
         && let Some(plan) = GroupPlan::new(&compiler, stmt, items)
     {
         let mut groups = Groups::new(&plan);
         let mut supported = true;
-        let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
+        let (mut read, mut kept) = (0, 0);
+        let scanned = scan.run(sq.store, env.ctx, compiler.width(), &mut |row| {
             read += 1;
             if filter.matches(&row, &env)? {
                 kept += 1;
@@ -1859,48 +2045,22 @@ pub(super) fn scan_base_table<'e>(
         if scanned && supported {
             return Ok(Some(Scanned {
                 rows: ScannedRows::Groups(groups.finish()?),
+                unchecked,
                 read,
                 kept,
             }));
         }
     }
-    if terms.is_empty() {
+    if filter.0.len() == usize::from(pushed_filter.is_some()) {
         // Every row is needed as it is.
         return Ok(None);
     }
-    let in_key_order = scan.in_key_order(store);
-    let schema = &scan.bt.schema;
-    let scan = Scan {
-        needed: if in_key_order {
-            scan.needed
-        } else {
-            // The key is needed for sorting.
-            scan.needed
-                .and_then(|needed| Some(needed | primary_key_columns(schema)?))
-        },
-        ..*scan
-    };
-    let mut rows = Vec::new();
-    read = 0;
-    let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
-        read += 1;
-        if filter.matches(&row, &env)? {
-            rows.push(row.into_values()?);
-        }
-        Ok(limit.is_none_or(|limit| rows.len() < limit))
-    })?;
-    if !in_key_order {
-        // The normal path gives rows in this order.
-        let mut keyed = rows
-            .into_iter()
-            .map(|row| Ok((encode_raw_pk(schema, &row)?, row)))
-            .collect::<Result<Vec<_>, SqlError>>()?;
-        keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        rows = keyed.into_iter().map(|(_, row)| row).collect();
-    }
-    Ok(scanned.then_some(Scanned {
+    let limit = limit.filter(|_| unchecked.is_empty());
+    let found = scan.filtered(sq.store, &compiler, &filter, limit)?;
+    Ok(found.map(|(rows, read)| Scanned {
         kept: rows.len() as u64,
         rows: ScannedRows::Rows(rows),
+        unchecked,
         read,
     }))
 }

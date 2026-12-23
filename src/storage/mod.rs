@@ -43,7 +43,7 @@ use crate::storage::format::{
     DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
     PageType, RawColSpan, RowColFilter, StorageError, Superblock,
     compare_raw_encoded_col_with_collation, decode_f32_key, decode_f64_key, decode_i8_key,
-    decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key, decode_row,
+    decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key, decode_index_row, decode_row,
     decode_row_projected, decode_secondary_index_key, decode_u16_key, decode_u64_key,
     encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key, encode_i32_key, encode_i64_key,
     encode_i128_key, encode_index_prefix, encode_pk_locator, encode_raw_row_text_cells, encode_row,
@@ -2411,6 +2411,64 @@ impl PersistentStore {
             None => {
                 BTree::visit_range(&mut self.pager, root, start, start_inc, end, end_inc, visit)
             }
+        }
+    }
+
+    /// Calls `visit` with a row for each entry of an index in the given key range, in key order,
+    /// until it returns `false`. The row holds the columns that the index has; the others are
+    /// `NULL`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn visit_index_rows(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        visit: &mut dyn FnMut(&[Value]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        let entries = overlay.map_or(&self.entries, |ov| &ov.staged_entries);
+        let entry = entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        let index = &entry.schema.indexes[idx_pos];
+        let columns = &entry.schema.columns;
+        let clustered_pk = (entry.layout_mode == TableLayoutMode::Clustered)
+            .then_some(entry.schema.pk_index)
+            .flatten();
+        let root = index.root_page_id;
+        let mut row = vec![Value::Null; columns.len()];
+        let mut visit_entry = |key: &[u8], _: &[u8]| {
+            decode_index_row(key, columns, &index.columns, clustered_pk, &mut row)?;
+            visit(&row)
+        };
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::visit_range(
+                    &mut reader,
+                    root,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    &mut visit_entry,
+                )
+            }
+            None => BTree::visit_range(
+                &mut self.pager,
+                root,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                &mut visit_entry,
+            ),
         }
     }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -1462,11 +1463,11 @@ pub fn encode_pk_locator(
 }
 
 /// Decodes a clustered primary key locator back into `(decoded_pk_value, raw_primary_tree_key)`.
-pub fn decode_pk_locator(
-    bytes: &[u8],
+pub fn decode_pk_locator<'a>(
+    bytes: &'a [u8],
     pos: &mut usize,
     pk_col: &ColumnDef,
-) -> Result<(Value, Vec<u8>), StorageError> {
+) -> Result<(Value, Cow<'a, [u8]>), StorageError> {
     let pk_type = pk_col.col_type;
     let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
     match pk_type {
@@ -1478,7 +1479,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated TINYINT PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::TinyInt(decode_i8_key(slice)?), slice.to_vec()))
+            Ok((Value::TinyInt(decode_i8_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::SmallInt => {
             let end = pos.checked_add(2).ok_or_else(|| {
@@ -1488,7 +1489,10 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated SMALLINT PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::SmallInt(decode_i16_key(slice)?), slice.to_vec()))
+            Ok((
+                Value::SmallInt(decode_i16_key(slice)?),
+                Cow::Borrowed(slice),
+            ))
         }
         ColumnType::MediumInt | ColumnType::Int => {
             let end = pos
@@ -1498,7 +1502,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated INT PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::Int(decode_i32_key(slice)?), slice.to_vec()))
+            Ok((Value::Int(decode_i32_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::BigInt => {
             let end = pos
@@ -1508,7 +1512,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated BIGINT PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::BigInt(decode_i64_key(slice)?), slice.to_vec()))
+            Ok((Value::BigInt(decode_i64_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::TinyIntUnsigned
         | ColumnType::SmallIntUnsigned
@@ -1522,7 +1526,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated UINT PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::UInt(decode_u64_key(slice)?), slice.to_vec()))
+            Ok((Value::UInt(decode_u64_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::Float => {
             let end = pos
@@ -1532,7 +1536,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated FLOAT PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::float32(decode_f32_key(slice)?), slice.to_vec()))
+            Ok((Value::float32(decode_f32_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::Double => {
             let end = pos
@@ -1542,7 +1546,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated DOUBLE PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::float(decode_f64_key(slice)?), slice.to_vec()))
+            Ok((Value::float(decode_f64_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::Decimal { scale, .. } => {
             let end = pos
@@ -1554,7 +1558,7 @@ pub fn decode_pk_locator(
             *pos = end;
             Ok((
                 Value::Decimal(DecimalVal::new(decode_i128_key(slice)?, scale)),
-                slice.to_vec(),
+                Cow::Borrowed(slice),
             ))
         }
         ColumnType::Date => {
@@ -1565,7 +1569,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated DATE PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::Date(decode_i32_key(slice)?), slice.to_vec()))
+            Ok((Value::Date(decode_i32_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::DateTime | ColumnType::Timestamp => {
             let end = pos.checked_add(8).ok_or_else(|| {
@@ -1575,7 +1579,10 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated DATETIME PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::DateTime(decode_i64_key(slice)?), slice.to_vec()))
+            Ok((
+                Value::DateTime(decode_i64_key(slice)?),
+                Cow::Borrowed(slice),
+            ))
         }
         ColumnType::Time => {
             let end = pos
@@ -1585,7 +1592,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated TIME PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::Time(decode_i64_key(slice)?), slice.to_vec()))
+            Ok((Value::Time(decode_i64_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::Year => {
             let end = pos
@@ -1595,7 +1602,7 @@ pub fn decode_pk_locator(
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated YEAR PK locator".to_owned()))?;
             *pos = end;
-            Ok((Value::Year(decode_u16_key(slice)?), slice.to_vec()))
+            Ok((Value::Year(decode_u16_key(slice)?), Cow::Borrowed(slice)))
         }
         ColumnType::Bit(width) => {
             let end = pos
@@ -1610,7 +1617,7 @@ pub fn decode_pk_locator(
                     value: decode_u64_key(slice)?,
                     width,
                 },
-                slice.to_vec(),
+                Cow::Borrowed(slice),
             ))
         }
         ColumnType::Enum => {
@@ -1627,7 +1634,7 @@ pub fn decode_pk_locator(
                     idx,
                     label: reconstruct_enum_label(&pk_col.enum_values, idx),
                 },
-                slice.to_vec(),
+                Cow::Borrowed(slice),
             ))
         }
         ColumnType::Set => {
@@ -1644,19 +1651,19 @@ pub fn decode_pk_locator(
                     bits,
                     label: reconstruct_set_label(&pk_col.enum_values, bits),
                 },
-                slice.to_vec(),
+                Cow::Borrowed(slice),
             ))
         }
         ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
             // Clustered text/char PKs always have binary collation (`select_layout_mode` enforces RowId otherwise).
             let s = decode_escaped_str(bytes, pos)?;
             let raw = s.as_bytes().to_vec();
-            Ok((Value::Text(s), raw))
+            Ok((Value::Text(s), Cow::Owned(raw)))
         }
         ColumnType::VarBinary(_) | ColumnType::Binary(_) => {
             let b = decode_escaped_bytes(bytes, pos)?;
             let raw = b.to_vec();
-            Ok((Value::Bytes(b), raw))
+            Ok((Value::Bytes(b), Cow::Owned(raw)))
         }
         ColumnType::Json | ColumnType::Blob => Err(corrupt(format!(
             "non-indexable PK locator type {pk_type:?}"
@@ -1722,7 +1729,10 @@ pub fn decode_secondary_index_key(
     let locator = match clustered_pk_col {
         Some(pk_col) => {
             let (pk_val, raw_pk) = decode_pk_locator(bytes, &mut pos, pk_col)?;
-            DecodedLocator::Clustered { pk_val, raw_pk }
+            DecodedLocator::Clustered {
+                pk_val,
+                raw_pk: raw_pk.into_owned(),
+            }
         }
         None => {
             let end = pos
@@ -1754,6 +1764,25 @@ pub fn decode_secondary_index_key(
         });
     }
     Ok((vals, locator))
+}
+
+/// Puts the column values that a secondary index key holds into their places in `row`: those of the
+/// index, and the primary key of a clustered table.
+pub fn decode_index_row(
+    bytes: &[u8],
+    columns: &[ColumnDef],
+    idx_cols: &[usize],
+    clustered_pk: Option<usize>,
+    row: &mut [Value],
+) -> Result<(), StorageError> {
+    let mut pos = 0usize;
+    for &col_idx in idx_cols {
+        row[col_idx] = decode_index_col(bytes, &mut pos, &columns[col_idx])?;
+    }
+    if let Some(pk) = clustered_pk {
+        row[pk] = decode_pk_locator(bytes, &mut pos, &columns[pk])?.0;
+    }
+    Ok(())
 }
 
 /// Encodes a typed row into an explicit little-endian self-describing byte vector.
