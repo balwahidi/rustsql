@@ -97,6 +97,7 @@ rustsql doctor --data-dir ./mydb
    ```sh
    rustsql backup --data-dir ./mydb --output ./backups/mydb-20261217
    ```
+   Without a WAL archive the source directory is only read. With one (`--wal-archive-dir`, or a bound `rustsql.archive.json`) the backup first checkpoints and archives the pending WAL.
 3. Immediately verify the backup checksums and structural integrity:
    ```sh
    rustsql verify --backup-dir ./backups/mydb-20261217
@@ -122,7 +123,10 @@ rustsql serve --port 3306 --user root --database app \
   --data-dir ./mydb --wal-archive-dir ./wal-archive --backup-dir ./backups
 ```
 
+The account created at first startup holds every privilege with `GRANT OPTION` but not `SUPER`. It may grant `SUPER` to itself. This is needed only once, as the grant persists in `rustsql.auth`:
+
 ```sql
+GRANT SUPER ON *.* TO 'root'@'127.0.0.1';
 BACKUP DATABASE TO 'mydb-hot-20261219';
 ```
 
@@ -179,12 +183,20 @@ Before upgrading `rustsql` to a newer release:
 
 ## 7. Async WAL-Streaming Read Replicas & Promotion (Block R3)
 
+The primary runs with `--replication-port` and `--backup-dir`. The account the replica logs in with needs global `SUPER`:
+
+```sql
+-- On the live primary:
+GRANT SUPER ON *.* TO 'root'@'127.0.0.1';
+BACKUP DATABASE TO 'seed-bkp';
+```
+
 ```sh
-# 1. Take a hot backup on the live primary (preserving timeline_id and wal_generation)
-rustsql backup --data-dir ./primary --output ./seed-bkp
+# 1. The backup above is ./backups/seed-bkp. With the primary stopped, an offline copy works too:
+#    rustsql backup --data-dir ./primary --output ./backups/seed-bkp
 
 # 2. Seed replica read-only (does NOT fork timeline_id or modify rustsql.db / rustsql.wal)
-rustsql replica-init --backup-dir ./seed-bkp --target-dir ./replica
+rustsql replica-init --backup-dir ./backups/seed-bkp --target-dir ./replica
 
 # 3. Start standby (password ONLY via env var; refuses --wal-archive-dir)
 RUSTSQL_PASSWORD=... rustsql serve --port 3307 --user root --database app \
@@ -196,8 +208,11 @@ RUSTSQL_PASSWORD=... rustsql serve --port 3307 --user root --database app \
 rustsql replica-promote --data-dir ./replica
 ```
 
+- A replica directory (`rustsql.standby` marker, written by `replica-init` and by the first successful attach) refuses every writable open without `--replica-of`: a local write would silently diverge it from its primary. `replica-promote` accepts only such a directory and changes nothing on any other. A replica set up by an older version is marked the first time the new version attaches it; until then `replica-promote` refuses it, so if its primary is already gone, start it with `--replica-of` and run `PROMOTE REPLICA`.
+- On attach the replica shows the primary the last commit it holds (LSN and commit timestamp; for a fresh seed, the backup time). A replica that is ahead of the primary, or holds a commit the primary never made (for example after the primary was rolled back to an older copy of its directory), is refused with `HistoryDiverged`; reseed it.
+- The primary keeps completed WAL generations in `<data-dir>/rustsql.replwal/` for replicas that are behind or restarting, up to `--wal-keep-bytes` in total (default 1 GiB). A completed generation is at most about 64 MiB and often much smaller; one larger than the limit is not kept. Once the directory exists, every writable open keeps feeding it, also without `--replication-port`; delete it to reclaim the space after removing all replicas.
 - Standbys re-encode the first touch of every page in a local WAL generation as a full 8 KiB `FpiPage`, preventing double-crash `PageDelta` corruption during `wal::recover_with_expected_timeline`.
 - Promotion checkpoints dirty pages, resets `rustsql.wal` to `wal_gen + 1`, forks a fresh distinct 128-bit `timeline_id` onto Page 0 (`generation += 1`, `sync_all()`), clears `auto_inc`, and clears persisted `read_only`/`super_read_only` entries from `rustsql.auto.cnf` before disabling the in-memory read-only flags so the promoted primary is isolated from the old primary's timeline. If a crash interrupts promotion after `rustsql.wal` is reset and before Page 0 is forked (scenario b), retry `rustsql replica-promote --data-dir ./replica` (the on-disk database still carries the old `timeline_id` cleanly). If clearing `rustsql.auto.cnf` fails after Page 0 has already forked, the in-memory role is still updated to `PROMOTED`; fix the filesystem error and remove persisted `read_only`/`super_read_only` before accepting writes.
 - SQL accounts and grants are local to each server. A replica seed omits the primary's account file. Configure a standby-local administrator and provision additional standby readers locally as a SUPER user. Standbys use READ COMMITTED isolation.
 - If offline promotion reports that the timeline committed but persisted settings could not be cleared, fix the configuration write failure and restart without `--replica-of`. An administrator can then reset the persisted `read_only` and `super_read_only` settings and disable them for the running server.
-- If a standby falls behind both `wal_keep_bytes` retention and `wal_archive_dir` (when configured), the primary fails closed with `WalGap`; re-seed via `rustsql backup` + `rustsql replica-init`.
+- If a standby falls behind both `--wal-keep-bytes` retention and `wal_archive_dir` (when configured), the primary fails closed with `WalGap`: both servers log it, `SHOW REPLICA STATUS` shows it in `Last_Error` with `NULL` lag, and the replica must be reseeded (`BACKUP DATABASE TO` + `rustsql replica-init`).

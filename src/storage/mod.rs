@@ -3,6 +3,8 @@ pub mod format;
 pub mod lock_mgr;
 pub mod mvcc;
 pub mod pager;
+pub mod replwal;
+pub mod standby;
 pub mod tx;
 pub mod wal;
 
@@ -694,6 +696,16 @@ impl PersistentStore {
         // Acquire the exclusive directory lock (`rustsql.lock`) BEFORE reading or updating
         // `rustsql.archive.json` so concurrent opens cannot race on archive binding state.
         let mut page_store = FilePageStore::open(dir)?;
+        // Before recovery, which writes: a replica directory takes no writes of its own.
+        if !config.standby_mode && standby::is_standby_dir(dir)? {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "'{0}' is a replica (standby) data directory and local writes would diverge it from its primary; start it with `rustsql serve --data-dir {0} --replica-of <HOST:PORT>`, or make it writable with `rustsql replica-promote --data-dir {0}`",
+                    dir.display()
+                ),
+            )));
+        }
         let persisted = load_persisted_wal_archive_config(dir)?;
         if config.standby_mode && (config.wal_archive_dir.is_some() || persisted.is_some()) {
             return Err(StorageError::Io(std::io::Error::new(
@@ -766,8 +778,10 @@ impl PersistentStore {
             Box::new(wal_store),
             config,
             expected_persisted_tid,
+            Some(dir),
         )?;
         store.data_dir = Some(dir.to_path_buf());
+        store.wal.set_data_dir(dir.to_path_buf());
 
         let store_tid_hex = format_timeline_id_hex(store.timeline_id());
         if let Some(ref p) = persisted
@@ -807,7 +821,7 @@ impl PersistentStore {
         wal_store: Box<dyn WalStore>,
         config: PersistentStoreConfig,
     ) -> Result<(Self, RecoveryReport), StorageError> {
-        Self::open_with_stores_inner(page_store, wal_store, config, None)
+        Self::open_with_stores_inner(page_store, wal_store, config, None, None)
     }
 
     fn open_with_stores_inner(
@@ -815,6 +829,7 @@ impl PersistentStore {
         mut wal_store: Box<dyn WalStore>,
         config: PersistentStoreConfig,
         expected_timeline_id: Option<[u8; 16]>,
+        data_dir: Option<&Path>,
     ) -> Result<(Self, RecoveryReport), StorageError> {
         let wal_archive_dir = config.wal_archive_dir;
 
@@ -953,6 +968,9 @@ impl PersistentStore {
             // A crash can leave a synced checkpoint (with or without a published archive) before
             // the WAL file is reset to `wal_generation + 1`. Finish that recycle before a new
             // writer can append further frames to the checkpointed generation.
+            if let Some(dir) = data_dir.filter(|dir| replwal::is_enabled(dir)) {
+                replwal::retain_segment(dir, wal_generation, &wal_store.read_all()?);
+            }
             wal_generation = wal_generation
                 .checked_add(1)
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation exhausted".into()))?;

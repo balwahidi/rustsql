@@ -16,10 +16,12 @@ use crate::storage::format::{
     stamp_page_checksum, stamp_page_lsn_and_checksum,
 };
 use crate::storage::pager::{PageAccess, Pager};
+use crate::storage::replwal;
 use crate::storage::wal::{
-    WAL_HEADER_SIZE, WalFrameScan, WalHeader, WalStore, encode_checkpoint_with_timeline_frame,
-    encode_commit_timed_with_timeline_frame, encode_fpi_frame, encode_page_delta,
-    encode_page_delta_frame, inspect_wal_bytes, scan_wal_frame,
+    WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
+    encode_checkpoint_with_timeline_frame, encode_commit_timed_with_timeline_frame,
+    encode_fpi_frame, encode_page_delta, encode_page_delta_frame, inspect_wal_bytes,
+    parse_commit_timed_payload, scan_wal_frame,
 };
 
 /// Default per-transaction dirty page limit (`1024 * 8 KiB = 8 MiB`).
@@ -28,8 +30,9 @@ pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = 1024;
 /// Default WAL byte threshold triggering automatic checkpoint + WAL recycle (`64 MiB`).
 pub const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Default in-memory completed-segment retention cap when replication is enabled (`64 MiB`).
-pub const DEFAULT_WAL_KEEP_BYTES: u64 = 64 * 1024 * 1024;
+/// Default completed-segment retention cap when replication is enabled (`1 GiB`): several
+/// checkpoints' worth, so a replica that is behind or restarting can catch up.
+pub const DEFAULT_WAL_KEEP_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Maximum bytes returned per `WalCoordinator::read_synced_wal_chunk` call (`256 KiB`).
 pub const MAX_REPL_CHUNK_BYTES: usize = 256 * 1024;
@@ -878,6 +881,8 @@ impl Drop for BackupWalTapGuard {
 /// Metadata passed to `WalCoordinator::advance_replicated_state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicatedCommitState {
+    /// Transactions published together.
+    pub commits: u64,
     pub commit_lsn: u64,
     pub next_tx_id_floor: u64,
     pub wal_len: u64,
@@ -980,6 +985,49 @@ struct WalIoState {
     retained_bytes: usize,
     next_tap_id: u64,
     backup_taps: Vec<Arc<BackupWalTap>>,
+}
+
+/// The last `CommitTimed` frame at or before `lsn` in one WAL generation's bytes.
+fn last_timed_commit(
+    wal_bytes: &[u8],
+    wal_gen: u64,
+    lsn: u64,
+) -> Result<Option<(u64, i64)>, StorageError> {
+    let mut pos = WAL_HEADER_SIZE;
+    let mut found = None;
+    while pos < wal_bytes.len() {
+        let WalFrameScan::Valid(frame) = scan_wal_frame(wal_bytes, pos, wal_gen) else {
+            break;
+        };
+        if frame.lsn > lsn {
+            break;
+        }
+        if frame.kind == WalFrameKind::CommitTimed {
+            let payload = &wal_bytes[frame.payload_start..frame.payload_start + frame.payload_len];
+            found = Some((frame.lsn, parse_commit_timed_payload(payload, pos)?.0));
+        }
+        pos += frame.total_len;
+    }
+    Ok(found)
+}
+
+/// Keeps a completed segment for replicas: on disk when a retention directory exists, else in
+/// memory up to `keep_bytes`.
+fn keep_completed_segment(
+    disk: Option<&Path>,
+    retained: &mut VecDeque<Arc<RetainedWalSegment>>,
+    retained_bytes: &mut usize,
+    wal_gen: u64,
+    wal_bytes: &[u8],
+    keep_bytes: u64,
+) {
+    match disk {
+        Some(data_dir) => replwal::retain_segment(data_dir, wal_gen, wal_bytes),
+        None if keep_bytes > 0 => {
+            retain_completed_segment(retained, retained_bytes, wal_gen, wal_bytes, keep_bytes);
+        }
+        None => {}
+    }
 }
 
 fn retain_completed_segment(
@@ -1291,6 +1339,9 @@ pub struct WalCoordinator {
     /// Block R3: pure leaf weak cache of verified archived segments keyed by `wal_gen` (never held
     /// across disk I/O or CRC verification) so concurrent replicas share one `Arc`.
     archived_cache: Mutex<HashMap<u64, Weak<RetainedWalSegment>>>,
+    /// Set for file-backed stores: completed segments for replicas go to
+    /// `replwal::segment_dir` there instead of staying in memory.
+    data_dir: OnceLock<PathBuf>,
     /// Block R3: active replica waiter count; when `0`, primary writers pay one relaxed load.
     repl_waiters: AtomicUsize,
     /// Block R3: pure leaf `(seq, cvar)` notified when synced LSN, generation, or halt advances.
@@ -1376,6 +1427,7 @@ impl WalCoordinator {
             wal_keep_bytes: AtomicU64::new(0),
             wal_archive_dir: OnceLock::new(),
             archived_cache: Mutex::new(HashMap::new()),
+            data_dir: OnceLock::new(),
             repl_waiters: AtomicUsize::new(0),
             repl_notify: Arc::new((Mutex::new(0), Condvar::new())),
         }
@@ -1464,6 +1516,17 @@ impl WalCoordinator {
         )
     }
 
+    /// `(wal_generation, lsn)` bounds on anything a replica can have received: the newest LSN
+    /// handed out (it can be on the wire before it is published as synced) and the generation of
+    /// a checkpoint whose recycle is still in flight.
+    pub fn newest_wal_position(&self) -> (u64, u64) {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            st.pending_checkpoint_new_gen.unwrap_or(st.wal_generation),
+            st.next_lsn.saturating_sub(1),
+        )
+    }
+
     /// Returns `(wal_generation, wal_len, synced_lsn, timeline_id)` under `L3`.
     pub fn wal_generation_and_len(&self) -> (u64, u64, u64, [u8; 16]) {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1500,8 +1563,108 @@ impl WalCoordinator {
         Ok(Some(seg))
     }
 
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        let _ = self.data_dir.set(dir);
+    }
+
+    fn replication_wal_dir(&self) -> Option<PathBuf> {
+        replwal::segment_dir(self.data_dir.get()?)
+    }
+
+    /// A completed segment from the on-disk retention directory, else from the WAL archive.
+    fn read_completed_segment_from_disk(
+        &self,
+        wal_gen: u64,
+    ) -> Result<Option<Arc<RetainedWalSegment>>, StorageError> {
+        if let Some(dir) = self.replication_wal_dir() {
+            // Retained segments are not synced: skip one a crash tore. A complete segment
+            // ends in its checkpoint frame.
+            if let Ok(Some(seg)) = self.read_cached_archived_segment(&dir, wal_gen)
+                && inspect_wal_bytes(&seg.bytes).is_ok_and(|s| s.ended_with_checkpoint)
+            {
+                return Ok(Some(seg));
+            }
+        }
+        match self.wal_archive_dir() {
+            Some(arch_dir) => self.read_cached_archived_segment(arch_dir, wal_gen),
+            None => Ok(None),
+        }
+    }
+
+    /// The oldest completed generation still readable from the retention directory.
+    fn earliest_retained_on_disk(&self) -> Option<u64> {
+        replwal::earliest_generation(self.data_dir.get()?)
+    }
+
+    /// The last timed commit at or before `lsn` in generation `wal_gen`; `None` overall when
+    /// that generation is no longer the active one.
+    #[allow(clippy::type_complexity)] // Outer: still active. Inner: a commit was found.
+    fn active_commit_at_or_before(
+        &self,
+        wal_gen: u64,
+        lsn: u64,
+    ) -> Result<Option<Option<(u64, i64)>>, StorageError> {
+        let bytes = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            if io.active_wal_gen != wal_gen {
+                return Ok(None);
+            }
+            let mut bytes = vec![0u8; io.synced_wal_len as usize];
+            io.store.read_at(0, &mut bytes)?;
+            bytes
+        };
+        last_timed_commit(&bytes, wal_gen, lsn).map(Some)
+    }
+
+    /// `(lsn, commit_ts_us)` of the last commit held in the active WAL generation.
+    pub fn last_active_commit(&self) -> Result<Option<(u64, i64)>, StorageError> {
+        let active = self
+            .io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_wal_gen;
+        Ok(self.active_commit_at_or_before(active, u64::MAX)?.flatten())
+    }
+
+    /// `(lsn, commit_ts_us)` of the last commit at or before `lsn`, looking back from generation
+    /// `wal_gen`. `None` when the history that would say is gone (or holds no timed commit).
+    /// Used to check that a replica's history is a prefix of this one.
+    pub fn last_commit_at_or_before(
+        &self,
+        wal_gen: u64,
+        lsn: u64,
+    ) -> Result<Option<(u64, i64)>, StorageError> {
+        let active = self
+            .io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_wal_gen;
+        for generation in (1..=wal_gen.min(active)).rev() {
+            if let Some(found) = self.active_commit_at_or_before(generation, lsn)? {
+                if found.is_some() {
+                    return Ok(found);
+                }
+                continue;
+            }
+            let Some(segment) = self.load_completed_segment(generation)? else {
+                // Only the history line survives. It speaks for `lsn` if the whole generation
+                // is at or before it.
+                return Ok(self
+                    .data_dir
+                    .get()
+                    .and_then(|dir| replwal::last_commit(dir, generation))
+                    .filter(|(commit_lsn, _)| *commit_lsn <= lsn));
+            };
+            let found = last_timed_commit(&segment.bytes, generation, lsn)?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
     /// Zero-copy lookup of a completed WAL segment (`wal_gen < active_wal_gen`) in
-    /// `retained_segments` (returning cloned `Arc`), falling back to `wal_archive_dir` unlocked.
+    /// `retained_segments` (returning cloned `Arc`), falling back to disk unlocked.
     /// Never swallows archive corruption errors.
     pub fn load_completed_segment(
         &self,
@@ -1532,10 +1695,7 @@ impl WalCoordinator {
         if retained_opt.is_some() {
             return Ok(retained_opt);
         }
-        if let Some(arch_dir) = self.wal_archive_dir() {
-            return self.read_cached_archived_segment(arch_dir, wal_gen);
-        }
-        Ok(None)
+        self.read_completed_segment_from_disk(wal_gen)
     }
 
     /// Reads either active WAL bytes for `wal_gen == active_wal_gen` OR returns a cached/archived
@@ -1605,14 +1765,15 @@ impl WalCoordinator {
         if let Some(seg) = retained_opt {
             return Ok(WalReplicaRead::CompletedSegment(seg));
         }
-        if let Some(arch_dir) = self.wal_archive_dir()
-            && let Some(seg) = self.read_cached_archived_segment(arch_dir, wal_gen)?
-        {
+        if let Some(seg) = self.read_completed_segment_from_disk(wal_gen)? {
             return Ok(WalReplicaRead::CompletedSegment(seg));
         }
         Ok(WalReplicaRead::Gap {
             requested_gen: wal_gen,
-            earliest_available_gen: earliest_gen.min(active_gen),
+            earliest_available_gen: self
+                .earliest_retained_on_disk()
+                .unwrap_or(earliest_gen)
+                .min(active_gen),
         })
     }
 
@@ -1702,9 +1863,7 @@ impl WalCoordinator {
             });
         }
 
-        if let Some(arch_dir) = self.wal_archive_dir()
-            && let Some(seg) = self.read_cached_archived_segment(arch_dir, wal_gen)?
-        {
+        if let Some(seg) = self.read_completed_segment_from_disk(wal_gen)? {
             let seg_len = seg.bytes.len() as u64;
             if offset >= seg_len {
                 return Ok(WalChunkRead::SegmentComplete {
@@ -1880,7 +2039,7 @@ impl WalCoordinator {
             if update.wal_len > WAL_HEADER_SIZE as u64 {
                 st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
             }
-            st.metrics.commits += 1;
+            st.metrics.commits += update.commits;
             st.metrics.sync_calls += 1;
             st.metrics.wal_bytes_written = st
                 .metrics
@@ -2591,6 +2750,12 @@ impl WalCoordinator {
         } = prep;
         let new_header = WalHeader::new(new_gen).encode();
         let keep_bytes = self.wal_keep_bytes.load(Ordering::Acquire);
+        let disk = self
+            .data_dir
+            .get()
+            .filter(|dir| replwal::is_enabled(dir))
+            .map(PathBuf::as_path);
+        let retain = disk.is_some() || keep_bytes > 0;
         let io_start = Instant::now();
         let recycle = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2606,34 +2771,37 @@ impl WalCoordinator {
                 backup_taps,
                 ..
             } = &mut *io;
-            let reset_res = if backup_taps.is_empty() && keep_bytes == 0 {
+            let reset_res = if backup_taps.is_empty() && !retain {
                 store.reset(&new_header)
             } else {
                 let seg_name = format!("wal-{wal_gen:020}.wal");
                 if store.observes_wal_on_reset() {
                     store.reset_with_wal_observer(&new_header, &mut |wal_bytes| {
-                        if keep_bytes > 0 {
-                            retain_completed_segment(
-                                retained_segments,
-                                retained_bytes,
-                                wal_gen,
-                                wal_bytes,
-                                keep_bytes,
-                            );
-                        }
+                        keep_completed_segment(
+                            disk,
+                            retained_segments,
+                            retained_bytes,
+                            wal_gen,
+                            wal_bytes,
+                            keep_bytes,
+                        );
                         if !backup_taps.is_empty() {
                             spool_bytes_to_taps(backup_taps, wal_gen, &seg_name, wal_bytes);
                         }
                     })
-                } else if keep_bytes > 0 {
-                    if backup_taps.is_empty() && store.len().is_ok_and(|len| len > keep_bytes) {
+                } else if retain {
+                    if disk.is_none()
+                        && backup_taps.is_empty()
+                        && store.len().is_ok_and(|len| len > keep_bytes)
+                    {
                         // Skip allocating an oversized completed segment only to drop it.
                         retained_segments.clear();
                         *retained_bytes = 0;
                         store.reset(&new_header)
                     } else {
                         store.read_all().and_then(|wal_bytes| {
-                            retain_completed_segment(
+                            keep_completed_segment(
+                                disk,
                                 retained_segments,
                                 retained_bytes,
                                 wal_gen,

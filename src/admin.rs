@@ -34,16 +34,16 @@ use crate::storage::pager::{
     check_restore_marker,
 };
 use crate::storage::wal::{
-    ArchivePruneReport, ArchivedSegmentMeta, PitrRecoveryReport, PitrTarget, RecoveryReport,
-    WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore, inspect_wal_bytes,
-    prune_wal_archive, verify_wal_archive,
+    ArchivePruneReport, ArchivedSegmentMeta, FileWalStore, PitrRecoveryReport, PitrTarget,
+    RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore,
+    inspect_wal_bytes, prune_wal_archive, verify_wal_archive,
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
     archive_live_wal_snapshot_bytes, build_secondary_index_key, create_dir_all_durable,
     format_timeline_id_hex, generate_distinct_timeline_id, load_persisted_wal_archive_config,
-    parse_timeline_id_hex, remove_persisted_wal_archive_config, select_layout_mode,
-    sync_dir_best_effort, write_file_atomic_replace,
+    parse_timeline_id_hex, recover_with_expected_timeline, remove_persisted_wal_archive_config,
+    select_layout_mode, sync_dir_best_effort, write_file_atomic_replace,
 };
 use crate::types::{
     ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
@@ -4040,9 +4040,12 @@ pub fn backup_data_dir(
 /// Creates a quiescent, checksummed snapshot backup of `src_dir` into a fresh empty `backup_dir`,
 /// writing `backup-manifest.json` with `verified: false` (never claiming verified without a restore check).
 ///
-/// When `wal_archive_dir` is `Some(arch)`, opens the source catalog with WAL archiving enabled so
-/// the pre-backup checkpoint archives any pending uncheckpointed WAL generation into `arch` before
-/// recycling `rustsql.wal`, preventing archive gaps in an active PITR chain.
+/// Without a WAL archive the source is only read: committed WAL is replayed into the copy. This
+/// matters for replicas, whose position a checkpoint of the source would invalidate.
+///
+/// With one (`wal_archive_dir`, or a persisted binding), opens the source catalog with WAL
+/// archiving enabled so the pre-backup checkpoint archives any pending uncheckpointed WAL
+/// generation before recycling `rustsql.wal`, preventing archive gaps in an active PITR chain.
 pub fn backup_data_dir_with_wal_archive(
     src_dir: impl AsRef<Path>,
     backup_dir: impl AsRef<Path>,
@@ -4077,11 +4080,20 @@ pub fn backup_data_dir_with_wal_archive(
         }
     }
 
-    // 1. Open, checkpoint cleanly so rustsql.db is self-contained, verify integrity + FKs, and digest.
-    //    Validate any effective WAL archive binding (explicit OR persisted `rustsql.archive.json`)
-    //    against `src` and `dst` under the exclusive source lock BEFORE WAL recovery/recycle or
-    //    creating/writing anything inside `dst`.
-    let (table_digests, total_rows) = {
+    // 1. With a WAL archive: open, checkpoint so rustsql.db is self-contained and the WAL is
+    //    archived, verify and digest. Validate any effective archive binding (explicit OR
+    //    persisted `rustsql.archive.json`) against `src` and `dst` under the exclusive source lock
+    //    BEFORE WAL recovery/recycle or creating/writing anything inside `dst`.
+    //    Without one: hold the shared lock (no writer) and leave the source untouched.
+    let archived = wal_archive_dir.is_some() || load_persisted_wal_archive_config(src)?.is_some();
+    let mut checkpointed = None;
+    let mut _source_lock = None;
+    if archived {
+        if crate::storage::standby::is_standby_dir(src)? {
+            return Err(SqlError::storage(
+                "a replica cannot archive WAL: back it up without --wal-archive-dir",
+            ));
+        }
         let cfg = PersistentStoreConfig {
             wal_archive_dir: wal_archive_dir.map(Path::to_path_buf),
             ..PersistentStoreConfig::default()
@@ -4104,21 +4116,11 @@ pub fn backup_data_dir_with_wal_archive(
             Ok(())
         })?;
         catalog.flush()?;
-        catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "refusing to back up database with {} foreign key violation(s) (first: {}.{} value '{}')",
-                fk_violations.len(),
-                fk_violations[0].child_table,
-                fk_violations[0].child_column,
-                fk_violations[0].orphan_value
-            )));
-        }
-        let digests = compute_table_digests(&mut catalog)?;
-        let total_rows = digests.values().map(|d| d.row_count).sum();
-        (digests, total_rows)
-    }; // Catalog dropped & OS directory lock released cleanly!
+        checkpointed = Some(verify_and_digest(&mut catalog)?);
+    } else {
+        check_restore_marker(src, false)?;
+        _source_lock = acquire_shared_dir_lock(src)?;
+    }
 
     // 2. Copy rustsql.db and rustsql.wal into fresh backup_dir and hash every copied file.
     fs::create_dir_all(dst).map_err(|e| {
@@ -4128,20 +4130,40 @@ pub fn backup_data_dir_with_wal_archive(
         ))
     })?;
 
-    let mut file_sha256 = BTreeMap::new();
     let dst_db = dst.join(DB_FILE_NAME);
     copy_and_sync_file(&src_db, &dst_db)?;
-    file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db)?);
-
-    let sb = read_db_superblock(&dst_db)?;
-    let backup_lsn = Some(sb.checkpoint_lsn);
-    let timeline_id = format_timeline_id_hex(sb.timeline_id);
-
-    let mut wal_generation = None;
     let src_wal = src.join(WAL_FILE_NAME);
+    let dst_wal = dst.join(WAL_FILE_NAME);
     if src_wal.exists() {
-        let dst_wal = dst.join(WAL_FILE_NAME);
         copy_and_sync_file(&src_wal, &dst_wal)?;
+    }
+
+    let ((table_digests, total_rows), backup_lsn) = match checkpointed {
+        Some(digests) => (digests, read_db_superblock(&dst_db)?.checkpoint_lsn),
+        None => {
+            // Replay the copied WAL into the copied database, then verify the copy.
+            let recovery = {
+                let mut pages = StagingFilePageStore::open(&dst_db)?;
+                let mut wal = FileWalStore::open(dst)?;
+                recover_with_expected_timeline(&mut pages, &mut wal, None)?
+            };
+            if recovery.needs_wal_init {
+                write_fresh_wal_header(dst, recovery.wal_generation)?;
+            }
+            let lsn = recovery
+                .last_lsn
+                .max(read_db_superblock(&dst_db)?.checkpoint_lsn);
+            let (mut copy, _) =
+                open_readonly_catalog_internal(dst, DEFAULT_MAX_CACHED_PAGES, None)?;
+            (verify_and_digest(&mut copy)?, lsn)
+        }
+    };
+
+    let mut file_sha256 = BTreeMap::new();
+    file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db)?);
+    let timeline_id = format_timeline_id_hex(read_db_superblock(&dst_db)?.timeline_id);
+    let mut wal_generation = None;
+    if dst_wal.exists() {
         file_sha256.insert(WAL_FILE_NAME.to_owned(), sha256_file_hex(&dst_wal)?);
         wal_generation = read_wal_file_generation(&dst_wal)?;
     }
@@ -4160,7 +4182,7 @@ pub fn backup_data_dir_with_wal_archive(
         table_digests,
         total_rows,
         verified: false,
-        backup_lsn,
+        backup_lsn: Some(backup_lsn),
         wal_generation,
         backup_ts_us: Some(current_utc_datetime_us_precise()),
         timeline_id,
@@ -4189,6 +4211,26 @@ pub fn backup_data_dir_with_wal_archive(
     sync_dir_if_unix(dst)?;
 
     Ok(manifest)
+}
+
+/// Integrity and foreign-key check, then per-table digests and the total row count.
+fn verify_and_digest(
+    catalog: &mut Catalog,
+) -> Result<(BTreeMap<String, TableDigest>, u64), SqlError> {
+    catalog.verify_integrity().map_err(SqlError::from)?;
+    let fk_violations = verify_foreign_keys(catalog)?;
+    if !fk_violations.is_empty() {
+        return Err(SqlError::storage(format!(
+            "refusing to back up database with {} foreign key violation(s) (first: {}.{} value '{}')",
+            fk_violations.len(),
+            fk_violations[0].child_table,
+            fk_violations[0].child_column,
+            fk_violations[0].orphan_value
+        )));
+    }
+    let digests = compute_table_digests(catalog)?;
+    let total_rows = digests.values().map(|d| d.row_count).sum();
+    Ok((digests, total_rows))
 }
 
 /// Summary returned by [`hot_backup_shared_catalog`] and `BACKUP DATABASE TO '<dir>'`.
@@ -5478,6 +5520,19 @@ pub fn seed_replica_from_backup(
     } else {
         write_fresh_wal_header(work, wal_gen)?;
     }
+    // A replica directory from the start: it must not open writable except through promotion.
+    crate::storage::standby::write_standby_marker(
+        work,
+        &crate::storage::standby::StandbyMarker {
+            timeline_id: db_sb.timeline_id,
+            wal_generation: wal_gen,
+            history: manifest
+                .backup_ts_us
+                .map_or(crate::storage::standby::HistoryPoint::Unknown, |ts_us| {
+                    crate::storage::standby::HistoryPoint::Before { ts_us }
+                }),
+        },
+    )?;
 
     staging.publish()?;
 
