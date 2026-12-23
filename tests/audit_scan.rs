@@ -1,0 +1,586 @@
+//! Filters and aggregates that are computed while a table is read give the same results as reading
+//! all rows first and interpreting the query on them.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, Value};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rustsql_audit_scan_{}_{nanos}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn session(sc: &SharedCatalog) -> Session {
+    let config = SessionConfig {
+        database: Some("app".to_owned()),
+        max_sql_bytes: 1 << 20,
+        ..SessionConfig::default()
+    };
+    Session::with_shared_catalog(config, sc.clone())
+}
+
+fn exec(s: &mut Session, sql: &str) -> QueryOutput {
+    s.execute_one(sql)
+        .unwrap_or_else(|e| panic!("{} {}: {sql}", e.errno, e.message))
+}
+
+fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+    let QueryOutput::Rows { rows, .. } = exec(s, sql) else {
+        panic!("{sql}: no rows");
+    };
+    rows
+}
+
+/// Runs a query both ways. An assignment in the select list makes the server read all rows and
+/// interpret the query on each of them.
+fn check(s: &mut Session, items: &str, rest: &str) -> Result<usize, String> {
+    let fast = format!("SELECT {items} FROM {rest}");
+    let slow = format!("SELECT {items}, @scan_test := 1 FROM {rest}");
+    let mut outcome = |sql: &str, drop_last: bool| match s.execute_one(sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => Ok(rows
+            .into_iter()
+            .map(|mut row| {
+                if drop_last {
+                    row.pop();
+                }
+                format!("{row:?}")
+            })
+            .collect::<Vec<_>>()),
+        Ok(_) => panic!("{sql}: no rows"),
+        Err(e) => {
+            assert_ne!(e.errno, 1064, "{sql}: {}", e.message);
+            Err(format!("{} {}", e.errno, e.message))
+        }
+    };
+    let (fast_result, slow_result) = (outcome(&fast, false), outcome(&slow, true));
+    if fast_result == slow_result {
+        return Ok(fast_result.map_or(0, |rows| rows.len()));
+    }
+    let show = |r: &Result<Vec<String>, String>| match r {
+        Ok(rows) => format!("{} rows: {:?}", rows.len(), &rows[..rows.len().min(4)]),
+        Err(e) => format!("error {e}"),
+    };
+    Err(format!(
+        "{fast}\n  one pass: {}\n  normal:   {}",
+        show(&fast_result),
+        show(&slow_result)
+    ))
+}
+
+fn check_all(s: &mut Session, label: &str, queries: &[(String, String)]) {
+    let mut failures = String::new();
+    let mut with_rows = 0;
+    for (items, rest) in queries {
+        match check(s, items, rest) {
+            Ok(n) => with_rows += usize::from(n > 0),
+            Err(e) => writeln!(failures, "[{label}] {e}").unwrap(),
+        }
+    }
+    assert!(failures.is_empty(), "{failures}");
+    assert!(
+        with_rows * 2 > queries.len(),
+        "[{label}] only {with_rows} of {} queries return rows",
+        queries.len()
+    );
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[usize::try_from(self.below(from.len() as u64)).unwrap()]
+    }
+}
+
+const COLUMNS: &str = "ti TINYINT, su SMALLINT UNSIGNED, i INT, bu BIGINT UNSIGNED, \
+     de DECIMAL(20,4), fl FLOAT, db DOUBLE, dt DATE, ts DATETIME(6), tm TIME, y YEAR, \
+     b BIT(5), en ENUM('x','Y','zz'), st SET('a','b','c'), vc VARCHAR(20), \
+     vb VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, bn VARBINARY(10), js JSON";
+
+const NAMES: &str = "id, ti, su, i, bu, de, fl, db, dt, ts, tm, y, b, en, st, vc, vb, bn, js";
+
+const TEXTS: &[&str] = &[
+    "'abc'", "'ABC'", "'abd'", "''", "'é'", "'E'", "'a_c'", "'a%c'", "'10'", "'zz top'", "'ﬀ'",
+];
+
+fn random_row(r: &mut Random) -> String {
+    let values = [
+        r.pick(&["-128", "-1", "0", "1", "5", "127"]).to_owned(),
+        r.pick(&["0", "1", "5", "65535"]).to_owned(),
+        r.below(40).to_string(),
+        r.pick(&["0", "1", "18446744073709551615", "9223372036854775808"])
+            .to_owned(),
+        r.pick(&[
+            "0",
+            "1.5",
+            "-1.5",
+            "1.5000",
+            "-0.0001",
+            "1234567890123.4567",
+        ])
+        .to_owned(),
+        r.pick(&["0", "1.5", "-2.25", "0.1", "123456"]).to_owned(),
+        r.pick(&["0", "-0.0", "1.5", "-2.25", "0.1", "98765432.125"])
+            .to_owned(),
+        r.pick(&["'2024-01-01'", "'2024-02-29'", "'1999-12-31'"])
+            .to_owned(),
+        r.pick(&[
+            "'2024-01-01 00:00:00'",
+            "'2024-01-01 10:00:00.5'",
+            "'1999-12-31 23:59:59.999999'",
+        ])
+        .to_owned(),
+        r.pick(&["'00:00:00'", "'-12:30:00'", "'100:00:01'"])
+            .to_owned(),
+        r.pick(&["1999", "2024", "0"]).to_owned(),
+        r.pick(&["0", "1", "31"]).to_owned(),
+        r.pick(&["'x'", "'Y'", "'zz'"]).to_owned(),
+        r.pick(&["''", "'a'", "'a,c'", "'b'"]).to_owned(),
+        r.pick(TEXTS).to_owned(),
+        r.pick(TEXTS).to_owned(),
+        r.pick(&["'a'", "'A'", "x'00'", "x'0001'", "''"]).to_owned(),
+        r.pick(&["'1'", "'[1, 2]'", "'{\"a\": 1}'", "'null'"])
+            .to_owned(),
+    ];
+    let values: Vec<String> = values
+        .into_iter()
+        .map(|v| {
+            if r.below(7) == 0 {
+                "NULL".to_owned()
+            } else {
+                v
+            }
+        })
+        .collect();
+    values.join(", ")
+}
+
+fn insert(s: &mut Session, table: &str, r: &mut Random, ids: impl Iterator<Item = u64>) {
+    let rows: Vec<String> = ids.map(|id| format!("({id}, {})", random_row(r))).collect();
+    exec(
+        s,
+        &format!("INSERT INTO {table} ({NAMES}) VALUES {}", rows.join(", ")),
+    );
+}
+
+/// Tables stored by primary key, without one, and by row id because the key has two columns.
+fn load(s: &mut Session) {
+    exec(s, "CREATE DATABASE IF NOT EXISTS app");
+    exec(s, "USE app");
+    exec(
+        s,
+        &format!("CREATE TABLE t (id INT PRIMARY KEY, {COLUMNS})"),
+    );
+    exec(s, &format!("CREATE TABLE heap (id INT, {COLUMNS})"));
+    exec(
+        s,
+        &format!(
+            "CREATE TABLE wide (id INT, {COLUMNS}, part INT DEFAULT 1, PRIMARY KEY (part, id))"
+        ),
+    );
+    exec(
+        s,
+        "CREATE TABLE none (id INT PRIMARY KEY, a INT, s VARCHAR(9))",
+    );
+    let mut r = Random(0x9e37_79b9_7f4a_7c15);
+    for start in [1u64, 1000] {
+        insert(s, "t", &mut r, (0..220).map(|n| start + n * 3));
+    }
+    insert(s, "heap", &mut r, (0..150).map(|n| 1000 - n));
+    insert(s, "wide", &mut r, (0..150).map(|n| 1000 - n));
+}
+
+const CONDITIONS: &[&str] = &[
+    "i = 5",
+    "5 < i",
+    "i <> 5",
+    "i <=> NULL",
+    "i <=> 7",
+    "i = NULL",
+    "NOT (i > 5)",
+    "i BETWEEN 5 AND 20",
+    "i NOT BETWEEN 5 AND 20",
+    "i BETWEEN 20 AND 5",
+    "i BETWEEN NULL AND 20",
+    "i IN (1, 2, 3, 30)",
+    "i NOT IN (1, 2, 3, 30)",
+    "i IN (1, NULL, 3)",
+    "i NOT IN (1, NULL, 3)",
+    "i IN (1, '2', 3.0)",
+    "i = '12'",
+    "i > 12.5",
+    "i > '12.5'",
+    "i + 1 = 6",
+    "i * 2 > ti - 3",
+    "bu = 18446744073709551615",
+    "bu > 9223372036854775807",
+    "bu > -1",
+    "bu IN (0, 18446744073709551615)",
+    "su > ti",
+    "ti",
+    "NOT ti",
+    "ti IS NULL",
+    "ti IS NOT NULL AND i IS NULL",
+    "de = 1.5",
+    "de > '1'",
+    "de BETWEEN -1.5 AND 1.5",
+    "de IN (1.5, 0)",
+    "fl = 1.5",
+    "db = 0",
+    "db < 1",
+    "db",
+    "dt = '2024-01-01'",
+    "dt > '2024-01-01 00:00:01'",
+    "dt >= '2024-1-1'",
+    "dt BETWEEN '1999-01-01' AND '2024-01-01'",
+    "dt = ts",
+    "ts = '2024-01-01'",
+    "ts > '2024-01-01 09:59:59'",
+    "ts < CAST('2024-01-01' AS DATE)",
+    "tm > '00:00:00'",
+    "tm = '-12:30:00'",
+    "y = 2024",
+    "y > '2000'",
+    "b = 1",
+    "b",
+    "en = 'y'",
+    "en = 2",
+    "en > 'x'",
+    "en IN ('x', 'zz')",
+    "st = 'a,c'",
+    "st",
+    "vc = 'ABC'",
+    "vc = 'e'",
+    "vc > 'abc'",
+    "vc <> vb",
+    "vc IN ('abc', 'zz TOP')",
+    "vc BETWEEN 'a' AND 'b'",
+    "vc = 10",
+    "vb = 'ABC'",
+    "vb = 'abc' COLLATE utf8mb4_0900_ai_ci",
+    "vc LIKE 'a%'",
+    "vc LIKE 'A_C'",
+    "vc LIKE 'a\\_c'",
+    "vc LIKE 'a|%c' ESCAPE '|'",
+    "vc NOT LIKE '%b%'",
+    "vc LIKE NULL",
+    "vc LIKE vb",
+    "vb LIKE 'A%'",
+    "i LIKE '1%'",
+    "en LIKE '%z%'",
+    "bn = 'a'",
+    "bn LIKE 'a%'",
+    "bn > x'00'",
+    "js = CAST('1' AS JSON)",
+    "UPPER(vc) = 'ABC'",
+    "LENGTH(vb) > 2 OR i < 3",
+    "CASE WHEN i > 5 THEN ti ELSE su END > 0",
+    "CASE ti WHEN 1 THEN TRUE WHEN 5 THEN NULL END",
+    "i > 5 AND (ti = 1 OR su = 5) AND NOT (vc = 'abc')",
+    "(i > 5) <> (ti > 0)",
+    "COALESCE(i, 0) = 0",
+    "1 = 1",
+    "NULL",
+    "i > (SELECT MIN(id) FROM none)",
+    "id > 100 AND id <= 500",
+    "id IN (1, 4, 1000, 5)",
+    "id BETWEEN 10 AND 100 OR id = 1003",
+    "vc = 3 + 'x'",
+    "missing = 1",
+];
+
+const AGGREGATES: &[&str] = &[
+    "COUNT(*)",
+    "COUNT(i), COUNT(DISTINCT i), SUM(i), AVG(i), MIN(i), MAX(i)",
+    "SUM(ti), AVG(su), COUNT(bu), MAX(bu), MIN(bu), COUNT(DISTINCT bu)",
+    "SUM(de), AVG(de), MIN(de), MAX(de), COUNT(DISTINCT de), SUM(DISTINCT de)",
+    "MIN(fl), MAX(fl), MIN(db), MAX(db), COUNT(DISTINCT db)",
+    "MIN(dt), MAX(dt), MIN(ts), MAX(ts), MIN(tm), MAX(tm), MIN(y), MAX(y)",
+    "MIN(b), MAX(b), COUNT(DISTINCT b), COUNT(DISTINCT en), COUNT(DISTINCT st)",
+    "MIN(vb), MAX(vb), COUNT(DISTINCT vc), COUNT(DISTINCT vb), COUNT(DISTINCT bn)",
+    "MIN(bn), MAX(bn), COUNT(js), COUNT(DISTINCT dt), COUNT(DISTINCT ts)",
+    "SUM(i * 2 + 1), SUM(CASE WHEN i > 5 THEN 1 ELSE 0 END), SUM(i > 5), AVG(DISTINCT i)",
+    "SUM(i) + COUNT(*), IFNULL(MAX(i), 0) * 2, COUNT(NULL), MAX(NULL), SUM(LENGTH(vb))",
+    "COUNT(DISTINCT CASE WHEN i > 5 THEN ti END), MIN(CONCAT(vb, i))",
+    "GROUP_CONCAT(id ORDER BY id), COUNT(*)",
+    "JSON_ARRAYAGG(i), COUNT(*)",
+];
+
+const KEYS: &[&str] = &[
+    "ti",
+    "su",
+    "i",
+    "bu",
+    "de",
+    "fl",
+    "db",
+    "dt",
+    "ts",
+    "tm",
+    "y",
+    "b",
+    "en",
+    "st",
+    "vb",
+    "bn",
+    "js",
+    "i > 5",
+    "i + 1",
+    "LENGTH(vb)",
+    "ti, vb",
+    "vb, ti",
+    "en, y, dt",
+    "bn, vb",
+    "CASE WHEN i > 5 THEN vb END",
+];
+
+fn queries() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut add = |items: &str, rest: String| out.push((items.to_owned(), rest));
+    for (n, condition) in CONDITIONS.iter().enumerate() {
+        for table in ["t", "heap", "wide"] {
+            add(
+                "id, i, vc",
+                format!("{table} WHERE {condition} ORDER BY id"),
+            );
+            let aggregates = AGGREGATES[n % AGGREGATES.len()];
+            add(aggregates, format!("{table} WHERE {condition}"));
+        }
+        add("*", format!("t WHERE {condition}"));
+        add("id, de", format!("wide WHERE {condition}"));
+        add("id", format!("t WHERE {condition} LIMIT 3, 4"));
+        let key = KEYS[n % KEYS.len()];
+        add(
+            &format!("{key}, COUNT(*)"),
+            format!("t WHERE {condition} GROUP BY {key}"),
+        );
+    }
+    for aggregates in AGGREGATES {
+        add(aggregates, "t WHERE id < 0".to_owned());
+        for table in ["t", "heap", "wide"] {
+            add(aggregates, table.to_owned());
+            add(aggregates, format!("{table} GROUP BY ti"));
+        }
+    }
+    for (n, key) in KEYS.iter().enumerate() {
+        let aggregates = AGGREGATES[n % AGGREGATES.len()];
+        for table in ["t", "heap", "wide"] {
+            add(
+                &format!("{key}, {aggregates}"),
+                format!("{table} GROUP BY {key}"),
+            );
+        }
+        add(
+            &format!("{key}, COUNT(*) AS n, SUM(i)"),
+            format!("t GROUP BY {key} HAVING n > 2 AND SUM(i) > 30 ORDER BY n DESC, {key} LIMIT 9"),
+        );
+        add(
+            &format!("DISTINCT COUNT(*) AS n, MAX(i) - MIN(i) AS w"),
+            format!("t GROUP BY {key} HAVING w IS NOT NULL ORDER BY MAX(i) DESC, n, w"),
+        );
+    }
+    for rest in [
+        "t AS x WHERE x.i > 5 GROUP BY x.ti ORDER BY SUM(x.i) DESC, x.ti",
+        "(SELECT ti, i, vb FROM t WHERE i > 3) AS x WHERE i < 30 GROUP BY ti",
+        "(SELECT ti, SUM(bu) AS i FROM t GROUP BY ti) AS x WHERE i > 10 GROUP BY ti",
+        "(SELECT ti, de AS i FROM t) AS x WHERE i IN (0, 1) GROUP BY ti",
+        "t AS x JOIN heap AS y USING (i) WHERE i > 3 GROUP BY x.ti",
+        "t AS x LEFT JOIN heap AS y ON x.i = y.i AND y.ti > 0 WHERE x.i > 3 GROUP BY y.ti",
+    ] {
+        let qualified = rest.contains(" x JOIN") || rest.contains("AS y");
+        let ti = match (qualified, rest.contains("LEFT")) {
+            (true, true) => "y.ti",
+            (true, false) => "x.ti",
+            _ => "ti",
+        };
+        let i = if rest.contains("LEFT") { "x.i" } else { "i" };
+        add(
+            &format!("{ti}, COUNT(*), SUM({i}), COUNT(DISTINCT {i})"),
+            rest.to_owned(),
+        );
+    }
+    out
+}
+
+fn compare_in(sc: &SharedCatalog, label: &str) {
+    let queries = queries();
+    let mut a = session(sc);
+    load(&mut a);
+    exec(&mut a, "SET sql_mode = 'STRICT_ALL_TABLES'");
+    check_all(&mut a, label, &queries);
+
+    // Changes that only this transaction sees.
+    let mut r = Random(77);
+    let change = |s: &mut Session, r: &mut Random, first: u64| {
+        for table in ["t", "heap", "wide"] {
+            exec(s, &format!("DELETE FROM {table} WHERE id % 7 = 1"));
+            exec(
+                s,
+                &format!("UPDATE {table} SET i = i + 3, vb = 'new' WHERE id % 5 = 0"),
+            );
+            insert(s, table, r, [0, first, first + 1, 20_000].into_iter());
+        }
+        exec(s, "UPDATE t SET id = id + 10000 WHERE id % 11 = 2");
+    };
+    exec(&mut a, "BEGIN");
+    change(&mut a, &mut r, 4002);
+    check_all(&mut a, &format!("{label}, own changes"), &queries);
+    exec(&mut a, "ROLLBACK");
+
+    // Changes that another transaction commits, which this one must not see.
+    exec(&mut a, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
+    let before = rows(&mut a, "SELECT COUNT(*), SUM(i), SUM(id), MAX(vb) FROM t");
+    let mut b = session(sc);
+    change(&mut b, &mut r, 5002);
+    let after = rows(&mut a, "SELECT COUNT(*), SUM(i), SUM(id), MAX(vb) FROM t");
+    assert_eq!(before, after, "[{label}] the snapshot changed");
+    check_all(&mut a, &format!("{label}, snapshot"), &queries);
+    insert(&mut a, "t", &mut r, [7002, 7003].into_iter());
+    exec(&mut a, "DELETE FROM t WHERE id = 7");
+    check_all(
+        &mut a,
+        &format!("{label}, snapshot and own changes"),
+        &queries,
+    );
+    exec(&mut a, "COMMIT");
+    assert_ne!(
+        before,
+        rows(&mut a, "SELECT COUNT(*), SUM(i), SUM(id), MAX(vb) FROM t")
+    );
+}
+
+#[test]
+fn stored_tables_give_the_same_results() {
+    let dir = TempDir::new();
+    compare_in(&SharedCatalog::open(&dir.0).unwrap(), "stored");
+}
+
+#[test]
+fn tables_in_memory_give_the_same_results() {
+    compare_in(&SharedCatalog::new(), "in memory");
+}
+
+#[test]
+fn an_aggregate_of_no_rows_is_one_row() {
+    let dir = TempDir::new();
+    let mut s = session(&SharedCatalog::open(&dir.0).unwrap());
+    load(&mut s);
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT COUNT(*), SUM(a), MIN(s), COUNT(DISTINCT a) FROM none"
+        ),
+        [[Value::BigInt(0), Value::Null, Value::Null, Value::BigInt(0)]]
+    );
+    assert!(rows(&mut s, "SELECT a, COUNT(*) FROM none GROUP BY a").is_empty());
+}
+
+#[test]
+fn outer_columns_in_a_subquery_are_constants_of_its_scan() {
+    let dir = TempDir::new();
+    let mut s = session(&SharedCatalog::open(&dir.0).unwrap());
+    load(&mut s);
+    let rest = "(SELECT id, i, ti FROM heap WHERE id > 980) AS o ORDER BY id";
+    for item in [
+        "(SELECT COUNT(*) FROM t WHERE t.i > o.i)",
+        "(SELECT SUM(t.i + o.i) FROM t WHERE t.i > o.i AND t.vb LIKE 'a%')",
+        "(SELECT COUNT(DISTINCT t.ti) FROM t WHERE t.i < o.i OR o.ti IS NULL)",
+    ] {
+        let fast = rows(&mut s, &format!("SELECT id, i, ti, {item} FROM {rest}"));
+        assert_eq!(fast.len(), 20);
+        for row in fast {
+            let text = |v: &Value| match v {
+                Value::Null => "NULL".to_owned(),
+                Value::TinyInt(n) => n.to_string(),
+                Value::Int(n) => n.to_string(),
+                Value::BigInt(n) => n.to_string(),
+                other => panic!("{other:?}"),
+            };
+            let alone = item
+                .replace("o.i", &text(&row[1]))
+                .replace("o.ti", &text(&row[2]));
+            let expected = rows(&mut s, &format!("SELECT {alone}, @scan_test := 1"));
+            assert_eq!(row[3], expected[0][0], "{item} for {row:?}");
+        }
+    }
+}
+
+/// The fastest of three runs.
+fn best_time(s: &mut Session, sql: &str) -> Duration {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            exec(s, sql);
+            start.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn a_filtered_count_costs_less_than_reading_the_rows() {
+    let dir = TempDir::new();
+    let mut s = session(&SharedCatalog::open(&dir.0).unwrap());
+    exec(&mut s, "CREATE DATABASE IF NOT EXISTS app");
+    exec(&mut s, "USE app");
+    exec(
+        &mut s,
+        "CREATE TABLE big (id INT PRIMARY KEY, a INT, name VARCHAR(60), note VARCHAR(60))",
+    );
+    for block in 0..20 {
+        let rows: Vec<String> = (0..1000)
+            .map(|n| {
+                let id = block * 1000 + n;
+                format!(
+                    "({id}, {}, 'customer number {id}', 'a note about {id}')",
+                    id % 97
+                )
+            })
+            .collect();
+        exec(
+            &mut s,
+            &format!("INSERT INTO big VALUES {}", rows.join(", ")),
+        );
+    }
+    for tail in [
+        "COUNT(*) FROM big WHERE name LIKE '%er 77%'",
+        "SUM(a), AVG(a) FROM big WHERE a > 3 AND note IS NOT NULL",
+        "a, COUNT(*) FROM big GROUP BY a",
+    ] {
+        let fast = best_time(&mut s, &format!("SELECT {tail}"));
+        let slow = best_time(&mut s, &format!("SELECT @scan_test := 1, {tail}"));
+        assert!(fast * 4 < slow * 3, "{tail}: {fast:?} against {slow:?}");
+    }
+}

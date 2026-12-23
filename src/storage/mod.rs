@@ -2363,6 +2363,39 @@ impl PersistentStore {
         }
     }
 
+    /// Calls `visit` with the key and the encoded row of each entry of the table's main tree in the
+    /// given key range, in key order, until it returns `false`. The keys are primary keys, or row
+    /// ids if the table has none or keeps its primary key in a separate tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_encoded_rows(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        let entries = overlay.map_or(&self.entries, |ov| &ov.staged_entries);
+        let root = entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .root_page_id;
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::visit_range(&mut reader, root, start, start_inc, end, end_inc, visit)
+            }
+            None => {
+                BTree::visit_range(&mut self.pager, root, start, start_inc, end, end_inc, visit)
+            }
+        }
+    }
+
     /// Cursor-resumable chunked PK scan returning `(rows, last_visited_raw_pk)` so streaming joins
     /// with `LIMIT` avoid scanning and decoding the entire outer table upfront.
     #[allow(clippy::too_many_arguments)]

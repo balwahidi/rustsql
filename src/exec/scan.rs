@@ -1,0 +1,1924 @@
+//! One pass over a table: filters and aggregates are computed on the stored rows.
+//!
+//! The normal path decodes every row into a `Vec<Value>`, filters the rows with the expression
+//! interpreter and collects the rows of each group before it aggregates them. Here `WHERE` terms,
+//! group keys and aggregate arguments are compiled once per statement (names resolved, collations
+//! chosen, constants folded, patterns parsed) and then run on rows that are still encoded, so a row
+//! that is filtered out or only counted is never copied. Whatever has no compiled form is given to
+//! the interpreter, so results are the same. Callers get `None` or `false` for the shapes this
+//! module leaves to the normal path.
+
+use std::cell::OnceCell;
+
+use super::*;
+use crate::collation::LikePattern;
+use crate::fast_hash::{FastMap, FastSet};
+use crate::storage::format::{
+    EncodedRow, INVALID_PAGE_ID, ValueRef, decode_row_projected, reconstruct_set_label,
+};
+
+/// Rows between two checks for cancellation.
+const CANCEL_CHECK_ROWS: u64 = 256;
+
+// ---------------------------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------------------------
+
+/// A row during a scan, encoded or decoded.
+pub(super) struct RowRef<'a> {
+    cells: Cells<'a>,
+    /// The decoded form of an encoded row, made when the interpreter needs it.
+    decoded: OnceCell<Vec<Value>>,
+}
+
+enum Cells<'a> {
+    Encoded {
+        row: EncodedRow<'a>,
+        bytes: &'a [u8],
+        columns: &'a [ColumnDef],
+        /// Columns the statement uses.
+        needed: Option<u64>,
+    },
+    Values(&'a [Value]),
+}
+
+impl<'a> RowRef<'a> {
+    pub(super) fn values(row: &'a [Value]) -> Self {
+        Self {
+            cells: Cells::Values(row),
+            decoded: OnceCell::new(),
+        }
+    }
+
+    #[inline]
+    fn column(&self, idx: usize) -> Result<EvalValue<'a>, SqlError> {
+        match &self.cells {
+            Cells::Values(values) => Ok(value_to_eval(&values[idx])),
+            Cells::Encoded { row, columns, .. } => Ok(match row.column(idx)? {
+                ValueRef::Null => EvalValue::Null,
+                ValueRef::Int(n) => EvalValue::Int(i128::from(n)),
+                ValueRef::UInt(n) => EvalValue::UInt(n),
+                ValueRef::Float32(v) => EvalValue::Float32(v),
+                ValueRef::Float(v) => EvalValue::Float(v),
+                ValueRef::Decimal(v) => EvalValue::Decimal(v),
+                ValueRef::Date(v) => EvalValue::Date(v),
+                ValueRef::DateTime(v) => EvalValue::DateTime(v),
+                ValueRef::Time(v) => EvalValue::Time(v),
+                ValueRef::Year(v) => EvalValue::Year(v),
+                ValueRef::Bit { value, width } => EvalValue::Bit { value, width },
+                ValueRef::Enum(n) => EvalValue::Enum {
+                    idx: n,
+                    label: Cow::Borrowed(
+                        usize::from(n)
+                            .checked_sub(1)
+                            .and_then(|i| columns[idx].enum_values.get(i))
+                            .map_or("", String::as_str),
+                    ),
+                },
+                ValueRef::Set(bits) => EvalValue::Set {
+                    bits,
+                    label: Cow::Owned(
+                        reconstruct_set_label(&columns[idx].enum_values, bits).into_string(),
+                    ),
+                },
+                ValueRef::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
+                ValueRef::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
+                ValueRef::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b)),
+            }),
+        }
+    }
+
+    /// A column as the normal path would give it, with the integer type of the column.
+    fn column_value(&self, idx: usize, span: Span) -> Result<Value, SqlError> {
+        let (row, columns) = match &self.cells {
+            Cells::Values(values) => return Ok(values[idx].clone()),
+            Cells::Encoded { row, columns, .. } => (row, columns),
+        };
+        let exact = match (row.column(idx)?, columns[idx].col_type) {
+            (ValueRef::Int(n), ColumnType::TinyInt) => i8::try_from(n).map(Value::TinyInt),
+            (ValueRef::Int(n), ColumnType::SmallInt) => i16::try_from(n).map(Value::SmallInt),
+            (ValueRef::Int(n), ColumnType::MediumInt | ColumnType::Int) => {
+                i32::try_from(n).map(Value::Int)
+            }
+            _ => return self.column(idx)?.to_sql_value(span),
+        };
+        exact.map_err(|_| SqlError::storage(format!("corrupt integer in column {idx}")))
+    }
+
+    /// The row as the interpreter takes it. Columns the statement does not use are `NULL`.
+    fn decoded(&self) -> Result<&[Value], SqlError> {
+        match &self.cells {
+            Cells::Values(values) => Ok(values),
+            Cells::Encoded { .. } => {
+                if let Some(values) = self.decoded.get() {
+                    return Ok(values);
+                }
+                let values = self.decode()?;
+                Ok(self.decoded.get_or_init(|| values))
+            }
+        }
+    }
+
+    fn decode(&self) -> Result<Vec<Value>, SqlError> {
+        match &self.cells {
+            Cells::Values(values) => Ok(values.to_vec()),
+            Cells::Encoded {
+                bytes,
+                columns,
+                needed,
+                ..
+            } => Ok(decode_row_projected(bytes, columns, *needed, None)?.unwrap_or_default()),
+        }
+    }
+
+    pub(super) fn into_values(mut self) -> Result<Vec<Value>, SqlError> {
+        match self.decoded.take() {
+            Some(values) => Ok(values),
+            None => self.decode(),
+        }
+    }
+
+    fn to_values(&self) -> Result<Vec<Value>, SqlError> {
+        match self.decoded.get() {
+            Some(values) => Ok(values.clone()),
+            None => self.decode(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scans
+// ---------------------------------------------------------------------------------------------
+
+/// What to read from a table.
+pub(super) struct Scan<'a> {
+    pub(super) bt: &'a BoundTable,
+    pub(super) method: &'a AccessMethod,
+    /// Columns the statement uses.
+    pub(super) needed: Option<u64>,
+}
+
+impl Scan<'_> {
+    /// Passes every row to `visit` until it returns `false`. Returns `false`, having visited
+    /// nothing, if the access method is not one that this module reads.
+    ///
+    /// Compiled expressions read the first `width` columns. Rows come in key order if
+    /// [`Self::in_key_order`] says so.
+    fn run(
+        &self,
+        store: &mut QueryStore<'_>,
+        ctx: EvalCtx<'_>,
+        width: usize,
+        visit: &mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
+    ) -> Result<bool, SqlError> {
+        let mut seen = 0u64;
+        let mut visit = |row: RowRef<'_>| -> Result<bool, SqlError> {
+            if seen.is_multiple_of(CANCEL_CHECK_ROWS) {
+                ctx.check_cancelled()?;
+            }
+            seen += 1;
+            visit(row)
+        };
+        if matches!(self.method, AccessMethod::Impossible) {
+            return Ok(true);
+        }
+        let rows: Box<dyn Iterator<Item = &Vec<Value>>> = match &self.bt.source {
+            BoundTableSource::UserTable => {
+                return self.run_stored(store, width, &mut visit);
+            }
+            BoundTableSource::VirtualTable => match store.get_bound_virtual_table(self.bt) {
+                Some(table) => Box::new(table.rows.values()),
+                None => return Ok(true),
+            },
+            BoundTableSource::Derived { rows } => Box::new(rows.iter()),
+            BoundTableSource::Cte { rows } => Box::new(rows.iter()),
+        };
+        for row in rows {
+            if !visit(RowRef::values(row))? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    fn run_stored(
+        &self,
+        store: &mut QueryStore<'_>,
+        width: usize,
+        visit: &mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
+    ) -> Result<bool, SqlError> {
+        let whole_table = [KeyRange {
+            start: None,
+            start_inc: true,
+            end: None,
+            end_inc: true,
+        }];
+        let ranges: &[KeyRange] = match self.method {
+            AccessMethod::FullScan | AccessMethod::CoveringPkScan => &whole_table,
+            AccessMethod::PrimaryRange { ranges, .. } => ranges,
+            _ => return Ok(false),
+        };
+        let name = &self.bt.table_name;
+        let changes = store
+            .snapshot_change_flags(name)?
+            .filter(|&(_, has_local, has_history, _)| has_local || has_history)
+            .map(|(table_id, _, has_history, snap)| Changes::new(table_id, has_history, snap));
+        let in_key_order = self.in_key_order(store);
+        if !in_key_order && matches!(self.method, AccessMethod::PrimaryRange { .. }) {
+            return Ok(false);
+        }
+
+        let schema = &self.bt.schema;
+        let columns = &schema.columns;
+        let key_columns = primary_key_columns(schema);
+        let mut starts = Vec::with_capacity(width);
+        for range in ranges {
+            let mut merge = changes.as_ref().map(|c| ChangeMerge::new(c, range));
+            let mut stopped = false;
+            match store {
+                QueryStore::Persistent { store, overlay, .. } => {
+                    // A snapshot's changes apply to the committed table.
+                    let overlay = overlay.filter(|_| changes.is_none());
+                    let mut failure = None;
+                    let mut visit_entry = |key: &[u8], bytes: &[u8]| -> Result<bool, SqlError> {
+                        if let Some(merge) = &mut merge {
+                            let step = if in_key_order {
+                                merge.before(key, visit)?
+                            } else {
+                                let row = decode_row_projected(bytes, columns, key_columns, None)?;
+                                merge.unordered(schema, &row.unwrap_or_default())?
+                            };
+                            match step {
+                                Step::Visit => {}
+                                Step::Skip => return Ok(true),
+                                Step::Stop => return Ok(false),
+                            }
+                        }
+                        visit(RowRef {
+                            cells: Cells::Encoded {
+                                row: EncodedRow::locate(bytes, columns.len(), width, &mut starts)?,
+                                bytes,
+                                columns,
+                                needed: self.needed,
+                            },
+                            decoded: OnceCell::new(),
+                        })
+                    };
+                    store.visit_encoded_rows(
+                        overlay,
+                        name,
+                        range.start.as_deref(),
+                        range.start_inc,
+                        range.end.as_deref(),
+                        range.end_inc,
+                        &mut |key, bytes| {
+                            let go_on = visit_entry(key, bytes).unwrap_or_else(|err| {
+                                failure = Some(err);
+                                false
+                            });
+                            stopped |= !go_on;
+                            Ok(go_on)
+                        },
+                    )?;
+                    if let Some(err) = failure {
+                        return Err(err);
+                    }
+                }
+                QueryStore::InMemory { tables, .. } => {
+                    let Some(table) = tables.get(name) else {
+                        return Err(SqlError::unknown_table(name, None));
+                    };
+                    if let Some(bounds) = key_bounds(range) {
+                        for (key, row) in table.rows.range::<[u8], _>(bounds) {
+                            let step = match merge.as_mut() {
+                                None => Step::Visit,
+                                Some(merge) if in_key_order => merge.before(key, visit)?,
+                                Some(merge) => merge.unordered(schema, row)?,
+                            };
+                            let go_on = match step {
+                                Step::Visit => visit(RowRef::values(row))?,
+                                Step::Skip => true,
+                                Step::Stop => false,
+                            };
+                            if !go_on {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if stopped || !merge.map_or(Ok(true), |m| m.rest(visit))? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether rows are stored by their key. Otherwise the table has row ids of its own, and its
+    /// primary key is an index on them.
+    fn in_key_order(&self, store: &QueryStore<'_>) -> bool {
+        let name = &self.bt.table_name;
+        !self.bt.is_user_table()
+            || match store {
+                QueryStore::Persistent { store, overlay, .. } => store
+                    .get_entry_in_tx(*overlay, name)
+                    .is_none_or(|e| e.pk_index_root_page == INVALID_PAGE_ID),
+                QueryStore::InMemory { tables, .. } => {
+                    tables.get(name).is_none_or(|t| t.pk_map.is_none())
+                }
+            }
+    }
+}
+
+/// The columns of the primary key as a mask, or `None` for all columns.
+fn primary_key_columns(schema: &TableSchema) -> Option<u64> {
+    schema.pk_cols().iter().try_fold(0u64, |mask, &c| {
+        Some(mask | 1u64.checked_shl(u32::try_from(c).ok()?)?)
+    })
+}
+
+type Bounds<'a> = (std::ops::Bound<&'a [u8]>, std::ops::Bound<&'a [u8]>);
+
+/// The bounds of a key range, or `None` if nothing can be in it.
+fn key_bounds(range: &KeyRange) -> Option<Bounds<'_>> {
+    use std::ops::Bound;
+    if let (Some(start), Some(end)) = (&range.start, &range.end)
+        && (start > end || (start == end && !(range.start_inc && range.end_inc)))
+    {
+        return None;
+    }
+    let bound = |key: &'_ Option<Vec<u8>>, inclusive| match key {
+        None => Bound::Unbounded,
+        Some(_) if inclusive => Bound::Included(()),
+        Some(_) => Bound::Excluded(()),
+    };
+    let start = bound(&range.start, range.start_inc);
+    let end = bound(&range.end, range.end_inc);
+    Some((
+        start.map(|()| range.start.as_deref().unwrap_or_default()),
+        end.map(|()| range.end.as_deref().unwrap_or_default()),
+    ))
+}
+
+/// What a statement's snapshot sees on top of the stored table, by key: a changed or added row, or
+/// `None` for one that is not there.
+struct Changes<'a>(BTreeMap<Vec<u8>, Option<Cow<'a, [Value]>>>);
+
+impl<'a> Changes<'a> {
+    fn new(table_id: u32, has_history: bool, snap: SnapshotReadCtx<'a>) -> Self {
+        let mut rows = BTreeMap::new();
+        if has_history {
+            for (key, row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                rows.insert(key, row.map(Cow::Owned));
+            }
+        }
+        // The transaction's own changes come last.
+        for (key, mutation) in snap
+            .write_buf
+            .and_then(|buf| buf.table_mutations(table_id))
+            .into_iter()
+            .flatten()
+        {
+            let row = match mutation {
+                RowMutation::Upsert { row, .. } => Some(Cow::Borrowed(row.as_slice())),
+                RowMutation::Delete => None,
+            };
+            rows.insert(key.clone(), row);
+        }
+        Self(rows)
+    }
+}
+
+enum Step {
+    Visit,
+    Skip,
+    Stop,
+}
+
+type ChangeIter<'c, 'a> =
+    std::iter::Peekable<std::collections::btree_map::Range<'c, Vec<u8>, Option<Cow<'a, [Value]>>>>;
+
+/// Puts changed rows in their place among the stored rows of one key range.
+struct ChangeMerge<'c, 'a> {
+    changes: &'c Changes<'a>,
+    /// Those not visited yet.
+    rest: Option<ChangeIter<'c, 'a>>,
+}
+
+impl<'c, 'a> ChangeMerge<'c, 'a> {
+    fn new(changes: &'c Changes<'a>, range: &KeyRange) -> Self {
+        Self {
+            changes,
+            rest: key_bounds(range).map(|bounds| changes.0.range::<[u8], _>(bounds).peekable()),
+        }
+    }
+
+    /// Says what to do with a stored row when rows do not come in key order. All changed rows are
+    /// then visited last.
+    fn unordered(&self, schema: &TableSchema, row: &[Value]) -> Result<Step, SqlError> {
+        let changed =
+            encode_raw_pk(schema, row)?.is_some_and(|key| self.changes.0.contains_key(&key));
+        Ok(if changed { Step::Skip } else { Step::Visit })
+    }
+
+    /// Visits the changed rows up to and including `key`, and says what to do with the stored row
+    /// that has this key.
+    fn before(
+        &mut self,
+        key: &[u8],
+        visit: &mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
+    ) -> Result<Step, SqlError> {
+        let Some(changes) = &mut self.rest else {
+            return Ok(Step::Visit);
+        };
+        while let Some((changed_key, row)) = changes.next_if(|(k, _)| k.as_slice() <= key) {
+            if let Some(row) = row
+                && !visit(RowRef::values(row))?
+            {
+                return Ok(Step::Stop);
+            }
+            if changed_key.as_slice() == key {
+                return Ok(Step::Skip);
+            }
+        }
+        Ok(Step::Visit)
+    }
+
+    /// Visits the changed rows after the last stored one.
+    fn rest(
+        self,
+        visit: &mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
+    ) -> Result<bool, SqlError> {
+        for row in self
+            .rest
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, row)| row.as_ref())
+        {
+            if !visit(RowRef::values(row))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compiled expressions
+// ---------------------------------------------------------------------------------------------
+
+/// What expressions are compiled for and evaluated in.
+#[derive(Clone, Copy)]
+pub(super) struct Env<'c> {
+    pub(super) scope: &'c QueryScope,
+    pub(super) outer: Option<&'c OuterCtx<'c>>,
+    pub(super) ctx: EvalCtx<'c>,
+    pub(super) params: &'c [Value],
+}
+
+/// A value computed from a row. Columns are positions in the row of all joined tables.
+enum Node<'e> {
+    Const(EvalValue<'static>),
+    Column(usize),
+    /// `+`, `-` or `*`.
+    Arith {
+        op: BinaryOp,
+        left: Box<Node<'e>>,
+        right: Box<Node<'e>>,
+        span: Span,
+    },
+    Case {
+        whens: Vec<(Pred<'e>, Node<'e>)>,
+        otherwise: Option<Box<Node<'e>>>,
+    },
+    Bool(Box<Pred<'e>>),
+    Interpreted(&'e Expr<'e>),
+}
+
+/// A condition on a row.
+enum Pred<'e> {
+    Const(TriBool),
+    Not(Box<Pred<'e>>),
+    And(Box<Pred<'e>>, Box<Pred<'e>>),
+    Or(Box<Pred<'e>>, Box<Pred<'e>>),
+    IsNull(Node<'e>),
+    /// An integer column is within `low..=high`.
+    IntRange {
+        column: usize,
+        low: i128,
+        high: i128,
+    },
+    /// An integer column equals one of the sorted `values`.
+    IntIn {
+        column: usize,
+        values: Vec<i128>,
+        has_null: bool,
+    },
+    Compare {
+        op: BinaryOp,
+        left: Node<'e>,
+        right: Node<'e>,
+        collation: Collation,
+        span: Span,
+    },
+    Between {
+        value: Node<'e>,
+        low: Node<'e>,
+        high: Node<'e>,
+        collation: Collation,
+        span: Span,
+    },
+    In {
+        value: Node<'e>,
+        list: Vec<(EvalValue<'static>, Collation)>,
+        span: Span,
+    },
+    Like {
+        value: Node<'e>,
+        pattern: LikePattern,
+        negated: bool,
+        /// For values that are not text.
+        expr: &'e Expr<'e>,
+    },
+    Truth(Node<'e>, Span),
+    Interpreted(&'e Expr<'e>),
+}
+
+impl EvalValue<'_> {
+    /// The same value without copying its text.
+    fn reborrow(&self) -> EvalValue<'_> {
+        match self {
+            Self::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
+            Self::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
+            Self::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b)),
+            Self::RawStringBytes(b) => EvalValue::RawStringBytes(Cow::Borrowed(b)),
+            Self::Enum { idx, label } => EvalValue::Enum {
+                idx: *idx,
+                label: Cow::Borrowed(label),
+            },
+            Self::Set { bits, label } => EvalValue::Set {
+                bits: *bits,
+                label: Cow::Borrowed(label),
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+impl<'e> Node<'e> {
+    fn eval<'r>(
+        &'r self,
+        row: &'r RowRef<'_>,
+        env: &'r Env<'_>,
+    ) -> Result<EvalValue<'r>, SqlError> {
+        match self {
+            Self::Const(v) => Ok(v.reborrow()),
+            Self::Column(idx) => row.column(*idx),
+            Self::Arith {
+                op,
+                left,
+                right,
+                span,
+            } => eval_arithmetic(*op, left.eval(row, env)?, right.eval(row, env)?, *span),
+            Self::Case { whens, otherwise } => {
+                for (condition, value) in whens {
+                    if condition.eval(row, env)?.is_true() {
+                        return value.eval(row, env);
+                    }
+                }
+                match otherwise {
+                    Some(value) => value.eval(row, env),
+                    None => Ok(EvalValue::Null),
+                }
+            }
+            Self::Bool(pred) => Ok(match pred.eval(row, env)? {
+                TriBool::True => EvalValue::Bool(true),
+                TriBool::False => EvalValue::Bool(false),
+                TriBool::Unknown => EvalValue::Null,
+            }),
+            Self::Interpreted(expr) => eval_expr_with_upsert(
+                expr,
+                Some(env.scope),
+                EvalSource::Row(row.decoded()?),
+                None,
+                env.ctx,
+                env.params,
+                "field list",
+                None,
+                None,
+            ),
+        }
+    }
+}
+
+impl Pred<'_> {
+    fn eval(&self, row: &RowRef<'_>, env: &Env<'_>) -> Result<TriBool, SqlError> {
+        let int = |column: usize| -> Result<Option<i128>, SqlError> {
+            match row.column(column)? {
+                EvalValue::Int(n) => Ok(Some(n)),
+                EvalValue::UInt(n) => Ok(Some(i128::from(n))),
+                EvalValue::Null => Ok(None),
+                other => Err(SqlError::type_error(
+                    format!("Expected an integer, found {other:?}"),
+                    None,
+                )),
+            }
+        };
+        Ok(match self {
+            Self::Const(v) => *v,
+            Self::Not(pred) => pred.eval(row, env)?.not(),
+            Self::And(left, right) => match left.eval(row, env)? {
+                TriBool::False => TriBool::False,
+                left => left.and(right.eval(row, env)?),
+            },
+            Self::Or(left, right) => match left.eval(row, env)? {
+                TriBool::True => TriBool::True,
+                left => left.or(right.eval(row, env)?),
+            },
+            Self::IsNull(node) => {
+                TriBool::from_bool(matches!(node.eval(row, env)?, EvalValue::Null))
+            }
+            Self::IntRange { column, low, high } => match int(*column)? {
+                Some(n) => TriBool::from_bool(*low <= n && n <= *high),
+                None => TriBool::Unknown,
+            },
+            Self::IntIn {
+                column,
+                values,
+                has_null,
+            } => match int(*column)? {
+                Some(n) if values.binary_search(&n).is_ok() => TriBool::True,
+                Some(_) if !has_null => TriBool::False,
+                _ => TriBool::Unknown,
+            },
+            Self::Compare {
+                op,
+                left,
+                right,
+                collation,
+                span,
+            } => compare_eval_values_collated(
+                &left.eval(row, env)?,
+                &right.eval(row, env)?,
+                *op,
+                *collation,
+                *span,
+            )?,
+            Self::Between {
+                value,
+                low,
+                high,
+                collation,
+                span,
+            } => {
+                let value = value.eval(row, env)?;
+                let (low, high) = (low.eval(row, env)?, high.eval(row, env)?);
+                let cmp =
+                    |bound, op| compare_eval_values_collated(&value, bound, op, *collation, *span);
+                cmp(&low, BinaryOp::GtEq)?.and(cmp(&high, BinaryOp::LtEq)?)
+            }
+            Self::In { value, list, span } => {
+                let value = value.eval(row, env)?;
+                let mut found = TriBool::False;
+                for (item, collation) in list {
+                    found = found.or(compare_eval_values_collated(
+                        &value,
+                        item,
+                        BinaryOp::Eq,
+                        *collation,
+                        *span,
+                    )?);
+                    if found == TriBool::True {
+                        break;
+                    }
+                }
+                found
+            }
+            Self::Like {
+                value,
+                pattern,
+                negated,
+                expr,
+            } => match value.eval(row, env)? {
+                EvalValue::Null => TriBool::Unknown,
+                EvalValue::Text(s) => TriBool::from_bool(pattern.matches(&s) != *negated),
+                _ => interpret_condition(expr, row, env)?,
+            },
+            Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, *span)?,
+            Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
+        })
+    }
+}
+
+fn interpret_condition(
+    expr: &Expr<'_>,
+    row: &RowRef<'_>,
+    env: &Env<'_>,
+) -> Result<TriBool, SqlError> {
+    eval_bool_with_upsert(
+        expr,
+        Some(env.scope),
+        EvalSource::Row(row.decoded()?),
+        None,
+        env.ctx,
+        env.params,
+        "where clause",
+        None,
+        None,
+    )
+}
+
+/// `+`, `-` or `*` of two values.
+fn eval_arithmetic(
+    op: BinaryOp,
+    l: EvalValue<'_>,
+    r: EvalValue<'_>,
+    span: Span,
+) -> Result<EvalValue<'static>, SqlError> {
+    eval_value_binary_arith(&l.to_sql_value(span)?, &r.to_sql_value(span)?, op, span)
+}
+
+/// Calls `f` with each direct operand of an expression. Subqueries are not looked into.
+fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
+    match &expr.kind {
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(..)
+        | ExprKind::Placeholder(_)
+        | ExprKind::Column { .. }
+        | ExprKind::SysVar { .. }
+        | ExprKind::UserVar(_)
+        | ExprKind::ScalarSubquery(_)
+        | ExprKind::Exists { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => {}
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::AssignUserVar { value: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
+        | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. } => f(e),
+        ExprKind::Binary { left, right, .. } => {
+            f(left);
+            f(right);
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            f(expr);
+            f(low);
+            f(high);
+        }
+        ExprKind::InList { expr, list, .. } => {
+            f(expr);
+            list.iter().for_each(f);
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            f(expr);
+            f(pattern);
+            if let Some(e) = escape {
+                f(e);
+            }
+        }
+        ExprKind::Regexp { expr, pattern, .. } => {
+            f(expr);
+            f(pattern);
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(e) = operand {
+                f(e);
+            }
+            for (when, then) in when_clauses {
+                f(when);
+                f(then);
+            }
+            if let Some(e) = else_expr {
+                f(e);
+            }
+        }
+        ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => {
+            args.iter().for_each(f);
+        }
+        ExprKind::Window { args, over, .. } => {
+            args.iter().for_each(&mut *f);
+            over.partition_by.iter().for_each(&mut *f);
+            over.order_by.iter().for_each(|o| f(&o.expr));
+            for e in over.frame.iter().flat_map(|fr| fr.offset_exprs()).flatten() {
+                f(e);
+            }
+        }
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            exprs.iter().for_each(&mut *f);
+            order_by.iter().for_each(|o| f(&o.expr));
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            f(base);
+            f(amount);
+        }
+    }
+}
+
+/// Whether `test` holds for `expr` or anything in it, not counting subqueries.
+fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
+    let mut found = test(&expr.kind);
+    if !found {
+        for_each_operand(expr, &mut |e| found = found || expr_any(e, test));
+    }
+    found
+}
+
+/// Compiles expressions of one statement, and notes how many columns of the row they read.
+pub(super) struct Compiler<'c> {
+    env: Env<'c>,
+    width: std::cell::Cell<usize>,
+}
+
+impl<'c> Compiler<'c> {
+    pub(super) fn new(env: Env<'c>) -> Self {
+        Self {
+            env,
+            width: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Number of leading columns that everything compiled so far reads directly.
+    pub(super) fn width(&self) -> usize {
+        self.width.get()
+    }
+
+    /// Compiles `WHERE` terms that must all be true, and the scan's own check that a column is, or
+    /// is not, `NULL`. Returns `None` if a term has no compiled form.
+    pub(super) fn filter<'e>(
+        &self,
+        null_check: Option<RowColFilter>,
+        terms: &[&'e Expr<'e>],
+    ) -> Option<RowFilter<'e>> {
+        let null_check = null_check.map(|check| match check {
+            RowColFilter::IsNull(c) => Pred::IsNull(self.column(c)),
+            RowColFilter::IsNotNull(c) => Pred::Not(Box::new(Pred::IsNull(self.column(c)))),
+        });
+        null_check
+            .map(Some)
+            .into_iter()
+            .chain(terms.iter().map(|term| self.pred(term)))
+            .collect::<Option<_>>()
+            .map(RowFilter)
+    }
+
+    fn column(&self, idx: usize) -> Node<'static> {
+        self.width.set(self.width.get().max(idx + 1));
+        Node::Column(idx)
+    }
+
+    /// The type of a stored column. Other tables can have values that are not of the column's type.
+    fn column_type(&self, node: &Node<'_>) -> Option<ColumnType> {
+        match node {
+            Node::Column(idx) => find_col_def_by_global(self.env.scope, *idx)
+                .filter(|(table, _)| table.is_user_table())
+                .map(|(_, column)| column.col_type),
+            _ => None,
+        }
+    }
+
+    /// The value of an expression that is the same for every row.
+    fn constant(&self, expr: &Expr<'_>) -> Option<EvalValue<'static>> {
+        let varies = expr_any(expr, &|kind| {
+            matches!(
+                kind,
+                ExprKind::Column { .. }
+                    | ExprKind::UserVar(_)
+                    | ExprKind::AssignUserVar { .. }
+                    | ExprKind::Aggregate { .. }
+                    | ExprKind::GroupConcat { .. }
+                    | ExprKind::Window { .. }
+                    | ExprKind::ScalarSubquery(_)
+                    | ExprKind::Exists { .. }
+                    | ExprKind::InSubquery { .. }
+                    | ExprKind::QuantifiedSubquery { .. }
+                    | ExprKind::DefaultVal
+            )
+        });
+        if varies {
+            return None;
+        }
+        eval_expr_with_upsert(
+            expr,
+            Some(self.env.scope),
+            EvalSource::None,
+            None,
+            self.env.ctx,
+            self.env.params,
+            "field list",
+            None,
+            None,
+        )
+        .ok()
+        .map(EvalValue::into_owned)
+    }
+
+    /// Whether the interpreter can evaluate `expr` from the row alone.
+    fn needs_only_the_row(&self, expr: &Expr<'_>) -> bool {
+        !expr_any(expr, &|kind| {
+            matches!(
+                kind,
+                ExprKind::AssignUserVar { .. }
+                    | ExprKind::Aggregate { .. }
+                    | ExprKind::GroupConcat { .. }
+                    | ExprKind::Window { .. }
+                    | ExprKind::ScalarSubquery(_)
+                    | ExprKind::Exists { .. }
+                    | ExprKind::InSubquery { .. }
+                    | ExprKind::QuantifiedSubquery { .. }
+                    | ExprKind::DefaultVal
+            )
+        }) && collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new())
+            .is_ok()
+    }
+
+    fn node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {
+        if let Some(value) = self.constant(expr) {
+            return Some(Node::Const(value));
+        }
+        match &expr.kind {
+            ExprKind::Column {
+                schema,
+                table,
+                column,
+            } => match self.env.scope.resolve_column_or_coalesced(
+                schema.as_deref(),
+                table.as_ref(),
+                column,
+                "field list",
+            ) {
+                Ok(ResolvedCol::Physical { global_idx, .. }) => Some(self.column(global_idx)),
+                Ok(ResolvedCol::Coalesced(_)) => Some(Node::Interpreted(expr)),
+                Err(err) if err.errno == 1052 => None,
+                // A column of an outer query has one value for the whole scan.
+                Err(_) => match self
+                    .env
+                    .outer?
+                    .resolve_value(schema.as_deref(), table.as_ref(), column, "field list")
+                    .ok()?
+                {
+                    OuterValLookup::Found(v) => Some(Node::Const(value_to_eval(v).into_owned())),
+                    OuterValLookup::FoundNull => Some(Node::Const(EvalValue::Null)),
+                    OuterValLookup::NotFound => None,
+                },
+            },
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul),
+                left,
+                right,
+            } => Some(Node::Arith {
+                op: *op,
+                left: Box::new(self.node(left)?),
+                right: Box::new(self.node(right)?),
+                span: expr.span,
+            }),
+            ExprKind::Case {
+                operand: None,
+                when_clauses,
+                else_expr,
+            } => Some(Node::Case {
+                whens: when_clauses
+                    .iter()
+                    .map(|(when, then)| Some((self.pred(when)?, self.node(then)?)))
+                    .collect::<Option<_>>()?,
+                otherwise: match else_expr {
+                    Some(e) => Some(Box::new(self.node(e)?)),
+                    None => None,
+                },
+            }),
+            ExprKind::Not(_)
+            | ExprKind::IsNull { .. }
+            | ExprKind::Between { .. }
+            | ExprKind::InList { .. }
+            | ExprKind::Like { .. }
+            | ExprKind::Binary {
+                op:
+                    BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::NullSafeEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq,
+                ..
+            } => Some(Node::Bool(Box::new(self.pred(expr)?))),
+            _ => self
+                .needs_only_the_row(expr)
+                .then_some(Node::Interpreted(expr)),
+        }
+    }
+
+    fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
+        if let Some(value) = self.constant(expr) {
+            return eval_truth(&value, expr.span).ok().map(Pred::Const);
+        }
+        let negate = |pred: Pred<'e>, negated: bool| {
+            if negated {
+                Pred::Not(Box::new(pred))
+            } else {
+                pred
+            }
+        };
+        match &expr.kind {
+            ExprKind::Not(e) => Some(negate(self.pred(e)?, true)),
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => Some(Pred::And(
+                Box::new(self.pred(left)?),
+                Box::new(self.pred(right)?),
+            )),
+            ExprKind::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+            } => Some(Pred::Or(
+                Box::new(self.pred(left)?),
+                Box::new(self.pred(right)?),
+            )),
+            ExprKind::IsNull { expr: e, negated } => {
+                Some(negate(Pred::IsNull(self.node(e)?), *negated))
+            }
+            ExprKind::Binary {
+                op:
+                    op @ (BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::NullSafeEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq),
+                left,
+                right,
+            } => {
+                let collation = self.collation(&[left, right], expr.span)?;
+                let (mut l, mut r) = (self.node(left)?, self.node(right)?);
+                self.convert_constant(&mut l, &r);
+                self.convert_constant(&mut r, &l);
+                Some(
+                    self.int_range(*op, &l, &r)
+                        .or_else(|| self.int_range(swap_sides(*op), &r, &l))
+                        .unwrap_or(Pred::Compare {
+                            op: *op,
+                            left: l,
+                            right: r,
+                            collation,
+                            span: expr.span,
+                        }),
+                )
+            }
+            ExprKind::Between {
+                expr: value,
+                low,
+                high,
+                negated,
+            } => {
+                let collation = self.collation(&[value, low, high], expr.span)?;
+                let value = self.node(value)?;
+                let (mut low, mut high) = (self.node(low)?, self.node(high)?);
+                self.convert_constant(&mut low, &value);
+                self.convert_constant(&mut high, &value);
+                let pred = match (
+                    self.int_range(BinaryOp::GtEq, &value, &low),
+                    self.int_range(BinaryOp::LtEq, &value, &high),
+                ) {
+                    (
+                        Some(Pred::IntRange { column, low, .. }),
+                        Some(Pred::IntRange { high, .. }),
+                    ) => Pred::IntRange { column, low, high },
+                    _ => Pred::Between {
+                        value,
+                        low,
+                        high,
+                        collation,
+                        span: expr.span,
+                    },
+                };
+                Some(negate(pred, *negated))
+            }
+            ExprKind::InList {
+                expr: value,
+                list,
+                negated,
+            } => {
+                let node = self.node(value)?;
+                let mut items = Vec::with_capacity(list.len());
+                for item in list {
+                    let collation = self.collation(&[value, item], expr.span)?;
+                    let Some(constant) = self.constant(item) else {
+                        return self
+                            .needs_only_the_row(expr)
+                            .then_some(Pred::Interpreted(expr));
+                    };
+                    let mut constant = Node::Const(constant);
+                    self.convert_constant(&mut constant, &node);
+                    let Node::Const(constant) = constant else {
+                        return None;
+                    };
+                    items.push((constant, collation));
+                }
+                let pred = self.int_in(&node, &items).unwrap_or(Pred::In {
+                    value: node,
+                    list: items,
+                    span: expr.span,
+                });
+                Some(negate(pred, *negated))
+            }
+            ExprKind::Like {
+                expr: value,
+                pattern,
+                escape,
+                negated,
+            } if self.needs_only_the_row(expr) => {
+                let interpreted = Some(Pred::Interpreted(expr));
+                let collation = self.collation(&[value, pattern], expr.span)?;
+                let Some(EvalValue::Text(pattern)) = self.constant(pattern) else {
+                    return interpreted;
+                };
+                let escape = match escape {
+                    None => Some('\\'),
+                    Some(e) => {
+                        let Some(EvalValue::Text(e)) = self.constant(e) else {
+                            return interpreted;
+                        };
+                        let mut chars = e.chars();
+                        match (chars.next(), chars.next()) {
+                            (first, None) => first,
+                            _ => return interpreted,
+                        }
+                    }
+                };
+                Some(Pred::Like {
+                    value: self.node(value)?,
+                    pattern: collation.like_pattern(&pattern, escape),
+                    negated: *negated,
+                    expr,
+                })
+            }
+            _ => match self.node(expr)? {
+                Node::Interpreted(_) => Some(Pred::Interpreted(expr)),
+                node => Some(Pred::Truth(node, expr.span)),
+            },
+        }
+    }
+
+    /// The collation the interpreter compares `operands` with.
+    fn collation(&self, operands: &[&Expr<'_>], span: Span) -> Option<Collation> {
+        let is_number = |e: &&Expr<'_>| {
+            matches!(
+                e.kind,
+                ExprKind::BoolLit(_)
+                    | ExprKind::IntLit(_)
+                    | ExprKind::DecLit(_)
+                    | ExprKind::ConnectionId
+            )
+        };
+        if operands.iter().all(is_number) {
+            return Some(Collation::Utf8mb4Bin);
+        }
+        let mut derived: Option<DerivedCollation> = None;
+        for operand in operands {
+            let next =
+                infer_expr_collation(operand, Some(self.env.scope), None, self.env.ctx).ok()?;
+            derived = Some(match derived {
+                None => next,
+                Some(so_far) => resolve_binary_collation(so_far, next, Some(span)).ok()?,
+            });
+        }
+        derived.map(|d| d.collation)
+    }
+
+    /// Converts a text constant once if every comparison with the column on the `other` side would
+    /// convert it. What cannot be converted is left as it is, for the comparison to report.
+    fn convert_constant(&self, constant: &mut Node<'_>, other: &Node<'_>) {
+        let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
+            return;
+        };
+        let EvalValue::Text(text) = value else {
+            return;
+        };
+        let converted = match col_type {
+            ColumnType::Date => match parse_date_str(text) {
+                Ok(date) => Some(EvalValue::Date(date)),
+                Err(_) => parse_datetime_str(text).ok().map(EvalValue::DateTime),
+            },
+            ColumnType::DateTime | ColumnType::Timestamp => {
+                parse_datetime_str(text).ok().map(EvalValue::DateTime)
+            }
+            ColumnType::Time => parse_time_str(text).ok().map(EvalValue::Time),
+            t if t.is_integer() => text.trim().parse().ok().map(EvalValue::Int),
+            _ => None,
+        };
+        if let Some(converted) = converted {
+            *value = converted;
+        }
+    }
+
+    /// `column op constant` for integers.
+    fn int_range(
+        &self,
+        op: BinaryOp,
+        column: &Node<'_>,
+        constant: &Node<'_>,
+    ) -> Option<Pred<'static>> {
+        let n = match constant {
+            Node::Const(v) => int_constant(v)?,
+            _ => return None,
+        };
+        if !self.column_type(column)?.is_integer() {
+            return None;
+        }
+        let Node::Column(column) = *column else {
+            return None;
+        };
+        let range = |low, high| Pred::IntRange { column, low, high };
+        Some(match op {
+            BinaryOp::Eq => range(n, n),
+            BinaryOp::Neq => Pred::Not(Box::new(range(n, n))),
+            BinaryOp::Lt => range(i128::MIN, n.checked_sub(1)?),
+            BinaryOp::LtEq => range(i128::MIN, n),
+            BinaryOp::Gt => range(n.checked_add(1)?, i128::MAX),
+            BinaryOp::GtEq => range(n, i128::MAX),
+            _ => return None,
+        })
+    }
+
+    fn int_in(
+        &self,
+        value: &Node<'_>,
+        items: &[(EvalValue<'static>, Collation)],
+    ) -> Option<Pred<'static>> {
+        if !self.column_type(value)?.is_integer() {
+            return None;
+        }
+        let Node::Column(column) = *value else {
+            return None;
+        };
+        let mut values = Vec::with_capacity(items.len());
+        let mut has_null = false;
+        for (item, _) in items {
+            if matches!(item, EvalValue::Null) {
+                has_null = true;
+            } else {
+                values.push(int_constant(item)?);
+            }
+        }
+        values.sort_unstable();
+        Some(Pred::IntIn {
+            column,
+            values,
+            has_null,
+        })
+    }
+}
+
+fn int_constant(value: &EvalValue<'_>) -> Option<i128> {
+    match value {
+        EvalValue::Int(n) => Some(*n),
+        EvalValue::UInt(n) => Some(i128::from(*n)),
+        EvalValue::Bool(b) => Some(i128::from(*b)),
+        _ => None,
+    }
+}
+
+/// The operator that gives the same result with the operands exchanged.
+fn swap_sides(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::LtEq => BinaryOp::GtEq,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::GtEq => BinaryOp::LtEq,
+        other => other,
+    }
+}
+
+/// Conditions that a row must all meet.
+pub(super) struct RowFilter<'e>(Vec<Pred<'e>>);
+
+impl RowFilter<'_> {
+    #[inline]
+    pub(super) fn matches(&self, row: &RowRef<'_>, env: &Env<'_>) -> Result<bool, SqlError> {
+        for pred in &self.0 {
+            if !pred.eval(row, env)?.is_true() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grouping
+// ---------------------------------------------------------------------------------------------
+
+struct Aggregate<'e> {
+    func: AggFunc,
+    distinct: bool,
+    /// `None` for `COUNT(*)`.
+    arg: Option<Node<'e>>,
+    collation: Collation,
+    expr: &'e Expr<'e>,
+}
+
+/// The group keys and aggregates of a query, compiled.
+pub(super) struct GroupPlan<'e> {
+    keys: Vec<(Node<'e>, Collation)>,
+    aggregates: Vec<Aggregate<'e>>,
+}
+
+impl<'e> GroupPlan<'e> {
+    /// Returns `None` if the query has a part that needs all rows of a group at hand.
+    pub(super) fn new(
+        compiler: &Compiler<'_>,
+        stmt: &'e SelectStmt<'e>,
+        expanded: &[ExpandedSelectItem<'e>],
+    ) -> Option<Self> {
+        let mut keys = Vec::with_capacity(stmt.group_by.len());
+        for expr in &stmt.group_by {
+            // A select item of this name is what the interpreter groups by.
+            let item = match &expr.kind {
+                ExprKind::Column {
+                    schema: None,
+                    table: None,
+                    column,
+                } => expanded
+                    .iter()
+                    .find(|it| it.alias_name.eq_ignore_ascii_case(column.name.as_ref())),
+                _ => None,
+            };
+            let aliases = AliasMap::new(expanded);
+            let env = compiler.env;
+            let collation =
+                infer_expr_collation(expr, Some(env.scope), Some(&aliases), env.ctx).ok()?;
+            let node = match item.map(|it| it.kind) {
+                None => compiler.node(expr)?,
+                Some(ExpandedSelectKind::ColumnGlobal(idx)) => compiler.column(idx),
+                Some(ExpandedSelectKind::Coalesced(_)) => return None,
+                Some(ExpandedSelectKind::Expr(e)) => compiler.node(e)?,
+            };
+            keys.push((node, collation.collation));
+        }
+
+        let mut calls = Vec::new();
+        let items = expanded.iter().filter_map(|it| match it.kind {
+            ExpandedSelectKind::Expr(e) => Some(e),
+            _ => None,
+        });
+        for expr in items
+            .chain(&stmt.having)
+            .chain(stmt.order_by.iter().map(|o| &o.expr))
+        {
+            if !collect_aggregates(expr, &mut calls) {
+                return None;
+            }
+        }
+        let aggregates = calls
+            .into_iter()
+            .map(|expr| {
+                let ExprKind::Aggregate {
+                    func,
+                    distinct,
+                    args,
+                } = &expr.kind
+                else {
+                    return None;
+                };
+                let (arg, collation) = match (func, args.as_slice()) {
+                    (AggFunc::CountStar, _) => (None, Collation::Utf8mb4Bin),
+                    (
+                        AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max,
+                        [arg],
+                    ) => {
+                        let env = compiler.env;
+                        let collation =
+                            infer_expr_collation(arg, Some(env.scope), None, env.ctx).ok()?;
+                        (Some(compiler.node(arg)?), collation.collation)
+                    }
+                    _ => return None,
+                };
+                Some(Aggregate {
+                    func: *func,
+                    distinct: *distinct,
+                    arg,
+                    collation,
+                    expr,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self { keys, aggregates })
+    }
+}
+
+/// Collects the aggregate calls in `expr`. Returns `false` if it has one that is not handled here.
+fn collect_aggregates<'e>(expr: &'e Expr<'e>, calls: &mut Vec<&'e Expr<'e>>) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate { .. } => {
+            calls.push(expr);
+            true
+        }
+        ExprKind::GroupConcat { .. } | ExprKind::Window { .. } => false,
+        _ => {
+            let mut supported = true;
+            for_each_operand(expr, &mut |e| {
+                supported = supported && collect_aggregates(e, calls)
+            });
+            supported
+        }
+    }
+}
+
+enum Accumulator {
+    Count(u64),
+    Sum(SumAcc),
+    Avg(SumAcc, u64),
+    /// The smallest or largest value.
+    Extreme(Option<Value>),
+}
+
+/// Kinds of values that are only equal to values of the same kind when they are keys. A column of
+/// keys that mixes them is left to the interpreter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyKind {
+    Int,
+    Year,
+    Bit,
+    Enum,
+    Set,
+    Decimal,
+    Float,
+    Date,
+    DateTime,
+    Time,
+    Text,
+    Bytes,
+}
+
+/// Digits after the point in the key form of a decimal.
+const KEY_DECIMAL_SCALE: u8 = MAX_DECIMAL_SCALE;
+
+/// Appends bytes that are equal for equal keys and that sort like the keys do. Returns `false` for
+/// a value that has no such form, or that is not of the same kind as the ones before it.
+fn append_key(
+    value: &EvalValue<'_>,
+    collation: Collation,
+    kind: &mut Option<KeyKind>,
+    out: &mut Vec<u8>,
+) -> bool {
+    const SIGN: u64 = 1 << 63;
+    let value_kind = match value {
+        EvalValue::Null => {
+            out.push(0);
+            return true;
+        }
+        EvalValue::Int(_) | EvalValue::UInt(_) | EvalValue::Bool(_) => KeyKind::Int,
+        EvalValue::Year(_) => KeyKind::Year,
+        EvalValue::Bit { .. } => KeyKind::Bit,
+        EvalValue::Enum { .. } => KeyKind::Enum,
+        EvalValue::Set { .. } => KeyKind::Set,
+        EvalValue::Decimal(_) => KeyKind::Decimal,
+        EvalValue::Float(_) | EvalValue::Float32(_) => KeyKind::Float,
+        EvalValue::Date(_) => KeyKind::Date,
+        EvalValue::DateTime(_) => KeyKind::DateTime,
+        EvalValue::Time(_) => KeyKind::Time,
+        EvalValue::Text(_) => KeyKind::Text,
+        EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => KeyKind::Bytes,
+        EvalValue::Json(_) => return false,
+    };
+    if *kind.get_or_insert(value_kind) != value_kind {
+        return false;
+    }
+    out.push(1);
+    let mut int = |n: i128| {
+        // Nine bytes hold every BIGINT, signed or not.
+        const OFFSET: i128 = 1 << 71;
+        let fits = (-OFFSET..OFFSET).contains(&n);
+        if fits {
+            out.extend_from_slice(&(n + OFFSET).to_be_bytes()[7..]);
+        }
+        fits
+    };
+    match value {
+        EvalValue::Null | EvalValue::Json(_) => return false,
+        EvalValue::Int(n) => return int(*n),
+        EvalValue::UInt(n) => return int(i128::from(*n)),
+        EvalValue::Bool(b) => return int(i128::from(*b)),
+        EvalValue::Year(y) => out.extend_from_slice(&y.to_be_bytes()),
+        EvalValue::Enum { idx, .. } => out.extend_from_slice(&idx.to_be_bytes()),
+        EvalValue::Bit { value: bits, .. } | EvalValue::Set { bits, .. } => {
+            out.extend_from_slice(&bits.to_be_bytes());
+        }
+        EvalValue::Decimal(d) => {
+            let unit = pow10_i128(d.scale());
+            let whole = d.unscaled().div_euclid(unit);
+            let fraction =
+                d.unscaled().rem_euclid(unit) * pow10_i128(KEY_DECIMAL_SCALE - d.scale());
+            out.extend_from_slice(&(whole ^ i128::MIN).to_be_bytes());
+            out.extend_from_slice(&fraction.to_be_bytes());
+        }
+        EvalValue::Float(_) | EvalValue::Float32(_) => {
+            let v = match value {
+                EvalValue::Float(v) => *v,
+                EvalValue::Float32(v) => f64::from(*v),
+                _ => return false,
+            };
+            let bits = normalize_f64(v).to_bits();
+            let ordered = if bits & SIGN == 0 { bits | SIGN } else { !bits };
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        EvalValue::Date(d) => out.extend_from_slice(&(*d ^ i32::MIN).to_be_bytes()),
+        EvalValue::DateTime(t) | EvalValue::Time(t) => {
+            out.extend_from_slice(&(*t ^ i64::MIN).to_be_bytes());
+        }
+        EvalValue::Text(s) => append_bytes(&collation.sort_key(s), out),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => append_bytes(b, out),
+    }
+    true
+}
+
+/// Appends `bytes` with an end mark, so that another key can follow.
+fn append_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    if bytes.contains(&0) {
+        for &b in bytes {
+            out.push(b);
+            if b == 0 {
+                out.push(0xff);
+            }
+        }
+    } else {
+        out.extend_from_slice(bytes);
+    }
+    out.extend_from_slice(&[0, 0]);
+}
+
+/// The values that a `DISTINCT` aggregate has seen, with the group they are in.
+#[derive(Default)]
+struct SeenValues {
+    kind: Option<KeyKind>,
+    ints: FastSet<(u32, i64)>,
+    others: FastSet<Box<[u8]>>,
+    key: Vec<u8>,
+}
+
+impl SeenValues {
+    /// Whether the value is new, or `None` if it cannot be compared here.
+    fn insert(&mut self, group: u32, value: &EvalValue<'_>, collation: Collation) -> Option<bool> {
+        if let EvalValue::Int(n) = value
+            && *self.kind.get_or_insert(KeyKind::Int) == KeyKind::Int
+            && let Ok(n) = i64::try_from(*n)
+        {
+            return Some(self.ints.insert((group, n)));
+        }
+        self.key.clear();
+        self.key.extend_from_slice(&group.to_ne_bytes());
+        if !append_key(value, collation, &mut self.kind, &mut self.key) {
+            return None;
+        }
+        if self.others.contains(self.key.as_slice()) {
+            return Some(false);
+        }
+        Some(self.others.insert(self.key.as_slice().into()))
+    }
+}
+
+/// Groups that rows are added to one at a time.
+pub(super) struct Groups<'p, 'e> {
+    plan: &'p GroupPlan<'e>,
+    key: Vec<u8>,
+    key_kinds: Vec<Option<KeyKind>>,
+    numbers: FastMap<Box<[u8]>, u32>,
+    /// The first row of each group.
+    first_rows: Vec<Vec<Value>>,
+    /// The accumulators of the first group, then those of the second, and so on.
+    accumulators: Vec<Accumulator>,
+    /// For each aggregate.
+    seen: Vec<SeenValues>,
+}
+
+/// Groups with their aggregates computed, sorted by group key.
+pub(super) struct GroupedRows {
+    /// The first row of each group; the only group of a query without `GROUP BY` can have none.
+    pub(super) first_rows: Vec<Vec<Vec<Value>>>,
+    pub(super) aggregates: WindowResults,
+}
+
+impl<'p, 'e> Groups<'p, 'e> {
+    pub(super) fn new(plan: &'p GroupPlan<'e>) -> Self {
+        let mut groups = Self {
+            plan,
+            key: Vec::new(),
+            key_kinds: vec![None; plan.keys.len()],
+            numbers: FastMap::default(),
+            first_rows: Vec::new(),
+            accumulators: Vec::new(),
+            seen: plan
+                .aggregates
+                .iter()
+                .map(|_| SeenValues::default())
+                .collect(),
+        };
+        if plan.keys.is_empty() {
+            groups.start_accumulators();
+        }
+        groups
+    }
+
+    fn start_accumulators(&mut self) {
+        self.accumulators
+            .extend(self.plan.aggregates.iter().map(|a| match a.func {
+                AggFunc::Sum => Accumulator::Sum(SumAcc::Empty),
+                AggFunc::Avg => Accumulator::Avg(SumAcc::Empty, 0),
+                AggFunc::Min | AggFunc::Max => Accumulator::Extreme(None),
+                _ => Accumulator::Count(0),
+            }));
+    }
+
+    /// Adds a row. Returns `false` if it has a value that cannot be a key here; the groups are
+    /// then of no use.
+    pub(super) fn add(&mut self, row: &RowRef<'_>, env: &Env<'_>) -> Result<bool, SqlError> {
+        let group = if self.plan.keys.is_empty() {
+            if self.first_rows.is_empty() {
+                self.first_rows.push(row.to_values()?);
+            }
+            0
+        } else {
+            self.key.clear();
+            for ((node, collation), kind) in self.plan.keys.iter().zip(&mut self.key_kinds) {
+                if !append_key(&node.eval(row, env)?, *collation, kind, &mut self.key) {
+                    return Ok(false);
+                }
+            }
+            match self.numbers.get(self.key.as_slice()) {
+                Some(&group) => group,
+                None => {
+                    let Ok(group) = u32::try_from(self.first_rows.len()) else {
+                        return Ok(false);
+                    };
+                    self.numbers.insert(self.key.as_slice().into(), group);
+                    self.first_rows.push(row.to_values()?);
+                    self.start_accumulators();
+                    group
+                }
+            }
+        };
+        let aggregates = &self.plan.aggregates;
+        let start = group as usize * aggregates.len();
+        let accumulators = &mut self.accumulators[start..start + aggregates.len()];
+        for ((aggregate, acc), seen) in aggregates.iter().zip(accumulators).zip(&mut self.seen) {
+            let Some(arg) = &aggregate.arg else {
+                if let Accumulator::Count(n) = acc {
+                    *n += 1;
+                }
+                continue;
+            };
+            let value = arg.eval(row, env)?;
+            if matches!(value, EvalValue::Null) {
+                continue;
+            }
+            if aggregate.distinct && !matches!(acc, Accumulator::Extreme(_)) {
+                match seen.insert(group, &value, aggregate.collation) {
+                    None => return Ok(false),
+                    Some(false) => continue,
+                    Some(true) => {}
+                }
+            }
+            match acc {
+                Accumulator::Count(n) => *n += 1,
+                Accumulator::Sum(sum) => {
+                    sum.add_eval(&value, "SUM", aggregate.expr.span)?;
+                }
+                Accumulator::Avg(sum, n) => {
+                    if sum.add_eval(&value, "AVG", aggregate.expr.span)? {
+                        *n += 1;
+                    }
+                }
+                Accumulator::Extreme(best) => {
+                    let wanted = if aggregate.func == AggFunc::Min {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    };
+                    let better = match (&*best, &value) {
+                        (None, _) => true,
+                        (Some(Value::Text(best)), EvalValue::Text(s)) => {
+                            aggregate.collation.cmp_str(s, best) == wanted
+                        }
+                        (Some(best), value) => {
+                            let value = value.to_sql_value(aggregate.expr.span)?;
+                            sql_cmp_values_with_collation(&value, best, aggregate.collation)
+                                == wanted
+                        }
+                    };
+                    if better {
+                        *best = Some(match arg {
+                            Node::Column(idx) => row.column_value(*idx, aggregate.expr.span)?,
+                            _ => value.to_sql_value(aggregate.expr.span)?,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn finish(self) -> Result<GroupedRows, SqlError> {
+        let grouped = !self.plan.keys.is_empty();
+        let mut order: Vec<(Box<[u8]>, u32)> = self.numbers.into_iter().collect();
+        order.sort_unstable();
+        let mut accumulators: Vec<Option<Accumulator>> =
+            self.accumulators.into_iter().map(Some).collect();
+        let aggregates = &self.plan.aggregates;
+        let mut values = HashMap::with_capacity(aggregates.len());
+        for (i, aggregate) in aggregates.iter().enumerate() {
+            let mut result = |group: usize| -> Result<Value, SqlError> {
+                let span = aggregate.expr.span;
+                let value = match accumulators[group * aggregates.len() + i].take() {
+                    Some(Accumulator::Count(n)) => EvalValue::Int(i128::from(n)),
+                    Some(Accumulator::Sum(sum)) => sum.finalize_sum_eval(),
+                    Some(Accumulator::Avg(sum, n)) => sum.finalize_avg_eval(n, span)?,
+                    Some(Accumulator::Extreme(best)) => return Ok(best.unwrap_or(Value::Null)),
+                    None => EvalValue::Null,
+                };
+                match value {
+                    // Too large for an integer value.
+                    EvalValue::Int(n) if i64::try_from(n).is_err() => {
+                        Ok(Value::Decimal(DecimalVal::from_i128(n)))
+                    }
+                    value => value.to_sql_value(span),
+                }
+            };
+            let column = if grouped {
+                order
+                    .iter()
+                    .map(|&(_, group)| result(group as usize))
+                    .collect::<Result<_, _>>()?
+            } else {
+                vec![result(0)?]
+            };
+            values.insert(expr_ptr_key(aggregate.expr), column);
+        }
+        let mut first_rows = self.first_rows;
+        let first_rows = if grouped {
+            order
+                .iter()
+                .map(|&(_, group)| vec![std::mem::take(&mut first_rows[group as usize])])
+                .collect()
+        } else {
+            vec![first_rows]
+        };
+        Ok(GroupedRows {
+            first_rows,
+            aggregates: WindowResults {
+                values,
+                last_order: None,
+                are_aggregates: true,
+            },
+        })
+    }
+}
+
+/// The rows of a table that pass a filter, or the groups they form.
+pub(super) enum ScannedRows {
+    Rows(Vec<Vec<Value>>),
+    Groups(GroupedRows),
+}
+
+pub(super) struct Scanned {
+    pub(super) rows: ScannedRows,
+    /// Rows read.
+    pub(super) read: u64,
+    /// Rows that passed the filter.
+    pub(super) kept: u64,
+}
+
+/// Reads the first table of a query, filters its rows and, if the select list is given, groups
+/// them. Without grouping at most `limit` rows are returned. Returns `None` if the normal path has
+/// to do it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_base_table<'e>(
+    store: &mut QueryStore<'_>,
+    stmt: &'e SelectStmt<'e>,
+    grouped_items: Option<&[ExpandedSelectItem<'e>]>,
+    scan: &Scan<'_>,
+    pushed_filter: Option<RowColFilter>,
+    terms: &[&'e Expr<'e>],
+    limit: Option<usize>,
+    env: Env<'_>,
+) -> Result<Option<Scanned>, SqlError> {
+    if !matches!(
+        scan.method,
+        AccessMethod::FullScan | AccessMethod::CoveringPkScan | AccessMethod::PrimaryRange { .. }
+    ) {
+        return Ok(None);
+    }
+    let compiler = Compiler::new(env);
+    let Some(filter) = compiler.filter(pushed_filter, terms) else {
+        return Ok(None);
+    };
+    let (mut read, mut kept) = (0, 0);
+    if let Some(items) = grouped_items
+        && let Some(plan) = GroupPlan::new(&compiler, stmt, items)
+    {
+        let mut groups = Groups::new(&plan);
+        let mut supported = true;
+        let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
+            read += 1;
+            if filter.matches(&row, &env)? {
+                kept += 1;
+                supported = groups.add(&row, &env)?;
+            }
+            Ok(supported)
+        })?;
+        if scanned && supported {
+            return Ok(Some(Scanned {
+                rows: ScannedRows::Groups(groups.finish()?),
+                read,
+                kept,
+            }));
+        }
+    }
+    if terms.is_empty() {
+        // Every row is needed as it is.
+        return Ok(None);
+    }
+    let in_key_order = scan.in_key_order(store);
+    let schema = &scan.bt.schema;
+    let scan = Scan {
+        needed: if in_key_order {
+            scan.needed
+        } else {
+            // The key is needed for sorting.
+            scan.needed
+                .and_then(|needed| Some(needed | primary_key_columns(schema)?))
+        },
+        ..*scan
+    };
+    let mut rows = Vec::new();
+    read = 0;
+    let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
+        read += 1;
+        if filter.matches(&row, &env)? {
+            rows.push(row.into_values()?);
+        }
+        Ok(limit.is_none_or(|limit| rows.len() < limit))
+    })?;
+    if !in_key_order {
+        // The normal path gives rows in this order.
+        let mut keyed = rows
+            .into_iter()
+            .map(|row| Ok((encode_raw_pk(schema, &row)?, row)))
+            .collect::<Result<Vec<_>, SqlError>>()?;
+        keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        rows = keyed.into_iter().map(|(_, row)| row).collect();
+    }
+    Ok(scanned.then(|| Scanned {
+        kept: rows.len() as u64,
+        rows: ScannedRows::Rows(rows),
+        read,
+    }))
+}
+
+/// Groups rows that have been read already. Returns `None` if the normal path has to do it.
+pub(super) fn group_rows(
+    rows: &[Vec<Value>],
+    plan: &GroupPlan<'_>,
+    env: &Env<'_>,
+) -> Result<Option<GroupedRows>, SqlError> {
+    let mut groups = Groups::new(plan);
+    for (i, row) in rows.iter().enumerate() {
+        if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
+            env.ctx.check_cancelled()?;
+        }
+        if !groups.add(&RowRef::values(row), env)? {
+            return Ok(None);
+        }
+    }
+    groups.finish().map(Some)
+}

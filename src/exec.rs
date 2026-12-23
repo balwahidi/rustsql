@@ -1,4 +1,5 @@
 mod correlated;
+mod scan;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -2686,6 +2687,8 @@ struct WindowResults {
     /// Row/group permutation produced by the last window function that specified `PARTITION BY`
     /// or `ORDER BY` (matching MySQL 8.4's default output order when no outer `ORDER BY` exists).
     last_order: Option<Vec<usize>>,
+    /// These are the aggregates of groups of which only the first row was kept.
+    are_aggregates: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2737,11 +2740,27 @@ impl<'a> EvalSource<'a> {
         }
     }
 
+    /// All rows of the group, if they were kept.
     #[inline]
     fn group_rows(self) -> Option<&'a [Vec<Value>]> {
-        match self.base() {
-            BaseEvalSource::Group(g) => Some(g),
+        match (self, self.base()) {
+            (Self::Windowed { window, .. }, _) if window.results.are_aggregates => None,
+            (_, BaseEvalSource::Group(g)) => Some(g),
             _ => None,
+        }
+    }
+
+    /// Group `number`, with its aggregates if they have been computed.
+    fn group(rows: &'a [Vec<Value>], aggregates: Option<&'a WindowResults>, number: usize) -> Self {
+        match aggregates {
+            None => Self::Group(rows),
+            Some(results) => Self::Windowed {
+                base: BaseEvalSource::Group(rows),
+                window: WindowLookup {
+                    results,
+                    row_idx: number,
+                },
+            },
         }
     }
 
@@ -13103,36 +13122,42 @@ fn eval_bool_with_upsert(
             };
             compare_eval_values_collated(&l, &r, *op, coll, expr.span)
         }
-        _ => {
-            match eval_expr_with_upsert(
+        _ => eval_truth(
+            &eval_expr_with_upsert(
                 expr, scope, src, aliases, ctx, params, context, upsert, subq,
-            )? {
-                EvalValue::Null => Ok(TriBool::Unknown),
-                EvalValue::Bool(b) => Ok(TriBool::from_bool(b)),
-                EvalValue::Int(n) => Ok(TriBool::from_bool(n != 0)),
-                EvalValue::UInt(u) => Ok(TriBool::from_bool(u != 0)),
-                EvalValue::Year(y) => Ok(TriBool::from_bool(y != 0)),
-                EvalValue::Bit { value, .. } => Ok(TriBool::from_bool(value != 0)),
-                EvalValue::Enum { idx, .. } => Ok(TriBool::from_bool(idx != 0)),
-                EvalValue::Set { bits, .. } => Ok(TriBool::from_bool(bits != 0)),
-                EvalValue::Float32(f) => Ok(TriBool::from_bool(f != 0.0)),
-                EvalValue::Float(f) => Ok(TriBool::from_bool(f != 0.0)),
-                EvalValue::Decimal(d) => Ok(TriBool::from_bool(!d.is_zero())),
-                EvalValue::Bytes(b) => Ok(TriBool::from_bool(
-                    bytes_to_u64_be(&b).is_some_and(|u| u != 0),
-                )),
-                EvalValue::Date(_)
-                | EvalValue::DateTime(_)
-                | EvalValue::Time(_)
-                | EvalValue::Text(_)
-                | EvalValue::Json(_)
-                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
-                    "Boolean expression expected",
-                    Some(expr.span),
-                )),
-            }
-        }
+            )?,
+            expr.span,
+        ),
     }
+}
+
+/// Whether a value counts as true in a condition.
+fn eval_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> {
+    Ok(TriBool::from_bool(match value {
+        EvalValue::Null => return Ok(TriBool::Unknown),
+        EvalValue::Bool(b) => *b,
+        EvalValue::Int(n) => *n != 0,
+        EvalValue::UInt(u) => *u != 0,
+        EvalValue::Year(y) => *y != 0,
+        EvalValue::Bit { value, .. } => *value != 0,
+        EvalValue::Enum { idx, .. } => *idx != 0,
+        EvalValue::Set { bits, .. } => *bits != 0,
+        EvalValue::Float32(f) => *f != 0.0,
+        EvalValue::Float(f) => *f != 0.0,
+        EvalValue::Decimal(d) => !d.is_zero(),
+        EvalValue::Bytes(b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
+        EvalValue::Date(_)
+        | EvalValue::DateTime(_)
+        | EvalValue::Time(_)
+        | EvalValue::Text(_)
+        | EvalValue::Json(_)
+        | EvalValue::RawStringBytes(_) => {
+            return Err(SqlError::type_error(
+                "Boolean expression expected",
+                Some(span),
+            ));
+        }
+    }))
 }
 
 fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
@@ -16088,6 +16113,20 @@ fn eval_expr_with_upsert<'a>(
             distinct,
             args,
         } => {
+            if let EvalSource::Windowed { window, .. } = src
+                && window.results.are_aggregates
+            {
+                // The rows of the group are gone, so the value cannot be computed here.
+                return src.window_value(expr).map(value_to_eval).ok_or_else(|| {
+                    SqlError::new(
+                        ErrorCategory::Unsupported,
+                        1105,
+                        "HY000",
+                        "Aggregate was not computed with its group".to_owned(),
+                        Some(expr.span),
+                    )
+                });
+            }
             let Some(group_rows) = src.group_rows() else {
                 return Err(SqlError::syntax(
                     "Invalid use of group function",
@@ -16928,6 +16967,11 @@ fn eval_projected_with_subq<'a>(
         let Some(v) = src.window_value(expr) else {
             return Err(SqlError::window_not_allowed(context, Some(expr.span)));
         };
+        return Ok(v.clone());
+    }
+    if let ExprKind::Aggregate { .. } = &expr.kind
+        && let Some(v) = src.window_value(expr)
+    {
         return Ok(v.clone());
     }
     // Preserve original column Value variant for MIN/MAX on a direct column.
@@ -26181,6 +26225,14 @@ fn execute_select_inner(
     let mut post_join_applied = false;
     let mut streaming_join_ordered = false;
     let mut enforced_where_terms: HashSet<usize> = HashSet::new();
+    let row_env = scan::Env {
+        scope: &plan.scope,
+        outer: outer_ctx,
+        ctx,
+        params,
+    };
+    // Groups whose aggregates were computed while their rows were read.
+    let mut folded: Option<scan::GroupedRows> = None;
     let mut combined_rows: Vec<Vec<Value>>;
 
     if !stmt.joins.is_empty() && !is_identity_order(&plan.exec_order) {
@@ -26242,20 +26294,60 @@ fn execute_select_inner(
     } else {
         // 1. Scan base table using chosen access method, projection mask, pushed filter, and limit!
         let t_base = collect_timing.then(Instant::now);
-        combined_rows = execute_base_access(
-            store,
-            base_bt,
-            &plan.base.method,
-            base_needed_mask,
-            pushed_base_filter,
-            base_pushdown_limit,
-            base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
-        )?;
-        if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
-            tel.base_scan = OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
+        let one_pass = if base_pushdown_limit.is_none() && !query_has_user_var_assign {
+            let foldable = plan.has_group_or_agg
+                && !plan.has_window
+                && stmt.joins.is_empty()
+                && exists_target_rows.is_none();
+            scan::scan_base_table(
+                store,
+                stmt,
+                foldable.then_some(expanded.as_slice()),
+                &scan::Scan {
+                    bt: base_bt,
+                    method: &plan.base.method,
+                    needed: base_needed_mask,
+                },
+                pushed_base_filter,
+                &base_only_terms,
+                exists_stop_limit.filter(|_| stmt.joins.is_empty()),
+                row_env,
+            )?
+        } else {
+            None
+        };
+        let base_filtered = one_pass.is_some();
+        if let Some(scanned) = one_pass {
+            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
+                tel.base_scan = OpTiming::from_elapsed(start.elapsed(), scanned.read, 1);
+                if !base_only_terms.is_empty() {
+                    tel.base_filter = Some(OpTiming::from_elapsed(Duration::ZERO, scanned.kept, 1));
+                }
+            }
+            combined_rows = match scanned.rows {
+                scan::ScannedRows::Rows(rows) => rows,
+                scan::ScannedRows::Groups(groups) => {
+                    folded = Some(groups);
+                    Vec::new()
+                }
+            };
+        } else {
+            combined_rows = execute_base_access(
+                store,
+                base_bt,
+                &plan.base.method,
+                base_needed_mask,
+                pushed_base_filter,
+                base_pushdown_limit,
+                base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
+            )?;
+            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
+                tel.base_scan =
+                    OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
+            }
         }
 
-        if !base_only_terms.is_empty() {
+        if !base_filtered && !base_only_terms.is_empty() {
             let t_bf = collect_timing.then(Instant::now);
             let mut filtered = Vec::with_capacity(combined_rows.len());
             for (row_idx, row) in combined_rows.into_iter().enumerate() {
@@ -27799,45 +27891,24 @@ fn execute_select_inner(
     }
 
     // 3. Grouping / Aggregation / HAVING / WINDOW / Projection / ORDER BY!
-    // Fast single-pass streaming GROUP BY accumulator (avoids materializing per-group row lists).
-    if plan.has_group_or_agg && !plan.has_window && exists_target_rows.is_none() {
-        let t_agg = collect_timing.then(Instant::now);
-        if let Some(mut rows) = try_execute_streaming_group_by(
-            stmt,
-            &expanded,
-            &plan.scope,
-            &aliases,
-            &combined_rows,
-            ctx,
-        )? {
-            let group_rows_count = rows.len() as u64;
-            let agg_timing =
-                t_agg.map(|s| OpTiming::from_elapsed(s.elapsed(), group_rows_count, 1));
-            let lim_timing = if let Some(lim) = resolved_limit {
-                let t_lim = collect_timing.then(Instant::now);
-                rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
-                t_lim.map(|s| OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1))
-            } else {
-                None
-            };
-            if let Some(tel) = telemetry.as_deref_mut() {
-                tel.group_agg = agg_timing;
-                tel.used_streaming_agg = true;
-                if !stmt.order_by.is_empty() {
-                    tel.sort = Some(OpTiming::from_elapsed(Duration::ZERO, group_rows_count, 1));
-                }
-                tel.limit = lim_timing;
-                tel.total_output_rows = rows.len() as u64;
-                tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
-            }
-            return Ok(QueryRows {
-                columns,
-                untyped_nulls,
-                derived_collations,
-                rows,
-            });
-        }
+    let t_fold = collect_timing.then(Instant::now);
+    if folded.is_none()
+        && plan.has_group_or_agg
+        && !plan.has_window
+        && exists_target_rows.is_none()
+        && !query_has_user_var_assign
+        && let Some(group_plan) =
+            scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
+        && let Some(groups) = scan::group_rows(&combined_rows, &group_plan, &row_env)?
+    {
+        folded = Some(groups);
+        combined_rows = Vec::new();
     }
+    let (folded_groups, aggregates) = match folded {
+        Some(groups) => (Some(groups.first_rows), Some(groups.aggregates)),
+        None => (None, None),
+    };
+    let aggregates = aggregates.as_ref();
 
     // Skip re-sorting when base scan or PK-ordered join already emitted rows in exact order.
     let already_ordered = (base_order_mode == BaseScanOrderMode::ExactOrder
@@ -28425,8 +28496,13 @@ fn execute_select_inner(
     let has_win_order_key: bool;
 
     if plan.has_group_or_agg {
-        let t_grp = collect_timing.then(Instant::now);
-        let groups: Vec<Vec<Vec<Value>>> = if stmt.group_by.is_empty() {
+        let t_grp = t_fold;
+        if let Some(tel) = telemetry.as_deref_mut() {
+            tel.used_streaming_agg = aggregates.is_some();
+        }
+        let groups: Vec<Vec<Vec<Value>>> = if let Some(groups) = folded_groups {
+            groups
+        } else if stmt.group_by.is_empty() {
             // Ungrouped aggregate ALWAYS yields exactly 1 group (even on 0 input rows!).
             vec![combined_rows]
         } else if let Some(arena) = ctx.spill_arena
@@ -28593,14 +28669,17 @@ fn execute_select_inner(
             });
         }
 
+        // Numbers of the groups that `HAVING` keeps, for finding their aggregates.
+        let mut kept_numbers: Option<Vec<usize>> = None;
         let surviving_groups: Vec<Vec<Vec<Value>>> = if let Some(ref h) = stmt.having {
             let t_hav = collect_timing.then(Instant::now);
             let mut kept = Vec::with_capacity(groups.len());
+            let numbers = kept_numbers.insert(Vec::new());
             for (grp_idx, group_rows) in groups.into_iter().enumerate() {
                 if (grp_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let src = EvalSource::Group(&group_rows);
+                let src = EvalSource::group(&group_rows, aggregates, grp_idx);
                 let mut sq = SubqueryExecCtx {
                     store,
                     outer: outer_ctx,
@@ -28623,6 +28702,7 @@ fn execute_select_inner(
                 .is_true()
                 {
                     kept.push(group_rows);
+                    numbers.push(grp_idx);
                 }
             }
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_hav) {
@@ -28694,7 +28774,8 @@ fn execute_select_inner(
                     },
                 }
             } else {
-                EvalSource::Group(group_rows.as_slice())
+                let number = kept_numbers.as_ref().map_or(grp_idx, |kept| kept[grp_idx]);
+                EvalSource::group(group_rows, aggregates, number)
             };
 
             let proj = {
@@ -31461,7 +31542,11 @@ fn evaluate_windows<'a>(
         }
     }
 
-    Ok(WindowResults { values, last_order })
+    Ok(WindowResults {
+        values,
+        last_order,
+        are_aggregates: false,
+    })
 }
 
 fn eval_expanded_row(
@@ -32620,106 +32705,6 @@ fn distinct_column_projection(expanded: &[ExpandedSelectItem<'_>]) -> Option<Vec
     Some(cols)
 }
 
-#[derive(Clone, Copy)]
-enum StreamProjSpec {
-    FirstCol(usize),
-    CountStar,
-    CountCol(usize),
-    SumCol(usize, Span),
-    AvgCol(usize, Span),
-    MinCol(usize, Collation),
-    MaxCol(usize, Collation),
-}
-
-enum StreamProjAcc {
-    FirstVal(Option<Value>),
-    Count(i64),
-    Sum { acc: SumAcc, span: Span },
-    Avg { acc: SumAcc, count: u64, span: Span },
-    Min(Option<Value>),
-    Max(Option<Value>),
-}
-
-impl StreamProjAcc {
-    fn from_spec(spec: &StreamProjSpec) -> Self {
-        match *spec {
-            StreamProjSpec::FirstCol(_) => Self::FirstVal(None),
-            StreamProjSpec::CountStar | StreamProjSpec::CountCol(_) => Self::Count(0),
-            StreamProjSpec::SumCol(_, span) => Self::Sum {
-                acc: SumAcc::Empty,
-                span,
-            },
-            StreamProjSpec::AvgCol(_, span) => Self::Avg {
-                acc: SumAcc::Empty,
-                count: 0,
-                span,
-            },
-            StreamProjSpec::MinCol(..) => Self::Min(None),
-            StreamProjSpec::MaxCol(..) => Self::Max(None),
-        }
-    }
-
-    fn update(&mut self, spec: &StreamProjSpec, row: &[Value]) -> Result<(), SqlError> {
-        match (self, *spec) {
-            (Self::FirstVal(slot), StreamProjSpec::FirstCol(col)) => {
-                if slot.is_none() {
-                    *slot = Some(row[col].clone());
-                }
-            }
-            (Self::Count(c), StreamProjSpec::CountStar) => {
-                *c += 1;
-            }
-            (Self::Count(c), StreamProjSpec::CountCol(col)) => {
-                if !matches!(row[col], Value::Null) {
-                    *c += 1;
-                }
-            }
-            (Self::Sum { acc, span }, StreamProjSpec::SumCol(col, _)) => {
-                let _ = acc.add_value(&row[col], "SUM", *span)?;
-            }
-            (Self::Avg { acc, count, span }, StreamProjSpec::AvgCol(col, _)) => {
-                if acc.add_value(&row[col], "AVG", *span)? {
-                    *count += 1;
-                }
-            }
-            (Self::Min(best), StreamProjSpec::MinCol(col, coll)) => {
-                let v = &row[col];
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
-                    })
-                {
-                    *best = Some(v.clone());
-                }
-            }
-            (Self::Max(best), StreamProjSpec::MaxCol(col, coll)) => {
-                let v = &row[col];
-                if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
-                    })
-                {
-                    *best = Some(v.clone());
-                }
-            }
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-
-    fn finalize(self) -> Result<Value, SqlError> {
-        match self {
-            Self::FirstVal(v) => Ok(v.unwrap_or(Value::Null)),
-            Self::Count(c) => Ok(Value::BigInt(c)),
-            Self::Sum { acc, span } => acc.finalize_sum_eval().to_sql_value(span),
-            Self::Avg { acc, count, span } => {
-                acc.finalize_avg_eval(count, span)?.to_sql_value(span)
-            }
-            Self::Min(v) | Self::Max(v) => Ok(v.unwrap_or(Value::Null)),
-        }
-    }
-}
-
 fn resolve_col_or_alias_global(
     expr: &Expr<'_>,
     scope: &QueryScope,
@@ -32762,139 +32747,6 @@ fn resolve_col_or_alias_global(
         .resolve_column(schema.as_deref(), table.as_ref(), column, context)
         .ok()
         .map(|(_, _, g)| g)
-}
-
-fn try_execute_streaming_group_by(
-    stmt: &SelectStmt<'_>,
-    expanded: &[ExpandedSelectItem<'_>],
-    scope: &QueryScope,
-    aliases: &AliasMap<'_>,
-    combined_rows: &[Vec<Value>],
-    ctx: EvalCtx<'_>,
-) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
-    if stmt.group_by.len() != 1 || stmt.having.is_some() || stmt.distinct {
-        return Ok(None);
-    }
-    let Some(group_col) =
-        resolve_col_or_alias_global(&stmt.group_by[0], scope, aliases, "group statement")
-    else {
-        return Ok(None);
-    };
-
-    // Order by must either be empty or order by the single GROUP BY column (ASC or DESC).
-    let reverse_order = match stmt.order_by.as_slice() {
-        [] => false,
-        [ob] => {
-            let Some(ob_col) =
-                resolve_col_or_alias_global(&ob.expr, scope, aliases, "order clause")
-            else {
-                return Ok(None);
-            };
-            if ob_col != group_col {
-                return Ok(None);
-            }
-            ob.direction == SortDirection::Desc
-        }
-        _ => return Ok(None),
-    };
-
-    let mut specs = Vec::with_capacity(expanded.len());
-    for item in expanded {
-        match item.kind {
-            ExpandedSelectKind::ColumnGlobal(g_idx) => {
-                specs.push(StreamProjSpec::FirstCol(g_idx));
-            }
-            ExpandedSelectKind::Coalesced(_) => return Ok(None),
-            ExpandedSelectKind::Expr(e) => match &e.kind {
-                ExprKind::Aggregate {
-                    func: AggFunc::CountStar,
-                    distinct: false,
-                    args,
-                } if args.is_empty() => specs.push(StreamProjSpec::CountStar),
-                ExprKind::Aggregate {
-                    func:
-                        func @ (AggFunc::Count
-                        | AggFunc::Sum
-                        | AggFunc::Avg
-                        | AggFunc::Min
-                        | AggFunc::Max),
-                    distinct: false,
-                    args,
-                } if args.len() == 1 => {
-                    let arg_expr = &args[0];
-                    let ExprKind::Column {
-                        schema,
-                        table,
-                        column,
-                    } = &arg_expr.kind
-                    else {
-                        return Ok(None);
-                    };
-                    let Ok((_, _, arg_g)) = scope.resolve_column(
-                        schema.as_deref(),
-                        table.as_ref(),
-                        column,
-                        "field list",
-                    ) else {
-                        return Ok(None);
-                    };
-                    let spec = match func {
-                        AggFunc::Count => StreamProjSpec::CountCol(arg_g),
-                        AggFunc::Sum => StreamProjSpec::SumCol(arg_g, e.span),
-                        AggFunc::Avg => StreamProjSpec::AvgCol(arg_g, e.span),
-                        AggFunc::Min => StreamProjSpec::MinCol(
-                            arg_g,
-                            infer_expr_collation(arg_expr, Some(scope), None, ctx)?.collation,
-                        ),
-                        AggFunc::Max => StreamProjSpec::MaxCol(
-                            arg_g,
-                            infer_expr_collation(arg_expr, Some(scope), None, ctx)?.collation,
-                        ),
-                        _ => return Ok(None),
-                    };
-                    specs.push(spec);
-                }
-                _ => return Ok(None),
-            },
-        }
-    }
-
-    let gcoll = find_col_def_by_global(scope, group_col)
-        .map(|(_, c)| c.collation)
-        .unwrap_or(Collation::Utf8mb4Bin);
-    let mut groups: BTreeMap<GroupKey, Vec<StreamProjAcc>> = BTreeMap::new();
-    for (row_idx, row) in combined_rows.iter().enumerate() {
-        if (row_idx & 0xFF) == 0 {
-            ctx.check_cancelled()?;
-        }
-        let gkey = GroupKey::with_collation(row[group_col].clone(), gcoll);
-        let accs = groups
-            .entry(gkey)
-            .or_insert_with(|| specs.iter().map(StreamProjAcc::from_spec).collect());
-        for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
-            acc.update(spec, row)?;
-        }
-    }
-
-    let mut rows = Vec::with_capacity(groups.len());
-    if reverse_order {
-        for (_, accs) in groups.into_iter().rev() {
-            let mut out = Vec::with_capacity(accs.len());
-            for acc in accs {
-                out.push(acc.finalize()?);
-            }
-            rows.push(out);
-        }
-    } else {
-        for (_, accs) in groups {
-            let mut out = Vec::with_capacity(accs.len());
-            for acc in accs {
-                out.push(acc.finalize()?);
-            }
-            rows.push(out);
-        }
-    }
-    Ok(Some(rows))
 }
 
 enum FastInnerTerm<'a> {

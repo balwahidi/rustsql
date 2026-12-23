@@ -2305,6 +2305,163 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
     Ok(values)
 }
 
+/// A column of an [`EncodedRow`]. Text and bytes are borrowed from the row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueRef<'a> {
+    Null,
+    Int(i64),
+    UInt(u64),
+    Float32(f32),
+    Float(f64),
+    Decimal(DecimalVal),
+    Date(i32),
+    DateTime(i64),
+    Time(i64),
+    Year(u16),
+    Bit { value: u64, width: u8 },
+    Enum(u16),
+    Set(u64),
+    Text(&'a str),
+    Json(&'a str),
+    Bytes(&'a [u8]),
+}
+
+/// A stored row whose columns are read one at a time and in place.
+#[derive(Debug, Clone, Copy)]
+pub struct EncodedRow<'a> {
+    bytes: &'a [u8],
+    /// Where the tag of each located column is.
+    starts: &'a [u32],
+}
+
+impl<'a> EncodedRow<'a> {
+    /// Locates the first `width` columns of a row of a table with `column_count` columns. `starts`
+    /// is scratch space that can be reused from row to row.
+    pub fn locate(
+        bytes: &'a [u8],
+        column_count: usize,
+        width: usize,
+        starts: &'a mut Vec<u32>,
+    ) -> Result<Self, StorageError> {
+        if bytes.len() < 3
+            || bytes[0] != ROW_FORMAT_VERSION
+            || usize::from(u16::from_le_bytes([bytes[1], bytes[2]])) != column_count
+        {
+            return Err(corrupt_row(format!(
+                "encoded row of {} bytes does not have version {ROW_FORMAT_VERSION} and {column_count} columns",
+                bytes.len()
+            )));
+        }
+        starts.clear();
+        let mut pos = 3usize;
+        for idx in 0..width.min(column_count) {
+            let tag = *bytes
+                .get(pos)
+                .ok_or_else(|| corrupt_row(format!("row ends before column {idx}")))?;
+            starts.push(pos as u32);
+            pos += 1 + match tag {
+                VALUE_TAG_NULL => 0,
+                VALUE_TAG_TINYINT => 1,
+                VALUE_TAG_SMALLINT | VALUE_TAG_YEAR | VALUE_TAG_ENUM => 2,
+                VALUE_TAG_INT | VALUE_TAG_FLOAT32 | VALUE_TAG_DATE => 4,
+                VALUE_TAG_BIGINT | VALUE_TAG_UINT | VALUE_TAG_FLOAT | VALUE_TAG_DATETIME
+                | VALUE_TAG_TIME | VALUE_TAG_SET => 8,
+                VALUE_TAG_BIT => 9,
+                VALUE_TAG_DECIMAL => 17,
+                VALUE_TAG_TEXT | VALUE_TAG_JSON | VALUE_TAG_BYTES => {
+                    4 + u32::from_le_bytes(payload(bytes, pos + 1, idx)?) as usize
+                }
+                other => {
+                    return Err(corrupt_row(format!(
+                        "unknown value tag 0x{other:02x} at column {idx}"
+                    )));
+                }
+            };
+        }
+        if pos > bytes.len() {
+            return Err(corrupt_row("row ends inside a column".to_owned()));
+        }
+        Ok(Self { bytes, starts })
+    }
+
+    /// Reads column `idx`, which must be one of the located ones.
+    #[inline]
+    pub fn column(&self, idx: usize) -> Result<ValueRef<'a>, StorageError> {
+        let bytes = self.bytes;
+        let start = self.starts[idx] as usize;
+        let at = start + 1;
+        let varlen = || -> Result<&'a [u8], StorageError> {
+            let len = u32::from_le_bytes(payload(bytes, at, idx)?) as usize;
+            bytes
+                .get(at + 4..at + 4 + len)
+                .ok_or_else(|| corrupt_row(format!("row ends inside column {idx}")))
+        };
+        let text = || {
+            std::str::from_utf8(varlen()?)
+                .map_err(|err| corrupt_row(format!("invalid UTF-8 in column {idx}: {err}")))
+        };
+        Ok(match bytes[start] {
+            VALUE_TAG_NULL => ValueRef::Null,
+            VALUE_TAG_TINYINT => {
+                ValueRef::Int(i64::from(i8::from_le_bytes(payload(bytes, at, idx)?)))
+            }
+            VALUE_TAG_SMALLINT => {
+                ValueRef::Int(i64::from(i16::from_le_bytes(payload(bytes, at, idx)?)))
+            }
+            VALUE_TAG_INT => ValueRef::Int(i64::from(i32::from_le_bytes(payload(bytes, at, idx)?))),
+            VALUE_TAG_BIGINT => ValueRef::Int(i64::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_UINT => ValueRef::UInt(u64::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_FLOAT32 => {
+                ValueRef::Float32(normalize_f32(f32::from_le_bytes(payload(bytes, at, idx)?)))
+            }
+            VALUE_TAG_FLOAT => {
+                ValueRef::Float(normalize_f64(f64::from_le_bytes(payload(bytes, at, idx)?)))
+            }
+            VALUE_TAG_DATE => ValueRef::Date(i32::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_DATETIME => ValueRef::DateTime(i64::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_TIME => ValueRef::Time(i64::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_YEAR => ValueRef::Year(u16::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_ENUM => ValueRef::Enum(u16::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_SET => ValueRef::Set(u64::from_le_bytes(payload(bytes, at, idx)?)),
+            VALUE_TAG_BIT => ValueRef::Bit {
+                width: payload::<1>(bytes, at, idx)?[0],
+                value: u64::from_le_bytes(payload(bytes, at + 1, idx)?),
+            },
+            VALUE_TAG_DECIMAL => {
+                let scale = payload::<1>(bytes, at, idx)?[0];
+                if scale > MAX_DECIMAL_SCALE {
+                    return Err(corrupt_row(format!(
+                        "invalid DECIMAL scale {scale} at column {idx}"
+                    )));
+                }
+                let unscaled = i128::from_le_bytes(payload(bytes, at + 1, idx)?);
+                ValueRef::Decimal(DecimalVal::new(unscaled, scale))
+            }
+            VALUE_TAG_TEXT => ValueRef::Text(text()?),
+            VALUE_TAG_JSON => ValueRef::Json(text()?),
+            VALUE_TAG_BYTES => ValueRef::Bytes(varlen()?),
+            other => {
+                return Err(corrupt_row(format!(
+                    "unknown value tag 0x{other:02x} at column {idx}"
+                )));
+            }
+        })
+    }
+}
+
+fn corrupt_row(reason: String) -> StorageError {
+    StorageError::CorruptPage { page_id: 0, reason }
+}
+
+/// The `N` bytes at `at`, which belong to column `idx`.
+#[inline]
+fn payload<const N: usize>(bytes: &[u8], at: usize, idx: usize) -> Result<[u8; N], StorageError> {
+    bytes
+        .get(at..at + N)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| corrupt_row(format!("row ends inside column {idx}")))
+}
+
 /// Simple raw-byte nullability filter pushed down directly into projected row decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowColFilter {
