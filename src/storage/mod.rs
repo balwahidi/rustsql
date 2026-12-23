@@ -2384,7 +2384,7 @@ impl PersistentStore {
     /// Calls `visit` with the key and the encoded row of each entry of the table's main tree in the
     /// given key range, in key order, until it returns `false`. The keys are primary keys, or row
     /// ids if the table has none or keeps its primary key in a separate tree.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn visit_encoded_rows(
         &mut self,
         overlay: Option<&TxOverlay>,

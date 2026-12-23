@@ -1898,7 +1898,7 @@ pub(super) fn scan_base_table<'e>(
         keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         rows = keyed.into_iter().map(|(_, row)| row).collect();
     }
-    Ok(scanned.then(|| Scanned {
+    Ok(scanned.then_some(Scanned {
         kept: rows.len() as u64,
         rows: ScannedRows::Rows(rows),
         read,

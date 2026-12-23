@@ -2222,7 +2222,7 @@ fn block_p_audit_regressions_all_8_findings() {
         );
     }
 
-    // --- Finding 7: EXPLAIN ANALYZE GROUP BY ... ORDER BY ... LIMIT pre-LIMIT Sort row count ---
+    // --- Finding 7: EXPLAIN ANALYZE GROUP BY ... ORDER BY ... LIMIT row counts ---
     exec_ok(&mut s, "CREATE TABLE t_grp (id INT PRIMARY KEY, cat INT)");
     let mut ins_grp = String::from("INSERT INTO t_grp VALUES ");
     for i in 1..=20i32 {
@@ -2238,10 +2238,15 @@ fn block_p_audit_regressions_all_8_findings() {
         &mut s,
         "EXPLAIN ANALYZE SELECT cat, COUNT(*) FROM t_grp GROUP BY cat ORDER BY cat LIMIT 2",
     );
-    let grp_sort_line = find_line_containing(&grp_analyze, "-> Sort", "audit_7_grp_sort");
+    let grp_agg_line = find_line_containing(&grp_analyze, "-> Group aggregate", "audit_7_grp_agg");
     assert!(
-        grp_sort_line.contains("rows=10 loops=1"),
-        "GROUP BY Sort line must report pre-LIMIT rows=10:\n{grp_analyze}"
+        grp_agg_line.contains("rows=10 loops=1"),
+        "Group aggregate line must report pre-LIMIT rows=10:\n{grp_analyze}"
+    );
+    let grp_sort_line = find_line_containing(&grp_analyze, "-> Top-K sort", "audit_7_grp_sort");
+    assert!(
+        grp_sort_line.contains("rows=2 loops=1"),
+        "Top-K sort line must report the rows it keeps:\n{grp_analyze}"
     );
     let grp_lim_line = find_line_containing(&grp_analyze, "-> Limit: 2 row(s)", "audit_7_grp_lim");
     assert!(

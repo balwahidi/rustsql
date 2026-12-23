@@ -407,7 +407,7 @@ fn queries() -> Vec<(String, String)> {
             format!("t GROUP BY {key} HAVING n > 2 AND SUM(i) > 30 ORDER BY n DESC, {key} LIMIT 9"),
         );
         add(
-            &format!("DISTINCT COUNT(*) AS n, MAX(i) - MIN(i) AS w"),
+            "DISTINCT COUNT(*) AS n, MAX(i) - MIN(i) AS w",
             format!("t GROUP BY {key} HAVING w IS NOT NULL ORDER BY MAX(i) DESC, n, w"),
         );
     }
