@@ -3421,7 +3421,7 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
     // Checked before anything is opened: on any other directory, change nothing.
     if !is_standby_dir(dir).map_err(SqlError::from)? {
         return Err(SqlError::storage(format!(
-            "'{}' is not a replica (standby) data directory, so there is nothing to promote and nothing was changed. A replica is created by `rustsql replica-init`; one set up by an older version is marked the first time it is started with --replica-of",
+            "'{}' is not a replica (standby) data directory, so there is nothing to promote and nothing was changed. A replica is created by `rustsql replica-init`. One set up by an older version is marked once this version has attached it to its primary; if the primary is gone, start it with `rustsql serve --replica-of <HOST:PORT>` and run PROMOTE REPLICA",
             dir.display()
         )));
     }

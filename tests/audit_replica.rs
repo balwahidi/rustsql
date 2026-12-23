@@ -660,6 +660,33 @@ fn online_promotion_leaves_an_ordinary_writable_directory() {
     assert!(!again.status.success(), "promoted a directory twice");
 }
 
+/// A replica directory set up by an earlier version has no marker. With its primary gone it can
+/// still be promoted: serve it with `--replica-of` and promote online.
+#[test]
+fn unmarked_replica_of_a_dead_primary_can_still_be_promoted() {
+    let mut cluster = Cluster::new("unmarked", &[]);
+    cluster.start_replica();
+    cluster.wait_for_sync(Duration::from_secs(20));
+    cluster.kill_replica();
+    cluster.kill_primary();
+    fs::remove_file(cluster.replica_dir.join("rustsql.standby")).unwrap();
+
+    let refused = rustsql(&[
+        "replica-promote",
+        "--data-dir",
+        path_str(&cluster.replica_dir),
+    ]);
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("PROMOTE REPLICA"), "{message}");
+
+    cluster.start_replica();
+    cluster.replica().run("PROMOTE REPLICA");
+    cluster
+        .replica()
+        .run("INSERT INTO t VALUES (2, 'on the new primary')");
+}
+
 // ============================================================================
 // replica-promote and offline backup cannot break anything
 // ============================================================================
