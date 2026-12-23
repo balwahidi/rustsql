@@ -2788,6 +2788,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     if let Some(backup_dir) = ctx.backup_base_dir {
         session = session.with_backup_dir(backup_dir);
     }
+    session.set_client_address(&ctx.peer_addr);
     session.set_observability(ctx.observability.clone());
     session.record_bytes_received(handshake_bytes_in);
     session.record_bytes_sent(handshake_bytes_out);

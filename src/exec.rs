@@ -7635,7 +7635,6 @@ enum ScalarFunc {
     Minute,
     Second,
     DateDiff,
-    LastInsertId,
     RegexpLike,
     Database,
     Version,
@@ -7749,8 +7748,6 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
         Some(ScalarFunc::Second)
     } else if name.eq_ignore_ascii_case("DATEDIFF") {
         Some(ScalarFunc::DateDiff)
-    } else if name.eq_ignore_ascii_case("LAST_INSERT_ID") {
-        Some(ScalarFunc::LastInsertId)
     } else if name.eq_ignore_ascii_case("REGEXP_LIKE") {
         Some(ScalarFunc::RegexpLike)
     } else if name.eq_ignore_ascii_case("DATABASE") || name.eq_ignore_ascii_case("SCHEMA") {
@@ -7825,7 +7822,7 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
 impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
-            Self::CurrentDate | Self::LastInsertId | Self::Database | Self::Version => argc == 0,
+            Self::CurrentDate | Self::Database | Self::Version => argc == 0,
             Self::Now | Self::CurTime => matches!(argc, 0 | 1),
             Self::Lower
             | Self::Upper
@@ -9905,7 +9902,6 @@ fn infer_expr_type(
                 | ScalarFunc::Field
                 | ScalarFunc::DateDiff
                 | ScalarFunc::RegexpLike => Ok((ColumnType::BigInt, false)),
-                ScalarFunc::LastInsertId => Ok((ColumnType::BigInt, true)),
                 ScalarFunc::Database => Ok((ColumnType::Varchar(64), false)),
                 ScalarFunc::Version => Ok((
                     ColumnType::Varchar(SERVER_VERSION.chars().count() as u32),
@@ -15024,7 +15020,6 @@ fn eval_scalar_func<'a>(
             };
             Ok(EvalValue::Int(i128::from(d1) - i128::from(d2)))
         }
-        ScalarFunc::LastInsertId => Ok(EvalValue::Int(i128::from(ctx.last_insert_id))),
         ScalarFunc::RegexpLike => {
             let v_text = eval_expr_with_upsert(
                 &args[0],

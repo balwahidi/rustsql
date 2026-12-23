@@ -5366,6 +5366,11 @@ impl Session {
         }
     }
 
+    /// Records where the client of this session connected from, for `USER()`.
+    pub(crate) fn set_client_address(&mut self, address: &str) {
+        self.config.functions.set_client_address(address);
+    }
+
     /// Hands what the statement's functions left to the session.
     fn end_function_statement(&mut self, outcome: StatementOutcome) {
         let Some(end) = self.config.functions.end_statement(outcome) else {
@@ -5400,6 +5405,7 @@ impl Session {
         self.last_info = None;
         self.last_ok_insert_id = 0;
         if matches!(stmt, Statement::ShowWarnings) {
+            self.config.functions.keep_found_rows();
             return Ok(self.exec_show_warnings());
         }
         if matches!(stmt, Statement::EmptyComment) {

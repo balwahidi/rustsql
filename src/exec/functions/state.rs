@@ -56,11 +56,14 @@ struct Data {
     depth: u32,
     row_count: i64,
     found_rows: u64,
+    keep_found_rows: bool,
     previous_insert_id: u64,
     last_insert_id: Option<u64>,
     warnings: Vec<(u16, String)>,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
+    /// The host the client connected from, for `USER()`.
+    client_host: Option<String>,
     /// State of `RAND()`.
     random: u64,
 }
@@ -103,6 +106,7 @@ impl SessionFunctions {
             data.last_insert_id = None;
             data.warnings.clear();
             data.seeded.clear();
+            data.keep_found_rows = false;
         }
     }
 
@@ -116,7 +120,9 @@ impl SessionFunctions {
         match outcome {
             StatementOutcome::Rows(n) => {
                 data.row_count = -1;
-                data.found_rows = n;
+                if !data.keep_found_rows {
+                    data.found_rows = n;
+                }
             }
             StatementOutcome::Affected(n) => data.row_count = n.min(i64::MAX as u64) as i64,
             StatementOutcome::Failed => data.row_count = -1,
@@ -129,7 +135,32 @@ impl SessionFunctions {
     }
 
     pub(crate) fn reset(&self) {
-        *self.data() = Data::default();
+        let mut data = self.data();
+        *data = Data {
+            client_host: data.client_host.take(),
+            ..Data::default()
+        };
+    }
+
+    /// Records where the client connected from, as `ip:port`; a loopback address is shown as
+    /// `localhost`.
+    pub(crate) fn set_client_address(&self, address: &str) {
+        let host = match address.parse::<std::net::SocketAddr>() {
+            Ok(a) if a.ip().is_loopback() => "localhost".to_owned(),
+            Ok(a) => a.ip().to_string(),
+            Err(_) => address.to_owned(),
+        };
+        self.data().client_host = Some(host);
+    }
+
+    pub(super) fn client_host(&self) -> Option<String> {
+        self.data().client_host.clone()
+    }
+
+    /// Keeps `FOUND_ROWS()` as it was: the statement is one, such as `SHOW WARNINGS`, that does
+    /// not count.
+    pub(crate) fn keep_found_rows(&self) {
+        self.data().keep_found_rows = true;
     }
 
     pub(super) fn warn(&self, code: u16, message: String) {

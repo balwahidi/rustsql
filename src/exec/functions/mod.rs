@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use super::*;
 
 mod compare;
+mod hash;
+mod info;
 mod numeric;
 mod regexp;
 mod state;
@@ -208,6 +210,8 @@ const FAMILIES: &[&[Function]] = &[
     compare::FUNCTIONS,
     string::FUNCTIONS,
     regexp::FUNCTIONS,
+    hash::FUNCTIONS,
+    info::FUNCTIONS,
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {

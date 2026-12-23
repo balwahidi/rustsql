@@ -589,3 +589,130 @@ fn regexp_functions() {
         ],
     );
 }
+
+#[test]
+fn hash_functions() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("MD5('testing')", "ae2b1fca515949e5d54fb22b8ed95575"),
+            ("MD5('')", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("MD5(123)", "202cb962ac59075b964b07152d234b70"),
+            ("MD5(1.50)", "a6acbd7fe3dcc4f4328712278f6da218"),
+            ("MD5(_binary'x')", "9dd4e461268c8034f5c8564e155c67a6"),
+            ("MD5(NULL)", "NULL"),
+            ("SHA1('abc')", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            ("SHA('abc')", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            (
+                "SHA1(REPEAT('a', 1000))",
+                "291e9a6c66994949b57ba5e650361e98fc36b1ba",
+            ),
+            ("MD5(REPEAT('a', 1000))", "cabe45dcc9ae5b66ba86600cca6b8ba8"),
+            (
+                "SHA2('abc',256)",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "SHA2('abc',0)",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "SHA2('abc',224)",
+                "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7",
+            ),
+            ("SHA2('abc',100)", "NULL"),
+            ("SHA2(NULL,256)", "NULL"),
+            ("SHA2('abc',NULL)", "NULL"),
+            ("LENGTH(SHA2('abc',512))", "128"),
+            ("LENGTH(SHA2('abc',384))", "96"),
+            ("LENGTH(RANDOM_BYTES(16))", "16"),
+            ("RANDOM_BYTES(NULL)", "NULL"),
+            ("RANDOM_BYTES(0)", "E1690"),
+            ("RANDOM_BYTES(1025)", "E1690"),
+        ],
+    );
+    assert_ne!(
+        run(&mut s, "SELECT RANDOM_BYTES(16)"),
+        run(&mut s, "SELECT RANDOM_BYTES(16)")
+    );
+}
+
+#[test]
+fn information_functions() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("USER()", "root@127.0.0.1"),
+            ("SESSION_USER()", "root@127.0.0.1"),
+            ("SYSTEM_USER()", "root@127.0.0.1"),
+            ("CURRENT_ROLE()", "NONE"),
+            ("CHARSET(USER())", "utf8mb3"),
+            ("COLLATION(USER())", "utf8mb3_general_ci"),
+            ("COERCIBILITY(USER())", "3"),
+            ("CHARSET('a')", "utf8mb4"),
+            ("CHARSET(1)", "binary"),
+            ("CHARSET(NULL)", "binary"),
+            ("CHARSET(_binary'a')", "binary"),
+            ("CHARSET(CONCAT('a',1))", "utf8mb4"),
+            ("CHARSET(LEFT('abc',1))", "utf8mb4"),
+            ("COLLATION(1)", "binary"),
+            ("COERCIBILITY('a')", "4"),
+            ("COERCIBILITY(1)", "5"),
+            ("COERCIBILITY(NULL)", "6"),
+            ("COERCIBILITY('a' COLLATE utf8mb4_bin)", "0"),
+            ("COERCIBILITY(MD5('a'))", "4"),
+            ("BENCHMARK(10,1)", "0"),
+            ("BENCHMARK(NULL,1)", "NULL"),
+            ("BENCHMARK(-1,1)", "NULL"),
+        ],
+    );
+}
+
+#[test]
+fn row_count_found_rows_and_last_insert_id() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE d (id INT AUTO_INCREMENT PRIMARY KEY, n INT)",
+    );
+    assert_eq!(run(&mut s, "SELECT ROW_COUNT()"), "0");
+    exec_ok(&mut s, "INSERT INTO d (n) VALUES (1), (2), (3)");
+    assert_eq!(run(&mut s, "SELECT ROW_COUNT()"), "3");
+    // A result set leaves -1.
+    assert_eq!(run(&mut s, "SELECT ROW_COUNT()"), "-1");
+    exec_ok(&mut s, "UPDATE d SET n = n + 1 WHERE id = 1");
+    assert_eq!(run(&mut s, "SELECT ROW_COUNT(), ROW_COUNT()"), "1|1");
+    let _ = s.execute_one("SELECT nothing FROM d");
+    assert_eq!(run(&mut s, "SELECT ROW_COUNT()"), "-1");
+
+    run(&mut s, "SELECT * FROM d");
+    assert_eq!(run(&mut s, "SELECT FOUND_ROWS()"), "3");
+    run(&mut s, "SELECT * FROM d LIMIT 2");
+    run(&mut s, "SHOW WARNINGS");
+    assert_eq!(run(&mut s, "SELECT FOUND_ROWS()"), "2");
+
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID()"), "1");
+    assert_eq!(
+        run(&mut s, "SELECT LAST_INSERT_ID(7), LAST_INSERT_ID()"),
+        "7|7"
+    );
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID()"), "7");
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID(NULL)"), "NULL");
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID()"), "0");
+    assert_eq!(
+        run(&mut s, "SELECT LAST_INSERT_ID(-1)"),
+        "18446744073709551615"
+    );
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID(2.6)"), "3");
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID(1,2)"), "E1582");
+    exec_ok(
+        &mut s,
+        "UPDATE d SET n = LAST_INSERT_ID(n + 10) WHERE id = 1",
+    );
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID()"), "12");
+    // A generated id wins.
+    exec_ok(&mut s, "INSERT INTO d (n) VALUES (LAST_INSERT_ID(55))");
+    assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID()"), "4");
+}

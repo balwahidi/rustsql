@@ -1192,15 +1192,7 @@ mod tests {
 
     #[test]
     fn invalid_patterns_return_mysql_3685() {
-        for bad in [
-            "",
-            "[unclosed",
-            "a{5,2}",
-            "*abc",
-            "a**",
-            r"abc\",
-            "[z-a]",
-        ] {
+        for bad in ["", "[unclosed", "a{5,2}", "*abc", "a**", r"abc\", "[z-a]"] {
             let err = regex_is_match("abc", bad, flags(false, false, false), None).unwrap_err();
             assert_eq!(
                 err.errno, 3685,
