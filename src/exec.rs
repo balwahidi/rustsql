@@ -7805,6 +7805,8 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
         Some(ScalarFunc::TimeToSec)
     } else if name.eq_ignore_ascii_case("SEC_TO_TIME") {
         Some(ScalarFunc::SecToTime)
+    } else if name.eq_ignore_ascii_case("MID") {
+        Some(ScalarFunc::Substring)
     } else if name.eq_ignore_ascii_case("TIMEDIFF") {
         Some(ScalarFunc::TimeDiff)
     } else if name.eq_ignore_ascii_case("ADDTIME") {

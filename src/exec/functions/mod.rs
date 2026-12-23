@@ -15,6 +15,7 @@ use super::*;
 mod compare;
 mod numeric;
 mod state;
+mod string;
 
 pub use state::SessionFunctions;
 pub(crate) use state::StatementOutcome;
@@ -200,7 +201,7 @@ impl PartialEq for Function {
 
 impl Eq for Function {}
 
-const FAMILIES: &[&[Function]] = &[numeric::FUNCTIONS, compare::FUNCTIONS];
+const FAMILIES: &[&[Function]] = &[numeric::FUNCTIONS, compare::FUNCTIONS, string::FUNCTIONS];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {
     static BY_NAME: OnceLock<HashMap<&'static str, &'static Function>> = OnceLock::new();
