@@ -1,4 +1,5 @@
 mod correlated;
+mod ordered;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

@@ -2,6 +2,7 @@ pub mod btree;
 pub mod format;
 pub mod lock_mgr;
 pub mod mvcc;
+pub(crate) mod ordered;
 pub mod pager;
 pub mod tx;
 pub mod wal;
