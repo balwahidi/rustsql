@@ -711,6 +711,11 @@ pub struct ColumnDefAst<'a> {
     pub default_current_timestamp: bool,
     pub default_current_timestamp_fsp: u8,
     pub default_value: Option<Expr<'a>>,
+    /// `DEFAULT (expr)`, evaluated for each row.
+    pub default_expr: Option<Box<DefaultExprAst<'a>>>,
+    /// The precision of `ON UPDATE CURRENT_TIMESTAMP`.
+    pub on_update_now: Option<u8>,
+    pub comment: String,
     pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
     pub collation: Option<Collation>,
@@ -1447,6 +1452,12 @@ impl ForeignKeyAst<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultExprAst<'a> {
+    pub expr: Expr<'a>,
+    pub sql: Cow<'a, str>,
+}
+
 impl ColumnDefAst<'_> {
     pub fn into_owned(self) -> ColumnDefAst<'static> {
         ColumnDefAst {
@@ -1461,6 +1472,14 @@ impl ColumnDefAst<'_> {
             default_current_timestamp: self.default_current_timestamp,
             default_current_timestamp_fsp: self.default_current_timestamp_fsp,
             default_value: self.default_value.map(Expr::into_owned),
+            default_expr: self.default_expr.map(|d| {
+                Box::new(DefaultExprAst {
+                    expr: d.expr.into_owned(),
+                    sql: Cow::Owned(d.sql.into_owned()),
+                })
+            }),
+            on_update_now: self.on_update_now,
+            comment: self.comment,
             references: self.references.map(InlineForeignKeyAst::into_owned),
             checks: self
                 .checks

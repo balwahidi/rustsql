@@ -1016,3 +1016,116 @@ fn create_table_like() {
         assert_eq!(errno(s, "CREATE TABLE l3 LIKE nope"), 1146);
     });
 }
+
+#[test]
+fn on_update_default_expressions_and_column_comments() {
+    everywhere("extras", |s| {
+        exec_all(
+            s,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, n INT COMMENT 'the n', \
+                 u TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP, \
+                 k VARCHAR(8) DEFAULT (CONCAT('k', 'ey')), x INT NOT NULL DEFAULT (1 + 1))",
+                "INSERT INTO t (id, n) VALUES (1, 1), (2, 2), (3, 3)",
+                "INSERT INTO t (id, k, x) VALUES (4, DEFAULT, DEFAULT)",
+            ],
+        );
+        check(
+            s,
+            &[(
+                "SELECT k, x, u IS NULL FROM t WHERE id IN (1, 4)",
+                "key|2|1;key|2|1",
+            )],
+        );
+        // A row that does not change keeps its timestamp.
+        exec_ok(s, "UPDATE t SET n = n WHERE id = 1");
+        check(s, &[("SELECT u IS NULL FROM t WHERE id = 1", "1")]);
+        exec_ok(s, "UPDATE t SET n = 10 WHERE id = 1");
+        // An assignment to the column wins.
+        exec_ok(s, "UPDATE t SET n = 20, u = NULL WHERE id = 2");
+        check(
+            s,
+            &[("SELECT u IS NULL FROM t WHERE id < 3 ORDER BY id", "0;1")],
+        );
+        exec_ok(
+            s,
+            "INSERT INTO t (id) VALUES (2) ON DUPLICATE KEY UPDATE n = 30",
+        );
+        exec_ok(
+            s,
+            "UPDATE t a JOIN t b ON a.id = b.id SET a.n = 40 WHERE a.id = 3",
+        );
+        check(
+            s,
+            &[(
+                "SELECT u IS NULL FROM t WHERE id IN (2, 3) ORDER BY id",
+                "0;0",
+            )],
+        );
+        check(
+            s,
+            &[(
+                "SELECT column_default, extra, column_comment FROM information_schema.columns \
+                 WHERE table_name = 't' AND column_name IN ('n', 'u', 'x') \
+                 ORDER BY ordinal_position",
+                "NULL||the n;NULL|on update CURRENT_TIMESTAMP|;1 + 1|DEFAULT_GENERATED|",
+            )],
+        );
+        exec_ok(s, "ALTER TABLE t ALTER x SET DEFAULT 5");
+        exec_ok(s, "INSERT INTO t (id) VALUES (5)");
+        check(s, &[("SELECT x FROM t WHERE id = 5", "5")]);
+        assert_eq!(
+            errno(s, "CREATE TABLE bad (a INT ON UPDATE CURRENT_TIMESTAMP)"),
+            1294
+        );
+        assert_eq!(
+            errno(
+                s,
+                "CREATE TABLE bad (a TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP)"
+            ),
+            1294
+        );
+    });
+}
+
+#[test]
+fn column_attributes_survive_reopen_show_create_and_dump() {
+    let dir = temp_dir("extras_reopen");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        exec_all(
+            &mut s,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, n INT COMMENT 'it''s n', \
+                 u DATETIME(3) ON UPDATE CURRENT_TIMESTAMP(3), x INT DEFAULT (1 + 1))",
+                "CREATE TABLE l LIKE t",
+            ],
+        );
+    }
+    let mut s = Session::open(&dir).unwrap();
+    let parts = [
+        "COMMENT 'it''s n'",
+        "ON UPDATE CURRENT_TIMESTAMP(3)",
+        "DEFAULT (1 + 1)",
+    ];
+    for table in ["t", "l"] {
+        let created = text(&mut s, &format!("SHOW CREATE TABLE {table}"));
+        for part in parts {
+            assert!(created.contains(part), "{part} missing in {created}");
+        }
+    }
+    drop(s);
+    let dump = rustsql::export_logical_sql_from_dir(&dir).unwrap();
+    let copy = temp_dir("extras_import");
+    rustsql::import_logical_sql(&mut Session::open(&copy).unwrap(), &dump).unwrap();
+    let mut s = Session::open(&copy).unwrap();
+    let created = text(&mut s, "SHOW CREATE TABLE t");
+    for part in parts {
+        assert!(created.contains(part), "{part} missing in {created}");
+    }
+    exec_ok(&mut s, "INSERT INTO t (id) VALUES (1)");
+    check(&mut s, &[("SELECT x FROM t", "2")]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&copy);
+}

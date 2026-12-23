@@ -1396,6 +1396,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "status".to_owned(),
@@ -1410,6 +1411,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index: Some(0),
@@ -1597,6 +1599,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index: None,

@@ -2474,6 +2474,7 @@ fn schema_from_column_metas(
             zerofill: col.zerofill,
             display_width: col.display_width,
             enum_values: Vec::new(),
+            extra: None,
         });
     }
     let defaults = vec![None; col_defs.len()];

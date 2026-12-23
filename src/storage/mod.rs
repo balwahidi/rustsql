@@ -1,4 +1,5 @@
 pub mod btree;
+mod column_extras;
 pub mod format;
 pub mod lock_mgr;
 pub mod mvcc;
@@ -75,6 +76,9 @@ const CATALOG_FORMAT_VERSION_V7: u32 = 7;
 const CATALOG_FORMAT_VERSION_V8: u32 = 8;
 const CATALOG_FORMAT_VERSION_V9: u32 = 9;
 const CATALOG_FORMAT_VERSION: u32 = 10;
+/// Written only when a column has a `ColumnExtra`, so that a data directory without one stays
+/// readable by older builds, and one with it is refused by them.
+const CATALOG_FORMAT_VERSION_V11: u32 = 11;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -6120,7 +6124,12 @@ fn encode_catalog(
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
     );
-    out.extend_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+    let version = if column_extras::any(entries) {
+        CATALOG_FORMAT_VERSION_V11
+    } else {
+        CATALOG_FORMAT_VERSION
+    };
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
 
     for (storage_key, entry) in entries {
@@ -6467,6 +6476,10 @@ fn encode_catalog(
         out.push(tag);
     }
 
+    if version >= CATALOG_FORMAT_VERSION_V11 {
+        column_extras::encode(&mut out, entries)?;
+    }
+
     Ok(out)
 }
 
@@ -6494,7 +6507,7 @@ fn decode_catalog(
     let mut pos = 0usize;
     let ver_bytes = read_exact_slice(&mut pos, 4)?;
     let ver = u32::from_le_bytes([ver_bytes[0], ver_bytes[1], ver_bytes[2], ver_bytes[3]]);
-    if !(CATALOG_FORMAT_VERSION_V1..=CATALOG_FORMAT_VERSION).contains(&ver) {
+    if !(CATALOG_FORMAT_VERSION_V1..=CATALOG_FORMAT_VERSION_V11).contains(&ver) {
         return Err(corrupt(format!(
             "unsupported catalog payload version {ver}"
         )));
@@ -6813,6 +6826,7 @@ fn decode_catalog(
                 zerofill,
                 display_width,
                 enum_values,
+                extra: None,
             });
         }
 
@@ -7521,6 +7535,10 @@ fn decode_catalog(
         }
     }
 
+    if ver >= CATALOG_FORMAT_VERSION_V11 {
+        column_extras::decode(bytes, &mut pos, &mut entries, catalog_root)?;
+    }
+
     if pos != bytes.len() {
         return Err(corrupt(format!(
             "trailing {} bytes in catalog payload",
@@ -7770,6 +7788,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "active".to_owned(),
@@ -7784,6 +7803,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "amount".to_owned(),
@@ -7801,6 +7821,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "order_date".to_owned(),
@@ -7815,6 +7836,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "updated_at".to_owned(),
@@ -7829,6 +7851,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "created_at".to_owned(),
@@ -7843,6 +7866,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "notes".to_owned(),
@@ -7857,6 +7881,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index: Some(0),
@@ -7914,6 +7939,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -7928,6 +7954,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -7942,6 +7969,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index: None,
@@ -7979,6 +8007,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -8354,6 +8383,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "tenant_id".to_owned(),
@@ -8368,6 +8398,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -8382,6 +8413,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "email".to_owned(),
@@ -8396,6 +8428,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index: None,
@@ -8610,6 +8643,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "tag".to_owned(),
@@ -8624,6 +8658,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "body".to_owned(),
@@ -8638,6 +8673,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index: Some(0),
@@ -8859,6 +8895,7 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        extra: None,
                     },
                     ColumnDef {
                         name: "pad".to_owned(),
@@ -8873,6 +8910,7 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        extra: None,
                     },
                 ],
                 pk_index: Some(0),
@@ -8934,6 +8972,7 @@ mod tests {
                             zerofill: false,
                             display_width: None,
                             enum_values: Vec::new(),
+                            extra: None,
                         },
                         ColumnDef {
                             name: "c1".to_owned(),
@@ -8948,6 +8987,7 @@ mod tests {
                             zerofill: false,
                             display_width: None,
                             enum_values: Vec::new(),
+                            extra: None,
                         },
                         ColumnDef {
                             name: "c2".to_owned(),
@@ -8962,6 +9002,7 @@ mod tests {
                             zerofill: false,
                             display_width: None,
                             enum_values: Vec::new(),
+                            extra: None,
                         },
                     ],
                     pk_index: Some(0),
@@ -9047,6 +9088,7 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        extra: None,
                     },
                     ColumnDef {
                         name: "created_at".to_owned(),
@@ -9062,6 +9104,7 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        extra: None,
                     },
                 ],
                 pk_index: Some(0),
@@ -9225,6 +9268,7 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        extra: None,
                     }],
                     pk_index: Some(0),
                     pk_columns: vec![0],

@@ -21,7 +21,7 @@ use crate::error::SqlError;
 use crate::exec::EvalCtx;
 use crate::lexer::split_statements;
 use crate::parser::parse_statement;
-use crate::session::{Reshape, reshape};
+use crate::session::{Reshape, column_extra, reshape};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
@@ -1167,6 +1167,13 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
             ColumnType::Set => h.update([28u8, 0, 0, 0, 0]),
         }
         h.update([u8::from(col.not_null), u8::from(col.primary_key)]);
+        if let Some(extra) = &col.extra {
+            h.update([u8::from(extra.on_update_now)]);
+            for text in [extra.default_expr.as_deref().unwrap_or(""), &extra.comment] {
+                h.update((text.len() as u32).to_le_bytes());
+                h.update(text.as_bytes());
+            }
+        }
         match schema.column_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
@@ -1266,6 +1273,13 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
         ]);
         if col.default_current_timestamp && col.default_current_timestamp_fsp > 0 {
             h.update([col.default_current_timestamp_fsp]);
+        }
+        if let Some(extra) = &col.extra {
+            h.update([u8::from(extra.on_update_now)]);
+            for text in [extra.default_expr.as_deref().unwrap_or(""), &extra.comment] {
+                h.update((text.len() as u32).to_le_bytes());
+                h.update(text.as_bytes());
+            }
         }
         match schema.column_default(idx) {
             None => h.update([0u8]),
@@ -1897,6 +1911,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    extra: column_extra(col_ast, eval_ctx).unwrap_or_default(),
                 };
                 if col_ast.auto_increment {
                     if !col_ast.col_type.is_integer() {
@@ -8310,6 +8325,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -8324,6 +8340,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -8338,6 +8355,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index,
@@ -8380,6 +8398,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             }],
             pk_index: None,
             pk_columns: Vec::new(),

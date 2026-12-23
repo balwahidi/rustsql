@@ -163,6 +163,9 @@ pub(crate) fn reshape(
             changed.column_defaults[index] = value;
             changed.columns[index].default_current_timestamp = false;
             changed.columns[index].default_current_timestamp_fsp = 0;
+            if let Some(extra) = &mut changed.columns[index].extra {
+                extra.default_expr = None;
+            }
             Ok(Reshape::Schema(changed))
         }
         AlterTableAction::RenameIndex { old, new } => {

@@ -32,7 +32,10 @@ use crate::catalog::{
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 mod alter_syntax;
+mod column_extra;
 mod create_like;
+pub(crate) use column_extra::column_extra;
+use column_extra::{default_expr_value, stamp_on_update};
 mod dml_syntax;
 pub(crate) use alter_syntax::{Reshape, reshape};
 
@@ -7512,6 +7515,7 @@ impl Session {
                         zerofill: m.zerofill,
                         display_width: m.display_width,
                         enum_values: Vec::new(),
+                        extra: None,
                     })
                     .collect();
                 let defaults = vec![None; col_defs.len()];
@@ -7540,7 +7544,7 @@ impl Session {
             let null_flag = Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned());
             let key_flag = Value::Text(compute_column_key_flag(&schema, col_idx).to_owned());
             let default_val = format_column_default(&schema, col_idx);
-            let extra = Value::Text(format_column_extra(col).to_owned());
+            let extra = Value::Text(format_column_extra(col));
             if full {
                 let collation = if col.col_type.is_text_like() {
                     Value::Text(col.collation.name().to_owned())
@@ -13629,7 +13633,12 @@ fn compute_column_key_flag(schema: &TableSchema, col_idx: usize) -> &'static str
 
 fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
     if schema.columns[col_idx].default_current_timestamp {
-        Value::Text("CURRENT_TIMESTAMP".to_owned())
+        Value::Text(match schema.columns[col_idx].temporal_fsp {
+            0 => "CURRENT_TIMESTAMP".to_owned(),
+            fsp => format!("CURRENT_TIMESTAMP({fsp})"),
+        })
+    } else if let Some(expr) = schema.columns[col_idx].default_expr() {
+        Value::Text(expr.to_owned())
     } else {
         match schema.column_default(col_idx) {
             None | Some(Value::Null) => Value::Null,
@@ -13638,14 +13647,24 @@ fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
     }
 }
 
-const fn format_column_extra(col: &ColumnDef) -> &'static str {
+fn format_column_extra(col: &ColumnDef) -> String {
     if col.auto_increment {
-        "auto_increment"
-    } else if col.default_current_timestamp {
-        "DEFAULT_GENERATED"
-    } else {
-        ""
+        return "auto_increment".to_owned();
     }
+    let mut extra = String::new();
+    if col.default_current_timestamp || col.default_expr().is_some() {
+        extra.push_str("DEFAULT_GENERATED");
+    }
+    if col.on_update_now() {
+        if !extra.is_empty() {
+            extra.push(' ');
+        }
+        extra.push_str("on update CURRENT_TIMESTAMP");
+        if col.temporal_fsp > 0 {
+            extra.push_str(&format!("({})", col.temporal_fsp));
+        }
+    }
+    extra
 }
 
 fn describe_table_columns(full: bool) -> Vec<ColumnMeta> {
@@ -14361,6 +14380,11 @@ fn resolve_load_insert_default_value(
             now_utc_us,
             col.default_current_timestamp_fsp,
         )))
+    } else if col.default_expr().is_some() {
+        Err(SqlError::unsupported(
+            "LOAD DATA cannot fill a column that has a DEFAULT expression",
+            None,
+        ))
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(def.clone())
     } else if !col.not_null {
@@ -14385,6 +14409,8 @@ fn resolve_insert_default_eval_value(
             ctx.now_utc_us,
             col.default_current_timestamp_fsp,
         )))
+    } else if let Some(value) = default_expr_value(col, ctx)? {
+        Ok(value)
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(sql_value_to_eval_value(def.clone()))
     } else if !col.not_null {
@@ -14418,6 +14444,8 @@ fn resolve_update_default_value(
             ctx.now_utc_us,
             col.default_current_timestamp_fsp,
         )))
+    } else if let Some(value) = default_expr_value(col, ctx)? {
+        coerce_for_column(value, col, 1, ctx.config.strict_mode)
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(def.clone())
     } else if !col.not_null {
@@ -14451,6 +14479,7 @@ fn make_virtual_table(
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            extra: None,
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -17320,6 +17349,7 @@ fn build_view_scope_schema(
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
         })
         .collect::<Vec<_>>();
@@ -17418,6 +17448,7 @@ fn rewrite_insert_for_view(
             && !covered[idx]
             && !exposed[idx]
             && chain.base_schema.column_default(idx).is_none()
+            && chain.base_schema.columns[idx].default_expr().is_none()
             && !col.auto_increment
             && !col.default_current_timestamp
         {
@@ -17943,9 +17974,9 @@ fn build_information_schema_tables(
                 collation,
                 Value::Text(format_mysql_column_def_type(col)),
                 Value::Text(compute_column_key_flag(schema, col_idx).to_owned()),
-                Value::Text(format_column_extra(col).to_owned()),
+                Value::Text(format_column_extra(col)),
                 Value::Text("select,insert,update,references".to_owned()),
-                Value::Text(String::new()),
+                Value::Text(col.comment().to_owned()),
             ]);
         }
     }
@@ -19421,6 +19452,7 @@ fn validate_create_table_local<'a>(
             zerofill: col.zerofill,
             display_width: col.display_width,
             enum_values: col.enum_values.clone(),
+            extra: column_extra(col, ctx)?,
         };
         if col.primary_key || col.unique {
             validate_key_column_type(&col_def, Some(col.name.span))?;
@@ -20362,6 +20394,7 @@ pub(crate) fn plan_modify_or_change_column(
         zerofill: new_col_ast.zerofill,
         display_width: new_col_ast.display_width,
         enum_values: new_col_ast.enum_values.clone(),
+        extra: column_extra(new_col_ast, ctx)?,
     };
     validate_enum_set_duplicates(
         &new_col_def.name,
@@ -21070,6 +21103,7 @@ fn exec_alter_table_action_persistent(
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    extra: column_extra(col_ast, ctx)?,
                 };
                 validate_enum_set_duplicates(
                     &col_def.name,
@@ -21088,6 +21122,12 @@ fn exec_alter_table_action_persistent(
                 let row_count = store
                     .table_entry_count_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?;
+                if row_count > 0 && col_def.default_expr().is_some() {
+                    return Err(SqlError::unsupported(
+                        "ADD COLUMN with a DEFAULT expression needs an empty table",
+                        Some(col_ast.name.span),
+                    ));
+                }
                 if row_count > 0
                     && col_def.not_null
                     && default_val.is_none()
@@ -21906,6 +21946,7 @@ fn exec_alter_table_action_in_memory(
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    extra: column_extra(col_ast, ctx)?,
                 };
                 validate_enum_set_duplicates(
                     &col_def.name,
@@ -21922,6 +21963,12 @@ fn exec_alter_table_action_in_memory(
                     None => None,
                 };
                 let row_count = tables.get(&storage_key).expect("table exists").row_count() as u64;
+                if row_count > 0 && col_def.default_expr().is_some() {
+                    return Err(SqlError::unsupported(
+                        "ADD COLUMN with a DEFAULT expression needs an empty table",
+                        Some(col_ast.name.span),
+                    ));
+                }
                 if row_count > 0
                     && col_def.not_null
                     && default_val.is_none()
@@ -24514,6 +24561,7 @@ fn check_missing_required_insert_fields(
         if col.not_null
             && !col_present[idx]
             && schema.column_default(idx).is_none()
+            && schema.columns[idx].default_expr().is_none()
             && !col.auto_increment
             && !col.default_current_timestamp
         {
@@ -24885,6 +24933,13 @@ fn compute_upsert_updated_row(
         };
         updated_row[col_idx] = coerced;
     }
+    stamp_on_update(
+        schema,
+        existing_row,
+        &mut updated_row,
+        |c| target_cols.contains(&c),
+        ctx,
+    );
     // Validate secondary index key sizes on updated_row upfront before mutating anything.
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for idx in &schema.indexes {
@@ -24925,6 +24980,14 @@ fn stage_one_insert_row<'a>(
             }
         })
         .collect();
+    for (idx, column) in schema.columns.iter().enumerate() {
+        if column.default_expr().is_some()
+            && !target_indices.contains(&idx)
+            && let Some(value) = default_expr_value(column, ctx)?
+        {
+            row[idx] = coerce_for_column(value, column, row_num, strict_mode)?;
+        }
+    }
     let mut auto_generated_id: Option<u64> = None;
     let mut pending_auto_inc = false;
 
@@ -28303,6 +28366,11 @@ fn apply_set_assignments(
     params: &[Value],
     mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(), SqlError> {
+    let before = schema
+        .columns
+        .iter()
+        .any(ColumnDef::on_update_now)
+        .then(|| row.to_vec());
     for (i, (&col_idx, assign)) in target_cols.iter().zip(assignments).enumerate() {
         row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
             resolve_update_default_value(schema, col_idx, ctx)?
@@ -28328,6 +28396,9 @@ fn apply_set_assignments(
                 ctx.config.strict_mode,
             )?
         };
+    }
+    if let Some(before) = before {
+        stamp_on_update(schema, &before, row, |c| target_cols.contains(&c), ctx);
     }
     Ok(())
 }
@@ -36018,6 +36089,13 @@ fn evaluate_multi_update_rows(
                 slot_new[col_idx] = coerced;
             }
 
+            stamp_on_update(
+                &bt.schema,
+                &before_slot,
+                &mut slot_new,
+                |c| targets.contains(&(slot_idx, c)),
+                ctx,
+            );
             matched_rows += 1;
             if slot_new != before_slot {
                 changed_rows += 1;

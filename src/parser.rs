@@ -4,12 +4,12 @@ use std::collections::HashSet;
 
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
-    ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt,
-    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget,
-    Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause,
-    JoinType, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget,
-    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
-    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DefaultExprAst,
+    DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
+    GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
+    JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt,
+    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
+    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
     SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
     SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
     SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
@@ -2818,6 +2818,9 @@ impl<'a> Parser<'a> {
         let mut default_current_timestamp = false;
         let mut default_current_timestamp_fsp: u8 = 0;
         let mut default_value: Option<Expr<'a>> = None;
+        let mut default_expr = None;
+        let mut on_update_now = None;
+        let mut comment = String::new();
         let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
         let mut col_charset: Option<(String, Span)> = None;
@@ -2896,7 +2899,7 @@ impl<'a> Parser<'a> {
                 unique = true;
             } else if self.is_kw("DEFAULT") {
                 let def_span = self.advance()?.span;
-                if default_value.is_some() || default_current_timestamp {
+                if default_value.is_some() || default_expr.is_some() || default_current_timestamp {
                     return Err(SqlError::syntax(
                         "Duplicate DEFAULT constraint on column",
                         Some(def_span),
@@ -2929,8 +2932,16 @@ impl<'a> Parser<'a> {
                     default_current_timestamp = true;
                     default_current_timestamp_fsp = fsp_val;
                 } else {
-                    default_value = Some(self.parse_default_literal()?);
+                    if matches!(self.current.kind, TokenKind::LParen) {
+                        default_expr = Some(self.parse_default_expr()?);
+                    } else {
+                        default_value = Some(self.parse_default_literal()?);
+                    }
                 }
+            } else if self.consume_kw("ON")? {
+                on_update_now = Some(self.parse_on_update_now()?);
+            } else if self.consume_kw("COMMENT")? {
+                comment = self.parse_word_or_str("column comment")?.0.to_string();
             } else if self.is_kw("REFERENCES") {
                 let ref_span = self.advance()?.span;
                 if references.is_some() {
@@ -3042,6 +3053,9 @@ impl<'a> Parser<'a> {
             default_current_timestamp,
             default_current_timestamp_fsp,
             default_value,
+            default_expr,
+            on_update_now,
+            comment,
             references,
             checks,
             collation: final_collation,
