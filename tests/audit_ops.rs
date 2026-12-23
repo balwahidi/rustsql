@@ -141,6 +141,11 @@ impl Drop for Server {
 
 struct Client(TcpStream);
 
+fn error_of(packet: &[u8]) -> (u16, String) {
+    let errno = u16::from_le_bytes([packet[1], packet[2]]);
+    (errno, String::from_utf8_lossy(&packet[9..]).into_owned())
+}
+
 impl Client {
     fn connect(port: u16) -> Self {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -193,10 +198,27 @@ impl Client {
             .map_err(|e| (0, format!("{e:?}")))?
             .ok_or_else(|| (0, "connection closed".to_owned()))?;
         if reply[0] == 0xFF {
-            let errno = u16::from_le_bytes([reply[1], reply[2]]);
-            return Err((errno, String::from_utf8_lossy(&reply[9..]).into_owned()));
+            return Err(error_of(&reply));
         }
         Ok(reply)
+    }
+
+    /// Runs a `SELECT` and reads the whole result, counting its rows.
+    fn select(&mut self, sql: &str) -> Result<usize, (u16, String)> {
+        let first = self.command(COM_QUERY, sql.as_bytes())?;
+        let mut left = usize::from(first[0]);
+        let mut count = 0;
+        loop {
+            let (_, packet) = read_packet(&mut self.0, 1 << 24)
+                .map_err(|e| (0, format!("{e:?}")))?
+                .ok_or_else(|| (0, "connection closed".to_owned()))?;
+            match packet[0] {
+                0xFF => return Err(error_of(&packet)),
+                _ if left > 0 => left -= 1,
+                0xFE => return Ok(count),
+                _ => count += 1,
+            }
+        }
     }
 
     /// Runs a statement that returns no rows.
@@ -875,4 +897,146 @@ fn import_batch_larger_than_a_transaction_is_split() {
     assert_eq!(rows(&mut session, "SELECT id FROM t").len(), 201);
     drop(session);
     assert!(rustsql::integrity_check(tmp.join("data")).is_ok());
+}
+
+// ============================================================================
+// 5. A data directory that lost its database file is not started empty
+// ============================================================================
+
+/// Runs `serve` on `data` and returns its exit and messages, or `None` if it started.
+fn serve_refusal(data: &Path) -> Option<String> {
+    let mut child = Command::new(BIN)
+        .args(["serve", "--port", "0", "--user", "root", "--database", "app"])
+        .arg("--data-dir")
+        .arg(data)
+        .env("RUSTSQL_PASSWORD", PW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let started = !ready.is_empty();
+    if started {
+        child.kill().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    (!started).then(|| String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn serve_refuses_a_data_directory_without_its_database() {
+    let tmp = TempDir::new("lost_db");
+    let new = tmp.join("new");
+    assert_eq!(serve_refusal(&new), None, "a new directory starts");
+    // A directory with only the lock file, or with files of the user's own, is new too.
+    fs::write(tmp.join("new/notes.txt"), "mine").unwrap();
+    assert_eq!(serve_refusal(&new), None);
+
+    let data = tmp.join("data");
+    let server = Server::start(&data);
+    let mut client = server.connect();
+    client.query_bytes(b"CREATE TABLE app.t (id INT PRIMARY KEY)").unwrap();
+    client.query_bytes(b"INSERT INTO app.t VALUES (1)").unwrap();
+    drop(server); // killed, so the WAL still holds the commits
+
+    for emptied in [false, true] {
+        for left in ["rustsql.wal", "rustsql.auth"] {
+            let dir = tmp.join(&format!("lost_{emptied}_{left}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::copy(data.join(left), dir.join(left)).unwrap();
+            if emptied {
+                fs::write(dir.join("rustsql.db"), b"").unwrap();
+            }
+            let message = serve_refusal(&dir)
+                .unwrap_or_else(|| panic!("started an empty database over {left}"));
+            assert!(message.contains("rustsql.db"), "{message}");
+            assert!(message.contains(left), "{message}");
+            // Nothing was written: the files are as they were.
+            assert_eq!(fs::read(dir.join(left)).unwrap(), fs::read(data.join(left)).unwrap());
+            assert_eq!(dir.join("rustsql.db").exists(), emptied);
+            assert!(Session::open(&dir).is_err(), "library open refuses too");
+        }
+    }
+    assert_eq!(serve_refusal(&data), None, "the real directory still starts");
+}
+
+// ============================================================================
+// 6. A damaged page is reported when it is read, never returned as data
+// ============================================================================
+
+/// Flips one byte of the database file inside the first copy of `needle`.
+fn flip_byte_in(db: &Path, needle: &[u8]) {
+    let mut bytes = fs::read(db).unwrap();
+    let at = bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle is stored in the database file");
+    bytes[at + needle.len() / 2] ^= 0x01;
+    fs::write(db, bytes).unwrap();
+}
+
+#[test]
+fn flipped_byte_is_detected_when_its_page_is_read() {
+    let tmp = TempDir::new("checksum");
+    let data = tmp.join("data");
+    // One value inside a B-tree page and one long enough for overflow pages.
+    let long = format!("{}OVERFLOW-NEEDLE{}", "a".repeat(2_500), "b".repeat(500));
+    {
+        let mut s = Session::open(&data).unwrap();
+        run(&mut s, "CREATE DATABASE app");
+        run(&mut s, "USE app");
+        run(&mut s, "CREATE TABLE small (id INT PRIMARY KEY, v VARCHAR(40))");
+        run(&mut s, "CREATE TABLE big (id INT PRIMARY KEY, v LONGTEXT)");
+        run(&mut s, "CREATE TABLE other (id INT PRIMARY KEY)");
+        for chunk in (1..=600).collect::<Vec<u32>>().chunks(60) {
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|&id| match id {
+                    500 => "(500, 'ROW-NEEDLE')".to_owned(),
+                    _ => format!("({id}, 'row number {id:020}')"),
+                })
+                .collect();
+            run(&mut s, &format!("INSERT INTO small VALUES {}", values.join(",")));
+        }
+        run(&mut s, "INSERT INTO other VALUES (1)");
+        run(&mut s, &format!("INSERT INTO big VALUES (1, '{long}')"));
+        s.flush().unwrap();
+    }
+    let db = data.join("rustsql.db");
+    for (needle, table) in [(&b"ROW-NEEDLE"[..], "small"), (b"OVERFLOW-NEEDLE", "big")] {
+        let saved = fs::read(&db).unwrap();
+        flip_byte_in(&db, needle);
+        // Startup reads page 0 and the catalog only, so it succeeds.
+        let mut s = Session::open(&data).unwrap();
+        run(&mut s, "USE app");
+        for sql in [
+            format!("SELECT v FROM {table}"),
+            format!(
+                "SELECT v FROM {table} WHERE id = {}",
+                if table == "small" { 500 } else { 1 }
+            ),
+        ] {
+            let err = s.execute_one(&sql).expect_err(&sql);
+            assert_eq!(err.errno, 1030, "{err}");
+            assert!(err.message.to_lowercase().contains("checksum"), "{err}");
+        }
+        assert_eq!(rows(&mut s, "SELECT * FROM other").len(), 1);
+        drop(s);
+        // Through the server the result ends in the error, after rows from sound pages at most.
+        let server = Server::start(&data);
+        let err = server
+            .connect()
+            .select(&format!("SELECT v FROM app.{table}"))
+            .expect_err("a damaged page over the wire");
+        assert_eq!(err.0, 1030, "{}", err.1);
+        drop(server);
+        let check = rustsql::integrity_check(&data);
+        assert!(check.is_err(), "check reads every page: {check:?}");
+        fs::write(&db, saved).unwrap();
+    }
+    assert!(rustsql::integrity_check(&data).is_ok());
 }

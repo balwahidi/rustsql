@@ -35,7 +35,7 @@ When `rustsql` opens a `--data-dir` after an abrupt process crash (`SIGKILL` / `
    2. Aligns `rustsql.db` to `Superblock.total_pages * 8192` if a prior checkpoint file extension was interrupted.
    3. Calls **`sync_all()` on `rustsql.db`** so replayed pages are durable before modifying the WAL.
    4. **Only after `rustsql.db` is synced**, truncates any incomplete WAL tail and calls `wal.sync_data()`. A second crash mid-recovery is therefore idempotent.
-4. **Full Startup Checksum Audit:** Verifies Page 0 (`Superblock`) and every allocated page `1..total_pages` CRC32 before opening the server socket.
+4. **What startup checks, and what it does not:** Page 0 (`Superblock`) and the catalog pages are verified before the server socket opens. Table and index pages are **not** read at startup, so that a large database starts quickly. Each of them is verified (CRC32) every time it is read from disk: a statement that reaches a damaged page fails with error `1030` (`page checksum mismatch`) and the damaged bytes are never returned as data. A result that is already streaming ends in that error. `rustsql check` reads every page; run it after a hardware or filesystem incident, and against restored backups.
 
 ### Recovery Guarantees & Caveats
 

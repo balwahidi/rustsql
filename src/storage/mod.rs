@@ -547,6 +547,38 @@ pub struct RecoveryMetrics {
     pub truncated_tail_bytes: u64,
 }
 
+/// Refuses a data directory whose database file is missing or empty while files that are only
+/// written beside a database remain: opening it would start an empty database over the old one.
+fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
+    let db = dir.join(crate::storage::pager::DB_FILE_NAME);
+    if std::fs::metadata(&db).is_ok_and(|m| m.len() > 0) {
+        return Ok(());
+    }
+    let left: Vec<&str> = [
+        crate::storage::wal::WAL_FILE_NAME,
+        "rustsql.auth",
+        crate::runtime_config::AUTO_CNF_FILE,
+        crate::storage::wal::WAL_ARCHIVE_CONFIG_FILE,
+        replwal::REPLICATION_WAL_DIR,
+        standby::STANDBY_MARKER_FILE,
+    ]
+    .into_iter()
+    .filter(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_dir() || m.len() > 0))
+    .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "'{}' has no database: {} is missing or empty, but {} remain. Restore the directory from a backup. To start an empty database instead, use an empty directory",
+            dir.display(),
+            crate::storage::pager::DB_FILE_NAME,
+            left.join(", "),
+        ),
+    )))
+}
+
 /// Persistent table and catalog storage engine backed by checksummed 8 KiB B+ tree pages,
 /// a binary Redo WAL with `0.25 ms` adaptive bounded group commit, and private `TxOverlay` buffers.
 #[derive(Debug)]
@@ -692,6 +724,9 @@ impl PersistentStore {
                 "wal_archive_dir must not overlap data_dir",
             )));
         }
+
+        // Before anything creates a file in the directory.
+        check_database_file_present(dir)?;
 
         // Acquire the exclusive directory lock (`rustsql.lock`) BEFORE reading or updating
         // `rustsql.archive.json` so concurrent opens cannot race on archive binding state.
