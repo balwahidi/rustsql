@@ -25824,7 +25824,7 @@ fn execute_select_inner(
         });
     }
 
-    // An index that returns rows in the wanted order is read only as far as the result needs.
+    // ORDER BY, MIN, MAX and DISTINCT that an index answers read only what the result needs.
     let select = ordered::Select {
         stmt,
         plan: &plan,

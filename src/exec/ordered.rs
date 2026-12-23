@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::storage::btree::ScanBounds;
+use crate::storage::format::decode_index_col;
 use crate::storage::ordered::{IndexBatch, IndexRead, read_index_in_memory};
 
 /// A key bound and whether the key itself belongs to the range.
@@ -519,6 +520,16 @@ struct Key {
     own: usize,
 }
 
+impl Key {
+    /// How many leading columns of its own have one value in every row.
+    fn fixed_prefix(&self, fixed: &BTreeSet<usize>) -> usize {
+        self.cols[..self.own]
+            .iter()
+            .take_while(|c| fixed.contains(c))
+            .count()
+    }
+}
+
 /// The keys of `bt` that hold rows in a useful order.
 fn keys_of(bt: &BoundTable) -> Vec<Key> {
     let pk_cols = bt.schema.pk_cols();
@@ -690,14 +701,85 @@ pub(super) struct OrderedPlan {
     lookups: bool,
     /// The planner reads the same key.
     by_planner: bool,
+    key: Key,
+    /// Leading key columns that tell values apart, for `DISTINCT`; 0 reads every entry.
+    prefix: usize,
 }
 
-/// The index, if any, that returns rows in the `order` of `(column, descending)` pairs and keeps
-/// whatever the planner uses to narrow the read.
+impl OrderedPlan {
+    fn cursor(&self, q: &Select<'_>, skip: u64) -> CursorSpec {
+        let bt = q.table();
+        CursorSpec {
+            table: bt.table_name.clone(),
+            index: self.index,
+            lower: self.lower.clone(),
+            upper: self.upper.clone(),
+            reverse: self.reverse,
+            covering: self.covering,
+            needed_mask: needed_cols_to_mask(&q.plan.needed[0], bt.schema.columns.len()),
+            distinct_cols: (self.prefix > 0).then_some(self.prefix),
+            skip,
+        }
+    }
+
+    /// The column after the fixed ones.
+    fn next_column(&self, schema: &TableSchema) -> Option<usize> {
+        // A single-column primary key is stored untagged and holds no NULL.
+        if self.index.is_none() && schema.pk_cols().len() == 1 {
+            return None;
+        }
+        self.key.cols.get(self.fixed).copied()
+    }
+
+    /// Leaves out the NULLs that sort first in the column after the fixed ones: `MIN` and `MAX`
+    /// ignore them.
+    fn skip_nulls(&mut self, schema: &TableSchema) {
+        if !self.range
+            && let Some(col) = self.next_column(schema)
+            && !schema.columns[col].not_null
+        {
+            let mut start = self.lower.take().map_or_else(Vec::new, |(k, _)| k);
+            start.push(INDEX_NON_NULL_PREFIX);
+            self.lower = Some((start, true));
+        }
+    }
+
+    /// Reads forward from the first row whose next column is `value`.
+    fn restart_at(&mut self, schema: &TableSchema, value: &Value) -> bool {
+        let Some(col) = self.next_column(schema) else {
+            return false;
+        };
+        let mut key = match (self.fixed, &self.lower) {
+            (0, _) => Vec::new(),
+            // With fixed columns, every key of the range starts with their values.
+            (_, Some((lower, _))) => {
+                let mut pos = 0;
+                for &fixed in &self.key.cols[..self.fixed] {
+                    if decode_index_col(lower, &mut pos, &schema.columns[fixed]).is_err() {
+                        return false;
+                    }
+                }
+                lower[..pos].to_vec()
+            }
+            (_, None) => return false,
+        };
+        if encode_index_col(&mut key, &schema.columns[col], value).is_err() {
+            return false;
+        }
+        self.upper = next_prefix_key(&key).map(|k| (k, false));
+        self.lower = Some((key, true));
+        self.reverse = false;
+        true
+    }
+}
+
+/// The key, if any, that `direction` accepts (`Some(true)`: read it backwards) and that keeps
+/// whatever the planner uses to narrow the read. `direction` also sees the columns that have one
+/// value in every row.
 fn choose_key(
     q: &Select<'_>,
     conditions: &Conditions,
-    order: &[(usize, bool)],
+    direction: impl Fn(&Key, &BTreeSet<usize>) -> Option<bool>,
 ) -> Option<OrderedPlan> {
     let bt = q.table();
     let schema = &bt.schema;
@@ -711,13 +793,10 @@ fn choose_key(
     let needed = &q.plan.needed[0];
     let mut best: Option<OrderedPlan> = None;
     for key in keys_of(bt) {
-        let Some(reverse) = key_order(schema, &key, &fixed_cols, order) else {
+        let Some(reverse) = direction(&key, &fixed_cols) else {
             continue;
         };
-        let fixed = key.cols[..key.own]
-            .iter()
-            .take_while(|c| fixed_cols.contains(c))
-            .count();
+        let fixed = key.fixed_prefix(&fixed_cols);
         let range = key.cols[..key.own].get(fixed).and_then(|col| {
             conditions
                 .columns
@@ -751,6 +830,8 @@ fn choose_key(
                 .is_some_and(|cols| cols.iter().all(|c| bounded.contains(c))),
             lookups,
             by_planner: planner_key == Some(key.index),
+            key,
+            prefix: 0,
         };
         let rank = |p: &OrderedPlan| (p.fixed, p.range, p.by_planner, !p.lookups);
         if best.as_ref().is_none_or(|b| rank(&candidate) > rank(b)) {
@@ -758,6 +839,18 @@ fn choose_key(
         }
     }
     best
+}
+
+/// The columns and directions of `ORDER BY`, when all of it is plain columns.
+fn order_columns(q: &Select<'_>) -> Option<Vec<(usize, bool)>> {
+    q.stmt
+        .order_by
+        .iter()
+        .map(|item| {
+            let col = resolve_order_by_base_col(item, &q.plan.scope, q.aliases)?;
+            Some((col, item.direction == SortDirection::Desc))
+        })
+        .collect()
 }
 
 /// How to answer the `ORDER BY` of `q` from an index instead of sorting.
@@ -769,86 +862,285 @@ pub(super) fn plan_order(q: &Select<'_>) -> Result<Option<OrderedPlan>, SqlError
     {
         return Ok(None);
     }
-    let mut order = Vec::with_capacity(q.stmt.order_by.len());
-    for item in &q.stmt.order_by {
-        let Some(col) = resolve_order_by_base_col(item, &q.plan.scope, q.aliases) else {
-            return Ok(None);
-        };
-        order.push((col, item.direction == SortDirection::Desc));
-    }
-    let conditions = Conditions::of(q)?;
-    Ok(choose_key(q, &conditions, &order)
-        // Without a LIMIT every row in the range is read: looking each one up is only worth it
-        // when the planner would do the same.
-        .filter(|p| q.stmt.limit.is_some() || !p.lookups || p.by_planner))
-}
-
-/// Runs a `SELECT ... ORDER BY` from an index, reading no more than the result needs. `None`:
-/// the statement has to be answered the usual way.
-pub(super) fn try_select(
-    store: &mut QueryStore<'_>,
-    q: &Select<'_>,
-    telemetry: Option<&mut QueryExecTelemetry>,
-    started: Option<Instant>,
-) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
-    let Some(ordered) = plan_order(q)? else {
+    let Some(order) = order_columns(q) else {
         return Ok(None);
     };
-    let bt = q.table();
-    let limit = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()?;
-    let offset = limit.map_or(0, |l| l.offset as u64);
-    let count = limit.map(|l| l.count as u64);
-    if count == Some(0) {
-        return Ok(Some(Vec::new()));
+    let conditions = Conditions::of(q)?;
+    let schema = &q.table().schema;
+    Ok(choose_key(q, &conditions, |key, fixed| {
+        key_order(schema, key, fixed, &order)
+    })
+    // Without a LIMIT every row in the range is read: looking each one up is only worth it
+    // when the planner would do the same.
+    .filter(|p| q.stmt.limit.is_some() || !p.lookups || p.by_planner))
+}
+
+/// Whether equal values of the column can differ, so that it matters which row supplies one.
+fn text_that_folds(col: &ColumnDef) -> bool {
+    col.col_type.is_text_like() && !col.collation.is_binary()
+}
+
+/// Rows that share a value are read in RowID order, not in the order a scan of this table finds
+/// them: with [`text_that_folds`] the value shown could be another row's spelling.
+fn ties_out_of_scan_order(bt: &BoundTable) -> bool {
+    bt.layout_mode == TableLayoutMode::RowId && bt.schema.has_pk()
+}
+
+/// The column of this table that `expr` names.
+fn plain_column(q: &Select<'_>, expr: &Expr<'_>) -> Option<usize> {
+    let ExprKind::Column {
+        schema,
+        table,
+        column,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    match q
+        .plan
+        .scope
+        .resolve_column(schema.as_deref(), table.as_ref(), column, "field list")
+    {
+        Ok((0, col, _)) => Some(col),
+        _ => None,
     }
+}
+
+/// Collects the `MIN`s and `MAX`es of single columns in `expr` as `(column, is MAX)`. False when
+/// `expr` reads rows in any other way.
+fn collect_extremes(q: &Select<'_>, expr: &Expr<'_>, out: &mut Vec<(usize, bool)>) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate {
+            func: func @ (AggFunc::Min | AggFunc::Max),
+            args,
+            ..
+        } => {
+            let [arg] = args.as_slice() else {
+                return false;
+            };
+            let Some(col) = plain_column(q, arg) else {
+                return false;
+            };
+            // MySQL compares ENUM and SET values as strings here, not in index order.
+            if matches!(
+                q.table().schema.columns[col].col_type,
+                ColumnType::Enum | ColumnType::Set
+            ) {
+                return false;
+            }
+            out.push((col, *func == AggFunc::Max));
+            true
+        }
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. } => collect_extremes(q, e, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_extremes(q, left, out) && collect_extremes(q, right, out)
+        }
+        ExprKind::FuncCall { args, .. } => args.iter().all(|a| collect_extremes(q, a, out)),
+        _ => !expr_has_any_column(expr) && !expr_has_aggregate(expr) && !expr_has_window(expr),
+    }
+}
+
+/// A select list that an index answers without reading every row.
+enum Summary {
+    /// Aggregates over `MIN` and `MAX` of single columns: `(column, is MAX)` and how to find it.
+    Extremes(Vec<((usize, bool), OrderedPlan)>),
+    /// `COUNT(DISTINCT ...)` items: the counted columns of each and the index that holds them.
+    Counts(Vec<(Vec<usize>, OrderedPlan)>),
+    /// `DISTINCT` over plain columns: how many leading key columns tell the values apart.
+    Values(usize, OrderedPlan),
+}
+
+/// The index that holds the values of `cols` next to each other, after the columns that `WHERE`
+/// fixes, and in the `order` wanted. Also returns how many key columns that is.
+fn distinct_key(
+    q: &Select<'_>,
+    conditions: &Conditions,
+    cols: &[usize],
+    order: &[(usize, bool)],
+) -> Option<(usize, OrderedPlan)> {
+    let bt = q.table();
+    let schema = &bt.schema;
+    let fixed_cols = conditions.fixed();
+    let wanted: BTreeSet<usize> = cols
+        .iter()
+        .copied()
+        .filter(|c| !fixed_cols.contains(c))
+        .collect();
+    let folds = cols.iter().any(|&c| text_that_folds(&schema.columns[c]));
+    if wanted.is_empty() || (folds && ties_out_of_scan_order(bt)) {
+        return None;
+    }
+    let plan = choose_key(q, conditions, |key, fixed_cols| {
+        // A single-column primary key has no values to skip.
+        if key.index.is_none() && schema.pk_cols().len() == 1 {
+            return None;
+        }
+        let from = key.fixed_prefix(fixed_cols);
+        let part = key.cols[..key.own].get(from..from + wanted.len())?;
+        if !part.iter().all(|c| wanted.contains(c)) {
+            return None;
+        }
+        if order
+            .iter()
+            .any(|(c, _)| !wanted.contains(c) && !fixed_cols.contains(c))
+        {
+            return None;
+        }
+        let reverse = key_order(schema, key, fixed_cols, order)?;
+        // Backwards, the first entry of a value is its last row.
+        (!(reverse && folds)).then_some(reverse)
+    })
+    // Rows that the bounds let through and `WHERE` rejects would leave holes.
+    .filter(|p| p.exact)?;
+    Some((plan.fixed + wanted.len(), plan))
+}
+
+/// How to answer an aggregate or `DISTINCT` query from an index.
+fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
+    let stmt = q.stmt;
+    if !q.may_stop_early() {
+        return Ok(None);
+    }
+    if stmt.distinct && !q.plan.has_group_or_agg {
+        let cols: Option<Vec<usize>> = q
+            .expanded
+            .iter()
+            .map(|item| match item.kind {
+                ExpandedSelectKind::ColumnGlobal(col) => Some(col),
+                ExpandedSelectKind::Expr(e) => plain_column(q, e),
+                ExpandedSelectKind::Coalesced(_) => None,
+            })
+            .collect();
+        let (Some(cols), Some(order)) = (cols, order_columns(q)) else {
+            return Ok(None);
+        };
+        let conditions = Conditions::of(q)?;
+        return Ok(distinct_key(q, &conditions, &cols, &order)
+            .map(|(prefix, plan)| Summary::Values(prefix, plan)));
+    }
+    if !q.plan.has_group_or_agg || !stmt.order_by.is_empty() {
+        return Ok(None);
+    }
+
+    let counted: Option<Vec<Vec<usize>>> = q
+        .expanded
+        .iter()
+        .map(|item| match item.kind {
+            ExpandedSelectKind::Expr(Expr {
+                kind:
+                    ExprKind::Aggregate {
+                        func: AggFunc::Count,
+                        distinct: true,
+                        args,
+                    },
+                ..
+            }) => args.iter().map(|a| plain_column(q, a)).collect(),
+            _ => None,
+        })
+        .collect();
+    if let Some(counted) = counted {
+        let conditions = Conditions::of(q)?;
+        let fixed = conditions.fixed();
+        let counts = counted
+            .into_iter()
+            .map(|cols| {
+                // A counted column with one value is left to the usual path.
+                if cols.iter().any(|c| fixed.contains(c)) {
+                    return None;
+                }
+                let (prefix, mut plan) = distinct_key(q, &conditions, &cols, &[])?;
+                // Only the keys are looked at.
+                plan.covering = true;
+                plan.lookups = false;
+                plan.prefix = prefix;
+                Some((cols, plan))
+            })
+            .collect::<Option<Vec<_>>>();
+        return Ok(counts.map(Summary::Counts));
+    }
+
+    let mut extremes = Vec::new();
+    let only_extremes = q.expanded.iter().all(|item| match item.kind {
+        ExpandedSelectKind::Expr(e) => collect_extremes(q, e, &mut extremes),
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
+    });
+    if !only_extremes || extremes.is_empty() {
+        return Ok(None);
+    }
+    let bt = q.table();
+    let schema = &bt.schema;
+    // With folded text the group has to hold the very row a scan would have kept, which two
+    // columns' rows together need not.
+    if extremes
+        .iter()
+        .any(|&(c, _)| text_that_folds(&schema.columns[c]))
+        && (ties_out_of_scan_order(bt) || extremes.iter().any(|&(c, _)| c != extremes[0].0))
+    {
+        return Ok(None);
+    }
+    let conditions = Conditions::of(q)?;
+    let fixed = conditions.fixed();
+    let plans = extremes
+        .into_iter()
+        .map(|(col, max)| {
+            if fixed.contains(&col) {
+                return None;
+            }
+            let mut plan = choose_key(q, &conditions, |key, fixed| {
+                key_order(schema, key, fixed, &[(col, max)])
+            })?;
+            plan.skip_nulls(schema);
+            Some(((col, max), plan))
+        })
+        .collect::<Option<Vec<_>>>();
+    Ok(plans.map(Summary::Extremes))
+}
+
+/// Reads rows in the order of `plan` and passes those that meet `WHERE` to `emit`, after the
+/// first `offset` of them and at most `count`. Returns how many rows were looked at; `None`:
+/// the statement has to be answered the usual way.
+fn read_matching(
+    store: &mut QueryStore<'_>,
+    q: &Select<'_>,
+    plan: &OrderedPlan,
+    offset: u64,
+    count: Option<u64>,
+    emit: &mut dyn FnMut(&[Value]) -> Result<(), SqlError>,
+) -> Result<Option<u64>, SqlError> {
+    let bt = q.table();
     // Looking up a large part of the table row by row is slower than reading all of it.
-    let unnarrowed_lookups = ordered.lookups && !ordered.by_planner;
+    let unnarrowed_lookups = plan.lookups && !plan.by_planner;
     if unnarrowed_lookups && let Some(count) = count {
-        let fetched = count.saturating_add(if ordered.exact { 0 } else { offset });
+        let fetched = count.saturating_add(if plan.exact { 0 } else { offset });
         if fetched > LOOKUP_FLOOR && fetched > store.primary_entries(&bt.table_name)? / 4 {
             return Ok(None);
         }
     }
 
     // The store can skip rows unseen only when every entry of the range is a result row.
-    let (skipped_by_store, mut to_skip) = if ordered.exact {
-        (offset, 0)
-    } else {
-        (0, offset)
-    };
-    let Some(mut cursor) = IndexCursor::open(
-        store,
-        CursorSpec {
-            table: bt.table_name.clone(),
-            index: ordered.index,
-            lower: ordered.lower,
-            upper: ordered.upper,
-            reverse: ordered.reverse,
-            covering: ordered.covering,
-            needed_mask: needed_cols_to_mask(&q.plan.needed[0], bt.schema.columns.len()),
-            distinct_cols: None,
-            skip: skipped_by_store,
-        },
-    )?
-    else {
+    let (skipped_by_store, mut to_skip) = if plan.exact { (offset, 0) } else { (0, offset) };
+    let Some(mut cursor) = IndexCursor::open(store, plan.cursor(q, skipped_by_store))? else {
         return Ok(None);
     };
-    let mut out = Vec::new();
+    let mut wanted = count;
     let mut examined = 0u64;
     let mut budget = None;
     let mut chunk = count.map_or(MAX_CHUNK, |c| c.saturating_add(to_skip).clamp(1, MAX_CHUNK));
-    'read: loop {
+    while wanted != Some(0) {
         q.ctx.check_cancelled()?;
         let rows = cursor.next_rows(store, Some(chunk))?;
         let last = (rows.len() as u64) < chunk;
         for row in rows {
             examined += 1;
-            let src = EvalSource::Row(&row);
             if let Some(w) = &q.stmt.where_clause
                 && !eval_bool_with_upsert(
                     w,
                     Some(&q.plan.scope),
-                    src,
+                    EvalSource::Row(&row),
                     None,
                     q.ctx,
                     q.params,
@@ -859,7 +1151,7 @@ pub(super) fn try_select(
                 .is_true()
             {
                 // The store skipped by key alone, so the offset would be wrong.
-                if ordered.exact {
+                if plan.exact {
                     return Ok(None);
                 }
                 continue;
@@ -868,16 +1160,12 @@ pub(super) fn try_select(
                 to_skip -= 1;
                 continue;
             }
-            out.push(eval_expanded_row(
-                q.expanded,
-                &q.plan.scope,
-                src,
-                q.ctx,
-                q.params,
-                None,
-            )?);
-            if count == Some(out.len() as u64) {
-                break 'read;
+            emit(&row)?;
+            if let Some(wanted) = wanted.as_mut() {
+                *wanted -= 1;
+                if *wanted == 0 {
+                    break;
+                }
             }
         }
         if last {
@@ -885,7 +1173,7 @@ pub(super) fn try_select(
         }
         // A condition that few rows meet: reading the table once is cheaper than looking up
         // most of it through the index.
-        if unnarrowed_lookups && !ordered.exact && examined > LOOKUP_FLOOR {
+        if unnarrowed_lookups && !plan.exact && examined > LOOKUP_FLOOR {
             let budget = match budget {
                 Some(budget) => budget,
                 None => {
@@ -898,6 +1186,154 @@ pub(super) fn try_select(
         }
         chunk = chunk.saturating_mul(2).min(MAX_CHUNK);
     }
+    Ok(Some(examined))
+}
+
+/// Result rows and how many index entries were read for them.
+type RowsRead = (Vec<Vec<Value>>, u64);
+
+/// The rows of an aggregate or `DISTINCT` query before `LIMIT`.
+fn summarize(
+    store: &mut QueryStore<'_>,
+    q: &Select<'_>,
+    summary: Summary,
+) -> Result<Option<RowsRead>, SqlError> {
+    let bt = q.table();
+    let mut read = 0u64;
+    let project = |src| eval_expanded_row(q.expanded, &q.plan.scope, src, q.ctx, q.params, None);
+    let rows = match summary {
+        Summary::Extremes(extremes) => {
+            // The rows that hold the extreme values are all the aggregates need to see.
+            let mut group: Vec<Vec<Value>> = Vec::with_capacity(extremes.len());
+            for ((col, max), mut plan) in extremes {
+                let mut found = None;
+                let Some(examined) = read_matching(store, q, &plan, 0, Some(1), &mut |row| {
+                    found = Some(row.to_vec());
+                    Ok(())
+                })?
+                else {
+                    return Ok(None);
+                };
+                read += examined;
+                // Of the rows with the greatest value, a scan keeps the first.
+                if max
+                    && text_that_folds(&bt.schema.columns[col])
+                    && let Some(last) = found.take()
+                {
+                    if !plan.restart_at(&bt.schema, &last[col]) {
+                        return Ok(None);
+                    }
+                    let Some(examined) = read_matching(store, q, &plan, 0, Some(1), &mut |row| {
+                        found = Some(row.to_vec());
+                        Ok(())
+                    })?
+                    else {
+                        return Ok(None);
+                    };
+                    read += examined;
+                }
+                group.extend(found);
+            }
+            vec![project(EvalSource::Group(&group))?]
+        }
+        Summary::Counts(counts) => {
+            let mut row = Vec::with_capacity(counts.len());
+            for (cols, plan) in counts {
+                let Some(mut cursor) = IndexCursor::open(store, plan.cursor(q, 0))? else {
+                    return Ok(None);
+                };
+                q.ctx.check_cancelled()?;
+                let rows = cursor.next_rows(store, None)?;
+                read += rows.len() as u64;
+                let values = rows
+                    .iter()
+                    .filter(|r| cols.iter().all(|&c| !matches!(r[c], Value::Null)));
+                row.push(Value::BigInt(values.count() as i64));
+            }
+            vec![row]
+        }
+        Summary::Values(prefix, mut plan) => {
+            let limit = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()?;
+            let wanted = limit.map(|l| (l.offset as u64).saturating_add(l.count as u64));
+            // Each value looked up is a random read: with very many, a scan is cheaper.
+            let most = if plan.lookups {
+                Some((store.primary_entries(&bt.table_name)? / 8).max(LOOKUP_FLOOR))
+            } else {
+                None
+            };
+            let ask = match (wanted, most) {
+                (Some(w), Some(m)) => Some(w.min(m + 1)),
+                (Some(w), None) => Some(w),
+                (None, m) => m.map(|m| m + 1),
+            };
+            if ask == Some(0) {
+                return Ok(Some((Vec::new(), 0)));
+            }
+            plan.prefix = prefix;
+            let Some(mut cursor) = IndexCursor::open(store, plan.cursor(q, 0))? else {
+                return Ok(None);
+            };
+            let rows = cursor.next_rows(store, ask)?;
+            read = rows.len() as u64;
+            if most.is_some_and(|m| read > m) {
+                return Ok(None);
+            }
+            rows.iter()
+                .map(|r| project(EvalSource::Row(r)))
+                .collect::<Result<_, _>>()?
+        }
+    };
+    Ok(Some((rows, read)))
+}
+
+/// Runs a `SELECT` from an index, reading no more than the result needs. `None`: the statement
+/// has to be answered the usual way.
+pub(super) fn try_select(
+    store: &mut QueryStore<'_>,
+    q: &Select<'_>,
+    telemetry: Option<&mut QueryExecTelemetry>,
+    started: Option<Instant>,
+) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
+    let limit = q.stmt.limit.map(|l| l.resolve(q.params)).transpose()?;
+    let offset = limit.map_or(0, |l| l.offset);
+    let count = limit.map(|l| l.count);
+    let (out, examined) = if let Some(plan) = plan_order(q)? {
+        let mut out = Vec::new();
+        let examined = if count == Some(0) {
+            0
+        } else {
+            let count = count.map(|c| c as u64);
+            let Some(examined) =
+                read_matching(store, q, &plan, offset as u64, count, &mut |row| {
+                    out.push(eval_expanded_row(
+                        q.expanded,
+                        &q.plan.scope,
+                        EvalSource::Row(row),
+                        q.ctx,
+                        q.params,
+                        None,
+                    )?);
+                    Ok(())
+                })?
+            else {
+                return Ok(None);
+            };
+            examined
+        };
+        (out, examined)
+    } else if let Some(summary) = plan_summary(q)? {
+        let Some((rows, examined)) = summarize(store, q, summary)? else {
+            return Ok(None);
+        };
+        let rows = rows
+            .into_iter()
+            .skip(offset)
+            .take(count.unwrap_or(usize::MAX))
+            .collect();
+        (rows, examined)
+    } else {
+        return Ok(None);
+    };
     if let Some(telemetry) = telemetry {
         let elapsed = started.map_or(Duration::ZERO, |s| s.elapsed());
         telemetry.base_scan = OpTiming::from_elapsed(elapsed, examined, 1);
