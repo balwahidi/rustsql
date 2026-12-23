@@ -738,6 +738,8 @@ pub struct CreateTableStmt<'a> {
     pub check_constraints: Vec<CheckConstraintAst<'a>>,
     pub auto_increment_start: Option<u64>,
     pub default_collation: Option<Collation>,
+    /// `CREATE TABLE t LIKE other`: everything else is empty.
+    pub like: Option<QualifiedTable<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -748,6 +750,24 @@ pub struct AlterTableStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlterTableAction<'a> {
+    /// The `FIRST`/`AFTER column` of an added or changed column.
+    MoveColumn {
+        name: Ident<'a>,
+        after: Option<Ident<'a>>,
+    },
+    AlterColumnDefault {
+        name: Ident<'a>,
+        /// `None` for `DROP DEFAULT`.
+        default: Option<Expr<'a>>,
+    },
+    AddPrimaryKey {
+        columns: Vec<Ident<'a>>,
+        span: Span,
+    },
+    RenameIndex {
+        old: Ident<'a>,
+        new: Ident<'a>,
+    },
     AddColumn(ColumnDefAst<'a>),
     DropColumn(Ident<'a>),
     ModifyColumn(ColumnDefAst<'a>),
@@ -1476,6 +1496,7 @@ impl CreateTableStmt<'_> {
                 .into_iter()
                 .map(ColumnDefAst::into_owned)
                 .collect(),
+            like: self.like.map(QualifiedTable::into_owned),
             table_pk: self.table_pk.into_iter().map(Ident::into_owned).collect(),
             table_indexes: self
                 .table_indexes
@@ -1501,6 +1522,22 @@ impl CreateTableStmt<'_> {
 impl AlterTableAction<'_> {
     pub fn into_owned(self) -> AlterTableAction<'static> {
         match self {
+            Self::MoveColumn { name, after } => AlterTableAction::MoveColumn {
+                name: name.into_owned(),
+                after: after.map(Ident::into_owned),
+            },
+            Self::AlterColumnDefault { name, default } => AlterTableAction::AlterColumnDefault {
+                name: name.into_owned(),
+                default: default.map(Expr::into_owned),
+            },
+            Self::AddPrimaryKey { columns, span } => AlterTableAction::AddPrimaryKey {
+                columns: columns.into_iter().map(Ident::into_owned).collect(),
+                span,
+            },
+            Self::RenameIndex { old, new } => AlterTableAction::RenameIndex {
+                old: old.into_owned(),
+                new: new.into_owned(),
+            },
             Self::AddColumn(c) => AlterTableAction::AddColumn(c.into_owned()),
             Self::DropColumn(i) => AlterTableAction::DropColumn(i.into_owned()),
             Self::ModifyColumn(c) => AlterTableAction::ModifyColumn(c.into_owned()),

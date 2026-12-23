@@ -21,6 +21,7 @@ use crate::error::SqlError;
 use crate::exec::EvalCtx;
 use crate::lexer::split_statements;
 use crate::parser::parse_statement;
+use crate::session::{Reshape, reshape};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
@@ -1811,6 +1812,58 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
+            AlterTableAction::MoveColumn { .. }
+            | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::RenameIndex { .. } => {
+                let operation = match action {
+                    AlterTableAction::MoveColumn { name, .. } => {
+                        format!("MOVE COLUMN {}", name.name)
+                    }
+                    AlterTableAction::AlterColumnDefault { name, .. } => {
+                        format!("ALTER COLUMN DEFAULT {}", name.name)
+                    }
+                    AlterTableAction::RenameIndex { old, .. } => {
+                        format!("RENAME INDEX {}", old.name)
+                    }
+                    _ => "ADD PRIMARY KEY".to_owned(),
+                };
+                let mut requires_table_rewrite = false;
+                if precheck_errors.is_empty() {
+                    match reshape(&sim_schema, action, || Ok(sim_rows.clone()), eval_ctx) {
+                        Ok(Reshape::Nothing) => {}
+                        Ok(Reshape::Schema(schema)) => sim_schema = schema,
+                        Ok(Reshape::Rows(schema, rows)) => {
+                            sim_schema = schema;
+                            sim_rows = rows;
+                            requires_table_rewrite = row_count > 0;
+                        }
+                        Err(error) => precheck_errors.push(error.message.clone()),
+                    }
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                }
+                let est_bytes: u64 = sim_rows.iter().map(|r| encode_row(r).len() as u64).sum();
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite,
+                    affected_rows: if requires_table_rewrite { row_count } else { 0 },
+                    estimated_rewrite_bytes: if requires_table_rewrite { est_bytes } else { 0 },
+                    lock_risk: if requires_table_rewrite {
+                        LockRisk::ExclusiveTableRewrite
+                    } else {
+                        LockRisk::MetadataOnly
+                    },
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
             AlterTableAction::AddColumn(col_ast) => {
                 let col_name = col_ast.name.name.as_ref();
                 let operation = format!("ADD COLUMN {col_name}");

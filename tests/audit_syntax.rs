@@ -863,3 +863,156 @@ fn order_by_position() {
         assert_eq!(errno(s, "SELECT c FROM t ORDER BY 2"), 1054);
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Table definitions
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn serial_columns() {
+    everywhere("serial", |s| {
+        exec_all(
+            s,
+            &[
+                "CREATE TABLE p (id SERIAL, n INT)",
+                "INSERT INTO p (n) VALUES (1), (2)",
+            ],
+        );
+        check(s, &[("SELECT id, n FROM p ORDER BY id", "1|1;2|2")]);
+        assert_eq!(errno(s, "INSERT INTO p VALUES (1, 3)"), 1062);
+    });
+}
+
+fn shaped(s: &mut Session) {
+    exec_all(
+        s,
+        &[
+            "CREATE TABLE parent (id INT PRIMARY KEY)",
+            "INSERT INTO parent VALUES (1), (2)",
+            "CREATE TABLE t (id INT NOT NULL, a INT DEFAULT 1, b VARCHAR(5), p INT, \
+             UNIQUE KEY ub (b), KEY ka (a), CONSTRAINT c1 CHECK (a < 100), \
+             FOREIGN KEY (p) REFERENCES parent (id))",
+            "INSERT INTO t VALUES (1,2,'x',1), (2,3,'y',2), (3,3,'z',1)",
+        ],
+    );
+}
+
+fn moved_columns_hold(s: &mut Session) {
+    check(
+        s,
+        &[
+            (
+                "SELECT * FROM t ORDER BY id",
+                "NULL|1|2|NULL|x|7|1;NULL|2|3|NULL|y|7|2;NULL|3|3|NULL|z|7|1",
+            ),
+            ("SELECT id FROM t WHERE b = 'y'", "2"),
+            ("SELECT id FROM t WHERE a = 3 ORDER BY id", "2;3"),
+            ("SELECT id FROM t WHERE p = 1 ORDER BY id", "1;3"),
+        ],
+    );
+    assert_eq!(errno(s, "INSERT INTO t (id, b) VALUES (4, 'x')"), 1062);
+    assert_eq!(errno(s, "INSERT INTO t (id, p) VALUES (4, 9)"), 1452);
+    assert_eq!(errno(s, "INSERT INTO t (id, a) VALUES (4, 200)"), 3819);
+}
+
+fn move_them(s: &mut Session) {
+    exec_all(
+        s,
+        &[
+            "ALTER TABLE t ADD COLUMN m INT AFTER id",
+            "ALTER TABLE t ADD COLUMN f INT FIRST",
+            "ALTER TABLE t MODIFY COLUMN m BIGINT AFTER a, ADD COLUMN q INT DEFAULT 7 AFTER b",
+        ],
+    );
+}
+
+#[test]
+fn columns_first_and_after() {
+    everywhere("after", |s| {
+        shaped(s);
+        move_them(s);
+        moved_columns_hold(s);
+        assert_eq!(errno(s, "ALTER TABLE t ADD COLUMN z INT AFTER nope"), 1054);
+        // A failed statement leaves nothing behind.
+        moved_columns_hold(s);
+        exec_ok(s, "ALTER TABLE t CHANGE COLUMN q qq INT FIRST");
+        check(
+            s,
+            &[("SELECT * FROM t WHERE id = 1", "7|NULL|1|2|NULL|x|1")],
+        );
+    });
+}
+
+#[test]
+fn reshaped_tables_after_a_restart() {
+    let dir = temp_dir("reshape_restart");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        shaped(&mut s);
+        move_them(&mut s);
+        exec_all(
+            &mut s,
+            &[
+                "ALTER TABLE t ALTER COLUMN a SET DEFAULT 9",
+                "ALTER TABLE t RENAME INDEX ka TO kb",
+                "ALTER TABLE t ADD PRIMARY KEY (id)",
+            ],
+        );
+    }
+    let mut s = Session::open(&dir).unwrap();
+    moved_columns_hold(&mut s);
+    assert_eq!(errno(&mut s, "INSERT INTO t (id) VALUES (1)"), 1062);
+    exec_ok(&mut s, "INSERT INTO t (id) VALUES (5)");
+    check(&mut s, &[("SELECT a, q FROM t WHERE id = 5", "9|7")]);
+    let created = text(&mut s, "SHOW CREATE TABLE t");
+    for part in ["PRIMARY KEY (`id`)", "KEY `kb` (`a`)", "`a` int DEFAULT 9"] {
+        assert!(created.contains(part), "{part} missing in {created}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn column_defaults_primary_keys_and_index_names() {
+    everywhere("keys", |s| {
+        shaped(s);
+        exec_ok(s, "ALTER TABLE t ALTER a SET DEFAULT 9");
+        exec_ok(s, "INSERT INTO t (id) VALUES (4)");
+        check(s, &[("SELECT a FROM t WHERE id = 4", "9")]);
+        assert_eq!(errno(s, "ALTER TABLE t ALTER nope SET DEFAULT 1"), 1054);
+        assert_eq!(errno(s, "ALTER TABLE t ADD PRIMARY KEY (a)"), 1062);
+        assert_eq!(errno(s, "ALTER TABLE t ADD PRIMARY KEY (b)"), 1138);
+        assert_eq!(errno(s, "ALTER TABLE t ADD PRIMARY KEY (nope)"), 1072);
+        exec_ok(s, "ALTER TABLE t ADD CONSTRAINT PRIMARY KEY (id)");
+        assert_eq!(errno(s, "ALTER TABLE t ADD PRIMARY KEY (id)"), 1068);
+        exec_ok(s, "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id, a)");
+        check(s, &[("SELECT id FROM t ORDER BY id, a", "1;2;3;4")]);
+        assert_eq!(errno(s, "ALTER TABLE t RENAME INDEX nope TO kc"), 1176);
+        assert_eq!(errno(s, "ALTER TABLE t RENAME INDEX ka TO ub"), 1061);
+        exec_ok(s, "ALTER TABLE t RENAME KEY ka TO kb");
+        exec_ok(s, "ALTER TABLE t DROP INDEX kb");
+    });
+}
+
+#[test]
+fn create_table_like() {
+    everywhere("like", |s| {
+        shaped(s);
+        exec_all(
+            s,
+            &[
+                "CREATE TABLE l LIKE t",
+                "CREATE TABLE l2 (LIKE t)",
+                "CREATE TABLE IF NOT EXISTS l LIKE t",
+            ],
+        );
+        check(s, &[("SELECT COUNT(*) FROM l", "0")]);
+        // Keys, defaults and checks are copied; foreign keys are not.
+        exec_ok(s, "INSERT INTO l (id, b, p) VALUES (1, 'x', 99)");
+        check(s, &[("SELECT a FROM l", "1")]);
+        assert_eq!(errno(s, "INSERT INTO l (id, b) VALUES (2, 'x')"), 1062);
+        assert_eq!(errno(s, "INSERT INTO l (id, a) VALUES (2, 200)"), 3819);
+        assert!(text(s, "SHOW CREATE TABLE l").contains("`l_chk_1`"));
+        assert_eq!(errno(s, "CREATE TABLE l LIKE t"), 1050);
+        assert_eq!(errno(s, "CREATE TABLE l3 LIKE nope"), 1146);
+    });
+}

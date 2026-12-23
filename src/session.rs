@@ -31,7 +31,10 @@ use crate::catalog::{
 };
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
+mod alter_syntax;
+mod create_like;
 mod dml_syntax;
+pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, KeyRange,
@@ -3501,6 +3504,17 @@ impl Session {
                 let child_table = c.table.table_name();
                 if c.if_not_exists && self.table_or_view_exists_in_db(tdb, child_table) {
                     return Ok(());
+                }
+                if let Some(source) = &c.like {
+                    let sdb = check_target_db(source, db, user, host, false)?;
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(sdb),
+                        Some(source.table_name()),
+                        Privilege::SELECT,
+                        "SELECT",
+                    )?;
                 }
                 for fk in &c.foreign_keys {
                     self.check_fk_parent_privilege(
@@ -9135,7 +9149,18 @@ impl Session {
             .or(self.config.database.as_deref())
             .unwrap_or(DEFAULT_DATABASE);
         let db_coll = self.with_catalog(|cat| cat.database_collation(target_db_for_coll));
-        let (mut base_schema, all_fks) = {
+        let like = match &stmt.like {
+            Some(source) => {
+                let session_db = self.config.database.clone();
+                self.with_catalog(|cat| check_target_not_view(cat, source, session_db.as_deref()))?;
+                let (_, _, source) = self.lookup_table_schema(source, false)?;
+                Some(create_like::schema_like(&source, stmt.table.table_name()))
+            }
+            None => None,
+        };
+        let (mut base_schema, all_fks) = if let Some(schema) = like {
+            (schema, Vec::new())
+        } else {
             let deadline = self.compute_deadline();
             let ctx = EvalCtx {
                 config: &self.config,
@@ -9155,7 +9180,9 @@ impl Session {
             };
             validate_create_table_local(stmt, db_coll, ctx)?
         };
-        apply_table_collation_inheritance(&mut base_schema, stmt, db_coll)?;
+        if stmt.like.is_none() {
+            apply_table_collation_inheritance(&mut base_schema, stmt, db_coll)?;
+        }
 
         let initial_auto_inc = stmt.auto_increment_start.unwrap_or(1).max(1);
         let session_db = self.config.database.clone();
@@ -19459,8 +19486,17 @@ fn validate_create_table_local<'a>(
         pk_index = (pk_columns.len() == 1).then(|| pk_columns[0]);
     }
 
+    // The counter needs a key that starts with its column.
     if let Some(ai_idx) = auto_inc_index
         && pk_columns.first() != Some(&ai_idx)
+        && !inline_uniques.contains(&ai_idx)
+        && !stmt.table_indexes.iter().any(|index| {
+            index.columns.first().is_some_and(|first| {
+                first
+                    .name
+                    .eq_ignore_ascii_case(&stmt.columns[ai_idx].name.name)
+            })
+        })
     {
         return Err(SqlError::new(
             ErrorCategory::Constraint,
@@ -20947,6 +20983,39 @@ fn exec_alter_table_action_persistent(
             ..ctx
         };
         match action {
+            AlterTableAction::MoveColumn { .. }
+            | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::RenameIndex { .. } => {
+                let rows = || {
+                    Ok(store
+                        .scan_rows_in_tx(Some(&*overlay), &storage_key)
+                        .map_err(SqlError::from)?
+                        .into_iter()
+                        .map(|(_, r)| r)
+                        .collect())
+                };
+                // MySQL reports no affected rows for these.
+                match reshape(&schema, action, rows, ctx)? {
+                    Reshape::Nothing => {}
+                    Reshape::Schema(new_schema) => store
+                        .alter_table_replace_schema_in_tx(overlay, &storage_key, new_schema)
+                        .map_err(SqlError::from)?,
+                    Reshape::Rows(new_schema, new_rows) => {
+                        store
+                            .alter_table_rebuild_in_tx(
+                                overlay,
+                                &storage_key,
+                                new_schema,
+                                new_rows,
+                                existing_next_auto_inc,
+                                None,
+                            )
+                            .map_err(SqlError::from)?;
+                    }
+                }
+                Ok(0)
+            }
             AlterTableAction::AddColumn(col_ast) => {
                 let col_name = col_ast.name.name.as_ref();
                 if schema.find_column(col_name).is_some() {
@@ -21762,6 +21831,27 @@ fn exec_alter_table_action_in_memory(
             ..ctx
         };
         match action {
+            AlterTableAction::MoveColumn { .. }
+            | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::RenameIndex { .. } => {
+                let table = tables.get_mut(&storage_key).expect("table exists");
+                let rows = || Ok(table.rows.values().cloned().collect());
+                let (new_schema, new_rows) = match reshape(&schema, action, rows, ctx)? {
+                    Reshape::Nothing => (None, None),
+                    Reshape::Schema(new_schema) => (
+                        Some(new_schema),
+                        Some(table.rows.values().cloned().collect::<Vec<_>>()),
+                    ),
+                    Reshape::Rows(new_schema, new_rows) => (Some(new_schema), Some(new_rows)),
+                };
+                if let Some((new_schema, new_rows)) = new_schema.zip(new_rows) {
+                    table
+                        .rebuild_with_schema(new_schema, new_rows, existing_next_auto_inc)
+                        .map_err(SqlError::from)?;
+                }
+                Ok(0)
+            }
             AlterTableAction::AddColumn(col_ast) => {
                 let col_name = col_ast.name.name.as_ref();
                 if schema.find_column(col_name).is_some() {

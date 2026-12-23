@@ -23,6 +23,7 @@ use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
 use crate::types::ColumnType;
 
+mod ddl;
 mod operators;
 mod queries;
 
@@ -962,10 +963,28 @@ impl<'a> Parser<'a> {
     fn parse_alter_table_body(&mut self) -> Result<AlterTableStmt<'a>, SqlError> {
         self.expect_kw("TABLE")?;
         let table = self.parse_qualified_table()?;
-        let mut actions = vec![self.parse_alter_table_action()?];
-        while matches!(self.current.kind, TokenKind::Comma) {
+        let mut actions = Vec::new();
+        loop {
+            let action = self.parse_alter_table_action()?;
+            let column = match &action {
+                AlterTableAction::AddColumn(c)
+                | AlterTableAction::ModifyColumn(c)
+                | AlterTableAction::ChangeColumn { new_col: c, .. } => Some(c.name.clone()),
+                _ => None,
+            };
+            actions.push(action);
+            if let Some(name) = column {
+                if self.consume_kw("FIRST")? {
+                    actions.push(AlterTableAction::MoveColumn { name, after: None });
+                } else if self.consume_kw("AFTER")? {
+                    let after = Some(self.parse_ident()?);
+                    actions.push(AlterTableAction::MoveColumn { name, after });
+                }
+            }
+            if !matches!(self.current.kind, TokenKind::Comma) {
+                break;
+            }
             self.advance()?;
-            actions.push(self.parse_alter_table_action()?);
         }
         Ok(AlterTableStmt { table, actions })
     }
@@ -974,13 +993,18 @@ impl<'a> Parser<'a> {
         let action = if self.consume_kw("ADD")? {
             if self.is_kw("CONSTRAINT") {
                 let start_span = self.advance()?.span;
-                let cname = if self.is_kw("FOREIGN") || self.is_kw("CHECK") || self.is_kw("UNIQUE")
+                let cname = if self.is_kw("FOREIGN")
+                    || self.is_kw("CHECK")
+                    || self.is_kw("UNIQUE")
+                    || self.is_kw("PRIMARY")
                 {
                     None
                 } else {
                     Some(self.parse_ident()?)
                 };
-                if self.is_kw("FOREIGN") {
+                if self.is_kw("PRIMARY") {
+                    self.parse_add_primary_key()?
+                } else if self.is_kw("FOREIGN") {
                     let fk = self.parse_table_foreign_key_after_name(cname, start_span)?;
                     AlterTableAction::AddForeignKey(fk)
                 } else if self.is_kw("CHECK") {
@@ -999,6 +1023,8 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(self.unexpected_token("FOREIGN KEY, CHECK, or UNIQUE"));
                 }
+            } else if self.is_kw("PRIMARY") {
+                self.parse_add_primary_key()?
             } else if self.is_kw("FOREIGN") {
                 let start_span = self.current.span;
                 let fk = self.parse_table_foreign_key_after_name(None, start_span)?;
@@ -1061,8 +1087,15 @@ impl<'a> Parser<'a> {
                 let col = self.parse_ident()?;
                 AlterTableAction::DropColumn(col)
             }
+        } else if self.consume_kw("ALTER")? {
+            self.parse_alter_column_default()?
         } else if self.consume_kw("RENAME")? {
-            if self.consume_kw("COLUMN")? {
+            if self.consume_kw("INDEX")? || self.consume_kw("KEY")? {
+                let old = self.parse_ident()?;
+                self.expect_kw("TO")?;
+                let new = self.parse_ident()?;
+                AlterTableAction::RenameIndex { old, new }
+            } else if self.consume_kw("COLUMN")? {
                 let old_name = self.parse_ident()?;
                 self.expect_kw("TO")?;
                 let new_name = self.parse_ident()?;
@@ -2508,6 +2541,20 @@ impl<'a> Parser<'a> {
             false
         };
         let table = self.parse_qualified_table()?;
+        if let Some(like) = self.parse_create_table_like()? {
+            return Ok(CreateTableStmt {
+                if_not_exists,
+                table,
+                columns: Vec::new(),
+                table_pk: Vec::new(),
+                table_indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+                check_constraints: Vec::new(),
+                auto_increment_start: None,
+                default_collation: None,
+                like: Some(like),
+            });
+        }
         self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
 
         if matches!(self.current.kind, TokenKind::RParen) {
@@ -2750,18 +2797,24 @@ impl<'a> Parser<'a> {
             check_constraints,
             auto_increment_start,
             default_collation: final_default_collation,
+            like: None,
         })
     }
 
     fn parse_column_def(&mut self) -> Result<ColumnDefAst<'a>, SqlError> {
         let name = self.parse_ident()?;
-        let (mut col_type, temporal_fsp, display_width, zerofill, enum_values) =
-            self.parse_column_type()?;
-        let mut explicit_not_null = false;
+        // `SERIAL` is `BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE`.
+        let serial = self.consume_kw("SERIAL")?;
+        let (mut col_type, temporal_fsp, display_width, zerofill, enum_values) = if serial {
+            (ColumnType::BigIntUnsigned, 0, None, false, Vec::new())
+        } else {
+            self.parse_column_type()?
+        };
+        let mut explicit_not_null = serial;
         let mut explicit_null = false;
         let mut primary_key = false;
-        let mut unique = false;
-        let mut auto_increment = false;
+        let mut unique = serial;
+        let mut auto_increment = serial;
         let mut default_current_timestamp = false;
         let mut default_current_timestamp_fsp: u8 = 0;
         let mut default_value: Option<Expr<'a>> = None;

@@ -3996,6 +3996,26 @@ impl PersistentStore {
         Ok(())
     }
 
+    /// Replaces the catalog entry of `table_name` where no stored row or index changes.
+    pub fn alter_table_replace_schema_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+        schema: TableSchema,
+    ) -> Result<(), StorageError> {
+        let entry = Arc::make_mut(&mut overlay.staged_entries)
+            .get_mut(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        entry.schema = schema;
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
     /// Drops `CHECK` constraint at `chk_pos` from `table_name` inside `overlay`.
     pub fn alter_table_drop_check_in_tx(
         &mut self,
