@@ -699,3 +699,30 @@ fn bin_collation_wins_over_ci_and_other_mixes_stay_errors() {
         "Illegal mix of collations",
     );
 }
+
+#[test]
+fn set_operations_combine_collations_from_left_to_right() {
+    let mut s = session(COLLATION_SETUP);
+    // A `_bin` operand met before two other collations clash settles the collation, however the
+    // operands are grouped, and the inner operations compare under it.
+    for sql in [
+        "select bn from w union select ci from w union select gc from w order by 1",
+        "select ci from w union select bn from w union select gc from w order by 1",
+        "select bn from w union (select ci from w union select gc from w) order by 1",
+    ] {
+        check(&mut s, sql, &["A", "a", "b"]);
+    }
+    check(
+        &mut s,
+        "select bn from w union all select ci from w intersect select gc from w order by 1",
+        &["A", "A", "a", "a", "b", "b"],
+    );
+    for sql in [
+        "select ci from w union select gc from w union select bn from w",
+        "select ci from w intersect select gc from w union all select bn from w",
+        "(select ci from w union select gc from w) union select bn from w",
+        "(select ci from w union select gc from w) order by 1 limit 1",
+    ] {
+        check_err(&mut s, sql, 1271, "Illegal mix of collations");
+    }
+}

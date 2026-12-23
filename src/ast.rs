@@ -443,6 +443,8 @@ pub struct SetOpQuery<'a> {
     pub branches: Vec<SetOpBranch<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
+    /// Whether this is an operand of another set operation, which then decides the collations.
+    pub nested: bool,
 }
 
 /// Query body accepted by `EXPLAIN`, subqueries, and derived tables (`SELECT` or `UNION`).
@@ -1411,11 +1413,23 @@ impl SetOpQuery<'_> {
                 .map(OrderByItem::into_owned)
                 .collect(),
             limit: self.limit,
+            nested: self.nested,
         }
     }
 }
 
 impl QueryBody<'_> {
+    /// Marks a set operation as an operand of an outer one, through any `ORDER BY` / `LIMIT`
+    /// wrappers around it.
+    pub fn mark_set_op_operand(&mut self) {
+        if let QueryBody::Union(u) = self {
+            u.nested = true;
+            if u.branches.is_empty() {
+                u.first.mark_set_op_operand();
+            }
+        }
+    }
+
     pub fn into_owned(self) -> QueryBody<'static> {
         match self {
             Self::Select(s) => QueryBody::Select(Box::new(s.into_owned())),

@@ -20575,7 +20575,7 @@ fn validate_or_infer_recursive_cte(
         anchor_branch_cols.push(br_cols);
     }
 
-    let anchor_merged = merge_union_column_metas(&anchor_branch_cols)?;
+    let anchor_merged = merge_union_column_metas(&anchor_branch_cols, false)?;
     let mut anchor_metas: Vec<ColumnMeta> = anchor_merged.iter().map(|c| c.meta.clone()).collect();
     let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
     let anchor_schema = build_cte_schema(cte, &anchor_metas)?;
@@ -23596,7 +23596,12 @@ fn build_plan<'a>(
 // Query Execution & EXPLAIN Output
 // ============================================================================
 
-fn merge_union_column_metas(branches: &[Vec<TypedCol>]) -> Result<Vec<TypedCol>, SqlError> {
+/// The column types and collations of a set operation. MySQL combines the collations of all the
+/// operands from left to right, so a `nested` one leaves a conflict for the outer one to judge.
+fn merge_union_column_metas(
+    branches: &[Vec<TypedCol>],
+    nested: bool,
+) -> Result<Vec<TypedCol>, SqlError> {
     let Some(first) = branches.first() else {
         return Ok(Vec::new());
     };
@@ -23644,9 +23649,16 @@ fn merge_union_column_metas(branches: &[Vec<TypedCol>]) -> Result<Vec<TypedCol>,
                 if c.is_untyped_null || !c.meta.col_type.is_text_like() {
                     continue;
                 }
+                // A `_bin` collation already seen wins over a conflict in a later operand.
+                if c.derived_collation.coercibility == Coercibility::None
+                    && acc.coercibility == Coercibility::Implicit
+                    && acc.collation.is_binary()
+                {
+                    continue;
+                }
                 acc = aggregate_collations(acc, c.derived_collation, None)?;
             }
-            if acc.coercibility == Coercibility::None {
+            if acc.coercibility == Coercibility::None && !nested {
                 return Err(SqlError::new(
                     ErrorCategory::TypeError,
                     1271,
@@ -24101,7 +24113,7 @@ fn infer_union_columns(
         }
         all_cols.push(cols);
     }
-    merge_union_column_metas(&all_cols)
+    merge_union_column_metas(&all_cols, stmt.nested)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24475,7 +24487,7 @@ fn validate_union_inner(
     let output_cols = if stmt.branches.is_empty() {
         all_cols.pop().expect("query wrapper has one operand")
     } else {
-        merge_union_column_metas(&all_cols)?
+        merge_union_column_metas(&all_cols, stmt.nested)?
     };
     let output_metas: Vec<ColumnMeta> = output_cols.iter().map(|c| c.meta.clone()).collect();
     validate_union_order_by(
@@ -25654,7 +25666,7 @@ fn execute_union_inner(
             .pop()
             .expect("query wrapper has one operand")
     } else {
-        merge_union_column_metas(&all_branch_cols)?
+        merge_union_column_metas(&all_branch_cols, stmt.nested)?
     };
     let output_cols: Vec<ColumnMeta> = merged_cols.iter().map(|c| c.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = merged_cols.iter().map(|c| c.is_untyped_null).collect();
