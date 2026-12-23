@@ -164,6 +164,7 @@ rustsql check --data-dir ./mydb-rebuilt
 ```
 
 - **Fail-before-import validation:** `rustsql import` inspects and reports unsupported SQL clauses (such as triggers, views, `AUTO_INCREMENT`, or unsupported column types from upstream `mysqldump` files) **before** mutating the target directory so partial or silently altered schemas cannot slip through.
+- **Foreign keys:** A dump turns `FOREIGN_KEY_CHECKS` off while it loads and restores the old value at its end, so self-referencing tables and foreign key cycles load in any row order. The rows are restored as they are, including rows that were inserted while checks were off; `rustsql check` reports those.
 - **Equivalence verification:** After rebuilding via `restore` or `import`, compare canonical `ORDER BY` query digests and run `rustsql check` on both source and destination directories before cutting over.
 
 ---

@@ -6837,7 +6837,7 @@ fn quote_ident(name: &str) -> String {
 fn topological_table_order(
     schemas: &BTreeMap<String, TableSchema>,
     eff_default: &str,
-) -> (Vec<String>, Vec<(String, ForeignKeyDef)>) {
+) -> Vec<String> {
     let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -6901,31 +6901,13 @@ fn topological_table_order(
         }
     }
 
-    // If a mutual FK cycle exists, append remaining tables deterministically and defer cyclic FKs.
-    let mut deferred_fks = Vec::new();
+    // Tables in or below a foreign key cycle have no such order; the dump turns the checks off.
     if order.len() < schemas.len() {
         let placed: HashSet<String> = order.iter().cloned().collect();
-        let mut remaining: Vec<String> = schemas
-            .keys()
-            .filter(|k| !placed.contains(*k))
-            .cloned()
-            .collect();
-        remaining.sort();
-        for t in remaining {
-            let s = &schemas[&t];
-            for fk in &s.foreign_keys {
-                if let Some(parent_key) = resolve_parent_key(&t, fk)
-                    && parent_key != t
-                    && !placed.contains(&parent_key)
-                {
-                    deferred_fks.push((t.clone(), fk.clone()));
-                }
-            }
-            order.push(t);
-        }
+        order.extend(schemas.keys().filter(|k| !placed.contains(*k)).cloned());
     }
 
-    (order, deferred_fks)
+    order
 }
 
 /// Exports the entire logical database (all databases and tables in FK parent-before-child
@@ -6945,17 +6927,15 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         schemas.insert(name.clone(), catalog.get_schema(name)?.clone());
     }
 
-    let (order, deferred_fks) = topological_table_order(&schemas, &eff_default);
-    let deferred_set: HashSet<(String, String)> = deferred_fks
-        .iter()
-        .map(|(t, fk)| (t.clone(), fk.name.clone()))
-        .collect();
+    let order = topological_table_order(&schemas, &eff_default);
 
     let mut out = String::with_capacity(1024);
     out.push_str("-- RustSQL logical SQL export\n");
     out.push_str(
         "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO';\n",
     );
+    // Rows that point at later rows or at tables not loaded yet are restored as they are.
+    out.push_str("SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS;\nSET FOREIGN_KEY_CHECKS=0;\n");
 
     if is_multi_db {
         for db in &databases {
@@ -7000,10 +6980,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             active_db = Some(table_db.to_owned());
         }
 
-        let mut schema = schemas[table_key].clone();
-        schema
-            .foreign_keys
-            .retain(|fk| !deferred_set.contains(&(table_key.clone(), fk.name.clone())));
+        let schema = &schemas[table_key];
 
         let next_ai = catalog.get_table_next_auto_inc(table_key);
         out.push('\n');
@@ -7030,17 +7007,6 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
         let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();
-        // If table has a self-referencing FK, place NULL-FK rows before non-NULL-FK rows.
-        if let Some(self_fk) = schema.foreign_keys.iter().find(|fk| {
-            fk.ref_db
-                .as_deref()
-                .is_none_or(|d| d.eq_ignore_ascii_case(table_db))
-                && fk.ref_table == schema.name
-        }) {
-            let cols = self_fk.columns.clone();
-            rows.sort_by_key(|r| u8::from(!cols.iter().any(|&c| matches!(r[c], Value::Null))));
-        }
-
         if !rows.is_empty() {
             let col_list = schema
                 .columns
@@ -7065,43 +7031,6 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 );
             }
         }
-    }
-
-    for (tkey, fk) in &deferred_fks {
-        let (table_db, _) = split_storage_table_key(tkey, &eff_default);
-        if is_multi_db && active_db.as_deref() != Some(table_db) {
-            let _ = writeln!(out, "\nUSE {};", quote_ident(table_db));
-            active_db = Some(table_db.to_owned());
-        }
-        let schema = &schemas[tkey];
-        let local_cols = fk
-            .columns
-            .iter()
-            .map(|&c| quote_ident(&schema.columns[c].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_cols = fk
-            .ref_columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_target = match &fk.ref_db {
-            Some(db) => format!("{}.{}", quote_ident(db), quote_ident(&fk.ref_table)),
-            None => quote_ident(&fk.ref_table),
-        };
-        let update_clause = if fk.on_update != crate::catalog::OnDeleteAction::Restrict {
-            format!(" ON UPDATE {}", fk.on_update.as_sql())
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            out,
-            "\nALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({local_cols}) REFERENCES {ref_target} ({ref_cols}) ON DELETE {}{update_clause};",
-            quote_ident(&schema.name),
-            quote_ident(&fk.name),
-            fk.on_delete.as_sql()
-        );
     }
 
     // Export views in dependency order using real AST table-ref extraction (resolving each
@@ -7188,6 +7117,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             out.push_str(";\n");
         }
     }
+    out.push_str("\nSET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;\n");
 
     Ok(out)
 }
@@ -7547,6 +7477,7 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     let prev_no_backslash_escapes = session.config().no_backslash_escapes;
     let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
     let prev_database = session.config().database.clone();
+    let prev_foreign_key_checks = session.config().foreign_key_checks;
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
     }
@@ -7581,6 +7512,7 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     session.config_mut().max_sql_bytes = prev_max_bytes;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
     session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
+    session.config_mut().foreign_key_checks = prev_foreign_key_checks;
     if let Some(ref prev_db) = prev_database
         && session.with_catalog(|c| c.has_database(prev_db))
     {
