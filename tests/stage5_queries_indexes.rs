@@ -14,8 +14,8 @@ use rustsql::protocol::{
 };
 use rustsql::storage::pager::DB_FILE_NAME;
 use rustsql::{
-    Catalog, ErrorCategory, FaultDiskBackend, LoopbackServer, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_LONG,
-    MYSQL_TYPE_LONGLONG, PersistentStore, PersistentStoreConfig, QueryOutput, RecoveryReport,
+    Catalog, ErrorCategory, FaultDiskBackend, LoopbackServer, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,
+    MYSQL_TYPE_NEWDECIMAL, PersistentStore, PersistentStoreConfig, QueryOutput, RecoveryReport,
     ServerConfig, Session, SessionConfig, SharedCatalog, StorageError, TableLayoutMode, Value,
 };
 
@@ -1348,7 +1348,7 @@ fn stage5_queries_over_live_mysql_wire_protocol() {
             ]
         );
 
-        // 2. LEFT JOIN + GROUP BY + AVG over TCP (checks MYSQL_TYPE_DOUBLE and NULL AVG!)
+        // 2. LEFT JOIN + GROUP BY + AVG over TCP (checks MYSQL_TYPE_NEWDECIMAL and NULL AVG!)
         let WireReply::Rows { columns, rows } = c.query(
             "SELECT p.name, COUNT(r.id) AS cnt, AVG(r.rating) AS avg_r \
              FROM products p LEFT JOIN reviews r ON p.id = r.product_id \
@@ -1360,12 +1360,16 @@ fn stage5_queries_over_live_mysql_wire_protocol() {
         assert_eq!(columns[1].name, "cnt");
         assert_eq!(columns[1].col_type, MYSQL_TYPE_LONGLONG);
         assert_eq!(columns[2].name, "avg_r");
-        assert_eq!(columns[2].col_type, MYSQL_TYPE_DOUBLE);
+        assert_eq!(columns[2].col_type, MYSQL_TYPE_NEWDECIMAL);
         assert_eq!(columns[2].flags & FIELD_FLAG_NOT_NULL, 0);
         assert_eq!(
             rows,
             vec![
-                vec![Some("Espresso".into()), Some("2".into()), Some("4".into())],
+                vec![
+                    Some("Espresso".into()),
+                    Some("2".into()),
+                    Some("4.0000".into())
+                ],
                 vec![Some("Matcha".into()), Some("0".into()), None],
                 vec![Some("Mystery".into()), Some("0".into()), None],
             ]

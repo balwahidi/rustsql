@@ -33,9 +33,9 @@ use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, QueryScope,
     QueryStore, SnapshotReadCtx, VirtualSchemas, check_constraint_references_column,
-    classify_param_shapes, coerce_for_column, eval_check_constraints, eval_keyed_join_with_store,
-    eval_multi_table_expr_with_cache, eval_scalar_expr_with_store, eval_single_table_expr,
-    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
+    classify_param_shapes, client_rows, coerce_for_column, eval_check_constraints,
+    eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
+    eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
     eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
     eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
     execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
@@ -5709,6 +5709,11 @@ impl Session {
                     if !user_var_writes.is_empty() {
                         let mut vars = self.user_vars.borrow_mut();
                         for (key, val) in user_var_writes {
+                            // As in MySQL, a variable keeps every digit of a quotient.
+                            let val = match val {
+                                Value::Decimal(d) => Value::Decimal(d.unhidden()),
+                                other => other,
+                            };
                             vars.insert(key, val);
                         }
                     }
@@ -8636,7 +8641,10 @@ impl Session {
                     execute_select_with_template(qs, s, ctx, params, capture_template)
                 }
                 QueryRef::Union(u) => execute_union(qs, u, ctx, params).map(|o| (o, None)),
-                QueryRef::Body(body) => execute_query_body(qs, body, ctx, params).map(|o| (o, None)),
+                QueryRef::Body(body) => execute_query_body(qs, body, ctx, params).map(|o| match o {
+                    QueryOutput::Rows { columns, rows } => (client_rows(columns, rows), None),
+                    other => (other, None),
+                }),
                 QueryRef::Explain(options, body) => {
                     execute_explain_with_options(qs, body, options, ctx, params).map(|o| (o, None))
                 }

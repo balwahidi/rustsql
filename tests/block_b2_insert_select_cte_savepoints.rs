@@ -348,8 +348,14 @@ fn block_b2_ctes_chaining_shadowing_explain_and_errors() {
              SELECT d, total_sal FROM Ranked ORDER BY d"
         ),
         vec![
-            vec![Value::Text("eng".into()), Value::BigInt(270)],
-            vec![Value::Text("sales".into()), Value::BigInt(200)],
+            vec![
+                Value::Text("eng".into()),
+                Value::Decimal(rustsql::DecimalVal::new(270, 0))
+            ],
+            vec![
+                Value::Text("sales".into()),
+                Value::Decimal(rustsql::DecimalVal::new(200, 0))
+            ],
         ]
     );
 

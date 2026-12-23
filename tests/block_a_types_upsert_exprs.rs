@@ -2331,14 +2331,15 @@ fn block_a_pr4_review_regressions() {
         rows,
         vec![vec![
             Value::Decimal(DecimalVal::new(125, 2)),
-            Value::Decimal(DecimalVal::new(13, 1)),
+            // MySQL rounds a string as a DOUBLE, half to even: 1.2.
+            Value::Float(1.2),
         ]]
     );
     let bin = rustsql::binary_proto::encode_binary_row(&cols, &rows[0]);
     // Binary row: 0x00 header + 1-byte NULL bitmap + two IEEE-754 LE f64 values.
     assert_eq!(bin.len(), 2 + 8 + 8);
     assert_eq!(f64::from_le_bytes(bin[2..10].try_into().unwrap()), 1.25);
-    assert_eq!(f64::from_le_bytes(bin[10..18].try_into().unwrap()), 1.3);
+    assert_eq!(f64::from_le_bytes(bin[10..18].try_into().unwrap()), 1.2);
 
     // 3. Logical export/import preserves zero-valued AUTO_INCREMENT IDs without rewriting them.
     let dump_dir = TempDirGuard::new("zero_ai_dump");

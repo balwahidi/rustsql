@@ -406,7 +406,10 @@ fn run_with_recursive_suite(s: &mut Session) {
                 SELECT n + 1 FROM seq WHERE n < 10\
              ) SELECT SUM(n), COUNT(*) FROM seq"
         ),
-        vec![vec![Value::BigInt(55), Value::BigInt(10)]]
+        vec![vec![
+            Value::Decimal(rustsql::DecimalVal::new(55, 0)),
+            Value::BigInt(10)
+        ]]
     );
 
     // Org chart / tree traversal with path & depth
@@ -521,7 +524,7 @@ fn run_with_recursive_suite(s: &mut Session) {
     assert_eq!(aff, 6);
     assert_eq!(
         query_scalar(s, "SELECT SUM(n) FROM nums"),
-        Value::BigInt(21)
+        Value::Decimal(rustsql::DecimalVal::new(21, 0))
     );
 
     // EXPLAIN WITH RECURSIVE
@@ -613,7 +616,7 @@ fn block_b6_with_recursive_ctes_all_backends() {
     let mut reopened = Session::open(dir.path()).expect("reopen persistent");
     assert_eq!(
         query_scalar(&mut reopened, "SELECT SUM(n) FROM nums"),
-        Value::BigInt(21)
+        Value::Decimal(rustsql::DecimalVal::new(21, 0))
     );
 
     // Concurrent SharedCatalog
@@ -1482,9 +1485,8 @@ fn block_b6_live_tcp_processlist_kill_reset_and_prepared() {
     let _ = read_pkt(&mut admin); // col def
     let (_, bin_row) = read_pkt(&mut admin);
     assert_eq!(bin_row[0], 0x00);
-    // 0x00 + 1-byte null bitmap + i64 LE
-    let sum_val = i64::from_le_bytes(bin_row[2..10].try_into().unwrap());
-    assert_eq!(sum_val, 15);
+    // 0x00 + 1-byte null bitmap + DECIMAL (`SUM` of integers) as a length-encoded string
+    assert_eq!(&bin_row[2..], b"\x0215");
     let (_, eof_pkt) = read_pkt(&mut admin);
     assert_eq!(eof_pkt[0], 0xFE);
 
