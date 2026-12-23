@@ -431,6 +431,10 @@ pub(super) fn numeric_argument<'a>(
 
 /// Whether [`numeric_argument`] makes a `DOUBLE` of arguments of this type.
 pub(super) fn read_as_double(arg: &Expr<'_>, col: ColumnType) -> bool {
+    // MySQL types the result for a literal `NULL` as `DOUBLE`.
+    if matches!(arg.kind, ExprKind::NullLit) {
+        return true;
+    }
     !is_number_literal(arg)
         && matches!(
             col,

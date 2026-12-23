@@ -962,3 +962,19 @@ fn a_waiting_get_lock_is_woken_and_detects_deadlocks() {
     assert_eq!(run(&mut a, "SELECT RELEASE_LOCK('one')"), "1");
     assert_eq!(waiter.join().unwrap(), ("1".to_owned(), "2".to_owned()));
 }
+
+#[test]
+fn strings_made_of_numbers_are_text() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("SUBSTRING(12345,2,2)", "23"),
+            ("MID('abcdef',2,3)", "bcd"),
+            ("LEFT(12345,2)", "12"),
+            ("LOWER(123)", "123"),
+            ("CONCAT(1,2.50)", "12.50"),
+            ("LPAD(7,3,'0')", "007"),
+        ],
+    );
+}

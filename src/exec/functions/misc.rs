@@ -277,9 +277,12 @@ fn sleep(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlE
     }
     let until = deadline_after(seconds);
     loop {
-        // An interrupted `SLEEP` gives 1; the statement stops at its next check.
-        if call.ctx.check_cancelled().is_err() {
-            return Ok(EvalValue::Int(1));
+        // As in MySQL, an interrupted `SLEEP` gives 1 without a table and fails with one.
+        if let Err(interrupted) = call.ctx.check_cancelled() {
+            return match call.src {
+                EvalSource::None => Ok(EvalValue::Int(1)),
+                _ => Err(interrupted),
+            };
         }
         let left = until.map_or(POLL, |u| u.saturating_duration_since(Instant::now()));
         if left.is_zero() {

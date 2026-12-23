@@ -163,6 +163,9 @@ fn truncate_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
         _ => None,
     };
     let column = matches!(args[0].expr.kind, ExprKind::Column { .. });
+    if matches!(args[0].expr.kind, ExprKind::NullLit) {
+        return Ok(ResultType::double(false));
+    }
     Ok(match args[0].col {
         ColumnType::Decimal { precision, scale } => {
             let kept = digits.map_or(scale, |d| d.clamp(0, i128::from(scale)) as u8);

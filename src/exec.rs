@@ -10454,12 +10454,20 @@ fn infer_expr_collation(
         }
         ExprKind::FuncCall { name, args } => {
             let upper = name.to_ascii_uppercase();
+            // A string made of numbers is in the connection character set.
+            let text = |c: DerivedCollation| {
+                if c.coercibility == Coercibility::Numeric {
+                    conn_coercible
+                } else {
+                    c
+                }
+            };
             match upper.as_str() {
                 "LOWER" | "LCASE" | "UPPER" | "UCASE" | "TRIM" | "LTRIM" | "RTRIM"
-                | "SUBSTRING" | "SUBSTR" | "LEFT" | "RIGHT" | "REPLACE" | "REVERSE" | "REPEAT"
+                | "SUBSTRING" | "SUBSTR" | "MID" | "LEFT" | "RIGHT" | "REPLACE" | "REVERSE"
                 | "LPAD" | "RPAD" | "SUBSTRING_INDEX" => {
                     if let Some(a0) = args.first() {
-                        infer_expr_collation(a0, scope, aliases, ctx)
+                        infer_expr_collation(a0, scope, aliases, ctx).map(text)
                     } else {
                         Ok(conn_coercible)
                     }
@@ -10470,7 +10478,11 @@ fn infer_expr_collation(
                         let c = infer_expr_collation(a, scope, aliases, ctx)?;
                         acc = resolve_binary_collation(acc, c, Some(a.span))?;
                     }
-                    Ok(acc)
+                    Ok(if upper.starts_with("CONCAT") {
+                        text(acc)
+                    } else {
+                        acc
+                    })
                 }
                 "IF" if args.len() == 3 => {
                     let a = infer_expr_collation(&args[1], scope, aliases, ctx)?;
