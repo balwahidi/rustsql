@@ -3,6 +3,7 @@
 //! 1. positional `ORDER BY` / `GROUP BY`
 //! 2. name resolution between table columns and select aliases
 //! 3. `SELECT *` column order for right joins with common columns
+//! 5. `MIN` / `MAX` of `ENUM` and `SET`
 
 use rustsql::{QueryOutput, Session, Value};
 
@@ -442,9 +443,51 @@ fn right_joins_with_common_columns_list_the_right_table_first() {
     );
 }
 
-const COLLATION_SETUP: &[&str] = &[
-    "create table w (id int primary key, ci varchar(10) collate utf8mb4_0900_ai_ci, \
-     bn varchar(10) collate utf8mb4_bin, gc varchar(10) collate utf8mb4_general_ci, i int, d date, j json)",
-    "insert into w values (1,'a','a','a',1,'2024-01-01','{\"k\":\"a\"}'),\
-     (2,'A','A','A',2,'2024-01-02','{\"k\":\"A\"}'),(3,'b','b','b',3,null,null)",
-];
+#[test]
+fn min_and_max_compare_enum_and_set_as_text() {
+    let mut s = session(&[
+        "create table e (id int primary key, g int, en enum('z','a','M'), st set('q','b','C'))",
+        "insert into e values (1,1,'z','q'),(2,1,'a','b'),(3,1,'M','C'),(4,2,'a','q,b'),(5,2,'z','b,C')",
+    ]);
+    check(
+        &mut s,
+        "select min(en), max(en), min(st), max(st) from e",
+        &["M,z,C,q,b"],
+    );
+    check(
+        &mut s,
+        "select g, min(en), max(en), min(st), max(st) from e group by g order by g",
+        &["1,M,z,C,q", "2,a,z,b,C,q,b"],
+    );
+    check(
+        &mut s,
+        "select id, min(en) over (), max(en) over (order by id), max(st) over (partition by g) from e order by id",
+        &["1,M,z,q", "2,M,z,q", "3,M,z,q", "4,M,z,q,b", "5,M,z,q,b"],
+    );
+    check(
+        &mut s,
+        "select id, min(en) over (order by id rows between 1 preceding and current row) from e order by id",
+        &["1,z", "2,a", "3,M", "4,M", "5,a"],
+    );
+    check(
+        &mut s,
+        "select min(en)<'b', en+0 from e group by en order by en",
+        &["0,1", "1,2", "1,3"],
+    );
+    // ORDER BY the column, or a MIN/MAX of it, still follows the declaration order.
+    check(
+        &mut s,
+        "select g, min(en) as m from e group by g order by m",
+        &["2,a", "1,M"],
+    );
+    check(
+        &mut s,
+        "select en from e order by en",
+        &["z", "z", "a", "a", "M"],
+    );
+    check(
+        &mut s,
+        "select max(distinct en), min(if(g=1,en,null)) from e",
+        &["z,M"],
+    );
+}

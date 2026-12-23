@@ -16804,7 +16804,7 @@ fn eval_aggregate(
                 match &best {
                     None => best = Some(v),
                     Some(cur) => {
-                        let ord = sql_cmp_values_with_collation(&v, cur, agg_coll);
+                        let ord = minmax_cmp(&v, cur, agg_coll);
                         let better = match func {
                             AggFunc::Min => ord == Ordering::Less,
                             AggFunc::Max => ord == Ordering::Greater,
@@ -17176,7 +17176,7 @@ fn eval_projected_with_subq<'a>(
             match &best {
                 None => best = Some(v),
                 Some(cur) => {
-                    let ord = sql_cmp_values_with_collation(&v, cur, coll);
+                    let ord = minmax_cmp(&v, cur, coll);
                     let better = match func {
                         AggFunc::Min => ord == Ordering::Less,
                         AggFunc::Max => ord == Ordering::Greater,
@@ -30687,6 +30687,18 @@ fn sliding_minmax_is_associative(part_vals: &[Value]) -> bool {
 }
 
 #[inline]
+/// `MIN` / `MAX` compare `ENUM` and `SET` as their text. The member they pick keeps its number,
+/// so `ORDER BY` on the result still follows the declaration order, as in MySQL.
+fn minmax_cmp(a: &Value, b: &Value, coll: Collation) -> Ordering {
+    match (a, b) {
+        (
+            Value::Enum { label: x, .. } | Value::Set { label: x, .. },
+            Value::Enum { label: y, .. } | Value::Set { label: y, .. },
+        ) => coll.cmp_str(x, y),
+        _ => sql_cmp_values_with_collation(a, b, coll),
+    }
+}
+
 fn combine_minmax_idx(
     left: &Option<usize>,
     right: &Option<usize>,
@@ -30698,7 +30710,7 @@ fn combine_minmax_idx(
         (None, r) => r,
         (l, None) => l,
         (Some(li), Some(ri)) => {
-            let ord = sql_cmp_values_with_collation(&vals[ri], &vals[li], coll);
+            let ord = minmax_cmp(&vals[ri], &vals[li], coll);
             let better = if is_max {
                 ord == Ordering::Greater
             } else {
@@ -32796,9 +32808,9 @@ impl StreamProjAcc {
             (Self::Min(best), StreamProjSpec::MinCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(v, cur, coll) == Ordering::Less)
                 {
                     *best = Some(v.clone());
                 }
@@ -32806,9 +32818,9 @@ impl StreamProjAcc {
             (Self::Max(best), StreamProjSpec::MaxCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(v, cur, coll) == Ordering::Greater)
                 {
                     *best = Some(v.clone());
                 }
@@ -34444,9 +34456,9 @@ impl HashAggAcc {
             (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
                 let v = get_col(col);
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(v, cur, coll) == Ordering::Less)
                 {
                     *best = Some(v.clone());
                 }
@@ -34454,9 +34466,9 @@ impl HashAggAcc {
             (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
                 let v = get_col(col);
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(v, cur, coll) == Ordering::Greater)
                 {
                     *best = Some(v.clone());
                 }
@@ -34549,9 +34561,9 @@ impl HashAggAcc {
             (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(v, cur, coll) == Ordering::Less)
                 {
                     *best = Some(v.clone());
                 }
@@ -34568,9 +34580,9 @@ impl HashAggAcc {
                     None,
                 )?;
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Less
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(&v, cur, coll) == Ordering::Less)
                 {
                     *best = Some(v);
                 }
@@ -34578,9 +34590,9 @@ impl HashAggAcc {
             (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(v, cur, coll) == Ordering::Greater)
                 {
                     *best = Some(v.clone());
                 }
@@ -34597,9 +34609,9 @@ impl HashAggAcc {
                     None,
                 )?;
                 if !matches!(v, Value::Null)
-                    && best.as_ref().is_none_or(|cur| {
-                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Greater
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| minmax_cmp(&v, cur, coll) == Ordering::Greater)
                 {
                     *best = Some(v);
                 }
