@@ -1197,6 +1197,176 @@ pub fn normalize_f64(v: f64) -> f64 {
     }
 }
 
+/// Writes `v` as MySQL prints a `DOUBLE`: the shortest digits that read back as `v`, in exponent
+/// form below `1e-15` and for whole numbers from `1e15`.
+pub fn write_f64(out: &mut impl fmt::Write, v: f64) -> fmt::Result {
+    let v = normalize_f64(v);
+    let a = v.abs();
+    let exponent_form = a != 0.0 && (a < 1e-15 || (a >= 1e15 && v.fract() == 0.0));
+    // A value with a short binary fraction can lie exactly halfway between two shortest forms.
+    // MySQL then takes the even digit, while Rust's `Display` rounds up.
+    let bits = v.to_bits();
+    let lowest_bit =
+        ((bits >> 52) & 0x7ff) as i32 - 1075 + (bits | (1 << 52)).trailing_zeros() as i32;
+    if a != 0.0 && (-40..0).contains(&lowest_bit) || (exponent_form && (1.0..1e300).contains(&a)) {
+        let mut buf = ShortText::default();
+        if exponent_form {
+            fmt::Write::write_fmt(&mut buf, format_args!("{v:e}"))?;
+        } else {
+            fmt::Write::write_fmt(&mut buf, format_args!("{v}"))?;
+        }
+        let shortest = buf.as_str();
+        let mantissa = shortest.split('e').next().unwrap_or("");
+        let decimals = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+        // A tie needs exactly one more binary fraction digit than the shortest form shows.
+        if exponent_form || decimals as i32 + 1 == -lowest_bit {
+            let even = if exponent_form {
+                format!("{v:.decimals$e}")
+            } else {
+                format!("{v:.decimals$}")
+            };
+            if even.parse() == Ok(v) {
+                return out.write_str(&even);
+            }
+        }
+        return out.write_str(shortest);
+    }
+    if exponent_form {
+        write!(out, "{v:e}")
+    } else {
+        write!(out, "{v}")
+    }
+}
+
+/// A stack buffer for one formatted `f64` (at most 24 characters in exponent form, and under
+/// 64 in the plain form used from `1e-15` on).
+struct ShortText {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Default for ShortText {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+}
+
+impl ShortText {
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl fmt::Write for ShortText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let end = self.len + s.len();
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// [`write_f64`] into a new string.
+pub fn format_f64(v: f64) -> String {
+    let mut out = String::new();
+    // Writing to a `String` cannot fail.
+    let _ = write_f64(&mut out, v);
+    out
+}
+
+/// The `f64` nearest the six significant digits MySQL shows for a `FLOAT`.
+fn f32_shown(v: f32) -> f64 {
+    let v = f64::from(v);
+    format!("{v:.5e}").parse().unwrap_or(v)
+}
+
+/// Writes `v` as MySQL prints a `FLOAT`: six significant digits.
+pub fn write_f32(out: &mut impl fmt::Write, v: f32) -> fmt::Result {
+    write_f64(out, f32_shown(v))
+}
+
+/// [`write_f32`] into a new string.
+pub fn format_f32(v: f32) -> String {
+    format_f64(f32_shown(v))
+}
+
+/// A `FLOAT` literal that reads back as exactly `v` (dumps must not lose the digits MySQL hides).
+pub fn format_f32_exact(v: f32) -> String {
+    let short: f64 = format!("{v:e}").parse().unwrap_or(f64::from(v));
+    if short as f32 == v {
+        format_f64(short)
+    } else {
+        format_f64(f64::from(v))
+    }
+}
+
+/// Characters MySQL allows a `DOUBLE` and a `FLOAT` converted to a string inside an expression.
+pub const F64_TEXT_WIDTH: usize = 22;
+/// A `DOUBLE` column read as a string keeps every digit: 24 characters hold any finite value.
+pub const F64_COLUMN_TEXT_WIDTH: usize = 24;
+pub const F32_TEXT_WIDTH: usize = 12;
+
+/// `v` in at most `width` characters, as MySQL's `my_gcvt` does it: all digits if they fit,
+/// otherwise whichever of the plain and exponent forms keeps more of them. `None` if neither fits.
+pub fn format_f64_width(v: f64, width: usize) -> Option<String> {
+    let full = format_f64(v);
+    if full.len() <= width {
+        return Some(full);
+    }
+    let v = normalize_f64(v);
+    let sign = usize::from(v < 0.0);
+    let sci = format!("{v:e}");
+    let (mantissa, exp) = sci.split_once('e')?;
+    let exp: i32 = exp.parse().ok()?;
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    let room = width as i32 - sign as i32;
+    // Digits before the decimal point.
+    let point = exp + 1;
+    let plain_digits = if full.contains('e') {
+        None
+    } else if point <= 0 {
+        // "0." and the leading zeros come first.
+        (room >= 2).then(|| room - 2 + point)
+    } else if point == room {
+        Some(point)
+    } else {
+        (point < room).then(|| room - 1)
+    };
+    let sci_digits = room - exp.to_string().len() as i32 - 1 - i32::from(digits > 1);
+    let trim = |s: String| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        }
+    };
+    match plain_digits {
+        Some(p) if p >= sci_digits => {
+            let decimals = (p - point).max(0) as usize;
+            let s = trim(format!("{v:.decimals$}"));
+            Some(if s == "-0" { "0".to_owned() } else { s })
+        }
+        _ if sci_digits >= digits as i32 => Some(sci),
+        _ if sci_digits >= 1 => {
+            let s = format!("{v:.*e}", sci_digits as usize - 1);
+            let (mantissa, exp) = s.split_once('e')?;
+            Some(format!("{}e{exp}", trim(mantissa.to_owned())))
+        }
+        _ => None,
+    }
+}
+
+/// [`format_f64_width`] for a `FLOAT`.
+pub fn format_f32_width(v: f32, width: usize) -> Option<String> {
+    format_f64_width(f32_shown(v), width)
+}
+
 /// Strongly typed runtime cell value (`32` bytes, `8`-byte aligned on 64-bit targets).
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -1724,8 +1894,8 @@ impl fmt::Display for Value {
             Self::Int(v) => write!(f, "{v}"),
             Self::BigInt(v) => write!(f, "{v}"),
             Self::UInt(v) => write!(f, "{v}"),
-            Self::Float32(v) => write!(f, "{}", normalize_f32(*v)),
-            Self::Float(v) => write!(f, "{}", normalize_f64(*v)),
+            Self::Float32(v) => write_f32(f, *v),
+            Self::Float(v) => write_f64(f, *v),
             Self::Decimal(d) => write!(f, "{d}"),
             Self::Date(days) => f.write_str(&format_date(*days)),
             Self::DateTime(us) => f.write_str(&format_datetime(*us)),
@@ -1845,6 +2015,55 @@ mod tests {
             .checked_mul(DecimalVal::parse_str("100.000000000000000000").unwrap())
             .unwrap();
         assert_eq!(exact_mul.to_string(), "1000000000000000.000000000000000000");
+    }
+
+    #[test]
+    fn float_text_matches_mysql() {
+        for (v, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (0.1, "0.1"),
+            (1e14, "100000000000000"),
+            (1e15, "1e15"),
+            (1e20, "1e20"),
+            (2.5e-20, "2.5e-20"),
+            (1e-15, "0.000000000000001"),
+            (1e-16, "1e-16"),
+            (1_234_567_890_123_456.8, "1234567890123456.8"),
+            // Exactly halfway between .2 and .3: the even digit.
+            (1_776_447_105_788_423.2, "1776447105788423.2"),
+            (f64::from(861.952_7_f32), "861.9526977539062"),
+            (0.125, "0.125"),
+        ] {
+            assert_eq!(format_f64(v), text);
+        }
+        assert_eq!(format_f32(123_456_789.0), "123457000");
+        assert_eq!(format_f32(1.0 / 3.0), "0.333333");
+        assert_eq!(format_f32_exact(0.1), "0.1");
+        for (v, width, text) in [
+            (1.0 / 3.0, 10, Some("0.33333333")),
+            (1.0 / 3.0, 2, Some("0")),
+            (-1.0 / 3.0, 4, Some("-0.3")),
+            (123_456.789, 5, Some("1.2e5")),
+            (123_456.789, 4, Some("1e5")),
+            (1.5e-7, 5, Some("1e-7")),
+            (1.5e-7, 4, None),
+            (1e20, 3, None),
+            (
+                -1.234_567_890_123_456_7e-15,
+                22,
+                Some("-1.234567890123457e-15"),
+            ),
+            (
+                -1.234_567_890_123_456_7e-300,
+                22,
+                Some("-1.23456789012346e-300"),
+            ),
+            // All digits are kept when they fit: no rounding noise.
+            (7.005_361_572_6e-11, 22, Some("7.0053615726e-11")),
+        ] {
+            assert_eq!(format_f64_width(v, width).as_deref(), text, "{v} {width}");
+        }
     }
 
     #[test]
