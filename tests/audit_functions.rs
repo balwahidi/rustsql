@@ -529,3 +529,63 @@ fn growing_strings_stop_at_max_allowed_packet() {
         assert_eq!(warning_codes(&s), [1301], "{sql}");
     }
 }
+
+#[test]
+fn regexp_functions() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("REGEXP_REPLACE('a b c','b','X')", "a X c"),
+            ("REGEXP_REPLACE('abc ghi','[a-z]+','X',1,2)", "abc X"),
+            ("REGEXP_REPLACE('aaa','a','b',2)", "abb"),
+            ("REGEXP_REPLACE('ab','(a)(b)','$2$1')", "ba"),
+            (
+                "REGEXP_REPLACE('ABC' COLLATE utf8mb4_0900_ai_ci,'b','x')",
+                "AxC",
+            ),
+            ("REGEXP_REPLACE('ABC','b','x',1,0,'c')", "ABC"),
+            ("REGEXP_REPLACE('abc','b','\\\\$0')", "a$0c"),
+            ("REGEXP_REPLACE('abc','b','$0$0')", "abbc"),
+            ("REGEXP_REPLACE('abc','z*','-')", "-a-b-c-"),
+            ("REGEXP_REPLACE('aaa','a*','-')", "--"),
+            ("REGEXP_REPLACE('aaaa','a','b',1,3)", "aaba"),
+            ("REGEXP_REPLACE('aaa','a','b',1,-1)", "baa"),
+            ("REGEXP_REPLACE('','a','b')", ""),
+            ("REGEXP_REPLACE('abc','b','x',4)", "abc"),
+            ("REGEXP_REPLACE('abc','b','x',5)", "E3686"),
+            ("REGEXP_REPLACE('abc','(b)','$2')", "E3686"),
+            ("REGEXP_REPLACE('abc','(b)','$x')", "E3887"),
+            ("REGEXP_REPLACE('abc','(b)','$10|\\\\$')", "ab0|$c"),
+            ("REGEXP_REPLACE('a','a',NULL)", "NULL"),
+            ("REGEXP_REPLACE('abcabc','^a','X',4)", "abcabc"),
+            ("REGEXP_INSTR('dog cat dog','dog',2)", "9"),
+            ("REGEXP_INSTR('dog cat dog','dog',1,2)", "9"),
+            ("REGEXP_INSTR('dog cat dog','dog',1,1,1)", "4"),
+            ("REGEXP_INSTR('abc','x')", "0"),
+            ("REGEXP_INSTR(NULL,'a')", "NULL"),
+            ("REGEXP_INSTR('héllo','l')", "3"),
+            ("REGEXP_INSTR('','a',2)", "0"),
+            ("REGEXP_INSTR('abc','b',0)", "E3686"),
+            ("REGEXP_INSTR('abc','c',4)", "E3686"),
+            ("REGEXP_INSTR('abc','b',1,1,2)", "E1210"),
+            ("REGEXP_INSTR('abc','^b',2)", "2"),
+            ("REGEXP_SUBSTR('abc def','[a-z]+',1,2)", "def"),
+            ("REGEXP_SUBSTR('abc def','x')", "NULL"),
+            ("REGEXP_SUBSTR('abc def','[a-z]+',4)", "def"),
+            ("REGEXP_SUBSTR('abc','a',1,0)", "a"),
+            ("REGEXP_SUBSTR('abc','b',4)", "NULL"),
+            ("REGEXP_SUBSTR(123456,'3.')", "34"),
+            ("REGEXP_SUBSTR('aaa','a*?')", ""),
+            ("REGEXP_SUBSTR(_binary'a',_binary'a')", "x61"),
+            ("REGEXP_SUBSTR(_binary'a','a')", "E3995"),
+            ("REGEXP_SUBSTR('abc','b',1,1,'x')", "E1210"),
+            ("REGEXP_SUBSTR('abc','')", "E3685"),
+            ("REGEXP_SUBSTR('abc','(')", "E3691"),
+            ("REGEXP_REPLACE('ab\\nc','^c','X')", "ab\nc"),
+            ("REGEXP_REPLACE('ab\\nc','^c','X',1,0,'m')", "ab\nX"),
+            ("REGEXP_INSTR('a\\nb','a.b')", "0"),
+            ("REGEXP_INSTR('a\\nb','a.b',1,1,0,'n')", "1"),
+        ],
+    );
+}

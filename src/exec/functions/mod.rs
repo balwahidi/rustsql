@@ -14,6 +14,7 @@ use super::*;
 
 mod compare;
 mod numeric;
+mod regexp;
 mod state;
 mod string;
 
@@ -202,7 +203,12 @@ impl PartialEq for Function {
 
 impl Eq for Function {}
 
-const FAMILIES: &[&[Function]] = &[numeric::FUNCTIONS, compare::FUNCTIONS, string::FUNCTIONS];
+const FAMILIES: &[&[Function]] = &[
+    numeric::FUNCTIONS,
+    compare::FUNCTIONS,
+    string::FUNCTIONS,
+    regexp::FUNCTIONS,
+];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {
     static BY_NAME: OnceLock<HashMap<&'static str, &'static Function>> = OnceLock::new();

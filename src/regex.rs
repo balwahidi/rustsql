@@ -18,6 +18,13 @@ pub const MAX_REGEX_STATES: usize = 4_096;
 /// Maximum compilation AST-expansion work steps (blocks zero-state nested repetition DoS).
 pub const MAX_REGEX_COMPILE_STEPS: usize = 16_384;
 
+/// Most groups whose positions are recorded.
+const MAX_CAPTURE_GROUPS: usize = 32;
+
+/// A search did more work than it is allowed.
+#[derive(Debug)]
+pub(crate) struct RegexTimeout;
+
 /// Match mode flags parsed from MySQL `REGEXP_LIKE` `match_type` (or connection collation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegexFlags {
@@ -226,7 +233,10 @@ enum RegexAst {
         inner: Box<RegexAst>,
         min: usize,
         max: Option<usize>,
+        lazy: bool,
     },
+    /// A capturing group, numbered from 1.
+    Group(usize, Box<RegexAst>),
 }
 
 struct RegexParser<'a> {
@@ -234,6 +244,7 @@ struct RegexParser<'a> {
     pos: usize,
     flags: RegexFlags,
     depth: usize,
+    groups: usize,
     span: Option<Span>,
     _marker: std::marker::PhantomData<&'a str>,
 }
@@ -259,6 +270,7 @@ impl<'a> RegexParser<'a> {
             pos: 0,
             flags,
             depth: 0,
+            groups: 0,
             span,
             _marker: std::marker::PhantomData,
         })
@@ -266,6 +278,12 @@ impl<'a> RegexParser<'a> {
 
     fn err(&self, msg: impl Into<String>) -> SqlError {
         SqlError::invalid_regex(msg, self.span)
+    }
+
+    fn unbalanced(&self) -> SqlError {
+        let mut e = self.err("Mismatched parenthesis in regular expression.");
+        e.errno = 3691;
+        e
     }
 
     fn peek(&self) -> Option<char> {
@@ -280,6 +298,9 @@ impl<'a> RegexParser<'a> {
 
     fn parse(&mut self) -> Result<RegexAst, SqlError> {
         let ast = self.parse_alt()?;
+        if self.peek() == Some(')') {
+            return Err(self.unbalanced());
+        }
         if let Some(ch) = self.peek() {
             return Err(self.err(format!(
                 "Syntax error in regular expression: unexpected '{ch}'"
@@ -340,8 +361,9 @@ impl<'a> RegexParser<'a> {
                 if matches!(node, RegexAst::Assert(_) | RegexAst::Empty) {
                     return Err(self.err("Nothing to repeat in regular expression"));
                 }
-                // Optional non-greedy `?` modifier (boolean match existence is identical).
-                if self.peek() == Some('?') {
+                // A non-greedy `?` changes what matches, not whether something does.
+                let lazy = self.peek() == Some('?');
+                if lazy {
                     self.bump();
                 }
                 // Reject stacked unparenthesized quantifiers like `a**`, `a++`, `a+*`.
@@ -352,6 +374,7 @@ impl<'a> RegexParser<'a> {
                     inner: Box::new(node),
                     min,
                     max,
+                    lazy,
                 };
             }
         }
@@ -442,6 +465,7 @@ impl<'a> RegexParser<'a> {
                 }
                 self.depth += 1;
                 // Support non-capturing group `(?:...)`.
+                let mut group = None;
                 if self.peek() == Some('?') {
                     if self.chars.get(self.pos + 1) == Some(&':') {
                         self.pos += 2;
@@ -450,14 +474,20 @@ impl<'a> RegexParser<'a> {
                             self.err("Unsupported group modifier '(?...)' in regular expression")
                         );
                     }
+                } else {
+                    self.groups += 1;
+                    group = Some(self.groups);
                 }
                 let inner = self.parse_alt();
                 self.depth -= 1;
                 let inner = inner?;
                 if self.bump() != Some(')') {
-                    return Err(self.err("Mismatched parenthesis in regular expression"));
+                    return Err(self.unbalanced());
                 }
-                Ok(inner)
+                Ok(match group {
+                    Some(n) => RegexAst::Group(n, Box::new(inner)),
+                    None => inner,
+                })
             }
             '[' => self.parse_char_class(),
             '\\' => self.parse_escape(),
@@ -645,6 +675,8 @@ enum Inst {
     Assert(AssertKind),
     Jump(usize),
     Split(usize, usize),
+    /// Records the position in a capture slot.
+    Save(usize),
     Match,
 }
 
@@ -653,23 +685,151 @@ enum Inst {
 pub struct CompiledRegex {
     insts: Vec<Inst>,
     flags: RegexFlags,
+    /// Capturing groups, counted only by `compile_captures`.
+    groups: usize,
 }
 
 impl CompiledRegex {
     pub fn compile(pattern: &str, flags: RegexFlags, span: Option<Span>) -> Result<Self, SqlError> {
+        Self::build(pattern, flags, span, false)
+    }
+
+    /// Like `compile`, for [`Self::find`] with the positions of the groups.
+    pub(crate) fn compile_captures(
+        pattern: &str,
+        flags: RegexFlags,
+        span: Option<Span>,
+    ) -> Result<Self, SqlError> {
+        Self::build(pattern, flags, span, true)
+    }
+
+    fn build(
+        pattern: &str,
+        flags: RegexFlags,
+        span: Option<Span>,
+        captures: bool,
+    ) -> Result<Self, SqlError> {
         let mut parser = RegexParser::new(pattern, flags, span)?;
         let ast = parser.parse()?;
         let mut compiler = NfaCompiler {
             insts: Vec::with_capacity(32),
             steps: 0,
             span,
+            captures,
         };
         compiler.emit_ast(&ast)?;
         compiler.push(Inst::Match)?;
         Ok(Self {
             insts: compiler.insts,
             flags,
+            groups: if captures {
+                parser.groups.min(MAX_CAPTURE_GROUPS)
+            } else {
+                0
+            },
         })
+    }
+
+    pub(crate) fn groups(&self) -> usize {
+        self.groups
+    }
+
+    /// The leftmost match that starts at `from` or later, as `[start, end, start1, end1, ..]`
+    /// in characters, `usize::MAX` for a group that took no part. `budget` is reduced by the
+    /// work done; `Err` when it runs out.
+    pub(crate) fn find(
+        &self,
+        chars: &[char],
+        from: usize,
+        budget: &mut u64,
+    ) -> Result<Option<Vec<usize>>, RegexTimeout> {
+        let slots = 2 * (self.groups + 1);
+        let mut curr: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut next: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut visited = vec![usize::MAX; self.insts.len()];
+        let mut stack = Vec::new();
+        let mut found = None;
+        for pos in from..=chars.len() {
+            if found.is_none() {
+                let mut start = vec![usize::MAX; slots];
+                start[0] = pos;
+                self.follow(0, start, chars, pos, &mut curr, &mut visited, &mut stack);
+            }
+            if curr.is_empty() && found.is_some() {
+                break;
+            }
+            let ch = chars.get(pos).copied();
+            next.clear();
+            for (pc, mut saved) in curr.drain(..) {
+                *budget = budget.checked_sub(slots as u64).ok_or(RegexTimeout)?;
+                let matched = match (&self.insts[pc], ch) {
+                    (Inst::Match, _) => {
+                        saved[1] = pos;
+                        found = Some(saved);
+                        // The threads after this one have lower priority.
+                        break;
+                    }
+                    (Inst::Char(c), Some(ch)) => chars_eq(*c, ch, self.flags.case_insensitive),
+                    (Inst::AnyChar, Some(ch)) => self.flags.dot_matches_newline || ch != '\n',
+                    (Inst::Class(cls), Some(ch)) => cls.matches(ch, self.flags.case_insensitive),
+                    _ => false,
+                };
+                if matched {
+                    self.follow(
+                        pc + 1,
+                        saved,
+                        chars,
+                        pos + 1,
+                        &mut next,
+                        &mut visited,
+                        &mut stack,
+                    );
+                }
+            }
+            std::mem::swap(&mut curr, &mut next);
+            *budget = budget.checked_sub(1).ok_or(RegexTimeout)?;
+        }
+        Ok(found)
+    }
+
+    /// Adds to `dst` the threads reachable from `pc` without reading, in priority order.
+    #[allow(clippy::too_many_arguments)] // The buffers of one search.
+    fn follow(
+        &self,
+        pc: usize,
+        saved: Vec<usize>,
+        chars: &[char],
+        pos: usize,
+        dst: &mut Vec<(usize, Vec<usize>)>,
+        visited: &mut [usize],
+        stack: &mut Vec<(usize, Vec<usize>)>,
+    ) {
+        stack.push((pc, saved));
+        while let Some((pc, mut saved)) = stack.pop() {
+            if visited[pc] == pos {
+                continue;
+            }
+            visited[pc] = pos;
+            match self.insts[pc] {
+                Inst::Jump(target) => stack.push((target, saved)),
+                Inst::Split(a, b) => {
+                    stack.push((b, saved.clone()));
+                    stack.push((a, saved));
+                }
+                Inst::Save(slot) => {
+                    saved[slot] = pos;
+                    stack.push((pc + 1, saved));
+                }
+                Inst::Assert(kind) => {
+                    if eval_assert(kind, chars, pos) {
+                        stack.push((pc + 1, saved));
+                    }
+                }
+                Inst::Char(_) | Inst::AnyChar | Inst::Class(_) | Inst::Match => {
+                    dst.push((pc, saved));
+                }
+            }
+        }
     }
 
     /// Evaluates an unanchored match (MySQL `REGEXP` / `REGEXP_LIKE` semantics) in guaranteed
@@ -706,6 +866,7 @@ impl CompiledRegex {
                         stack.push(b);
                         stack.push(a);
                     }
+                    Inst::Save(_) => stack.push(pc + 1),
                     Inst::Assert(kind) => {
                         if eval_assert(kind, &chars, pos) {
                             stack.push(pc + 1);
@@ -750,7 +911,11 @@ impl CompiledRegex {
                     Inst::Char(expected) => chars_eq(*expected, ch, self.flags.case_insensitive),
                     Inst::AnyChar => self.flags.dot_matches_newline || ch != '\n',
                     Inst::Class(cls) => cls.matches(ch, self.flags.case_insensitive),
-                    Inst::Match | Inst::Jump(_) | Inst::Split(_, _) | Inst::Assert(_) => false,
+                    Inst::Match
+                    | Inst::Jump(_)
+                    | Inst::Split(_, _)
+                    | Inst::Save(_)
+                    | Inst::Assert(_) => false,
                 };
                 if matched {
                     add_state(
@@ -792,6 +957,7 @@ struct NfaCompiler {
     insts: Vec<Inst>,
     steps: usize,
     span: Option<Span>,
+    captures: bool,
 }
 
 impl NfaCompiler {
@@ -871,7 +1037,31 @@ impl NfaCompiler {
                 }
                 Ok(())
             }
-            RegexAst::Repeat { inner, min, max } => {
+            RegexAst::Group(n, inner) => {
+                let save = self.captures && *n <= MAX_CAPTURE_GROUPS;
+                if save {
+                    self.push(Inst::Save(2 * n))?;
+                }
+                self.emit_ast(inner)?;
+                if save {
+                    self.push(Inst::Save(2 * n + 1))?;
+                }
+                Ok(())
+            }
+            RegexAst::Repeat {
+                inner,
+                min,
+                max,
+                lazy,
+            } => {
+                // The first branch of a split is the preferred one.
+                let split = |body, after| {
+                    if *lazy {
+                        Inst::Split(after, body)
+                    } else {
+                        Inst::Split(body, after)
+                    }
+                };
                 // Emit `min` mandatory copies.
                 for _ in 0..*min {
                     self.tick()?;
@@ -885,7 +1075,7 @@ impl NfaCompiler {
                         self.emit_ast(inner)?;
                         self.push(Inst::Jump(split_idx))?;
                         let after = self.insts.len();
-                        self.insts[split_idx] = Inst::Split(body_start, after);
+                        self.insts[split_idx] = split(body_start, after);
                     }
                     Some(max_val) => {
                         // Followed by `max_val - min` optional copies (`inner?`).
@@ -896,7 +1086,7 @@ impl NfaCompiler {
                             let body_start = self.insts.len();
                             self.emit_ast(inner)?;
                             let after = self.insts.len();
-                            self.insts[split_idx] = Inst::Split(body_start, after);
+                            self.insts[split_idx] = split(body_start, after);
                         }
                     }
                 }
@@ -1005,8 +1195,6 @@ mod tests {
         for bad in [
             "",
             "[unclosed",
-            "(unclosed",
-            "a)",
             "a{5,2}",
             "*abc",
             "a**",
@@ -1022,6 +1210,11 @@ mod tests {
         }
         let err = RegexFlags::from_collation_and_match_type(false, Some("z"), None).unwrap_err();
         assert_eq!(err.errno, 3685);
+        // MySQL 8.4.9 reports an unbalanced parenthesis as 3691.
+        for bad in ["(unclosed", "a)", "(?:a"] {
+            let err = regex_is_match("abc", bad, flags(false, false, false), None).unwrap_err();
+            assert_eq!(err.errno, 3691, "{bad:?}: {err}");
+        }
     }
 
     #[test]
