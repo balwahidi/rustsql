@@ -1,4 +1,5 @@
 mod correlated;
+mod ordered;
 mod scan;
 
 use std::borrow::Cow;
@@ -24072,6 +24073,22 @@ pub fn try_execute_select_wire_text(
         return Ok(None);
     }
 
+    let aliases = AliasMap::new(&expanded);
+    // A LIMIT over an index order is the general path's work: it stops reading at the limit.
+    if stmt.limit.is_some()
+        && ordered::plan_order(&ordered::Select {
+            stmt,
+            plan: &plan,
+            expanded: &expanded,
+            aliases: &aliases,
+            ctx,
+            params,
+        })?
+        .is_some()
+    {
+        return Ok(None);
+    }
+
     let base_bt = &plan.scope.tables[0];
     if base_bt.schema.columns.len() > 64 {
         return Ok(None);
@@ -24171,7 +24188,6 @@ pub fn try_execute_select_wire_text(
         _ => return Ok(None),
     };
 
-    let aliases = AliasMap::new(&expanded);
     let (order_specs, prefix_group_limit): (Vec<(usize, SortDirection)>, bool) = if range_plan
         .is_unique_const
     {
@@ -25723,6 +25739,28 @@ fn execute_select_inner(
             untyped_nulls,
             derived_collations,
             rows: Vec::new(),
+        });
+    }
+
+    // ORDER BY, MIN, MAX and DISTINCT that an index answers read only what the result needs.
+    let select = ordered::Select {
+        stmt,
+        plan: &plan,
+        expanded: &expanded,
+        aliases: &aliases,
+        ctx,
+        params,
+    };
+    if outer_ctx.is_none()
+        && !exists_early_stop
+        && let Some(rows) =
+            ordered::try_select(store, &select, telemetry.as_deref_mut(), t_query_start)?
+    {
+        return Ok(QueryRows {
+            columns,
+            untyped_nulls,
+            derived_collations,
+            rows,
         });
     }
 
@@ -35891,7 +35929,23 @@ fn explain_select_rows(
             extras.push("Using filesort");
         }
 
-        if !is_identity_order(&plan.exec_order) {
+        let aliases = AliasMap::new(&expanded);
+        let select = ordered::Select {
+            stmt,
+            plan: &plan,
+            expanded: &expanded,
+            aliases: &aliases,
+            ctx,
+            params,
+        };
+        let from_index = if outer.is_none() {
+            ordered::explain_row(store, &select, id, eff_select_type, &poss)?
+        } else {
+            None
+        };
+        if let Some(row) = from_index {
+            main_rows.push(row);
+        } else if !is_identity_order(&plan.exec_order) {
             let rplan = build_reordered_join_plan(store, stmt, &plan, ctx, params)?;
             let driving_bt = &plan.scope.tables[rplan.driving_table_idx];
             let driving_rows = bound_table_row_count(store, driving_bt)?;
@@ -36606,6 +36660,19 @@ fn build_select_plan_tree(
         depth,
     )?;
     let aliases = AliasMap::new(&expanded);
+    let select = ordered::Select {
+        stmt,
+        plan: &plan,
+        expanded: &expanded,
+        aliases: &aliases,
+        ctx,
+        params,
+    };
+    if outer.is_none()
+        && let Some(node) = ordered::explain_tree(store, &select, telemetry)?
+    {
+        return Ok(node.with_select_meta(id, eff_select_type));
+    }
 
     let base_bt = &plan.scope.tables[0];
     let base_alias = &base_bt.alias;

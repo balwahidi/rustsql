@@ -183,6 +183,8 @@ pub struct QueryExecTelemetry {
     pub distinct: Option<OpTiming>,
     pub limit: Option<OpTiming>,
     pub used_covering_count: bool,
+    /// The statement was answered by reading an index in order, without scanning the table.
+    pub used_index_order: bool,
     pub used_streaming_agg: bool,
     pub used_streaming_join: bool,
     pub spilled_bytes: u64,

@@ -109,6 +109,25 @@ impl<'a> RowRef<'a> {
         exact.map_err(|_| SqlError::storage(format!("corrupt integer in column {idx}")))
     }
 
+    /// A stored row, of which the first `width` columns can be read directly.
+    fn encoded(
+        bytes: &'a [u8],
+        columns: &'a [ColumnDef],
+        needed: Option<u64>,
+        width: usize,
+        starts: &'a mut Vec<u32>,
+    ) -> Result<Self, SqlError> {
+        Ok(Self {
+            cells: Cells::Encoded {
+                row: EncodedRow::locate(bytes, columns.len(), width, starts)?,
+                bytes,
+                columns,
+                needed,
+            },
+            decoded: OnceCell::new(),
+        })
+    }
+
     /// The row as the interpreter takes it. Columns the statement does not use are `NULL`.
     fn decoded(&self) -> Result<&[Value], SqlError> {
         match &self.cells {
@@ -301,15 +320,13 @@ impl Scan<'_> {
                                 Step::Stop => return Ok(false),
                             }
                         }
-                        visit(RowRef {
-                            cells: Cells::Encoded {
-                                row: EncodedRow::locate(bytes, columns.len(), width, &mut starts)?,
-                                bytes,
-                                columns,
-                                needed: self.needed,
-                            },
-                            decoded: OnceCell::new(),
-                        })
+                        visit(RowRef::encoded(
+                            bytes,
+                            columns,
+                            self.needed,
+                            width,
+                            &mut starts,
+                        )?)
                     };
                     store.visit_encoded_rows(
                         overlay,
@@ -1957,6 +1974,45 @@ pub(super) struct Scanned<'e> {
 const FIRST_TRIAL_ROWS: usize = 2;
 /// How much longer each trial is than the one before.
 const TRIAL_GROWTH: usize = 8;
+
+/// The `WHERE` clause of a query over one table, for rows that are read outside of a [`Scan`].
+pub(super) struct TableFilter<'e> {
+    filter: RowFilter<'e>,
+    env: Env<'e>,
+    needed: Option<u64>,
+    width: usize,
+    starts: std::cell::RefCell<Vec<u32>>,
+}
+
+impl<'e> TableFilter<'e> {
+    /// `None` if a condition has no compiled form.
+    pub(super) fn new(clause: &'e Expr<'e>, needed: Option<u64>, env: Env<'e>) -> Option<Self> {
+        let mut terms = Vec::new();
+        flatten_and_terms(clause, &mut terms);
+        let compiler = Compiler::new(env);
+        let filter = compiler.filter(None, &terms)?;
+        Some(Self {
+            filter,
+            env,
+            needed,
+            width: compiler.width(),
+            starts: std::cell::RefCell::default(),
+        })
+    }
+
+    pub(super) fn matches(&self, row: &[Value]) -> Result<bool, SqlError> {
+        self.filter.matches(&RowRef::values(row), &self.env)
+    }
+
+    /// Whether a stored row may match. A row that cannot be judged counts as one that does:
+    /// [`Self::matches`] then reports why.
+    pub(super) fn may_match(&self, bytes: &[u8], columns: &[ColumnDef]) -> bool {
+        let mut starts = self.starts.borrow_mut();
+        RowRef::encoded(bytes, columns, self.needed, self.width, &mut starts)
+            .and_then(|row| self.filter.matches(&row, &self.env))
+            .unwrap_or(true)
+    }
+}
 
 /// Reads the first table of a query, filters its rows and, if the select list is given, groups
 /// them. Without grouping at most `limit` rows are returned. Returns `None` if the normal path has
