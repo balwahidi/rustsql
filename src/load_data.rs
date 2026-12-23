@@ -25,7 +25,7 @@ pub const MAX_LOAD_DATA_RECORD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_LOAD_DATA_FIELDS_PER_ROW: usize = 4_096;
 
 /// Maximum number of emitted data rows accepted in a single `LOAD DATA` statement.
-pub const MAX_LOAD_DATA_ROWS: usize = 16_000_000;
+pub const MAX_LOAD_DATA_ROWS: usize = 1_000_000;
 
 /// Maximum decoded in-memory byte budget (`row.len() * size_of::<Value>()` plus `Text`/`Bytes`
 /// payload lengths) accepted for a single `LOAD DATA` statement (1 GiB).
