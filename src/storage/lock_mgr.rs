@@ -10,7 +10,7 @@ use crate::error::SqlError;
 pub const DEFAULT_LOCK_WAIT_TIMEOUT_MS: u64 = 5_000;
 
 /// Maximum concurrent row/unique locks held by a single transaction before failing closed (`1206`).
-pub const DEFAULT_MAX_LOCKS_PER_TX: usize = 100_000;
+pub const DEFAULT_MAX_LOCKS_PER_TX: usize = 4_000_000;
 
 // ============================================================================
 // Level 0 / Level 1.5 Owned Writer-Preferring RwLock (`SchemaLock`)
@@ -1291,7 +1291,8 @@ impl RowLockManager {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut remove_tx_entry = false;
             if let Some(held) = st.held_by.get_mut(&tx_id) {
-                if let Some(pos) = held.iter().position(|k| k == key) {
+                // From the end: locks given back early are mostly the last ones taken.
+                if let Some(pos) = held.iter().rposition(|k| k == key) {
                     held.swap_remove(pos);
                 }
                 remove_tx_entry = held.is_empty();

@@ -54,7 +54,9 @@ use crate::storage::format::{
     INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, RowColFilter, decode_u64_key,
     encode_f64_key, encode_i32_key, encode_i64_key, encode_index_col, next_prefix_key,
 };
-use crate::storage::mvcc::{MvccVersionStore, RowMutation, TxWriteBuffer, VersionLookup};
+use crate::storage::mvcc::{
+    KeyBounds, MvccVersionStore, RowMutation, TxWriteBuffer, VersionLookup,
+};
 use crate::storage::tx::TxOverlay;
 use crate::storage::{
     PersistentStore, PkRowChunk, ResolvedPkLookup, ResolvedSecLookup, TableLayoutMode,
@@ -970,15 +972,19 @@ impl<'a> QueryStore<'a> {
             && let Some(wb) = snap.write_buf
             && let Some(muts) = wb.table_mutations(table_id)
         {
-            for (k, m) in muts {
-                if key_in_bounds(k, start, start_inc, end, end_inc) {
-                    match m {
-                        RowMutation::Upsert { row, .. } => {
-                            map.insert(k.clone(), row.clone());
-                        }
-                        RowMutation::Delete => {
-                            map.remove(k);
-                        }
+            // The range only, not every row the transaction has written.
+            let from = start.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
+            let in_range = muts
+                .range::<[u8], _>((from, std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| end.is_none_or(|e| k.as_slice() <= e))
+                .filter(|(k, _)| key_in_bounds(k, start, start_inc, end, end_inc));
+            for (k, m) in in_range {
+                match m {
+                    RowMutation::Upsert { row, .. } => {
+                        map.insert(k.clone(), row.clone());
+                    }
+                    RowMutation::Delete => {
+                        map.remove(k);
                     }
                 }
             }
@@ -1172,19 +1178,21 @@ impl<'a> QueryStore<'a> {
             }
         }
 
-        // Source C: transaction's own uncommitted local mutations.
-        if has_local
-            && let Some(wb) = snap.write_buf
-            && let Some(muts) = wb.table_mutations(table_id)
-        {
-            for (ck, m) in muts {
-                match m {
-                    RowMutation::Upsert { row, .. } => {
-                        candidates.insert(ck.clone(), row.clone());
-                    }
-                    RowMutation::Delete => {
-                        candidates.remove(ck);
-                    }
+        // Source C: transaction's own uncommitted local mutations. Deleted rows never got into
+        // the candidates above.
+        if has_local && let Some(wb) = snap.write_buf {
+            let bounds = KeyBounds {
+                start,
+                start_inc,
+                end,
+                end_inc,
+            };
+            let keys = wb
+                .keys_in_bounds(table_id, Some(idx_pos), schema, Some(layout_mode), bounds)
+                .map_err(SqlError::from)?;
+            for ck in keys {
+                if let Some(RowMutation::Upsert { row, .. }) = wb.get_mutation(table_id, &ck) {
+                    candidates.insert(ck, row.clone());
                 }
             }
         }

@@ -89,7 +89,7 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--max-packet-bytes <N>] [--max-undo-bytes <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--max-packet-bytes <N>] [--max-undo-bytes <N>] [--max-transaction-bytes <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
            rustsql archive-verify --wal-archive <DIR>\n  \
@@ -123,6 +123,9 @@ fn print_root_help() {
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
            --max-packet-bytes <N>   max_allowed_packet, the largest statement or parameter (default: 67108864)\n  \
            --max-undo-bytes <N>     Row history kept for open snapshots, in memory (default: 536870912)\n  \
+           --max-transaction-bytes <N>\n  \
+                                    Pages one transaction may change, in bytes; half as much in\n  \
+                                    buffered rows. All of it is kept in memory (default: 1073741824)\n  \
            --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
            --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
            --max-execution-time-ms <MS>  Default per-query execution timeout in milliseconds\n  \
@@ -131,7 +134,7 @@ fn print_root_help() {
            --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)\n  \
            --replication-port <PORT>   Loopback replication listener port (0 for ephemeral)\n  \
            --max-replicas <N>          Max concurrent replicas (default: 16)\n  \
-           --wal-keep-bytes <BYTES>    Completed WAL kept on disk in <data-dir>/rustsql.replwal for replicas (default: 1 GiB when replication enabled)\n  \
+           --wal-keep-bytes <BYTES>    Completed WAL kept on disk in <data-dir>/rustsql.replwal for replicas (default with replication: twice --max-transaction-bytes, 2 GiB)\n  \
            --replica-of <HOST:PORT>    Start as async standby replicating from primary (password via RUSTSQL_REPLICA_PASSWORD or RUSTSQL_PASSWORD)\n  \
            --replica-user <USER>       Replication user for --replica-of (defaults to --user)\n  \
            --replica-tls-ca <PATH>     PEM CA certificate for TLS verification to --replica-of"
@@ -153,6 +156,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
     let mut max_undo_bytes: Option<usize> = None;
+    let mut max_transaction_bytes: Option<usize> = None;
     // Stage 7:
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -233,6 +237,8 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             max_packet_bytes = Some(parsed);
         } else if flag_matches(arg, "--max-undo-bytes") {
             max_undo_bytes = Some(parse_flag_num(args, &mut i, "--max-undo-bytes")?);
+        } else if flag_matches(arg, "--max-transaction-bytes") {
+            max_transaction_bytes = Some(parse_flag_num(args, &mut i, "--max-transaction-bytes")?);
         } else if flag_matches(arg, "--tls-cert") {
             tls_cert = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-cert")?));
         } else if flag_matches(arg, "--tls-key") {
@@ -304,6 +310,9 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     }
     if let Some(max_undo) = max_undo_bytes {
         config = config.with_max_undo_bytes(max_undo);
+    }
+    if let Some(max_tx) = max_transaction_bytes {
+        config = config.with_max_transaction_bytes(max_tx);
     }
     if let Some(dir) = data_dir {
         config = config.with_data_dir(dir);

@@ -51,6 +51,8 @@ pub struct ServerConfig {
     pub max_packet_bytes: usize,
     /// Bound on the row history kept for open snapshots (`None` = the catalog's own).
     pub max_undo_bytes: Option<usize>,
+    /// Bound on what one transaction may change (`None` = the catalog's own).
+    pub max_transaction_bytes: Option<usize>,
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     pub data_dir: Option<PathBuf>,
@@ -101,6 +103,7 @@ impl fmt::Debug for ServerConfig {
             .field("max_connections", &self.max_connections)
             .field("max_packet_bytes", &self.max_packet_bytes)
             .field("max_undo_bytes", &self.max_undo_bytes)
+            .field("max_transaction_bytes", &self.max_transaction_bytes)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("data_dir", &self.data_dir)
@@ -144,6 +147,7 @@ impl ServerConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_packet_bytes: DEFAULT_MAX_PACKET_BYTES,
             max_undo_bytes: None,
+            max_transaction_bytes: None,
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
             data_dir: None,
@@ -180,6 +184,11 @@ impl ServerConfig {
 
     pub fn with_max_undo_bytes(mut self, max_undo_bytes: usize) -> Self {
         self.max_undo_bytes = Some(max_undo_bytes);
+        self
+    }
+
+    pub fn with_max_transaction_bytes(mut self, max_transaction_bytes: usize) -> Self {
+        self.max_transaction_bytes = Some(max_transaction_bytes);
         self
     }
 
@@ -400,7 +409,12 @@ impl LoopbackServer {
         let standby_mode = config.replica_of.is_some();
         let wal_keep_bytes = config.wal_keep_bytes.unwrap_or_else(|| {
             if config.replication_port.is_some() {
-                crate::storage::tx::DEFAULT_WAL_KEEP_BYTES
+                // Room for the largest commit a replica may still have to fetch.
+                let largest = config
+                    .max_transaction_bytes
+                    .unwrap_or(crate::storage::tx::DEFAULT_MAX_TRANSACTION_BYTES)
+                    as u64;
+                crate::storage::tx::DEFAULT_WAL_KEEP_BYTES.max(largest.saturating_mul(2))
             } else {
                 0
             }
@@ -482,6 +496,9 @@ impl LoopbackServer {
         // side-effect files.
         if let Some(bytes) = config.max_undo_bytes {
             catalog.mvcc().set_max_undo_bytes(bytes);
+        }
+        if let Some(bytes) = config.max_transaction_bytes {
+            catalog.set_max_transaction_bytes(bytes);
         }
         let runtime_config = crate::runtime_config::RuntimeConfig::from_server_config(
             &config,

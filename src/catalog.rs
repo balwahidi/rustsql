@@ -2,7 +2,7 @@ use std::collections::btree_map::Keys;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::collation::Collation;
@@ -2838,6 +2838,8 @@ pub struct SharedCatalog {
     lock_mgr: Arc<RowLockManager>,
     mvcc: Arc<MvccVersionStore>,
     wal: Option<Arc<WalCoordinator>>,
+    /// The most bytes one transaction may change (`--max-transaction-bytes`).
+    max_transaction_bytes: Arc<AtomicUsize>,
     schema_version: Arc<AtomicU64>,
     stats_version: Arc<AtomicU64>,
     /// Leaf lock caching `Arc<TableStats>` per canonical storage key. Never acquire another lock
@@ -2897,6 +2899,9 @@ impl SharedCatalog {
             lock_mgr: Arc::new(RowLockManager::new()),
             mvcc: Arc::new(MvccVersionStore::new()),
             wal,
+            max_transaction_bytes: Arc::new(AtomicUsize::new(
+                crate::storage::tx::DEFAULT_MAX_TRANSACTION_BYTES,
+            )),
             schema_version: Arc::new(AtomicU64::new(1)),
             stats_version: Arc::new(AtomicU64::new(1)),
             stats_cache: Arc::new(RwLock::new(initial_stats)),
@@ -3141,6 +3146,20 @@ impl SharedCatalog {
 
     pub fn mvcc(&self) -> &Arc<MvccVersionStore> {
         &self.mvcc
+    }
+
+    pub fn max_transaction_bytes(&self) -> usize {
+        self.max_transaction_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Changes how much one transaction may change (`--max-transaction-bytes`).
+    pub fn set_max_transaction_bytes(&self, bytes: usize) {
+        let max = usize::try_from(crate::storage::tx::MAX_TRANSACTION_BYTES).unwrap_or(usize::MAX);
+        let bytes = bytes.clamp(64 * 1024, max);
+        self.max_transaction_bytes.store(bytes, Ordering::Relaxed);
+        if let Some(store) = self.lock().persistent_store_mut() {
+            store.set_max_tx_dirty_pages(bytes / crate::storage::format::PAGE_SIZE);
+        }
     }
 
     pub fn wal_coordinator(&self) -> Option<&Arc<WalCoordinator>> {

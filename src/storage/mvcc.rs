@@ -1,17 +1,21 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use crate::catalog::TableSchema;
 use crate::error::SqlError;
-use crate::storage::format::StorageError;
+use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix};
 use crate::storage::lock_mgr::{LockKey, RowLockManager};
+use crate::storage::{TableLayoutMode, build_secondary_index_key};
 use crate::types::Value;
 
 /// Default upper bound on retained in-memory MVCC undo history (`512 MiB`, `--max-undo-bytes`).
 pub const DEFAULT_MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
 
-/// Default upper bound on a single transaction's logical write buffer (`8 MiB`).
-pub const DEFAULT_MAX_WRITE_BUF_BYTES: usize = 8 * 1024 * 1024;
+/// Default upper bound on a single transaction's logical write buffer (`512 MiB`).
+pub const DEFAULT_MAX_WRITE_BUF_BYTES: usize =
+    crate::storage::tx::DEFAULT_MAX_TRANSACTION_BYTES / 2;
 
 /// Supported MySQL transaction isolation levels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -715,19 +719,95 @@ impl RowMutation {
 
 #[derive(Debug)]
 struct LogicalStatementSavepoint {
-    prev_mutations: Vec<(u32, Vec<u8>, Option<RowMutation>)>,
+    journal_len: usize,
     prev_approx_bytes: usize,
     prev_next_heap_seq: u64,
     /// Row/unique locks newly acquired ONLY during this statement (released if statement errors!).
     stmt_acquired_locks: Vec<LockKey>,
 }
 
-/// Reusable snapshot of `TxWriteBuffer` captured for SQL `SAVEPOINT`.
+/// Mark in the journal of a `TxWriteBuffer`, taken for SQL `SAVEPOINT`.
 #[derive(Debug, Clone)]
 pub struct WriteBufferSavepoint {
-    tables: BTreeMap<u32, BTreeMap<Vec<u8>, RowMutation>>,
+    journal_len: usize,
     next_heap_seq: u64,
     approx_bytes: usize,
+    /// While this is held the buffer keeps what it takes to come back here.
+    _keeps_journal: Arc<()>,
+}
+
+/// What a buffered row was before a change.
+#[derive(Debug)]
+struct JournalEntry {
+    table_id: u32,
+    key: Vec<u8>,
+    prev: Option<RowMutation>,
+}
+
+impl JournalEntry {
+    fn approx_bytes(&self) -> usize {
+        self.prev
+            .as_ref()
+            .map_or(32 + self.key.len(), |m| m.approx_bytes(self.key.len()))
+    }
+}
+
+/// A key range as the index scans take it.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyBounds<'a> {
+    pub start: Option<&'a [u8]>,
+    pub start_inc: bool,
+    pub end: Option<&'a [u8]>,
+    pub end_inc: bool,
+}
+
+impl KeyBounds<'_> {
+    fn contains(&self, key: &[u8]) -> bool {
+        self.start
+            .is_none_or(|s| key > s || (self.start_inc && key == s))
+            && !self.is_past(key)
+    }
+
+    fn is_past(&self, key: &[u8]) -> bool {
+        self.end
+            .is_some_and(|e| key > e || (!self.end_inc && key == e))
+    }
+}
+
+/// `(table_id, index position, whether its keys carry the row's place)`.
+type IndexId = (u32, usize, bool);
+
+/// Buffered rows looked through one by one before an index is kept for them.
+const SCANNED_BUFFER_ROWS: usize = 64;
+
+/// The buffered rows of one table in the order of one of its indexes, kept in step with the
+/// writes. Without it a transaction slows down with every row it has written.
+#[derive(Debug)]
+struct BufferedIndex {
+    schema: Arc<TableSchema>,
+    /// `None` for an index of the indexed columns alone, without the row's place behind them.
+    layout_mode: Option<TableLayoutMode>,
+    /// `(index key, row key)`.
+    keys: BTreeSet<(Vec<u8>, Vec<u8>)>,
+}
+
+fn buffered_index_key(
+    schema: &TableSchema,
+    layout_mode: Option<TableLayoutMode>,
+    idx_pos: usize,
+    row_key: &[u8],
+    row: &[Value],
+) -> Result<Vec<u8>, StorageError> {
+    let columns = &schema.indexes[idx_pos].columns;
+    let Some(layout_mode) = layout_mode else {
+        return encode_index_prefix(row, &schema.columns, columns).map(|(prefix, _)| prefix);
+    };
+    // Rows that have no row id yet all sort as row 0.
+    let row_id = (layout_mode == TableLayoutMode::RowId).then(|| match row_key.len() {
+        8 => decode_u64_key(row_key).unwrap_or(0),
+        _ => 0,
+    });
+    build_secondary_index_key(layout_mode, schema, columns, row, row_id).map(|(key, _, _)| key)
 }
 
 /// Private per-transaction logical row overlay enabling concurrent multi-statement transactions
@@ -739,6 +819,13 @@ pub struct TxWriteBuffer {
     pub approx_bytes: usize,
     pub max_bytes: usize,
     savepoint: Option<LogicalStatementSavepoint>,
+    /// Changes to undo, for the open statement and for SQL savepoints.
+    journal: Vec<JournalEntry>,
+    journal_bytes: usize,
+    /// Cloned into every live [`WriteBufferSavepoint`].
+    journal_users: Arc<()>,
+    /// Built when first asked for.
+    indexes: Mutex<HashMap<IndexId, BufferedIndex>>,
 }
 
 impl Default for TxWriteBuffer {
@@ -755,6 +842,10 @@ impl TxWriteBuffer {
             approx_bytes: 0,
             max_bytes: max_bytes.max(1024),
             savepoint: None,
+            journal: Vec::new(),
+            journal_bytes: 0,
+            journal_users: Arc::new(()),
+            indexes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -765,18 +856,170 @@ impl TxWriteBuffer {
     /// Captures a reusable snapshot of all buffered writes for SQL `SAVEPOINT`.
     pub fn capture_savepoint(&self) -> WriteBufferSavepoint {
         WriteBufferSavepoint {
-            tables: self.tables.clone(),
+            journal_len: self.journal.len(),
             next_heap_seq: self.next_heap_seq,
             approx_bytes: self.approx_bytes,
+            _keeps_journal: Arc::clone(&self.journal_users),
         }
     }
 
     /// Restores buffered writes to a previously captured SQL `SAVEPOINT`.
     pub fn restore_savepoint(&mut self, sp: &WriteBufferSavepoint) {
-        self.tables = sp.tables.clone();
+        self.undo_to(sp.journal_len);
         self.next_heap_seq = sp.next_heap_seq;
         self.approx_bytes = sp.approx_bytes;
         self.savepoint = None;
+    }
+
+    fn has_savepoints(&self) -> bool {
+        Arc::strong_count(&self.journal_users) > 1
+    }
+
+    /// Takes back every change after the first `journal_len`, newest first.
+    fn undo_to(&mut self, journal_len: usize) {
+        while self.journal.len() > journal_len {
+            let Some(entry) = self.journal.pop() else {
+                break;
+            };
+            self.journal_bytes = self.journal_bytes.saturating_sub(entry.approx_bytes());
+            self.put(entry.table_id, entry.key, entry.prev);
+        }
+    }
+
+    fn forget_journal_if_unused(&mut self) {
+        if !self.has_savepoints() {
+            self.journal = Vec::new();
+            self.journal_bytes = 0;
+        }
+    }
+
+    /// Sets or removes a buffered row, keeping the indexes in step. Returns what was there.
+    fn put(
+        &mut self,
+        table_id: u32,
+        key: Vec<u8>,
+        new: Option<RowMutation>,
+    ) -> Option<RowMutation> {
+        let indexes = self
+            .indexes
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let indexed = indexes.keys().any(|&(t, ..)| t == table_id);
+        let index_key = indexed.then(|| key.clone());
+        let prev = match new {
+            Some(m) => self.tables.entry(table_id).or_default().insert(key, m),
+            None => {
+                let table = self.tables.get_mut(&table_id);
+                let removed = table.and_then(|t| t.remove(&key));
+                if self.tables.get(&table_id).is_some_and(BTreeMap::is_empty) {
+                    self.tables.remove(&table_id);
+                }
+                removed
+            }
+        };
+        if let Some(key) = index_key {
+            let new = self.tables.get(&table_id).and_then(|t| t.get(&key));
+            // An index that cannot follow is dropped, and rebuilt when next needed.
+            indexes.retain(|&(t, idx_pos, _), index| {
+                if t != table_id {
+                    return true;
+                }
+                let key_of = |row: &[Value]| {
+                    buffered_index_key(&index.schema, index.layout_mode, idx_pos, &key, row)
+                };
+                if let Some(RowMutation::Upsert { row, .. }) = &prev {
+                    let Ok(old) = key_of(row) else { return false };
+                    index.keys.remove(&(old, key.clone()));
+                }
+                if let Some(RowMutation::Upsert { row, .. }) = new {
+                    let Ok(added) = key_of(row) else { return false };
+                    index.keys.insert((added, key.clone()));
+                }
+                true
+            });
+        }
+        prev
+    }
+
+    /// Keys of the buffered rows whose indexed columns encode to exactly `prefix`.
+    pub fn keys_with_prefix(
+        &self,
+        table_id: u32,
+        idx_pos: usize,
+        schema: &TableSchema,
+        prefix: &[u8],
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let exactly = KeyBounds {
+            start: Some(prefix),
+            start_inc: true,
+            end: Some(prefix),
+            end_inc: true,
+        };
+        self.keys_in_bounds(table_id, Some(idx_pos), schema, None, exactly)
+    }
+
+    /// Keys of the buffered rows of a table that fall in `bounds`: of index `idx_pos`, or of the
+    /// primary key when there is none. Deleted rows are not listed.
+    pub fn keys_in_bounds(
+        &self,
+        table_id: u32,
+        idx_pos: Option<usize>,
+        schema: &TableSchema,
+        layout_mode: Option<TableLayoutMode>,
+        bounds: KeyBounds<'_>,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let Some(rows) = self.tables.get(&table_id) else {
+            return Ok(Vec::new());
+        };
+        let Some(idx_pos) = idx_pos else {
+            let from = bounds.start.map_or(Bound::Unbounded, Bound::Included);
+            return Ok(rows
+                .range::<[u8], _>((from, Bound::Unbounded))
+                .take_while(|(key, _)| !bounds.is_past(key))
+                .filter(|(key, m)| bounds.contains(key) && matches!(m, RowMutation::Upsert { .. }))
+                .map(|(key, _)| key.clone())
+                .collect());
+        };
+        let upserts = || {
+            rows.iter().filter_map(|(key, m)| match m {
+                RowMutation::Upsert { row, .. } => Some((key, row)),
+                RowMutation::Delete => None,
+            })
+        };
+        let key_of =
+            |key: &[u8], row: &[Value]| buffered_index_key(schema, layout_mode, idx_pos, key, row);
+        if rows.len() <= SCANNED_BUFFER_ROWS {
+            let mut found = Vec::new();
+            for (key, row) in upserts() {
+                if bounds.contains(&key_of(key, row)?) {
+                    found.push(key.clone());
+                }
+            }
+            return Ok(found);
+        }
+        let mut indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = match indexes.entry((table_id, idx_pos, layout_mode.is_some())) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut keys = BTreeSet::new();
+                for (key, row) in upserts() {
+                    keys.insert((key_of(key, row)?, key.clone()));
+                }
+                entry.insert(BufferedIndex {
+                    schema: Arc::new(schema.clone()),
+                    layout_mode,
+                    keys,
+                })
+            }
+        };
+        let from = (bounds.start.unwrap_or_default().to_vec(), Vec::new());
+        Ok(index
+            .keys
+            .range(from..)
+            .take_while(|(index_key, _)| !bounds.is_past(index_key))
+            .filter(|(index_key, _)| bounds.contains(index_key))
+            .map(|(_, key)| key.clone())
+            .collect())
     }
 
     pub fn has_table_writes(&self, table_id: u32) -> bool {
@@ -798,7 +1041,7 @@ impl TxWriteBuffer {
     /// Starts an O(touched-rows) statement savepoint for atomic statement-level rollback.
     pub fn begin_statement(&mut self) {
         self.savepoint = Some(LogicalStatementSavepoint {
-            prev_mutations: Vec::new(),
+            journal_len: self.journal.len(),
             prev_approx_bytes: self.approx_bytes,
             prev_next_heap_seq: self.next_heap_seq,
             stmt_acquired_locks: Vec::new(),
@@ -824,6 +1067,7 @@ impl TxWriteBuffer {
     /// Finalizes the active statement savepoint (locks remain held until tx COMMIT/ROLLBACK).
     pub fn commit_statement(&mut self) {
         self.savepoint = None;
+        self.forget_journal_if_unused();
     }
 
     /// Rolls back ONLY the changes and newly-acquired locks of the failing statement, keeping all
@@ -832,28 +1076,12 @@ impl TxWriteBuffer {
         let Some(sp) = self.savepoint.take() else {
             return;
         };
-        for (table_id, key, prev) in sp.prev_mutations.into_iter().rev() {
-            match prev {
-                Some(old_mut) => {
-                    self.tables
-                        .entry(table_id)
-                        .or_default()
-                        .insert(key, old_mut);
-                }
-                None => {
-                    if let Some(tbl) = self.tables.get_mut(&table_id) {
-                        tbl.remove(&key);
-                        if tbl.is_empty() {
-                            self.tables.remove(&table_id);
-                        }
-                    }
-                }
-            }
-        }
+        self.undo_to(sp.journal_len);
+        self.forget_journal_if_unused();
         self.approx_bytes = sp.prev_approx_bytes;
         self.next_heap_seq = sp.prev_next_heap_seq;
-        for lk in sp.stmt_acquired_locks {
-            lock_mgr.release_key(tx_id, &lk);
+        for lk in sp.stmt_acquired_locks.iter().rev() {
+            lock_mgr.release_key(tx_id, lk);
         }
     }
 
@@ -921,30 +1149,30 @@ impl TxWriteBuffer {
             .approx_bytes
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
-        if projected > self.max_bytes {
+        // What SQL savepoints keep alive counts too.
+        let kept = if self.has_savepoints() {
+            self.journal_bytes
+        } else {
+            0
+        };
+        if projected.saturating_add(kept) > self.max_bytes {
             return Err(SqlError::from(StorageError::TransactionTooLarge {
                 dirty_pages: projected.div_ceil(8192),
                 max_pages: self.max_bytes.div_ceil(8192),
             }));
         }
 
-        let prev = match new_val {
-            Some(m) => self
-                .tables
-                .entry(table_id)
-                .or_default()
-                .insert(key.clone(), m),
-            None => {
-                let removed = self.tables.get_mut(&table_id).and_then(|t| t.remove(&key));
-                if self.tables.get(&table_id).is_some_and(BTreeMap::is_empty) {
-                    self.tables.remove(&table_id);
-                }
-                removed
-            }
-        };
-
-        if let Some(sp) = &mut self.savepoint {
-            sp.prev_mutations.push((table_id, key, prev));
+        if self.savepoint.is_some() || self.has_savepoints() {
+            let prev = self.put(table_id, key.clone(), new_val);
+            let entry = JournalEntry {
+                table_id,
+                key,
+                prev,
+            };
+            self.journal_bytes += entry.approx_bytes();
+            self.journal.push(entry);
+        } else {
+            self.put(table_id, key, new_val);
         }
         self.approx_bytes = projected;
         Ok(())

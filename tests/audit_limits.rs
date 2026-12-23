@@ -575,3 +575,154 @@ fn a_full_undo_space_fails_the_oldest_snapshot_and_not_the_writers() {
     assert_eq!(old.query("SELECT v FROM u WHERE id = 100"), one("kept"));
     assert_eq!(first_letters(&mut old, "t"), all("c"));
 }
+
+// ---------------------------------------------------------------------------
+// Transaction size
+// ---------------------------------------------------------------------------
+
+/// A server that keeps its data on disk, in a directory removed with it.
+struct DiskServer {
+    server: Option<LoopbackServer>,
+    dir: std::path::PathBuf,
+}
+
+impl DiskServer {
+    fn new(label: &str, configure: impl FnOnce(ServerConfig) -> ServerConfig) -> Self {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("rustsql_limits_{label}_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ServerConfig::new(0, "app", "secret", "appdb").with_data_dir(&dir);
+        let server = Some(LoopbackServer::bind(configure(config)).unwrap());
+        Self { server, dir }
+    }
+
+    fn port(&self) -> u16 {
+        self.server.as_ref().unwrap().port()
+    }
+}
+
+impl Drop for DiskServer {
+    fn drop(&mut self) {
+        self.server.take();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `rows` rows of about 1.5 KB each.
+fn wide_table(c: &mut Client, rows: u32) {
+    let create = "CREATE TABLE w (id INT PRIMARY KEY, n INT, v VARCHAR(2000), KEY (n))";
+    assert_eq!(c.query(create), OK);
+    let text = "a".repeat(1500);
+    let mut id = 0;
+    while id < rows {
+        let end = rows.min(id + 500);
+        let values: Vec<String> = (id..end).map(|i| format!("({i}, {i}, '{text}')")).collect();
+        assert_eq!(
+            c.query(&format!("INSERT INTO w VALUES {}", values.join(","))),
+            OK
+        );
+        id = end;
+    }
+}
+
+#[test]
+fn a_change_to_every_row_commits() {
+    let server = DiskServer::new("every_row", |c| c);
+    let mut c = Client::connect(server.port());
+    wide_table(&mut c, 8000);
+    assert_eq!(c.query("UPDATE w SET v = CONCAT('b', v)"), OK);
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM w WHERE LEFT(v, 1) = 'b'"),
+        one(8000)
+    );
+    assert_eq!(c.query("ALTER TABLE w ADD COLUMN extra INT DEFAULT 7"), OK);
+    assert_eq!(c.query("SELECT COUNT(*) FROM w WHERE extra = 7"), one(8000));
+    assert_eq!(c.query("CREATE INDEX by_extra ON w (extra, n)"), OK);
+    assert_eq!(c.query("BEGIN"), OK);
+    assert_eq!(c.query("DELETE FROM w"), OK);
+    assert_eq!(c.query("SELECT COUNT(*) FROM w"), one(0));
+    assert_eq!(c.query("ROLLBACK"), OK);
+    assert_eq!(c.query("DELETE FROM w"), OK);
+    assert_eq!(c.query("SELECT COUNT(*) FROM w"), one(0));
+}
+
+#[test]
+fn a_transaction_over_the_limit_fails_and_leaves_no_trace() {
+    let server = DiskServer::new("too_large", |c| c.with_max_transaction_bytes(4 << 20));
+    let mut c = Client::connect(server.port());
+    wide_table(&mut c, 4000);
+    let unchanged = |c: &mut Client| {
+        assert_eq!(
+            c.query("SELECT COUNT(*) FROM w WHERE LEFT(v, 1) = 'a'"),
+            one(4000)
+        );
+    };
+    assert_eq!(c.query("UPDATE w SET v = CONCAT('b', v)"), Err(1197));
+    unchanged(&mut c);
+    assert_eq!(c.query("DELETE FROM w"), Err(1197));
+    unchanged(&mut c);
+    // A statement too large for the open transaction is undone; the transaction goes on.
+    assert_eq!(c.query("BEGIN"), OK);
+    assert_eq!(c.query("UPDATE w SET n = -1 WHERE id = 0"), OK);
+    assert_eq!(c.query("UPDATE w SET v = CONCAT('b', v)"), Err(1197));
+    assert_eq!(c.query("COMMIT"), OK);
+    unchanged(&mut c);
+    assert_eq!(c.query("SELECT n FROM w WHERE id = 0"), one(-1));
+}
+
+/// More buffered rows than are looked through one by one, so the transaction's own indexes are
+/// used. Checked against MySQL 8.4.9.
+#[test]
+fn a_transaction_finds_its_own_rows_through_every_index() {
+    let server = server(None);
+    let mut c = Client::connect(server.port());
+    let create = "CREATE TABLE u (id INT PRIMARY KEY, email VARCHAR(40) UNIQUE, n INT, KEY (n))";
+    assert_eq!(c.query(create), OK);
+    assert_eq!(c.query("INSERT INTO u VALUES (1000, 'old@x', 3)"), OK);
+    assert_eq!(c.query("BEGIN"), OK);
+    for id in 0..200 {
+        let sql = format!("INSERT INTO u VALUES ({id}, 'm{id}@x', {})", id % 10);
+        assert_eq!(c.query(&sql), OK);
+    }
+    let checks = |c: &mut Client, with_n_3: u32, email_7: u32| {
+        assert_eq!(c.query("SELECT COUNT(*) FROM u WHERE n = 3"), one(with_n_3));
+        assert_eq!(
+            c.query("SELECT id FROM u WHERE email = 'm7@x'"),
+            one(email_7)
+        );
+        let range = c.query("SELECT COUNT(*) FROM u WHERE id BETWEEN 10 AND 19");
+        assert_eq!(range, one(10));
+    };
+    checks(&mut c, 21, 7);
+    assert_eq!(c.query("INSERT INTO u VALUES (500, 'm7@x', 0)"), Err(1062));
+    assert_eq!(c.query("INSERT INTO u VALUES (500, 'old@x', 0)"), Err(1062));
+    assert_eq!(c.query("SAVEPOINT a"), OK);
+    assert_eq!(c.query("UPDATE u SET n = 3 WHERE email = 'm7@x'"), OK);
+    assert_eq!(c.query("UPDATE u SET email = 'z@x' WHERE id = 7"), OK);
+    assert_eq!(c.query("UPDATE u SET n = 99 WHERE n = 3 AND id < 100"), OK);
+    assert_eq!(c.query("SELECT COUNT(*) FROM u WHERE n = 99"), one(11));
+    assert_eq!(c.query("SELECT id FROM u WHERE email = 'z@x'"), one(7));
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM u WHERE email = 'm7@x'"),
+        one(0)
+    );
+    // The old address is free again, and the new one is taken.
+    assert_eq!(c.query("INSERT INTO u VALUES (500, 'm7@x', 1)"), OK);
+    assert_eq!(c.query("INSERT INTO u VALUES (501, 'z@x', 1)"), Err(1062));
+    assert_eq!(c.query("SAVEPOINT b"), OK);
+    assert_eq!(c.query("DELETE FROM u WHERE n = 3"), OK);
+    assert_eq!(c.query("SELECT COUNT(*) FROM u WHERE n = 3"), one(0));
+    assert_eq!(c.query("SELECT COUNT(*) FROM u"), one(191));
+    assert_eq!(c.query("ROLLBACK TO SAVEPOINT b"), OK);
+    assert_eq!(c.query("SELECT COUNT(*) FROM u"), one(202));
+    assert_eq!(c.query("ROLLBACK TO SAVEPOINT a"), OK);
+    checks(&mut c, 21, 7);
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM u WHERE email = 'z@x'"),
+        one(0)
+    );
+    assert_eq!(c.query("SELECT COUNT(*) FROM u"), one(201));
+    assert_eq!(c.query("COMMIT"), OK);
+    checks(&mut c, 21, 7);
+}

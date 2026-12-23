@@ -67,8 +67,8 @@ use crate::storage::lock_mgr::{
     SchemaReadGuard, SchemaWriteGuard, TryLockResult, TxLockToken, TxMetadataLocks,
 };
 use crate::storage::mvcc::{
-    BeforeImage, IsolationLevel, ReadViewGuard, RowMutation, TxWriteBuffer, WriteBufferSavepoint,
-    is_synthetic_heap_key,
+    BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
+    WriteBufferSavepoint, is_synthetic_heap_key,
 };
 use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
@@ -1459,7 +1459,7 @@ impl ConcurrentTx {
             metadata_locks: TxMetadataLocks::new(Arc::clone(sc.metadata_locks())),
             schema_read_guard: None,
             read_view: None,
-            write_buf: TxWriteBuffer::default(),
+            write_buf: TxWriteBuffer::new(sc.max_transaction_bytes() / 2),
             base_staged_epoch: None,
             counted_as_writer: false,
             is_autocommit,
@@ -29145,6 +29145,8 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
             let before_images = store
                 .apply_logical_write_buffer_in_tx(&mut overlay, &tx.write_buf)
                 .map_err(SqlError::from)?;
+            // Not needed from here on, and a large commit needs the memory.
+            tx.write_buf = TxWriteBuffer::default();
             sc.mvcc().make_undo_room(&before_images);
             let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
             if let Some(ref t) = ticket {
@@ -29374,19 +29376,20 @@ fn find_unique_owner_in_concurrent_tx(
     excluded_cks: &HashSet<&[u8]>,
 ) -> Result<Option<Vec<u8>>, SqlError> {
     let idx = &schema.indexes[idx_pos];
-    if let Some(muts) = tx.write_buf.table_mutations(table_id) {
-        for (buf_ck, m) in muts {
-            if excluded_cks.contains(buf_ck.as_slice()) {
-                continue;
-            }
-            if let RowMutation::Upsert { row: buf_row, .. } = m {
-                let (buf_prefix, buf_null) =
-                    encode_index_prefix(buf_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
-                if !buf_null && buf_prefix == prefix {
-                    return Ok(Some(buf_ck.clone()));
-                }
-            }
+    let buffered = tx
+        .write_buf
+        .keys_with_prefix(table_id, idx_pos, schema, prefix)
+        .map_err(SqlError::from)?;
+    for buf_ck in buffered {
+        if excluded_cks.contains(buf_ck.as_slice()) {
+            continue;
+        }
+        if let Some(RowMutation::Upsert { row, .. }) = tx.write_buf.get_mutation(table_id, &buf_ck)
+            && !encode_index_prefix(row, &schema.columns, &idx.columns)
+                .map_err(SqlError::from)?
+                .1
+        {
+            return Ok(Some(buf_ck));
         }
     }
 
@@ -31467,16 +31470,55 @@ impl DmlRowSource<'_> {
                 )
             })?;
         }
+        let muts = tx.write_buf.table_mutations(self.table_id);
+        let buffered_row = |m: &RowMutation| match m {
+            RowMutation::Upsert { row, .. } => Some(row.clone()),
+            RowMutation::Delete => None,
+        };
         let mut overlay: BTreeMap<Vec<u8>, Option<Vec<Value>>> = latest.clone();
-        if let Some(muts) = tx.write_buf.table_mutations(self.table_id) {
-            for (ck, m) in muts {
-                let row = match m {
-                    RowMutation::Upsert { row, .. } => Some(row.clone()),
-                    RowMutation::Delete => None,
-                };
-                overlay.insert(ck.clone(), row);
+        if let Some(muts) = muts {
+            match &ranges {
+                // Only the buffered rows that the ranges can reach: there may be very many.
+                Some(ranges) => {
+                    for (ck, row) in &mut overlay {
+                        if let Some(m) = muts.get(ck) {
+                            *row = buffered_row(m);
+                        }
+                    }
+                    for range in &ranges.ranges {
+                        let bounds = KeyBounds {
+                            start: range.start.as_deref(),
+                            start_inc: range.start_inc,
+                            end: range.end.as_deref(),
+                            end_inc: range.end_inc,
+                        };
+                        let keys = tx
+                            .write_buf
+                            .keys_in_bounds(
+                                self.table_id,
+                                ranges.idx_pos,
+                                self.schema,
+                                Some(self.layout_mode),
+                                bounds,
+                            )
+                            .map_err(SqlError::from)?;
+                        for ck in keys {
+                            let row = muts.get(&ck).and_then(buffered_row);
+                            overlay.insert(ck, row);
+                        }
+                    }
+                }
+                None => {
+                    for (ck, m) in muts {
+                        overlay.insert(ck.clone(), buffered_row(m));
+                    }
+                }
             }
         }
+        // A committed row that the transaction has its own version of is not read from disk.
+        let replaced = |ck: &Vec<u8>, overlay: &BTreeMap<Vec<u8>, Option<Vec<Value>>>| {
+            overlay.contains_key(ck) || muts.is_some_and(|m| m.contains_key(ck))
+        };
 
         let mut cache = DmlSubqueryCache::new();
         if ranges.is_none() && (stop_after.is_some() || self.scans_well_in_chunks(&view)) {
@@ -31495,7 +31537,7 @@ impl DmlRowSource<'_> {
                 let exhausted = rows.len() < chunk;
                 let last = rows.last().map(|(ck, _)| ck.clone());
                 if !overlay.is_empty() {
-                    rows.retain(|(ck, _)| !overlay.contains_key(ck));
+                    rows.retain(|(ck, _)| !replaced(ck, &overlay));
                     let from = after.map_or(Bound::Unbounded, Bound::Excluded);
                     let to = match &last {
                         Some(last) if !exhausted => Bound::Included(last.clone()),
@@ -31540,7 +31582,7 @@ impl DmlRowSource<'_> {
                 )?;
             }
         }
-        rows.retain(|(ck, _)| !overlay.contains_key(ck));
+        rows.retain(|(ck, _)| !replaced(ck, &overlay));
         rows.extend(
             overlay
                 .into_iter()

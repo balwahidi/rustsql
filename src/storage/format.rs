@@ -215,7 +215,7 @@ impl fmt::Display for StorageError {
                 max_pages,
             } => write!(
                 f,
-                "transaction dirty page count {dirty_pages} exceeds maximum limit of {max_pages} pages"
+                "transaction is too large: it needs {dirty_pages} pages of memory and may have {max_pages}; commit in smaller batches or raise --max-transaction-bytes"
             ),
             Self::WalHalted(reason) => {
                 write!(

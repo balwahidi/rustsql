@@ -66,9 +66,14 @@ const HISTORY_CLAIM_TAG: u8 = 1;
 /// Hard cap on standby stream reassembly buffer (`4 MiB`).
 const MAX_STANDBY_RX_BUF_BYTES: usize = 4 * MAX_REPL_FRAME_BYTES;
 /// Hard cap on buffered frames within a single uncommitted replicated transaction.
-const MAX_PENDING_TX_FRAMES: usize = 65_536;
-/// Hard cap on buffered bytes within a single uncommitted replicated transaction (`128 MiB`).
-const MAX_PENDING_TX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PENDING_TX_FRAMES: usize = 1 << 20;
+/// Hard cap on buffered bytes within a single uncommitted replicated transaction (`5 GiB`, above
+/// the largest transaction a primary can be told to take).
+const MAX_PENDING_TX_BYTES: usize = if usize::BITS >= 64 {
+    (5_u64 << 30) as usize
+} else {
+    usize::MAX
+};
 /// Clamp extreme clock-skew lag deltas to 1 year in microseconds.
 const MAX_CLAMPED_LAG_US: i64 = 365 * 86_400 * 1_000_000;
 /// Maximum allowed `replica_id` length in bytes.

@@ -8552,6 +8552,7 @@ mod tests {
 
     #[test]
     fn large_table_exceeding_tx_dirty_page_limit_truncates_and_drops_cleanly() {
+        const TEST_MAX_PAGES: usize = 1024;
         use std::path::PathBuf;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8636,7 +8637,7 @@ mod tests {
 
         let populate_large = |store: &mut PersistentStore| {
             let big_text = "x".repeat(20_000);
-            // 400 rows * 3 overflow pages/row = 1,200+ pages (> DEFAULT_MAX_TX_DIRTY_PAGES = 1024).
+            // 400 rows * 3 overflow pages/row = 1,200+ pages (> the limit of 1024 set below).
             for chunk_idx in 0..10i64 {
                 let mut batch = Vec::with_capacity(40);
                 for offset in 1..=40i64 {
@@ -8659,6 +8660,7 @@ mod tests {
 
         {
             let mut store = PersistentStore::open(&dir.0).expect("open persistent store");
+            store.set_max_tx_dirty_pages(TEST_MAX_PAGES);
             store
                 .create_table(schema.clone())
                 .expect("create big_blobs");
@@ -8667,8 +8669,8 @@ mod tests {
             let pre_stats = store.verify_integrity().expect("integrity before truncate");
             let pre_table_pages = pre_stats.tables["big_blobs"].total_pages() as usize;
             assert!(
-                pre_table_pages > DEFAULT_MAX_TX_DIRTY_PAGES,
-                "expected > {DEFAULT_MAX_TX_DIRTY_PAGES} table pages, got {pre_table_pages}"
+                pre_table_pages > TEST_MAX_PAGES,
+                "expected > {TEST_MAX_PAGES} table pages, got {pre_table_pages}"
             );
             assert_eq!(store.get_entry("big_blobs").unwrap().next_auto_inc, 401);
 
@@ -8711,8 +8713,8 @@ mod tests {
                 0
             );
             assert!(
-                post_trunc.free_pages as usize >= DEFAULT_MAX_TX_DIRTY_PAGES,
-                "expected >= {DEFAULT_MAX_TX_DIRTY_PAGES} reclaimed free pages, got {}",
+                post_trunc.free_pages as usize >= TEST_MAX_PAGES,
+                "expected >= {TEST_MAX_PAGES} reclaimed free pages, got {}",
                 post_trunc.free_pages
             );
 
@@ -8722,9 +8724,7 @@ mod tests {
             let repop_stats = store
                 .verify_integrity()
                 .expect("integrity after repopulate");
-            assert!(
-                repop_stats.tables["big_blobs"].total_pages() as usize > DEFAULT_MAX_TX_DIRTY_PAGES
-            );
+            assert!(repop_stats.tables["big_blobs"].total_pages() as usize > TEST_MAX_PAGES);
 
             let mut ov = store.begin_overlay().expect("begin drop overlay");
             store
