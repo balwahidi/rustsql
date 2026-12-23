@@ -938,7 +938,7 @@ impl<'a> QueryStore<'a> {
     ) -> Result<BTreeMap<Vec<u8>, Vec<Value>>, SqlError> {
         let base_rows = match self {
             Self::Persistent { store, .. } => store
-                .scan_committed_pk_range_keyed(name, start, start_inc, end, end_inc)
+                .scan_committed_pk_range_keyed(name, start, start_inc, end, end_inc, None)
                 .map_err(SqlError::from)?,
             Self::InMemory { tables, .. } => {
                 let tbl = tables
@@ -4671,6 +4671,49 @@ pub fn eval_single_table_where_with_alias(
         "where clause",
     )?
     .is_true())
+}
+
+/// Keeps the rows for which `expr` (without subqueries) is true.
+pub fn retain_matching_rows<K>(
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    rows: &mut Vec<(K, Vec<Value>)>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope = QueryScope::single_table_in_db_with_alias(
+        db_name,
+        schema.clone(),
+        alias,
+        TableLayoutMode::Clustered,
+        false,
+    );
+    let mut keep = Vec::with_capacity(rows.len());
+    for (i, (_, row)) in rows.iter().enumerate() {
+        if i % 256 == 0 {
+            ctx.check_cancelled()?;
+        }
+        keep.push(
+            eval_bool_inner(
+                expr,
+                Some(&scope),
+                EvalSource::Row(row),
+                None,
+                ctx,
+                params,
+                "where clause",
+            )?
+            .is_true(),
+        );
+    }
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(false));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16880,11 +16923,19 @@ fn eval_projected_with_subq<'a>(
 // ============================================================================
 
 #[derive(Debug, Clone)]
-struct KeyRange {
-    start: Option<Vec<u8>>,
-    start_inc: bool,
-    end: Option<Vec<u8>>,
-    end_inc: bool,
+pub struct KeyRange {
+    pub start: Option<Vec<u8>>,
+    pub start_inc: bool,
+    pub end: Option<Vec<u8>>,
+    pub end_inc: bool,
+}
+
+/// Key ranges that contain every row a `WHERE` clause can match.
+#[derive(Debug, Clone)]
+pub struct RowRanges {
+    /// Position in `TableSchema::indexes`, or `None` for the primary key.
+    pub idx_pos: Option<usize>,
+    pub ranges: Vec<KeyRange>,
 }
 
 #[derive(Debug, Clone)]
@@ -18267,6 +18318,71 @@ fn is_pk_map_covering(bt: &BoundTable, needed_cols: &HashSet<usize>) -> bool {
             }
             needed_cols.iter().all(|&c| c == pk)
         })
+}
+
+/// Chooses the index for the rows of an `UPDATE`, `DELETE` or locking read like a `SELECT` does.
+/// Returns `None` when the whole table must be read. The caller still has to test `where_expr`.
+pub fn plan_dml_row_ranges(
+    where_expr: &Expr<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    layout_mode: TableLayoutMode,
+    table_stats: Option<Arc<TableStats>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Option<RowRanges> {
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let has_pk_map = schema.has_pk() && layout_mode == TableLayoutMode::RowId;
+    let mut scope = QueryScope::single_table_in_db_with_alias(
+        db_name,
+        schema.clone(),
+        alias,
+        layout_mode,
+        has_pk_map,
+    );
+    scope.tables[0].table_stats = table_stats;
+    let every_col: HashSet<usize> = (0..schema.columns.len()).collect();
+    let bt = &scope.tables[0];
+    // Reading the whole table reports an error in the clause for the right row, if at all.
+    let plan = plan_base_table(bt, Some(where_expr), &scope, &every_col, ctx, params).ok()?;
+    let prefix_range = |prefix: Vec<u8>| {
+        let end = next_prefix_key(&prefix);
+        vec![KeyRange {
+            start: Some(prefix),
+            start_inc: true,
+            end,
+            end_inc: false,
+        }]
+    };
+    let (idx_pos, ranges) = match plan.method {
+        AccessMethod::Impossible => (None, Vec::new()),
+        AccessMethod::PrimaryConst { raw_pk, .. } => (
+            None,
+            vec![KeyRange {
+                start: Some(raw_pk.clone()),
+                start_inc: true,
+                end: Some(raw_pk),
+                end_inc: true,
+            }],
+        ),
+        AccessMethod::PrimaryRange { ranges, .. } => (None, ranges),
+        AccessMethod::UniqueIndexConst {
+            idx_pos, prefix, ..
+        }
+        | AccessMethod::SecondaryRef {
+            idx_pos, prefix, ..
+        } => (Some(idx_pos), prefix_range(prefix)),
+        AccessMethod::SecondaryRange {
+            idx_pos, ranges, ..
+        } => (Some(idx_pos), ranges),
+        AccessMethod::CoveringIndexScan { .. }
+        | AccessMethod::CoveringPkScan
+        | AccessMethod::FullScan => return None,
+    };
+    Some(RowRanges { idx_pos, ranges })
 }
 
 fn plan_base_table(

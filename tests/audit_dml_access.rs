@@ -1,0 +1,344 @@
+//! `UPDATE`, `DELETE` and locking reads find their rows through indexes, with the same result as
+//! reading the whole table.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, Value};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rustsql_audit_dml_{}_{nanos}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn session(sc: &SharedCatalog, force_full_scan: bool) -> Session {
+    let config = SessionConfig {
+        database: Some("app".to_owned()),
+        max_sql_bytes: 1 << 20,
+        force_full_scan,
+        ..SessionConfig::default()
+    };
+    Session::with_shared_catalog(config, sc.clone())
+}
+
+fn exec(s: &mut Session, sql: &str) -> QueryOutput {
+    s.execute_one(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {} {}", e.errno, e.message))
+}
+
+fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+    let QueryOutput::Rows { rows, .. } = exec(s, sql) else {
+        panic!("{sql}: no rows");
+    };
+    rows
+}
+
+/// Outcome of a statement as text, to compare two servers.
+fn outcome(s: &mut Session, sql: &str) -> String {
+    match s.execute_one(sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => format!("{rows:?}"),
+        Ok(other) => format!("{other:?}"),
+        Err(e) => format!("error {}", e.errno),
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+const DDL: [&str; 3] = [
+    "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT NOT NULL, name VARCHAR(20), \
+     price DECIMAL(8,2), KEY ka (a), KEY kb (b, a), UNIQUE KEY un (name), KEY kp (price))",
+    "CREATE TABLE c (x INT, y VARCHAR(10), n INT, PRIMARY KEY (x, y), KEY kn (n))",
+    "CREATE TABLE h (a INT, b INT, KEY ka (a))",
+];
+
+fn predicate(r: &mut Rng, q: &str) -> String {
+    let n = r.below(60) as i64;
+    let m = n + r.below(12) as i64;
+    match r.below(17) {
+        0 => format!("{q}id = {n}"),
+        1 => format!("{q}a = {}", n % 9),
+        2 => format!("{q}a IS NULL"),
+        3 => format!("{q}a IN ({}, {}, NULL)", n % 9, m % 9),
+        4 => format!("{q}b = {} AND {q}a > {}", n % 5, m % 9),
+        5 => format!("{q}name = 'N{n}'"),
+        6 => format!("{q}name >= 'n{n}' AND {q}name < 'n{m}'"),
+        7 => format!("{q}id BETWEEN {n} AND {m}"),
+        8 => format!("{q}id IN ({n}, {m}, 7)"),
+        9 => format!("{q}price = {}.50", n % 8),
+        10 => format!("{q}price > {}.4 AND {q}price <= {}", n % 8, m % 8),
+        11 => format!("{q}a = {} OR {q}b = {}", n % 9, m % 5),
+        12 => format!("{q}id > {n} AND {q}b <> 2"),
+        13 => format!(
+            "{q}a = {} AND {q}id IN (SELECT n FROM c WHERE x < 3)",
+            n % 9
+        ),
+        14 => format!("{q}id = 1 AND {q}id = 2"),
+        15 => format!("{q}a = '{}'", n % 9),
+        _ => format!("{q}b = {} AND {q}price IS NOT NULL", n % 5),
+    }
+}
+
+fn random_statement(r: &mut Rng, next_id: &mut i64) -> String {
+    let limit = match r.below(4) {
+        0 => " LIMIT 2",
+        1 => " ORDER BY b DESC, id LIMIT 3",
+        _ => "",
+    };
+    let small = r.below(9);
+    match r.below(12) {
+        0..=2 => {
+            let p = predicate(r, "");
+            let set = r.pick(&[
+                "a = a + 1",
+                "b = b + 1, a = 3",
+                "a = NULL",
+                "price = price + 1.5",
+            ]);
+            format!("UPDATE t SET {set} WHERE {p}{limit}")
+        }
+        3 => format!(
+            "UPDATE t AS z SET z.b = {small} WHERE {}",
+            predicate(r, "z.")
+        ),
+        4 => format!("DELETE FROM t WHERE {}{limit}", predicate(r, "")),
+        5 => format!(
+            "SELECT * FROM t WHERE {} ORDER BY id FOR UPDATE",
+            predicate(r, "")
+        ),
+        6 => format!("UPDATE c SET n = n + 1 WHERE x = {}", small % 5),
+        7 => format!("DELETE FROM c WHERE x = {} AND y = 'K{small}'", small % 5),
+        8 => format!(
+            "UPDATE h SET b = b + 1 WHERE a = {small}{}",
+            if small > 4 { " LIMIT 1" } else { "" }
+        ),
+        9 => format!("UPDATE t SET id = id + 1000 WHERE a = {small}"),
+        _ => {
+            *next_id += 1;
+            format!(
+                "INSERT INTO t VALUES ({next_id}, {small}, {}, 'n{next_id}', {small}.50)",
+                small % 5
+            )
+        }
+    }
+}
+
+/// The same random statements with and without index access must leave the same data behind, also
+/// inside transactions that read their own changes.
+#[test]
+fn index_access_changes_the_same_rows_as_a_full_scan() {
+    for seed in 1..=6u64 {
+        let dir = TempDir::new();
+        let catalogs = [
+            (SharedCatalog::open(&dir.0).unwrap(), false),
+            (SharedCatalog::new(), false),
+            (SharedCatalog::new(), true),
+        ];
+        let mut sessions: Vec<Session> = catalogs
+            .iter()
+            .map(|(sc, full)| session(sc, *full))
+            .collect();
+        for s in &mut sessions {
+            for ddl in DDL {
+                exec(s, ddl);
+            }
+            for i in 0..60 {
+                let a = if i % 11 == 0 {
+                    "NULL".to_owned()
+                } else {
+                    (i % 9).to_string()
+                };
+                exec(
+                    s,
+                    &format!(
+                        "INSERT INTO t VALUES ({i}, {a}, {}, 'n{i}', {}.50)",
+                        i % 5,
+                        i % 8
+                    ),
+                );
+                exec(s, &format!("INSERT INTO c VALUES ({}, 'k{i}', {i})", i % 5));
+                exec(s, &format!("INSERT INTO h VALUES ({}, {i})", i % 9));
+            }
+        }
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut next_id = 100;
+        for step in 0..250 {
+            let sql = match step % 25 {
+                5 => "BEGIN".to_owned(),
+                20 => rng.pick(&["COMMIT", "ROLLBACK"]).to_owned(),
+                _ => random_statement(&mut rng, &mut next_id),
+            };
+            let results: Vec<String> = sessions.iter_mut().map(|s| outcome(s, &sql)).collect();
+            assert!(
+                results.iter().all(|r| *r == results[2]),
+                "seed {seed} step {step}: {sql}\n{results:#?}"
+            );
+            for table in ["t ORDER BY id", "c ORDER BY x, y", "h ORDER BY a, b"] {
+                let check = format!("SELECT * FROM {table}");
+                let results: Vec<_> = sessions.iter_mut().map(|s| rows(s, &check)).collect();
+                assert!(
+                    results.iter().all(|r| *r == results[2]),
+                    "seed {seed} step {step}: {table} differs after {sql}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selective_dml_does_not_read_the_whole_table() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    let mut s = session(&sc, false);
+    exec(
+        &mut s,
+        "CREATE TABLE big (id INT PRIMARY KEY, code INT NOT NULL, tag VARCHAR(20) NOT NULL, \
+         n INT NOT NULL, KEY (code), UNIQUE KEY (tag))",
+    );
+    exec(
+        &mut s,
+        "CREATE TABLE pair (x INT, y INT, n INT, PRIMARY KEY (x, y))",
+    );
+    for chunk in 0..20 {
+        let ids = || (chunk * 1000)..(chunk * 1000 + 1000);
+        let big: Vec<String> = ids().map(|i| format!("({i},{},'t{i}',0)", i / 4)).collect();
+        let pair: Vec<String> = ids()
+            .map(|i| format!("({},{},0)", i / 10, i % 10))
+            .collect();
+        exec(&mut s, &format!("INSERT INTO big VALUES {}", big.join(",")));
+        exec(
+            &mut s,
+            &format!("INSERT INTO pair VALUES {}", pair.join(",")),
+        );
+    }
+    let statements = [
+        "UPDATE big SET n = n + 1 WHERE code = 77",
+        "UPDATE big SET n = n + 1 WHERE tag = 't500'",
+        "UPDATE big b SET b.n = b.n + 1 WHERE b.id = 9000",
+        "UPDATE big SET n = n + 1 WHERE id IN (5, 10000, 19999)",
+        "UPDATE big SET n = n + 1 WHERE id BETWEEN 9000 AND 9005",
+        "UPDATE big SET n = n + 1 WHERE n >= 0 LIMIT 1",
+        "SELECT * FROM big WHERE code = 77 FOR UPDATE",
+        "UPDATE pair SET n = n + 1 WHERE x = 1500 AND y = 3",
+        "DELETE FROM pair WHERE x = 1501",
+    ];
+    let mut full = session(&sc, true);
+    for sql in statements {
+        let time = |s: &mut Session, runs: u32| {
+            let started = Instant::now();
+            for _ in 0..runs {
+                exec(s, sql);
+            }
+            started.elapsed() / runs
+        };
+        time(&mut s, 1);
+        let indexed = time(&mut s, 10);
+        // `LIMIT` stops early in both modes, so compare that one with a statement that cannot.
+        let scan = if sql.ends_with("LIMIT 1") {
+            let started = Instant::now();
+            exec(&mut full, "UPDATE big SET n = n + 1 WHERE n < 0");
+            started.elapsed()
+        } else {
+            time(&mut full, 2)
+        };
+        assert!(
+            indexed * 5 < scan,
+            "{sql}: {indexed:?} against {scan:?} for a full scan"
+        );
+    }
+}
+
+#[test]
+fn concurrent_updates_through_an_index_lose_nothing() {
+    let dir = TempDir::new();
+    for sc in [SharedCatalog::open(&dir.0).unwrap(), SharedCatalog::new()] {
+        let mut s = session(&sc, false);
+        exec(
+            &mut s,
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT, n INT NOT NULL, KEY (k))",
+        );
+        exec(
+            &mut s,
+            "CREATE TABLE jobs (id INT PRIMARY KEY, owner INT, KEY (owner))",
+        );
+        for i in 0..40 {
+            exec(&mut s, &format!("INSERT INTO t VALUES ({i}, {}, 0)", i % 4));
+        }
+        for i in 0..120 {
+            exec(&mut s, &format!("INSERT INTO jobs VALUES ({i}, NULL)"));
+        }
+        let workers: Vec<_> = (0..6)
+            .map(|w| {
+                let sc = sc.clone();
+                thread::spawn(move || {
+                    let mut s = session(&sc, false);
+                    let mut claimed = 0u64;
+                    for i in 0..40 {
+                        exec(
+                            &mut s,
+                            &format!("UPDATE t SET n = n + 1 WHERE k = {}", (i + w) % 4),
+                        );
+                    }
+                    loop {
+                        let order = if w % 2 == 0 { "" } else { "ORDER BY id " };
+                        let sql = format!(
+                            "UPDATE jobs SET owner = {w} WHERE owner IS NULL {order}LIMIT 1"
+                        );
+                        let QueryOutput::Exec { affected_rows, .. } = exec(&mut s, &sql) else {
+                            panic!("no status");
+                        };
+                        if affected_rows == 0 {
+                            return claimed;
+                        }
+                        claimed += affected_rows;
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        let claimed: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_eq!(claimed, 120, "every job is claimed exactly once");
+        // 240 statements with 10 rows each.
+        assert_eq!(
+            format!("{:?}", rows(&mut s, "SELECT CAST(SUM(n) AS SIGNED) FROM t")),
+            "[[BigInt(2400)]]"
+        );
+    }
+}

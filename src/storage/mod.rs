@@ -1940,6 +1940,7 @@ impl PersistentStore {
         start_inc: bool,
         end: Option<&[u8]>,
         end_inc: bool,
+        limit: Option<usize>,
     ) -> Result<Vec<KeyedRow>, StorageError> {
         let entry = self
             .entries
@@ -1957,7 +1958,7 @@ impl PersistentStore {
                 start_inc,
                 end,
                 end_inc,
-                None,
+                limit,
             )?;
             let mut out = Vec::with_capacity(pk_entries.len());
             for (raw_pk, rid_bytes) in pk_entries {
@@ -1982,7 +1983,7 @@ impl PersistentStore {
                 start_inc,
                 end,
                 end_inc,
-                None,
+                limit,
             )?;
             let mut out = Vec::with_capacity(raw_entries.len());
             for (k, val_bytes) in raw_entries {
