@@ -36,20 +36,22 @@ mod column_extra;
 mod create_like;
 pub(crate) use column_extra::column_extra;
 use column_extra::{default_expr_value, stamp_on_update};
+mod dml_forms;
 mod dml_syntax;
+mod upsert_names;
 pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, KeyRange,
     QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, TextRows, VirtualSchemas,
-    check_constraint_references_column, classify_param_shapes, client_rows, coerce_for_column,
-    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
-    eval_scalar_expr_with_store, eval_single_table_expr, eval_single_table_expr_with_alias,
-    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
-    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
-    execute_explain_with_options, execute_query_body, execute_select,
-    execute_select_from_locked_rows, execute_select_with_template, execute_union,
-    expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns,
+    check_constraint_references_column, classify_param_shapes, client_rows, coerce_dml,
+    coerce_for_column, eval_check_constraints, eval_keyed_join_with_store,
+    eval_multi_table_expr_with_cache, eval_scalar_expr_with_store, eval_single_table_expr,
+    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
+    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
+    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    expr_has_subquery, freeze_view_definition_wildcards, implicit_default, infer_view_columns,
     materialize_ctes_for_select, plan_dml_row_ranges, project_locked_rows, retain_matching_rows,
     rewrite_check_constraint_column, rewrite_check_constraint_table,
     sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
@@ -1696,6 +1698,8 @@ pub struct Session {
     text_rows: Option<TextRows>,
     // Block B6: session-scoped `@var` user variables (lowercase keys).
     user_vars: RefCell<HashMap<String, Value>>,
+    /// The statements of `PREPARE`, by their names in lower case.
+    sql_prepared: HashMap<String, dml_forms::SqlPrepared>,
     /// Temporarily holds the live session database when executing a prepared statement whose
     /// prepare-time database differs from the current session database.
     live_database_override: Option<Option<String>>,
@@ -1822,6 +1826,7 @@ impl Session {
             active_string_wire_params: Vec::new(),
             text_rows: None,
             user_vars: RefCell::new(HashMap::new()),
+            sql_prepared: HashMap::new(),
             live_database_override: None,
             locked_tables: Vec::new(),
             session_counters: SessionStatusCounters::default(),
@@ -1866,6 +1871,7 @@ impl Session {
             active_string_wire_params: Vec::new(),
             text_rows: None,
             user_vars: RefCell::new(HashMap::new()),
+            sql_prepared: HashMap::new(),
             live_database_override: None,
             locked_tables: Vec::new(),
             session_counters: SessionStatusCounters::default(),
@@ -1936,6 +1942,7 @@ impl Session {
             active_string_wire_params: Vec::new(),
             text_rows: None,
             user_vars: RefCell::new(HashMap::new()),
+            sql_prepared: HashMap::new(),
             live_database_override: None,
             locked_tables: Vec::new(),
             session_counters: SessionStatusCounters::default(),
@@ -2210,6 +2217,7 @@ impl Session {
     // Stage 7: `COM_RESET_CONNECTION` — rolls back open tx and resets session state while keeping
     // the catalog, database, user identity, max_packet_bytes, and socket intact.
     pub fn reset_connection(&mut self) {
+        self.sql_prepared.clear();
         self.active_tx = None;
         self.autocommit = true;
         self.config.isolation_level = IsolationLevel::RepeatableRead;
@@ -2339,6 +2347,7 @@ impl Session {
     }
 
     pub fn reset(&mut self) {
+        self.sql_prepared.clear();
         self.active_tx = None;
         self.autocommit = true;
         match &mut self.catalog {
@@ -2605,9 +2614,15 @@ impl Session {
                 return Err(err);
             }
         };
-        self.text_rows =
-            matches!(&stmt, Statement::Select(s) if s.lock.is_none()).then(TextRows::default);
+        self.text_rows = matches!(
+            &stmt,
+            Statement::Select(s) if s.lock.is_none() && dml_forms::is_plain_select(s)
+        )
+        .then(TextRows::default);
         let result = self.execute_wire_statement(&stmt);
+        if result.is_ok() && sql.contains("/*+") {
+            self.warn_unknown_optimizer_hint(sql);
+        }
         let text = self.text_rows.take().and_then(TextRows::into_batch);
         match (result, text) {
             (Ok(WireQueryOutput::Rows { columns, .. }), Some(batch)) => {
@@ -2625,7 +2640,7 @@ impl Session {
             && self.autocommit
             && self.active_tx.is_none()
             && !self.config.force_full_scan
-            && s.into.is_empty()
+            && dml_forms::is_plain_select(s)
             && is_wire_text_select_candidate(s, self.config.database.as_deref())
             && let CatalogBackend::Shared(sc_ref) = &self.catalog
         {
@@ -2926,7 +2941,8 @@ impl Session {
         let is_cacheable_select = !staged_ddl
             && cache_key.is_some()
             && params_cacheable
-            && matches!(&stmt, Statement::Select(s) if s.into.is_empty())
+            && !sql.contains("/*+")
+            && matches!(&stmt, Statement::Select(s) if dml_forms::is_plain_select(s))
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
         // Fingerprinting reads the catalog. Non-SELECT commands such as
         // prepared KILL must never queue behind the statement being cancelled.
@@ -2978,6 +2994,9 @@ impl Session {
                 r
             };
         self.active_string_wire_params.clear();
+        if res.is_ok() && sql.contains("/*+") {
+            self.warn_unknown_optimizer_hint(sql);
+        }
         match (res, fingerprint.zip(cache_key)) {
             (Ok((out, Some(template))), Some((fp, cache_key))) => {
                 let owned_stmt = Arc::new(stmt.into_owned());
@@ -3244,6 +3263,12 @@ impl Session {
         }
 
         match stmt {
+            // What these run is checked when it runs.
+            Statement::Prepare { .. }
+            | Statement::Execute { .. }
+            | Statement::Deallocate { .. }
+            | Statement::Do(_)
+            | Statement::MissingRoutine { .. } => Ok(()),
             Statement::Select(s) => {
                 let mut refs = Vec::new();
                 collect_select_table_refs(s, &mut refs);
@@ -4506,6 +4531,15 @@ impl Session {
         let dummy_params = vec![Value::Null; num_params];
         match stmt {
             Statement::AnalyzeTable { .. } => Ok(analyze_columns()),
+            Statement::Prepare { .. }
+            | Statement::Execute { .. }
+            | Statement::Deallocate { .. } => Err(SqlError::new(
+                crate::error::ErrorCategory::Unsupported,
+                1295,
+                "HY000",
+                "This command is not supported in the prepared statement protocol yet",
+                None,
+            )),
             // With `INTO` the client gets no result set.
             Statement::Select(s) if !s.into.is_empty() => self
                 .validate_query_prepare(QueryRef::Select(s), num_params)
@@ -4516,6 +4550,8 @@ impl Session {
                 self.validate_query_prepare(QueryRef::Explain(*options, body), num_params)
             }
             Statement::Insert(ins) => {
+                let renamed = self.rename_row_columns(ins)?;
+                let ins = renamed.as_ref().unwrap_or(ins);
                 if ins.mode == InsertMode::Replace && !ins.on_duplicate.is_empty() {
                     return Err(SqlError::syntax(
                         "REPLACE does not support ON DUPLICATE KEY UPDATE",
@@ -5509,7 +5545,12 @@ impl Session {
         let Some(end) = self.config.functions.end_statement(outcome) else {
             return;
         };
-        self.last_warnings.extend(
+        // Values are computed before rows are written, so these warnings come first.
+        if let Some(info) = &mut self.last_info {
+            dml_syntax::count_warnings_in_info(info, end.warnings.len());
+        }
+        self.last_warnings.splice(
+            0..0,
             end.warnings
                 .into_iter()
                 .map(|(code, message)| WarningEntry {
@@ -5548,7 +5589,46 @@ impl Session {
                 affected_rows: 0,
             });
         }
+        if let Statement::Execute { name, using } = stmt {
+            self.last_warnings.clear();
+            return self.exec_execute(name, using).inspect_err(|err| {
+                // The executed statement has recorded its own errors.
+                if self.last_warnings.is_empty() {
+                    self.record_error_warning(err);
+                }
+            });
+        }
         self.last_warnings.clear();
+        match stmt {
+            Statement::Insert(i) => {
+                if i.mode == InsertMode::Ignore {
+                    self.config.functions.ignore_errors();
+                }
+                if i.delayed {
+                    let verb = if i.mode == InsertMode::Replace {
+                        "REPLACE"
+                    } else {
+                        "INSERT"
+                    };
+                    self.last_warnings.push(WarningEntry {
+                        level: "Warning",
+                        code: 3005,
+                        message: format!(
+                            "{verb} DELAYED is no longer supported. The statement was converted \
+                             to {verb}."
+                        ),
+                    });
+                }
+            }
+            Statement::Update(u) if u.ignore => self.config.functions.ignore_errors(),
+            Statement::MultiUpdate(u) if u.ignore => self.config.functions.ignore_errors(),
+            Statement::Delete(d) if d.ignore => self.config.functions.ignore_errors(),
+            Statement::MultiDelete(d) if d.ignore => self.config.functions.ignore_errors(),
+            Statement::LoadData(l) if l.duplicate_mode == LoadDataDuplicateMode::Ignore => {
+                self.config.functions.ignore_errors();
+            }
+            _ => {}
+        }
 
         // Stage 7: check cancellation, unsupported nested locks, & privileges BEFORE executing.
         // MUST NOT acquire the shared catalog lock (`L2`) here, or `KILL QUERY` / `SHOW PROCESSLIST`
@@ -5557,6 +5637,7 @@ impl Session {
             .check_cancelled_no_lock()
             .and_then(|()| reject_unsupported_nested_locks(stmt))
             .and_then(|()| self.check_stmt_privileges(stmt))
+            .and_then(|()| dml_forms::check_target_not_read(stmt, self.config.database.as_deref()))
             .and_then(|()| {
                 // Standby account metadata is local and never touches replicated pages.
                 let local_account_change = self.standby_locked()
@@ -5583,7 +5664,23 @@ impl Session {
         }
 
         let result = match stmt {
-            Statement::Select(s) if !s.into.is_empty() => self.exec_select_into(s, params),
+            Statement::Select(s)
+                if !s.into.is_empty() && s.outfile.is_none() && !s.calc_found_rows =>
+            {
+                self.exec_select_into(s, params)
+            }
+            Statement::Select(s) if !dml_forms::is_plain_select(s) => {
+                self.exec_select_extended(s, params)
+            }
+            Statement::Prepare { name, source } => self.exec_prepare(name, source),
+            Statement::Execute { name, using } => self.exec_execute(name, using),
+            Statement::Deallocate { name } => self.exec_deallocate(name),
+            Statement::Do(exprs) => self.exec_do(exprs, params),
+            Statement::MissingRoutine {
+                kind,
+                name,
+                if_exists,
+            } => self.exec_missing_routine(kind, name, *if_exists),
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
             Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
             Statement::Explain { options, body } => {
@@ -11210,8 +11307,13 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let renamed = self.rename_row_columns(stmt)?;
+        let stmt = renamed.as_ref().unwrap_or(stmt);
         let bound = self.bind_insert_subqueries(stmt, params)?;
         let stmt = bound.as_ref().unwrap_or(stmt);
+        if let Some(output) = self.exec_upsert_from_source(stmt, params)? {
+            return Ok(output);
+        }
         let outcome = self.exec_insert_outcome(stmt, params, None)?;
         Ok(outcome.output)
     }
@@ -11355,6 +11457,7 @@ impl Session {
         }
         self.last_ok_insert_id = outcome.ids.ok_insert_id;
         self.last_warnings.extend(outcome.warnings.clone());
+        self.report_insert(stmt, &outcome);
         Ok(outcome)
     }
 
@@ -11883,6 +11986,8 @@ impl Session {
             .collect();
         let col_count = columns.len();
         let synth_insert = InsertStmt {
+            row_columns: Vec::new(),
+            delayed: false,
             mode: plan.insert_mode,
             table: stmt.table.clone(),
             columns,
@@ -14956,6 +15061,9 @@ fn empty_select_body() -> QueryBody<'static> {
         group_by: Vec::new(),
         rollup: false,
         into: Vec::new(),
+        outfile: None,
+        calc_found_rows: false,
+        lock_of: Vec::new(),
         having: None,
         order_by: Vec::new(),
         limit: None,
@@ -17830,6 +17938,13 @@ fn rewrite_insert_for_view(
     }
 
     Ok(InsertStmt {
+        row_columns: stmt
+            .row_columns
+            .clone()
+            .into_iter()
+            .map(Ident::into_owned)
+            .collect(),
+        delayed: stmt.delayed,
         mode: stmt.mode,
         table: make_base_qualified_table(chain, span),
         columns: new_cols,
@@ -17968,6 +18083,7 @@ fn rewrite_update_for_view(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(UpdateStmt {
+        ignore: stmt.ignore,
         table: make_base_qualified_table(chain, span),
         alias: stmt.alias.as_ref().map(|a| a.clone().into_owned()),
         assignments,
@@ -18050,6 +18166,7 @@ fn rewrite_delete_for_view(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(DeleteStmt {
+        ignore: stmt.ignore,
         table: make_base_qualified_table(chain, span),
         where_clause,
         order_by,
@@ -24850,17 +24967,21 @@ fn check_missing_required_insert_fields(
         col_present[idx] = true;
     }
     for (idx, col) in schema.columns.iter().enumerate() {
-        if col.not_null
-            && !col_present[idx]
-            && schema.column_default(idx).is_none()
-            && schema.columns[idx].default_expr().is_none()
-            && !col.auto_increment
-            && !col.default_current_timestamp
-        {
+        if !col_present[idx] && is_required_column(schema, idx) {
             return Err(SqlError::missing_required_field(&col.name));
         }
     }
     Ok(())
+}
+
+/// Whether an `INSERT` has to name the column: it is `NOT NULL` and has nothing to fill it.
+fn is_required_column(schema: &TableSchema, idx: usize) -> bool {
+    let col = &schema.columns[idx];
+    col.not_null
+        && schema.column_default(idx).is_none()
+        && col.default_expr().is_none()
+        && !col.auto_increment
+        && !col.default_current_timestamp
 }
 
 fn sql_value_to_eval_value(val: Value) -> EvalValue<'static> {
@@ -25022,6 +25143,7 @@ fn validate_upsert_assignments(
                 )
             })?;
         if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+            let params = &upsert_names::with_source_row(ctx, 1, params);
             validate_upsert_expr(&assign.value, schema, row_alias, ctx, params)?;
         }
         target_cols.push(idx);
@@ -25208,6 +25330,7 @@ fn compute_upsert_updated_row(
     params: &[Value],
 ) -> Result<Vec<Value>, SqlError> {
     let row_alias = stmt.row_alias.as_ref().map(|a| a.name.as_ref());
+    let params = &*upsert_names::with_source_row(ctx, row_num, params);
     let mut updated_row = existing_row.to_vec();
     for (&col_idx, assign) in target_cols.iter().zip(stmt.on_duplicate.iter()) {
         let coerced = if matches!(assign.value.kind, ExprKind::DefaultVal) {
@@ -25222,7 +25345,13 @@ fn compute_upsert_updated_row(
                 ctx,
                 params,
             )?;
-            coerce_for_column(eval_val, &schema.columns[col_idx], row_num, strict_mode)?
+            coerce_dml(
+                eval_val,
+                &schema.columns[col_idx],
+                row_num,
+                strict_mode,
+                ctx,
+            )?
         };
         updated_row[col_idx] = coerced;
     }
@@ -25278,7 +25407,17 @@ fn stage_one_insert_row<'a>(
             && !target_indices.contains(&idx)
             && let Some(value) = default_expr_value(column, ctx)?
         {
-            row[idx] = coerce_for_column(value, column, row_num, strict_mode)?;
+            row[idx] = coerce_dml(value, column, row_num, strict_mode, ctx)?;
+        }
+    }
+    if ctx.config.functions.ignores_errors() {
+        // `IGNORE` gives a required column that is not named its zero value.
+        for (idx, col) in schema.columns.iter().enumerate() {
+            if !target_indices.contains(&idx) && is_required_column(schema, idx) {
+                let error = SqlError::missing_required_field(&col.name);
+                row[idx] = implicit_default(col).ok_or_else(|| error.clone())?;
+                ctx.config.functions.warn(error.errno, error.message);
+            }
         }
     }
     let mut auto_generated_id: Option<u64> = None;
@@ -25298,7 +25437,7 @@ fn stage_one_insert_row<'a>(
                     auto_generated_id = Some(id);
                 }
             } else {
-                let val = coerce_for_column(eval_val, col, row_num, strict_mode)?;
+                let val = coerce_dml(eval_val, col, row_num, strict_mode, ctx)?;
                 if !ctx.config.no_auto_value_on_zero
                     && matches!(
                         val,
@@ -25328,7 +25467,7 @@ fn stage_one_insert_row<'a>(
                 }
             }
         } else {
-            row[col_idx] = coerce_for_column(eval_val, col, row_num, strict_mode)?;
+            row[col_idx] = coerce_dml(eval_val, col, row_num, strict_mode, ctx)?;
         }
     }
 
@@ -25421,7 +25560,11 @@ fn stage_and_validate_insert_rows(
         return Ok(Vec::new());
     }
 
-    check_missing_required_insert_fields(schema, target_indices)?;
+    let ignore = ctx.config.functions.ignores_errors();
+    if !ignore {
+        check_missing_required_insert_fields(schema, target_indices)?;
+    }
+    ctx.config.functions.set_records(row_count as u64);
 
     let ai_col = schema.auto_increment_index();
     let ai_provided = ai_col.is_some_and(|idx| target_indices.contains(&idx));
@@ -28682,11 +28825,12 @@ fn apply_set_assignments(
                     "field list",
                 )?,
             };
-            coerce_for_column(
+            coerce_dml(
                 value,
                 &schema.columns[col_idx],
                 row_num,
                 ctx.config.strict_mode,
+                ctx,
             )?
         };
     }
@@ -30085,6 +30229,7 @@ fn exec_insert_ignore_concurrent(
 
     let mut staged_iter = staged.into_iter();
     let mut row_offset = 0usize;
+    let mut unused_auto_ids = 0u64;
     while let Some(entry) = staged_iter.next() {
         let row_num = row_offset + 1;
         row_offset += 1;
@@ -30396,6 +30541,7 @@ fn exec_insert_ignore_concurrent(
                 }
                 IgnoreProbe::SkipWithWarning(err) => {
                     warnings.push(warning_from_error(err));
+                    unused_auto_ids += u64::from(pending_auto_inc);
                     break;
                 }
                 IgnoreProbe::InsertOk => {
@@ -30438,6 +30584,13 @@ fn exec_insert_ignore_concurrent(
 
     if max_explicit_ai > 0 {
         sc.observe_auto_inc(table_id, max_explicit_ai);
+    }
+    // MySQL reserves an id for every row before it knows which rows it skips.
+    if unused_auto_ids > 0
+        && let Some(ai_idx) = ai_col
+    {
+        let max = max_auto_inc_for_col(&schema.columns[ai_idx]);
+        let _ = sc.try_reserve_auto_inc(table_id, local_ai_floor, unused_auto_ids, max);
     }
 
     Ok(InsertOutcome {
@@ -31894,6 +32047,14 @@ fn exec_insert_concurrent(
                         local_ai_floor = local_ai_floor.max(v.saturating_add(1));
                     }
 
+                    // As MySQL: an `INSERT ... VALUES` that updated a row reports its id.
+                    if matches!(stmt.source, InsertSource::Values(_))
+                        && let Some(ai_col) = schema.auto_increment_index()
+                        && let Some(val) = updated_row.get(ai_col).and_then(Value::as_u64)
+                    {
+                        last_explicit_ai = val;
+                    }
+
                     if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
                         record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
                     } else if pk_changed {
@@ -32603,9 +32764,6 @@ fn exec_update_concurrent(
 
     // 4. Evaluate SET assignments & coerce values (zero locks held).
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
-    let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::with_capacity(matched.len());
-    let mut pk_changed_any = false;
-    let mut unique_changed_any = false;
 
     // `SET` subqueries read the latest committed rows, all before any row is written.
     let mut computed = if dml_syntax::assignments_have_subquery(&stmt.assignments) {
@@ -32652,198 +32810,230 @@ fn exec_update_concurrent(
         None
     };
 
-    for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
-        let new_row = match computed.as_mut().and_then(Iterator::next) {
-            Some(row) => row,
-            None => {
-                let mut new_row = old_row.clone();
-                apply_set_assignments(
-                    &schema,
-                    alias,
-                    &target_cols,
-                    &stmt.assignments,
-                    &mut new_row,
-                    i + 1,
-                    ctx,
-                    params,
-                    None,
-                )?;
-                new_row
+    // Checks and buffers the changes to `rows`, of which the first is matched row `first`.
+    let mut apply = |tx: &mut ConcurrentTx, rows: Vec<(Vec<u8>, Vec<Value>)>, first: usize| {
+        let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::with_capacity(rows.len());
+        let mut pk_changed_any = false;
+        let mut unique_changed_any = false;
+
+        for (i, (old_ck, old_row)) in rows.into_iter().enumerate() {
+            let new_row = match computed.as_mut().and_then(Iterator::next) {
+                Some(row) => row,
+                None => {
+                    let mut new_row = old_row.clone();
+                    apply_set_assignments(
+                        &schema,
+                        alias,
+                        &target_cols,
+                        &stmt.assignments,
+                        &mut new_row,
+                        first + i + 1,
+                        ctx,
+                        params,
+                        None,
+                    )?;
+                    new_row
+                }
+            };
+
+            if !schema.check_constraints.is_empty() {
+                eval_check_constraints(&schema, &new_row, ctx, None)?;
             }
-        };
+            if let Some(ref vc) = vc_env {
+                vc.eval(sc, tx, &schema, &new_row, ctx)?;
+            }
 
-        if !schema.check_constraints.is_empty() {
-            eval_check_constraints(&schema, &new_row, ctx, None)?;
-        }
-        if let Some(ref vc) = vc_env {
-            vc.eval(sc, tx, &schema, &new_row, ctx)?;
-        }
+            let new_ck = if schema.has_pk() {
+                encode_raw_pk(&schema, &new_row)
+                    .map_err(SqlError::from)?
+                    .expect("table with PK encodes PK")
+            } else {
+                old_ck.clone()
+            };
+            let pk_changed = new_ck != old_ck;
+            if pk_changed {
+                pk_changed_any = true;
+            }
 
-        let new_ck = if schema.has_pk() {
-            encode_raw_pk(&schema, &new_row)
-                .map_err(SqlError::from)?
-                .expect("table with PK encodes PK")
-        } else {
-            old_ck.clone()
-        };
-        let pk_changed = new_ck != old_ck;
-        if pk_changed {
-            pk_changed_any = true;
-        }
-
-        // Validate secondary key sizes up front and detect UNIQUE column changes.
-        let changed = new_row != old_row;
-        for idx in &schema.indexes {
-            let (_, new_prefix, new_null) =
-                build_secondary_index_key(layout_mode, &schema, &idx.columns, &new_row, dummy_rid)
-                    .map_err(SqlError::from)?;
-            if changed && idx.unique {
-                let (old_prefix, old_null) =
-                    encode_index_prefix(&old_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
-                if new_null != old_null || new_prefix != old_prefix {
-                    unique_changed_any = true;
+            // Validate secondary key sizes up front and detect UNIQUE column changes.
+            let changed = new_row != old_row;
+            for idx in &schema.indexes {
+                let (_, new_prefix, new_null) = build_secondary_index_key(
+                    layout_mode,
+                    &schema,
+                    &idx.columns,
+                    &new_row,
+                    dummy_rid,
+                )
+                .map_err(SqlError::from)?;
+                if changed && idx.unique {
+                    let (old_prefix, old_null) =
+                        encode_index_prefix(&old_row, &schema.columns, &idx.columns)
+                            .map_err(SqlError::from)?;
+                    if new_null != old_null || new_prefix != old_prefix {
+                        unique_changed_any = true;
+                    }
                 }
             }
+
+            prepared.push(PreparedConcurrentUpdate {
+                old_ck,
+                new_ck,
+                old_row,
+                new_row,
+                changed,
+                pk_changed,
+            });
         }
 
-        prepared.push(PreparedConcurrentUpdate {
-            old_ck,
-            new_ck,
-            old_row,
-            new_row,
-            changed,
-            pk_changed,
-        });
-    }
+        let matched_rows = prepared.len() as u64;
+        let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
 
-    let matched_rows = prepared.len() as u64;
-    let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
+        // 5. If PK or any UNIQUE column changed, lock new keys in L1 and validate under brief L2!
+        if changed_rows > 0 && (pk_changed_any || unique_changed_any) {
+            let mut extra_locks: Vec<LockKey> = Vec::new();
+            for u in &prepared {
+                if !u.changed {
+                    continue;
+                }
+                if u.pk_changed {
+                    extra_locks.push(LockKey::PrimaryRow {
+                        table_id,
+                        key: u.new_ck.clone(),
+                    });
+                }
+                if unique_changed_any {
+                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                        if !idx.unique {
+                            continue;
+                        }
+                        let (new_prefix, new_null) =
+                            encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
+                                .map_err(SqlError::from)?;
+                        let (old_prefix, _) =
+                            encode_index_prefix(&u.old_row, &schema.columns, &idx.columns)
+                                .map_err(SqlError::from)?;
+                        // An entry the row keeps stays unlocked: child rows may hold it shared.
+                        if !new_null && (u.pk_changed || new_prefix != old_prefix) {
+                            extra_locks.push(LockKey::UniqueKey {
+                                table_id,
+                                index_id: idx_pos as u32,
+                                key: new_prefix,
+                            });
+                        }
+                    }
+                }
+            }
+            for lk in extra_locks {
+                acquire_tx_lock(tx, sc, lk, lock_timeout)?;
+            }
+
+            let mut cat = sc.lock();
+            tx.observe_staged_epoch(&cat);
+            let empty_excl: HashSet<&[u8]> = HashSet::new();
+            let items: Vec<SeqUpdateCheckItem<'_>> = prepared
+                .iter()
+                .map(|u| SeqUpdateCheckItem {
+                    old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
+                    new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
+                    old_row: u.old_row.as_slice(),
+                    new_row: u.new_row.as_slice(),
+                    changed: u.changed,
+                })
+                .collect();
+            validate_update_constraints(
+                &schema,
+                &items,
+                pk_changed_any,
+                unique_changed_any,
+                !stmt.order_by.is_empty(),
+                |probe| match probe {
+                    UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
+                        &mut cat,
+                        tx,
+                        table_id,
+                        &storage_key,
+                        pk,
+                        &empty_excl,
+                    ),
+                    UpdateKeyProbe::Unique { idx_pos, prefix } => {
+                        unique_key_exists_in_concurrent_tx(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            &storage_key,
+                            &schema,
+                            idx_pos,
+                            prefix,
+                            &empty_excl,
+                        )
+                    }
+                },
+            )?;
+        }
+
+        // 5b. Foreign key enforcement (including ON UPDATE CASCADE / SET NULL) on concurrent UPDATE,
+        // using a strict lock-then-revalidate loop so L1 is NEVER acquired while holding L2.
+        let mut fk_plan = ConcurrentUpdateFkPlan::default();
+        if changed_rows > 0 && (!schema.foreign_keys.is_empty() || has_referencing_fks) {
+            fk_plan = plan_and_lock_update_fks_concurrent(
+                tx,
+                sc,
+                &storage_key,
+                table_id,
+                &schema,
+                layout_mode,
+                &prepared,
+                ctx,
+                lock_timeout,
+            )?;
+        }
+
+        // 6. Buffer validated row changes into private `TxWriteBuffer`!
+        if changed_rows > 0 {
+            if let Some(ai_col) = schema.auto_increment_index() {
+                for u in &prepared {
+                    if u.changed
+                        && let Some(val) = u.new_row.get(ai_col).and_then(Value::as_u64)
+                        && val > 0
+                    {
+                        sc.observe_auto_inc(table_id, val);
+                    }
+                }
+            }
+            if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
+                record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
+            } else {
+                record_concurrent_updates_to_write_buf(tx, table_id, prepared)?;
+            }
+            for (child_tid, child_preps) in fk_plan.cascaded_tables {
+                record_concurrent_updates_to_write_buf(tx, child_tid, child_preps)?;
+            }
+        }
+        Ok::<_, SqlError>((matched_rows, changed_rows))
+    };
+    let (matched_rows, changed_rows) = if stmt.ignore {
+        // Row by row, as each sees the ones before it, and a row that fails is left as it was.
+        let mut totals = (0, 0);
+        for (i, row) in matched.into_iter().enumerate() {
+            match apply(tx, vec![row], i) {
+                Ok((_, changed)) => totals.1 += changed,
+                Err(err) if is_ignorable_dml_constraint(&err) => {
+                    ctx.config.functions.warn(err.errno, err.message);
+                }
+                Err(err) => return Err(err),
+            }
+            totals.0 += 1;
+        }
+        totals
+    } else {
+        apply(tx, matched, 0)?
+    };
     let affected_rows = if ctx.config.found_rows {
         matched_rows
     } else {
         changed_rows
     };
-
-    // 5. If PK or any UNIQUE column changed, lock new keys in L1 and validate under brief L2!
-    if changed_rows > 0 && (pk_changed_any || unique_changed_any) {
-        let mut extra_locks: Vec<LockKey> = Vec::new();
-        for u in &prepared {
-            if !u.changed {
-                continue;
-            }
-            if u.pk_changed {
-                extra_locks.push(LockKey::PrimaryRow {
-                    table_id,
-                    key: u.new_ck.clone(),
-                });
-            }
-            if unique_changed_any {
-                for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                    if !idx.unique {
-                        continue;
-                    }
-                    let (new_prefix, new_null) =
-                        encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
-                            .map_err(SqlError::from)?;
-                    let (old_prefix, _) =
-                        encode_index_prefix(&u.old_row, &schema.columns, &idx.columns)
-                            .map_err(SqlError::from)?;
-                    // An entry the row keeps stays unlocked: child rows may hold it shared.
-                    if !new_null && (u.pk_changed || new_prefix != old_prefix) {
-                        extra_locks.push(LockKey::UniqueKey {
-                            table_id,
-                            index_id: idx_pos as u32,
-                            key: new_prefix,
-                        });
-                    }
-                }
-            }
-        }
-        for lk in extra_locks {
-            acquire_tx_lock(tx, sc, lk, lock_timeout)?;
-        }
-
-        let mut cat = sc.lock();
-        tx.observe_staged_epoch(&cat);
-        let empty_excl: HashSet<&[u8]> = HashSet::new();
-        let items: Vec<SeqUpdateCheckItem<'_>> = prepared
-            .iter()
-            .map(|u| SeqUpdateCheckItem {
-                old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
-                new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
-                old_row: u.old_row.as_slice(),
-                new_row: u.new_row.as_slice(),
-                changed: u.changed,
-            })
-            .collect();
-        validate_update_constraints(
-            &schema,
-            &items,
-            pk_changed_any,
-            unique_changed_any,
-            !stmt.order_by.is_empty(),
-            |probe| match probe {
-                UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
-                    &mut cat,
-                    tx,
-                    table_id,
-                    &storage_key,
-                    pk,
-                    &empty_excl,
-                ),
-                UpdateKeyProbe::Unique { idx_pos, prefix } => unique_key_exists_in_concurrent_tx(
-                    &mut cat,
-                    tx,
-                    table_id,
-                    &storage_key,
-                    &schema,
-                    idx_pos,
-                    prefix,
-                    &empty_excl,
-                ),
-            },
-        )?;
-    }
-
-    // 5b. Foreign key enforcement (including ON UPDATE CASCADE / SET NULL) on concurrent UPDATE,
-    // using a strict lock-then-revalidate loop so L1 is NEVER acquired while holding L2.
-    let mut fk_plan = ConcurrentUpdateFkPlan::default();
-    if changed_rows > 0 && (!schema.foreign_keys.is_empty() || has_referencing_fks) {
-        fk_plan = plan_and_lock_update_fks_concurrent(
-            tx,
-            sc,
-            &storage_key,
-            table_id,
-            &schema,
-            layout_mode,
-            &prepared,
-            ctx,
-            lock_timeout,
-        )?;
-    }
-
-    // 6. Buffer validated row changes into private `TxWriteBuffer`!
-    if changed_rows > 0 {
-        if let Some(ai_col) = schema.auto_increment_index() {
-            for u in &prepared {
-                if u.changed
-                    && let Some(val) = u.new_row.get(ai_col).and_then(Value::as_u64)
-                    && val > 0
-                {
-                    sc.observe_auto_inc(table_id, val);
-                }
-            }
-        }
-        if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
-            record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
-        } else {
-            record_concurrent_updates_to_write_buf(tx, table_id, prepared)?;
-        }
-        for (child_tid, child_preps) in fk_plan.cascaded_tables {
-            record_concurrent_updates_to_write_buf(tx, child_tid, child_preps)?;
-        }
-    }
 
     Ok(QueryOutput::Exec {
         matched_rows,
@@ -32958,94 +33148,113 @@ fn exec_delete_concurrent(
         lock_timeout,
     )?;
 
-    let count = to_delete.len() as u64;
-    if count > 0 {
-        if !has_referencing_fks {
-            for (ck, _) in to_delete {
-                tx.write_buf.record_delete(table_id, ck)?;
-            }
-        } else {
-            let target_cks: HashSet<Vec<u8>> = to_delete.iter().map(|(ck, _)| ck.clone()).collect();
-            let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
-            let final_plan = loop {
-                enum DeleteCascadeProbe {
-                    FkLocks(Vec<(LockKey, LockMode)>),
-                    NeedLocks(Vec<(u32, Vec<u8>)>),
-                    Ready(ConcurrentDeleteFkPlan),
+    let apply = |tx: &mut ConcurrentTx, to_delete: Vec<(Vec<u8>, Vec<Value>)>| {
+        let count = to_delete.len() as u64;
+        if count > 0 {
+            if !has_referencing_fks {
+                for (ck, _) in to_delete {
+                    tx.write_buf.record_delete(table_id, ck)?;
                 }
-                let probe = {
-                    let mut cat = sc.lock();
-                    tx.observe_staged_epoch(&cat);
-                    let mut plan = plan_delete_with_fks_concurrent(
-                        &mut cat,
-                        sc,
-                        tx,
-                        table_id,
-                        &storage_key,
-                        to_delete.clone(),
-                        ctx,
-                    )?;
-                    let mut need_locks: Vec<(u32, Vec<u8>)> = Vec::new();
-                    for &(tid, ref ck) in &plan.deletes {
-                        let already_locked = is_synthetic_heap_key(ck)
-                            || (tid == table_id && target_cks.contains(ck))
-                            || tx.write_buf.get_mutation(tid, ck).is_some()
-                            || locked_extra.contains(&(tid, ck.clone()));
-                        if !already_locked {
-                            need_locks.push((tid, ck.clone()));
-                        }
+            } else {
+                let target_cks: HashSet<Vec<u8>> =
+                    to_delete.iter().map(|(ck, _)| ck.clone()).collect();
+                let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
+                let final_plan = loop {
+                    enum DeleteCascadeProbe {
+                        FkLocks(Vec<(LockKey, LockMode)>),
+                        NeedLocks(Vec<(u32, Vec<u8>)>),
+                        Ready(ConcurrentDeleteFkPlan),
                     }
-                    for &(tid, ref ck, _) in &plan.set_null_updates {
-                        let already_locked = is_synthetic_heap_key(ck)
-                            || (tid == table_id && target_cks.contains(ck))
-                            || tx.write_buf.get_mutation(tid, ck).is_some()
-                            || locked_extra.contains(&(tid, ck.clone()));
-                        if !already_locked {
-                            need_locks.push((tid, ck.clone()));
-                        }
-                    }
-                    if !plan.locks.is_empty() {
-                        DeleteCascadeProbe::FkLocks(std::mem::take(&mut plan.locks))
-                    } else if need_locks.is_empty() {
-                        DeleteCascadeProbe::Ready(plan)
-                    } else {
-                        need_locks.sort();
-                        need_locks.dedup();
-                        DeleteCascadeProbe::NeedLocks(need_locks)
-                    }
-                }; // Release L2 BEFORE acquiring L1!
-                match probe {
-                    DeleteCascadeProbe::Ready(plan) => break plan,
-                    DeleteCascadeProbe::FkLocks(locks) => {
-                        acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
-                    }
-                    DeleteCascadeProbe::NeedLocks(keys) => {
-                        for (child_tid, ck) in keys {
-                            if !is_synthetic_heap_key(&ck) {
-                                acquire_tx_lock(
-                                    tx,
-                                    sc,
-                                    LockKey::PrimaryRow {
-                                        table_id: child_tid,
-                                        key: ck.clone(),
-                                    },
-                                    lock_timeout,
-                                )?;
+                    let probe = {
+                        let mut cat = sc.lock();
+                        tx.observe_staged_epoch(&cat);
+                        let mut plan = plan_delete_with_fks_concurrent(
+                            &mut cat,
+                            sc,
+                            tx,
+                            table_id,
+                            &storage_key,
+                            to_delete.clone(),
+                            ctx,
+                        )?;
+                        let mut need_locks: Vec<(u32, Vec<u8>)> = Vec::new();
+                        for &(tid, ref ck) in &plan.deletes {
+                            let already_locked = is_synthetic_heap_key(ck)
+                                || (tid == table_id && target_cks.contains(ck))
+                                || tx.write_buf.get_mutation(tid, ck).is_some()
+                                || locked_extra.contains(&(tid, ck.clone()));
+                            if !already_locked {
+                                need_locks.push((tid, ck.clone()));
                             }
-                            locked_extra.insert((child_tid, ck));
+                        }
+                        for &(tid, ref ck, _) in &plan.set_null_updates {
+                            let already_locked = is_synthetic_heap_key(ck)
+                                || (tid == table_id && target_cks.contains(ck))
+                                || tx.write_buf.get_mutation(tid, ck).is_some()
+                                || locked_extra.contains(&(tid, ck.clone()));
+                            if !already_locked {
+                                need_locks.push((tid, ck.clone()));
+                            }
+                        }
+                        if !plan.locks.is_empty() {
+                            DeleteCascadeProbe::FkLocks(std::mem::take(&mut plan.locks))
+                        } else if need_locks.is_empty() {
+                            DeleteCascadeProbe::Ready(plan)
+                        } else {
+                            need_locks.sort();
+                            need_locks.dedup();
+                            DeleteCascadeProbe::NeedLocks(need_locks)
+                        }
+                    }; // Release L2 BEFORE acquiring L1!
+                    match probe {
+                        DeleteCascadeProbe::Ready(plan) => break plan,
+                        DeleteCascadeProbe::FkLocks(locks) => {
+                            acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
+                        }
+                        DeleteCascadeProbe::NeedLocks(keys) => {
+                            for (child_tid, ck) in keys {
+                                if !is_synthetic_heap_key(&ck) {
+                                    acquire_tx_lock(
+                                        tx,
+                                        sc,
+                                        LockKey::PrimaryRow {
+                                            table_id: child_tid,
+                                            key: ck.clone(),
+                                        },
+                                        lock_timeout,
+                                    )?;
+                                }
+                                locked_extra.insert((child_tid, ck));
+                            }
                         }
                     }
+                };
+                for (tid, ck, new_row) in final_plan.set_null_updates {
+                    let is_synth = is_synthetic_heap_key(&ck);
+                    tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
                 }
-            };
-            for (tid, ck, new_row) in final_plan.set_null_updates {
-                let is_synth = is_synthetic_heap_key(&ck);
-                tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
-            }
-            for (tid, ck) in final_plan.deletes {
-                tx.write_buf.record_delete(tid, ck)?;
+                for (tid, ck) in final_plan.deletes {
+                    tx.write_buf.record_delete(tid, ck)?;
+                }
             }
         }
-    }
+        Ok::<_, SqlError>(count)
+    };
+    let count = if stmt.ignore && has_referencing_fks {
+        let mut deleted = 0;
+        for row in to_delete {
+            match apply(tx, vec![row]) {
+                Ok(n) => deleted += n,
+                Err(err) if is_ignorable_dml_constraint(&err) => {
+                    ctx.config.functions.warn(err.errno, err.message);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        deleted
+    } else {
+        apply(tx, to_delete)?
+    };
 
     Ok(QueryOutput::Exec {
         matched_rows: count,
@@ -36418,7 +36627,13 @@ fn evaluate_multi_update_rows(
                         "field list",
                         &mut sq_cache,
                     )?;
-                    coerce_for_column(eval_val, &bt.schema.columns[col_idx], row_num, strict_mode)?
+                    coerce_dml(
+                        eval_val,
+                        &bt.schema.columns[col_idx],
+                        row_num,
+                        strict_mode,
+                        ctx,
+                    )?
                 };
                 if in_place && slot_idx == 0 {
                     eff_row[start + col_idx] = coerced.clone();

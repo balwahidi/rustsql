@@ -1,5 +1,7 @@
 mod correlated;
 mod functions;
+mod hints;
+mod ignore;
 mod operators;
 mod ordered;
 mod rollup;
@@ -8,6 +10,7 @@ mod scan;
 mod sort;
 mod text_rows;
 
+pub(crate) use self::ignore::{coerce_dml, implicit_default};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
 pub(crate) use functions::StatementOutcome;
@@ -1785,6 +1788,10 @@ pub struct BoundTable {
     pub nullable_from_join: bool,
     pub source: BoundTableSource,
     pub table_stats: Option<Arc<TableStats>>,
+    /// The keys index hints keep from finding rows: positions, or [`hints::PRIMARY`].
+    pub banned_access: Vec<usize>,
+    /// The same for reading in key order.
+    pub banned_order: Vec<usize>,
 }
 
 impl BoundTable {
@@ -1925,6 +1932,8 @@ impl QueryScope {
                 nullable_from_join: false,
                 source: BoundTableSource::UserTable,
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             }],
             total_cols,
             visible_tables: None,
@@ -6937,6 +6946,26 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
     }
 }
 
+fn group_function_misuse(span: Span) -> SqlError {
+    SqlError::new(
+        crate::error::ErrorCategory::Syntax,
+        1111,
+        "HY000",
+        "Invalid use of group function",
+        Some(span),
+    )
+}
+
+fn no_tables_used(span: Span) -> SqlError {
+    SqlError::new(
+        crate::error::ErrorCategory::Syntax,
+        1096,
+        "HY000",
+        "No tables used",
+        Some(span),
+    )
+}
+
 fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
     match &expr.kind {
         ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => true,
@@ -9122,10 +9151,7 @@ fn validate_expr_full(
         }
         ExprKind::Aggregate { args, .. } => {
             if !allow_aggregates {
-                return Err(SqlError::syntax(
-                    format!("Invalid use of group function in {context}"),
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             }
             for a in args {
                 if expr_has_window(a) {
@@ -9331,10 +9357,7 @@ fn validate_expr_full(
             exprs, order_by, ..
         } => {
             if !allow_aggregates {
-                return Err(SqlError::syntax(
-                    format!("Invalid use of group function in {context}"),
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             }
             for e in exprs {
                 if expr_has_window(e) {
@@ -17179,10 +17202,7 @@ fn eval_expr_with_upsert<'a>(
                 });
             }
             let Some(group_rows) = src.group_rows() else {
-                return Err(SqlError::syntax(
-                    "Invalid use of group function",
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             };
             eval_aggregate(
                 *func, *distinct, args, group_rows, scope, ctx, params, subq, expr.span,
@@ -17201,10 +17221,7 @@ fn eval_expr_with_upsert<'a>(
             separator,
         } => {
             let Some(group_rows) = src.group_rows() else {
-                return Err(SqlError::syntax(
-                    "Invalid use of group function",
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             };
             eval_group_concat(
                 *distinct,
@@ -19771,7 +19788,10 @@ fn plan_base_table_at(
         };
 
     // 1. Evaluate PRIMARY key access paths.
-    if let Some(pk_col) = bt.schema.pk_index {
+    let pk_banned = bt.banned_access.contains(&hints::PRIMARY);
+    if let Some(pk_col) = bt.schema.pk_index
+        && !pk_banned
+    {
         let pk_col_def = &bt.schema.columns[pk_col];
         let pk_cov = is_pk_map_covering(bt, needed_cols);
         if let Some(c) = col_summaries.get(&pk_col) {
@@ -19894,7 +19914,7 @@ fn plan_base_table_at(
                 AccessMethod::CoveringPkScan,
             );
         }
-    } else if bt.schema.pk_cols().len() > 1 {
+    } else if bt.schema.pk_cols().len() > 1 && !pk_banned {
         let pk_cols = bt.schema.pk_cols();
         // Every column of a composite PRIMARY KEY is NOT NULL -> IS NULL is impossible.
         if pk_cols
@@ -20089,6 +20109,9 @@ fn plan_base_table_at(
 
     // 2. Evaluate all secondary & unique indexes.
     for (idx_pos, idx) in bt.schema.indexes.iter().enumerate() {
+        if bt.banned_access.contains(&idx_pos) {
+            continue;
+        }
         let covering = is_secondary_covering(bt, idx, needed_cols);
         let mut eq_prefix = Vec::new();
         let mut eq_cols = 0usize;
@@ -20657,6 +20680,7 @@ fn plan_join_step<'a>(
     if can_index_probe {
         // 1. Primary key eq_ref probe!
         if let Some(pk_col) = bt.schema.pk_index
+            && !bt.banned_access.contains(&hints::PRIMARY)
             && let Some((JoinKeySource::OuterExpr(outer_expr), ref_label, from_on)) =
                 eq_sources.get(&pk_col)
         {
@@ -20706,6 +20730,9 @@ fn plan_join_step<'a>(
         // 2. Secondary / Unique index eq_ref / ref probes!
         for (idx_pos, idx) in bt.schema.indexes.iter().enumerate() {
             let mut key_sources = Vec::new();
+            if bt.banned_access.contains(&idx_pos) {
+                continue;
+            }
             let mut ref_labels = Vec::new();
             let mut all_from_on = true;
             for &col_idx in &idx.columns {
@@ -22062,6 +22089,8 @@ fn resolve_named_table(
             nullable_from_join,
             source: BoundTableSource::VirtualTable,
             table_stats: None,
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         })
     };
     if let Some(s) = schema {
@@ -22099,6 +22128,8 @@ fn resolve_named_table(
             nullable_from_join,
             source: BoundTableSource::UserTable,
             table_stats: info.table_stats,
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         });
     }
 
@@ -22123,6 +22154,8 @@ fn resolve_named_table(
                 rows: Arc::clone(&entry.rows),
             },
             table_stats: None,
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         });
     }
 
@@ -22163,6 +22196,8 @@ fn resolve_named_table(
         nullable_from_join,
         source: BoundTableSource::UserTable,
         table_stats: info.table_stats,
+        banned_access: Vec::new(),
+        banned_order: Vec::new(),
     })
 }
 
@@ -22291,6 +22326,33 @@ fn bind_table_ref_readonly(
     params: &[Value],
     depth: usize,
 ) -> Result<BoundTable, SqlError> {
+    let mut bt = bind_table_ref_readonly_unhinted(
+        store,
+        ctes,
+        tref,
+        col_offset,
+        nullable_from_join,
+        outer,
+        ctx,
+        params,
+        depth,
+    )?;
+    hints::apply(&mut bt, tref)?;
+    Ok(bt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_table_ref_readonly_unhinted(
+    store: &QueryStore<'_>,
+    ctes: Option<&CteScope>,
+    tref: &TableRef<'_>,
+    col_offset: usize,
+    nullable_from_join: bool,
+    outer: Option<&OuterScope<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<BoundTable, SqlError> {
     match &tref.source {
         TableSource::Named { schema, name } => {
             if let Some((view_db, view)) =
@@ -22341,6 +22403,8 @@ fn bind_table_ref_readonly(
                         rows: Arc::default(),
                     },
                     table_stats: None,
+                    banned_access: Vec::new(),
+                    banned_order: Vec::new(),
                 });
             }
             resolve_named_table(
@@ -22381,6 +22445,8 @@ fn bind_table_ref_readonly(
                     rows: Arc::default(),
                 },
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             })
         }
     }
@@ -22388,6 +22454,33 @@ fn bind_table_ref_readonly(
 
 #[allow(clippy::too_many_arguments)]
 fn bind_table_ref_infer(
+    store: &QueryStore<'_>,
+    ctes: Option<&CteScope>,
+    tref: &TableRef<'_>,
+    col_offset: usize,
+    nullable_from_join: bool,
+    outer: Option<&OuterScope<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<BoundTable, SqlError> {
+    let mut bt = bind_table_ref_infer_unhinted(
+        store,
+        ctes,
+        tref,
+        col_offset,
+        nullable_from_join,
+        outer,
+        ctx,
+        params,
+        depth,
+    )?;
+    hints::apply(&mut bt, tref)?;
+    Ok(bt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_table_ref_infer_unhinted(
     store: &QueryStore<'_>,
     ctes: Option<&CteScope>,
     tref: &TableRef<'_>,
@@ -22448,6 +22541,8 @@ fn bind_table_ref_infer(
                         rows: Arc::default(),
                     },
                     table_stats: None,
+                    banned_access: Vec::new(),
+                    banned_order: Vec::new(),
                 });
             }
             resolve_named_table(
@@ -22488,6 +22583,8 @@ fn bind_table_ref_infer(
                     rows: Arc::default(),
                 },
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             })
         }
     }
@@ -22495,6 +22592,33 @@ fn bind_table_ref_infer(
 
 #[allow(clippy::too_many_arguments)]
 fn bind_table_ref_exec(
+    store: &mut QueryStore<'_>,
+    ctes: Option<&CteScope>,
+    tref: &TableRef<'_>,
+    col_offset: usize,
+    nullable_from_join: bool,
+    outer_ctx: Option<&OuterCtx<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<BoundTable, SqlError> {
+    let mut bt = bind_table_ref_exec_unhinted(
+        store,
+        ctes,
+        tref,
+        col_offset,
+        nullable_from_join,
+        outer_ctx,
+        ctx,
+        params,
+        depth,
+    )?;
+    hints::apply(&mut bt, tref)?;
+    Ok(bt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_table_ref_exec_unhinted(
     store: &mut QueryStore<'_>,
     ctes: Option<&CteScope>,
     tref: &TableRef<'_>,
@@ -22562,6 +22686,8 @@ fn bind_table_ref_exec(
                         rows: Arc::new(HeldRows::new(rows, ctx)?),
                     },
                     table_stats: None,
+                    banned_access: Vec::new(),
+                    banned_order: Vec::new(),
                 });
             }
             resolve_named_table(
@@ -22613,6 +22739,8 @@ fn bind_table_ref_exec(
                     rows: Arc::new(HeldRows::new(rows, ctx)?),
                 },
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             })
         }
     }
@@ -22642,6 +22770,8 @@ fn strip_derived_rows(tables: &[BoundTable]) -> Vec<BoundTable> {
                 },
             },
             table_stats: bt.table_stats.clone(),
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         })
         .collect()
 }
@@ -22694,6 +22824,8 @@ fn single_table_eval_scope(bt: &BoundTable) -> QueryScope {
                 },
             },
             table_stats: bt.table_stats.clone(),
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         }],
         total_cols,
         visible_tables: None,
@@ -23340,10 +23472,7 @@ fn expand_select_projection<'a>(
                 span,
             } => {
                 let Some(sc) = scope else {
-                    return Err(SqlError::syntax(
-                        "No tables used for '*' projection",
-                        Some(*span),
-                    ));
+                    return Err(no_tables_used(*span));
                 };
                 if let (Some(s_ident), Some(t_ident)) = (schema, table) {
                     let Some((_, bt)) = sc.find_table_by_schema_and_name(
@@ -24767,10 +24896,7 @@ fn infer_select_columns(
                 span,
             } => {
                 let Some(sc) = scope_ref else {
-                    return Err(SqlError::syntax(
-                        "No tables used for '*' projection",
-                        Some(*span),
-                    ));
+                    return Err(no_tables_used(*span));
                 };
                 if let (Some(s_ident), Some(t_ident)) = (schema, table) {
                     let Some((_, bt)) = sc.find_table_by_schema_and_name(

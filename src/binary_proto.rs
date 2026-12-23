@@ -83,7 +83,7 @@ impl PreparedStmtGauge {
         self.count.load(Ordering::Relaxed)
     }
 
-    fn reserve(
+    pub(crate) fn reserve(
         self: &Arc<Self>,
         sql_bytes: usize,
         max_count: usize,
@@ -113,7 +113,7 @@ impl PreparedStmtGauge {
 
 /// One statement's share of the [`PreparedStmtGauge`].
 #[derive(Debug)]
-struct PreparedStmtSlot {
+pub(crate) struct PreparedStmtSlot {
     gauge: Arc<PreparedStmtGauge>,
     sql_bytes: usize,
 }

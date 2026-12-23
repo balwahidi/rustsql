@@ -26,7 +26,7 @@ fn window_error(errno: u16, message: String, span: Span) -> SqlError {
 }
 
 /// A `SELECT` of nothing but its projection.
-fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> SelectStmt<'a> {
+pub(crate) fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> SelectStmt<'a> {
     SelectStmt {
         ctes: Vec::new(),
         distinct: false,
@@ -41,6 +41,9 @@ fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> SelectStmt<'a> 
         lock: None,
         rollup: false,
         into: Vec::new(),
+        outfile: None,
+        calc_found_rows: false,
+        lock_of: Vec::new(),
     }
 }
 
@@ -153,8 +156,12 @@ impl<'a> Parser<'a> {
         self.into_allowed = false;
         Ok(match body {
             QueryBody::Select(mut select) => {
-                if select.into.is_empty() && self.is_kw("INTO") {
-                    select.into = self.parse_into_variables()?;
+                if select.into.is_empty() && select.outfile.is_none() && self.is_kw("INTO") {
+                    if self.at_into_file()? {
+                        select.outfile = Some(Box::new(self.parse_into_file()?));
+                    } else {
+                        select.into = self.parse_into_variables()?;
+                    }
                 }
                 Statement::Select(select)
             }
@@ -197,6 +204,7 @@ impl<'a> Parser<'a> {
                 name: table.table,
             },
             alias: None,
+            index_hints: Vec::new(),
             lateral: false,
             span,
         });

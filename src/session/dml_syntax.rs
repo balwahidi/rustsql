@@ -94,6 +94,8 @@ impl Session {
             columns: stmt.columns.clone(),
             source: InsertSource::Values(Vec::new()),
             row_alias: stmt.row_alias.clone(),
+            row_columns: stmt.row_columns.clone(),
+            delayed: stmt.delayed,
             on_duplicate: stmt.on_duplicate.clone(),
         }
         .into_owned();
@@ -202,4 +204,84 @@ pub(super) fn eval_row_reading_columns(
 /// Whether any expression of a `VALUES` row names a column.
 pub(super) fn row_reads_columns(exprs: &[Expr<'_>]) -> bool {
     exprs.iter().any(expr_reads_columns)
+}
+
+/// Adds `more` to the `Warnings:` count of an info text.
+pub(super) fn count_warnings_in_info(info: &mut String, more: usize) {
+    if more == 0 {
+        return;
+    }
+    let Some(at) = info.rfind("Warnings: ") else {
+        return;
+    };
+    let at = at + "Warnings: ".len();
+    if let Ok(count) = info[at..].parse::<usize>() {
+        info.truncate(at);
+        info.push_str(&(count + more).to_string());
+    }
+}
+
+impl Session {
+    /// The info text of an `INSERT` or `REPLACE`, which MySQL sends for more than one row and
+    /// for `INSERT ... SELECT`, and the warning for the deprecated `VALUES()`.
+    pub(super) fn report_insert(&mut self, stmt: &InsertStmt<'_>, outcome: &InsertOutcome) {
+        if stmt.on_duplicate.iter().any(|a| calls_values(&a.value)) {
+            self.last_warnings.push(WarningEntry {
+                level: "Warning",
+                code: 1287,
+                message:
+                    "'VALUES function' is deprecated and will be removed in a future release. \
+                    Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace \
+                    VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead"
+                        .into(),
+            });
+        }
+        if matches!(&stmt.source, InsertSource::Values(rows) if rows.len() < 2) {
+            return;
+        }
+        let QueryOutput::Exec {
+            matched_rows,
+            changed_rows,
+            affected_rows,
+        } = outcome.output
+        else {
+            return;
+        };
+        // MySQL does not count a row that a `CHECK` rejected.
+        let checked = outcome
+            .warnings
+            .iter()
+            .filter(|w| matches!(w.code, 3819 | 1369))
+            .count() as u64;
+        let records = self.config.functions.records().saturating_sub(checked);
+        let duplicates = if stmt.mode == InsertMode::Replace {
+            affected_rows.saturating_sub(records)
+        } else if stmt.mode == InsertMode::Ignore {
+            records.saturating_sub(changed_rows)
+        } else if stmt.on_duplicate.is_empty() {
+            0
+        } else {
+            let unchanged = if self.config.found_rows {
+                matched_rows.saturating_sub(changed_rows)
+            } else {
+                0
+            };
+            affected_rows.saturating_sub(changed_rows + unchanged)
+        };
+        self.last_info = Some(format!(
+            "Records: {records}  Duplicates: {duplicates}  Warnings: {}",
+            self.last_warnings.len()
+        ));
+    }
+}
+
+fn calls_values(expr: &Expr<'_>) -> bool {
+    fn walk(expr: &mut Expr<'_>) -> Result<(), ()> {
+        if matches!(&expr.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("VALUES"))
+        {
+            return Err(());
+        }
+        expr.for_each_child_mut(&mut walk)
+    }
+    walk(&mut expr.clone()).is_err()
 }

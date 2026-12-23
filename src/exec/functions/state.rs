@@ -1,6 +1,7 @@
 //! What registry functions need to know about their session, shared by the clones of its
 //! `SessionConfig`.
 
+use crate::types::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -63,6 +64,12 @@ struct Data {
     previous_insert_id: u64,
     last_insert_id: Option<u64>,
     warnings: Vec<(u16, String)>,
+    /// The statement has `IGNORE`.
+    ignores_errors: bool,
+    /// Per source row, the values its `ON DUPLICATE KEY UPDATE` reads.
+    row_params: Vec<Vec<Value>>,
+    /// Rows the `INSERT` of this statement handled, for its info text.
+    records: u64,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
     /// The host the client connected from, for `USER()`.
@@ -172,6 +179,9 @@ impl SessionFunctions {
             data.previous_insert_id = last_insert_id;
             data.last_insert_id = None;
             data.warnings.clear();
+            data.ignores_errors = false;
+            data.records = 0;
+            data.row_params.clear();
             data.seeded.clear();
             data.keep_found_rows = false;
         }
@@ -229,6 +239,38 @@ impl SessionFunctions {
     /// not count.
     pub(crate) fn keep_found_rows(&self) {
         self.data().keep_found_rows = true;
+    }
+
+    /// For `SQL_CALC_FOUND_ROWS`, whose count is not the number of rows it returns.
+    pub(crate) fn set_found_rows(&self, rows: u64) {
+        let mut data = self.data();
+        data.found_rows = rows;
+        data.keep_found_rows = true;
+    }
+
+    pub(crate) fn set_row_params(&self, rows: Vec<Vec<Value>>) {
+        self.data().row_params = rows;
+    }
+
+    /// The values of the source row `row_num`, counted from 1.
+    pub(crate) fn row_params(&self, row_num: usize) -> Option<Vec<Value>> {
+        self.data().row_params.get(row_num.wrapping_sub(1)).cloned()
+    }
+
+    pub(crate) fn ignore_errors(&self) {
+        self.data().ignores_errors = true;
+    }
+
+    pub(crate) fn ignores_errors(&self) -> bool {
+        self.data().ignores_errors
+    }
+
+    pub(crate) fn set_records(&self, records: u64) {
+        self.data().records = records;
+    }
+
+    pub(crate) fn records(&self) -> u64 {
+        self.data().records
     }
 
     pub(crate) fn warn(&self, code: u16, message: String) {

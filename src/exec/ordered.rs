@@ -557,7 +557,7 @@ impl Key {
 fn keys_of(bt: &BoundTable) -> Vec<Key> {
     let pk_cols = bt.schema.pk_cols();
     let mut keys = Vec::with_capacity(bt.schema.indexes.len() + 1);
-    if !pk_cols.is_empty() {
+    if !pk_cols.is_empty() && !bt.banned_order.contains(&usize::MAX) {
         keys.push(Key {
             index: None,
             cols: pk_cols.to_vec(),
@@ -571,6 +571,9 @@ fn keys_of(bt: &BoundTable) -> Vec<Key> {
             && !cols.contains(&pk)
         {
             cols.push(pk);
+        }
+        if bt.banned_order.contains(&i) {
+            continue;
         }
         keys.push(Key {
             index: Some(i),

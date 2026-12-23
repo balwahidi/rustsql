@@ -201,6 +201,48 @@ pub(crate) fn validate_secure_file_priv_dir(
     Ok(canonical)
 }
 
+/// Creates the new file of `SELECT ... INTO OUTFILE` inside `secure_file_priv`.
+pub(crate) fn create_secure_file(
+    raw_path: &str,
+    secure_file_priv: &Path,
+) -> Result<File, SqlError> {
+    let refused = || {
+        SqlError::secure_file_priv_error(
+            "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+        )
+    };
+    let requested = Path::new(raw_path);
+    let file_name = requested.file_name().ok_or_else(refused)?;
+    validate_path_component_portable(&file_name.to_string_lossy(), requested)
+        .map_err(|_| refused())?;
+    if raw_path.contains('\0') || requested.components().any(|c| c == Component::ParentDir) {
+        return Err(refused());
+    }
+    let base = fs::canonicalize(secure_file_priv).map_err(|_| refused())?;
+    let parent = base.join(requested.parent().unwrap_or_else(|| Path::new("")));
+    let parent = fs::canonicalize(parent).map_err(|_| refused())?;
+    if !paths_equal_platform(&parent, &base) && !path_starts_with_platform(&parent, &base) {
+        return Err(refused());
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(parent.join(file_name))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                SqlError::new(
+                    ErrorCategory::UnknownTable,
+                    1086,
+                    "HY000",
+                    format!("File '{raw_path}' already exists"),
+                    None,
+                )
+            } else {
+                SqlError::load_data_file_error(format!("Failed to create file '{raw_path}': {e}"))
+            }
+        })
+}
+
 /// Validates and reads a server-side `LOAD DATA INFILE` file strictly confined within
 /// `secure_file_priv`, rejecting traversal, symlinks/reparse points, Windows device names/ADS,
 /// drive-relative paths, non-regular files (FIFOs/sockets/devices/dirs), and oversized files.

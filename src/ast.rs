@@ -226,6 +226,68 @@ pub enum Statement<'a> {
     StopReplica,
     PromoteReplica,
     Shutdown,
+    Prepare {
+        name: Ident<'a>,
+        source: PrepareSource<'a>,
+    },
+    Execute {
+        name: Ident<'a>,
+        /// The user variables of `USING`.
+        using: Vec<Cow<'a, str>>,
+    },
+    Deallocate {
+        name: Ident<'a>,
+    },
+    Do(Vec<Expr<'a>>),
+    /// `CALL`, or `DROP PROCEDURE | FUNCTION | EVENT`: no routine exists.
+    MissingRoutine {
+        kind: &'static str,
+        name: QualifiedTable<'a>,
+        if_exists: bool,
+    },
+}
+
+/// The text of `PREPARE ... FROM`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareSource<'a> {
+    Text(Cow<'a, str>),
+    Variable(Cow<'a, str>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintKind {
+    Use,
+    Ignore,
+    Force,
+}
+
+/// The `FOR` part of an index hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintScope {
+    All,
+    Join,
+    OrderBy,
+    GroupBy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexHint<'a> {
+    pub kind: IndexHintKind,
+    pub scope: IndexHintScope,
+    pub names: Vec<Ident<'a>>,
+}
+
+/// `INTO OUTFILE` / `INTO DUMPFILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntoFile<'a> {
+    pub dump: bool,
+    pub path: Cow<'a, str>,
+    pub fields_terminated_by: String,
+    pub fields_enclosed_by: String,
+    pub fields_optionally_enclosed: bool,
+    pub fields_escaped_by: String,
+    pub lines_starting_by: String,
+    pub lines_terminated_by: String,
 }
 
 // Stage 7: account specifier `'user'[@'host']`.
@@ -391,6 +453,7 @@ pub struct TableRef<'a> {
     pub source: TableSource<'a>,
     pub alias: Option<Ident<'a>>,
     pub lateral: bool,
+    pub index_hints: Vec<IndexHint<'a>>,
     pub span: Span,
 }
 
@@ -650,6 +713,11 @@ pub struct SelectStmt<'a> {
     pub rollup: bool,
     /// The user variables of `INTO @a, @b`.
     pub into: Vec<Cow<'a, str>>,
+    pub outfile: Option<Box<IntoFile<'a>>>,
+    /// `SQL_CALC_FOUND_ROWS`.
+    pub calc_found_rows: bool,
+    /// The tables of `FOR UPDATE OF`.
+    pub lock_of: Vec<Ident<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -846,6 +914,10 @@ pub struct InsertStmt<'a> {
     pub columns: Vec<Ident<'a>>,
     pub source: InsertSource<'a>,
     pub row_alias: Option<Ident<'a>>,
+    /// The column names of `AS v(x, y)`.
+    pub row_columns: Vec<Ident<'a>>,
+    /// `INSERT DELAYED`, which MySQL runs as a plain `INSERT` with a warning.
+    pub delayed: bool,
     pub on_duplicate: Vec<Assignment<'a>>,
 }
 
@@ -858,6 +930,7 @@ pub struct Assignment<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStmt<'a> {
+    pub ignore: bool,
     pub table: QualifiedTable<'a>,
     pub alias: Option<Ident<'a>>,
     pub assignments: Vec<Assignment<'a>>,
@@ -868,6 +941,7 @@ pub struct UpdateStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiUpdateStmt<'a> {
+    pub ignore: bool,
     pub from: TableRef<'a>,
     pub joins: Vec<JoinClause<'a>>,
     pub assignments: Vec<Assignment<'a>>,
@@ -876,6 +950,7 @@ pub struct MultiUpdateStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteStmt<'a> {
+    pub ignore: bool,
     pub table: QualifiedTable<'a>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
@@ -890,6 +965,7 @@ pub struct MultiDeleteTarget<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiDeleteStmt<'a> {
+    pub ignore: bool,
     pub targets: Vec<MultiDeleteTarget<'a>>,
     pub from: TableRef<'a>,
     pub joins: Vec<JoinClause<'a>>,
@@ -1404,6 +1480,15 @@ impl TableRef<'_> {
             source: self.source.into_owned(),
             alias: self.alias.map(Ident::into_owned),
             lateral: self.lateral,
+            index_hints: self
+                .index_hints
+                .into_iter()
+                .map(|hint| IndexHint {
+                    kind: hint.kind,
+                    scope: hint.scope,
+                    names: hint.names.into_iter().map(Ident::into_owned).collect(),
+                })
+                .collect(),
             span: self.span,
         }
     }
@@ -1511,6 +1596,23 @@ impl SelectStmt<'_> {
             group_by: self.group_by.into_iter().map(Expr::into_owned).collect(),
             rollup: self.rollup,
             into: self.into.into_iter().map(cow_into_owned).collect(),
+            outfile: self.outfile.map(|f| {
+                Box::new(IntoFile {
+                    path: cow_into_owned(f.path),
+                    ..IntoFile {
+                        dump: f.dump,
+                        path: Cow::Borrowed(""),
+                        fields_terminated_by: f.fields_terminated_by,
+                        fields_enclosed_by: f.fields_enclosed_by,
+                        fields_optionally_enclosed: f.fields_optionally_enclosed,
+                        fields_escaped_by: f.fields_escaped_by,
+                        lines_starting_by: f.lines_starting_by,
+                        lines_terminated_by: f.lines_terminated_by,
+                    }
+                })
+            }),
+            calc_found_rows: self.calc_found_rows,
+            lock_of: self.lock_of.into_iter().map(Ident::into_owned).collect(),
             having: self.having.map(Expr::into_owned),
             order_by: self
                 .order_by
@@ -1793,6 +1895,12 @@ impl InsertStmt<'_> {
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             source: self.source.into_owned(),
             row_alias: self.row_alias.map(Ident::into_owned),
+            row_columns: self
+                .row_columns
+                .into_iter()
+                .map(Ident::into_owned)
+                .collect(),
+            delayed: self.delayed,
             on_duplicate: self
                 .on_duplicate
                 .into_iter()
@@ -1805,6 +1913,7 @@ impl InsertStmt<'_> {
 impl UpdateStmt<'_> {
     pub fn into_owned(self) -> UpdateStmt<'static> {
         UpdateStmt {
+            ignore: self.ignore,
             table: self.table.into_owned(),
             alias: self.alias.map(Ident::into_owned),
             assignments: self
@@ -1826,6 +1935,7 @@ impl UpdateStmt<'_> {
 impl MultiUpdateStmt<'_> {
     pub fn into_owned(self) -> MultiUpdateStmt<'static> {
         MultiUpdateStmt {
+            ignore: self.ignore,
             from: self.from.into_owned(),
             joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
             assignments: self
@@ -1841,6 +1951,7 @@ impl MultiUpdateStmt<'_> {
 impl DeleteStmt<'_> {
     pub fn into_owned(self) -> DeleteStmt<'static> {
         DeleteStmt {
+            ignore: self.ignore,
             table: self.table.into_owned(),
             where_clause: self.where_clause.map(Expr::into_owned),
             order_by: self
@@ -1865,6 +1976,7 @@ impl MultiDeleteTarget<'_> {
 impl MultiDeleteStmt<'_> {
     pub fn into_owned(self) -> MultiDeleteStmt<'static> {
         MultiDeleteStmt {
+            ignore: self.ignore,
             targets: self
                 .targets
                 .into_iter()
@@ -2352,6 +2464,30 @@ impl Statement<'_> {
             Self::StopReplica => Statement::StopReplica,
             Self::PromoteReplica => Statement::PromoteReplica,
             Self::Shutdown => Statement::Shutdown,
+            Self::Prepare { name, source } => Statement::Prepare {
+                name: name.into_owned(),
+                source: match source {
+                    PrepareSource::Text(text) => PrepareSource::Text(cow_into_owned(text)),
+                    PrepareSource::Variable(name) => PrepareSource::Variable(cow_into_owned(name)),
+                },
+            },
+            Self::Execute { name, using } => Statement::Execute {
+                name: name.into_owned(),
+                using: using.into_iter().map(cow_into_owned).collect(),
+            },
+            Self::Deallocate { name } => Statement::Deallocate {
+                name: name.into_owned(),
+            },
+            Self::Do(exprs) => Statement::Do(exprs.into_iter().map(Expr::into_owned).collect()),
+            Self::MissingRoutine {
+                kind,
+                name,
+                if_exists,
+            } => Statement::MissingRoutine {
+                kind,
+                name: name.into_owned(),
+                if_exists,
+            },
         }
     }
 }
