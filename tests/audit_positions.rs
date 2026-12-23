@@ -3,6 +3,7 @@
 //! 1. positional `ORDER BY` / `GROUP BY`
 //! 2. name resolution between table columns and select aliases
 //! 3. `SELECT *` column order for right joins with common columns
+//! 4. `CASE` / `IF` / `IFNULL` / `COALESCE` mixing strings with numbers and dates
 //! 5. `MIN` / `MAX` of `ENUM` and `SET`
 //! 6. collation of window functions, scalar subqueries and string functions
 //! 7. coercibility between `_bin` and `_ci` collations
@@ -445,6 +446,71 @@ fn right_joins_with_common_columns_list_the_right_table_first() {
         "select * from l right join r on l.id=r.id order by 4",
         &["a", "id", "lx", "id", "ry", "a"],
         &["1,1,100,1,11,1", "NULL,NULL,NULL,3,33,3"],
+    );
+}
+
+#[test]
+fn case_and_if_convert_the_chosen_value_to_the_result_type() {
+    let mut s = session(&[
+        "create table s (id int primary key, i int, v varchar(10), d date, n decimal(6,2))",
+        "insert into s values (1,10,'9','2024-01-02',1.50),(2,9,'10','2023-05-05',12.00),(3,100,'abc',null,null)",
+    ]);
+    check(
+        &mut s,
+        "select id from s where if(id<3, i, v) between '1' and '9' order by id",
+        &["1", "2"],
+    );
+    check(
+        &mut s,
+        "select id from s where case when id<3 then i else v end < '2' order by id",
+        &["1"],
+    );
+    check(
+        &mut s,
+        "select max(if(id=3, v, i)) from s where id < 3",
+        &["9"],
+    );
+    check(
+        &mut s,
+        "select min(coalesce(if(id=1,null,i), v)) from s",
+        &["100"],
+    );
+    check(
+        &mut s,
+        "select case when id=1 then i else v end as k from s order by k",
+        &["10", "10", "abc"],
+    );
+    check(
+        &mut s,
+        "select ifnull(d, 'none') as k from s order by k",
+        &["2023-05-05", "2024-01-02", "none"],
+    );
+    check(
+        &mut s,
+        "select coalesce(n, v) as k, count(*) from s group by k order by k",
+        &["1.50,1", "12.00,1", "abc,1"],
+    );
+    check(
+        &mut s,
+        "select id from s where if(id=1, i, 'a') = '10' order by id",
+        &["1"],
+    );
+    check(
+        &mut s,
+        "select if(id=1, i, '5')+1 from s order by id",
+        &["11", "6", "6"],
+    );
+    check(&mut s, "select sum(if(id<3, i, '0')) from s", &["19"]);
+    // NULLIF keeps the type of its first argument.
+    check(
+        &mut s,
+        "select id from s where nullif(i, '10') < '2' order by id",
+        &[],
+    );
+    check(
+        &mut s,
+        "select max(case when id<3 then d else 'a' end) from s",
+        &["a"],
     );
 }
 

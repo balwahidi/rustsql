@@ -9685,7 +9685,7 @@ fn infer_expr_type(
         )),
         ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
             let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
-            let out_ct = match ct {
+            let out_ct = match numeric_operand_type(ct) {
                 ColumnType::Double => ColumnType::Double,
                 ColumnType::Decimal { precision, scale } => {
                     ColumnType::Decimal { precision, scale }
@@ -9763,6 +9763,7 @@ fn infer_expr_type(
                     infer_expr_type(left, scope, store, outer, ctes, ctx, params, depth)?;
                 let (rt, rnn) =
                     infer_expr_type(right, scope, store, outer, ctes, ctx, params, depth)?;
+                let (lt, rt) = (numeric_operand_type(lt), numeric_operand_type(rt));
                 let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
                     ColumnType::Double
                 } else if matches!(lt, ColumnType::Decimal { .. })
@@ -9794,6 +9795,7 @@ fn infer_expr_type(
                 let (lt, _) = infer_expr_type(left, scope, store, outer, ctes, ctx, params, depth)?;
                 let (rt, _) =
                     infer_expr_type(right, scope, store, outer, ctes, ctx, params, depth)?;
+                let (lt, rt) = (numeric_operand_type(lt), numeric_operand_type(rt));
                 let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
                     ColumnType::Double
                 } else {
@@ -10174,7 +10176,7 @@ fn infer_expr_type(
                 } else {
                     ColumnType::BigInt
                 };
-                let out_ct = match arg_ct {
+                let out_ct = match numeric_operand_type(arg_ct) {
                     ColumnType::Double => ColumnType::Double,
                     ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
                         precision: MAX_DECIMAL_PRECISION,
@@ -10190,7 +10192,7 @@ fn infer_expr_type(
                 } else {
                     ColumnType::Double
                 };
-                let out_ct = match arg_ct {
+                let out_ct = match numeric_operand_type(arg_ct) {
                     ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
                         precision: MAX_DECIMAL_PRECISION,
                         scale: scale.saturating_add(4).min(MAX_DECIMAL_SCALE),
@@ -10244,7 +10246,7 @@ fn infer_expr_type(
                 } else {
                     ColumnType::BigInt
                 };
-                let out_ct = match arg_ct {
+                let out_ct = match numeric_operand_type(arg_ct) {
                     ColumnType::Double => ColumnType::Double,
                     ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
                         precision: MAX_DECIMAL_PRECISION,
@@ -10260,7 +10262,7 @@ fn infer_expr_type(
                 } else {
                     ColumnType::Double
                 };
-                let out_ct = match arg_ct {
+                let out_ct = match numeric_operand_type(arg_ct) {
                     ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
                         precision: MAX_DECIMAL_PRECISION,
                         scale: scale.saturating_add(4).min(MAX_DECIMAL_SCALE),
@@ -10535,6 +10537,16 @@ fn infer_expr_collation(
     ctx: EvalCtx<'_>,
 ) -> Result<DerivedCollation, SqlError> {
     derive_collation(expr, scope, aliases, ctx, &mut |_| None)
+}
+
+/// The collation of a result column of a string type. Numbers and dates that were unified into a
+/// string take the connection collation.
+fn text_collation(d: DerivedCollation, ctx: EvalCtx<'_>) -> Collation {
+    if d.coercibility == Coercibility::Numeric {
+        session_connection_collation(ctx)
+    } else {
+        d.collation
+    }
 }
 
 /// The collation `target IN (list)` compares under.
@@ -13536,9 +13548,9 @@ fn eval_bool_with_upsert(
             compare_eval_values_collated(&l, &r, *op, coll, expr.span)
         }
         _ => {
-            match eval_expr_with_upsert(
+            match numeric_text(eval_expr_with_upsert(
                 expr, scope, src, aliases, ctx, params, context, upsert, subq,
-            )? {
+            )?) {
                 EvalValue::Null => Ok(TriBool::Unknown),
                 EvalValue::Bool(b) => Ok(TriBool::from_bool(b)),
                 EvalValue::Int(n) => Ok(TriBool::from_bool(n != 0)),
@@ -13598,6 +13610,75 @@ fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
         Value::Json(s) => EvalValue::Json(Cow::Borrowed(s.as_ref())),
         Value::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b.as_ref())),
     }
+}
+
+/// A string used as a number is read as `DOUBLE`, as MySQL does. A string that is not wholly a
+/// number is returned as it is, for the caller to reject.
+#[inline]
+fn numeric_text(val: EvalValue<'_>) -> EvalValue<'_> {
+    if let EvalValue::Text(s) = &val
+        && let Ok(f) = s.trim().parse::<f64>()
+        && f.is_finite()
+    {
+        return EvalValue::Float(f);
+    }
+    val
+}
+
+/// The static type of an operand in a numeric context, matching [`numeric_text`].
+fn numeric_operand_type(ct: ColumnType) -> ColumnType {
+    match ct {
+        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => ColumnType::Double,
+        other => other,
+    }
+}
+
+/// `CASE`, `IF`, `IFNULL` and `COALESCE` have one result type. When that is a string, a number,
+/// date or `ENUM` / `SET` member taken from one of the `branches` is returned as a string, so
+/// that it compares, sorts and groups with the other results.
+#[allow(clippy::too_many_arguments)]
+fn as_result_type<'a, 'e: 'x, 'x>(
+    val: EvalValue<'a>,
+    branches: impl Iterator<Item = &'x Expr<'e>>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
+) -> Result<EvalValue<'a>, SqlError> {
+    if !matches!(
+        val,
+        EvalValue::Bool(_)
+            | EvalValue::Int(_)
+            | EvalValue::UInt(_)
+            | EvalValue::Float32(_)
+            | EvalValue::Float(_)
+            | EvalValue::Decimal(_)
+            | EvalValue::Date(_)
+            | EvalValue::DateTime(_)
+            | EvalValue::Time(_)
+            | EvalValue::Year(_)
+            | EvalValue::Enum { .. }
+            | EvalValue::Set { .. }
+    ) {
+        return Ok(val);
+    }
+    for branch in branches {
+        let c = operand_collation(branch, scope, aliases, ctx, params, subq)?;
+        if c.coercibility < Coercibility::Numeric {
+            let text = match val {
+                EvalValue::Bool(b) => u8::from(b).to_string(),
+                EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => label.into_owned(),
+                other => eval_value_to_string(&other),
+            };
+            return Ok(if c.collation == Collation::Binary {
+                EvalValue::Bytes(Cow::Owned(text.into_bytes()))
+            } else {
+                EvalValue::Text(Cow::Owned(text))
+            });
+        }
+    }
+    Ok(val)
 }
 
 #[inline]
@@ -14051,6 +14132,7 @@ fn eval_mod_values<'a>(
     r: EvalValue<'a>,
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
+    let (l, r) = (numeric_text(l), numeric_text(r));
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
@@ -14140,7 +14222,7 @@ fn eval_scalar_func<'a>(
                     subq.as_deref_mut(),
                 )?;
                 if !matches!(v, EvalValue::Null) {
-                    return Ok(v);
+                    return as_result_type(v, args.iter(), scope, aliases, ctx, params, &mut subq);
                 }
             }
             Ok(EvalValue::Null)
@@ -14157,12 +14239,22 @@ fn eval_scalar_func<'a>(
                 upsert,
                 subq.as_deref_mut(),
             )?;
-            if !matches!(a, EvalValue::Null) {
-                return Ok(a);
-            }
-            eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )
+            let val = if matches!(a, EvalValue::Null) {
+                eval_expr_with_upsert(
+                    &args[1],
+                    scope,
+                    src,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    upsert,
+                    subq.as_deref_mut(),
+                )?
+            } else {
+                a
+            };
+            as_result_type(val, args.iter(), scope, aliases, ctx, params, &mut subq)
         }
         ScalarFunc::NullIf => {
             let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
@@ -14227,15 +14319,26 @@ fn eval_scalar_func<'a>(
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
                 EvalValue::RawStringBytes(_) => false,
             };
-            if is_true {
-                eval_expr_with_upsert(
-                    &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-                )
-            } else {
-                eval_expr_with_upsert(
-                    &args[2], scope, src, aliases, ctx, params, context, upsert, subq,
-                )
-            }
+            let val = eval_expr_with_upsert(
+                &args[if is_true { 1 } else { 2 }],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            as_result_type(
+                val,
+                args[1..].iter(),
+                scope,
+                aliases,
+                ctx,
+                params,
+                &mut subq,
+            )
         }
         ScalarFunc::Lower | ScalarFunc::Upper => {
             let v = eval_expr_with_upsert(
@@ -16102,9 +16205,9 @@ fn eval_expr_with_upsert<'a>(
             ))
         }
         ExprKind::UnaryPos(inner) => {
-            match eval_expr_with_upsert(
+            match numeric_text(eval_expr_with_upsert(
                 inner, scope, src, aliases, ctx, params, context, upsert, subq,
-            )? {
+            )?) {
                 EvalValue::Int(n) => Ok(EvalValue::Int(n)),
                 EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
                 EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
@@ -16133,9 +16236,9 @@ fn eval_expr_with_upsert<'a>(
             }
         }
         ExprKind::UnaryNeg(inner) => {
-            match eval_expr_with_upsert(
+            match numeric_text(eval_expr_with_upsert(
                 inner, scope, src, aliases, ctx, params, context, upsert, subq,
-            )? {
+            )?) {
                 EvalValue::Int(n) => n.checked_neg().map(EvalValue::Int).ok_or_else(|| {
                     SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
                 }),
@@ -16217,6 +16320,7 @@ fn eval_expr_with_upsert<'a>(
             when_clauses,
             else_expr,
         } => {
+            let mut chosen = else_expr.as_deref();
             if let Some(op_expr) = operand {
                 let op_val = eval_expr_with_upsert(
                     op_expr,
@@ -16257,9 +16361,8 @@ fn eval_expr_with_upsert<'a>(
                         )?
                         .is_true()
                         {
-                            return eval_expr_with_upsert(
-                                then_expr, scope, src, aliases, ctx, params, context, upsert, subq,
-                            );
+                            chosen = Some(then_expr);
+                            break;
                         }
                     }
                 }
@@ -16278,18 +16381,30 @@ fn eval_expr_with_upsert<'a>(
                     )?
                     .is_true()
                     {
-                        return eval_expr_with_upsert(
-                            then_expr, scope, src, aliases, ctx, params, context, upsert, subq,
-                        );
+                        chosen = Some(then_expr);
+                        break;
                     }
                 }
             }
-            match else_expr {
-                Some(e) => eval_expr_with_upsert(
-                    e, scope, src, aliases, ctx, params, context, upsert, subq,
-                ),
-                None => Ok(EvalValue::Null),
-            }
+            let Some(chosen) = chosen else {
+                return Ok(EvalValue::Null);
+            };
+            let val = eval_expr_with_upsert(
+                chosen,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let branches = when_clauses
+                .iter()
+                .map(|(_, then_expr)| then_expr)
+                .chain(else_expr.as_deref());
+            as_result_type(val, branches, scope, aliases, ctx, params, &mut subq)
         }
         ExprKind::FuncCall { name, args } => {
             if name.eq_ignore_ascii_case("VALUES") {
@@ -16358,6 +16473,7 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
+                let (l, r) = (numeric_text(l), numeric_text(r));
                 if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16444,6 +16560,7 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
+                let (l, r) = (numeric_text(l), numeric_text(r));
                 if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16604,8 +16721,8 @@ fn eval_value_binary_arith(
     op: BinaryOp,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
-    let l = value_to_eval(lv);
-    let r = value_to_eval(rv);
+    let l = numeric_text(value_to_eval(lv));
+    let r = numeric_text(value_to_eval(rv));
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
@@ -16695,6 +16812,11 @@ impl SumAcc {
         func_name: &str,
         span: Span,
     ) -> Result<(Self, u64), SqlError> {
+        if let EvalValue::Text(s) = val
+            && let EvalValue::Float(f) = numeric_text(EvalValue::Text(Cow::Borrowed(s)))
+        {
+            return Ok((Self::Float(f), 1));
+        }
         match val {
             EvalValue::Null => Ok((Self::Empty, 0)),
             EvalValue::Int(n) => Ok((Self::Int(*n), 1)),
@@ -16750,6 +16872,11 @@ impl SumAcc {
         func_name: &str,
         span: Span,
     ) -> Result<bool, SqlError> {
+        if let EvalValue::Text(s) = val
+            && let n @ EvalValue::Float(_) = numeric_text(EvalValue::Text(Cow::Borrowed(s)))
+        {
+            return self.add_eval(&n, func_name, span);
+        }
         match val {
             EvalValue::Null => Ok(false),
             EvalValue::UInt(u) => self.add_eval(&EvalValue::Int(i128::from(*u)), func_name, span),
@@ -17356,9 +17483,24 @@ fn eval_projected_with_subq<'a>(
                 context,
                 subq.as_deref_mut(),
             )?;
-            if !matches!(v, Value::Null) {
-                return Ok(v);
+            if matches!(v, Value::Null) {
+                continue;
             }
+            if !matches!(v, Value::Text(_) | Value::Bytes(_)) {
+                let typed = as_result_type(
+                    value_to_eval(&v),
+                    args.iter(),
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    &mut subq,
+                )?;
+                if matches!(typed, EvalValue::Text(_) | EvalValue::Bytes(_)) {
+                    return typed.to_sql_value(expr.span);
+                }
+            }
+            return Ok(v);
         }
         return Ok(Value::Null);
     }
@@ -22872,7 +23014,7 @@ fn expand_select_projection<'a>(
                                             .map(|c| c.derived_collation)
                                         })?;
                                     if col_type.is_text_like() {
-                                        meta = meta.with_collation(d.collation);
+                                        meta = meta.with_collation(text_collation(d, ctx));
                                     }
                                     d
                                 };
@@ -23880,7 +24022,7 @@ fn infer_select_columns(
                                 .map(|c| c.derived_collation)
                             })?;
                             if col_type.is_text_like() {
-                                meta = meta.with_collation(d.collation);
+                                meta = meta.with_collation(text_collation(d, ctx));
                             }
                             d
                         };
