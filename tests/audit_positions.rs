@@ -4,8 +4,13 @@
 //! 2. name resolution between table columns and select aliases
 //! 3. `SELECT *` column order for right joins with common columns
 //! 5. `MIN` / `MAX` of `ENUM` and `SET`
+//! 6. collation of window functions, scalar subqueries and string functions
+//! 7. coercibility between `_bin` and `_ci` collations
 
 use rustsql::{QueryOutput, Session, Value};
+
+/// The collation id clients read as "this is binary data, not text".
+const BINARY_CHARSET: u16 = 63;
 
 fn session(setup: &[&str]) -> Session {
     let mut s = Session::new();
@@ -489,5 +494,142 @@ fn min_and_max_compare_enum_and_set_as_text() {
         &mut s,
         "select max(distinct en), min(if(g=1,en,null)) from e",
         &["z,M"],
+    );
+}
+
+const COLLATION_SETUP: &[&str] = &[
+    "create table w (id int primary key, ci varchar(10) collate utf8mb4_0900_ai_ci, \
+     bn varchar(10) collate utf8mb4_bin, gc varchar(10) collate utf8mb4_general_ci, i int, d date, j json)",
+    "insert into w values (1,'a','a','a',1,'2024-01-01','{\"k\":\"a\"}'),\
+     (2,'A','A','A',2,'2024-01-02','{\"k\":\"A\"}'),(3,'b','b','b',3,null,null)",
+];
+
+#[test]
+fn window_and_subquery_results_keep_their_collation() {
+    let mut s = session(COLLATION_SETUP);
+    check(
+        &mut s,
+        "select id from (select id, lag(ci) over (order by id) as p from w) x where p = 'A' order by id",
+        &["2", "3"],
+    );
+    check(
+        &mut s,
+        "select p, count(*) from (select first_value(ci) over (partition by id) as p from w) x group by p order by 2",
+        &["b,1", "a,2"],
+    );
+    check(
+        &mut s,
+        "select count(distinct p) from (select max(ci) over (partition by id) as p from w) x",
+        &["2"],
+    );
+    check(
+        &mut s,
+        "select count(distinct (select ci from w u where u.id = w.id)) from w",
+        &["2"],
+    );
+    check(
+        &mut s,
+        "select id from w where (select ci from w u where u.id=1) = 'A' order by id",
+        &["1", "2", "3"],
+    );
+    check(
+        &mut s,
+        "select x.id, y.id from (select id, lead(ci,0) over (order by id) p from w) x join w y on x.p = y.ci order by 1,2",
+        &["1,1", "1,2", "2,1", "2,2", "3,3"],
+    );
+}
+
+#[test]
+fn text_results_are_not_sent_as_binary() {
+    let mut s = session(COLLATION_SETUP);
+    for expr in [
+        "lag(ci) over (order by id)",
+        "first_value(bn) over ()",
+        "(select ci from w limit 1)",
+        "(select 'x')",
+        "concat(i, i)",
+        "concat(d, i)",
+        "lower(i)",
+        "substring(d, 1)",
+        "trim(i)",
+        "replace(i, '1', 'a')",
+        "lpad(i, 3, '0')",
+        "j->>'$.k'",
+        "json_unquote(j->'$.k')",
+        "json_type(j)",
+        "date_add('2024-01-01', interval 1 day)",
+        "cast(i as char)",
+        "substring_index(i, 'a', 1)",
+        "concat_ws(',', i, d)",
+        "group_concat(i)",
+        "if(true, i, 'q')",
+    ] {
+        let sql = format!("select {expr} from w");
+        let (_, collations, _) = output(&mut s, &sql);
+        assert_ne!(collations[0], BINARY_CHARSET, "charset of `{sql}`");
+    }
+    for expr in ["i + 1", "date_add(d, interval 1 day)", "if(true, i, i)"] {
+        let sql = format!("select {expr} from w");
+        let (_, collations, _) = output(&mut s, &sql);
+        assert_eq!(collations[0], BINARY_CHARSET, "charset of `{sql}`");
+    }
+}
+
+#[test]
+fn bin_collation_wins_over_ci_and_other_mixes_stay_errors() {
+    let mut s = session(COLLATION_SETUP);
+    check(
+        &mut s,
+        "select id from w where ci = bn order by id",
+        &["1", "2", "3"],
+    );
+    check(
+        &mut s,
+        "select id from w where bn = gc order by id",
+        &["1", "2", "3"],
+    );
+    check(
+        &mut s,
+        "select id from w where bn in (select ci from w) order by id",
+        &["1", "2", "3"],
+    );
+    check(
+        &mut s,
+        "select ci from w union select bn from w order by 1",
+        &["A", "a", "b"],
+    );
+    check(
+        &mut s,
+        "select id from w where coalesce(ci, bn) = 'a' order by id",
+        &["1"],
+    );
+    check(
+        &mut s,
+        "select id from w where concat(bn, ci) = 'aa' order by id",
+        &["1"],
+    );
+    check(
+        &mut s,
+        "select count(*) from w x join w y on x.bn = y.ci",
+        &["3"],
+    );
+    check(
+        &mut s,
+        "select id from w where ci in ('a', bn) order by id",
+        &["1", "2", "3"],
+    );
+    for sql in [
+        "select id from w where ci = gc",
+        "select concat(ci,gc) = 'aa' from w",
+        "select count(*) from w x join w y on x.ci = y.gc",
+        "select id from w where ci in (select gc from w)",
+    ] {
+        check_err(&mut s, sql, 1267, "Illegal mix of collations");
+    }
+    check_err(
+        &mut s,
+        "select ci from w union select gc from w",
+        1271,
+        "Illegal mix of collations",
     );
 }

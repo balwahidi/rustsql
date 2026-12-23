@@ -488,7 +488,7 @@ fn s1_natural_using_joins_and_right_join_lateral() {
         );
         assert_eq!(
             ucols,
-            vec!["id", "lv", "shared", "rv", "shared"],
+            vec!["id", "rv", "shared", "lv", "shared"],
             "backend={backend}"
         );
         assert_eq!(
@@ -496,24 +496,24 @@ fn s1_natural_using_joins_and_right_join_lateral() {
             vec![
                 vec![
                     Value::Null,
-                    Value::Null,
-                    Value::Null,
                     Value::Text("RN".into()),
                     Value::Int(300),
+                    Value::Null,
+                    Value::Null,
                 ],
                 vec![
                     Value::Int(1),
-                    Value::Text("L1".into()),
-                    Value::Int(100),
                     Value::Text("R1".into()),
+                    Value::Int(100),
+                    Value::Text("L1".into()),
                     Value::Int(100),
                 ],
                 vec![
                     Value::Int(3),
-                    Value::Null,
-                    Value::Null,
                     Value::Text("R3".into()),
                     Value::Int(300),
+                    Value::Null,
+                    Value::Null,
                 ],
             ],
             "RIGHT JOIN USING backend={backend}"
@@ -1276,7 +1276,8 @@ fn s1_r1_track_a_regressions() {
             );
         }
 
-        // [HIGH-2] Nested correlated (SELECT t1.s_bin) = ANY (SELECT t3.s_ci FROM t3) raises 1267
+        // [HIGH-2] Nested correlated (SELECT t1.s_bin) = ANY (SELECT t3.s_ci FROM t3): `_bin`
+        // wins over `_ci` as in MySQL 8.4, so 'a' does not match 'A'.
         s.execute_one("CREATE TABLE c1 (s_bin VARCHAR(16) COLLATE utf8mb4_bin);")
             .unwrap();
         s.execute_one("CREATE TABLE c2 (k INT);").unwrap();
@@ -1285,18 +1286,18 @@ fn s1_r1_track_a_regressions() {
         s.execute_one("INSERT INTO c1 VALUES ('a');").unwrap();
         s.execute_one("INSERT INTO c2 VALUES (1);").unwrap();
         s.execute_one("INSERT INTO c3 VALUES ('A');").unwrap();
-        assert_err_code(
-            s,
-            "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) = ANY (SELECT c3.s_ci FROM c3));",
-            1267,
-            backend,
-        );
-        assert_err_code(
-            s,
-            "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) IN (SELECT c3.s_ci FROM c3));",
-            1267,
-            backend,
-        );
+        for op in ["= ANY", "IN"] {
+            assert_eq!(
+                query_rows(
+                    s,
+                    &format!(
+                        "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) {op} (SELECT c3.s_ci FROM c3));"
+                    ),
+                ),
+                Vec::<Vec<Value>>::new(),
+                "{op} backend={backend}"
+            );
+        }
 
         // [MEDIUM-1] IN (...) with nested parenthesized scalar subqueries
         assert_eq!(
