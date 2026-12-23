@@ -2692,8 +2692,9 @@ fn operand_collation(
             outer = parent;
         }
     }
-    derive_collation(expr, scope, aliases, ctx, &mut |query| {
-        subquery_collation(query, scope, ctx, params, subq)
+    derive_collation(expr, scope, aliases, ctx, &mut |operand| match operand {
+        RuntimeOperand::Subquery(query) => subquery_collation(query, scope, ctx, params, subq),
+        RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
     })
 }
 
@@ -10583,8 +10584,23 @@ fn in_list_collation(
     Ok(acc.collation)
 }
 
-/// Looks up the collation of the column a scalar subquery selects, which needs the catalog.
-type SubqueryCollation<'f> = dyn FnMut(&QueryBody<'_>) -> Option<DerivedCollation> + 'f;
+/// An operand whose collation only the running statement knows.
+enum RuntimeOperand<'q, 'a> {
+    /// The column a scalar subquery selects, which needs the catalog.
+    Subquery(&'q QueryBody<'a>),
+    /// A bound parameter, which may be a number.
+    Param(usize),
+}
+
+type RuntimeCollation<'f> = dyn FnMut(RuntimeOperand<'_, '_>) -> Option<DerivedCollation> + 'f;
+
+/// A parameter bound to anything but a string is a number; `None` keeps the string default.
+fn numeric_param_collation(params: &[Value], idx: usize) -> Option<DerivedCollation> {
+    match params.get(idx)? {
+        Value::Text(_) | Value::Bytes(_) | Value::Json(_) | Value::Null => None,
+        _ => Some(DerivedCollation::numeric()),
+    }
+}
 
 /// The collation and coercibility of an expression, following MySQL's rules. Numbers and dates
 /// have `Numeric` coercibility; every expression that returns text has a string one.
@@ -10593,7 +10609,7 @@ fn derive_collation(
     scope: Option<&QueryScope>,
     aliases: Option<&AliasMap<'_>>,
     ctx: EvalCtx<'_>,
-    subquery: &mut SubqueryCollation<'_>,
+    runtime: &mut RuntimeCollation<'_>,
 ) -> Result<DerivedCollation, SqlError> {
     let numeric = DerivedCollation::numeric();
     let ignorable = DerivedCollation::ignorable();
@@ -10620,7 +10636,7 @@ fn derive_collation(
     };
     macro_rules! derive {
         ($e:expr) => {
-            derive_collation($e, scope, aliases, ctx, subquery)?
+            derive_collation($e, scope, aliases, ctx, runtime)?
         };
     }
     macro_rules! aggregate {
@@ -10639,12 +10655,18 @@ fn derive_collation(
         | ExprKind::IntLit(_)
         | ExprKind::DecLit(_)
         | ExprKind::ConnectionId => Ok(numeric),
-        ExprKind::StrLit(_) | ExprKind::Placeholder(_) => Ok(conn_coercible),
+        ExprKind::StrLit(_) => Ok(conn_coercible),
+        ExprKind::Placeholder(idx) => {
+            Ok(runtime(RuntimeOperand::Param(*idx)).unwrap_or(conn_coercible))
+        }
         ExprKind::HexLit(_) | ExprKind::BitLit(_, _) => Ok(DerivedCollation {
             collation: Collation::Binary,
             coercibility: Coercibility::Coercible,
         }),
-        ExprKind::SysVar { name, .. } => {
+        ExprKind::SysVar {
+            name,
+            scope: var_scope,
+        } => {
             if name.eq_ignore_ascii_case("collation_database")
                 || name.eq_ignore_ascii_case("character_set_database")
                 || name.eq_ignore_ascii_case("collation_connection")
@@ -10659,10 +10681,24 @@ fn derive_collation(
                     coercibility: Coercibility::SysConst,
                 })
             } else {
-                Ok(conn_coercible)
+                Ok(match resolve_sysvar(name, *var_scope, ctx, expr.span) {
+                    Ok((ct, _)) if !ct.is_text_like() => numeric,
+                    _ => conn_coercible,
+                })
             }
         }
-        ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => Ok(conn_coercible),
+        ExprKind::UserVar(name) => Ok(match ctx.get_user_var(name.as_ref()) {
+            Value::Text(_) | Value::Bytes(_) | Value::Json(_) | Value::Null => conn_coercible,
+            _ => numeric,
+        }),
+        ExprKind::AssignUserVar { value, .. } => {
+            let assigned = derive!(value);
+            Ok(if assigned.coercibility == Coercibility::Numeric {
+                numeric
+            } else {
+                conn_coercible
+            })
+        }
         ExprKind::CurrentUser => Ok(DerivedCollation {
             collation: session_connection_collation(ctx),
             coercibility: Coercibility::SysConst,
@@ -10729,7 +10765,9 @@ fn derive_collation(
                 Ok(conn_coercible)
             }
         }
-        ExprKind::ScalarSubquery(query) => Ok(subquery(query).unwrap_or(numeric)),
+        ExprKind::ScalarSubquery(query) => {
+            Ok(runtime(RuntimeOperand::Subquery(query)).unwrap_or(numeric))
+        }
         ExprKind::DateAddSub { base, .. } => Ok(temporal(derive!(base))),
         ExprKind::Case {
             when_clauses,
@@ -13664,6 +13702,10 @@ fn as_result_type<'a, 'e: 'x, 'x>(
         return Ok(val);
     }
     for branch in branches {
+        // MySQL types a parameter from the other results, so it does not decide the type.
+        if matches!(branch.kind, ExprKind::Placeholder(_)) {
+            continue;
+        }
         let c = operand_collation(branch, scope, aliases, ctx, params, subq)?;
         if c.coercibility < Coercibility::Numeric {
             let text = match val {
@@ -22995,7 +23037,13 @@ fn expand_select_projection<'a>(
                                     DerivedCollation::ignorable()
                                 } else {
                                     let d =
-                                        derive_collation(expr, scope, None, ctx, &mut |query| {
+                                        derive_collation(expr, scope, None, ctx, &mut |operand| {
+                                            let query = match operand {
+                                                RuntimeOperand::Subquery(query) => query,
+                                                RuntimeOperand::Param(idx) => {
+                                                    return numeric_param_collation(params, idx);
+                                                }
+                                            };
                                             let child_outer = scope.map(|sc| OuterScope::Scope {
                                                 scope: sc,
                                                 parent: outer,
@@ -24015,7 +24063,13 @@ fn infer_select_columns(
                         let derived_collation = if is_untyped_null {
                             DerivedCollation::ignorable()
                         } else {
-                            let d = derive_collation(expr, scope_ref, None, ctx, &mut |query| {
+                            let d = derive_collation(expr, scope_ref, None, ctx, &mut |operand| {
+                                let query = match operand {
+                                    RuntimeOperand::Subquery(query) => query,
+                                    RuntimeOperand::Param(idx) => {
+                                        return numeric_param_collation(params, idx);
+                                    }
+                                };
                                 let child_outer = scope_ref.map(|sc| OuterScope::Scope {
                                     scope: sc,
                                     parent: outer,

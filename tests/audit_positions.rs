@@ -726,3 +726,36 @@ fn set_operations_combine_collations_from_left_to_right() {
         check_err(&mut s, sql, 1271, "Illegal mix of collations");
     }
 }
+
+#[test]
+fn numeric_parameters_and_variables_stay_numbers_in_case_and_coalesce() {
+    let mut s = session(&[
+        "create table t (id int primary key, i int)",
+        "insert into t values (1, 10), (2, null), (3, 9)",
+        "set @n = 5",
+    ]);
+    check(
+        &mut s,
+        "select coalesce(i, @n) from t order by 1",
+        &["5", "9", "10"],
+    );
+    check(
+        &mut s,
+        "select if(id = 2, @n, i) from t order by 1",
+        &["5", "9", "10"],
+    );
+    s.execute_one("set @n = 'a'").expect("string variable");
+    check(
+        &mut s,
+        "select coalesce(i, @n) from t order by 1",
+        &["10", "9", "a"],
+    );
+    let sql = "select coalesce(i, ?) from t order by 1";
+    match s
+        .execute_with_params(sql, &[Value::Int(5)])
+        .expect("execute")
+    {
+        QueryOutput::Rows { rows, .. } => assert_eq!(text_rows(&rows), ["5", "9", "10"]),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
