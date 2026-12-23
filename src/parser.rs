@@ -23,6 +23,8 @@ use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
 use crate::types::ColumnType;
 
+mod operators;
+
 /// Tallest syntax tree (and deepest parser recursion) a statement may have. Binding, evaluation,
 /// `Clone` and `Drop` all recurse along the tree, so `server::CONNECTION_THREAD_STACK_BYTES` is
 /// sized for this. About MySQL 8.4's own limit at its default `thread_stack`.
@@ -87,7 +89,7 @@ pub fn parse_expr_standalone<'a>(
             Some(Span::new(0, sql.len(), 1, 1)),
         ));
     }
-    let mut parser = Parser::new(sql, config)?;
+    let mut parser = Parser::stored(sql, config)?;
     let expr = parser.parse_expr()?;
     if !matches!(parser.current.kind, TokenKind::Eof) {
         return Err(parser.unexpected_token("end of expression"));
@@ -115,7 +117,7 @@ pub(crate) fn parse_view_body<'a>(
             Some(Span::new(0, sql.len(), 1, 1)),
         ));
     }
-    let mut parser = Parser::new(sql, config)?;
+    let mut parser = Parser::stored(sql, config)?;
     let body = parser.parse_query_body()?;
     if matches!(parser.current.kind, TokenKind::Semicolon) {
         parser.advance()?;
@@ -193,11 +195,31 @@ struct Parser<'a> {
     /// The current `(` in `FROM` follows one already known not to start a query.
     in_join_parens: bool,
     next_placeholder: usize,
+    /// `||` concatenates.
+    pipes_as_concat: bool,
+    /// Where each `||` concatenation starts and ends.
+    concat_chains: Vec<(usize, usize)>,
+    /// The end of the last string written in pieces, and its first piece.
+    joined_literal: Option<(usize, Cow<'a, str>)>,
 }
 
 impl<'a> Parser<'a> {
+    /// A parser for SQL kept in the catalog, whose meaning does not depend on the session.
+    fn stored(sql: &'a str, config: &SessionConfig) -> Result<Self, SqlError> {
+        Self::with_modes(sql, config, false, false)
+    }
+
     fn new(sql: &'a str, config: &SessionConfig) -> Result<Self, SqlError> {
-        let mut lexer = Lexer::new(sql, config.no_backslash_escapes);
+        Self::with_modes(sql, config, config.ansi_quotes, config.pipes_as_concat)
+    }
+
+    fn with_modes(
+        sql: &'a str,
+        config: &SessionConfig,
+        ansi_quotes: bool,
+        pipes_as_concat: bool,
+    ) -> Result<Self, SqlError> {
+        let mut lexer = Lexer::new(sql, config.no_backslash_escapes).with_ansi_quotes(ansi_quotes);
         let current = lexer.next_token()?;
         Ok(Self {
             lexer,
@@ -211,6 +233,9 @@ impl<'a> Parser<'a> {
             peak: 0,
             in_join_parens: false,
             next_placeholder: 0,
+            pipes_as_concat,
+            concat_chains: Vec::new(),
+            joined_literal: None,
         })
     }
 
@@ -298,6 +323,15 @@ impl<'a> Parser<'a> {
             TokenKind::At => "'@'".to_string(),
             TokenKind::Dot => "'.'".to_string(),
             TokenKind::ColonEq => "':='".to_string(),
+            TokenKind::AndAnd => "'&&'".to_string(),
+            TokenKind::PipePipe => "'||'".to_string(),
+            TokenKind::Amp => "'&'".to_string(),
+            TokenKind::Pipe => "'|'".to_string(),
+            TokenKind::Caret => "'^'".to_string(),
+            TokenKind::Tilde => "'~'".to_string(),
+            TokenKind::Bang => "'!'".to_string(),
+            TokenKind::Shl => "'<<'".to_string(),
+            TokenKind::Shr => "'>>'".to_string(),
         };
         SqlError::syntax(
             format!(
@@ -720,13 +754,10 @@ impl<'a> Parser<'a> {
         } else {
             self.current.span.start
         };
-        let src = self.lexer.source();
-        let definition_sql = src
-            .get(query_start..query_end)
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(';')
-            .trim();
+        let definition_sql = match self.stored_text(query_start, query_end) {
+            Cow::Borrowed(text) => Cow::Borrowed(text.trim().trim_end_matches(';').trim()),
+            Cow::Owned(text) => Cow::Owned(text.trim().trim_end_matches(';').trim().to_owned()),
+        };
         let check_option = if self.consume_kw("WITH")? {
             let opt = if self.consume_kw("LOCAL")? {
                 ViewCheckOption::Local
@@ -745,7 +776,7 @@ impl<'a> Parser<'a> {
             name,
             columns,
             query,
-            definition_sql: Cow::Borrowed(definition_sql),
+            definition_sql,
             check_option,
             temptable,
             span: start_span,
@@ -1178,12 +1209,10 @@ impl<'a> Parser<'a> {
         self.leave_nesting();
         let expr = expr_res?;
         let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-        let expr_sql = self
-            .lexer
-            .source()
-            .get(expr_start..close.span.start)
-            .unwrap_or("")
-            .trim();
+        let expr_sql = match self.stored_text(expr_start, close.span.start) {
+            Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
+            Cow::Owned(text) => Cow::Owned(text.trim().to_owned()),
+        };
         // Optional ENFORCED / NOT ENFORCED clause (MySQL 8.4 syntax).
         if self.consume_kw("NOT")? {
             let span = self.expect_kw("ENFORCED")?;
@@ -1195,7 +1224,7 @@ impl<'a> Parser<'a> {
         let _ = self.consume_kw("ENFORCED")?;
         Ok(CheckConstraintAst {
             name,
-            expr_sql: Cow::Borrowed(expr_sql),
+            expr_sql,
             expr,
             span: start_span,
         })
@@ -1912,7 +1941,18 @@ impl<'a> Parser<'a> {
                     let expr = self.parse_expr()?;
                     let item_end = expr.span.end;
                     let raw_text = self.lexer.source()[item_start..item_end].trim();
-                    let alias = self.try_parse_optional_alias()?;
+                    let mut alias = self.try_parse_optional_alias()?;
+                    if alias.is_none()
+                        && matches!(expr.kind, ExprKind::StrLit(_))
+                        && let Some((end, first)) = &self.joined_literal
+                        && *end == expr.span.end
+                    {
+                        alias = Some(Ident {
+                            name: first.clone(),
+                            quoted: true,
+                            span: expr.span,
+                        });
+                    }
                     projection.push(SelectProjectionItem::Expr {
                         expr,
                         alias,
@@ -1928,14 +1968,20 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // `FROM DUAL` reads no table.
         let (from, joins) = if self.consume_kw("FROM")? {
-            let (f, j) = self.parse_from_table_and_joins()?;
-            (Some(f), j)
+            if self.is_kw("DUAL") {
+                self.advance()?;
+                (None, Vec::new())
+            } else {
+                let (f, j) = self.parse_from_table_and_joins()?;
+                (Some(f), j)
+            }
         } else {
             (None, Vec::new())
         };
 
-        let where_clause = if from.is_some() && self.consume_kw("WHERE")? {
+        let where_clause = if self.consume_kw("WHERE")? {
             Some(self.parse_expr()?)
         } else {
             None
@@ -3318,7 +3364,7 @@ impl<'a> Parser<'a> {
                 1u8
             };
             Ok((ColumnType::Bit(width), 0, None, false, Vec::new()))
-        } else if self.consume_kw("CHAR")? {
+        } else if self.consume_kw("CHAR")? || self.consume_kw("NCHAR")? {
             let len = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 let tok = self.expect_kind("non-negative integer length", |k| {
@@ -5006,10 +5052,13 @@ impl<'a> Parser<'a> {
         if self.is_kw("NOT") {
             let lhs = self.parse_not_prefix()?;
             let and = self.parse_and_tail(lhs)?;
-            return self.parse_or_tail(and);
+            let xor = self.parse_xor_tail(and)?;
+            return self.parse_or_tail(xor);
         }
         let lhs = if matches!(self.current.kind, TokenKind::Minus | TokenKind::Plus) {
             self.parse_unary_sign()?
+        } else if matches!(self.current.kind, TokenKind::Bang | TokenKind::Tilde) {
+            self.parse_unary_not_or_invert()?
         } else if self.is_kw("BINARY") {
             self.parse_unary_binary()?
         } else {
@@ -5115,6 +5164,15 @@ impl<'a> Parser<'a> {
         while opens.len() > 1 {
             let open_span = opens.pop().expect("len > 1");
             self.leave_nesting();
+            expr = match self.parse_row_tail(expr, open_span) {
+                Ok(row) => row,
+                Err(err) => {
+                    for _ in 0..=opens.len() {
+                        self.leave_nesting();
+                    }
+                    return Err(err);
+                }
+            };
             let close = match self.expect_kind("')'", |k| matches!(k, TokenKind::RParen)) {
                 Ok(c) => c,
                 Err(err) => {
@@ -5179,6 +5237,7 @@ impl<'a> Parser<'a> {
 
         if let Some(open_span) = opens.pop() {
             self.leave_nesting();
+            expr = self.parse_row_tail(expr, open_span)?;
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             expr.span = Span::new(
                 open_span.start,
@@ -5221,20 +5280,27 @@ impl<'a> Parser<'a> {
     /// already consumed during `SELECT` wildcard disambiguation.
     fn parse_expr_with_lhs(&mut self, primary: Expr<'a>) -> Result<Expr<'a>, SqlError> {
         let post = self.parse_postfix_tail(primary)?;
-        let mul = self.parse_multiplicative_tail(post)?;
+        let concat = self.parse_concat_tail(post)?;
+        let power = self.parse_bit_xor_tail(concat)?;
+        let mul = self.parse_multiplicative_tail(power)?;
         let add = self.parse_additive_tail(mul)?;
-        let cmp = self.parse_comparison_tail(add)?;
+        let shift = self.parse_shift_tail(add)?;
+        let bit_and = self.parse_bit_and_tail(shift)?;
+        let bit_or = self.parse_bit_or_tail(bit_and)?;
+        let cmp = self.parse_comparison_tail(bit_or)?;
         let and = self.parse_and_tail(cmp)?;
-        self.parse_or_tail(and)
+        let xor = self.parse_xor_tail(and)?;
+        self.parse_or_tail(xor)
     }
 
     fn parse_or_tail(&mut self, lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
-        if !self.is_kw("OR") {
+        if !self.is_or() {
             return Ok(lhs);
         }
         let mut operands = vec![(lhs, self.height)];
-        while self.consume_kw("OR")? {
-            let rhs = self.parse_and()?;
+        while self.is_or() {
+            self.advance()?;
+            let rhs = self.parse_xor()?;
             operands.push((rhs, self.height));
         }
         self.balance(BinaryOp::Or, operands)
@@ -5246,11 +5312,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_and_tail(&mut self, lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
-        if !self.is_kw("AND") {
+        if !self.is_kw("AND") && !matches!(self.current.kind, TokenKind::AndAnd) {
             return Ok(lhs);
         }
         let mut operands = vec![(lhs, self.height)];
-        while self.consume_kw("AND")? {
+        while self.consume_and()? {
             let rhs = self.parse_not()?;
             operands.push((rhs, self.height));
         }
@@ -5304,30 +5370,36 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr<'a>, SqlError> {
-        let lhs = self.parse_additive()?;
+        let lhs = self.parse_bit_or()?;
         self.parse_comparison_tail(lhs)
     }
 
+    /// `bool_pri` of MySQL's grammar: predicates joined by comparisons and `IS`.
     fn parse_comparison_tail(&mut self, lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
-        if self.consume_kw("IS")? {
-            let negated = self.consume_kw("NOT")?;
-            let null_span = self.expect_kw("NULL")?;
-            self.grow(self.height)?;
-            let span = Span::new(
-                lhs.span.start,
-                null_span.end,
-                lhs.span.line,
-                lhs.span.column,
-            );
-            return Ok(Expr {
-                kind: ExprKind::IsNull {
-                    expr: Box::new(lhs),
-                    negated,
-                },
-                span,
-            });
+        let mut lhs = self.parse_predicate_tail(lhs)?;
+        loop {
+            if self.consume_kw("IS")? {
+                lhs = self.parse_is(lhs)?;
+                continue;
+            }
+            let lhs_height = self.height;
+            let op = match self.current.kind {
+                TokenKind::Eq => BinaryOp::Eq,
+                TokenKind::NullSafeEq => BinaryOp::NullSafeEq,
+                TokenKind::Neq => BinaryOp::Neq,
+                TokenKind::Lt => BinaryOp::Lt,
+                TokenKind::LtEq => BinaryOp::LtEq,
+                TokenKind::Gt => BinaryOp::Gt,
+                TokenKind::GtEq => BinaryOp::GtEq,
+                _ => return Ok(lhs),
+            };
+            self.advance()?;
+            lhs = self.parse_comparison_rhs(op, lhs, lhs_height)?;
         }
+    }
 
+    /// At most one `[NOT] BETWEEN`, `IN`, `LIKE` or `REGEXP` after an operand.
+    fn parse_predicate_tail(&mut self, lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
         if self.is_kw("NOT") {
             let next_kind = match self.peek()?.kind {
                 TokenKind::Word(w) if w.eq_ignore_ascii_case("BETWEEN") => Some(1u8),
@@ -5367,18 +5439,16 @@ impl<'a> Parser<'a> {
             return self.parse_regexp(lhs, false);
         }
 
-        let lhs_height = self.height;
-        let op = match self.current.kind {
-            TokenKind::Eq => BinaryOp::Eq,
-            TokenKind::NullSafeEq => BinaryOp::NullSafeEq,
-            TokenKind::Neq => BinaryOp::Neq,
-            TokenKind::Lt => BinaryOp::Lt,
-            TokenKind::LtEq => BinaryOp::LtEq,
-            TokenKind::Gt => BinaryOp::Gt,
-            TokenKind::GtEq => BinaryOp::GtEq,
-            _ => return Ok(lhs),
-        };
-        self.advance()?;
+        Ok(lhs)
+    }
+
+    /// What follows a comparison operator.
+    fn parse_comparison_rhs(
+        &mut self,
+        op: BinaryOp,
+        lhs: Expr<'a>,
+        lhs_height: usize,
+    ) -> Result<Expr<'a>, SqlError> {
         if (self.is_kw("ANY") || self.is_kw("SOME"))
             && matches!(self.peek()?.kind, TokenKind::LParen)
             || self.is_kw("ALL")
@@ -5414,6 +5484,28 @@ impl<'a> Parser<'a> {
                 lhs.span.line,
                 lhs.span.column,
             );
+            // A row can only be compared as `IN` and `NOT IN` are.
+            if matches!(&lhs.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("ROW"))
+                && let negated = op == BinaryOp::Neq
+                && (op, quantifier)
+                    == (
+                        if negated { BinaryOp::Neq } else { BinaryOp::Eq },
+                        if negated {
+                            SubqueryQuantifier::All
+                        } else {
+                            SubqueryQuantifier::Any
+                        },
+                    )
+            {
+                return Ok(Expr {
+                    kind: ExprKind::InSubquery {
+                        expr: Box::new(lhs),
+                        query: Box::new(query),
+                        negated,
+                    },
+                    span,
+                });
+            }
             return Ok(Expr {
                 kind: ExprKind::QuantifiedSubquery {
                     op,
@@ -5424,27 +5516,20 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        let rhs = self.parse_additive()?;
-        self.grow(lhs_height.max(self.height))?;
-        let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
-        Ok(Expr {
-            kind: ExprKind::Binary {
-                op,
-                left: Box::new(lhs),
-                right: Box::new(rhs),
-            },
-            span,
-        })
+        let rhs = self.parse_bit_or()?;
+        let rhs = self.parse_predicate_tail(rhs)?;
+        let height = lhs_height.max(self.height);
+        self.comparison(op, lhs, rhs, height)
     }
 
     fn parse_like(&mut self, lhs: Expr<'a>, negated: bool) -> Result<Expr<'a>, SqlError> {
         self.expect_kw("LIKE")?;
         let mut tallest = self.height;
-        let pattern = self.parse_additive()?;
+        let pattern = self.parse_bit_or()?;
         tallest = tallest.max(self.height);
         let mut end = pattern.span.end;
         let escape = if self.consume_kw("ESCAPE")? {
-            let esc = self.parse_additive()?;
+            let esc = self.parse_bit_or()?;
             tallest = tallest.max(self.height);
             end = esc.span.end;
             Some(Box::new(esc))
@@ -5467,7 +5552,7 @@ impl<'a> Parser<'a> {
     fn parse_regexp(&mut self, lhs: Expr<'a>, negated: bool) -> Result<Expr<'a>, SqlError> {
         self.advance()?; // REGEXP or RLIKE
         let lhs_height = self.height;
-        let pattern = self.parse_additive()?;
+        let pattern = self.parse_bit_or()?;
         self.grow(lhs_height.max(self.height))?;
         let span = Span::new(
             lhs.span.start,
@@ -5488,10 +5573,10 @@ impl<'a> Parser<'a> {
     fn parse_between_or_in(&mut self, lhs: Expr<'a>, negated: bool) -> Result<Expr<'a>, SqlError> {
         let mut tallest = self.height;
         if self.consume_kw("BETWEEN")? {
-            let low = self.parse_additive()?;
+            let low = self.parse_bit_or()?;
             tallest = tallest.max(self.height);
             self.expect_kw("AND")?;
-            let high = self.parse_additive()?;
+            let high = self.parse_bit_or()?;
             self.grow(tallest.max(self.height))?;
             let span = Span::new(
                 lhs.span.start,
@@ -5555,6 +5640,11 @@ impl<'a> Parser<'a> {
                 lhs.span.line,
                 lhs.span.column,
             );
+            if matches!(&lhs.kind, ExprKind::FuncCall { name, args }
+                if name.eq_ignore_ascii_case("ROW") && args.len() > 1)
+            {
+                return self.row_in_list(lhs, list, negated, span, tallest);
+            }
             Ok(Expr {
                 kind: ExprKind::InList {
                     expr: Box::new(lhs),
@@ -5650,12 +5740,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr<'a>, SqlError> {
-        let lhs = self.parse_unary()?;
+        let lhs = self.parse_factor()?;
         self.parse_multiplicative_tail(lhs)
     }
 
     fn parse_multiplicative_tail(&mut self, mut lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
         loop {
+            if self.is_kw("DIV") {
+                self.advance()?;
+                let lhs_height = self.height;
+                let rhs = self.parse_factor()?;
+                self.grow(lhs_height.max(self.height))?;
+                let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
+                lhs = Expr {
+                    kind: ExprKind::FuncCall {
+                        name: Cow::Borrowed("DIV"),
+                        args: vec![lhs, rhs],
+                    },
+                    span,
+                };
+                continue;
+            }
             let op = match self.current.kind {
                 TokenKind::Star => BinaryOp::Mul,
                 TokenKind::Slash => BinaryOp::Div,
@@ -5665,7 +5770,7 @@ impl<'a> Parser<'a> {
             };
             self.advance()?;
             let lhs_height = self.height;
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_factor()?;
             self.grow(lhs_height.max(self.height))?;
             let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
             lhs = Expr {
@@ -5683,6 +5788,9 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Expr<'a>, SqlError> {
         if matches!(self.current.kind, TokenKind::Minus | TokenKind::Plus) {
             return self.parse_unary_sign();
+        }
+        if matches!(self.current.kind, TokenKind::Bang | TokenKind::Tilde) {
+            return self.parse_unary_not_or_invert();
         }
         if self.is_kw("BINARY") {
             return self.parse_unary_binary();
@@ -6280,23 +6388,43 @@ impl<'a> Parser<'a> {
                 let fn_tok = self.advance()?;
                 let open = self.advance()?; // '('
                 self.enter_nesting(open.span)?;
-                let res: Result<(AggFunc, bool, Vec<Expr<'a>>), SqlError> =
-                    if fname == "COUNT" && matches!(self.current.kind, TokenKind::Star) {
-                        self.advance()?;
-                        Ok((AggFunc::CountStar, false, Vec::new()))
-                    } else {
-                        let distinct = self.consume_kw("DISTINCT")?;
-                        let arg = self.parse_expr()?;
-                        let func = match fname {
-                            "COUNT" => AggFunc::Count,
-                            "SUM" => AggFunc::Sum,
-                            "MIN" => AggFunc::Min,
-                            "MAX" => AggFunc::Max,
-                            "AVG" => AggFunc::Avg,
-                            _ => unreachable!(),
+                let res: Result<(AggFunc, bool, Vec<Expr<'a>>), SqlError> = if fname == "COUNT"
+                    && matches!(self.current.kind, TokenKind::Star)
+                {
+                    self.advance()?;
+                    Ok((AggFunc::CountStar, false, Vec::new()))
+                } else {
+                    let distinct = self.consume_kw("DISTINCT")?;
+                    let mut arg = self.parse_expr()?;
+                    if distinct && fname == "COUNT" && matches!(self.current.kind, TokenKind::Comma)
+                    {
+                        let mut tallest = self.height;
+                        let mut items = vec![arg];
+                        while matches!(self.current.kind, TokenKind::Comma) {
+                            self.advance()?;
+                            items.push(self.parse_expr()?);
+                            tallest = tallest.max(self.height);
+                        }
+                        self.grow(tallest)?;
+                        let span = items[0].span;
+                        arg = Expr {
+                            kind: ExprKind::FuncCall {
+                                name: Cow::Borrowed("ROW KEY"),
+                                args: items,
+                            },
+                            span,
                         };
-                        Ok((func, distinct, vec![arg]))
+                    }
+                    let func = match fname {
+                        "COUNT" => AggFunc::Count,
+                        "SUM" => AggFunc::Sum,
+                        "MIN" => AggFunc::Min,
+                        "MAX" => AggFunc::Max,
+                        "AVG" => AggFunc::Avg,
+                        _ => unreachable!(),
                     };
+                    Ok((func, distinct, vec![arg]))
+                };
                 self.leave_nesting();
                 let (func, distinct, args) = res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
@@ -6351,6 +6479,8 @@ impl<'a> Parser<'a> {
             // General scalar function call: `FUNC(arg1, arg2, ...)` including reserved-keyword
             // MySQL functions (`IF`, `VALUES`, `LEFT`, `RIGHT`, `REPLACE`, `MOD`).
             let blocked_kw = w.eq_ignore_ascii_case("NOT")
+                || w.eq_ignore_ascii_case("DIV")
+                || w.eq_ignore_ascii_case("XOR")
                 || w.eq_ignore_ascii_case("AND")
                 || w.eq_ignore_ascii_case("OR")
                 || w.eq_ignore_ascii_case("IN")
@@ -6407,42 +6537,11 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Charset introducers (`_utf8mb4'...'`, `_utf8'...'`, `_binary'...'`), e.g. MySQL 8.4
-        // `SHOW CREATE VIEW` / `mysqldump` view definitions.
-        if let TokenKind::Word(w) = self.current.kind
-            && (w.eq_ignore_ascii_case("_utf8mb4")
-                || w.eq_ignore_ascii_case("_utf8")
-                || w.eq_ignore_ascii_case("_utf8mb3")
-                || w.eq_ignore_ascii_case("_binary"))
-            && matches!(self.peek()?.kind, TokenKind::StrLit(_))
-        {
-            let is_binary = w.eq_ignore_ascii_case("_binary");
-            let intro = self.advance()?;
-            let str_tok = self.advance()?;
-            let TokenKind::StrLit(s) = str_tok.kind else {
-                unreachable!();
-            };
-            let span = Span::new(
-                intro.span.start,
-                str_tok.span.end,
-                intro.span.line,
-                intro.span.column,
-            );
-            let lit = Expr {
-                kind: ExprKind::StrLit(s),
-                span: str_tok.span,
-            };
-            return if is_binary {
-                Ok(Expr {
-                    kind: ExprKind::UnaryBinary(Box::new(lit)),
-                    span,
-                })
-            } else {
-                Ok(Expr {
-                    kind: lit.kind,
-                    span,
-                })
-            };
+        if let Some(literal) = self.parse_introduced_literal()? {
+            return Ok(literal);
+        }
+        if let Some(literal) = self.parse_temporal_literal()? {
+            return Ok(literal);
         }
 
         match &self.current.kind {
@@ -6477,7 +6576,7 @@ impl<'a> Parser<'a> {
                 let TokenKind::StrLit(s) = tok.kind else {
                     unreachable!();
                 };
-                Ok(Expr {
+                self.join_adjacent_strings(Expr {
                     kind: ExprKind::StrLit(s),
                     span: tok.span,
                 })
@@ -6785,7 +6884,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cast_type(&mut self) -> Result<CastType, SqlError> {
-        if self.consume_kw("SIGNED")? {
+        if self.consume_kw("YEAR")? {
+            Ok(CastType::Year)
+        } else if self.consume_kw("SIGNED")? {
             let _ = self.consume_kw("INTEGER")? || self.consume_kw("INT")?;
             Ok(CastType::Signed)
         } else if self.consume_kw("UNSIGNED")? {
@@ -6836,7 +6937,10 @@ impl<'a> Parser<'a> {
                 (10, 0)
             };
             Ok(CastType::Decimal { precision, scale })
-        } else if self.consume_kw("CHAR")? || self.consume_kw("VARCHAR")? {
+        } else if self.consume_kw("CHAR")?
+            || self.consume_kw("NCHAR")?
+            || self.consume_kw("VARCHAR")?
+        {
             let max_len = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 let tok = self.expect_kind("CHAR length", |k| matches!(k, TokenKind::IntLit(_)))?;
@@ -6851,7 +6955,28 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            Ok(CastType::Char(max_len))
+            let charset = if self.consume_kw("CHARACTER")? {
+                self.expect_kw("SET")?;
+                Some(self.parse_word_or_str("character set name")?)
+            } else if self.consume_kw("CHARSET")? {
+                Some(self.parse_word_or_str("character set name")?)
+            } else {
+                None
+            };
+            match charset {
+                None => Ok(CastType::Char(max_len)),
+                Some((name, _)) if name.eq_ignore_ascii_case("binary") => {
+                    Ok(CastType::Binary(max_len))
+                }
+                Some((name, _))
+                    if ["utf8mb4", "utf8mb3", "utf8", "ascii", "latin1"]
+                        .iter()
+                        .any(|known| name.eq_ignore_ascii_case(known)) =>
+                {
+                    Ok(CastType::Char(max_len))
+                }
+                Some((name, span)) => Err(SqlError::unknown_charset(&name, Some(span))),
+            }
         } else if self.consume_kw("BINARY")? {
             let max_len = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;

@@ -465,6 +465,7 @@ pub enum CastType {
     DateTime,
     Time(u8),
     Json,
+    Year,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

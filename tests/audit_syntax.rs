@@ -1,0 +1,485 @@
+#![forbid(unsafe_code)]
+
+//! MySQL operators and SQL syntax that RustSQL lacked. Every expected value here was taken from
+//! a MySQL 8.4.9 server.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rustsql::{QueryOutput, Session, Value};
+
+fn exec_ok(session: &mut Session, sql: &str) {
+    session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e:?}"));
+}
+
+fn exec_all(session: &mut Session, script: &[&str]) {
+    for sql in script {
+        exec_ok(session, sql);
+    }
+}
+
+fn output(session: &mut Session, sql: &str) -> (Vec<String>, Vec<String>) {
+    match session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e:?}"))
+    {
+        QueryOutput::Rows { columns, rows } => (
+            columns.iter().map(|c| c.name.clone()).collect(),
+            rows.iter()
+                .map(|row| {
+                    row.iter()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect(),
+        ),
+        QueryOutput::Exec { .. } => panic!("expected rows for: {sql}"),
+    }
+}
+
+/// All rows, `|` between values and `;` between rows.
+fn text(session: &mut Session, sql: &str) -> String {
+    output(session, sql).1.join(";")
+}
+
+fn errno(session: &mut Session, sql: &str) -> u16 {
+    session
+        .execute_one(sql)
+        .expect_err(&format!("expected an error for: {sql}"))
+        .errno
+}
+
+fn check(session: &mut Session, table: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for &(sql, expected) in table {
+        match session.execute_one(sql) {
+            Ok(_) => {
+                let got = text(session, sql);
+                if got != expected {
+                    wrong.push(format!("{sql}\n  expected {expected}\n  got      {got}"));
+                }
+            }
+            Err(e) => wrong.push(format!("{sql}\n  expected {expected}\n  error    {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("rustsql_syntax_{tag}_{}_{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+// ---------------------------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn logical_operators() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("SELECT 1 && 0, 1 || 0, 1 XOR 1, 1 XOR NULL", "0|1|0|NULL"),
+            ("SELECT !0, !NULL, !1 = 0, NOT 1 = 0", "1|NULL|1|1"),
+            // MySQL reads `!!` as one `!`.
+            ("SELECT !!1, !(!1), ! ! 1, !!!1, !!0, !!5", "0|1|1|1|1|0"),
+            ("SELECT -!1, !-1, !1 BETWEEN 0 AND 1, !1 IS NULL", "0|0|1|0"),
+            ("SELECT 1 XOR 1 OR 1, 1 OR 1 XOR 1, 0 AND 1 XOR 1", "1|1|1"),
+            (
+                "SELECT 1 AND 1 XOR 0, 0 XOR 0 XOR 1, NULL XOR NULL",
+                "1|1|NULL",
+            ),
+            (
+                "SELECT 6 && NULL, 0 && NULL, 1 || NULL, 0 || NULL",
+                "NULL|0|1|NULL",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn bit_operators_and_integer_division() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            (
+                "SELECT 5 & 3, 5 | 2, 5 ^ 3, ~5",
+                "1|7|6|18446744073709551610",
+            ),
+            ("SELECT 1 << 4, 256 >> 4, 1 << 64, 1 << -1", "16|16|0|0"),
+            ("SELECT -1 & 3, -1 >> 1", "3|9223372036854775807"),
+            (
+                "SELECT 2 ^ 3 * 2, -2 ^ 1, ~1 ^ 1",
+                "2|18446744073709551615|18446744073709551615",
+            ),
+            (
+                "SELECT 1 + 1 << 2, 1 << 2 & 6, 6 & 3 | 8, 1 | 2 = 3",
+                "8|4|10|1",
+            ),
+            (
+                "SELECT 7.6 & 3, '5' & 3, '5' | '2', x'0F' & x'F0', 5 & NULL",
+                "0|1|7|0|NULL",
+            ),
+            (
+                "SELECT 2.5 | 0, -2.5 | 0, b'101' & 3, '2.5' | 0, 'abc' & 1",
+                "3|18446744073709551613|1|2|0",
+            ),
+            (
+                "SELECT 1.5e0 | 0, 2.5e0 | 0, 3.5e0 | 0, '7abc' & 7",
+                "2|2|4|7",
+            ),
+            (
+                "SELECT 18446744073709551615 & 1, 1 << 63, DATE '2024-01-02' | 0",
+                "1|9223372036854775808|20240102",
+            ),
+            (
+                "SELECT 5 DIV 2, -5 DIV 2, 5.9 DIV 1.2, 5 DIV 0, 5 MOD 3",
+                "2|-2|4|NULL|2",
+            ),
+            (
+                "SELECT '7' DIV '2', 5.5 DIV 1, -7 DIV 2.5, 7 DIV -2",
+                "3|5|-2|-3",
+            ),
+            ("SELECT NULL DIV 1, 1e2 DIV 3, '10.9' DIV 3", "NULL|33|3"),
+            ("SELECT 9223372036854775807 DIV -1", "-9223372036854775807"),
+            (
+                "SELECT CAST(0 AS UNSIGNED) DIV -1, CAST(1 AS UNSIGNED) DIV -2",
+                "0|0",
+            ),
+        ],
+    );
+    assert_eq!(errno(&mut s, "SELECT -9223372036854775808 DIV -1"), 1690);
+    assert_eq!(errno(&mut s, "SELECT CAST(5 AS UNSIGNED) DIV -1"), 1690);
+    assert_eq!(errno(&mut s, "SELECT DIV(5, 2)"), 1064);
+}
+
+#[test]
+fn is_true_and_comparison_chains() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("SELECT 1 IS TRUE, 0 IS FALSE, NULL IS UNKNOWN", "1|1|1"),
+            (
+                "SELECT NULL IS NOT TRUE, 2 IS NOT FALSE, 1 = 1 IS TRUE",
+                "1|1|1",
+            ),
+            ("SELECT NULL IS TRUE, '1' IS TRUE, 'abc' IS TRUE", "0|1|0"),
+            ("SELECT 1 BETWEEN 0 AND 2 IS TRUE, 1 IN (1) IS FALSE", "1|0"),
+            (
+                "SELECT 1 = 1 = 1, 2 = 2 = 2, 1 < 2 < 3, 5 > 4 > 3",
+                "1|0|1|0",
+            ),
+            ("SELECT 1 IS NULL = 0, 1 = 1 IS NULL", "1|0"),
+        ],
+    );
+}
+
+#[test]
+fn row_comparisons() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            (
+                "SELECT (1,2) = (1,2), (1,NULL) = (1,2), (1,NULL) = (2,2)",
+                "1|NULL|0",
+            ),
+            (
+                "SELECT (1,2) <> (1,3), (1,2) < (1,3), (2,NULL) > (1,1)",
+                "1|1|1",
+            ),
+            (
+                "SELECT (1,NULL) < (1,2), (1,2) <=> (1,2), (1,NULL) <=> (1,NULL)",
+                "NULL|1|1",
+            ),
+            ("SELECT (1,2) <= (1,2), ROW(1,2) = ROW(1,2)", "1|1"),
+            (
+                "SELECT (1,2) IN ((1,2),(3,4)), (1,NULL) IN ((1,2)), (3,NULL) IN ((1,2)), (1,2) NOT IN ((3,4))",
+                "1|NULL|0|1",
+            ),
+            (
+                "SELECT (1,2) IN (SELECT 1,2), (1,NULL) IN (SELECT 1,2), (3,NULL) IN (SELECT 1,2), (1,2) NOT IN (SELECT 1,3)",
+                "1|NULL|0|1",
+            ),
+            ("SELECT ((1,2),3) = ((1,2),4)", "0"),
+        ],
+    );
+    for (sql, columns) in [
+        ("SELECT (1,2,3) = (1,2)", 1241),
+        ("SELECT (1,2)", 1241),
+        ("SELECT 1 = (1,2)", 1241),
+        ("SELECT 1 WHERE (1,2) BETWEEN (1,1) AND (2,2)", 1241),
+        ("SELECT (1,2) IN (SELECT 1)", 1241),
+    ] {
+        assert_eq!(errno(&mut s, sql), columns, "{sql}");
+    }
+
+    exec_all(
+        &mut s,
+        &[
+            "CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a, b))",
+            "INSERT INTO t VALUES (1,1,1),(1,2,2),(2,1,3),(2,2,4)",
+        ],
+    );
+    check(
+        &mut s,
+        &[
+            ("SELECT c FROM t WHERE (a,b) = (1,2)", "2"),
+            ("SELECT c FROM t WHERE (a,b) > (1,1) ORDER BY a, b", "2;3;4"),
+            (
+                "SELECT c FROM t WHERE (a,b) <= (2,1) ORDER BY a, b",
+                "1;2;3",
+            ),
+            (
+                "SELECT c FROM t WHERE (a,b) IN ((1,2),(2,1)) ORDER BY c",
+                "2;3",
+            ),
+        ],
+    );
+    // The first column of the row narrows the index range.
+    let plan = text(
+        &mut s,
+        "EXPLAIN SELECT * FROM t WHERE (a,b) IN ((1,2),(2,1))",
+    );
+    assert!(plan.contains("range|PRIMARY"), "{plan}");
+    let plan = text(&mut s, "EXPLAIN SELECT * FROM t WHERE (a,b) = (1,2)");
+    assert!(plan.contains("const|PRIMARY"), "{plan}");
+    exec_ok(&mut s, "UPDATE t SET c = 9 WHERE (a,b) = (2,2)");
+    exec_ok(&mut s, "DELETE FROM t WHERE (a,b) IN ((1,1))");
+    check(
+        &mut s,
+        &[
+            ("SELECT a, b, c FROM t ORDER BY a, b", "1|2|2;2|1|3;2|2|9"),
+            (
+                "SELECT c FROM t WHERE (a,b) IN (SELECT a, b FROM t WHERE c = 9)",
+                "9",
+            ),
+            (
+                "SELECT c FROM t WHERE (a,b) NOT IN (SELECT a, b FROM t WHERE c = 9) ORDER BY a, b",
+                "2;3",
+            ),
+            (
+                "SELECT c FROM t WHERE (a,b) = ANY (SELECT a, b FROM t WHERE c = 9)",
+                "9",
+            ),
+            (
+                "SELECT c FROM t WHERE (a,b) IN (SELECT x.a, x.b FROM t x WHERE x.c = t.c) ORDER BY c",
+                "2;3;9",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn literals() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            (
+                "SELECT DATE '2024-01-02', TIME '10:20:30', TIMESTAMP '2024-01-02 10:20:30'",
+                "2024-01-02|10:20:30|2024-01-02 10:20:30",
+            ),
+            (
+                "SELECT TIME '10:20:30.5', TIMESTAMP '2024-01-02 10:20:30.123456'",
+                "10:20:30.500000|2024-01-02 10:20:30.123456",
+            ),
+            (r#"SELECT "abc", 'a' 'b', 'a' "b" 'c'"#, "abc|ab|abc"),
+            ("SELECT _utf8mb4'x', N'abc', n'q', _latin1'y'", "x|abc|q|y"),
+            ("SELECT _utf8mb4 0x41, _utf8mb4'a' 'b'", "A|ab"),
+            (
+                r#"SELECT "say ""hi""", "a'b", 'a"b', "x\ny""#,
+                "say \"hi\"|a'b|a\"b|x\ny",
+            ),
+            ("SELECT 1 FROM DUAL", "1"),
+            ("SELECT COUNT(*) FROM DUAL WHERE 1 = 1", "1"),
+            ("SELECT 1 FROM DUAL WHERE 1 = 0", ""),
+            ("SELECT 1 WHERE 1 = 0", ""),
+        ],
+    );
+    let (names, _) = output(
+        &mut s,
+        "SELECT 'a' 'b', DATE '2024-01-02', 'a' 'b' AS c, 5 DIV 2",
+    );
+    assert_eq!(names, ["a", "DATE '2024-01-02'", "c", "5 DIV 2"]);
+    assert_eq!(errno(&mut s, "SELECT DATE '2024-13-02'"), 1525);
+    assert_eq!(errno(&mut s, "SELECT TIME 'abc'"), 1525);
+}
+
+#[test]
+fn count_distinct_columns_and_cast_types() {
+    let mut s = Session::new();
+    exec_all(
+        &mut s,
+        &[
+            "CREATE TABLE t (a INT, b VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, KEY (a, b))",
+            "INSERT INTO t VALUES (1,'a'),(1,'A'),(1,NULL),(2,'b'),(2,'b'),(NULL,'c')",
+        ],
+    );
+    check(
+        &mut s,
+        &[
+            (
+                "SELECT COUNT(DISTINCT a, b), COUNT(DISTINCT b, a) FROM t",
+                "2|2",
+            ),
+            (
+                "SELECT a, COUNT(DISTINCT b, a) FROM t GROUP BY a ORDER BY a",
+                "NULL|0;1|1;2|1",
+            ),
+            (
+                "SELECT CAST('2024' AS YEAR), CAST(24 AS YEAR), CAST(70 AS YEAR)",
+                "2024|2024|1970",
+            ),
+            (
+                "SELECT CAST(1999.6 AS YEAR), CAST(1800 AS YEAR), CAST('abc' AS YEAR)",
+                "2000|NULL|NULL",
+            ),
+            (
+                "SELECT CAST(NULL AS YEAR), CAST(0 AS YEAR), CAST('0' AS YEAR)",
+                "NULL|0|2000",
+            ),
+            ("SELECT CAST(DATE '2024-05-05' AS YEAR)", "2024"),
+            ("SELECT CAST('a' AS NCHAR), CAST('abc' AS NCHAR(2))", "a|ab"),
+            ("SELECT CAST('abc' AS CHAR(2) CHARACTER SET utf8mb4)", "ab"),
+        ],
+    );
+    assert_eq!(errno(&mut s, "SELECT COUNT(a, b) FROM t"), 1064);
+}
+
+#[test]
+fn operators_on_columns_compiled_and_interpreted_agree() {
+    let mut s = Session::new();
+    exec_all(
+        &mut s,
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, u BIGINT UNSIGNED)",
+            "INSERT INTO t VALUES (1,5,1),(2,NULL,2),(3,-7,18446744073709551615),(4,0,0)",
+        ],
+    );
+    for force in [false, true] {
+        s.config_mut().force_full_scan = force;
+        check(
+            &mut s,
+            &[
+                ("SELECT id FROM t WHERE a & 1 ORDER BY id", "1;3"),
+                ("SELECT id FROM t WHERE a DIV 2 = 2 OR a DIV 2 = -3", "1;3"),
+                ("SELECT id FROM t WHERE a XOR 1 ORDER BY id", "4"),
+                ("SELECT id FROM t WHERE a IS NOT TRUE ORDER BY id", "2;4"),
+                ("SELECT id FROM t WHERE ~u = 0", "3"),
+                (
+                    "SELECT SUM(a << 1), SUM(a | 0 > 0), MAX(u >> 1) FROM t",
+                    "18446744073709551612|2|9223372036854775807",
+                ),
+                (
+                    "SELECT a DIV 2, COUNT(*) FROM t GROUP BY a DIV 2 ORDER BY 1",
+                    "NULL|1;-3|1;0|1;2|1",
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn ansi_quotes_and_pipes_as_concat() {
+    let dir = temp_dir("modes");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        exec_all(
+            &mut s,
+            &[
+                "CREATE TABLE t (a INT, b VARCHAR(10))",
+                "INSERT INTO t VALUES (1, 'x')",
+            ],
+        );
+        check(
+            &mut s,
+            &[(r#"SELECT "a" FROM t"#, "a"), ("SELECT 1 || 0", "1")],
+        );
+        exec_ok(
+            &mut s,
+            "SET sql_mode = 'STRICT_ALL_TABLES,ANSI_QUOTES,PIPES_AS_CONCAT'",
+        );
+        check(
+            &mut s,
+            &[
+                (r#"SELECT "a", "b" FROM "t" WHERE "a" = 1"#, "1|x"),
+                (
+                    "SELECT 'a' || 'b', 1 || NULL, 'a' || 'b' || 'c' = 'abc'",
+                    "ab|NULL|1",
+                ),
+                ("SELECT 3 | 2 || 1, -2 || 1, 'x' || 2 ^ 3", "23|-21|3"),
+            ],
+        );
+        assert_eq!(errno(&mut s, r#"SELECT "nope""#), 1054);
+        exec_all(
+            &mut s,
+            &[
+                r#"CREATE VIEW v AS SELECT "a" AS "n", "b" || '-' || ('<' || "b") AS c FROM "t""#,
+                r#"CREATE TABLE c (a INT CHECK ("a" > 0), b VARCHAR(5), CHECK ("b" || 'x' <> 'yx'))"#,
+            ],
+        );
+    }
+    // What was stored does not depend on the mode of the session that reads it.
+    let mut s = Session::open(&dir).unwrap();
+    check(&mut s, &[("SELECT n, c FROM v", "1|x-<x")]);
+    exec_ok(&mut s, "INSERT INTO c VALUES (1, 'z')");
+    assert_eq!(errno(&mut s, "INSERT INTO c VALUES (0, 'z')"), 3819);
+    assert_eq!(errno(&mut s, "INSERT INTO c VALUES (1, 'y')"), 3819);
+    exec_ok(
+        &mut s,
+        "CREATE VIEW w AS SELECT \"lit\" AS l, a || 0 AS o FROM t",
+    );
+    exec_ok(
+        &mut s,
+        "SET sql_mode = 'STRICT_ALL_TABLES,ANSI_QUOTES,PIPES_AS_CONCAT'",
+    );
+    check(&mut s, &[("SELECT l, o FROM w", "lit|1")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn operators_in_stored_definitions_survive_a_restart() {
+    let dir = temp_dir("stored");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        exec_all(
+            &mut s,
+            &[
+                "CREATE TABLE c (a INT, b INT, CHECK ((a & 1) = 0 || b IS TRUE), \
+                 CHECK (a DIV 2 < 10 XOR !b), CHECK ((a,b) <> (1,1)))",
+                "CREATE VIEW v AS SELECT a & 1, ~a, a DIV 2, a XOR 1, !a, a IS NOT TRUE, \
+                 (a,1) = (1,1), DATE '2024-01-01', \"q\" 'r' FROM c",
+                "INSERT INTO c VALUES (2, 1)",
+            ],
+        );
+    }
+    let mut s = Session::open(&dir).unwrap();
+    check(
+        &mut s,
+        &[(
+            "SELECT * FROM v",
+            "0|18446744073709551613|1|0|0|0|0|2024-01-01|qr",
+        )],
+    );
+    assert_eq!(errno(&mut s, "INSERT INTO c VALUES (1, 0)"), 3819);
+    assert!(text(&mut s, "SHOW CREATE TABLE c").contains("CHECK"));
+    drop(s);
+    let dump = rustsql::export_logical_sql_from_dir(&dir).unwrap();
+    let copy = temp_dir("stored_copy");
+    rustsql::import_logical_sql(&mut Session::open(&copy).unwrap(), &dump).unwrap();
+    let mut s = Session::open(&copy).unwrap();
+    assert_eq!(errno(&mut s, "INSERT INTO c VALUES (1, 0)"), 3819);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&copy);
+}

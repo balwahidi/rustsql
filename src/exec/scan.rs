@@ -13,6 +13,7 @@ mod membership;
 use std::cell::OnceCell;
 
 use self::membership::{Candidate, Membership};
+use super::operators::Operator;
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
@@ -613,6 +614,12 @@ enum Node<'e> {
         otherwise: Option<Box<Node<'e>>>,
     },
     Bool(Box<Pred<'e>>),
+    /// A bit operator, `DIV`, `XOR` or `IS TRUE`.
+    Operator {
+        op: Operator,
+        args: Vec<Node<'e>>,
+        span: Span,
+    },
     Interpreted(&'e Expr<'e>),
 }
 
@@ -714,6 +721,11 @@ impl<'e> Node<'e> {
                     None => Ok(EvalValue::Null),
                 }
             }
+            Self::Operator { op, args, span } => match args.as_slice() {
+                [a] => op.apply(&[a.eval(row, env)?], &[], *span),
+                [a, b] => op.apply(&[a.eval(row, env)?, b.eval(row, env)?], &[], *span),
+                _ => unreachable!("compiled operators take one or two operands"),
+            },
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
@@ -1121,6 +1133,16 @@ impl<'c> Compiler<'c> {
                 right: Box::new(self.node(right)?),
                 span: expr.span,
             }),
+            ExprKind::FuncCall { name, args }
+                if Operator::from_name(name).is_some_and(Operator::is_compiled)
+                    && matches!(args.len(), 1 | 2) =>
+            {
+                Some(Node::Operator {
+                    op: Operator::from_name(name)?,
+                    args: args.iter().map(|a| self.node(a)).collect::<Option<_>>()?,
+                    span: expr.span,
+                })
+            }
             ExprKind::Case {
                 operand: None,
                 when_clauses,

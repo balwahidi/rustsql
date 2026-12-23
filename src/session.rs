@@ -698,6 +698,10 @@ pub struct SessionConfig {
     /// generates the next sequence value. When `true` (`NO_AUTO_VALUE_ON_ZERO`), literal `0` is
     /// stored as `0` verbatim (used by logical SQL dump/restore).
     pub no_auto_value_on_zero: bool,
+    /// `ANSI_QUOTES`: `"..."` is a quoted name instead of a string.
+    pub ansi_quotes: bool,
+    /// `PIPES_AS_CONCAT`: `||` concatenates instead of meaning `OR`.
+    pub pipes_as_concat: bool,
     /// Maximum allowed SQL statement length in bytes (default: `4096`).
     pub max_sql_bytes: usize,
     /// Maximum query blocks (subqueries, derived tables, CTEs, views) inside each other
@@ -772,6 +776,12 @@ impl SessionConfig {
         if self.no_backslash_escapes {
             out.push_str(",NO_BACKSLASH_ESCAPES");
         }
+        if self.ansi_quotes {
+            out.push_str(",ANSI_QUOTES");
+        }
+        if self.pipes_as_concat {
+            out.push_str(",PIPES_AS_CONCAT");
+        }
         if self.no_auto_value_on_zero {
             out.push_str(",NO_AUTO_VALUE_ON_ZERO");
         }
@@ -794,6 +804,8 @@ impl Default for SessionConfig {
             found_rows: false,
             no_backslash_escapes: false,
             no_auto_value_on_zero: false,
+            ansi_quotes: false,
+            pipes_as_concat: false,
             max_sql_bytes: 4096,
             max_nesting: 63,
             database: Some(DEFAULT_DATABASE.to_owned()),
@@ -1679,6 +1691,8 @@ struct PlanFingerprint {
     effective_db: Option<String>,
     no_backslash_escapes: bool,
     no_auto_value_on_zero: bool,
+    ansi_quotes: bool,
+    pipes_as_concat: bool,
     strict_mode: bool,
     collation_connection: String,
     database_collation: Collation,
@@ -2146,6 +2160,8 @@ impl Session {
         self.config.isolation_level = IsolationLevel::RepeatableRead;
         self.config.no_backslash_escapes = false;
         self.config.no_auto_value_on_zero = false;
+        self.config.ansi_quotes = false;
+        self.config.pipes_as_concat = false;
         self.config.collation_connection = "utf8mb4_bin".to_owned();
         self.config.lock_wait_timeout_ms = DEFAULT_LOCK_WAIT_TIMEOUT_MS;
         self.config.metadata_lock_wait_timeout_secs = DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS;
@@ -2667,6 +2683,8 @@ impl Session {
             effective_db: effective_db.map(str::to_owned),
             no_backslash_escapes: self.config.no_backslash_escapes,
             no_auto_value_on_zero: self.config.no_auto_value_on_zero,
+            ansi_quotes: self.config.ansi_quotes,
+            pipes_as_concat: self.config.pipes_as_concat,
             strict_mode: self.config.strict_mode,
             collation_connection: self.config.collation_connection.clone(),
             database_collation,
@@ -13911,12 +13929,16 @@ fn apply_sysvar_assignment(
                 cfg.strict_mode = true;
                 cfg.no_backslash_escapes = false;
                 cfg.no_auto_value_on_zero = false;
+                cfg.ansi_quotes = false;
+                cfg.pipes_as_concat = false;
                 Ok(())
             }
             ResolvedSetVal::Val(Value::Text(mode)) | ResolvedSetVal::Ident(mode) => {
                 let mut has_strict_all = false;
                 let mut no_backslash_escapes = false;
                 let mut no_auto_value_on_zero = false;
+                let mut ansi_quotes = false;
+                let mut pipes_as_concat = false;
                 for raw in mode.split(',') {
                     let token = raw.trim();
                     if token.is_empty() {
@@ -13930,6 +13952,10 @@ fn apply_sysvar_assignment(
                         no_backslash_escapes = true;
                     } else if token.eq_ignore_ascii_case("NO_AUTO_VALUE_ON_ZERO") {
                         no_auto_value_on_zero = true;
+                    } else if token.eq_ignore_ascii_case("ANSI_QUOTES") {
+                        ansi_quotes = true;
+                    } else if token.eq_ignore_ascii_case("PIPES_AS_CONCAT") {
+                        pipes_as_concat = true;
                     } else {
                         return Err(SqlError::invalid_setting(
                             "sql_mode",
@@ -13950,6 +13976,8 @@ fn apply_sysvar_assignment(
                 cfg.strict_mode = true;
                 cfg.no_backslash_escapes = no_backslash_escapes;
                 cfg.no_auto_value_on_zero = no_auto_value_on_zero;
+                cfg.ansi_quotes = ansi_quotes;
+                cfg.pipes_as_concat = pipes_as_concat;
                 Ok(())
             }
             _ => Err(SqlError::invalid_setting(
