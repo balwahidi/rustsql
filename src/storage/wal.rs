@@ -4236,6 +4236,33 @@ fn archive_wal_bytes_with_summary(
     Ok(meta)
 }
 
+/// Tells an archive that holds no segment yet from any empty directory. It names the timeline of
+/// its database and the log generation that was current when it was written: that one and the
+/// later ones belong in the archive. Written when a database that is already bound to the archive
+/// is opened again, and by a backup.
+const WAL_ARCHIVE_MARKER_FILE: &str = ".rustsql-wal-archive";
+
+/// Creates `archive_dir` and its marker unless the marker is there.
+pub fn mark_wal_archive(
+    archive_dir: &Path,
+    timeline: &str,
+    generation: u64,
+) -> Result<(), StorageError> {
+    if archive_dir.join(WAL_ARCHIVE_MARKER_FILE).exists() {
+        return Ok(());
+    }
+    create_dir_all_durable(archive_dir)?;
+    let marker = format!("{timeline}\n{generation}\n");
+    write_file_atomic_replace(archive_dir, WAL_ARCHIVE_MARKER_FILE, marker.as_bytes())
+}
+
+/// The `(timeline, generation)` of the marker, `None` if there is none that can be read.
+pub(crate) fn read_wal_archive_marker(archive_dir: &Path) -> Option<(String, u64)> {
+    let text = std::fs::read_to_string(archive_dir.join(WAL_ARCHIVE_MARKER_FILE)).ok()?;
+    let (timeline, generation) = text.split_once('\n')?;
+    Some((timeline.to_owned(), generation.trim().parse().ok()?))
+}
+
 /// Lists and parses all archived WAL segment metadata sidecars in `archive_dir`, sorted by
 /// ascending `wal_generation`. Strictly read-only (ignores generations covered by an interrupted
 /// `.prune-in-progress` marker).

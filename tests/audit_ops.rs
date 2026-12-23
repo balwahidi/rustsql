@@ -17,7 +17,9 @@ use rustsql::protocol::{
 };
 use rustsql::storage::PersistentStoreConfig;
 use rustsql::{
-    Catalog, QueryOutput, Session, SessionConfig, export_logical_sql_from_dir, import_logical_sql,
+    Catalog, PitrRestoreOptions, QueryOutput, Session, SessionConfig,
+    backup_data_dir_with_wal_archive, export_logical_sql_from_dir, import_logical_sql,
+    restore_backup_pitr, verify_wal_archive_dir,
 };
 
 // ============================================================================
@@ -1307,4 +1309,149 @@ fn server_logs_storage_failures() {
         1,
         "{log}"
     );
+}
+
+// ============================================================================
+// 9. A WAL archive is verified only if it is this database's and reaches it
+// ============================================================================
+
+fn archiving_session(data: &Path, archive: &Path) -> Session {
+    let config = PersistentStoreConfig {
+        wal_archive_dir: Some(archive.to_owned()),
+        ..PersistentStoreConfig::default()
+    };
+    let catalog = Catalog::open_with_config(data, config).unwrap();
+    Session::with_owned_catalog(SessionConfig::default(), catalog)
+}
+
+/// One archiving session that commits `sql` and checkpoints.
+fn archive_one(data: &Path, archive: &Path, sql: &str) {
+    let mut s = archiving_session(data, archive);
+    run(&mut s, sql);
+    s.flush().unwrap();
+}
+
+fn archive_verify(archive: &Path, extra: &[(&str, &Path)]) -> (bool, String) {
+    let mut command = Command::new(BIN);
+    command
+        .arg("archive-verify")
+        .arg("--wal-archive")
+        .arg(archive);
+    for (flag, path) in extra {
+        command.arg(flag).arg(path);
+    }
+    let out = command.output().unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), text)
+}
+
+#[test]
+fn an_empty_wrong_or_short_wal_archive_is_not_verified() {
+    let tmp = TempDir::new("archive");
+    let (data, archive) = (tmp.join("data"), tmp.join("archive"));
+    let (other, other_archive) = (tmp.join("other"), tmp.join("other_archive"));
+    let empty = tmp.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    for (data, archive) in [(&data, &archive), (&other, &other_archive)] {
+        archive_one(data, archive, "CREATE TABLE t (id INT PRIMARY KEY)");
+    }
+    // The archive as it was before the backup: a stale copy.
+    let stale = tmp.join("stale");
+    fs::create_dir_all(&stale).unwrap();
+    for entry in fs::read_dir(&archive).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), stale.join(entry.file_name())).unwrap();
+    }
+    archive_one(&data, &archive, "INSERT INTO t VALUES (1)");
+    archive_one(&data, &archive, "INSERT INTO t VALUES (2)");
+    let backup = tmp.join("backup");
+    backup_data_dir_with_wal_archive(&data, &backup, Some(&archive)).unwrap();
+
+    let report = verify_wal_archive_dir(&empty).unwrap();
+    assert!(!report.verified, "{report:?}");
+    let (ok, text) = archive_verify(&empty, &[]);
+    assert!(!ok && text.contains("no WAL segments"), "{text}");
+
+    for database in [
+        ("--data-dir", data.as_path()),
+        ("--backup-dir", backup.as_path()),
+    ] {
+        let (ok, text) = archive_verify(&archive, &[database]);
+        assert!(
+            ok && text.contains("verified: true"),
+            "{database:?}: {text}"
+        );
+        let (ok, text) = archive_verify(&other_archive, &[database]);
+        assert!(!ok && text.contains("timeline"), "{database:?}: {text}");
+        let (ok, text) = archive_verify(&stale, &[database]);
+        assert!(!ok && text.contains("missing"), "{database:?}: {text}");
+    }
+
+    for (wrong, expected) in [
+        (&empty, "no WAL segments"),
+        (&stale, "missing"),
+        (&other_archive, "timeline"),
+    ] {
+        let target = tmp.join("target_wrong");
+        let err = restore_backup_pitr(&backup, wrong, &target, &PitrRestoreOptions::latest())
+            .expect_err("restore from a wrong archive");
+        assert!(err.message.contains(expected), "{err}");
+        assert!(!target.join("rustsql.db").exists());
+    }
+    let target = tmp.join("target");
+    let report =
+        restore_backup_pitr(&backup, &archive, &target, &PitrRestoreOptions::latest()).unwrap();
+    assert_eq!(report.total_rows, 2);
+}
+
+#[test]
+fn a_bound_archive_without_segments_is_told_from_an_empty_directory() {
+    let tmp = TempDir::new("archive_new");
+    let (data, archive) = (tmp.join("data"), tmp.join("archive"));
+    let server = Server::start_with(&data, |c| {
+        c.arg("--wal-archive-dir").arg(&archive);
+    });
+    server
+        .connect()
+        .query_bytes(b"CREATE TABLE app.t (id INT PRIMARY KEY)")
+        .unwrap();
+    drop(server); // killed before any checkpoint
+    let server = Server::start(&data);
+    drop(server);
+    let (ok, text) = archive_verify(&archive, &[]);
+    assert!(ok && text.contains("segments: 0"), "{text}");
+    let (ok, text) = archive_verify(&archive, &[("--data-dir", &data)]);
+    assert!(ok, "{text}");
+    let other = tmp.join("other");
+    archive_one(
+        &other,
+        &tmp.join("other_archive"),
+        "CREATE TABLE t (id INT)",
+    );
+    let (ok, text) = archive_verify(&archive, &[("--data-dir", &other)]);
+    assert!(!ok && text.contains("timeline"), "{text}");
+
+    // A database with a history, whose first archiving backup had nothing left to archive.
+    let (old, old_archive, backup) = (tmp.join("old"), tmp.join("old_archive"), tmp.join("bkp"));
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        let mut s = Session::open(&old).unwrap();
+        run(&mut s, sql);
+        s.flush().unwrap();
+    }
+    backup_data_dir_with_wal_archive(&old, &backup, Some(&old_archive)).unwrap();
+    for database in [("--backup-dir", &backup), ("--data-dir", &old)] {
+        let (ok, text) = archive_verify(&old_archive, &[(database.0, database.1)]);
+        assert!(ok && text.contains("segments: 0"), "{text}");
+    }
+    restore_backup_pitr(
+        &backup,
+        &old_archive,
+        tmp.join("restored"),
+        &PitrRestoreOptions::latest(),
+    )
+    .unwrap();
 }

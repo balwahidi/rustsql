@@ -18,7 +18,7 @@ use rustsql::{
     open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
     preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
     restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
-    status_report, verify_backup, verify_wal_archive_dir,
+    status_report, verify_backup, verify_wal_archive_dir, verify_wal_archive_for,
 };
 
 enum CliCommand {
@@ -42,6 +42,8 @@ enum CliCommand {
     Archive {
         archive_dir: PathBuf,
         retain_from_lsn: Option<u64>,
+        /// The data directory or backup that the archive is checked against.
+        database_dir: Option<PathBuf>,
     },
     ArchiveDisable {
         data_dir: PathBuf,
@@ -93,7 +95,7 @@ fn print_root_help() {
            rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>] [--log-level <off|error|warn|info>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
-           rustsql archive-verify --wal-archive <DIR>\n  \
+           rustsql archive-verify --wal-archive <DIR> [--data-dir <DIR> | --backup-dir <DIR>]\n  \
            rustsql archive-prune --wal-archive <DIR> --retain-from-lsn <N>\n  \
            rustsql archive-disable --data-dir <DIR> [--force]\n  \
            rustsql verify --backup-dir <BACKUP_DIR>\n  \
@@ -594,6 +596,7 @@ fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
 
 fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String> {
     let mut archive_dir = None;
+    let mut database_dir = None;
     let mut retain_from_lsn = None;
     let mut i = 0;
     while i < args.len() {
@@ -613,6 +616,14 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
                 &mut i,
                 "--wal-archive-dir",
             )?));
+        } else if !prune && flag_matches(arg, "--data-dir") {
+            database_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if !prune && flag_matches(arg, "--backup-dir") {
+            database_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
         } else if prune && flag_matches(arg, "--retain-from-lsn") {
             let lsn: u64 = parse_flag_num(args, &mut i, "--retain-from-lsn")?;
             if lsn == 0 {
@@ -631,6 +642,7 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
         archive_dir: archive_dir
             .ok_or_else(|| "Missing required option --wal-archive <DIR>".to_owned())?,
         retain_from_lsn,
+        database_dir,
     })
 }
 
@@ -1204,25 +1216,54 @@ fn run_cli() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliCommand::Restore { backup_dir, target_dir, pitr } => match pitr {
-            Some((archive_dir, opts)) => print_report(restore_backup_pitr(backup_dir, archive_dir, target_dir, &opts)),
+        CliCommand::Restore {
+            backup_dir,
+            target_dir,
+            pitr,
+        } => match pitr {
+            Some((archive_dir, opts)) => print_report(restore_backup_pitr(
+                backup_dir,
+                archive_dir,
+                target_dir,
+                &opts,
+            )),
             None => print_report(restore_backup(backup_dir, target_dir)),
         },
-        CliCommand::Archive { archive_dir, retain_from_lsn: Some(lsn) } => {
-            print_report(prune_wal_archive_dir(archive_dir, lsn).map(|report| format!(
+        CliCommand::Archive {
+            archive_dir,
+            retain_from_lsn: Some(lsn),
+            ..
+        } => print_report(prune_wal_archive_dir(archive_dir, lsn).map(|report| {
+            format!(
                 "removed_generations: {:?}\nretained_segments: {}\nfreed_bytes: {}\n",
                 report.removed_generations, report.retained_segments, report.freed_bytes
-            )))
-        }
-        CliCommand::Archive { archive_dir, retain_from_lsn: None } => {
-            print_report(verify_wal_archive_dir(archive_dir).and_then(|report| {
+            )
+        })),
+        CliCommand::Archive {
+            archive_dir,
+            retain_from_lsn: None,
+            database_dir,
+        } => {
+            let verified = match &database_dir {
+                Some(database) => verify_wal_archive_for(archive_dir, database),
+                None => verify_wal_archive_dir(archive_dir),
+            };
+            print_report(verified.and_then(|report| {
                 if !report.verified {
                     return Err(SqlError::storage(format!(
                         "WAL archive failed continuity verification (missing generations: {:?}, errors: {:?})",
                         report.missing_generations, report.continuity_errors
                     )));
                 }
-                Ok(format!("segments: {}\ntotal_bytes: {}\nverified: true\n", report.segments.len(), report.total_bytes))
+                let database = database_dir.as_ref().map_or_else(
+                    || "not checked (pass --data-dir or --backup-dir)".to_owned(),
+                    |dir| format!("matches {}", dir.display()),
+                );
+                Ok(format!(
+                    "segments: {}\ntotal_bytes: {}\ndatabase: {database}\nverified: true\n",
+                    report.segments.len(),
+                    report.total_bytes
+                ))
             }))
         }
         CliCommand::ArchiveDisable { data_dir, force } => {
@@ -1396,9 +1437,8 @@ fn run_cli() -> ExitCode {
             // race with or overwrite the upgraded auth file.
             // A replica keeps its auth file too; it opens as a standby, without writing data.
             let standby_mode = rustsql::storage::standby::is_standby_dir(&data_dir);
-            let catalog = match standby_mode
-                .map_err(rustsql::SqlError::from)
-                .and_then(|standby_mode| {
+            let catalog = match standby_mode.map_err(rustsql::SqlError::from).and_then(
+                |standby_mode| {
                     Catalog::open_with_config(
                         &data_dir,
                         rustsql::storage::PersistentStoreConfig {
@@ -1406,7 +1446,8 @@ fn run_cli() -> ExitCode {
                             ..Default::default()
                         },
                     )
-                }) {
+                },
+            ) {
                 Ok(cat) => cat,
                 Err(err) if err.message.contains("already locked") => {
                     eprintln!(
@@ -1734,6 +1775,7 @@ mod tests {
         let CliCommand::Archive {
             archive_dir,
             retain_from_lsn,
+            database_dir,
         } = parse_archive_args(&s(&["--wal-archive-dir=/a"]), false)
             .expect("archive-verify --wal-archive-dir")
         else {
@@ -1741,6 +1783,7 @@ mod tests {
         };
         assert_eq!(archive_dir, PathBuf::from("/a"));
         assert_eq!(retain_from_lsn, None);
+        assert_eq!(database_dir, None);
 
         let prune_zero_err = parse_archive_args(
             &s(&["--wal-archive-dir=/a", "--retain-from-lsn", "0"]),

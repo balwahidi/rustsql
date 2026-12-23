@@ -830,6 +830,15 @@ impl PersistentStore {
         }
 
         if let Some(ref arch_dir) = effective_archive_dir {
+            // Not on the first binding: until then a new archive is an empty directory.
+            if persisted.is_some() {
+                let (generation, ..) = store.wal.wal_generation_and_len();
+                wal::mark_wal_archive(
+                    arch_dir,
+                    store_tid_hex.as_deref().unwrap_or_default(),
+                    generation,
+                )?;
+            }
             let need_save = match &persisted {
                 None => true,
                 Some(p) => p.timeline_id.is_none() && store_tid_hex.is_some(),

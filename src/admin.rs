@@ -36,7 +36,8 @@ use crate::storage::pager::{
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, FileWalStore, PitrRecoveryReport, PitrTarget,
     RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore,
-    inspect_wal_bytes, prune_wal_archive, verify_wal_archive,
+    inspect_wal_bytes, list_archived_segments, mark_wal_archive, prune_wal_archive,
+    read_wal_archive_marker, verify_wal_archive,
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
@@ -4117,6 +4118,24 @@ pub fn backup_data_dir_with_wal_archive(
         })?;
         catalog.flush()?;
         checkpointed = Some(verify_and_digest(&mut catalog)?);
+        // A backup taken before anything was archived: say whose archive the empty one is.
+        let archive = match wal_archive_dir {
+            Some(dir) => Some(dir.to_path_buf()),
+            None => load_persisted_wal_archive_config(src)?.map(|config| config.archive_dir),
+        };
+        if let Some(archive) = archive
+            && list_archived_segments(&archive)?.is_empty()
+        {
+            let superblock = read_db_superblock(&src_db)?;
+            let timeline = format_timeline_id_hex(superblock.timeline_id);
+            if let Some(generation) = read_wal_file_generation(&src.join(WAL_FILE_NAME))? {
+                mark_wal_archive(
+                    &archive,
+                    timeline.as_deref().unwrap_or_default(),
+                    generation,
+                )?;
+            }
+        }
     } else {
         check_restore_marker(src, false)?;
         _source_lock = acquire_shared_dir_lock(src)?;
@@ -5723,7 +5742,7 @@ fn verify_segment_timeline_matches(
                 && (has_timeline_bearing_frames || seg_timeline_hex.is_some())
             {
                 return Err(SqlError::storage(format!(
-                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but base backup has '{expected_hex}'",
+                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but the database has '{expected_hex}'",
                     seg_timeline_hex.unwrap_or("<legacy-unbound>")
                 )));
             }
@@ -5740,8 +5759,91 @@ fn verify_segment_timeline_matches(
 }
 
 /// Verifies every archived WAL segment's SHA-256, frame CRCs, and generation/LSN continuity.
+/// A directory without segments is verified only if a database is bound to it as its archive.
 pub fn verify_wal_archive_dir(archive_dir: impl AsRef<Path>) -> Result<WalArchiveReport, SqlError> {
-    verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)
+    let mut report = verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)?;
+    if report.segments.is_empty() && read_wal_archive_marker(&report.archive_dir).is_none() {
+        report
+            .continuity_errors
+            .push("the directory holds no WAL segments and is no database's archive".to_owned());
+        report.verified = false;
+    }
+    Ok(report)
+}
+
+/// [`verify_wal_archive_dir`], and that the archive belongs to the database in `database_dir`, a
+/// data directory or a backup, and holds everything before the log that the database is writing.
+pub fn verify_wal_archive_for(
+    archive_dir: impl AsRef<Path>,
+    database_dir: impl AsRef<Path>,
+) -> Result<WalArchiveReport, SqlError> {
+    let database_dir = database_dir.as_ref();
+    let report = verify_wal_archive_dir(archive_dir)?;
+    if !report.verified {
+        return Ok(report);
+    }
+    let superblock = read_db_superblock(&database_dir.join(DB_FILE_NAME))?;
+    let timeline = format_timeline_id_hex(superblock.timeline_id);
+    for meta in &report.segments {
+        verify_segment_timeline_matches(
+            timeline.as_deref(),
+            meta.timeline_id.as_deref(),
+            meta.committed_txs > 0 || meta.ended_with_checkpoint,
+            &format!("archived segment '{}'", meta.file_name),
+        )?;
+    }
+    let mut bound_at = None;
+    if report.segments.is_empty()
+        && let Some((marker, generation)) = read_wal_archive_marker(&report.archive_dir)
+    {
+        if marker != timeline.as_deref().unwrap_or_default() {
+            return Err(SqlError::storage(format!(
+                "WAL archive timeline mismatch: the archive was bound to timeline_id '{marker}' but the database has '{}'",
+                timeline.as_deref().unwrap_or("<legacy-unbound>")
+            )));
+        }
+        bound_at = Some(generation);
+    }
+    let manifest_path = database_dir.join(BACKUP_MANIFEST_FILE);
+    let from_manifest = if manifest_path.exists() {
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read backup manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
+        parse_manifest_json(&raw)?.wal_generation
+    } else {
+        None
+    };
+    let generation = match from_manifest {
+        Some(generation) => Some(generation),
+        None => read_wal_file_generation(&database_dir.join(WAL_FILE_NAME))?,
+    };
+    check_archive_reaches(&report.segments, bound_at, generation)?;
+    Ok(report)
+}
+
+/// Every log generation before `generation` must have reached the archive, from the one that was
+/// current at `bound_at` on for an archive that has no segment.
+fn check_archive_reaches(
+    segments: &[ArchivedSegmentMeta],
+    bound_at: Option<u64>,
+    generation: Option<u64>,
+) -> Result<(), SqlError> {
+    let first_missing = segments
+        .last()
+        .map(|last| last.wal_generation.saturating_add(1))
+        .or(bound_at);
+    if let (Some(first_missing), Some(generation)) = (first_missing, generation)
+        && first_missing < generation
+    {
+        return Err(SqlError::storage(format!(
+            "WAL archive is short: the database is at generation {generation} and generations {first_missing} to {} are missing",
+            generation - 1
+        )));
+    }
+    Ok(())
 }
 
 /// Safely removes the oldest contiguous prefix of archived WAL segments strictly older than
@@ -6669,6 +6771,21 @@ pub fn restore_backup_pitr(
                 live_tail_expected =
                     Some((live_path.clone(), live_summary.wal_generation, live_sha256));
             }
+        }
+    }
+
+    // With nothing to replay, the archive must at least reach the backup. Otherwise it is a wrong
+    // or stale directory, and the restore would quietly give back the backup alone.
+    if selected_metas.is_empty() && live_tail_expected.is_none() {
+        if !archive_report.segments.is_empty() {
+            check_archive_reaches(&archive_report.segments, None, base_wal_gen)?;
+        } else if read_wal_archive_marker(arch).map(|(timeline, _)| timeline)
+            != Some(base_timeline_hex.clone().unwrap_or_default())
+        {
+            return Err(SqlError::storage(format!(
+                "WAL archive '{}' holds no WAL segments and is not the archive of this backup's database; to restore the backup alone, leave out the archive",
+                arch.display()
+            )));
         }
     }
 

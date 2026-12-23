@@ -119,6 +119,8 @@ rustsql doctor --data-dir ./mydb
    rustsql backup --data-dir ./mydb --output ./backups/mydb-20261217
    ```
    Without a WAL archive the source directory is only read. With one (`--wal-archive-dir`, or a bound `rustsql.archive.json`) the backup first checkpoints and archives the pending WAL.
+
+   To check an archive, name the database it must belong to: `rustsql archive-verify --wal-archive ./wal-archive --data-dir ./mydb` (or `--backup-dir ./backups`). Without that, only the segments' consistency among themselves is checked, and the output says `database: not checked`.
 3. Immediately verify the backup checksums and structural integrity:
    ```sh
    rustsql verify --backup-dir ./backups/mydb-20261217
