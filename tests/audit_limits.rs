@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use rustsql::protocol::{
     AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF,
-    CLIENT_LONG_PASSWORD, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
-    COM_QUERY, compute_caching_sha2_scramble, read_lenenc_int, read_packet, write_packet,
+    CLIENT_LOCAL_FILES, CLIENT_LONG_PASSWORD, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41,
+    CLIENT_SECURE_CONNECTION, COM_QUERY, compute_caching_sha2_scramble, read_lenenc_int,
+    read_packet, write_packet,
 };
 use rustsql::{
     CancelRegistry, LoopbackServer, QueryOutput, ServerConfig, Session, Value, import_logical_sql,
@@ -96,7 +97,8 @@ impl Client {
             | CLIENT_PROTOCOL_41
             | CLIENT_SECURE_CONNECTION
             | CLIENT_PLUGIN_AUTH
-            | CLIENT_DEPRECATE_EOF;
+            | CLIENT_DEPRECATE_EOF
+            | CLIENT_LOCAL_FILES;
         let token = compute_caching_sha2_scramble("secret", &nonce);
         let mut login = caps.to_le_bytes().to_vec();
         login.extend_from_slice(&(CLIENT_MAX_PACKET as u32).to_le_bytes());
@@ -145,6 +147,21 @@ impl Client {
 
     fn query(&mut self, sql: &str) -> Reply {
         self.command(COM_QUERY, sql.as_bytes());
+        self.reply(false)
+    }
+
+    /// `LOAD DATA LOCAL INFILE`: the server asks for the file, which goes as packets and an
+    /// empty one.
+    fn load_local(&mut self, sql: &str, data: &[u8]) -> Reply {
+        self.command(COM_QUERY, sql.as_bytes());
+        let request = self.packet();
+        assert_eq!(request[0], 0xFB, "{request:?}");
+        let mut seq = 2;
+        for part in data.chunks(1 << 20) {
+            seq = write_packet(&mut self.0, seq, part).unwrap();
+        }
+        write_packet(&mut self.0, seq, &[]).unwrap();
+        self.0.flush().unwrap();
         self.reply(false)
     }
 
@@ -833,4 +850,34 @@ fn text_and_blob_types_keep_their_names_across_a_restart() {
         assert_eq!(longest, lengths);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// LOAD DATA
+// ---------------------------------------------------------------------------
+
+#[test]
+fn load_data_takes_long_rows_and_large_files() {
+    let server = DiskServer::new("load", |c| c.with_local_infile(true));
+    let mut c = Client::connect(server.port());
+    assert_eq!(
+        c.query("CREATE TABLE d (id INT PRIMARY KEY, v LONGTEXT)"),
+        OK
+    );
+    let mut load = |rows: std::ops::Range<u32>, len: usize| {
+        let field = "v".repeat(len);
+        let data: String = rows.map(|id| format!("{id}\t{field}\n")).collect();
+        c.load_local(
+            "LOAD DATA LOCAL INFILE 'd.tsv' INTO TABLE d",
+            data.as_bytes(),
+        )
+    };
+    // One record of 5 MiB.
+    assert_eq!(load(0..1, 5 << 20), OK);
+    // A file of 72 MiB.
+    assert_eq!(load(1..21, 3_800_000), OK);
+    assert_eq!(
+        c.query("SELECT COUNT(*), MAX(id) FROM d"),
+        Ok(vec![vec!["21".to_owned(), "20".to_owned()]])
+    );
 }

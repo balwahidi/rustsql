@@ -13,21 +13,23 @@ use crate::admin::{
 use crate::ast::LoadDataStmt;
 use crate::error::{ErrorCategory, SqlError};
 
-/// Default maximum total payload size accepted by `LOAD DATA [LOCAL] INFILE` (64 MiB).
-pub const DEFAULT_MAX_LOAD_DATA_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum total payload size accepted by `LOAD DATA [LOCAL] INFILE` (1 GiB). MySQL has
+/// none, but here the file and its rows are held in memory and committed as one transaction.
+pub const DEFAULT_MAX_LOAD_DATA_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Maximum single record/line length accepted while parsing `LOAD DATA` input (4 MiB).
-pub const MAX_LOAD_DATA_RECORD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single record/line length accepted while parsing `LOAD DATA` input (64 MiB, the
+/// default `max_allowed_packet`).
+pub const MAX_LOAD_DATA_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of fields accepted in a single `LOAD DATA` record.
 pub const MAX_LOAD_DATA_FIELDS_PER_ROW: usize = 4_096;
 
 /// Maximum number of emitted data rows accepted in a single `LOAD DATA` statement.
-pub const MAX_LOAD_DATA_ROWS: usize = 1_000_000;
+pub const MAX_LOAD_DATA_ROWS: usize = 16_000_000;
 
 /// Maximum decoded in-memory byte budget (`row.len() * size_of::<Value>()` plus `Text`/`Bytes`
-/// payload lengths) accepted for a single `LOAD DATA` statement (256 MiB).
-pub const MAX_LOAD_DATA_DECODED_BYTES: usize = 256 * 1024 * 1024;
+/// payload lengths) accepted for a single `LOAD DATA` statement (1 GiB).
+pub const MAX_LOAD_DATA_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 
 /// One parsed field value from a `LOAD DATA` input record.
 #[derive(Debug, Clone, PartialEq, Eq)]
