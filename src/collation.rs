@@ -200,21 +200,32 @@ impl Collation {
     ///
     /// Note: MySQL `LIKE` compares character-by-character without `PAD SPACE` trailing space stripping.
     pub fn like_match(&self, text: &str, pattern: &str, escape: Option<char>) -> bool {
-        match self {
+        self.like_pattern(pattern, escape).matches(text)
+    }
+
+    /// Prepares a `LIKE` pattern that is matched against many strings.
+    pub fn like_pattern(&self, pattern: &str, escape: Option<char>) -> LikePattern {
+        let folds_ascii_case = !self.is_binary() && *self != Self::Utf8mb40900AsCs;
+        let tokens = match self {
             Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => {
-                like_match_chars(text.chars(), pattern.chars(), escape, |a, b| a == b)
+                LikeTokens::Exact(parse_like_pattern_chars(pattern, escape))
             }
             Self::Utf8mb40900AiCi | Self::Utf8mb4UnicodeCi | Self::Utf8mb4GeneralCi => {
                 let general = matches!(self, Self::Utf8mb4GeneralCi);
-                let t_chars = like_chars_ci_ai(text, general);
-                let p_chars = parse_like_pattern_chars_ci_ai(pattern, escape, general);
-                like_match_pat_chars(&t_chars, &p_chars)
+                LikeTokens::Folded {
+                    general,
+                    tokens: parse_like_pattern_chars_ci_ai(pattern, escape, general),
+                }
             }
             Self::Utf8mb40900AsCs => {
-                let t_units = like_units_as_cs(text);
-                let p_units = parse_like_pattern_units_as_cs(pattern, escape);
-                like_match_units(&t_units, &p_units)
+                LikeTokens::Units(parse_like_pattern_units_as_cs(pattern, escape))
             }
+        };
+        LikePattern {
+            ascii: pattern
+                .is_ascii()
+                .then(|| AsciiLike::new(pattern, escape, folds_ascii_case)),
+            tokens,
         }
     }
 
@@ -1028,56 +1039,119 @@ fn push_accents_l2(l2: &mut Vec<u8>, accents: &[u16]) {
 // LIKE matching helpers
 // ============================================================================
 
-fn like_match_chars<I, J, F>(text: I, pattern: J, escape: Option<char>, mut eq: F) -> bool
-where
-    I: Iterator<Item = char>,
-    J: Iterator<Item = char>,
-    F: FnMut(char, char) -> bool,
-{
-    let t: Vec<char> = text.collect();
-    let esc = escape;
-    let p_raw: Vec<char> = pattern.collect();
-    let mut p_items: Vec<(bool, char)> = Vec::with_capacity(p_raw.len());
-    // Encodes pattern tokens as: (true, '%') = wildcard %, (true, '_') = wildcard _, (false, ch) = literal.
-    let mut idx = 0usize;
-    while idx < p_raw.len() {
-        let ch = p_raw[idx];
-        if Some(ch) == esc && idx + 1 < p_raw.len() {
-            p_items.push((false, p_raw[idx + 1]));
-            idx += 2;
-        } else if ch == '%' || ch == '_' {
-            p_items.push((true, ch));
-            idx += 1;
-        } else {
-            p_items.push((false, ch));
-            idx += 1;
+/// A parsed `LIKE` pattern, see [`Collation::like_pattern`].
+#[derive(Debug, Clone)]
+pub struct LikePattern {
+    /// Matches ASCII strings byte by byte. `None` if the pattern has other characters.
+    ascii: Option<AsciiLike>,
+    tokens: LikeTokens,
+}
+
+#[derive(Debug, Clone)]
+enum LikeTokens {
+    Exact(Vec<LikePatChar>),
+    Folded {
+        general: bool,
+        tokens: Vec<LikePatChar>,
+    },
+    Units(Vec<LikePatUnit>),
+}
+
+impl LikePattern {
+    pub fn matches(&self, text: &str) -> bool {
+        if let Some(ascii) = &self.ascii
+            && text.is_ascii()
+        {
+            return ascii.matches(text.as_bytes());
+        }
+        match &self.tokens {
+            LikeTokens::Exact(tokens) => {
+                like_match_pat_chars(&text.chars().collect::<Vec<_>>(), tokens)
+            }
+            LikeTokens::Folded { general, tokens } => {
+                like_match_pat_chars(&like_chars_ci_ai(text, *general), tokens)
+            }
+            LikeTokens::Units(tokens) => like_match_units(&like_units_as_cs(text), tokens),
         }
     }
+}
 
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
+/// An ASCII `LIKE` pattern cut at its `%` wildcards. In a part, `None` stands for `_`.
+#[derive(Debug, Clone)]
+struct AsciiLike {
+    parts: Vec<Vec<Option<u8>>>,
+    ignore_case: bool,
+}
 
-    while ti < t.len() {
-        if pi < p_items.len() && p_items[pi] == (true, '%') {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < p_items.len() && (p_items[pi] == (true, '_') || eq(t[ti], p_items[pi].1)) {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
+impl AsciiLike {
+    fn new(pattern: &str, escape: Option<char>, ignore_case: bool) -> Self {
+        let mut parts = vec![Vec::new()];
+        for token in parse_like_pattern_chars(pattern, escape) {
+            let part = parts.last_mut().expect("never empty");
+            match token {
+                LikePatChar::Percent => parts.push(Vec::new()),
+                LikePatChar::Underscore => part.push(None),
+                LikePatChar::Literal(ch) => {
+                    let byte = ch as u8;
+                    part.push(Some(if ignore_case {
+                        byte.to_ascii_lowercase()
+                    } else {
+                        byte
+                    }));
+                }
+            }
+        }
+        Self { parts, ignore_case }
+    }
+
+    #[inline]
+    fn part_matches(&self, text: &[u8], part: &[Option<u8>]) -> bool {
+        text.iter().zip(part).all(|(&t, p)| match p {
+            None => true,
+            Some(p) if self.ignore_case => t.to_ascii_lowercase() == *p,
+            Some(p) => t == *p,
+        })
+    }
+
+    fn matches(&self, text: &[u8]) -> bool {
+        let (first, rest) = self.parts.split_first().expect("never empty");
+        let Some((last, middle)) = rest.split_last() else {
+            return text.len() == first.len() && self.part_matches(text, first);
+        };
+        if text.len() < first.len() + last.len() || !self.part_matches(text, first) {
             return false;
         }
+        let end = text.len() - last.len();
+        let mut pos = first.len();
+        for part in middle {
+            // The leftmost match leaves the most text for the parts that follow.
+            let Some(found) = (pos..=end)
+                .take_while(|p| p + part.len() <= end)
+                .find(|&p| self.part_matches(&text[p..], part))
+            else {
+                return false;
+            };
+            pos = found + part.len();
+        }
+        self.part_matches(&text[end..], last)
     }
-    while pi < p_items.len() && p_items[pi] == (true, '%') {
-        pi += 1;
+}
+
+fn parse_like_pattern_chars(pattern: &str, escape: Option<char>) -> Vec<LikePatChar> {
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(if Some(ch) == escape && chars.peek().is_some() {
+            LikePatChar::Literal(chars.next().expect("peeked"))
+        } else if ch == '%' {
+            LikePatChar::Percent
+        } else if ch == '_' {
+            LikePatChar::Underscore
+        } else {
+            LikePatChar::Literal(ch)
+        });
     }
-    pi == p_items.len()
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1274,6 +1348,41 @@ fn like_match_units(text: &[Vec<u8>], pattern: &[LikePatUnit]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_like_matches_like_the_general_matcher() {
+        let texts = [
+            "", "a", "A", "ab", "aB", "abc", "aabab", "a%b", "a_b", "x\\y", "ba", "abab ab", "  ",
+        ];
+        let patterns = [
+            "", "%", "_", "%%", "a", "A%", "%b", "%aB%", "a%b", "_b%", "%a_a%", "a\\%b", "a\\_b",
+            "%ab%ab%", "ab%b", "%\\", "x\\\\y", "|%", "a|%b", "%_%_%", "ab ab", " %",
+        ];
+        for coll in [
+            Collation::Utf8mb4Bin,
+            Collation::Utf8mb40900AiCi,
+            Collation::Utf8mb4GeneralCi,
+            Collation::Utf8mb4UnicodeCi,
+            Collation::Utf8mb40900AsCs,
+        ] {
+            for escape in [Some('\\'), Some('|'), None] {
+                for pattern in patterns {
+                    let fast = coll.like_pattern(pattern, escape);
+                    let general = LikePattern {
+                        ascii: None,
+                        ..fast.clone()
+                    };
+                    for text in texts {
+                        assert_eq!(
+                            fast.matches(text),
+                            general.matches(text),
+                            "{coll:?} {text:?} LIKE {pattern:?} ESCAPE {escape:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn cmp_str_matches_sort_key_across_all_collations() {
