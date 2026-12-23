@@ -14,6 +14,7 @@ use std::cell::OnceCell;
 
 use self::membership::{Candidate, Membership};
 use super::sort::FirstRows;
+use super::text_rows::TextOutput;
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
@@ -486,6 +487,43 @@ impl Scan<'_> {
         }
         let passed = rows.len() as u64;
         Ok(scanned.then_some(FilteredRows { rows, read, passed }))
+    }
+
+    /// Writes the rows that pass the filter as text. Returns `None` if the normal path has to read
+    /// them.
+    fn write_text<'e>(
+        &self,
+        store: &mut QueryStore<'_>,
+        compiler: &Compiler<'_>,
+        filter: &RowFilter<'_>,
+        text: TextOutput<'_>,
+    ) -> Result<Option<Scanned<'e>>, SqlError> {
+        if self.covering_index().is_none() && !self.in_key_order(store) {
+            return Ok(None);
+        }
+        let env = &compiler.env;
+        for &column in text.columns() {
+            compiler.column(column);
+        }
+        let mut read = 0;
+        let mut kept = 0;
+        let written = text.write(|batch| {
+            self.run(store, env.ctx, compiler.width(), &mut |row| {
+                read += 1;
+                if filter.matches(&row, env)? {
+                    kept += 1;
+                    text.add(&row, batch)?;
+                }
+                Ok(true)
+            })
+        })?;
+        Ok(written.then_some(Scanned {
+            rows: ScannedRows::Text,
+            unchecked: Vec::new(),
+            read,
+            kept,
+            only_first: false,
+        }))
     }
 
     /// The keys that a set lookup of the filter leaves over, if reading those is less work than
@@ -2066,6 +2104,8 @@ impl<'p, 'e> Groups<'p, 'e> {
 pub(super) enum ScannedRows {
     Rows(Vec<Vec<Value>>),
     Groups(GroupedRows),
+    /// The rows were written as text.
+    Text,
 }
 
 pub(super) struct Scanned<'e> {
@@ -2137,6 +2177,7 @@ pub(super) fn scan_base_table<'e>(
     terms: &[&'e Expr<'e>],
     limit: Option<usize>,
     first: Option<First<'_>>,
+    text: Option<TextOutput<'_>>,
     env: Env<'_>,
 ) -> Result<Option<Scanned<'e>>, SqlError> {
     let is_table_scan = matches!(
@@ -2249,6 +2290,11 @@ pub(super) fn scan_base_table<'e>(
                 only_first: false,
             }));
         }
+    }
+    if let Some(text) = text.filter(|_| unchecked.is_empty())
+        && let Some(scanned) = scan.write_text(sq.store, &compiler, &filter, text)?
+    {
+        return Ok(Some(scanned));
     }
     let first = first.filter(|_| unchecked.is_empty());
     if first.is_none() && filter.0.len() == usize::from(pushed_filter.is_some()) {

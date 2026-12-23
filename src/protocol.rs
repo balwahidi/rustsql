@@ -23,10 +23,7 @@ use crate::observability::{
 };
 use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
-use crate::types::{
-    ColumnMeta, ColumnType, QueryOutput, Value, bit_to_be_bytes, format_date, format_datetime,
-    format_time_fsp,
-};
+use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value};
 
 /// Block O: records one finished statement into the server registry + session counters.
 /// Shared by `COM_QUERY` and `COM_STMT_EXECUTE` instrumentation.
@@ -1215,91 +1212,8 @@ pub fn encode_column_definition_with_charset(
     buf
 }
 
-fn write_lenenc_i64(buf: &mut Vec<u8>, value: i64) {
-    let mut digits = [0u8; 24];
-    let mut idx = digits.len();
-    let neg = value < 0;
-    let mut mag = value.unsigned_abs();
-    if mag == 0 {
-        idx -= 1;
-        digits[idx] = b'0';
-    } else {
-        while mag > 0 {
-            idx -= 1;
-            digits[idx] = b'0' + (mag % 10) as u8;
-            mag /= 10;
-        }
-    }
-    if neg {
-        idx -= 1;
-        digits[idx] = b'-';
-    }
-    write_lenenc_str(buf, &digits[idx..]);
-}
-
-fn write_lenenc_display(buf: &mut Vec<u8>, val: &Value) {
-    const STACK_CAP: usize = 64;
-    let mut stack = [0u8; STACK_CAP];
-    let mut rem = &mut stack[..];
-    if write!(rem, "{val}").is_ok() {
-        let len = STACK_CAP - rem.len();
-        write_lenenc_str(buf, &stack[..len]);
-    } else {
-        write_lenenc_str(buf, val.to_string().as_bytes());
-    }
-}
-
 fn encode_text_row_into(buf: &mut Vec<u8>, columns: &[ColumnMeta], row: &[Value]) {
-    for (idx, val) in row.iter().enumerate() {
-        let col = columns.get(idx);
-        match val {
-            Value::Null => buf.push(0xFB),
-            Value::TinyInt(v) => write_lenenc_i64(buf, i64::from(*v)),
-            Value::SmallInt(v) => write_lenenc_i64(buf, i64::from(*v)),
-            Value::Int(v) => write_lenenc_i64(buf, i64::from(*v)),
-            Value::BigInt(v) => write_lenenc_i64(buf, *v),
-            Value::UInt(v) => {
-                if let Some(c) = col
-                    && c.zerofill
-                    && let Some(w) = c.display_width
-                {
-                    let s = format!("{v:0width$}", width = w as usize);
-                    write_lenenc_str(buf, s.as_bytes());
-                } else {
-                    write_lenenc_display(buf, val);
-                }
-            }
-            Value::Float32(_) | Value::Float(_) | Value::Decimal(_) => {
-                write_lenenc_display(buf, val)
-            }
-            Value::Date(days) => {
-                let s = format_date(*days);
-                write_lenenc_str(buf, s.as_bytes());
-            }
-            Value::DateTime(us) => {
-                let s = format_datetime(*us);
-                write_lenenc_str(buf, s.as_bytes());
-            }
-            Value::Time(us) => {
-                let fsp = col.map_or(0, |c| c.decimals.min(6));
-                let s = format_time_fsp(*us, fsp);
-                write_lenenc_str(buf, s.as_bytes());
-            }
-            Value::Year(y) => {
-                let s = format!("{y:04}");
-                write_lenenc_str(buf, s.as_bytes());
-            }
-            Value::Bit { value, width } => {
-                let bytes = bit_to_be_bytes(*value, *width);
-                write_lenenc_str(buf, &bytes);
-            }
-            Value::Enum { label, .. } => write_lenenc_str(buf, label.as_bytes()),
-            Value::Set { label, .. } => write_lenenc_str(buf, label.as_bytes()),
-            Value::Text(s) => write_lenenc_str(buf, s.as_bytes()),
-            Value::Json(s) => write_lenenc_str(buf, s.as_bytes()),
-            Value::Bytes(b) => write_lenenc_str(buf, b),
-        }
-    }
+    crate::exec::append_text_row(buf, columns, row);
 }
 
 fn session_status_flags(session: &Session) -> u16 {

@@ -33,13 +33,14 @@ use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, KeyRange,
-    QueryScope, QueryStore, SnapshotReadCtx, VirtualSchemas, check_constraint_references_column,
-    classify_param_shapes, client_rows, coerce_for_column, eval_check_constraints,
-    eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
-    eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
-    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
-    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
-    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    QueryScope, QueryStore, SnapshotReadCtx, TextRows, VirtualSchemas,
+    check_constraint_references_column, classify_param_shapes, client_rows, coerce_for_column,
+    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
+    eval_scalar_expr_with_store, eval_single_table_expr, eval_single_table_expr_with_alias,
+    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
+    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
+    execute_explain_with_options, execute_query_body, execute_select,
+    execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns,
     materialize_ctes_for_select, plan_dml_row_ranges, project_locked_rows, retain_matching_rows,
     rewrite_check_constraint_column, rewrite_check_constraint_table,
@@ -1639,6 +1640,8 @@ pub struct Session {
     cancel_registry: Option<CancelRegistry>,
     schema_cache: SessionSchemaCache,
     active_string_wire_params: Vec<bool>,
+    /// Lets the next `SELECT` leave its rows as text.
+    text_rows: Option<TextRows>,
     // Block B6: session-scoped `@var` user variables (lowercase keys).
     user_vars: RefCell<HashMap<String, Value>>,
     /// Temporarily holds the live session database when executing a prepared statement whose
@@ -1760,6 +1763,7 @@ impl Session {
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
+            text_rows: None,
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
             locked_tables: Vec::new(),
@@ -1802,6 +1806,7 @@ impl Session {
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
+            text_rows: None,
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
             locked_tables: Vec::new(),
@@ -1869,6 +1874,7 @@ impl Session {
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
+            text_rows: None,
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
             locked_tables: Vec::new(),
@@ -2135,6 +2141,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
             spill_arena: None,
+            text_rows: None,
         }
     }
 
@@ -2521,8 +2528,23 @@ impl Session {
                 return Err(err);
             }
         };
+        self.text_rows =
+            matches!(&stmt, Statement::Select(s) if s.lock.is_none()).then(TextRows::default);
+        let result = self.execute_wire_statement(&stmt);
+        let text = self.text_rows.take().and_then(TextRows::into_batch);
+        match (result, text) {
+            (Ok(WireQueryOutput::Rows { columns, .. }), Some(batch)) => {
+                Ok(WireQueryOutput::WireTextRows { columns, batch })
+            }
+            (result, _) => result,
+        }
+    }
 
-        if let Statement::Select(s) = &stmt
+    fn execute_wire_statement(
+        &mut self,
+        stmt: &Statement<'_>,
+    ) -> Result<WireQueryOutput, SqlError> {
+        if let Statement::Select(s) = stmt
             && self.autocommit
             && self.active_tx.is_none()
             && !self.config.force_full_scan
@@ -2534,7 +2556,7 @@ impl Session {
             let ctx = self.make_eval_ctx();
             if let Err(err) = ctx
                 .check_cancelled()
-                .and_then(|()| self.check_stmt_privileges(&stmt))
+                .and_then(|()| self.check_stmt_privileges(stmt))
             {
                 self.record_error_warning(&err);
                 return Err(err);
@@ -2588,7 +2610,7 @@ impl Session {
             }
         }
 
-        self.execute_statement(&stmt, &[]).map(|out| match out {
+        self.execute_statement(stmt, &[]).map(|out| match out {
             QueryOutput::Rows { columns, rows } => WireQueryOutput::Rows { columns, rows },
             QueryOutput::Exec {
                 matched_rows,
@@ -4902,6 +4924,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
@@ -5076,6 +5099,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let needs = self.expr_virtual_schema_needs(w);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -5221,6 +5245,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let needs = self.expr_virtual_schema_needs(w);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -6280,6 +6305,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         if !expr_has_subquery(expr) {
             return eval_scalar_expr_with_store(expr, None, ctx, params, context);
@@ -7097,6 +7123,7 @@ impl Session {
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: Collation::Utf8mb4Bin,
                 spill_arena: None,
+                text_rows: None,
             };
             eval_scalar_expr_with_store(conn_id_expr, None, ctx, params, "field list")?
         } else {
@@ -8157,6 +8184,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let needs = self.view_def_virtual_schema_needs(view_db, view);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -8913,6 +8941,7 @@ impl Session {
 
         // Block Q2: lazy per-query disk-spill arena (zero filesystem syscalls unless spilling).
         let spill_arena = SpillArena::new(self.config.max_spill_bytes);
+        let text_rows = self.text_rows.take();
         // Stage 7: carry cancel_flag & deadline into EvalCtx.
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
@@ -8930,6 +8959,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: Some(&spill_arena),
+            text_rows: text_rows.as_ref(),
         };
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
@@ -9091,6 +9121,7 @@ impl Session {
         };
         self.record_spill_arena(&spill_arena);
         drop(spill_arena);
+        self.text_rows = text_rows;
         result
     }
 
@@ -9121,6 +9152,7 @@ impl Session {
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
                 spill_arena: None,
+                text_rows: None,
             };
             validate_create_table_local(stmt, db_coll, ctx)?
         };
@@ -9844,6 +9876,7 @@ impl Session {
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: cat.database_collation(&target.db),
                 spill_arena: None,
+                text_rows: None,
             };
             let (cols, frozen_sql) = with_catalog_query_store(
                 cat,
@@ -10413,6 +10446,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
 
         let session_db = self.config.database.clone();
@@ -11872,6 +11906,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
@@ -11988,6 +12023,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -12122,6 +12158,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -12472,6 +12509,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
 
         let mut target_cols = Vec::with_capacity(stmt.assignments.len());
@@ -12689,6 +12727,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
@@ -12811,6 +12850,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let CatalogBackend::Owned(cat) = &mut self.catalog else {
             unreachable!();
@@ -12866,6 +12906,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            text_rows: None,
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
             ActiveTxState::Persistent { overlay } => {
@@ -16734,6 +16775,7 @@ fn bind_view_filter_correlations(
         live_database: None,
         database_collation: base_schema.default_collation,
         spill_arena: None,
+        text_rows: None,
     };
     validate_single_table_where_collecting_outer_spans(expr, &schema, from_alias, &store, ctx, &[])
         .ok()

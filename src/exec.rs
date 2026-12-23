@@ -2,7 +2,10 @@ mod correlated;
 mod ordered;
 mod scan;
 mod sort;
+mod text_rows;
 
+pub use self::text_rows::TextRows;
+pub(crate) use self::text_rows::append_row as append_text_row;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -98,6 +101,8 @@ pub struct EvalCtx<'a> {
     pub database_collation: Collation,
     /// Block Q2: optional per-query bounded disk-spill arena (`None` disables spilling).
     pub spill_arena: Option<&'a SpillArena>,
+    /// Where the outermost `SELECT` may leave its rows as text.
+    pub text_rows: Option<&'a TextRows>,
 }
 
 #[inline]
@@ -24062,6 +24067,22 @@ pub fn try_execute_select_wire_text(
             virtual_schemas: VirtualSchemas::default(),
         };
         let scope = build_query_scope_readonly(&qs, None, stmt, None, ctx, params, 0)?;
+        // Without a condition on the first column of an index there is no range to read.
+        let mut has_range = false;
+        for index in &scope.tables[0].schema.indexes {
+            let first = index.columns[0];
+            has_range = has_range
+                || where_fully_covered_by_single_col(
+                    stmt.where_clause.as_ref(),
+                    &scope,
+                    first,
+                    ctx,
+                    params,
+                )?;
+        }
+        if !has_range {
+            return Ok(None);
+        }
         let expanded =
             expand_select_projection(stmt, Some(&scope), Some(&qs), None, None, ctx, params, 0)?;
         let plan = build_plan(scope, stmt, &expanded, &qs, None, None, ctx, params, 0)?;
@@ -25335,6 +25356,15 @@ fn execute_select_inner(
         return Err(SqlError::select_nesting(None));
     }
 
+    // Only the rows of the statement itself are sent. No query inside of it sees this.
+    let text_rows = ctx
+        .text_rows
+        .filter(|_| depth == 0 && outer_ctx.is_none() && ctes.is_none() && telemetry.is_none());
+    let ctx = EvalCtx {
+        text_rows: None,
+        ..ctx
+    };
+
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let collect_timing = telemetry.is_some();
     let t_query_start = collect_timing.then(Instant::now);
@@ -26155,6 +26185,24 @@ fn execute_select_inner(
         _ => None,
     };
     let mut only_first_rows = false;
+    let text_columns: Option<Vec<usize>> = expanded
+        .iter()
+        .map(|item| match item.kind {
+            ExpandedSelectKind::ColumnGlobal(column) => Some(column),
+            _ => None,
+        })
+        .collect();
+    let text_output = match (text_rows, &text_columns) {
+        (Some(rows), Some(selected))
+            if !plan.has_group_or_agg
+                && !plan.has_window
+                && !stmt.distinct
+                && stmt.having.is_none() =>
+        {
+            Some(text_rows::TextOutput::new(rows, selected, &columns))
+        }
+        _ => None,
+    };
 
     let mut post_join_applied = false;
     let mut streaming_join_ordered = false;
@@ -26253,6 +26301,12 @@ fn execute_select_inner(
                 &base_only_terms,
                 exists_stop_limit.filter(|_| stmt.joins.is_empty()),
                 first_rows,
+                text_output.filter(|_| {
+                    stmt.joins.is_empty()
+                        && resolved_limit.is_none()
+                        && (stmt.order_by.is_empty()
+                            || base_order_mode == BaseScanOrderMode::ExactOrder)
+                }),
                 row_env,
             )?
         } else {
@@ -26274,6 +26328,14 @@ fn execute_select_inner(
                 scan::ScannedRows::Groups(groups) => {
                     folded = Some(groups);
                     Vec::new()
+                }
+                scan::ScannedRows::Text => {
+                    return Ok(QueryRows {
+                        columns,
+                        untyped_nulls,
+                        derived_collations,
+                        rows: Vec::new(),
+                    });
                 }
             };
         } else {
@@ -27879,6 +27941,16 @@ fn execute_select_inner(
         && (already_ordered || stmt.order_by.is_empty())
         && let Some(proj_cols) = distinct_column_projection(&expanded)
     {
+        if let Some(output) = text_output {
+            let (offset, count) = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
+            output.write_all(combined_rows.iter().skip(offset).take(count), ctx)?;
+            return Ok(QueryRows {
+                columns,
+                untyped_nulls,
+                derived_collations,
+                rows: Vec::new(),
+            });
+        }
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
         for (row_idx, mut row) in combined_rows.into_iter().enumerate() {
             if (row_idx & 0xFF) == 0 {
@@ -28327,6 +28399,15 @@ fn execute_select_inner(
         } else {
             (0, combined_rows.len())
         };
+        if let Some(output) = text_output {
+            output.write_all(combined_rows[start..end].iter(), ctx)?;
+            return Ok(QueryRows {
+                columns,
+                untyped_nulls,
+                derived_collations,
+                rows: Vec::new(),
+            });
+        }
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(end - start);
         for (row_idx, row) in combined_rows[start..end].iter_mut().enumerate() {
             if (row_idx & 0xFF) == 0 {

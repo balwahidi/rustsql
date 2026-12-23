@@ -1808,6 +1808,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             live_database: None,
             database_collation: catalog.database_collation(&sim_db),
             spill_arena: None,
+            text_rows: None,
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
