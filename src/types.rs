@@ -30,6 +30,12 @@ pub const MYSQL_TYPE_STRING: u8 = 254;
 pub const MAX_DECIMAL_PRECISION: u8 = 38;
 /// Maximum supported `DECIMAL(p, s)` scale (`0..=18`).
 pub const MAX_DECIMAL_SCALE: u8 = 18;
+/// Most fraction digits an expression result shows (MySQL's `DECIMAL_MAX_SCALE`).
+pub const MAX_DECIMAL_RESULT_SCALE: u8 = 30;
+/// Most fraction digits a value carries internally (four 9-digit words, as MySQL counts them).
+pub const MAX_DECIMAL_VALUE_SCALE: u8 = 36;
+/// MySQL's `div_precision_increment` default: the extra fraction digits of a quotient.
+const DIV_PRECISION_INCREMENT: u8 = 4;
 
 const POW10_I128: [i128; 39] = {
     let mut arr = [1i128; 39];
@@ -51,10 +57,15 @@ pub const fn pow10_i128(exp: u8) -> i128 {
 ///
 /// Storing `i128` as little-endian `[u8; 16]` keeps alignment at 1 byte so
 /// `std::mem::size_of::<Value>()` stays `24` bytes on 64-bit platforms.
+///
+/// Like MySQL, a quotient keeps more fraction digits than it shows: `scale` counts every digit,
+/// and the last `hidden` of them are used in further arithmetic, comparisons and column writes
+/// but are rounded away when the value is shown.
 #[derive(Clone, Copy)]
 pub struct DecimalVal {
     bytes: [u8; 16],
     scale: u8,
+    hidden: u8,
 }
 
 impl DecimalVal {
@@ -63,6 +74,65 @@ impl DecimalVal {
         Self {
             bytes: unscaled.to_le_bytes(),
             scale,
+            hidden: 0,
+        }
+    }
+
+    /// `unscaled / 10^scale`, showing `shown` fraction digits (at most `scale`).
+    #[inline]
+    pub const fn with_shown(unscaled: i128, scale: u8, shown: u8) -> Self {
+        Self {
+            bytes: unscaled.to_le_bytes(),
+            scale,
+            hidden: scale.saturating_sub(shown),
+        }
+    }
+
+    /// Fraction digits shown when the value is printed or materialized.
+    #[inline]
+    pub const fn shown_scale(self) -> u8 {
+        self.scale - self.hidden
+    }
+
+    #[inline]
+    pub const fn has_hidden(self) -> bool {
+        self.hidden != 0
+    }
+
+    /// The value rounded to the digits it shows.
+    #[inline]
+    pub fn rounded(self) -> Self {
+        if self.hidden == 0 {
+            return self;
+        }
+        Self::new(
+            div_round_half_away(self.unscaled(), pow10_i128(self.hidden)),
+            self.shown_scale(),
+        )
+    }
+
+    /// The same number showing every digit it carries (MySQL does this when a value is
+    /// stored in a string column or a user variable).
+    #[inline]
+    pub const fn unhidden(self) -> Self {
+        Self::new(self.unscaled(), self.scale)
+    }
+
+    /// The result of an operation. As in MySQL, a computed zero keeps no hidden digits.
+    fn computed(unscaled: i128, scale: u8, shown: u8) -> Self {
+        if unscaled == 0 {
+            Self::new(0, shown)
+        } else {
+            Self::with_shown(unscaled, scale, shown)
+        }
+    }
+
+    /// `unscaled` at `scale` digits: exact when widening, truncated toward zero when narrowing.
+    fn unscaled_at(self, scale: u8) -> Option<i128> {
+        if scale >= self.scale {
+            self.unscaled().checked_mul(pow10_i128(scale - self.scale))
+        } else {
+            Some(self.unscaled() / pow10_i128(self.scale - scale))
         }
     }
 
@@ -90,17 +160,19 @@ impl DecimalVal {
     pub fn checked_neg(self) -> Option<Self> {
         self.unscaled()
             .checked_neg()
-            .map(|n| Self::new(n, self.scale))
+            .map(|n| Self::with_shown(n, self.scale, self.shown_scale()))
     }
 
     #[inline]
     pub fn abs(self) -> Option<Self> {
         self.unscaled()
             .checked_abs()
-            .map(|n| Self::new(n, self.scale))
+            .map(|n| Self::with_shown(n, self.scale, self.shown_scale()))
     }
 
-    /// Parses an ASCII decimal string (e.g. `"12.34"`, `"-0.05"`, `".5"`, `"+100"`).
+    /// Parses an ASCII decimal string (e.g. `"12.34"`, `"-0.05"`, `".5"`, `"+100"`, `"2.5e-3"`).
+    ///
+    /// Digits past [`MAX_DECIMAL_VALUE_SCALE`], or past what `i128` can hold, are rounded off.
     pub fn parse_str(raw: &str) -> Result<Self, &'static str> {
         let s = raw.trim();
         if s.is_empty() {
@@ -126,13 +198,12 @@ impl DecimalVal {
         let mut acc: u128 = 0;
         let mut seen_digit = false;
         let mut seen_dot = false;
-        let mut scale: u8 = 0;
-        let mut extra_round_up = false;
-        let mut extra_first = true;
+        let mut scale: i32 = 0;
+        // First digit that did not fit, and whether any such digit exists.
+        let mut dropped: Option<u128> = None;
 
         while pos < bytes.len() {
             let b = bytes[pos];
-            pos += 1;
             if b == b'.' {
                 if seen_dot {
                     return Err("multiple decimal points");
@@ -141,42 +212,79 @@ impl DecimalVal {
             } else if b.is_ascii_digit() {
                 seen_digit = true;
                 let d = u128::from(b - b'0');
-                if seen_dot && scale >= MAX_DECIMAL_SCALE {
-                    if extra_first {
-                        extra_round_up = d >= 5;
-                        extra_first = false;
+                let next = if dropped.is_some() || scale >= i32::from(MAX_DECIMAL_VALUE_SCALE) {
+                    None
+                } else {
+                    acc.checked_mul(10)
+                        .and_then(|v| v.checked_add(d))
+                        .filter(|v| *v <= i128::MAX as u128 + u128::from(neg))
+                };
+                match next {
+                    Some(v) => {
+                        acc = v;
+                        scale += i32::from(seen_dot);
                     }
-                    continue;
+                    // An integer digit that does not fit is an overflow; a fraction digit
+                    // only loses precision.
+                    None if !seen_dot => return Err("decimal literal overflow"),
+                    None => {
+                        dropped.get_or_insert(d);
+                    }
                 }
-                acc = acc
-                    .checked_mul(10)
-                    .and_then(|v| v.checked_add(d))
-                    .ok_or("decimal literal overflow")?;
-                if seen_dot {
-                    scale += 1;
-                }
+            } else if (b == b'e' || b == b'E') && seen_digit {
+                break;
             } else {
                 return Err("invalid character in decimal");
             }
+            pos += 1;
         }
         if !seen_digit {
             return Err("missing digits in decimal");
         }
-        if extra_round_up {
+        if dropped.is_some_and(|d| d >= 5) {
             acc = acc.checked_add(1).ok_or("decimal literal overflow")?;
         }
 
-        let unscaled = if neg {
-            if acc == (i128::MAX as u128) + 1 {
-                i128::MIN
-            } else {
-                let v = i128::try_from(acc).map_err(|_| "decimal literal out of range")?;
-                -v
+        if pos < bytes.len() {
+            // Exponent: shift the decimal point.
+            let exp = &s[pos + 1..];
+            let digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return Err("invalid character in decimal");
             }
-        } else {
-            i128::try_from(acc).map_err(|_| "decimal literal out of range")?
-        };
-        Ok(Self::new(unscaled, scale))
+            let exp: i32 = exp.parse().unwrap_or(if exp.starts_with('-') {
+                -10_000
+            } else {
+                10_000
+            });
+            scale = scale.saturating_sub(exp.clamp(-10_000, 10_000));
+            if acc == 0 {
+                scale = scale.clamp(0, i32::from(MAX_DECIMAL_VALUE_SCALE));
+            }
+            if scale < 0 {
+                let shift = scale.unsigned_abs();
+                if shift > u32::from(MAX_DECIMAL_PRECISION) {
+                    return Err("decimal literal overflow");
+                }
+                acc = acc
+                    .checked_mul(pow10_u128(shift as u8))
+                    .ok_or("decimal literal overflow")?;
+                scale = 0;
+            }
+            let excess = scale - i32::from(MAX_DECIMAL_VALUE_SCALE);
+            if excess > 0 {
+                acc = if excess > i32::from(MAX_DECIMAL_PRECISION) {
+                    0
+                } else {
+                    let div = pow10_u128(excess as u8);
+                    acc / div + u128::from(acc % div >= div / 2)
+                };
+                scale = i32::from(MAX_DECIMAL_VALUE_SCALE);
+            }
+        }
+
+        let unscaled = signed_from_mag(acc, neg).ok_or("decimal literal out of range")?;
+        Ok(Self::new(unscaled, scale as u8))
     }
 
     /// Rescales this decimal to `(precision, target_scale)` with MySQL half-away-from-zero
@@ -214,9 +322,10 @@ impl DecimalVal {
     /// Rounds this decimal to `target_scale` fractional digits (MySQL `ROUND(x, d)` semantics).
     pub fn round_to(self, d: i32) -> Result<Self, &'static str> {
         if d >= 0 {
-            let ts = (d as u32).min(u32::from(MAX_DECIMAL_SCALE)) as u8;
+            // `ROUND` never shows more digits than its argument does.
+            let ts = (d as u32).min(u32::from(self.shown_scale())) as u8;
             if ts >= self.scale {
-                Ok(self)
+                Ok(self.unhidden())
             } else {
                 let diff = self.scale - ts;
                 let rounded = div_round_half_away(self.unscaled(), pow10_i128(diff));
@@ -266,87 +375,96 @@ impl DecimalVal {
     }
 
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
-        let s = self.scale.max(rhs.scale);
-        let a = self.unscaled().checked_mul(pow10_i128(s - self.scale))?;
-        let b = rhs.unscaled().checked_mul(pow10_i128(s - rhs.scale))?;
-        Some(Self::new(a.checked_add(b)?, s))
+        self.add_or_sub(rhs, i128::checked_add)
     }
 
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
-        let s = self.scale.max(rhs.scale);
-        let a = self.unscaled().checked_mul(pow10_i128(s - self.scale))?;
-        let b = rhs.unscaled().checked_mul(pow10_i128(s - rhs.scale))?;
-        Some(Self::new(a.checked_sub(b)?, s))
+        self.add_or_sub(rhs, i128::checked_sub)
+    }
+
+    fn add_or_sub(self, rhs: Self, op: fn(i128, i128) -> Option<i128>) -> Option<Self> {
+        let shown = self.shown_scale().max(rhs.shown_scale());
+        let mut scale = self.scale.max(rhs.scale);
+        loop {
+            if let (Some(a), Some(b)) = (self.unscaled_at(scale), rhs.unscaled_at(scale))
+                && let Some(sum) = op(a, b)
+            {
+                return Some(Self::computed(sum, scale, shown));
+            }
+            // Give up hidden digits before reporting an overflow.
+            if scale <= shown {
+                return None;
+            }
+            scale -= 1;
+        }
     }
 
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        let total_scale = self.scale.saturating_add(rhs.scale);
-        if total_scale <= MAX_DECIMAL_SCALE {
-            let prod = self.unscaled().checked_mul(rhs.unscaled())?;
-            return Some(Self::new(prod, total_scale));
+        let total = u16::from(self.scale) + u16::from(rhs.scale);
+        let shown = (u16::from(self.shown_scale()) + u16::from(rhs.shown_scale()))
+            .min(u16::from(MAX_DECIMAL_RESULT_SCALE)) as u8;
+        let mut scale = total.min(u16::from(MAX_DECIMAL_VALUE_SCALE)) as u8;
+        if u16::from(scale) == total
+            && let Some(prod) = self.unscaled().checked_mul(rhs.unscaled())
+        {
+            return Some(Self::computed(prod, scale, shown));
         }
         let neg = (self.unscaled() < 0) ^ (rhs.unscaled() < 0);
         let prod = mul_u128_to_u256(
             self.unscaled().unsigned_abs(),
             rhs.unscaled().unsigned_abs(),
         );
-        let drop = total_scale - MAX_DECIMAL_SCALE;
-        let q_mag = div_u256_by_u128_round_half_away(prod, pow10_u128(drop))?;
-        let q = signed_from_mag(q_mag, neg)?;
-        Some(Self::new(q, MAX_DECIMAL_SCALE))
+        // A product too wide for `i128` gives up hidden digits, then shows at most 18.
+        let narrow = shown.min(MAX_DECIMAL_SCALE);
+        loop {
+            let at_shown = scale <= shown;
+            if let Some(mag) = drop_u256_digits(prod, total - u16::from(scale), at_shown)
+                && let Some(q) = signed_from_mag(mag, neg)
+            {
+                return Some(Self::computed(q, scale, shown));
+            }
+            if scale <= narrow {
+                return None;
+            }
+            scale = if at_shown { narrow } else { scale - 1 };
+        }
     }
 
-    /// Exact decimal division with MySQL-style result scale `(a.scale + 4).min(18)`.
+    /// Exact decimal division as MySQL does it: the quotient shows the dividend's digits plus
+    /// four, and internally keeps whole 9-digit words, truncated.
     /// Uses exact 256-bit integer arithmetic with zero floating-point fallback.
     /// Returns `Ok(None)` on division by zero, `Err` on overflow.
     pub fn checked_div(self, rhs: Self) -> Result<Option<Self>, &'static str> {
+        const OVERFLOW: &str = "decimal division overflow";
         if rhs.is_zero() {
             return Ok(None);
         }
-        let target_scale = self.scale.saturating_add(4).min(MAX_DECIMAL_SCALE);
+        let words = |digits: u8| digits.div_ceil(9) * 9;
+        let (frac1, frac2) = (words(self.scale), words(rhs.scale));
+        let increment =
+            DIV_PRECISION_INCREMENT.saturating_sub((frac1 - self.scale) + (frac2 - rhs.scale));
+        let shown = (self.shown_scale() + DIV_PRECISION_INCREMENT).min(MAX_DECIMAL_RESULT_SCALE);
+        let narrow = shown.min(MAX_DECIMAL_SCALE);
+        let full = words(frac1 + frac2 + increment).min(MAX_DECIMAL_VALUE_SCALE);
+        let mut scale = full;
         let neg = (self.unscaled() < 0) ^ (rhs.unscaled() < 0);
-        let mut a_mag = self.unscaled().unsigned_abs();
-        let mut b_mag = rhs.unscaled().unsigned_abs();
-        if a_mag == 0 {
-            return Ok(Some(Self::new(0, target_scale)));
-        }
-        // Result = (a / 10^sa) / (b / 10^sb) * 10^target_scale
-        //        = (a * 10^(target_scale + sb - sa)) / b
-        let mut shift = i32::from(target_scale) + i32::from(rhs.scale) - i32::from(self.scale);
-        while shift > 0 && b_mag.is_multiple_of(10) {
-            b_mag /= 10;
-            shift -= 1;
-        }
-        while shift < 0 && a_mag.is_multiple_of(10) {
-            a_mag /= 10;
-            shift += 1;
-        }
-
-        let q = if shift >= 0 {
-            let sh = shift as u8;
-            let num = mul_u128_to_u256(a_mag, pow10_u128(sh));
-            let q_mag =
-                div_u256_by_u128_round_half_away(num, b_mag).ok_or("decimal division overflow")?;
-            signed_from_mag(q_mag, neg).ok_or("decimal division overflow")?
-        } else {
-            let neg_sh = (-shift) as u8;
-            match b_mag.checked_mul(pow10_u128(neg_sh)) {
-                Some(den) => {
-                    let q_mag = a_mag / den;
-                    let rem = a_mag % den;
-                    let rounded = if rem >= den - rem {
-                        q_mag.checked_add(1).ok_or("decimal division overflow")?
-                    } else {
-                        q_mag
-                    };
-                    signed_from_mag(rounded, neg).ok_or("decimal division overflow")?
-                }
-                // `den = b_mag * 10^neg_sh > u128::MAX >= 2 * a_mag` (divisible by 5, so strictly
-                // > 2^128), hence exact quotient < 0.5 and rounds to 0.
-                None => 0,
+        let a = self.unscaled().unsigned_abs();
+        let b = rhs.unscaled().unsigned_abs();
+        loop {
+            let at_shown = scale <= shown;
+            // q = a * 10^(scale + rhs.scale - self.scale) / b, truncated as MySQL does it. If
+            // the digits do not fit, the narrowed quotient is rounded to what it shows.
+            let shift = i16::from(scale) + i16::from(rhs.scale) - i16::from(self.scale);
+            if let Some(mag) = scaled_quotient(a, b, shift, at_shown && scale < full)
+                && let Some(q) = signed_from_mag(mag, neg)
+            {
+                return Ok(Some(Self::computed(q, scale, shown)));
             }
-        };
-        Ok(Some(Self::new(q, target_scale)))
+            if scale <= narrow {
+                return Err(OVERFLOW);
+            }
+            scale = if at_shown { narrow } else { scale - 1 };
+        }
     }
 
     /// Exact decimal modulo (`a % b`). Returns `Ok(None)` on division by zero.
@@ -354,20 +472,36 @@ impl DecimalVal {
         if rhs.is_zero() {
             return Ok(None);
         }
-        let s = self.scale.max(rhs.scale);
-        let a = self
-            .unscaled()
-            .checked_mul(pow10_i128(s - self.scale))
-            .ok_or("decimal modulo overflow")?;
-        let b = rhs
-            .unscaled()
-            .checked_mul(pow10_i128(s - rhs.scale))
-            .ok_or("decimal modulo overflow")?;
-        Ok(Some(Self::new(a % b, s)))
+        let shown = self.shown_scale().max(rhs.shown_scale());
+        let scale = self.scale.max(rhs.scale);
+        // A divisor too large to express at the dividend's scale exceeds the dividend.
+        let Some(b) = rhs.unscaled_at(scale) else {
+            return Ok(Some(Self::with_shown(self.unscaled(), self.scale, shown)));
+        };
+        // `|a| * 10^(scale - self.scale) mod |b|`, digit by digit so that it cannot overflow.
+        let m = b.unsigned_abs();
+        let add = |x: u128, y: u128| if x + y >= m { x + y - m } else { x + y };
+        let mut rem = self.unscaled().unsigned_abs() % m;
+        for _ in self.scale..scale {
+            let two = add(rem, rem);
+            let four = add(two, two);
+            rem = add(add(four, four), two);
+        }
+        let rem = signed_from_mag(rem, self.unscaled() < 0).ok_or("decimal modulo overflow")?;
+        Ok(Some(Self::computed(rem, scale, shown)))
     }
 
+    /// The nearest `f64`.
     pub fn to_f64(self) -> f64 {
-        let v = (self.unscaled() as f64) / (pow10_i128(self.scale) as f64);
+        // Both operands are exact below these bounds, so one IEEE division rounds correctly.
+        let v = if self.unscaled().unsigned_abs() <= (1u128 << 53) && self.scale <= 22 {
+            (self.unscaled() as f64) / (pow10_i128(self.scale) as f64)
+        } else {
+            // `<digits>e-<scale>` always parses, and Rust's parser rounds correctly.
+            format!("{}e-{}", self.unscaled(), self.scale)
+                .parse()
+                .unwrap_or(0.0)
+        };
         normalize_f64(v)
     }
 
@@ -441,19 +575,13 @@ fn mul_u128_to_u256(a: u128, b: u128) -> [u64; 4] {
     [w0, w1, w2, w3]
 }
 
-/// Exact `u256 / u128` rounded half-away-from-zero, returning `None` if the rounded quotient
-/// exceeds `u128::MAX`.
-fn div_u256_by_u128_round_half_away(num: [u64; 4], den: u128) -> Option<u128> {
+/// Exact `u256 / u128` quotient and remainder.
+fn div_u256_by_u128(num: [u64; 4], den: u128) -> ([u64; 4], u128) {
     debug_assert!(den != 0);
     if num[2] == 0 && num[3] == 0 {
         let n = (u128::from(num[1]) << 64) | u128::from(num[0]);
         let q = n / den;
-        let r = n % den;
-        return if r >= den - r {
-            q.checked_add(1)
-        } else {
-            Some(q)
-        };
+        return ([q as u64, (q >> 64) as u64, 0, 0], n % den);
     }
 
     let mut q = [0u64; 4];
@@ -469,16 +597,66 @@ fn div_u256_by_u128_round_half_away(num: [u64; 4], den: u128) -> Option<u128> {
             q[bit_idx / 64] |= 1u64 << (bit_idx % 64);
         }
     }
+    (q, rem_lo)
+}
 
+/// `num / 10^digits`, rounded half up or truncated; `None` if it does not fit in `u128`.
+fn drop_u256_digits(num: [u64; 4], digits: u16, round: bool) -> Option<u128> {
+    if digits == 0 {
+        return (num[2] == 0 && num[3] == 0)
+            .then(|| (u128::from(num[1]) << 64) | u128::from(num[0]));
+    }
+    // `10^digits` can pass `u128`, so divide in two steps; only the second one rounds.
+    let first = digits.saturating_sub(u16::from(MAX_DECIMAL_PRECISION));
+    let mut num = num;
+    if first > 0 {
+        num = div_u256_by_u128(num, pow10_u128(first as u8)).0;
+    }
+    let (q, rem) = div_u256_by_u128(num, pow10_u128((digits - first) as u8));
     if q[2] != 0 || q[3] != 0 {
         return None;
     }
-    let q_u128 = (u128::from(q[1]) << 64) | u128::from(q[0]);
-    if rem_lo >= den - rem_lo {
-        q_u128.checked_add(1)
+    let q = (u128::from(q[1]) << 64) | u128::from(q[0]);
+    let den = pow10_u128((digits - first) as u8);
+    if round && rem >= den - rem {
+        q.checked_add(1)
     } else {
-        Some(q_u128)
+        Some(q)
     }
+}
+
+/// `a * 10^shift / b` for `shift >= 0` (negative shifts divide further), rounded half up or
+/// truncated; `None` if it does not fit in `u128`.
+fn scaled_quotient(a: u128, b: u128, shift: i16, round: bool) -> Option<u128> {
+    let finish = |q: u128, rem: u128, den: u128| {
+        if round && rem >= den - rem {
+            q.checked_add(1)
+        } else {
+            Some(q)
+        }
+    };
+    if shift < 0 {
+        return match b.checked_mul(pow10_u128(u8::try_from(-shift).ok()?)) {
+            Some(den) => finish(a / den, a % den, den),
+            // The divisor is over twice the dividend, so the quotient rounds to zero.
+            None => Some(0),
+        };
+    }
+    let narrow =
+        |q: [u64; 4]| (q[2] == 0 && q[3] == 0).then(|| (u128::from(q[1]) << 64) | u128::from(q[0]));
+    // Long division in steps of at most 38 digits, so `a * 10^shift` never leaves 256 bits.
+    let mut shift = u16::try_from(shift).ok()?;
+    let mut q = a / b;
+    let mut rem = a % b;
+    while shift > 0 {
+        let step = shift.min(u16::from(MAX_DECIMAL_PRECISION)) as u8;
+        let factor = pow10_u128(step);
+        let (part, next) = div_u256_by_u128(mul_u128_to_u256(rem, factor), b);
+        q = q.checked_mul(factor)?.checked_add(narrow(part)?)?;
+        rem = next;
+        shift -= u16::from(step);
+    }
+    finish(q, rem, b)
 }
 
 #[inline]
@@ -516,6 +694,9 @@ impl fmt::Debug for DecimalVal {
 
 impl fmt::Display for DecimalVal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.hidden != 0 {
+            return self.rounded().fmt(f);
+        }
         let raw = self.unscaled();
         if raw < 0 {
             f.write_str("-")?;
@@ -538,7 +719,9 @@ impl fmt::Display for DecimalVal {
 
 impl PartialEq for DecimalVal {
     fn eq(&self, other: &Self) -> bool {
-        self.unscaled() == other.unscaled() && self.scale == other.scale
+        self.unscaled() == other.unscaled()
+            && self.scale == other.scale
+            && self.hidden == other.hidden
     }
 }
 
@@ -1197,6 +1380,176 @@ pub fn normalize_f64(v: f64) -> f64 {
     }
 }
 
+/// Writes `v` as MySQL prints a `DOUBLE`: the shortest digits that read back as `v`, in exponent
+/// form below `1e-15` and for whole numbers from `1e15`.
+pub fn write_f64(out: &mut impl fmt::Write, v: f64) -> fmt::Result {
+    let v = normalize_f64(v);
+    let a = v.abs();
+    let exponent_form = a != 0.0 && (a < 1e-15 || (a >= 1e15 && v.fract() == 0.0));
+    // A value with a short binary fraction can lie exactly halfway between two shortest forms.
+    // MySQL then takes the even digit, while Rust's `Display` rounds up.
+    let bits = v.to_bits();
+    let lowest_bit =
+        ((bits >> 52) & 0x7ff) as i32 - 1075 + (bits | (1 << 52)).trailing_zeros() as i32;
+    if a != 0.0 && (-40..0).contains(&lowest_bit) || (exponent_form && (1.0..1e300).contains(&a)) {
+        let mut buf = ShortText::default();
+        if exponent_form {
+            fmt::Write::write_fmt(&mut buf, format_args!("{v:e}"))?;
+        } else {
+            fmt::Write::write_fmt(&mut buf, format_args!("{v}"))?;
+        }
+        let shortest = buf.as_str();
+        let mantissa = shortest.split('e').next().unwrap_or("");
+        let decimals = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+        // A tie needs exactly one more binary fraction digit than the shortest form shows.
+        if exponent_form || decimals as i32 + 1 == -lowest_bit {
+            let even = if exponent_form {
+                format!("{v:.decimals$e}")
+            } else {
+                format!("{v:.decimals$}")
+            };
+            if even.parse() == Ok(v) {
+                return out.write_str(&even);
+            }
+        }
+        return out.write_str(shortest);
+    }
+    if exponent_form {
+        write!(out, "{v:e}")
+    } else {
+        write!(out, "{v}")
+    }
+}
+
+/// A stack buffer for one formatted `f64` (at most 24 characters in exponent form, and under
+/// 64 in the plain form used from `1e-15` on).
+struct ShortText {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Default for ShortText {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+}
+
+impl ShortText {
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl fmt::Write for ShortText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let end = self.len + s.len();
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// [`write_f64`] into a new string.
+pub fn format_f64(v: f64) -> String {
+    let mut out = String::new();
+    // Writing to a `String` cannot fail.
+    let _ = write_f64(&mut out, v);
+    out
+}
+
+/// The `f64` nearest the six significant digits MySQL shows for a `FLOAT`.
+fn f32_shown(v: f32) -> f64 {
+    let v = f64::from(v);
+    format!("{v:.5e}").parse().unwrap_or(v)
+}
+
+/// Writes `v` as MySQL prints a `FLOAT`: six significant digits.
+pub fn write_f32(out: &mut impl fmt::Write, v: f32) -> fmt::Result {
+    write_f64(out, f32_shown(v))
+}
+
+/// [`write_f32`] into a new string.
+pub fn format_f32(v: f32) -> String {
+    format_f64(f32_shown(v))
+}
+
+/// A `FLOAT` literal that reads back as exactly `v` (dumps must not lose the digits MySQL hides).
+pub fn format_f32_exact(v: f32) -> String {
+    let short: f64 = format!("{v:e}").parse().unwrap_or(f64::from(v));
+    if short as f32 == v {
+        format_f64(short)
+    } else {
+        format_f64(f64::from(v))
+    }
+}
+
+/// Characters MySQL allows a `DOUBLE` and a `FLOAT` converted to a string inside an expression.
+pub const F64_TEXT_WIDTH: usize = 22;
+/// A `DOUBLE` column read as a string keeps every digit: 24 characters hold any finite value.
+pub const F64_COLUMN_TEXT_WIDTH: usize = 24;
+pub const F32_TEXT_WIDTH: usize = 12;
+
+/// `v` in at most `width` characters, as MySQL's `my_gcvt` does it: all digits if they fit,
+/// otherwise whichever of the plain and exponent forms keeps more of them. `None` if neither fits.
+pub fn format_f64_width(v: f64, width: usize) -> Option<String> {
+    let full = format_f64(v);
+    if full.len() <= width {
+        return Some(full);
+    }
+    let v = normalize_f64(v);
+    let sign = usize::from(v < 0.0);
+    let sci = format!("{v:e}");
+    let (mantissa, exp) = sci.split_once('e')?;
+    let exp: i32 = exp.parse().ok()?;
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    let room = width as i32 - sign as i32;
+    // Digits before the decimal point.
+    let point = exp + 1;
+    let plain_digits = if full.contains('e') {
+        None
+    } else if point <= 0 {
+        // "0." and the leading zeros come first.
+        (room >= 2).then(|| room - 2 + point)
+    } else if point == room {
+        Some(point)
+    } else {
+        (point < room).then(|| room - 1)
+    };
+    let sci_digits = room - exp.to_string().len() as i32 - 1 - i32::from(digits > 1);
+    let trim = |s: String| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        }
+    };
+    match plain_digits {
+        Some(p) if p >= sci_digits => {
+            let decimals = (p - point).max(0) as usize;
+            let s = trim(format!("{v:.decimals$}"));
+            Some(if s == "-0" { "0".to_owned() } else { s })
+        }
+        _ if sci_digits >= digits as i32 => Some(sci),
+        _ if sci_digits >= 1 => {
+            let s = format!("{v:.*e}", sci_digits as usize - 1);
+            let (mantissa, exp) = s.split_once('e')?;
+            Some(format!("{}e{exp}", trim(mantissa.to_owned())))
+        }
+        _ => None,
+    }
+}
+
+/// [`format_f64_width`] for a `FLOAT`.
+pub fn format_f32_width(v: f32, width: usize) -> Option<String> {
+    format_f64_width(f32_shown(v), width)
+}
+
 /// Strongly typed runtime cell value (`32` bytes, `8`-byte aligned on 64-bit targets).
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -1724,8 +2077,8 @@ impl fmt::Display for Value {
             Self::Int(v) => write!(f, "{v}"),
             Self::BigInt(v) => write!(f, "{v}"),
             Self::UInt(v) => write!(f, "{v}"),
-            Self::Float32(v) => write!(f, "{}", normalize_f32(*v)),
-            Self::Float(v) => write!(f, "{}", normalize_f64(*v)),
+            Self::Float32(v) => write_f32(f, *v),
+            Self::Float(v) => write_f64(f, *v),
             Self::Decimal(d) => write!(f, "{d}"),
             Self::Date(days) => f.write_str(&format_date(*days)),
             Self::DateTime(us) => f.write_str(&format_datetime(*us)),
@@ -1845,6 +2198,55 @@ mod tests {
             .checked_mul(DecimalVal::parse_str("100.000000000000000000").unwrap())
             .unwrap();
         assert_eq!(exact_mul.to_string(), "1000000000000000.000000000000000000");
+    }
+
+    #[test]
+    fn float_text_matches_mysql() {
+        for (v, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (0.1, "0.1"),
+            (1e14, "100000000000000"),
+            (1e15, "1e15"),
+            (1e20, "1e20"),
+            (2.5e-20, "2.5e-20"),
+            (1e-15, "0.000000000000001"),
+            (1e-16, "1e-16"),
+            (1_234_567_890_123_456.8, "1234567890123456.8"),
+            // Exactly halfway between .2 and .3: the even digit.
+            (1_776_447_105_788_423.2, "1776447105788423.2"),
+            (f64::from(861.952_7_f32), "861.9526977539062"),
+            (0.125, "0.125"),
+        ] {
+            assert_eq!(format_f64(v), text);
+        }
+        assert_eq!(format_f32(123_456_789.0), "123457000");
+        assert_eq!(format_f32(1.0 / 3.0), "0.333333");
+        assert_eq!(format_f32_exact(0.1), "0.1");
+        for (v, width, text) in [
+            (1.0 / 3.0, 10, Some("0.33333333")),
+            (1.0 / 3.0, 2, Some("0")),
+            (-1.0 / 3.0, 4, Some("-0.3")),
+            (123_456.789, 5, Some("1.2e5")),
+            (123_456.789, 4, Some("1e5")),
+            (1.5e-7, 5, Some("1e-7")),
+            (1.5e-7, 4, None),
+            (1e20, 3, None),
+            (
+                -1.234_567_890_123_456_7e-15,
+                22,
+                Some("-1.234567890123457e-15"),
+            ),
+            (
+                -1.234_567_890_123_456_7e-300,
+                22,
+                Some("-1.23456789012346e-300"),
+            ),
+            // All digits are kept when they fit: no rounding noise.
+            (7.005_361_572_6e-11, 22, Some("7.0053615726e-11")),
+        ] {
+            assert_eq!(format_f64_width(v, width).as_deref(), text, "{v} {width}");
+        }
     }
 
     #[test]

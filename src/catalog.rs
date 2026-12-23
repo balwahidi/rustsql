@@ -590,8 +590,9 @@ pub fn format_sql_literal(val: &Value) -> String {
         Value::Int(v) => v.to_string(),
         Value::BigInt(v) => v.to_string(),
         Value::UInt(v) => v.to_string(),
-        Value::Float32(v) => format!("{}", crate::types::normalize_f32(*v)),
-        Value::Float(v) => format!("{}", crate::types::normalize_f64(*v)),
+        // A `FLOAT` shows six digits; the literal needs all of them to read back unchanged.
+        Value::Float32(v) => crate::types::format_f32_exact(*v),
+        Value::Float(v) => crate::types::format_f64(*v),
         Value::Decimal(d) => d.to_string(),
         Value::Date(d) => format!("'{}'", format_date(*d)),
         Value::DateTime(us) => format!("'{}'", format_datetime(*us)),

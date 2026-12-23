@@ -803,7 +803,11 @@ fn s1_range_window_frames_numeric_desc_nulls_overflow_and_temporal() {
             ),
             vec![
                 vec![Value::Int(1), Value::Null, Value::Null],
-                vec![Value::Int(2), Value::Int(10), Value::BigInt(10)],
+                vec![
+                    Value::Int(2),
+                    Value::Int(10),
+                    Value::Decimal(rustsql::DecimalVal::new(10, 0))
+                ],
                 vec![Value::Int(3), Value::Null, Value::Null],
                 vec![Value::Int(4), Value::Null, Value::Null],
             ],

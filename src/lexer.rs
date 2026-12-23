@@ -7,7 +7,10 @@ use crate::error::{Span, SqlError};
 pub enum TokenKind<'a> {
     Word(&'a str),
     QuotedIdent(Cow<'a, str>),
+    /// An integer literal that fits in `u64`.
     IntLit(u128),
+    /// Any other number: with a fraction, too large for `u64`, or with an exponent (a `DOUBLE`,
+    /// already checked to be finite).
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
@@ -248,6 +251,10 @@ pub struct Lexer<'a> {
     no_backslash_escapes: bool,
     exec_comment_start: Option<Span>,
     saw_comment: bool,
+    /// Where the last unreserved or quoted name ended.
+    name_end: usize,
+    /// The next token is the part after `name.`, which may start with a digit.
+    part_next: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -261,6 +268,8 @@ impl<'a> Lexer<'a> {
             no_backslash_escapes,
             exec_comment_start: None,
             saw_comment: false,
+            name_end: 0,
+            part_next: false,
         }
     }
 
@@ -570,10 +579,14 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Question
             }
-            b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) => {
-                self.lex_leading_dot_decimal(start)
+            // `name.1e3` names a column; anywhere else `.5` is a number.
+            b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
+                && !(start > 0 && start == self.name_end) =>
+            {
+                self.lex_leading_dot_decimal(start, line, col)?
             }
             b'.' => {
+                self.part_next = start > 0 && start == self.name_end;
                 self.bump();
                 TokenKind::Dot
             }
@@ -604,6 +617,7 @@ impl<'a> Lexer<'a> {
             {
                 self.lex_0b_bit(start, line, col)?
             }
+            b'0'..=b'9' if self.part_next => self.lex_word(),
             b'0'..=b'9' => self.lex_number(start, line, col)?,
             b'X' | b'x' if self.peek_at(1) == Some(b'\'') => {
                 self.lex_x_quoted_hex(start, line, col)?
@@ -621,6 +635,15 @@ impl<'a> Lexer<'a> {
                 ));
             }
         };
+
+        match &kind {
+            TokenKind::Word(w) if !is_reserved_keyword(w) => self.name_end = self.pos,
+            TokenKind::QuotedIdent(_) => self.name_end = self.pos,
+            _ => {}
+        }
+        if !matches!(kind, TokenKind::Dot) {
+            self.part_next = false;
+        }
 
         Ok(Token {
             kind,
@@ -758,16 +781,49 @@ impl<'a> Lexer<'a> {
         ))
     }
 
-    fn lex_leading_dot_decimal(&mut self, start: usize) -> TokenKind<'a> {
-        let bytes = self.bytes;
-        let len = bytes.len();
-        let mut p = self.pos + 1; // skip '.'
-        while p < len && bytes[p].is_ascii_digit() {
-            p += 1;
+    /// Moves past the run of ASCII digits at the cursor.
+    fn skip_digits(&mut self) {
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
         }
-        self.col += p - self.pos;
-        self.pos = p;
-        TokenKind::DecLit(&self.src[start..self.pos])
+    }
+
+    /// Takes `e[+-]digits` at the cursor, if it is there, and checks the number is finite.
+    fn lex_exponent(&mut self, start: usize, line: usize, col: usize) -> Result<bool, SqlError> {
+        if !matches!(self.peek(), Some(b'e' | b'E')) {
+            return Ok(false);
+        }
+        let first_digit = 1 + usize::from(matches!(self.peek_at(1), Some(b'+' | b'-')));
+        if !self
+            .peek_at(first_digit)
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            return Ok(false);
+        }
+        for _ in 0..first_digit {
+            self.bump();
+        }
+        self.skip_digits();
+        let text = &self.src[start..self.pos];
+        if !text.parse::<f64>().is_ok_and(f64::is_finite) {
+            return Err(SqlError::illegal_double(
+                text,
+                Some(Span::new(start, self.pos, line, col)),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn lex_leading_dot_decimal(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // '.'
+        self.skip_digits();
+        self.lex_exponent(start, line, col)?;
+        Ok(TokenKind::DecLit(&self.src[start..self.pos]))
     }
 
     fn lex_number(
@@ -776,52 +832,32 @@ impl<'a> Lexer<'a> {
         line: usize,
         col: usize,
     ) -> Result<TokenKind<'a>, SqlError> {
-        let mut value: u128 = 0;
-        let mut overflow = false;
-        let bytes = self.bytes;
-        let len = bytes.len();
-        let mut p = self.pos;
-
-        while p < len {
-            let b = bytes[p];
-            if b.is_ascii_digit() {
-                p += 1;
-                let digit = u128::from(b - b'0');
-                match value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
-                    Some(v) => value = v,
-                    None => overflow = true,
-                }
-            } else {
-                break;
-            }
+        self.skip_digits();
+        let mut exact_integer = true;
+        if self.peek() == Some(b'.') {
+            self.bump();
+            self.skip_digits();
+            exact_integer = false;
         }
-
-        // Decimal literal (`12.34`): requires a digit immediately after `.` so table/column
-        // dot tokens are never misread.
-        if bytes.get(p) == Some(&b'.') && bytes.get(p + 1).is_some_and(u8::is_ascii_digit) {
-            p += 1; // '.'
-            while p < len && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
-            self.col += p - self.pos;
-            self.pos = p;
+        if self.lex_exponent(start, line, col)? {
             return Ok(TokenKind::DecLit(&self.src[start..self.pos]));
         }
-
-        self.col += p - self.pos;
-        self.pos = p;
-
-        if overflow {
-            return Err(SqlError::scalar_out_of_range(
-                format!(
-                    "Integer literal out of range: {}",
-                    &self.src[start..self.pos]
-                ),
-                Some(Span::new(start, self.pos, line, col)),
-            ));
+        if exact_integer {
+            // As in MySQL, digits running into letters are a name (`1e`, `1end`, `12abc`).
+            let rest = &self.src[self.pos..];
+            if self
+                .peek()
+                .is_some_and(|c| c.is_ascii_digit() || is_ident_start_byte(c, rest))
+            {
+                self.pos = start;
+                self.col = col;
+                return Ok(self.lex_word());
+            }
+            if let Ok(value) = self.src[start..self.pos].parse::<u64>() {
+                return Ok(TokenKind::IntLit(u128::from(value)));
+            }
         }
-
-        Ok(TokenKind::IntLit(value))
+        Ok(TokenKind::DecLit(&self.src[start..self.pos]))
     }
 
     fn lex_0x_hex(

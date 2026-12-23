@@ -324,7 +324,7 @@ const CONDITIONS: &[&str] = &[
 const AGGREGATES: &[&str] = &[
     "COUNT(*)",
     "COUNT(i), COUNT(DISTINCT i), SUM(i), AVG(i), MIN(i), MAX(i)",
-    "SUM(ti), AVG(su), COUNT(bu), MAX(bu), MIN(bu), COUNT(DISTINCT bu)",
+    "SUM(ti), AVG(su), SUM(bu), MAX(bu), MIN(bu), COUNT(DISTINCT bu)",
     "SUM(de), AVG(de), MIN(de), MAX(de), COUNT(DISTINCT de), SUM(DISTINCT de)",
     "MIN(fl), MAX(fl), MIN(db), MAX(db), COUNT(DISTINCT db)",
     "MIN(dt), MAX(dt), MIN(ts), MAX(ts), MIN(tm), MAX(tm), MIN(y), MAX(y)",
@@ -334,11 +334,15 @@ const AGGREGATES: &[&str] = &[
     "SUM(i * 2 + 1), SUM(CASE WHEN i > 5 THEN 1 ELSE 0 END), SUM(i > 5), AVG(DISTINCT i)",
     "SUM(i) + COUNT(*), IFNULL(MAX(i), 0) * 2, COUNT(NULL), MAX(NULL), SUM(LENGTH(vb))",
     "COUNT(DISTINCT CASE WHEN i > 5 THEN ti END), MIN(CONCAT(vb, i))",
+    "SUM(de / 3), AVG(i / 7) * 7, COUNT(DISTINCT i / 7), SUM(DISTINCT i / 7), MAX(i / 7)",
+    "SUM(db), SUM(db * 1e3), AVG(DISTINCT db), SUM(DISTINCT fl), SUM(1.5e-3)",
     "GROUP_CONCAT(id ORDER BY id), COUNT(*)",
     "JSON_ARRAYAGG(i), COUNT(*)",
 ];
 
 const KEYS: &[&str] = &[
+    "i / 7",
+    "db * 1e-3",
     "ti",
     "su",
     "i",

@@ -61,12 +61,14 @@ use crate::storage::{
     WireTextRowBatch, build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MAX_TIME_MICROS,
+    ColumnMeta, ColumnType, DecimalVal, F32_TEXT_WIDTH, F64_COLUMN_TEXT_WIDTH, F64_TEXT_WIDTH,
+    MAX_DECIMAL_PRECISION, MAX_DECIMAL_RESULT_SCALE, MAX_DECIMAL_SCALE, MAX_TIME_MICROS,
     MICROS_PER_DAY, MICROS_PER_SEC, QueryOutput, TriBool, Value, bit_to_be_bytes, compare_u64_f64,
-    datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date, format_datetime, format_time,
-    normalize_f32, normalize_f64, parse_date_str, parse_datetime_str, parse_time_str,
-    parse_year_i64, parse_year_str, pow10_i128, sql_cmp_values_with_collation, time_to_parts,
-    truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
+    datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date, format_datetime, format_f32,
+    format_f32_width, format_f64, format_f64_width, format_time, normalize_f32, normalize_f64,
+    parse_date_str, parse_datetime_str, parse_time_str, parse_year_i64, parse_year_str, pow10_i128,
+    sql_cmp_values_with_collation, time_to_parts, truncate_datetime_us_to_fsp,
+    truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 /// Read-only execution context carrying session flags and session-scoped user variables.
@@ -132,6 +134,11 @@ impl EvalCtx<'_> {
             if let Some(file_vars) = self.file_byte_vars {
                 file_vars.borrow_mut().remove(&key);
             }
+            // A variable keeps and shows every digit of a quotient, as in MySQL.
+            let val = match val {
+                Value::Decimal(d) => Value::Decimal(d.unhidden()),
+                other => other,
+            };
             vars.borrow_mut().insert(key, val);
         }
     }
@@ -1630,6 +1637,17 @@ fn bytes_to_u64_be(bytes: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
+/// The text of a `CONCAT`, `CAST` or `LENGTH` operand. MySQL shortens a computed `DOUBLE` more
+/// than the value of a column.
+fn argument_text(expr: &Expr<'_>, v: &EvalValue<'_>) -> String {
+    match v {
+        EvalValue::Float(f) if !matches!(expr.kind, ExprKind::Column { .. }) => {
+            format_f64_width(*f, F64_TEXT_WIDTH).unwrap_or_else(|| format_f64(*f))
+        }
+        _ => eval_value_to_string(v),
+    }
+}
+
 fn eval_value_to_string(val: &EvalValue<'_>) -> String {
     match val {
         EvalValue::Null => "NULL".to_owned(),
@@ -1642,8 +1660,12 @@ fn eval_value_to_string(val: &EvalValue<'_>) -> String {
         }
         EvalValue::Int(n) => n.to_string(),
         EvalValue::UInt(u) => u.to_string(),
-        EvalValue::Float32(f) => format!("{}", normalize_f32(*f)),
-        EvalValue::Float(f) => format!("{}", normalize_f64(*f)),
+        EvalValue::Float32(f) => {
+            format_f32_width(*f, F32_TEXT_WIDTH).unwrap_or_else(|| format_f32(*f))
+        }
+        EvalValue::Float(f) => {
+            format_f64_width(*f, F64_COLUMN_TEXT_WIDTH).unwrap_or_else(|| format_f64(*f))
+        }
         EvalValue::Decimal(d) => d.to_string(),
         EvalValue::Date(days) => format_date(*days),
         EvalValue::DateTime(us) => format_datetime(*us),
@@ -2641,6 +2663,11 @@ struct GroupKey {
 impl GroupKey {
     #[inline]
     fn with_collation(val: Value, collation: Collation) -> Self {
+        // `GROUP BY` and `DISTINCT` compare quotients as they are shown, as MySQL does.
+        let val = match val {
+            Value::Decimal(d) if d.has_hidden() => Value::Decimal(d.rounded()),
+            other => other,
+        };
         Self { val, collation }
     }
 }
@@ -3356,7 +3383,6 @@ fn coerce_eval_to_i128_int(
     val: &EvalValue<'_>,
     col: &ColumnDef,
     row_num: usize,
-    strict_mode: bool,
 ) -> Result<i128, SqlError> {
     match val {
         EvalValue::Int(n) => Ok(*n),
@@ -3367,46 +3393,24 @@ fn coerce_eval_to_i128_int(
         EvalValue::Enum { idx, .. } => Ok(i128::from(*idx)),
         EvalValue::Set { bits, .. } => Ok(i128::from(*bits)),
         EvalValue::Decimal(d) => Ok(d.to_i128_rounded()),
-        EvalValue::Float32(f) if f.is_finite() => {
-            let fv = f64::from(*f);
-            if fv.fract() == 0.0 || !strict_mode {
-                Ok(fv.round() as i128)
-            } else {
-                Err(SqlError::type_error(
+        // MySQL stores a fractional `DOUBLE` rounded half to even, even in strict mode. A
+        // magnitude past `i128` saturates and then fails the column's range check.
+        EvalValue::Float32(f) if f.is_finite() => Ok(f64::from(*f).round_ties_even() as i128),
+        EvalValue::Float(f) if f.is_finite() => Ok(f.round_ties_even() as i128),
+        // Numeric text such as '12.5' or '1e3' is stored rounded half away from zero.
+        EvalValue::Text(s) => s
+            .trim()
+            .parse::<i128>()
+            .or_else(|_| DecimalVal::parse_str(s.trim()).map(DecimalVal::to_i128_rounded))
+            .map_err(|_| {
+                SqlError::type_error(
                     format!(
                         "Incorrect integer value for column '{}' at row {row_num}",
                         col.name
                     ),
                     None,
-                ))
-            }
-        }
-        EvalValue::Float(f) if f.is_finite() => {
-            if f.fract() == 0.0 || !strict_mode {
-                if *f < i128::MIN as f64 || *f >= 1.701_411_834_604_692_3e38 {
-                    Err(SqlError::out_of_range(&col.name, row_num))
-                } else {
-                    Ok(f.round() as i128)
-                }
-            } else {
-                Err(SqlError::type_error(
-                    format!(
-                        "Incorrect integer value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                ))
-            }
-        }
-        EvalValue::Text(s) => s.trim().parse::<i128>().map_err(|_| {
-            SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )
-        }),
+                )
+            }),
         EvalValue::Bytes(b) => bytes_to_u64_be(b)
             .map(i128::from)
             .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
@@ -3650,6 +3654,14 @@ fn finalize_decimal_for_col(
     }
 }
 
+fn float_for_string_column(
+    text: Option<String>,
+    col: &ColumnDef,
+    row_num: usize,
+) -> Result<String, SqlError> {
+    text.ok_or_else(|| SqlError::data_too_long(&col.name, row_num))
+}
+
 fn coerce_string_len(
     s: Cow<'_, str>,
     max_chars: usize,
@@ -3683,43 +3695,43 @@ pub fn coerce_for_column(
 
     match col.col_type {
         ColumnType::TinyInt => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_tinyint(n, col, row_num, strict_mode)
         }
         ColumnType::TinyIntUnsigned => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_uint_max(n, u64::from(u8::MAX), col, row_num, strict_mode)
         }
         ColumnType::SmallInt => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_smallint(n, col, row_num, strict_mode)
         }
         ColumnType::SmallIntUnsigned => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_uint_max(n, u64::from(u16::MAX), col, row_num, strict_mode)
         }
         ColumnType::MediumInt => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_mediumint(n, col, row_num, strict_mode)
         }
         ColumnType::MediumIntUnsigned => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_uint_max(n, 16_777_215, col, row_num, strict_mode)
         }
         ColumnType::Int => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_int(n, col, row_num, strict_mode)
         }
         ColumnType::IntUnsigned => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_uint_max(n, u64::from(u32::MAX), col, row_num, strict_mode)
         }
         ColumnType::BigInt => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_bigint(n, col, row_num, strict_mode)
         }
         ColumnType::BigIntUnsigned => {
-            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            let n = coerce_eval_to_i128_int(&val, col, row_num)?;
             coerce_i128_to_uint_max(n, u64::MAX, col, row_num, strict_mode)
         }
         ColumnType::Float => {
@@ -3868,7 +3880,7 @@ pub fn coerce_for_column(
                     return Err(SqlError::out_of_range(&col.name, row_num));
                 }
                 let norm = normalize_f64(f64::from(f));
-                match DecimalVal::parse_str(&format!("{norm}")) {
+                match DecimalVal::parse_str(&format_f64(norm)) {
                     Ok(d) => {
                         finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode)
                     }
@@ -3890,7 +3902,7 @@ pub fn coerce_for_column(
                     return Err(SqlError::out_of_range(&col.name, row_num));
                 }
                 let norm = normalize_f64(f);
-                match DecimalVal::parse_str(&format!("{norm}")) {
+                match DecimalVal::parse_str(&format_f64(norm)) {
                     Ok(d) => {
                         finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode)
                     }
@@ -4087,6 +4099,13 @@ pub fn coerce_for_column(
         }
         ColumnType::Char(max_chars) => {
             let s = match val {
+                EvalValue::Float(f) => {
+                    float_for_string_column(format_f64_width(f, max_chars as usize), col, row_num)?
+                }
+                EvalValue::Float32(f) => {
+                    float_for_string_column(format_f32_width(f, max_chars as usize), col, row_num)?
+                }
+                EvalValue::Decimal(d) => d.unhidden().to_string(),
                 EvalValue::Text(s)
                 | EvalValue::Json(s)
                 | EvalValue::Enum { label: s, .. }
@@ -4146,8 +4165,32 @@ pub fn coerce_for_column(
                     )),
                 }
             }
+            // A quotient is stored with every digit it carries.
             EvalValue::Decimal(d) => coerce_string_len(
-                Cow::Owned(d.to_string()),
+                Cow::Owned(d.unhidden().to_string()),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            // A `DOUBLE` gives up digits to fit the column.
+            EvalValue::Float(f) => coerce_string_len(
+                Cow::Owned(float_for_string_column(
+                    format_f64_width(f, max_chars as usize),
+                    col,
+                    row_num,
+                )?),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Float32(f) => coerce_string_len(
+                Cow::Owned(float_for_string_column(
+                    format_f32_width(f, max_chars as usize),
+                    col,
+                    row_num,
+                )?),
                 max_chars as usize,
                 col,
                 row_num,
@@ -4188,12 +4231,14 @@ pub fn coerce_for_column(
                 row_num,
                 strict_mode,
             ),
-            EvalValue::Int(_)
-            | EvalValue::UInt(_)
-            | EvalValue::Float32(_)
-            | EvalValue::Float(_)
-            | EvalValue::Bool(_)
-            | EvalValue::Null => Err(SqlError::type_error(
+            EvalValue::Int(_) | EvalValue::UInt(_) | EvalValue::Bool(_) => coerce_string_len(
+                Cow::Owned(eval_value_to_string(&val)),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Null => Err(SqlError::type_error(
                 format!(
                     "Incorrect string value for column '{}' at row {row_num}",
                     col.name
@@ -5533,10 +5578,7 @@ pub fn project_locked_rows(
         )?;
         out_rows.push(proj);
     }
-    Ok(QueryOutput::Rows {
-        columns,
-        rows: out_rows,
-    })
+    Ok(client_rows(columns, out_rows))
 }
 
 /// Sorts `jrows` according to `stmt.order_by`, resolving table columns, expressions, projection
@@ -6039,7 +6081,7 @@ pub fn execute_select_from_locked_rows(
     if let Some(lim) = resolved_limit {
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
     }
-    Ok(QueryOutput::Rows { columns, rows })
+    Ok(client_rows(columns, rows))
 }
 
 /// Attempts to recognize a simple constant equality predicate `pk = <const>` for fast O(log N)
@@ -7952,15 +7994,7 @@ fn validate_expr_full(
             "DEFAULT is only valid in INSERT VALUES or UPDATE SET",
             Some(expr.span),
         )),
-        ExprKind::DecLit(raw) => {
-            DecimalVal::parse_str(raw).map_err(|msg| {
-                SqlError::scalar_out_of_range(
-                    format!("Decimal literal '{raw}': {msg}"),
-                    Some(expr.span),
-                )
-            })?;
-            Ok(())
-        }
+        ExprKind::DecLit(_) => Ok(()),
         ExprKind::SysVar { name, scope } => {
             let _ = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok(())
@@ -8833,6 +8867,90 @@ fn validate_expr_full(
     }
 }
 
+/// Types whose arithmetic is done in `DOUBLE`.
+fn is_approximate_type(ct: ColumnType) -> bool {
+    matches!(
+        ct,
+        ColumnType::Float
+            | ColumnType::Double
+            | ColumnType::Char(_)
+            | ColumnType::Varchar(_)
+            | ColumnType::Text
+            | ColumnType::Enum
+            | ColumnType::Set
+            | ColumnType::Json
+    )
+}
+
+fn is_unsigned_type(ct: ColumnType) -> bool {
+    matches!(
+        ct,
+        ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned
+    )
+}
+
+/// Result type of `+ - * / %`.
+fn arithmetic_type(op: BinaryOp, lt: ColumnType, rt: ColumnType) -> ColumnType {
+    if is_approximate_type(lt) || is_approximate_type(rt) {
+        return ColumnType::Double;
+    }
+    let scale = |ct| match ct {
+        ColumnType::Decimal { scale, .. } => scale,
+        _ => 0,
+    };
+    let decimal = |scale: u8| ColumnType::Decimal {
+        precision: MAX_DECIMAL_PRECISION,
+        scale: scale.min(MAX_DECIMAL_RESULT_SCALE),
+    };
+    if op == BinaryOp::Div {
+        return decimal(scale(lt).saturating_add(4));
+    }
+    if matches!(lt, ColumnType::Decimal { .. }) || matches!(rt, ColumnType::Decimal { .. }) {
+        return decimal(if op == BinaryOp::Mul {
+            scale(lt).saturating_add(scale(rt))
+        } else {
+            scale(lt).max(scale(rt))
+        });
+    }
+    // `%` takes the dividend's sign; the other operators are unsigned if either side is.
+    if is_unsigned_type(lt) || (op != BinaryOp::Mod && is_unsigned_type(rt)) {
+        ColumnType::BigIntUnsigned
+    } else {
+        ColumnType::BigInt
+    }
+}
+
+/// `SUM` and `AVG` are exact for exact arguments (22 more digits for `SUM`, 4 more digits of
+/// precision and scale for `AVG`) and `DOUBLE` for everything else.
+fn sum_or_avg_type(arg: ColumnType, avg: bool) -> ColumnType {
+    if is_approximate_type(arg) {
+        return ColumnType::Double;
+    }
+    let (precision, scale) = match arg {
+        ColumnType::Decimal { precision, scale } => (precision, scale),
+        ColumnType::TinyInt | ColumnType::TinyIntUnsigned => (3, 0),
+        ColumnType::SmallInt | ColumnType::SmallIntUnsigned => (5, 0),
+        ColumnType::MediumInt | ColumnType::MediumIntUnsigned => (8, 0),
+        ColumnType::Int | ColumnType::IntUnsigned => (10, 0),
+        ColumnType::BigIntUnsigned => (20, 0),
+        _ => (19, 0),
+    };
+    let (more_digits, more_scale) = if avg { (4, 4) } else { (22, 0) };
+    let scale = scale
+        .saturating_add(more_scale)
+        .min(MAX_DECIMAL_RESULT_SCALE);
+    ColumnType::Decimal {
+        precision: precision
+            .saturating_add(more_digits)
+            .clamp(scale.max(1), MAX_DECIMAL_PRECISION),
+        scale,
+    }
+}
+
 fn decimal_precision(d: DecimalVal) -> u8 {
     let mut abs = d.unscaled().unsigned_abs();
     let mut digits: u8 = if abs == 0 { 1 } else { 0 };
@@ -9008,7 +9126,12 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
                 max_int = max_int.max(int_d);
                 max_scale = max_scale.max(s);
             }
-            let max_scale = max_scale.min(MAX_DECIMAL_SCALE);
+            // Quotients have up to 30 shown digits, as long as the integer digits leave room.
+            let max_scale = max_scale.min(MAX_DECIMAL_RESULT_SCALE).min(
+                MAX_DECIMAL_PRECISION
+                    .saturating_sub(max_int)
+                    .max(MAX_DECIMAL_SCALE),
+            );
             let precision = max_int
                 .saturating_add(max_scale)
                 .clamp(max_scale.max(1), MAX_DECIMAL_PRECISION);
@@ -9085,6 +9208,26 @@ fn is_untyped_null_expr(expr: &Expr<'_>, params: &[Value]) -> bool {
     }
 }
 
+/// An integer literal above `i64::MAX` is `BIGINT UNSIGNED`.
+fn integer_literal(n: i128) -> EvalValue<'static> {
+    match u64::try_from(n) {
+        Ok(u) if u > i64::MAX as u64 => EvalValue::UInt(u),
+        _ => EvalValue::Int(n),
+    }
+}
+
+/// The value of a `DecLit`: a `DOUBLE` if it has an exponent (the lexer rejects the ones that
+/// are not finite), else a `DECIMAL`, or a `DOUBLE` if it is beyond what a `DECIMAL` holds.
+fn numeric_literal(raw: &str) -> EvalValue<'static> {
+    if !raw.bytes().any(|b| b == b'e' || b == b'E')
+        && let Ok(d) = DecimalVal::parse_str(raw)
+        && (!d.is_zero() || raw.bytes().all(|b| b == b'0' || b == b'.'))
+    {
+        return EvalValue::Decimal(d);
+    }
+    EvalValue::Float(normalize_f64(raw.parse().unwrap_or(0.0)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_common_type(
     exprs: &[&Expr<'_>],
@@ -9139,22 +9282,21 @@ fn infer_expr_type(
 ) -> Result<(ColumnType, bool /* not_null */), SqlError> {
     match &expr.kind {
         ExprKind::NullLit => Ok((ColumnType::BigInt, false)),
-        ExprKind::BoolLit(_) | ExprKind::IntLit(_) => Ok((ColumnType::BigInt, true)),
-        ExprKind::DecLit(raw) => {
-            let d = DecimalVal::parse_str(raw).map_err(|msg| {
-                SqlError::scalar_out_of_range(
-                    format!("Decimal literal '{raw}': {msg}"),
-                    Some(expr.span),
-                )
-            })?;
-            Ok((
+        ExprKind::BoolLit(_) => Ok((ColumnType::BigInt, true)),
+        ExprKind::IntLit(n) => Ok(match integer_literal(*n) {
+            EvalValue::UInt(_) => (ColumnType::BigIntUnsigned, true),
+            _ => (ColumnType::BigInt, true),
+        }),
+        ExprKind::DecLit(raw) => Ok(match numeric_literal(raw) {
+            EvalValue::Decimal(d) => (
                 ColumnType::Decimal {
                     precision: decimal_precision(d),
                     scale: d.scale(),
                 },
                 true,
-            ))
-        }
+            ),
+            _ => (ColumnType::Double, true),
+        }),
         ExprKind::StrLit(s) => Ok((ColumnType::Varchar(s.chars().count() as u32), true)),
         ExprKind::HexLit(bytes) => Ok((ColumnType::VarBinary(bytes.len() as u32), true)),
         ExprKind::BitLit(_, width) => Ok((ColumnType::Bit(*width), true)),
@@ -9315,11 +9457,20 @@ fn infer_expr_type(
         }
         ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
             let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
+            let negate = matches!(expr.kind, ExprKind::UnaryNeg(_));
             let out_ct = match ct {
-                ColumnType::Double => ColumnType::Double,
+                _ if is_approximate_type(ct) => ColumnType::Double,
                 ColumnType::Decimal { precision, scale } => {
                     ColumnType::Decimal { precision, scale }
                 }
+                // `-18446744073709551615` is too small for `BIGINT`.
+                _ if negate && matches!(e.kind, ExprKind::IntLit(n) if n > 1i128 << 63) => {
+                    ColumnType::Decimal {
+                        precision: 20,
+                        scale: 0,
+                    }
+                }
+                _ if !negate && is_unsigned_type(ct) => ColumnType::BigIntUnsigned,
                 _ => ColumnType::BigInt,
             };
             Ok((out_ct, nn))
@@ -9382,81 +9533,13 @@ fn infer_expr_type(
         | ExprKind::Regexp { .. } => Ok((ColumnType::BigInt, false)),
         ExprKind::IsNull { .. } => Ok((ColumnType::BigInt, true)),
         ExprKind::Binary { op, left, right } => match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 let (lt, lnn) =
                     infer_expr_type(left, scope, store, outer, ctes, ctx, params, depth)?;
                 let (rt, rnn) =
                     infer_expr_type(right, scope, store, outer, ctes, ctx, params, depth)?;
-                let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
-                    ColumnType::Double
-                } else if matches!(lt, ColumnType::Decimal { .. })
-                    || matches!(rt, ColumnType::Decimal { .. })
-                {
-                    let ls = match lt {
-                        ColumnType::Decimal { scale, .. } => scale,
-                        _ => 0,
-                    };
-                    let rs = match rt {
-                        ColumnType::Decimal { scale, .. } => scale,
-                        _ => 0,
-                    };
-                    let out_scale = if *op == BinaryOp::Mul {
-                        ls.saturating_add(rs).min(MAX_DECIMAL_SCALE)
-                    } else {
-                        ls.max(rs)
-                    };
-                    ColumnType::Decimal {
-                        precision: MAX_DECIMAL_PRECISION,
-                        scale: out_scale,
-                    }
-                } else {
-                    ColumnType::BigInt
-                };
-                Ok((out_ct, lnn && rnn))
-            }
-            BinaryOp::Div => {
-                let (lt, _) = infer_expr_type(left, scope, store, outer, ctes, ctx, params, depth)?;
-                let (rt, _) =
-                    infer_expr_type(right, scope, store, outer, ctes, ctx, params, depth)?;
-                let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
-                    ColumnType::Double
-                } else {
-                    let ls = match lt {
-                        ColumnType::Decimal { scale, .. } => scale,
-                        _ => 0,
-                    };
-                    ColumnType::Decimal {
-                        precision: MAX_DECIMAL_PRECISION,
-                        scale: ls.saturating_add(4).min(MAX_DECIMAL_SCALE),
-                    }
-                };
-                Ok((out_ct, false))
-            }
-            BinaryOp::Mod => {
-                let (lt, _) = infer_expr_type(left, scope, store, outer, ctes, ctx, params, depth)?;
-                let (rt, _) =
-                    infer_expr_type(right, scope, store, outer, ctes, ctx, params, depth)?;
-                let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
-                    ColumnType::Double
-                } else if matches!(lt, ColumnType::Decimal { .. })
-                    || matches!(rt, ColumnType::Decimal { .. })
-                {
-                    let ls = match lt {
-                        ColumnType::Decimal { scale, .. } => scale,
-                        _ => 0,
-                    };
-                    let rs = match rt {
-                        ColumnType::Decimal { scale, .. } => scale,
-                        _ => 0,
-                    };
-                    ColumnType::Decimal {
-                        precision: MAX_DECIMAL_PRECISION,
-                        scale: ls.max(rs),
-                    }
-                } else {
-                    ColumnType::BigInt
-                };
-                Ok((out_ct, false))
+                let not_null = matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul);
+                Ok((arithmetic_type(*op, lt, rt), not_null && lnn && rnn))
             }
             _ => Ok((ColumnType::BigInt, false)),
         },
@@ -9611,24 +9694,41 @@ fn infer_expr_type(
                         nn0,
                     ))
                 }
-                ScalarFunc::Length
-                | ScalarFunc::CharLength
-                | ScalarFunc::Floor
-                | ScalarFunc::Ceil => {
+                ScalarFunc::Length | ScalarFunc::CharLength => {
                     let (_, nn) =
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
                     Ok((ColumnType::BigInt, nn))
+                }
+                ScalarFunc::Floor | ScalarFunc::Ceil => {
+                    let (ct, nn) =
+                        infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
+                    let out = match ct {
+                        ColumnType::Float | ColumnType::Double => ColumnType::Double,
+                        // A long `DECIMAL` keeps its type. Computed expressions carry the
+                        // maximum precision, which says nothing about their size.
+                        ColumnType::Decimal { precision, scale }
+                            if precision < MAX_DECIMAL_PRECISION
+                                && precision.saturating_sub(scale) >= 18 =>
+                        {
+                            ColumnType::Decimal {
+                                precision,
+                                scale: 0,
+                            }
+                        }
+                        _ if is_unsigned_type(ct) => ColumnType::BigIntUnsigned,
+                        _ => ColumnType::BigInt,
+                    };
+                    Ok((out, nn))
                 }
                 ScalarFunc::Abs => {
                     let (ct, nn) =
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
                     let out = match ct {
-                        ColumnType::Double | ColumnType::Varchar(_) | ColumnType::Text => {
-                            ColumnType::Double
-                        }
+                        _ if is_approximate_type(ct) => ColumnType::Double,
                         ColumnType::Decimal { precision, scale } => {
                             ColumnType::Decimal { precision, scale }
                         }
+                        _ if is_unsigned_type(ct) => ColumnType::BigIntUnsigned,
                         _ => ColumnType::BigInt,
                     };
                     Ok((out, nn))
@@ -9642,9 +9742,7 @@ fn infer_expr_type(
                         nn = nn && dnn;
                     }
                     let out = match ct {
-                        ColumnType::Double | ColumnType::Varchar(_) | ColumnType::Text => {
-                            ColumnType::Double
-                        }
+                        _ if is_approximate_type(ct) => ColumnType::Double,
                         ColumnType::Decimal { precision, scale } => {
                             let out_scale = match args.get(1) {
                                 None
@@ -9669,6 +9767,7 @@ fn infer_expr_type(
                                 scale: out_scale,
                             }
                         }
+                        _ if is_unsigned_type(ct) => ColumnType::BigIntUnsigned,
                         _ => ColumnType::BigInt,
                     };
                     Ok((out, nn))
@@ -9678,26 +9777,7 @@ fn infer_expr_type(
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
                     let (rt, _) =
                         infer_expr_type(&args[1], scope, store, outer, ctes, ctx, params, depth)?;
-                    let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
-                        ColumnType::Double
-                    } else if matches!(lt, ColumnType::Decimal { .. })
-                        || matches!(rt, ColumnType::Decimal { .. })
-                    {
-                        let ls = match lt {
-                            ColumnType::Decimal { scale, .. } => scale,
-                            _ => 0,
-                        };
-                        let rs = match rt {
-                            ColumnType::Decimal { scale, .. } => scale,
-                            _ => 0,
-                        };
-                        ColumnType::Decimal {
-                            precision: MAX_DECIMAL_PRECISION,
-                            scale: ls.max(rs),
-                        }
-                    } else {
-                        ColumnType::BigInt
-                    };
+                    let out_ct = arithmetic_type(BinaryOp::Mod, lt, rt);
                     Ok((out_ct, false))
                 }
                 ScalarFunc::Now => {
@@ -9792,36 +9872,14 @@ fn infer_expr_type(
             args,
         } => match func {
             AggFunc::CountStar | AggFunc::Count => Ok((ColumnType::BigInt, true)),
-            AggFunc::Sum => {
+            AggFunc::Sum | AggFunc::Avg => {
                 let arg_ct = if let Some(a) = args.first() {
                     infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0
                 } else {
                     ColumnType::BigInt
                 };
-                let out_ct = match arg_ct {
-                    ColumnType::Double => ColumnType::Double,
-                    ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
-                        precision: MAX_DECIMAL_PRECISION,
-                        scale,
-                    },
-                    _ => ColumnType::BigInt,
-                };
-                Ok((out_ct, false))
-            }
-            AggFunc::Avg => {
-                let arg_ct = if let Some(a) = args.first() {
-                    infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0
-                } else {
-                    ColumnType::Double
-                };
-                let out_ct = match arg_ct {
-                    ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
-                        precision: MAX_DECIMAL_PRECISION,
-                        scale: scale.saturating_add(4).min(MAX_DECIMAL_SCALE),
-                    },
-                    _ => ColumnType::Double,
-                };
-                Ok((out_ct, false))
+                let avg = matches!(func, AggFunc::Avg);
+                Ok((sum_or_avg_type(arg_ct, avg), false))
             }
             AggFunc::Min | AggFunc::Max => {
                 let (ct, _) = if let Some(a) = args.first() {
@@ -9862,36 +9920,14 @@ fn infer_expr_type(
                 };
                 Ok((ct, false))
             }
-            WindowFunc::Sum => {
+            WindowFunc::Sum | WindowFunc::Avg => {
                 let arg_ct = if let Some(a) = args.first() {
                     infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0
                 } else {
                     ColumnType::BigInt
                 };
-                let out_ct = match arg_ct {
-                    ColumnType::Double => ColumnType::Double,
-                    ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
-                        precision: MAX_DECIMAL_PRECISION,
-                        scale,
-                    },
-                    _ => ColumnType::BigInt,
-                };
-                Ok((out_ct, false))
-            }
-            WindowFunc::Avg => {
-                let arg_ct = if let Some(a) = args.first() {
-                    infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0
-                } else {
-                    ColumnType::Double
-                };
-                let out_ct = match arg_ct {
-                    ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
-                        precision: MAX_DECIMAL_PRECISION,
-                        scale: scale.saturating_add(4).min(MAX_DECIMAL_SCALE),
-                    },
-                    _ => ColumnType::Double,
-                };
-                Ok((out_ct, false))
+                let avg = matches!(func, WindowFunc::Avg);
+                Ok((sum_or_avg_type(arg_ct, avg), false))
             }
             WindowFunc::Min | WindowFunc::Max => {
                 let (ct, _) = if let Some(a) = args.first() {
@@ -11327,7 +11363,7 @@ fn eval_cast_to_i128(
                     Some(span),
                 ));
             }
-            let r = f64::from(*f).round();
+            let r = f64::from(*f).round_ties_even();
             const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
             if (-TWO_POW_63..TWO_POW_63).contains(&r) {
                 Ok(i128::from(r as i64))
@@ -11345,7 +11381,7 @@ fn eval_cast_to_i128(
                     Some(span),
                 ));
             }
-            let r = f.round();
+            let r = f.round_ties_even();
             const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
             if (-TWO_POW_63..TWO_POW_63).contains(&r) {
                 Ok(i128::from(r as i64))
@@ -11382,7 +11418,7 @@ fn eval_cast_to_i128(
         }
         EvalValue::Json(s) => match parse_json(s, Some(span)) {
             Ok(JsonValue::Int(n)) => Ok(i128::from(n)),
-            Ok(JsonValue::Double(f)) if f.is_finite() => Ok(f.round() as i128),
+            Ok(JsonValue::Double(f)) if f.is_finite() => Ok(f.round_ties_even() as i128),
             Ok(JsonValue::Bool(b)) => Ok(i128::from(b)),
             Ok(JsonValue::String(inner)) => eval_cast_to_i128(
                 &EvalValue::Text(Cow::Owned(inner)),
@@ -11420,21 +11456,9 @@ fn eval_cast_to_i128(
             let trimmed = s.trim();
             if let Ok(n) = trimmed.parse::<i128>() {
                 Ok(n)
-            } else if let Ok(d) = DecimalVal::parse_str(trimmed) {
-                Ok(d.to_i128_rounded())
-            } else if let Ok(f) = trimmed.parse::<f64>()
-                && f.is_finite()
-            {
-                let r = f.round();
-                const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-                if (-TWO_POW_63..TWO_POW_63).contains(&r) {
-                    Ok(i128::from(r as i64))
-                } else {
-                    Err(SqlError::scalar_out_of_range(
-                        format!("{target_label} value is out of range: '{s}'"),
-                        Some(span),
-                    ))
-                }
+            } else if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+                // Like MySQL, a cast reads only the integer digits of '12.5' or '1e3'.
+                Ok(parse_leading_int_nonstrict(trimmed))
             } else if !strict_mode {
                 Ok(parse_leading_int_nonstrict(s))
             } else {
@@ -11553,7 +11577,7 @@ fn eval_cast_value(
                     }
                     let norm = normalize_f64(f64::from(*f));
                     let fmt_prec = (usize::from(scale) + 4).min(usize::from(MAX_DECIMAL_SCALE));
-                    DecimalVal::parse_str(&format!("{norm}"))
+                    DecimalVal::parse_str(&format_f64(norm))
                         .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
                         .map_err(|msg| {
                             SqlError::scalar_out_of_range(
@@ -11573,7 +11597,7 @@ fn eval_cast_value(
                     }
                     let norm = normalize_f64(*f);
                     let fmt_prec = (usize::from(scale) + 4).min(usize::from(MAX_DECIMAL_SCALE));
-                    DecimalVal::parse_str(&format!("{norm}"))
+                    DecimalVal::parse_str(&format_f64(norm))
                         .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
                         .map_err(|msg| {
                             SqlError::scalar_out_of_range(
@@ -11624,7 +11648,7 @@ fn eval_cast_value(
                     Ok(JsonValue::Bool(b)) => DecimalVal::from_i128(i128::from(b)),
                     Ok(JsonValue::Double(f)) if f.is_finite() => {
                         let norm = normalize_f64(f);
-                        DecimalVal::parse_str(&format!("{norm}")).map_err(|_| {
+                        DecimalVal::parse_str(&format_f64(norm)).map_err(|_| {
                             SqlError::scalar_out_of_range(
                                 format!("DECIMAL({precision},{scale}) value is out of range"),
                                 Some(span),
@@ -11667,7 +11691,7 @@ fn eval_cast_value(
                         }
                         let norm = normalize_f64(f);
                         let fmt_prec = (usize::from(scale) + 4).min(usize::from(MAX_DECIMAL_SCALE));
-                        DecimalVal::parse_str(&format!("{norm}"))
+                        DecimalVal::parse_str(&format_f64(norm))
                             .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
                             .map_err(|_| {
                                 SqlError::scalar_out_of_range(
@@ -13584,20 +13608,21 @@ fn round_f64(f: f64, d: i32) -> f64 {
     if !f.is_finite() {
         return f;
     }
+    // MySQL rounds a `DOUBLE` with `rint`: halves go to the even neighbor.
     let out = if d == 0 {
-        f.round()
+        f.round_ties_even()
     } else if d > 0 {
         let factor = 10f64.powi(d.min(308));
         let scaled = f * factor;
         if scaled.is_finite() {
-            scaled.round() / factor
+            scaled.round_ties_even() / factor
         } else {
             f
         }
     } else {
         let factor = 10f64.powi(d.saturating_abs().min(308));
         if factor.is_finite() {
-            (f / factor).round() * factor
+            (f / factor).round_ties_even() * factor
         } else {
             0.0
         }
@@ -13605,23 +13630,19 @@ fn round_f64(f: f64, d: i32) -> f64 {
     normalize_f64(out)
 }
 
+/// `ROUND(n, d)` of an integer: only a negative `d` changes it.
+fn round_integer(n: i128, d: i32, span: Span) -> Result<i128, SqlError> {
+    if d >= 0 {
+        return Ok(n);
+    }
+    DecimalVal::from_i128(n)
+        .round_to(d)
+        .map(DecimalVal::unscaled)
+        .map_err(|msg| SqlError::scalar_out_of_range(format!("ROUND overflow: {msg}"), Some(span)))
+}
+
 fn floor_or_ceil_f64(f: f64, is_floor: bool, span: Span) -> Result<EvalValue<'static>, SqlError> {
-    if !f.is_finite() {
-        return Err(SqlError::scalar_out_of_range(
-            "Numeric value out of range",
-            Some(span),
-        ));
-    }
-    let v = if is_floor { f.floor() } else { f.ceil() };
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-    if (-TWO_POW_63..TWO_POW_63).contains(&v) {
-        Ok(EvalValue::Int(v as i128))
-    } else {
-        Err(SqlError::scalar_out_of_range(
-            "Numeric value out of range",
-            Some(span),
-        ))
-    }
+    finite_double(if is_floor { f.floor() } else { f.ceil() }, span)
 }
 
 fn eval_mod_values<'a>(
@@ -13677,6 +13698,9 @@ fn eval_mod_values<'a>(
             Ok(EvalValue::Null)
         } else if a == i128::MIN && b == -1 {
             Ok(EvalValue::Int(0))
+        } else if matches!(l, EvalValue::UInt(_)) {
+            // The remainder takes the dividend's sign and signedness.
+            Ok(u64::try_from(a % b).map_or(EvalValue::Int(a % b), EvalValue::UInt))
         } else {
             Ok(EvalValue::Int(a % b))
         }
@@ -13844,7 +13868,7 @@ fn eval_scalar_func<'a>(
                     _ => unreachable!(),
                 },
                 _ => {
-                    let s = eval_value_to_string(&v);
+                    let s = argument_text(&args[0], &v);
                     match func {
                         ScalarFunc::Length => s.len(),
                         ScalarFunc::CharLength => s.chars().count(),
@@ -13872,7 +13896,7 @@ fn eval_scalar_func<'a>(
                 if matches!(v, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
-                out.push_str(&eval_value_to_string(&v));
+                out.push_str(&argument_text(a, &v));
             }
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
@@ -13912,7 +13936,7 @@ fn eval_scalar_func<'a>(
                 if !first {
                     out.push_str(&sep_str);
                 }
-                out.push_str(&eval_value_to_string(&v));
+                out.push_str(&argument_text(a, &v));
                 first = false;
             }
             Ok(EvalValue::Text(Cow::Owned(out)))
@@ -14563,9 +14587,13 @@ fn eval_scalar_func<'a>(
             )?;
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
-                EvalValue::Int(n) => n.checked_abs().map(EvalValue::Int).ok_or_else(|| {
-                    SqlError::scalar_out_of_range("ABS integer overflow", Some(span))
-                }),
+                EvalValue::Int(n) => i64::try_from(n)
+                    .ok()
+                    .and_then(i64::checked_abs)
+                    .map(|v| EvalValue::Int(i128::from(v)))
+                    .ok_or_else(|| {
+                        SqlError::unsigned_out_of_range("BIGINT value is out of range", Some(span))
+                    }),
                 EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
                 EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
                 EvalValue::Bit { value, .. } => Ok(EvalValue::UInt(value)),
@@ -14632,7 +14660,6 @@ fn eval_scalar_func<'a>(
                     as i32,
             };
             let x_val = match x_val {
-                EvalValue::UInt(u) => EvalValue::Int(i128::from(u)),
                 EvalValue::Year(y) => EvalValue::Int(i128::from(y)),
                 EvalValue::Bit { value, .. } => EvalValue::Int(i128::from(value)),
                 EvalValue::Enum { idx, .. } => EvalValue::Int(i128::from(idx)),
@@ -14652,53 +14679,40 @@ fn eval_scalar_func<'a>(
                 other => other,
             };
             match x_val {
-                EvalValue::UInt(_)
-                | EvalValue::Year(_)
+                EvalValue::UInt(u) => round_integer(i128::from(u), d, span)
+                    .and_then(|v| {
+                        u64::try_from(v).map_err(|_| {
+                            SqlError::unsigned_out_of_range(
+                                "BIGINT UNSIGNED value is out of range",
+                                Some(span),
+                            )
+                        })
+                    })
+                    .map(EvalValue::UInt),
+                EvalValue::Year(_)
                 | EvalValue::Bit { .. }
                 | EvalValue::Enum { .. }
                 | EvalValue::Set { .. }
                 | EvalValue::Float32(_)
                 | EvalValue::Time(_) => unreachable!(),
                 EvalValue::Int(n) => {
-                    if d >= 0 {
-                        Ok(EvalValue::Int(n))
-                    } else {
-                        let r = DecimalVal::from_i128(n).round_to(d).map_err(|msg| {
-                            SqlError::scalar_out_of_range(
-                                format!("ROUND overflow: {msg}"),
-                                Some(span),
-                            )
-                        })?;
-                        Ok(EvalValue::Int(r.unscaled()))
+                    let v = round_integer(n, d, span)?;
+                    match i64::try_from(v) {
+                        Ok(_) => Ok(EvalValue::Int(v)),
+                        Err(_) => Err(SqlError::unsigned_out_of_range(
+                            "BIGINT value is out of range",
+                            Some(span),
+                        )),
                     }
                 }
-                EvalValue::Bool(b) => {
-                    let n = i128::from(b);
-                    if d >= 0 {
-                        Ok(EvalValue::Int(n))
-                    } else {
-                        let r = DecimalVal::from_i128(n).round_to(d).map_err(|msg| {
-                            SqlError::scalar_out_of_range(
-                                format!("ROUND overflow: {msg}"),
-                                Some(span),
-                            )
-                        })?;
-                        Ok(EvalValue::Int(r.unscaled()))
-                    }
-                }
+                EvalValue::Bool(b) => round_integer(i128::from(b), d, span).map(EvalValue::Int),
                 EvalValue::Decimal(dec) => dec.round_to(d).map(EvalValue::Decimal).map_err(|msg| {
                     SqlError::scalar_out_of_range(format!("ROUND overflow: {msg}"), Some(span))
                 }),
                 EvalValue::Float(f) => Ok(EvalValue::Float(round_f64(f, d))),
+                // A string is rounded as a `DOUBLE`, as in MySQL.
                 EvalValue::Text(ref s) => {
-                    if let Ok(dec) = DecimalVal::parse_str(s) {
-                        dec.round_to(d).map(EvalValue::Decimal).map_err(|msg| {
-                            SqlError::scalar_out_of_range(
-                                format!("ROUND overflow: {msg}"),
-                                Some(span),
-                            )
-                        })
-                    } else if let Ok(f) = s.trim().parse::<f64>()
+                    if let Ok(f) = s.trim().parse::<f64>()
                         && f.is_finite()
                     {
                         Ok(EvalValue::Float(round_f64(f, d)))
@@ -14734,21 +14748,23 @@ fn eval_scalar_func<'a>(
                 EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(i128::from(idx))),
                 EvalValue::Set { bits, .. } => Ok(EvalValue::UInt(bits)),
                 EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
-                EvalValue::Decimal(d) => Ok(EvalValue::Int(if is_floor {
-                    d.floor_i128()
-                } else {
-                    d.ceil_i128()
-                })),
+                EvalValue::Decimal(d) => {
+                    let n = if is_floor {
+                        d.floor_i128()
+                    } else {
+                        d.ceil_i128()
+                    };
+                    // Past `BIGINT` the result stays a `DECIMAL`.
+                    Ok(if i64::try_from(n).is_ok() {
+                        EvalValue::Int(n)
+                    } else {
+                        EvalValue::Decimal(DecimalVal::from_i128(n))
+                    })
+                }
                 EvalValue::Float32(f) => floor_or_ceil_f64(f64::from(f), is_floor, span),
                 EvalValue::Float(f) => floor_or_ceil_f64(f, is_floor, span),
                 EvalValue::Text(ref s) => {
-                    if let Ok(d) = DecimalVal::parse_str(s) {
-                        Ok(EvalValue::Int(if is_floor {
-                            d.floor_i128()
-                        } else {
-                            d.ceil_i128()
-                        }))
-                    } else if let Ok(f) = s.trim().parse::<f64>()
+                    if let Ok(f) = s.trim().parse::<f64>()
                         && f.is_finite()
                     {
                         floor_or_ceil_f64(f, is_floor, span)
@@ -15462,17 +15478,8 @@ fn eval_expr_with_upsert<'a>(
     match &expr.kind {
         ExprKind::NullLit => Ok(EvalValue::Null),
         ExprKind::BoolLit(b) => Ok(EvalValue::Bool(*b)),
-        ExprKind::IntLit(n) => Ok(EvalValue::Int(*n)),
-        ExprKind::DecLit(raw) => {
-            DecimalVal::parse_str(raw)
-                .map(EvalValue::Decimal)
-                .map_err(|msg| {
-                    SqlError::scalar_out_of_range(
-                        format!("Decimal literal '{raw}': {msg}"),
-                        Some(expr.span),
-                    )
-                })
-        }
+        ExprKind::IntLit(n) => Ok(integer_literal(*n)),
+        ExprKind::DecLit(raw) => Ok(numeric_literal(raw)),
         ExprKind::StrLit(s) => Ok(EvalValue::Text(Cow::Borrowed(s.as_ref()))),
         ExprKind::HexLit(bytes) => Ok(EvalValue::Bytes(Cow::Borrowed(bytes.as_ref()))),
         ExprKind::BitLit(value, width) => Ok(EvalValue::Bit {
@@ -15714,10 +15721,18 @@ fn eval_expr_with_upsert<'a>(
             match eval_expr_with_upsert(
                 inner, scope, src, aliases, ctx, params, context, upsert, subq,
             )? {
-                EvalValue::Int(n) => n.checked_neg().map(EvalValue::Int).ok_or_else(|| {
-                    SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
-                }),
-                EvalValue::UInt(u) => Ok(EvalValue::Int(-i128::from(u))),
+                // Beyond `BIGINT` on either side the result is a `DECIMAL`, as in MySQL.
+                EvalValue::Int(n) => n
+                    .checked_neg()
+                    .map(|v| match i64::try_from(v) {
+                        Ok(_) => EvalValue::Int(v),
+                        Err(_) => EvalValue::Decimal(DecimalVal::from_i128(v)),
+                    })
+                    .ok_or_else(|| {
+                        SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
+                    }),
+                EvalValue::UInt(u) if u <= 1 << 63 => Ok(EvalValue::Int(-i128::from(u))),
+                EvalValue::UInt(u) => Ok(EvalValue::Decimal(DecimalVal::from_i128(-i128::from(u)))),
                 EvalValue::Year(y) => Ok(EvalValue::Int(-i128::from(y))),
                 EvalValue::Bit { value, .. } => Ok(EvalValue::Int(-i128::from(value))),
                 EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(-i128::from(idx))),
@@ -15764,9 +15779,12 @@ fn eval_expr_with_upsert<'a>(
             expr: inner,
             target,
         } => {
-            let val = eval_expr_with_upsert(
+            let mut val = eval_expr_with_upsert(
                 inner, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
+            if matches!(target, CastType::Char(_)) && matches!(val, EvalValue::Float(_)) {
+                val = EvalValue::Text(Cow::Owned(argument_text(inner, &val)));
+            }
             eval_cast_value(val, *target, ctx.config.strict_mode, expr.span)
         }
         ExprKind::ScalarSubquery(query) => {
@@ -15936,76 +15954,7 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
-                    return Ok(EvalValue::Null);
-                }
-                if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
-                    || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
-                {
-                    let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
-                        return Err(SqlError::type_error(
-                            "Arithmetic operators require numeric operands",
-                            Some(expr.span),
-                        ));
-                    };
-                    return Ok(EvalValue::Float(eval_f64_arith(*op, a, b)));
-                }
-                if matches!(l, EvalValue::Decimal(_)) || matches!(r, EvalValue::Decimal(_)) {
-                    let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) else {
-                        return Err(SqlError::type_error(
-                            "Arithmetic operators require numeric operands",
-                            Some(expr.span),
-                        ));
-                    };
-                    let res = match op {
-                        BinaryOp::Add => a.checked_add(b),
-                        BinaryOp::Sub => a.checked_sub(b),
-                        BinaryOp::Mul => a.checked_mul(b),
-                        _ => unreachable!(),
-                    };
-                    return res.map(EvalValue::Decimal).ok_or_else(|| {
-                        SqlError::scalar_out_of_range(
-                            "Decimal arithmetic overflow",
-                            Some(expr.span),
-                        )
-                    });
-                }
-                if let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) {
-                    let any_uint =
-                        matches!(l, EvalValue::UInt(_)) || matches!(r, EvalValue::UInt(_));
-                    let res = match op {
-                        BinaryOp::Add => a.checked_add(b),
-                        BinaryOp::Sub => a.checked_sub(b),
-                        BinaryOp::Mul => a.checked_mul(b),
-                        _ => unreachable!(),
-                    };
-                    match res {
-                        Some(v) if any_uint && (v < 0 || v > i128::from(u64::MAX)) => {
-                            Err(SqlError::unsigned_out_of_range(
-                                "BIGINT UNSIGNED value is out of range",
-                                Some(expr.span),
-                            ))
-                        }
-                        Some(v) if any_uint => Ok(EvalValue::UInt(v as u64)),
-                        Some(v) => Ok(EvalValue::Int(v)),
-                        None => Err(if any_uint {
-                            SqlError::unsigned_out_of_range(
-                                "BIGINT UNSIGNED value is out of range",
-                                Some(expr.span),
-                            )
-                        } else {
-                            SqlError::scalar_out_of_range(
-                                "Integer arithmetic overflow",
-                                Some(expr.span),
-                            )
-                        }),
-                    }
-                } else {
-                    Err(SqlError::type_error(
-                        "Arithmetic operators require numeric operands",
-                        Some(expr.span),
-                    ))
-                }
+                eval_arithmetic(*op, l, r, expr.span)
             }
             BinaryOp::Div => {
                 let l = eval_expr_with_upsert(
@@ -16037,14 +15986,7 @@ fn eval_expr_with_upsert<'a>(
                     if b == 0.0 {
                         return Ok(EvalValue::Null);
                     }
-                    let q = a / b;
-                    if !q.is_finite() {
-                        return Err(SqlError::scalar_out_of_range(
-                            "DOUBLE value is out of range in division",
-                            Some(expr.span),
-                        ));
-                    }
-                    return Ok(EvalValue::Float(normalize_f64(q)));
+                    return finite_double(a / b, expr.span);
                 }
                 if let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) {
                     match a.checked_div(b) {
@@ -16181,43 +16123,50 @@ fn eval_expr_with_upsert<'a>(
     }
 }
 
-fn eval_f64_arith(op: BinaryOp, a: f64, b: f64) -> f64 {
-    normalize_f64(match op {
-        BinaryOp::Add => a + b,
-        BinaryOp::Sub => a - b,
-        BinaryOp::Mul => a * b,
-        _ => unreachable!(),
-    })
+fn finite_double(v: f64, span: Span) -> Result<EvalValue<'static>, SqlError> {
+    if v.is_finite() {
+        Ok(EvalValue::Float(normalize_f64(v)))
+    } else {
+        Err(SqlError::unsigned_out_of_range(
+            "DOUBLE value is out of range",
+            Some(span),
+        ))
+    }
 }
 
-fn eval_value_binary_arith(
-    lv: &Value,
-    rv: &Value,
+/// `+`, `-` and `*` of two values.
+fn eval_arithmetic(
     op: BinaryOp,
+    l: EvalValue<'_>,
+    r: EvalValue<'_>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
-    let l = value_to_eval(lv);
-    let r = value_to_eval(rv);
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
+    let non_numeric =
+        || SqlError::type_error("Arithmetic operators require numeric operands", Some(span));
     if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
         || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
     {
         let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
-            return Err(SqlError::type_error(
-                "Arithmetic operators require numeric operands",
-                Some(span),
-            ));
+            return Err(non_numeric());
         };
-        return Ok(EvalValue::Float(eval_f64_arith(op, a, b)));
+        let v = match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            _ => unreachable!(),
+        };
+        // An operand that is already not finite (an overflowed aggregate) is passed on.
+        if !(a.is_finite() && b.is_finite()) {
+            return Ok(EvalValue::Float(normalize_f64(v)));
+        }
+        return finite_double(v, span);
     }
     if matches!(l, EvalValue::Decimal(_)) || matches!(r, EvalValue::Decimal(_)) {
         let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) else {
-            return Err(SqlError::type_error(
-                "Arithmetic operators require numeric operands",
-                Some(span),
-            ));
+            return Err(non_numeric());
         };
         let res = match op {
             BinaryOp::Add => a.checked_add(b),
@@ -16229,35 +16178,38 @@ fn eval_value_binary_arith(
             SqlError::scalar_out_of_range("Decimal arithmetic overflow", Some(span))
         });
     }
-    if let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) {
-        let any_uint = matches!(l, EvalValue::UInt(_)) || matches!(r, EvalValue::UInt(_));
-        let res = match op {
-            BinaryOp::Add => a.checked_add(b),
-            BinaryOp::Sub => a.checked_sub(b),
-            BinaryOp::Mul => a.checked_mul(b),
-            _ => unreachable!(),
-        };
-        match res {
-            Some(v) if any_uint && (v < 0 || v > i128::from(u64::MAX)) => {
-                Err(SqlError::unsigned_out_of_range(
-                    "BIGINT UNSIGNED value is out of range",
-                    Some(span),
-                ))
-            }
-            Some(v) if any_uint => Ok(EvalValue::UInt(v as u64)),
-            Some(v) => Ok(EvalValue::Int(v)),
-            None => Err(if any_uint {
+    let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) else {
+        return Err(non_numeric());
+    };
+    let any_uint = matches!(l, EvalValue::UInt(_)) || matches!(r, EvalValue::UInt(_));
+    let res = match op {
+        BinaryOp::Add => a.checked_add(b),
+        BinaryOp::Sub => a.checked_sub(b),
+        BinaryOp::Mul => a.checked_mul(b),
+        _ => unreachable!(),
+    };
+    if any_uint {
+        res.and_then(|v| u64::try_from(v).ok())
+            .map(EvalValue::UInt)
+            .ok_or_else(|| {
                 SqlError::unsigned_out_of_range("BIGINT UNSIGNED value is out of range", Some(span))
-            } else {
-                SqlError::scalar_out_of_range("Integer arithmetic overflow", Some(span))
-            }),
-        }
+            })
     } else {
-        Err(SqlError::type_error(
-            "Arithmetic operators require numeric operands",
-            Some(span),
-        ))
+        res.and_then(|v| i64::try_from(v).ok())
+            .map(|v| EvalValue::Int(i128::from(v)))
+            .ok_or_else(|| {
+                SqlError::unsigned_out_of_range("BIGINT value is out of range", Some(span))
+            })
     }
+}
+
+fn eval_value_binary_arith(
+    lv: &Value,
+    rv: &Value,
+    op: BinaryOp,
+    span: Span,
+) -> Result<EvalValue<'static>, SqlError> {
+    eval_arithmetic(op, value_to_eval(lv), value_to_eval(rv), span)
 }
 
 #[derive(Clone, Copy)]
@@ -16431,7 +16383,8 @@ impl SumAcc {
     fn finalize_sum_eval(self) -> EvalValue<'static> {
         match self {
             Self::Empty => EvalValue::Null,
-            Self::Int(s) => EvalValue::Int(s),
+            // `SUM` of integers is `DECIMAL`, which holds more than `BIGINT`.
+            Self::Int(s) => EvalValue::Decimal(DecimalVal::from_i128(s)),
             Self::Decimal(d) => EvalValue::Decimal(d),
             Self::Float(f) => EvalValue::Float(normalize_f64(f)),
         }
@@ -16441,18 +16394,19 @@ impl SumAcc {
         if count == 0 {
             return Ok(EvalValue::Null);
         }
-        match self {
-            Self::Empty => Ok(EvalValue::Null),
-            Self::Int(s) => Ok(EvalValue::Float(normalize_f64((s as f64) / (count as f64)))),
-            Self::Float(f) => Ok(EvalValue::Float(normalize_f64(f / (count as f64)))),
-            Self::Decimal(d) => match d.checked_div(DecimalVal::from_i128(i128::from(count))) {
-                Ok(Some(q)) => Ok(EvalValue::Decimal(q)),
-                Ok(None) => Ok(EvalValue::Null),
-                Err(msg) => Err(SqlError::scalar_out_of_range(
-                    format!("AVG overflow: {msg}"),
-                    Some(span),
-                )),
-            },
+        let sum = match self {
+            Self::Empty => return Ok(EvalValue::Null),
+            Self::Float(f) => return Ok(EvalValue::Float(normalize_f64(f / (count as f64)))),
+            Self::Int(s) => DecimalVal::from_i128(s),
+            Self::Decimal(d) => d,
+        };
+        match sum.checked_div(DecimalVal::from_i128(i128::from(count))) {
+            Ok(Some(q)) => Ok(EvalValue::Decimal(q)),
+            Ok(None) => Ok(EvalValue::Null),
+            Err(msg) => Err(SqlError::scalar_out_of_range(
+                format!("AVG overflow: {msg}"),
+                Some(span),
+            )),
         }
     }
 }
@@ -16542,13 +16496,16 @@ fn eval_aggregate(
                     continue;
                 }
                 if let Some(ref mut s) = seen {
-                    let sql_v = v.to_sql_value(arg_expr.span)?;
+                    let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
-                    if !s.insert(GroupKey::with_collation(sql_v, coll)) {
-                        continue;
-                    }
+                    s.insert(GroupKey::with_collation(sql_v, coll));
+                    continue;
                 }
                 let _ = acc.add_eval(&v, "SUM", span)?;
+            }
+            // Distinct values are added in key order, as MySQL does (it matters for `DOUBLE`).
+            for key in seen.iter().flatten() {
+                let _ = acc.add_eval(&value_to_eval(&key.val), "SUM", span)?;
             }
             Ok(acc.finalize_sum_eval())
         }
@@ -16576,13 +16533,17 @@ fn eval_aggregate(
                     continue;
                 }
                 if let Some(ref mut s) = seen {
-                    let sql_v = v.to_sql_value(arg_expr.span)?;
+                    let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
-                    if !s.insert(GroupKey::with_collation(sql_v, coll)) {
-                        continue;
-                    }
+                    s.insert(GroupKey::with_collation(sql_v, coll));
+                    continue;
                 }
                 if acc.add_eval(&v, "AVG", span)? {
+                    count += 1;
+                }
+            }
+            for key in seen.iter().flatten() {
+                if acc.add_eval(&value_to_eval(&key.val), "AVG", span)? {
                     count += 1;
                 }
             }
@@ -20227,7 +20188,7 @@ fn coerce_recursive_cte_value(
                 if !raw.is_finite() {
                     return Err(SqlError::out_of_range(col_name, 1));
                 }
-                let rounded = raw.round();
+                let rounded = raw.round_ties_even();
                 if rounded < i128::MIN as f64 || rounded > i128::MAX as f64 {
                     return Err(SqlError::out_of_range(col_name, 1));
                 }
@@ -20335,7 +20296,7 @@ fn coerce_recursive_cte_value(
                     if !raw.is_finite() {
                         return Err(SqlError::out_of_range(col_name, 1));
                     }
-                    DecimalVal::parse_str(&format!("{raw}"))
+                    DecimalVal::parse_str(&format_f64(raw))
                         .map_err(|_| SqlError::out_of_range(col_name, 1))?
                 }
                 Value::Text(s) => DecimalVal::parse_str(s.trim())
@@ -24408,10 +24369,40 @@ pub fn execute_select(
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
     let qr = execute_select_inner(store, stmt, ctx, params, None, None, 0, false, None)?;
-    Ok(QueryOutput::Rows {
-        columns: qr.columns,
-        rows: qr.rows,
-    })
+    Ok(client_rows(qr.columns, qr.rows))
+}
+
+/// Rows going back to the client keep only the fraction digits their decimals show.
+pub fn client_rows(columns: Vec<ColumnMeta>, mut rows: Vec<Vec<Value>>) -> QueryOutput {
+    if columns
+        .iter()
+        .any(|c| matches!(c.col_type, ColumnType::Decimal { .. }))
+    {
+        for value in rows.iter_mut().flatten() {
+            if let Value::Decimal(d) = value
+                && d.has_hidden()
+            {
+                *d = d.rounded();
+            }
+        }
+    }
+    QueryOutput::Rows { columns, rows }
+}
+
+/// MySQL materializes the input of window functions and `DISTINCT` aggregates, which keeps
+/// only the shown digits of a quotient.
+fn as_materialized(v: EvalValue<'_>) -> EvalValue<'_> {
+    match v {
+        EvalValue::Decimal(d) if d.has_hidden() => EvalValue::Decimal(d.rounded()),
+        other => other,
+    }
+}
+
+fn materialized_value(v: Value) -> Value {
+    match v {
+        Value::Decimal(d) if d.has_hidden() => Value::Decimal(d.rounded()),
+        other => other,
+    }
 }
 
 /// Executes a `SELECT` statement and optionally captures its lightweight
@@ -24431,13 +24422,7 @@ pub fn execute_select_with_template(
     } else {
         None
     };
-    Ok((
-        QueryOutput::Rows {
-            columns: qr.columns,
-            rows: qr.rows,
-        },
-        template,
-    ))
+    Ok((client_rows(qr.columns, qr.rows), template))
 }
 
 pub fn execute_union(
@@ -24447,10 +24432,7 @@ pub fn execute_union(
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
     let qr = execute_union_inner(store, stmt, ctx, params, None, None, 0, false, None)?;
-    Ok(QueryOutput::Rows {
-        columns: qr.columns,
-        rows: qr.rows,
-    })
+    Ok(client_rows(qr.columns, qr.rows))
 }
 
 pub fn execute_query_body(
@@ -30860,7 +30842,7 @@ fn evaluate_windows<'a>(
                         } else {
                             Value::Null
                         };
-                        out_vals[cur_row_idx] = val;
+                        out_vals[cur_row_idx] = materialized_value(val);
                     }
                 }
                 WindowFunc::FirstValue
@@ -30950,7 +30932,7 @@ fn evaluate_windows<'a>(
                                     cache: subq_cache,
                                     uncorrelated,
                                 };
-                                part_vals.push(eval_projected_with_subq(
+                                part_vals.push(materialized_value(eval_projected_with_subq(
                                     &args[0],
                                     scope,
                                     sources[row_idx].into_eval_source(),
@@ -30959,7 +30941,7 @@ fn evaluate_windows<'a>(
                                     params,
                                     eval_ctx_name,
                                     Some(&mut sq),
-                                )?);
+                                )?));
                             }
                             match func {
                                 WindowFunc::FirstValue => {
@@ -31242,7 +31224,7 @@ fn evaluate_windows<'a>(
                                     None,
                                     Some(&mut sq),
                                 )?;
-                                part_evals.push(ev.into_owned());
+                                part_evals.push(as_materialized(ev).into_owned());
                             }
                             let func_name = match func {
                                 WindowFunc::Sum => "SUM",

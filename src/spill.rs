@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use crate::error::{ErrorCategory, SqlError};
 use crate::hash_join::{HashJoinKey, HashJoinKeyPart};
 use crate::storage::format::MAX_VALUE_BYTES;
-use crate::types::{DecimalVal, MAX_DECIMAL_SCALE, Value, normalize_f32, normalize_f64};
+use crate::types::{DecimalVal, MAX_DECIMAL_VALUE_SCALE, Value, normalize_f32, normalize_f64};
 
 /// Default per-query spill byte cap (`256 MiB`).
 pub const DEFAULT_MAX_SPILL_BYTES: u64 = 256 * 1024 * 1024;
@@ -672,13 +672,14 @@ pub fn encode_spill_row(out: &mut Vec<u8>, row: &[Value]) -> Result<(), SqlError
             }
             Value::Decimal(d) => {
                 let scale = d.scale();
-                if scale > MAX_DECIMAL_SCALE {
+                if scale > MAX_DECIMAL_VALUE_SCALE {
                     return Err(spill_io_err(format!(
                         "invalid decimal scale {scale} in spill row"
                     )));
                 }
                 out.push(TV_DECIMAL);
                 out.push(scale);
+                out.push(d.shown_scale());
                 out.extend_from_slice(&d.unscaled().to_le_bytes());
             }
             Value::Date(d) => {
@@ -832,13 +833,14 @@ pub fn decode_spill_row(bytes: &[u8], pos: &mut usize) -> Result<Vec<Value>, Sql
             }
             TV_DECIMAL => {
                 let scale = s_read(bytes, pos, 1)?[0];
-                if scale > MAX_DECIMAL_SCALE {
+                let shown = s_read(bytes, pos, 1)?[0];
+                if scale > MAX_DECIMAL_VALUE_SCALE || shown > scale {
                     return Err(spill_io_err(format!(
                         "invalid decimal scale {scale} in spill payload"
                     )));
                 }
                 let b: [u8; 16] = s_read(bytes, pos, 16)?.try_into().expect("len 16");
-                Value::Decimal(DecimalVal::new(i128::from_le_bytes(b), scale))
+                Value::Decimal(DecimalVal::with_shown(i128::from_le_bytes(b), scale, shown))
             }
             TV_DATE => Value::Date(s_read_u32(bytes, pos)? as i32),
             TV_DATETIME => {
@@ -1756,7 +1758,10 @@ mod tests {
         assert!(
             encode_spill_row(
                 &mut buf,
-                &[Value::Decimal(DecimalVal::new(1, MAX_DECIMAL_SCALE + 1))]
+                &[Value::Decimal(DecimalVal::new(
+                    1,
+                    MAX_DECIMAL_VALUE_SCALE + 1
+                ))]
             )
             .is_err()
         );
@@ -1770,7 +1775,7 @@ mod tests {
             0,
             0,
             TV_DECIMAL,
-            MAX_DECIMAL_SCALE + 1,
+            MAX_DECIMAL_VALUE_SCALE + 1,
             0,
             0,
             0,

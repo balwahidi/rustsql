@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::error::{ErrorCategory, Span, SqlError};
-use crate::types::{DecimalVal, normalize_f64};
+use crate::types::{DecimalVal, format_f64, normalize_f64};
 
 /// Maximum nesting depth permitted for JSON documents (matching MySQL 8.4's limit of 100).
 pub const MAX_JSON_DEPTH: usize = 100;
@@ -110,8 +110,7 @@ impl JsonValue {
                 let _ = write!(out, "{n}");
             }
             Self::Double(f) => {
-                let norm = normalize_f64(*f);
-                let s = format!("{norm}");
+                let s = format_f64(*f);
                 out.push_str(&s);
                 if !s.contains('.') && !s.contains('e') && !s.contains('E') {
                     out.push_str(".0");

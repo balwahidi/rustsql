@@ -19,6 +19,7 @@ use crate::fast_hash::{FastMap, FastSet};
 use crate::storage::format::{
     EncodedRow, INVALID_PAGE_ID, ValueRef, decode_row_projected, reconstruct_set_label,
 };
+use crate::types::MAX_DECIMAL_VALUE_SCALE;
 
 /// Rows between two checks for cancellation.
 const CANCEL_CHECK_ROWS: u64 = 256;
@@ -851,16 +852,6 @@ fn interpret_condition(
     )
 }
 
-/// `+`, `-` or `*` of two values.
-fn eval_arithmetic(
-    op: BinaryOp,
-    l: EvalValue<'_>,
-    r: EvalValue<'_>,
-    span: Span,
-) -> Result<EvalValue<'static>, SqlError> {
-    eval_value_binary_arith(&l.to_sql_value(span)?, &r.to_sql_value(span)?, op, span)
-}
-
 /// Calls `f` with each direct operand of an expression. Subqueries are not looked into.
 fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
     match &expr.kind {
@@ -1615,7 +1606,7 @@ enum KeyKind {
 }
 
 /// Digits after the point in the key form of a decimal.
-const KEY_DECIMAL_SCALE: u8 = MAX_DECIMAL_SCALE;
+const KEY_DECIMAL_SCALE: u8 = MAX_DECIMAL_VALUE_SCALE;
 
 /// Appends bytes that are equal for equal keys and that sort like the keys do. Returns `false` for
 /// a value that has no such form, or that is not of the same kind as the ones before it.
@@ -1669,6 +1660,8 @@ fn append_key(
             out.extend_from_slice(&bits.to_be_bytes());
         }
         EvalValue::Decimal(d) => {
+            // Quotients are compared as they are shown.
+            let d = d.rounded();
             let unit = pow10_i128(d.scale());
             let whole = d.unscaled().div_euclid(unit);
             let fraction =
@@ -1835,7 +1828,20 @@ impl<'p, 'e> Groups<'p, 'e> {
             if matches!(value, EvalValue::Null) {
                 continue;
             }
+            let value = if aggregate.distinct {
+                as_materialized(value)
+            } else {
+                value
+            };
             if aggregate.distinct && !matches!(acc, Accumulator::Extreme(_)) {
+                let exact = !matches!(
+                    value,
+                    EvalValue::Float(_) | EvalValue::Float32(_) | EvalValue::Text(_)
+                );
+                if !exact && !matches!(acc, Accumulator::Count(_)) {
+                    // The sum depends on the order, which is that of the values.
+                    return Ok(false);
+                }
                 match seen.insert(group, &value, aggregate.collation) {
                     None => return Ok(false),
                     Some(false) => continue,
@@ -1899,13 +1905,7 @@ impl<'p, 'e> Groups<'p, 'e> {
                     Some(Accumulator::Extreme(best)) => return Ok(best.unwrap_or(Value::Null)),
                     None => EvalValue::Null,
                 };
-                match value {
-                    // Too large for an integer value.
-                    EvalValue::Int(n) if i64::try_from(n).is_err() => {
-                        Ok(Value::Decimal(DecimalVal::from_i128(n)))
-                    }
-                    value => value.to_sql_value(span),
-                }
+                value.to_sql_value(span)
             };
             let column = if grouped {
                 order

@@ -204,6 +204,16 @@ impl SqlError {
         Self::new(ErrorCategory::RangeOverflow, 1264, "22003", message, span)
     }
 
+    pub fn illegal_double(literal: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            1367,
+            "22007",
+            format!("Illegal double '{literal}' value found during parsing"),
+            span,
+        )
+    }
+
     pub fn unsigned_out_of_range(message: impl Into<String>, span: Option<Span>) -> Self {
         Self::new(ErrorCategory::RangeOverflow, 1690, "22003", message, span)
     }

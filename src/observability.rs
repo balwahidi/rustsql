@@ -741,12 +741,6 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     #[derive(Clone, Copy)]
     enum LitPrefix {
         None,
-        /// Preceding `IntLit` or `DecLit` ended at this byte offset.
-        Num(usize),
-        /// Preceding scientific exponent `e`/`E` adjacent to a number ended at this byte offset.
-        Exp(usize),
-        /// Preceding `+`/`-` adjacent to `e`/`E` ended at this byte offset (tentatively pushed).
-        ExpSign(usize),
         /// Preceding 1-char `b`/`B`/`x`/`X` prefix ended at this byte offset (tentatively pushed).
         BitOrHex(usize),
     }
@@ -762,64 +756,14 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                 if matches!(tok.kind, TokenKind::Eof) {
                     break;
                 }
-                match (prefix, &tok.kind) {
-                    // Merge adjacent scientific exponents (`1e10`, `1.5E-3`), uppercase hex
-                    // (`0X...`), and bit literals (`0b...`/`0B...`) into the already-emitted `?`.
-                    (LitPrefix::Num(prev_end), TokenKind::Word(w))
-                        if tok.span.start == prev_end && !w.is_empty() =>
-                    {
-                        let b0 = w.as_bytes()[0];
-                        let tail = &w.as_bytes()[1..];
-                        if matches!(b0, b'e' | b'E')
-                            && (tail.is_empty() || tail.iter().all(u8::is_ascii_digit))
-                        {
-                            prefix = if tail.is_empty() {
-                                LitPrefix::Exp(tok.span.end)
-                            } else {
-                                LitPrefix::None
-                            };
-                            continue;
-                        }
-                        if (matches!(b0, b'x' | b'X')
-                            && !tail.is_empty()
-                            && tail.iter().all(u8::is_ascii_hexdigit))
-                            || (matches!(b0, b'b' | b'B')
-                                && !tail.is_empty()
-                                && tail.iter().all(u8::is_ascii_digit))
-                        {
-                            prefix = LitPrefix::None;
-                            continue;
-                        }
-                    }
-                    // Signed scientific exponent (`1.5E-3` / `1e+10`): tentatively record sign.
-                    (LitPrefix::Exp(prev_end), TokenKind::Plus | TokenKind::Minus)
-                        if tok.span.start == prev_end =>
-                    {
-                        tokens.push(Cow::Borrowed(if matches!(tok.kind, TokenKind::Plus) {
-                            "+"
-                        } else {
-                            "-"
-                        }));
-                        prefix = LitPrefix::ExpSign(tok.span.end);
-                        continue;
-                    }
-                    (LitPrefix::ExpSign(prev_end), TokenKind::IntLit(_))
-                        if tok.span.start == prev_end =>
-                    {
-                        tokens.pop(); // drop tentative `+`/`-`
-                        prefix = LitPrefix::None;
-                        continue;
-                    }
-                    // Bit/hex quoted literals (`b'0101'`, `B'...'`, `x'...'`, `X'...'`).
-                    (LitPrefix::BitOrHex(prev_end), TokenKind::StrLit(_))
-                        if tok.span.start == prev_end =>
-                    {
-                        tokens.pop(); // replace prefix letter with `?`
-                        tokens.push(Cow::Borrowed("?"));
-                        prefix = LitPrefix::None;
-                        continue;
-                    }
-                    _ => {}
+                // Bit/hex quoted literals (`b'0101'`, `B'...'`, `x'...'`, `X'...'`).
+                if let (LitPrefix::BitOrHex(prev_end), TokenKind::StrLit(_)) = (prefix, &tok.kind)
+                    && tok.span.start == prev_end
+                {
+                    tokens.pop(); // replace prefix letter with `?`
+                    tokens.push(Cow::Borrowed("?"));
+                    prefix = LitPrefix::None;
+                    continue;
                 }
 
                 prefix = LitPrefix::None;
@@ -845,13 +789,11 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                             Cow::Owned(format!("`{id}`"))
                         }
                     }
-                    TokenKind::IntLit(_) | TokenKind::DecLit(_) => {
-                        prefix = LitPrefix::Num(tok.span.end);
-                        Cow::Borrowed("?")
-                    }
-                    TokenKind::HexLit(_) | TokenKind::BitLit(_, _) | TokenKind::StrLit(_) => {
-                        Cow::Borrowed("?")
-                    }
+                    TokenKind::IntLit(_)
+                    | TokenKind::DecLit(_)
+                    | TokenKind::HexLit(_)
+                    | TokenKind::BitLit(_, _)
+                    | TokenKind::StrLit(_) => Cow::Borrowed("?"),
                     TokenKind::LParen => Cow::Borrowed("("),
                     TokenKind::RParen => Cow::Borrowed(")"),
                     TokenKind::Comma => Cow::Borrowed(","),

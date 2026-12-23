@@ -177,33 +177,33 @@ fn block_b3_window_functions_frames_ctes_grouped_and_errors() {
         vec![
             vec![
                 Value::Int(1),
-                Value::BigInt(100),
-                Value::BigInt(100),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(100, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(100, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
             vec![
                 Value::Int(2),
-                Value::BigInt(340),
-                Value::BigInt(220),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(220, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
             vec![
                 Value::Int(3),
-                Value::BigInt(340),
-                Value::BigInt(340),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
             vec![
                 Value::Int(4),
-                Value::BigInt(490),
-                Value::BigInt(490),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::Text("Alice".into()),
                 Value::Text("Dave".into())
             ],
@@ -223,25 +223,25 @@ fn block_b3_window_functions_frames_ctes_grouped_and_errors() {
         vec![
             vec![
                 Value::Int(1),
-                Value::BigInt(220),
-                Value::BigInt(270),
+                Value::Decimal(rustsql::DecimalVal::new(220, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(270, 0)),
                 Value::BigInt(2)
             ],
             vec![
                 Value::Int(2),
-                Value::BigInt(340),
-                Value::BigInt(150),
+                Value::Decimal(rustsql::DecimalVal::new(340, 0)),
+                Value::Decimal(rustsql::DecimalVal::new(150, 0)),
                 Value::BigInt(1)
             ],
             vec![
                 Value::Int(3),
-                Value::BigInt(390),
+                Value::Decimal(rustsql::DecimalVal::new(390, 0)),
                 Value::Null,
                 Value::BigInt(0)
             ],
             vec![
                 Value::Int(4),
-                Value::BigInt(270),
+                Value::Decimal(rustsql::DecimalVal::new(270, 0)),
                 Value::Null,
                 Value::BigInt(0)
             ],
@@ -277,15 +277,15 @@ fn block_b3_window_functions_frames_ctes_grouped_and_errors() {
         vec![
             vec![
                 Value::Text("eng".into()),
-                Value::BigInt(490),
+                Value::Decimal(rustsql::DecimalVal::new(490, 0)),
                 Value::BigInt(1),
-                Value::BigInt(490)
+                Value::Decimal(rustsql::DecimalVal::new(490, 0))
             ],
             vec![
                 Value::Text("sales".into()),
-                Value::BigInt(290),
+                Value::Decimal(rustsql::DecimalVal::new(290, 0)),
                 Value::BigInt(2),
-                Value::BigInt(780)
+                Value::Decimal(rustsql::DecimalVal::new(780, 0))
             ],
         ]
     );
@@ -354,8 +354,8 @@ fn block_b3_distinct_aggregates_and_right_cross_comma_joins() {
         vec![vec![
             Value::BigInt(2),
             Value::BigInt(3),
-            Value::BigInt(60),
-            Value::float(20.0),
+            Value::Decimal(rustsql::DecimalVal::new(60, 0)),
+            Value::Decimal(rustsql::DecimalVal::new(200_000, 4)),
         ]]
     );
     assert_eq!(
@@ -367,12 +367,12 @@ fn block_b3_distinct_aggregates_and_right_cross_comma_joins() {
             vec![
                 Value::Text("east".into()),
                 Value::BigInt(2),
-                Value::BigInt(30)
+                Value::Decimal(rustsql::DecimalVal::new(30, 0))
             ],
             vec![
                 Value::Text("west".into()),
                 Value::BigInt(1),
-                Value::BigInt(30)
+                Value::Decimal(rustsql::DecimalVal::new(30, 0))
             ],
         ]
     );
@@ -1432,20 +1432,20 @@ fn block_b3_pr7_devin_review_regressions() {
         vec![
             vec![
                 Value::Int(1),
-                Value::BigInt(30),
+                Value::Decimal(rustsql::DecimalVal::new(30, 0)),
                 Value::BigInt(2),
                 Value::Null
             ],
             vec![
                 Value::Int(2),
-                Value::BigInt(30),
+                Value::Decimal(rustsql::DecimalVal::new(30, 0)),
                 Value::BigInt(2),
                 Value::Int(10),
             ],
             vec![Value::Int(3), Value::Null, Value::BigInt(0), Value::Int(10)],
             vec![
                 Value::Int(4),
-                Value::BigInt(50),
+                Value::Decimal(rustsql::DecimalVal::new(50, 0)),
                 Value::BigInt(1),
                 Value::Int(20),
             ],
