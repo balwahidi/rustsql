@@ -10613,7 +10613,8 @@ fn derive_collation(
 ) -> Result<DerivedCollation, SqlError> {
     let numeric = DerivedCollation::numeric();
     let ignorable = DerivedCollation::ignorable();
-    let conn_coercible = DerivedCollation {
+    // Looked up on demand: it parses the session setting, and comparisons derive per row.
+    let conn_coercible = || DerivedCollation {
         collation: session_connection_collation(ctx),
         coercibility: Coercibility::Coercible,
     };
@@ -10621,7 +10622,7 @@ fn derive_collation(
     // A string built from numbers or dates takes the connection collation.
     let text = |d: DerivedCollation| {
         if d.coercibility >= Coercibility::Numeric {
-            conn_coercible
+            conn_coercible()
         } else {
             d
         }
@@ -10631,7 +10632,7 @@ fn derive_collation(
         if d.coercibility >= Coercibility::Numeric {
             numeric
         } else {
-            conn_coercible
+            conn_coercible()
         }
     };
     macro_rules! derive {
@@ -10655,9 +10656,9 @@ fn derive_collation(
         | ExprKind::IntLit(_)
         | ExprKind::DecLit(_)
         | ExprKind::ConnectionId => Ok(numeric),
-        ExprKind::StrLit(_) => Ok(conn_coercible),
+        ExprKind::StrLit(_) => Ok(conn_coercible()),
         ExprKind::Placeholder(idx) => {
-            Ok(runtime(RuntimeOperand::Param(*idx)).unwrap_or(conn_coercible))
+            Ok(runtime(RuntimeOperand::Param(*idx)).unwrap_or(conn_coercible()))
         }
         ExprKind::HexLit(_) | ExprKind::BitLit(_, _) => Ok(DerivedCollation {
             collation: Collation::Binary,
@@ -10683,12 +10684,12 @@ fn derive_collation(
             } else {
                 Ok(match resolve_sysvar(name, *var_scope, ctx, expr.span) {
                     Ok((ct, _)) if !ct.is_text_like() => numeric,
-                    _ => conn_coercible,
+                    _ => conn_coercible(),
                 })
             }
         }
         ExprKind::UserVar(name) => Ok(match ctx.get_user_var(name.as_ref()) {
-            Value::Text(_) | Value::Bytes(_) | Value::Json(_) | Value::Null => conn_coercible,
+            Value::Text(_) | Value::Bytes(_) | Value::Json(_) | Value::Null => conn_coercible(),
             _ => numeric,
         }),
         ExprKind::AssignUserVar { value, .. } => {
@@ -10696,7 +10697,7 @@ fn derive_collation(
             Ok(if assigned.coercibility == Coercibility::Numeric {
                 numeric
             } else {
-                conn_coercible
+                conn_coercible()
             })
         }
         ExprKind::CurrentUser => Ok(DerivedCollation {
@@ -10724,11 +10725,11 @@ fn derive_collation(
                 collation: Collation::Binary,
                 coercibility: Coercibility::Coercible,
             }),
-            CastType::Char(_) => Ok(conn_coercible),
+            CastType::Char(_) => Ok(conn_coercible()),
             _ => Ok(numeric),
         },
         ExprKind::SelectRef(idx) => {
-            Ok(aliases.map_or(conn_coercible, |am| am.items[*idx].derived_collation))
+            Ok(aliases.map_or(conn_coercible(), |am| am.items[*idx].derived_collation))
         }
         ExprKind::Column {
             schema,
@@ -10762,7 +10763,7 @@ fn derive_collation(
                     )),
                 }
             } else {
-                Ok(conn_coercible)
+                Ok(conn_coercible())
             }
         }
         ExprKind::ScalarSubquery(query) => {
@@ -10810,7 +10811,7 @@ fn derive_collation(
                 | ScalarFunc::Replace
                 | ScalarFunc::Lpad
                 | ScalarFunc::Rpad => Ok(text(derive!(first))),
-                ScalarFunc::Hex => Ok(conn_coercible),
+                ScalarFunc::Hex => Ok(conn_coercible()),
                 ScalarFunc::Unhex => Ok(DerivedCollation {
                     collation: Collation::Binary,
                     coercibility: Coercibility::Coercible,
@@ -10828,7 +10829,7 @@ fn derive_collation(
                 | ScalarFunc::JsonReplace
                 | ScalarFunc::JsonRemove => Ok(json),
                 ScalarFunc::AddTime | ScalarFunc::SubTime => Ok(temporal(derive!(first))),
-                ScalarFunc::Database | ScalarFunc::Version => Ok(conn_coercible),
+                ScalarFunc::Database | ScalarFunc::Version => Ok(conn_coercible()),
                 ScalarFunc::Length
                 | ScalarFunc::CharLength
                 | ScalarFunc::BitLength
@@ -13702,8 +13703,16 @@ fn as_result_type<'a, 'e: 'x, 'x>(
         return Ok(val);
     }
     for branch in branches {
-        // MySQL types a parameter from the other results, so it does not decide the type.
-        if matches!(branch.kind, ExprKind::Placeholder(_)) {
+        // Literals that are not strings need no lookup, which this per-row path would repeat.
+        // MySQL types a parameter from the other results, so it does not decide the type either.
+        if matches!(
+            branch.kind,
+            ExprKind::NullLit
+                | ExprKind::BoolLit(_)
+                | ExprKind::IntLit(_)
+                | ExprKind::DecLit(_)
+                | ExprKind::Placeholder(_)
+        ) {
             continue;
         }
         let c = operand_collation(branch, scope, aliases, ctx, params, subq)?;
