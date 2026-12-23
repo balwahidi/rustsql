@@ -12149,26 +12149,16 @@ impl Session {
                 ),
                 Some((primary_key, old_row)) => {
                     let mut new_row = old_row.clone();
-                    for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-                        new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                            resolve_update_default_value(&meta.schema, col_idx, ctx)?
-                        } else {
-                            let eval_val = eval_single_table_expr(
-                                &assign.value,
-                                Some(&meta.schema),
-                                Some(old_row.as_slice()),
-                                ctx,
-                                params,
-                                "field list",
-                            )?;
-                            coerce_for_column(
-                                eval_val,
-                                &meta.schema.columns[col_idx],
-                                1,
-                                ctx.config.strict_mode,
-                            )?
-                        };
-                    }
+                    apply_set_assignments(
+                        &meta.schema,
+                        None,
+                        &target_cols,
+                        &stmt.assignments,
+                        &mut new_row,
+                        1,
+                        ctx,
+                        params,
+                    )?;
                     let changed = new_row != old_row;
                     let affected_rows = if ctx.config.found_rows {
                         1
@@ -27613,6 +27603,43 @@ struct PreparedUpdate {
     changed: bool,
 }
 
+/// Applies the `SET` list of a single-table `UPDATE` to `row` as MySQL does: left to right, each
+/// value converted to its column's type before the next assignment reads it.
+#[allow(clippy::too_many_arguments)] // the statement parts plus the evaluation context
+fn apply_set_assignments(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    target_cols: &[usize],
+    assignments: &[crate::ast::Assignment<'_>],
+    row: &mut [Value],
+    row_num: usize,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    for (&col_idx, assign) in target_cols.iter().zip(assignments) {
+        row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+            resolve_update_default_value(schema, col_idx, ctx)?
+        } else {
+            let value = eval_single_table_expr_with_alias(
+                &assign.value,
+                Some(schema),
+                alias,
+                Some(&*row),
+                ctx,
+                params,
+                "field list",
+            )?;
+            coerce_for_column(
+                value,
+                &schema.columns[col_idx],
+                row_num,
+                ctx.config.strict_mode,
+            )?
+        };
+    }
+    Ok(())
+}
+
 fn prepare_updates(
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
@@ -27638,28 +27665,21 @@ fn prepare_updates(
         target_cols.push(idx);
     }
 
-    let strict_mode = ctx.config.strict_mode;
     let mut prepared = Vec::with_capacity(matched.len());
     let mut pk_changed_any = false;
 
     for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
-        for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-            new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                resolve_update_default_value(schema, col_idx, ctx)?
-            } else {
-                let eval_val = eval_single_table_expr_with_alias(
-                    &assign.value,
-                    Some(schema),
-                    alias,
-                    Some(old_row.as_slice()),
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-                coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?
-            };
-        }
+        apply_set_assignments(
+            schema,
+            alias,
+            &target_cols,
+            &stmt.assignments,
+            &mut new_row,
+            i + 1,
+            ctx,
+            params,
+        )?;
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(schema, &new_row, ctx, None)?;
@@ -31443,7 +31463,6 @@ fn exec_update_concurrent(
     )?;
 
     // 4. Evaluate SET assignments & coerce values (zero locks held).
-    let strict_mode = ctx.config.strict_mode;
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::with_capacity(matched.len());
     let mut pk_changed_any = false;
@@ -31451,22 +31470,16 @@ fn exec_update_concurrent(
 
     for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
-        for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-            new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                resolve_update_default_value(&schema, col_idx, ctx)?
-            } else {
-                let eval_val = eval_single_table_expr_with_alias(
-                    &assign.value,
-                    Some(&schema),
-                    alias,
-                    Some(old_row.as_slice()),
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-                coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?
-            };
-        }
+        apply_set_assignments(
+            &schema,
+            alias,
+            &target_cols,
+            &stmt.assignments,
+            &mut new_row,
+            i + 1,
+            ctx,
+            params,
+        )?;
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(&schema, &new_row, ctx, None)?;
@@ -34732,17 +34745,33 @@ fn evaluate_multi_update_rows(
     let mut matched_rows = 0u64;
     let mut changed_rows = 0u64;
 
+    // MySQL 8.4 updates the first table of the join while reading it: its assignments run left to
+    // right and the other tables see the new values. Every other table is updated after the join,
+    // from the rows as they were. The first one waits too if it is self-joined or if its primary
+    // key is assigned.
+    let in_place = scope.tables.first().is_some_and(|first| {
+        slot_order.contains(&0)
+            && scope.tables[1..]
+                .iter()
+                .all(|t| t.table_name != first.table_name)
+            && !targets
+                .iter()
+                .any(|&(s, c)| s == 0 && first.schema.pk_cols().contains(&c))
+    });
+    if in_place {
+        slot_order.sort_by_key(|&s| s != 0);
+    }
+
     for jr in jrows {
         let mut eff_row = jr.row.clone();
-        for (slot_idx, bt) in scope.tables.iter().enumerate() {
-            if let Some(ref ck) = jr.keys[slot_idx]
-                && let Some(tmap) = pending.get(&bt.table_name)
-                && let Some((_, cur)) = tmap.get(ck)
-            {
-                let start = bt.col_offset;
-                let end = start + bt.schema.columns.len();
-                eff_row[start..end].clone_from_slice(cur);
-            }
+        if in_place
+            && let Some(ref ck) = jr.keys[0]
+            && let Some((_, cur)) = pending
+                .get(&scope.tables[0].table_name)
+                .and_then(|m| m.get(ck))
+        {
+            let start = scope.tables[0].col_offset;
+            eff_row[start..start + cur.len()].clone_from_slice(cur);
         }
 
         for &slot_idx in &slot_order {
@@ -34782,14 +34811,10 @@ fn evaluate_multi_update_rows(
                     )?;
                     coerce_for_column(eval_val, &bt.schema.columns[col_idx], row_num, strict_mode)?
                 };
-                slot_new[col_idx] = coerced.clone();
-                for (other_idx, other_bt) in scope.tables.iter().enumerate() {
-                    if other_bt.table_name == bt.table_name
-                        && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
-                    {
-                        eff_row[other_bt.col_offset + col_idx] = coerced.clone();
-                    }
+                if in_place && slot_idx == 0 {
+                    eff_row[start + col_idx] = coerced.clone();
                 }
+                slot_new[col_idx] = coerced;
             }
 
             matched_rows += 1;
