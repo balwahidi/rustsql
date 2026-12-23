@@ -128,7 +128,7 @@ fn print_root_help() {
            --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)\n  \
            --replication-port <PORT>   Loopback replication listener port (0 for ephemeral)\n  \
            --max-replicas <N>          Max concurrent replicas (default: 16)\n  \
-           --wal-keep-bytes <BYTES>    In-memory WAL segment retention cap (default: 64 MiB when replication enabled)\n  \
+           --wal-keep-bytes <BYTES>    Completed WAL kept on disk in <data-dir>/rustsql.replwal for replicas (default: 1 GiB when replication enabled)\n  \
            --replica-of <HOST:PORT>    Start as async standby replicating from primary (password via RUSTSQL_REPLICA_PASSWORD or RUSTSQL_PASSWORD)\n  \
            --replica-user <USER>       Replication user for --replica-of (defaults to --user)\n  \
            --replica-tls-ca <PATH>     PEM CA certificate for TLS verification to --replica-of"

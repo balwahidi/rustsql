@@ -584,6 +584,9 @@ impl LoopbackServer {
                         .wal_keep_bytes
                         .unwrap_or(crate::storage::tx::DEFAULT_WAL_KEEP_BYTES);
                     wal.set_wal_keep_bytes(keep);
+                    if let Some(dir) = catalog.data_dir() {
+                        crate::storage::replwal::enable(dir, keep).map_err(io::Error::other)?;
+                    }
                 }
                 Some(Arc::new(crate::replication::ReplicationServer::bind(
                     rport,
