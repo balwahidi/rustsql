@@ -1,3 +1,5 @@
+mod correlated;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -384,9 +386,7 @@ fn value_matches_hash_domain(domain: HashJoinDomain, val: &Value) -> bool {
         Value::Null => true,
         Value::Float(f) if f.is_nan() => false,
         _ => match domain {
-            HashJoinDomain::Int => {
-                matches!(val, Value::TinyInt(_) | Value::Int(_) | Value::BigInt(_))
-            }
+            HashJoinDomain::Int => val.as_i128().is_some(),
             HashJoinDomain::Decimal => matches!(
                 val,
                 Value::TinyInt(_)
@@ -2611,6 +2611,8 @@ enum CachedSubquery {
     Scalar(Value),
     Exists(bool),
     InSet(CachedInSet),
+    /// How to run a correlated subquery fast, or `None` if it has to take the normal path.
+    Correlated(Option<std::rc::Rc<correlated::CorrelatedQuery>>),
 }
 
 /// Mutable execution context threaded into expression evaluation for subquery execution and
@@ -12008,21 +12010,34 @@ fn eval_scalar_subquery_val(
     } else {
         next_outer.as_ref().or(sq.outer)
     };
-    let QueryRows {
-        columns, mut rows, ..
-    } = execute_query_body_inner(
-        sq.store,
+    let found = correlated::run(
+        sq,
+        key,
         query,
+        eff_outer,
+        correlated::Want::Values,
         ctx,
         params,
-        eff_outer,
-        sq.ctes,
-        sq.depth + 1,
-        false,
     )?;
-    if columns.len() != 1 {
-        return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
-    }
+    let mut rows = match found {
+        Some(found) => found.rows,
+        None => {
+            let QueryRows { columns, rows, .. } = execute_query_body_inner(
+                sq.store,
+                query,
+                ctx,
+                params,
+                eff_outer,
+                sq.ctes,
+                sq.depth + 1,
+                false,
+            )?;
+            if columns.len() != 1 {
+                return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
+            }
+            rows
+        }
+    };
     let val = match rows.len() {
         0 => Value::Null,
         1 => rows.pop().expect("1 row").pop().expect("1 col"),
@@ -12078,17 +12093,31 @@ fn eval_exists_subquery(
     } else {
         next_outer.as_ref().or(sq.outer)
     };
-    let QueryRows { rows, .. } = execute_query_body_inner(
-        sq.store,
+    let found = correlated::run(
+        sq,
+        key,
         query,
+        eff_outer,
+        correlated::Want::Exists,
         ctx,
         params,
-        eff_outer,
-        sq.ctes,
-        sq.depth + 1,
-        true,
     )?;
-    let exists = !rows.is_empty();
+    let exists = match found {
+        Some(found) => !found.rows.is_empty(),
+        None => {
+            let QueryRows { rows, .. } = execute_query_body_inner(
+                sq.store,
+                query,
+                ctx,
+                params,
+                eff_outer,
+                sq.ctes,
+                sq.depth + 1,
+                true,
+            )?;
+            !rows.is_empty()
+        }
+    };
     if is_uncorrelated {
         sq.cache.insert(key, CachedSubquery::Exists(exists));
     }
@@ -12156,28 +12185,43 @@ fn eval_in_subquery(
     } else {
         next_outer.as_ref().or(sq.outer)
     };
-    let QueryRows {
-        columns,
-        derived_collations,
-        rows,
-        ..
-    } = execute_query_body_inner(
-        sq.store,
+    let found = correlated::run(
+        sq,
+        key,
         query,
+        eff_outer,
+        correlated::Want::Values,
         ctx,
         params,
-        eff_outer,
-        sq.ctes,
-        sq.depth + 1,
-        false,
     )?;
-    if columns.len() != 1 {
-        return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
-    }
-    let rhs_coll = derived_collations
-        .first()
-        .copied()
-        .unwrap_or_else(DerivedCollation::ignorable);
+    let (rows, rhs_coll) = match found {
+        Some(found) => (found.rows, found.collation),
+        None => {
+            let QueryRows {
+                columns,
+                derived_collations,
+                rows,
+                ..
+            } = execute_query_body_inner(
+                sq.store,
+                query,
+                ctx,
+                params,
+                eff_outer,
+                sq.ctes,
+                sq.depth + 1,
+                false,
+            )?;
+            if columns.len() != 1 {
+                return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
+            }
+            let rhs_coll = derived_collations
+                .first()
+                .copied()
+                .unwrap_or_else(DerivedCollation::ignorable);
+            (rows, rhs_coll)
+        }
+    };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     if is_uncorrelated {
@@ -12308,28 +12352,43 @@ fn eval_quantified_subquery(
     } else {
         next_outer.as_ref().or(sq.outer)
     };
-    let QueryRows {
-        columns,
-        derived_collations,
-        rows,
-        ..
-    } = execute_query_body_inner(
-        sq.store,
+    let found = correlated::run(
+        sq,
+        key,
         query,
+        eff_outer,
+        correlated::Want::Values,
         ctx,
         params,
-        eff_outer,
-        sq.ctes,
-        sq.depth + 1,
-        false,
     )?;
-    if columns.len() != 1 {
-        return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
-    }
-    let rhs_coll = derived_collations
-        .first()
-        .copied()
-        .unwrap_or_else(DerivedCollation::ignorable);
+    let (rows, rhs_coll) = match found {
+        Some(found) => (found.rows, found.collation),
+        None => {
+            let QueryRows {
+                columns,
+                derived_collations,
+                rows,
+                ..
+            } = execute_query_body_inner(
+                sq.store,
+                query,
+                ctx,
+                params,
+                eff_outer,
+                sq.ctes,
+                sq.depth + 1,
+                false,
+            )?;
+            if columns.len() != 1 {
+                return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
+            }
+            let rhs_coll = derived_collations
+                .first()
+                .copied()
+                .unwrap_or_else(DerivedCollation::ignorable);
+            (rows, rhs_coll)
+        }
+    };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     if is_uncorrelated {
@@ -17561,6 +17620,9 @@ fn classify_i128_bound_bigint(n: i128) -> BoundConst {
     }
 }
 
+/// `2^53`: smaller whole numbers are all exact as `f64`.
+const MAX_EXACT_INT_IN_F64: f64 = 9_007_199_254_740_992.0;
+
 fn classify_bound_const(
     col_type: ColumnType,
     ev: &EvalValue<'_>,
@@ -17569,7 +17631,27 @@ fn classify_bound_const(
     check_col_const_type_compat(col_type, ev, span)?;
     match (col_type, ev) {
         (_, EvalValue::Null) => Ok(BoundConst::Null),
+        // An integer column compares with a DOUBLE as DOUBLE. Below 2^53 every integer has its own
+        // DOUBLE, so a whole number stands for exactly one integer.
+        (
+            ColumnType::TinyInt
+            | ColumnType::SmallInt
+            | ColumnType::MediumInt
+            | ColumnType::Int
+            | ColumnType::BigInt
+            | ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned,
+            EvalValue::Float(f),
+        ) if f.fract() == 0.0 && f.abs() < MAX_EXACT_INT_IN_F64 => {
+            classify_bound_const(col_type, &EvalValue::Int(*f as i128), span)
+        }
         (ColumnType::TinyInt, EvalValue::Int(n)) => Ok(classify_i128_bound_tinyint(*n)),
+        (ColumnType::TinyInt, EvalValue::UInt(u)) => {
+            Ok(classify_i128_bound_tinyint(i128::from(*u)))
+        }
         (ColumnType::TinyInt, EvalValue::Bool(b)) => {
             Ok(BoundConst::Exact(Value::TinyInt(i8::from(*b))))
         }
@@ -17694,6 +17776,7 @@ fn classify_bound_const(
         }
         (ColumnType::Double, EvalValue::Float(f)) => Ok(BoundConst::Exact(Value::float(*f))),
         (ColumnType::Double, EvalValue::Int(n)) => Ok(BoundConst::Exact(Value::float(*n as f64))),
+        (ColumnType::Double, EvalValue::UInt(u)) => Ok(BoundConst::Exact(Value::float(*u as f64))),
         (ColumnType::Double, EvalValue::Bool(b)) => {
             Ok(BoundConst::Exact(Value::float(f64::from(u8::from(*b)))))
         }
@@ -17704,6 +17787,7 @@ fn classify_bound_const(
             let d_opt = match ev {
                 EvalValue::Decimal(d) => Some(*d),
                 EvalValue::Int(n) => Some(DecimalVal::from_i128(*n)),
+                EvalValue::UInt(u) => Some(DecimalVal::from_i128(i128::from(*u))),
                 EvalValue::Bool(b) => Some(DecimalVal::from_i128(i128::from(*b))),
                 EvalValue::Text(s) => DecimalVal::parse_str(s).ok(),
                 _ => None,
@@ -19034,35 +19118,38 @@ fn plan_base_table_at(
 /// `DOUBLE` = `INT`, `VARCHAR` = `INT`, `DATETIME` = `DATE`) fall back to `NestedLoopScan` so
 /// index probes never miss valid SQL matches.
 fn is_join_probe_compatible(outer_type: ColumnType, inner_type: ColumnType) -> bool {
-    matches!(
-        (outer_type, inner_type),
-        (
-            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
-            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
-        ) | (
-            ColumnType::Decimal { .. },
-            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
-        ) | (
-            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt | ColumnType::Decimal { .. },
-            ColumnType::Decimal { .. },
-        ) | (
-            ColumnType::TinyInt
-                | ColumnType::Int
-                | ColumnType::BigInt
-                | ColumnType::Decimal { .. }
-                | ColumnType::Double,
-            ColumnType::Double,
-        ) | (
-            ColumnType::Varchar(_) | ColumnType::Text,
-            ColumnType::Varchar(_) | ColumnType::Text,
-        ) | (
-            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
-            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
-        ) | (
-            ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob,
-            ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob,
+    use ColumnType as T;
+    let is_int = |t: ColumnType| {
+        matches!(
+            t,
+            T::TinyInt
+                | T::SmallInt
+                | T::MediumInt
+                | T::Int
+                | T::BigInt
+                | T::TinyIntUnsigned
+                | T::SmallIntUnsigned
+                | T::MediumIntUnsigned
+                | T::IntUnsigned
+                | T::BigIntUnsigned
         )
-    )
+    };
+    let is_exact = |t: ColumnType| is_int(t) || matches!(t, T::Decimal { .. });
+    match inner_type {
+        T::Decimal { .. } => is_exact(outer_type),
+        T::Double => is_exact(outer_type) || outer_type == T::Double,
+        T::Char(_) | T::Varchar(_) | T::Text => {
+            matches!(outer_type, T::Char(_) | T::Varchar(_) | T::Text)
+        }
+        T::Date | T::DateTime | T::Timestamp => {
+            matches!(outer_type, T::Date | T::DateTime | T::Timestamp)
+        }
+        T::VarBinary(_) | T::Binary(_) | T::Blob => {
+            matches!(outer_type, T::VarBinary(_) | T::Binary(_) | T::Blob)
+        }
+        T::Time | T::Year => outer_type == inner_type,
+        _ => is_int(inner_type) && is_exact(outer_type),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

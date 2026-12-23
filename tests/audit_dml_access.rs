@@ -260,22 +260,27 @@ fn selective_dml_does_not_read_the_whole_table() {
     ];
     let mut full = session(&sc, true);
     for sql in statements {
-        let time = |s: &mut Session, runs: u32| {
-            let started = Instant::now();
-            for _ in 0..runs {
-                exec(s, sql);
-            }
-            started.elapsed() / runs
+        // The fastest of several runs inside one transaction: finding the rows is what counts, not
+        // how long the disk needs to flush a commit.
+        let time = |s: &mut Session, sql: &str, runs: u32| {
+            exec(s, "BEGIN");
+            let fastest = (0..runs)
+                .map(|_| {
+                    let started = Instant::now();
+                    exec(s, sql);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
+            exec(s, "ROLLBACK");
+            fastest
         };
-        time(&mut s, 1);
-        let indexed = time(&mut s, 10);
+        let indexed = time(&mut s, sql, 10);
         // `LIMIT` stops early in both modes, so compare that one with a statement that cannot.
         let scan = if sql.ends_with("LIMIT 1") {
-            let started = Instant::now();
-            exec(&mut full, "UPDATE big SET n = n + 1 WHERE n < 0");
-            started.elapsed()
+            time(&mut full, "UPDATE big SET n = n + 1 WHERE n < 0", 2)
         } else {
-            time(&mut full, 2)
+            time(&mut full, sql, 2)
         };
         assert!(
             indexed * 5 < scan,
