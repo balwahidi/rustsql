@@ -2823,6 +2823,11 @@ pub struct ConcurrencyMetrics {
 ///
 /// `L0` is held only while a statement runs, never by an idle transaction. What an open
 /// transaction keeps is a shared metadata lock on every table it used.
+///
+/// Foreign keys are enforced with L1 locks: a child write holds a shared lock on the referenced
+/// primary or unique key entry until its transaction ends, and a statement that removes such an
+/// entry locks it exclusively. Both wait with L2 released and check the constraint after the grant;
+/// under L2 the lock manager is only asked questions that cannot block.
 #[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,

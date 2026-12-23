@@ -12542,26 +12542,16 @@ impl Session {
                 ),
                 Some((primary_key, old_row)) => {
                     let mut new_row = old_row.clone();
-                    for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-                        new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                            resolve_update_default_value(&meta.schema, col_idx, ctx)?
-                        } else {
-                            let eval_val = eval_single_table_expr(
-                                &assign.value,
-                                Some(&meta.schema),
-                                Some(old_row.as_slice()),
-                                ctx,
-                                params,
-                                "field list",
-                            )?;
-                            coerce_for_column(
-                                eval_val,
-                                &meta.schema.columns[col_idx],
-                                1,
-                                ctx.config.strict_mode,
-                            )?
-                        };
-                    }
+                    apply_set_assignments(
+                        &meta.schema,
+                        None,
+                        &target_cols,
+                        &stmt.assignments,
+                        &mut new_row,
+                        1,
+                        ctx,
+                        params,
+                    )?;
                     let changed = new_row != old_row;
                     let affected_rows = if ctx.config.found_rows {
                         1
@@ -28116,6 +28106,43 @@ struct PreparedUpdate {
     changed: bool,
 }
 
+/// Applies the `SET` list of a single-table `UPDATE` to `row` as MySQL does: left to right, each
+/// value converted to its column's type before the next assignment reads it.
+#[allow(clippy::too_many_arguments)] // the statement parts plus the evaluation context
+fn apply_set_assignments(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    target_cols: &[usize],
+    assignments: &[crate::ast::Assignment<'_>],
+    row: &mut [Value],
+    row_num: usize,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    for (&col_idx, assign) in target_cols.iter().zip(assignments) {
+        row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+            resolve_update_default_value(schema, col_idx, ctx)?
+        } else {
+            let value = eval_single_table_expr_with_alias(
+                &assign.value,
+                Some(schema),
+                alias,
+                Some(&*row),
+                ctx,
+                params,
+                "field list",
+            )?;
+            coerce_for_column(
+                value,
+                &schema.columns[col_idx],
+                row_num,
+                ctx.config.strict_mode,
+            )?
+        };
+    }
+    Ok(())
+}
+
 fn prepare_updates(
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
@@ -28141,28 +28168,21 @@ fn prepare_updates(
         target_cols.push(idx);
     }
 
-    let strict_mode = ctx.config.strict_mode;
     let mut prepared = Vec::with_capacity(matched.len());
     let mut pk_changed_any = false;
 
     for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
-        for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-            new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                resolve_update_default_value(schema, col_idx, ctx)?
-            } else {
-                let eval_val = eval_single_table_expr_with_alias(
-                    &assign.value,
-                    Some(schema),
-                    alias,
-                    Some(old_row.as_slice()),
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-                coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?
-            };
-        }
+        apply_set_assignments(
+            schema,
+            alias,
+            &target_cols,
+            &stmt.assignments,
+            &mut new_row,
+            i + 1,
+            ctx,
+            params,
+        )?;
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(schema, &new_row, ctx, None)?;
@@ -29472,6 +29492,7 @@ fn exec_insert_ignore_concurrent(
 
         loop {
             enum IgnoreProbe {
+                LockParents(Vec<LockKey>),
                 MaterializeAutoInc,
                 InsertOk,
                 RetryAutoInc(u64),
@@ -29562,19 +29583,32 @@ fn exec_insert_ignore_concurrent(
                         })
                     {
                         let single = [(maybe_pk.clone(), proposed_row.clone())];
-                        match check_insert_fks_concurrent(
+                        let parents = fk_reference_locks(
                             &mut cat,
+                            sc,
                             tx,
                             target_db,
                             schema,
-                            &single,
+                            &[&proposed_row],
                             ctx.config.foreign_key_checks,
-                        ) {
-                            Ok(()) => IgnoreProbe::MaterializeAutoInc,
-                            Err(err) if is_ignorable_dml_constraint(&err) => {
-                                IgnoreProbe::SkipWithWarning(err)
+                        )?;
+                        if !parents.is_empty() {
+                            IgnoreProbe::LockParents(parents)
+                        } else {
+                            match check_insert_fks_concurrent(
+                                &mut cat,
+                                tx,
+                                target_db,
+                                schema,
+                                &single,
+                                ctx.config.foreign_key_checks,
+                            ) {
+                                Ok(()) => IgnoreProbe::MaterializeAutoInc,
+                                Err(err) if is_ignorable_dml_constraint(&err) => {
+                                    IgnoreProbe::SkipWithWarning(err)
+                                }
+                                Err(err) => return Err(err),
                             }
-                            Err(err) => return Err(err),
                         }
                     } else {
                         IgnoreProbe::MaterializeAutoInc
@@ -29673,19 +29707,32 @@ fn exec_insert_ignore_concurrent(
                             IgnoreProbe::SkipWithWarning(err)
                         } else if !schema.foreign_keys.is_empty() {
                             let single = [(maybe_pk.clone(), proposed_row.clone())];
-                            match check_insert_fks_concurrent(
+                            let parents = fk_reference_locks(
                                 &mut cat,
+                                sc,
                                 tx,
                                 target_db,
                                 schema,
-                                &single,
+                                &[&proposed_row],
                                 ctx.config.foreign_key_checks,
-                            ) {
-                                Ok(()) => IgnoreProbe::InsertOk,
-                                Err(err) if is_ignorable_dml_constraint(&err) => {
-                                    IgnoreProbe::SkipWithWarning(err)
+                            )?;
+                            if !parents.is_empty() {
+                                IgnoreProbe::LockParents(parents)
+                            } else {
+                                match check_insert_fks_concurrent(
+                                    &mut cat,
+                                    tx,
+                                    target_db,
+                                    schema,
+                                    &single,
+                                    ctx.config.foreign_key_checks,
+                                ) {
+                                    Ok(()) => IgnoreProbe::InsertOk,
+                                    Err(err) if is_ignorable_dml_constraint(&err) => {
+                                        IgnoreProbe::SkipWithWarning(err)
+                                    }
+                                    Err(err) => return Err(err),
                                 }
-                                Err(err) => return Err(err),
                             }
                         } else {
                             IgnoreProbe::InsertOk
@@ -29695,6 +29742,9 @@ fn exec_insert_ignore_concurrent(
             }; // Release L2!
 
             match probe {
+                IgnoreProbe::LockParents(keys) => {
+                    lock_fk_references(tx, sc, keys, lock_timeout, ctx.cancel_flag)?;
+                }
                 IgnoreProbe::MaterializeAutoInc => {
                     let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
                     if u64_max_seen && schema.columns[ai_idx].col_type == ColumnType::BigIntUnsigned
@@ -29844,8 +29894,13 @@ fn exec_insert_replace_concurrent(
         loop {
             enum ReplaceProbe {
                 RetryAutoInc(u64),
+                FkLocks(Vec<(LockKey, LockMode)>),
                 NeedLockExtra(Vec<(u32, Vec<u8>)>),
                 Ready { deleted_count: u64 },
+            }
+            if !schema.foreign_keys.is_empty() {
+                let row: &[Value] = &proposed_row;
+                lock_fk_parents(tx, sc, target_db, schema, &[row], ctx, lock_timeout)?;
             }
 
             let probe = {
@@ -29954,8 +30009,9 @@ fn exec_insert_replace_concurrent(
                         let deleted_count = conflicts.len() as u64;
 
                         if !conflicts.is_empty() && has_referencing_fks {
-                            let fk_plan = plan_delete_with_fks_concurrent(
+                            let mut fk_plan = plan_delete_with_fks_concurrent(
                                 &mut cat,
+                                sc,
                                 tx,
                                 table_id,
                                 storage_key,
@@ -29984,7 +30040,9 @@ fn exec_insert_replace_concurrent(
                                     need_locks.push((upd_tid, upd_ck.clone()));
                                 }
                             }
-                            if !need_locks.is_empty() {
+                            if !fk_plan.locks.is_empty() {
+                                ReplaceProbe::FkLocks(std::mem::take(&mut fk_plan.locks))
+                            } else if !need_locks.is_empty() {
                                 need_locks.sort();
                                 need_locks.dedup();
                                 ReplaceProbe::NeedLockExtra(need_locks)
@@ -30064,6 +30122,9 @@ fn exec_insert_replace_concurrent(
                         staged_iter.as_slice(),
                         lock_timeout,
                     )?;
+                }
+                ReplaceProbe::FkLocks(locks) => {
+                    acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
                 }
                 ReplaceProbe::NeedLockExtra(keys) => {
                     for (lk_tid, lk_ck) in keys {
@@ -30390,6 +30451,10 @@ fn exec_insert_concurrent(
         // If a freshly auto-generated PK collides with a concurrent explicit insert that committed
         // while we waited on locks, advance past the colliding ID and re-lock without failing 1062.
         loop {
+            if !schema.foreign_keys.is_empty() {
+                let rows: Vec<&[Value]> = staged.iter().map(|s| s.row.as_slice()).collect();
+                lock_fk_parents(tx, sc, &target_db, &schema, &rows, ctx, lock_timeout)?;
+            }
             let mut retry_row_idx: Option<(usize, u64)> = None;
             {
                 let mut cat = sc.lock();
@@ -30612,6 +30677,7 @@ fn exec_insert_concurrent(
         let mut locked_conflict_ck: Option<Vec<u8>> = None;
         loop {
             enum ProbeResult {
+                LockParents(Vec<LockKey>),
                 MaterializeAutoInc,
                 NoConflict,
                 RetryAutoInc(u64),
@@ -30734,19 +30800,34 @@ fn exec_insert_concurrent(
                                 })
                             {
                                 let single = [(maybe_pk.clone(), proposed_row.clone())];
-                                match check_insert_fks_concurrent(
+                                let parents = fk_reference_locks(
                                     &mut cat,
+                                    sc,
                                     tx,
                                     &target_db,
                                     &schema,
-                                    &single,
+                                    &[&proposed_row],
                                     ctx.config.foreign_key_checks,
-                                ) {
-                                    Ok(()) => ProbeResult::MaterializeAutoInc,
-                                    Err(err) if is_ignore && is_ignorable_dml_constraint(&err) => {
-                                        ProbeResult::SkipWithWarning(err)
+                                )?;
+                                if !parents.is_empty() {
+                                    ProbeResult::LockParents(parents)
+                                } else {
+                                    match check_insert_fks_concurrent(
+                                        &mut cat,
+                                        tx,
+                                        &target_db,
+                                        &schema,
+                                        &single,
+                                        ctx.config.foreign_key_checks,
+                                    ) {
+                                        Ok(()) => ProbeResult::MaterializeAutoInc,
+                                        Err(err)
+                                            if is_ignore && is_ignorable_dml_constraint(&err) =>
+                                        {
+                                            ProbeResult::SkipWithWarning(err)
+                                        }
+                                        Err(err) => return Err(err),
                                     }
-                                    Err(err) => return Err(err),
                                 }
                             } else {
                                 ProbeResult::MaterializeAutoInc
@@ -30845,21 +30926,35 @@ fn exec_insert_concurrent(
                                     }
                                 } else if !schema.foreign_keys.is_empty() {
                                     let single = [(maybe_pk.clone(), proposed_row.clone())];
-                                    match check_insert_fks_concurrent(
+                                    let parents = fk_reference_locks(
                                         &mut cat,
+                                        sc,
                                         tx,
                                         &target_db,
                                         &schema,
-                                        &single,
+                                        &[&proposed_row],
                                         ctx.config.foreign_key_checks,
-                                    ) {
-                                        Ok(()) => ProbeResult::NoConflict,
-                                        Err(err)
-                                            if is_ignore && is_ignorable_dml_constraint(&err) =>
-                                        {
-                                            ProbeResult::SkipWithWarning(err)
+                                    )?;
+                                    if !parents.is_empty() {
+                                        ProbeResult::LockParents(parents)
+                                    } else {
+                                        match check_insert_fks_concurrent(
+                                            &mut cat,
+                                            tx,
+                                            &target_db,
+                                            &schema,
+                                            &single,
+                                            ctx.config.foreign_key_checks,
+                                        ) {
+                                            Ok(()) => ProbeResult::NoConflict,
+                                            Err(err)
+                                                if is_ignore
+                                                    && is_ignorable_dml_constraint(&err) =>
+                                            {
+                                                ProbeResult::SkipWithWarning(err)
+                                            }
+                                            Err(err) => return Err(err),
                                         }
-                                        Err(err) => return Err(err),
                                     }
                                 } else {
                                     ProbeResult::NoConflict
@@ -30899,6 +30994,9 @@ fn exec_insert_concurrent(
             }; // Release L2!
 
             match probe {
+                ProbeResult::LockParents(keys) => {
+                    lock_fk_references(tx, sc, keys, lock_timeout, ctx.cancel_flag)?;
+                }
                 ProbeResult::MaterializeAutoInc => {
                     let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
                     if u64_max_seen && schema.columns[ai_idx].col_type == ColumnType::BigIntUnsigned
@@ -31857,7 +31955,6 @@ fn exec_update_concurrent(
     )?;
 
     // 4. Evaluate SET assignments & coerce values (zero locks held).
-    let strict_mode = ctx.config.strict_mode;
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::with_capacity(matched.len());
     let mut pk_changed_any = false;
@@ -31865,22 +31962,16 @@ fn exec_update_concurrent(
 
     for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
-        for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-            new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                resolve_update_default_value(&schema, col_idx, ctx)?
-            } else {
-                let eval_val = eval_single_table_expr_with_alias(
-                    &assign.value,
-                    Some(&schema),
-                    alias,
-                    Some(old_row.as_slice()),
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-                coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?
-            };
-        }
+        apply_set_assignments(
+            &schema,
+            alias,
+            &target_cols,
+            &stmt.assignments,
+            &mut new_row,
+            i + 1,
+            ctx,
+            params,
+        )?;
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(&schema, &new_row, ctx, None)?;
@@ -31956,7 +32047,11 @@ fn exec_update_concurrent(
                     let (new_prefix, new_null) =
                         encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
                             .map_err(SqlError::from)?;
-                    if !new_null {
+                    let (old_prefix, _) =
+                        encode_index_prefix(&u.old_row, &schema.columns, &idx.columns)
+                            .map_err(SqlError::from)?;
+                    // An entry the row keeps stays unlocked: child rows may hold it shared.
+                    if !new_null && (u.pk_changed || new_prefix != old_prefix) {
                         extra_locks.push(LockKey::UniqueKey {
                             table_id,
                             index_id: idx_pos as u32,
@@ -32175,14 +32270,16 @@ fn exec_delete_concurrent(
             let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
             let final_plan = loop {
                 enum DeleteCascadeProbe {
+                    FkLocks(Vec<(LockKey, LockMode)>),
                     NeedLocks(Vec<(u32, Vec<u8>)>),
                     Ready(ConcurrentDeleteFkPlan),
                 }
                 let probe = {
                     let mut cat = sc.lock();
                     tx.observe_staged_epoch(&cat);
-                    let plan = plan_delete_with_fks_concurrent(
+                    let mut plan = plan_delete_with_fks_concurrent(
                         &mut cat,
+                        sc,
                         tx,
                         table_id,
                         &storage_key,
@@ -32208,7 +32305,9 @@ fn exec_delete_concurrent(
                             need_locks.push((tid, ck.clone()));
                         }
                     }
-                    if need_locks.is_empty() {
+                    if !plan.locks.is_empty() {
+                        DeleteCascadeProbe::FkLocks(std::mem::take(&mut plan.locks))
+                    } else if need_locks.is_empty() {
                         DeleteCascadeProbe::Ready(plan)
                     } else {
                         need_locks.sort();
@@ -32218,6 +32317,9 @@ fn exec_delete_concurrent(
                 }; // Release L2 BEFORE acquiring L1!
                 match probe {
                     DeleteCascadeProbe::Ready(plan) => break plan,
+                    DeleteCascadeProbe::FkLocks(locks) => {
+                        acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
+                    }
                     DeleteCascadeProbe::NeedLocks(keys) => {
                         for (child_tid, ck) in keys {
                             if !is_synthetic_heap_key(&ck) {
@@ -32296,6 +32398,120 @@ fn record_concurrent_updates_to_write_buf(
     Ok(())
 }
 
+/// Whether a referencing or referenced key made of `key_cols` is the index on `index_cols`.
+fn fk_index_covers(index_cols: &[usize], key_cols: &[usize]) -> bool {
+    index_cols.len() == key_cols.len() && key_cols.iter().all(|c| index_cols.contains(c))
+}
+
+/// Positions of the unique indexes of `parent` that foreign keys refer to in place of its primary
+/// key. A statement that removes an entry of one locks it, as child writes do.
+fn referenced_unique_indexes(
+    all_metas: &[(String, String, u32, TableSchema, TableLayoutMode)],
+    parent_db: &str,
+    parent: &TableSchema,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (_, child_db, _, child, _) in all_metas {
+        for fk in &child.foreign_keys {
+            if !fk_targets_table_in_metas(all_metas, child_db, fk, parent_db, &parent.name) {
+                continue;
+            }
+            let Some(cols) = resolve_fk_ref_indices(parent, &fk.ref_columns) else {
+                continue;
+            };
+            if fk_index_covers(parent.pk_cols(), &cols) {
+                continue;
+            }
+            if let Some(pos) = parent
+                .indexes
+                .iter()
+                .position(|i| i.unique && fk_index_covers(&i.columns, &cols))
+                && !out.contains(&pos)
+            {
+                out.push(pos);
+            }
+        }
+    }
+    out
+}
+
+/// Adds the exclusive locks this transaction still needs on the entries of `indexes` that a parent
+/// row leaves when it goes from `old` to `new` (`None` when it is deleted).
+#[allow(clippy::too_many_arguments)] // the row change plus where to look for it
+fn want_removed_entry_locks(
+    wanted: &mut Vec<(LockKey, LockMode)>,
+    sc: &SharedCatalog,
+    tx: &ConcurrentTx,
+    table_id: u32,
+    schema: &TableSchema,
+    indexes: &[usize],
+    old: &[Value],
+    new: Option<&[Value]>,
+) -> Result<(), SqlError> {
+    for &pos in indexes {
+        let columns = &schema.indexes[pos].columns;
+        let (prefix, has_null) =
+            encode_index_prefix(old, &schema.columns, columns).map_err(SqlError::from)?;
+        if has_null {
+            continue;
+        }
+        if let Some(new) = new {
+            let (next, next_null) =
+                encode_index_prefix(new, &schema.columns, columns).map_err(SqlError::from)?;
+            if !next_null && next == prefix {
+                continue;
+            }
+        }
+        let key = LockKey::UniqueKey {
+            table_id,
+            index_id: pos as u32,
+            key: prefix,
+        };
+        if !sc.lock_mgr().holds(tx.tx_id, &key, LockMode::Exclusive) {
+            wanted.push((key, LockMode::Exclusive));
+        }
+    }
+    Ok(())
+}
+
+/// A `RESTRICT` check found the child rows `keys`. It fails at once unless every one of them is
+/// being changed by another transaction; then, as InnoDB does, it waits to see the outcome, and
+/// this returns the row to wait for.
+fn restrict_wait_key<'a>(
+    sc: &SharedCatalog,
+    tx: &ConcurrentTx,
+    child_tid: u32,
+    keys: impl IntoIterator<Item = &'a Vec<u8>>,
+) -> Option<LockKey> {
+    let mut wait = None;
+    for ck in keys {
+        let key = LockKey::PrimaryRow {
+            table_id: child_tid,
+            key: ck.clone(),
+        };
+        if is_synthetic_heap_key(ck) || !sc.lock_mgr().write_locked_by_other(tx.tx_id, &key) {
+            return None;
+        }
+        wait.get_or_insert(key);
+    }
+    wait
+}
+
+/// Acquires the locks a plan asked for before it can be trusted. L2 must not be held.
+fn acquire_tx_locks(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    mut locks: Vec<(LockKey, LockMode)>,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(), SqlError> {
+    locks.sort_by(|a, b| lock_key_cmp(&a.0, &b.0));
+    for (key, mode) in locks {
+        acquire_tx_lock_mode(tx, sc, key, mode, timeout, cancel_flag)?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct ConcurrentUpdateFkPlan {
     cascaded_tables: BTreeMap<u32, Vec<PreparedConcurrentUpdate>>,
@@ -32305,6 +32521,8 @@ struct ConcurrentUpdateFkPlan {
 struct ConcurrentDeleteFkPlan {
     deletes: Vec<(u32, Vec<u8>)>,
     set_null_updates: Vec<(u32, Vec<u8>, Vec<Value>)>,
+    /// Locks still to take. While any remain the plan is incomplete: take them and plan again.
+    locks: Vec<(LockKey, LockMode)>,
 }
 
 fn catalog_all_table_metas(cat: &Catalog) -> Vec<TableMetaRow> {
@@ -32351,6 +32569,226 @@ fn catalog_has_referencing_fks(cat: &Catalog, parent_db: &str, parent_table: &st
     })
 }
 
+/// The table a foreign key refers to, by the names written in the constraint, as
+/// `(storage_key, table_id, schema, layout_mode)`.
+fn fk_parent_table(
+    cat: &Catalog,
+    parent_db: &str,
+    parent_table: &str,
+) -> Option<(String, u32, TableSchema, TableLayoutMode)> {
+    let eff_default = cat.effective_default_db();
+    let persistent = cat.persistent_store().into_iter().flat_map(|store| {
+        store.table_names().filter_map(move |k| {
+            let e = store.get_latest_entry(k)?;
+            Some((k, e.table_id, &e.schema, e.layout_mode))
+        })
+    });
+    let in_memory = cat.in_memory_tables().into_iter().flat_map(|tables| {
+        tables
+            .iter()
+            .map(|(k, t)| (k.as_str(), t.table_id, &t.schema, t.layout_mode))
+    });
+    let mut found = None;
+    for (key, table_id, schema, layout) in persistent.chain(in_memory) {
+        if !schema.name.eq_ignore_ascii_case(parent_table)
+            || !split_storage_table_key(key, eff_default)
+                .0
+                .eq_ignore_ascii_case(parent_db)
+        {
+            continue;
+        }
+        let exact = schema.name == parent_table;
+        if exact || found.is_none() {
+            found = Some((key, table_id, schema, layout));
+        }
+        if exact {
+            break;
+        }
+    }
+    found.map(|(key, table_id, schema, layout)| (key.to_owned(), table_id, schema.clone(), layout))
+}
+
+/// The shared locks this transaction still needs before it can check the foreign keys of the child
+/// `rows`. As in InnoDB each one is on what the constraint refers to: the entry of the parent's
+/// primary key or unique key. A statement that deletes or re-keys that parent locks the same entry
+/// exclusively, so the two wait for each other until the first one commits or rolls back.
+fn fk_reference_locks(
+    cat: &mut Catalog,
+    sc: &SharedCatalog,
+    tx: &ConcurrentTx,
+    child_db: &str,
+    schema: &TableSchema,
+    rows: &[&[Value]],
+    foreign_key_checks: bool,
+) -> Result<Vec<LockKey>, SqlError> {
+    let mut wanted: HashSet<LockKey> = HashSet::new();
+    if !foreign_key_checks {
+        return Ok(Vec::new());
+    }
+    for fk in &schema.foreign_keys {
+        let mut tuples = rows
+            .iter()
+            .filter_map(|row| extract_fk_tuple(row, &fk.columns))
+            .peekable();
+        if tuples.peek().is_none() {
+            continue;
+        }
+        let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+        let Some((pkey, ptid, parent, layout)) = fk_parent_table(cat, parent_db, &fk.ref_table)
+        else {
+            continue;
+        };
+        let Some(pcols) = resolve_fk_ref_indices(&parent, &fk.ref_columns) else {
+            continue;
+        };
+        let by_pk = fk_index_covers(parent.pk_cols(), &pcols);
+        let unique = parent
+            .indexes
+            .iter()
+            .enumerate()
+            .find(|(_, idx)| !by_pk && idx.unique && fk_index_covers(&idx.columns, &pcols));
+        let mut scanned = None;
+        for tuple in tuples {
+            if !by_pk && unique.is_none() {
+                // The referenced columns are not a key: lock the rows that hold the tuple.
+                if scanned.is_none() {
+                    scanned = Some(scan_latest_canonical_rows(
+                        cat,
+                        &pkey,
+                        &parent,
+                        layout,
+                        ptid,
+                        &tx.write_buf,
+                    )?);
+                }
+                for (ck, row) in scanned.iter().flatten() {
+                    if !is_synthetic_heap_key(ck)
+                        && row_matches_fk_tuple_collated(row, &pcols, &parent.columns, &tuple)
+                    {
+                        wanted.insert(LockKey::PrimaryRow {
+                            table_id: ptid,
+                            key: ck.clone(),
+                        });
+                    }
+                }
+                continue;
+            }
+            // The key as the parent row would store it.
+            let stored: Vec<Value> = pcols
+                .iter()
+                .zip(&tuple)
+                .map(|(&col, value)| {
+                    coerce_fk_cascade_value(value, &parent.columns[col], true)
+                        .unwrap_or_else(|_| value.clone())
+                })
+                .collect();
+            if !tuple_matches_column_types(&parent, &pcols, &stored) {
+                continue; // no parent row can hold it
+            }
+            let mut probe = vec![Value::Null; parent.columns.len()];
+            for (&col, value) in pcols.iter().zip(stored) {
+                probe[col] = value;
+            }
+            if let Some((idx_pos, idx)) = unique {
+                let (prefix, has_null) = encode_index_prefix(&probe, &parent.columns, &idx.columns)
+                    .map_err(SqlError::from)?;
+                if !has_null {
+                    wanted.insert(LockKey::UniqueKey {
+                        table_id: ptid,
+                        index_id: idx_pos as u32,
+                        key: prefix,
+                    });
+                }
+            } else if let Some(key) = encode_raw_pk(&parent, &probe).map_err(SqlError::from)? {
+                wanted.insert(LockKey::PrimaryRow {
+                    table_id: ptid,
+                    key,
+                });
+            }
+        }
+    }
+    wanted.retain(|key| !sc.lock_mgr().holds(tx.tx_id, key, LockMode::Shared));
+    Ok(wanted.into_iter().collect())
+}
+
+/// Whether an update changes what the row's foreign key `fk` refers to.
+fn fk_reference_changed(
+    schema: &TableSchema,
+    fk: &ForeignKeyDef,
+    old: &[Value],
+    new: &[Value],
+) -> bool {
+    match (
+        extract_fk_tuple(old, &fk.columns),
+        extract_fk_tuple(new, &fk.columns),
+    ) {
+        (Some(a), Some(b)) => !fk_tuple_eq_collated(&a, &b, &fk.columns, &schema.columns),
+        (a, b) => a != b,
+    }
+}
+
+/// The new versions of the `(old, new)` rows in which some foreign key reference changes.
+fn changed_fk_rows<'a>(
+    schema: &TableSchema,
+    changes: impl Iterator<Item = (&'a [Value], &'a [Value])>,
+) -> Vec<&'a [Value]> {
+    changes
+        .filter(|(old, new)| {
+            schema
+                .foreign_keys
+                .iter()
+                .any(|fk| fk_reference_changed(schema, fk, old, new))
+        })
+        .map(|(_, new)| new)
+        .collect()
+}
+
+/// Takes the locks [`fk_reference_locks`] asked for. L2 must not be held.
+fn lock_fk_references(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    mut keys: Vec<LockKey>,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(), SqlError> {
+    keys.sort_by(lock_key_cmp);
+    for key in keys {
+        let (res, waited_us) =
+            sc.lock_mgr()
+                .acquire_reference(tx.tx_id, key.clone(), timeout, cancel_flag);
+        tx.lock_wait_us = tx.lock_wait_us.saturating_add(waited_us);
+        if res? == AcquireResult::NewlyAcquired {
+            tx.write_buf.record_stmt_lock(key);
+        }
+    }
+    Ok(())
+}
+
+/// Locks the parents of the child `rows` ahead of the check that they exist.
+fn lock_fk_parents(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    child_db: &str,
+    schema: &TableSchema,
+    rows: &[&[Value]],
+    ctx: EvalCtx<'_>,
+    timeout: Duration,
+) -> Result<(), SqlError> {
+    let keys = {
+        let mut cat = sc.lock();
+        fk_reference_locks(
+            &mut cat,
+            sc,
+            tx,
+            child_db,
+            schema,
+            rows,
+            ctx.config.foreign_key_checks,
+        )?
+    };
+    lock_fk_references(tx, sc, keys, timeout, ctx.cancel_flag)
+}
+
 fn parent_has_tuple_concurrent(
     cat: &mut Catalog,
     tx: &ConcurrentTx,
@@ -32359,17 +32797,7 @@ fn parent_has_tuple_concurrent(
     parent_col_names: &[String],
     tuple: &[Value],
 ) -> Result<bool, SqlError> {
-    let all = catalog_all_table_metas(cat);
-    let meta = all
-        .iter()
-        .find(|(_, db, _, s, _)| db.eq_ignore_ascii_case(parent_db) && s.name == parent_table)
-        .or_else(|| {
-            all.iter().find(|(_, db, _, s, _)| {
-                db.eq_ignore_ascii_case(parent_db) && s.name.eq_ignore_ascii_case(parent_table)
-            })
-        })
-        .cloned();
-    let Some((pkey, _, ptid, pschema, playout)) = meta else {
+    let Some((pkey, ptid, pschema, playout)) = fk_parent_table(cat, parent_db, parent_table) else {
         return Ok(false);
     };
     let Some(pcol_indices) = resolve_fk_ref_indices(&pschema, parent_col_names) else {
@@ -32507,11 +32935,11 @@ fn plan_and_lock_update_fks_concurrent(
     let mut locked_extra: HashSet<LockKey> = HashSet::new();
     loop {
         enum UpdateCascadeProbe {
-            NeedLocks(Vec<LockKey>),
+            NeedLocks(Vec<(LockKey, LockMode)>),
             Ready(ConcurrentUpdateFkPlan),
         }
 
-        let probe = {
+        let probe = 'probe: {
             let mut cat = sc.lock();
             tx.observe_staged_epoch(&cat);
             let all_metas = catalog_all_table_metas(&cat);
@@ -32668,17 +33096,32 @@ fn plan_and_lock_update_fks_concurrent(
                                         *child_tid,
                                         &tx.write_buf,
                                     )?;
-                                    child_rows.iter().any(|(ck, r)| {
-                                        !child_upd.is_some_and(|m| m.contains_key(ck))
-                                            && extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
-                                                fk_tuple_in_collated(
-                                                    &removed_tuples,
-                                                    &t,
-                                                    &fk.columns,
-                                                    &child_schema.columns,
+                                    let mut found = child_rows
+                                        .iter()
+                                        .filter(|(ck, r)| {
+                                            !child_upd.is_some_and(|m| m.contains_key(ck))
+                                                && extract_fk_tuple(r, &fk.columns).is_some_and(
+                                                    |t| {
+                                                        fk_tuple_in_collated(
+                                                            &removed_tuples,
+                                                            &t,
+                                                            &fk.columns,
+                                                            &child_schema.columns,
+                                                        )
+                                                    },
                                                 )
-                                            })
-                                    })
+                                        })
+                                        .map(|(ck, _)| ck)
+                                        .peekable();
+                                    let any = found.peek().is_some();
+                                    if let Some(key) = restrict_wait_key(sc, tx, *child_tid, found)
+                                    {
+                                        break 'probe UpdateCascadeProbe::NeedLocks(vec![(
+                                            key,
+                                            LockMode::Shared,
+                                        )]);
+                                    }
+                                    any
                                 };
                                 if in_new || in_unchanged {
                                     return Err(SqlError::cannot_delete_or_update_parent_row(
@@ -32866,10 +33309,30 @@ fn plan_and_lock_update_fks_concurrent(
                 cascaded_preps.insert(*tid, (tbl_key.clone(), tbl_schema.clone(), preps));
             }
 
-            if !need_locks.is_empty() {
-                need_locks.sort_by(lock_key_cmp);
-                need_locks.dedup();
-                UpdateCascadeProbe::NeedLocks(need_locks)
+            let mut wanted: Vec<(LockKey, LockMode)> = need_locks
+                .into_iter()
+                .map(|key| (key, LockMode::Exclusive))
+                .collect();
+            for (tbl_key, row_map) in &all_updates {
+                let (tbl_db, tid, tbl_schema, _) =
+                    meta_by_key.get(tbl_key).expect("validated table");
+                let indexes = referenced_unique_indexes(&all_metas, tbl_db, tbl_schema);
+                for (old_row, new_row) in row_map.values() {
+                    want_removed_entry_locks(
+                        &mut wanted,
+                        sc,
+                        tx,
+                        *tid,
+                        tbl_schema,
+                        &indexes,
+                        old_row,
+                        Some(new_row),
+                    )?;
+                }
+            }
+
+            if !wanted.is_empty() {
+                UpdateCascadeProbe::NeedLocks(wanted)
             } else {
                 // 3. All required L1 locks are held! Validate PK + UNIQUE on cascaded tables.
                 let empty_excl: HashSet<&[u8]> = HashSet::new();
@@ -32919,7 +33382,25 @@ fn plan_and_lock_update_fks_concurrent(
                     }
                 }
 
-                // 4. Validate child-side (outgoing) FKs on ALL modified rows across ALL updated tables.
+                // 4. Lock, then validate, the child-side (outgoing) FKs that this statement
+                // changes. As in MySQL an unchanged reference is neither locked nor checked.
+                let mut parents: Vec<(LockKey, LockMode)> = Vec::new();
+                for (tbl_key, row_map) in &all_updates {
+                    let (tbl_db, _, tbl_schema, _) =
+                        meta_by_key.get(tbl_key).expect("validated table");
+                    let rows = changed_fk_rows(
+                        tbl_schema,
+                        row_map.values().map(|(old, new)| (&old[..], &new[..])),
+                    );
+                    parents.extend(
+                        fk_reference_locks(&mut cat, sc, tx, tbl_db, tbl_schema, &rows, true)?
+                            .into_iter()
+                            .map(|key| (key, LockMode::Shared)),
+                    );
+                }
+                if !parents.is_empty() {
+                    break 'probe UpdateCascadeProbe::NeedLocks(parents);
+                }
                 for (tbl_key, row_map) in &all_updates {
                     let (tbl_db, _, tbl_schema, _) =
                         meta_by_key.get(tbl_key).expect("validated table");
@@ -32960,10 +33441,13 @@ fn plan_and_lock_update_fks_concurrent(
                         };
                         let ref_upd = all_updates.get(&ref_key);
                         let mut cached_ref_rows: Option<Vec<KeyedRow>> = None;
-                        for (_, new_row) in row_map.values() {
+                        for (old_row, new_row) in row_map.values() {
                             let Some(tuple) = extract_fk_tuple(new_row, &fk.columns) else {
                                 continue;
                             };
+                            if !fk_reference_changed(tbl_schema, fk, old_row, new_row) {
+                                continue;
+                            }
                             let exists = if let Some(ru) = ref_upd {
                                 let in_new = ru.values().any(|(_, r)| {
                                     row_matches_fk_tuple_collated(
@@ -33033,11 +33517,13 @@ fn plan_and_lock_update_fks_concurrent(
 
         match probe {
             UpdateCascadeProbe::Ready(plan) => return Ok(plan),
-            UpdateCascadeProbe::NeedLocks(keys) => {
-                for lk in keys {
-                    acquire_tx_lock(tx, sc, lk.clone(), lock_timeout)?;
-                    locked_extra.insert(lk);
+            UpdateCascadeProbe::NeedLocks(locks) => {
+                for (key, mode) in &locks {
+                    if *mode == LockMode::Exclusive {
+                        locked_extra.insert(key.clone());
+                    }
                 }
+                acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
             }
         }
     }
@@ -33045,6 +33531,7 @@ fn plan_and_lock_update_fks_concurrent(
 
 fn plan_delete_with_fks_concurrent(
     cat: &mut Catalog,
+    sc: &SharedCatalog,
     tx: &ConcurrentTx,
     target_tid: u32,
     target_key: &str,
@@ -33056,6 +33543,7 @@ fn plan_delete_with_fks_concurrent(
     }
     plan_multi_delete_with_fks_concurrent(
         cat,
+        sc,
         tx,
         vec![(target_tid, target_key.to_owned(), matched)],
         ctx,
@@ -33064,6 +33552,7 @@ fn plan_delete_with_fks_concurrent(
 
 fn plan_multi_delete_with_fks_concurrent(
     cat: &mut Catalog,
+    sc: &SharedCatalog,
     tx: &ConcurrentTx,
     seeds: Vec<(u32, String, Vec<KeyedRow>)>,
     ctx: EvalCtx<'_>,
@@ -33102,6 +33591,20 @@ fn plan_multi_delete_with_fks_concurrent(
         else {
             continue;
         };
+
+        let indexes = referenced_unique_indexes(&all_metas, &parent_db, &parent_schema);
+        for (_, prow) in &newly_deleted {
+            want_removed_entry_locks(
+                &mut plan.locks,
+                sc,
+                tx,
+                ptid,
+                &parent_schema,
+                &indexes,
+                prow,
+                None,
+            )?;
+        }
 
         let mut cached_parent: Option<Vec<KeyedRow>> = None;
         for (child_key, child_db, child_tid, child_schema, child_layout) in &all_metas {
@@ -33203,6 +33706,11 @@ fn plan_multi_delete_with_fks_concurrent(
 
                 match fk.on_delete {
                     OnDeleteAction::Restrict | OnDeleteAction::NoAction => {
+                        let found = child_matches.iter().map(|(ck, _)| ck);
+                        if let Some(key) = restrict_wait_key(sc, tx, *child_tid, found) {
+                            plan.locks.push((key, LockMode::Shared));
+                            return Ok(plan);
+                        }
                         return Err(SqlError::cannot_delete_or_update_parent_row(
                             &child_schema.name,
                             &fk.name,
@@ -35144,17 +35652,33 @@ fn evaluate_multi_update_rows(
     let mut matched_rows = 0u64;
     let mut changed_rows = 0u64;
 
+    // MySQL 8.4 updates the first table of the join while reading it: its assignments run left to
+    // right and the other tables see the new values. Every other table is updated after the join,
+    // from the rows as they were. The first one waits too if it is self-joined or if its primary
+    // key is assigned.
+    let in_place = scope.tables.first().is_some_and(|first| {
+        slot_order.contains(&0)
+            && scope.tables[1..]
+                .iter()
+                .all(|t| t.table_name != first.table_name)
+            && !targets
+                .iter()
+                .any(|&(s, c)| s == 0 && first.schema.pk_cols().contains(&c))
+    });
+    if in_place {
+        slot_order.sort_by_key(|&s| s != 0);
+    }
+
     for jr in jrows {
         let mut eff_row = jr.row.clone();
-        for (slot_idx, bt) in scope.tables.iter().enumerate() {
-            if let Some(ref ck) = jr.keys[slot_idx]
-                && let Some(tmap) = pending.get(&bt.table_name)
-                && let Some((_, cur)) = tmap.get(ck)
-            {
-                let start = bt.col_offset;
-                let end = start + bt.schema.columns.len();
-                eff_row[start..end].clone_from_slice(cur);
-            }
+        if in_place
+            && let Some(ref ck) = jr.keys[0]
+            && let Some((_, cur)) = pending
+                .get(&scope.tables[0].table_name)
+                .and_then(|m| m.get(ck))
+        {
+            let start = scope.tables[0].col_offset;
+            eff_row[start..start + cur.len()].clone_from_slice(cur);
         }
 
         for &slot_idx in &slot_order {
@@ -35194,14 +35718,10 @@ fn evaluate_multi_update_rows(
                     )?;
                     coerce_for_column(eval_val, &bt.schema.columns[col_idx], row_num, strict_mode)?
                 };
-                slot_new[col_idx] = coerced.clone();
-                for (other_idx, other_bt) in scope.tables.iter().enumerate() {
-                    if other_bt.table_name == bt.table_name
-                        && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
-                    {
-                        eff_row[other_bt.col_offset + col_idx] = coerced.clone();
-                    }
+                if in_place && slot_idx == 0 {
+                    eff_row[start + col_idx] = coerced.clone();
                 }
+                slot_new[col_idx] = coerced;
             }
 
             matched_rows += 1;
@@ -35918,6 +36438,29 @@ fn apply_and_verify_multi_update_fks_concurrent(
         }
     }
 
+    let removed = {
+        let cat = sc.lock();
+        let all_metas = catalog_all_table_metas(&cat);
+        let mut wanted = Vec::new();
+        for (db, table_id, schema, preps) in modified.values() {
+            let indexes = referenced_unique_indexes(&all_metas, db, schema);
+            for u in preps {
+                want_removed_entry_locks(
+                    &mut wanted,
+                    sc,
+                    tx,
+                    *table_id,
+                    schema,
+                    &indexes,
+                    &u.old_row,
+                    Some(&u.new_row),
+                )?;
+            }
+        }
+        wanted
+    };
+    acquire_tx_locks(tx, sc, removed, lock_timeout, ctx.cancel_flag)?;
+
     let mut locked_extra: HashSet<LockKey> = HashSet::new();
     while let Some((parent_key, deltas, depth)) = queue.pop() {
         let all_metas = {
@@ -36010,6 +36553,9 @@ fn apply_and_verify_multi_update_fks_concurrent(
                             )?;
                             let mut preps: Vec<PreparedConcurrentUpdate> = Vec::new();
                             let mut need_locks: Vec<LockKey> = Vec::new();
+                            let mut entry_locks: Vec<(LockKey, LockMode)> = Vec::new();
+                            let indexes =
+                                referenced_unique_indexes(&all_metas, child_db, child_schema);
                             let mut pk_changed_any = false;
                             let mut unique_changed_any = false;
 
@@ -36108,6 +36654,16 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                         }
                                     }
                                 }
+                                want_removed_entry_locks(
+                                    &mut entry_locks,
+                                    sc,
+                                    tx,
+                                    *child_tid,
+                                    child_schema,
+                                    &indexes,
+                                    &old_row,
+                                    Some(&new_row),
+                                )?;
                                 preps.push(PreparedConcurrentUpdate {
                                     old_ck,
                                     new_ck,
@@ -36118,6 +36674,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                 });
                             }
 
+                            need_locks.extend(entry_locks.into_iter().map(|(key, _)| key));
                             if !need_locks.is_empty() {
                                 need_locks.sort();
                                 need_locks.dedup();
@@ -36231,9 +36788,42 @@ fn apply_and_verify_multi_update_fks_concurrent(
         }
     }
 
+    // The changed child references are locked first; then, under one L2 hold, come steps 2 and 3.
+    // A RESTRICT check that must wait for another transaction releases L2 and starts over.
+    loop {
+        let wanted = verify_multi_update_fks_locked(tx, sc, &all_modified)?;
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        acquire_tx_locks(tx, sc, wanted, lock_timeout, ctx.cancel_flag)?;
+    }
+}
+
+/// Steps 2 and 3 of [`apply_and_verify_multi_update_fks_concurrent`] under one L2 hold. Returns
+/// the locks still to take before the answer can be trusted.
+fn verify_multi_update_fks_locked(
+    tx: &ConcurrentTx,
+    sc: &SharedCatalog,
+    all_modified: &ConcurrentMultiUpdateMap,
+) -> Result<Vec<(LockKey, LockMode)>, SqlError> {
     // 2. Outgoing composite FK checks on every changed row (post-buffer state) +
     // 3. Incoming RESTRICT / NO ACTION composite FK checks under L2.
     let mut cat = sc.lock();
+    let mut parents: Vec<(LockKey, LockMode)> = Vec::new();
+    for (child_db, _, schema, preps) in all_modified.values() {
+        let rows = changed_fk_rows(
+            schema,
+            preps.iter().map(|u| (&u.old_row[..], &u.new_row[..])),
+        );
+        parents.extend(
+            fk_reference_locks(&mut cat, sc, tx, child_db, schema, &rows, true)?
+                .into_iter()
+                .map(|key| (key, LockMode::Shared)),
+        );
+    }
+    if !parents.is_empty() {
+        return Ok(parents);
+    }
     for (child_db, _, schema, preps) in all_modified.values() {
         for fk in &schema.foreign_keys {
             let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
@@ -36324,11 +36914,24 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 *child_tid,
                 &tx.write_buf,
             )?;
-            if child_rows.iter().any(|(_, r)| {
-                extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
-                    fk_tuple_in_collated(&removed_tuples, &t, &fk.columns, &child_schema.columns)
+            let mut found = child_rows
+                .iter()
+                .filter(|(_, r)| {
+                    extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
+                        fk_tuple_in_collated(
+                            &removed_tuples,
+                            &t,
+                            &fk.columns,
+                            &child_schema.columns,
+                        )
+                    })
                 })
-            }) {
+                .map(|(ck, _)| ck)
+                .peekable();
+            if found.peek().is_some() {
+                if let Some(key) = restrict_wait_key(sc, tx, *child_tid, found) {
+                    return Ok(vec![(key, LockMode::Shared)]);
+                }
                 return Err(SqlError::cannot_delete_or_update_parent_row(
                     &child_schema.name,
                     &fk.name,
@@ -36339,7 +36942,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
             }
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37588,13 +38191,15 @@ fn exec_multi_delete_concurrent(
                 ctx.check_cancelled()?;
                 enum MultiDelCascadeProbe {
                     Ready(ConcurrentDeleteFkPlan),
+                    FkLocks(Vec<(LockKey, LockMode)>),
                     NeedLocks(Vec<(u32, Vec<u8>)>),
                 }
                 let probe = {
                     let mut cat = sc.lock();
                     tx.observe_staged_epoch(&cat);
-                    let plan = plan_multi_delete_with_fks_concurrent(
+                    let mut plan = plan_multi_delete_with_fks_concurrent(
                         &mut cat,
+                        sc,
                         tx,
                         typed_seeds.clone(),
                         ctx,
@@ -37618,7 +38223,9 @@ fn exec_multi_delete_concurrent(
                             need_locks.push((tid, ck.clone()));
                         }
                     }
-                    if need_locks.is_empty() {
+                    if !plan.locks.is_empty() {
+                        MultiDelCascadeProbe::FkLocks(std::mem::take(&mut plan.locks))
+                    } else if need_locks.is_empty() {
                         MultiDelCascadeProbe::Ready(plan)
                     } else {
                         need_locks.sort();
@@ -37628,6 +38235,9 @@ fn exec_multi_delete_concurrent(
                 }; // Release L2 BEFORE acquiring L1!
                 match probe {
                     MultiDelCascadeProbe::Ready(plan) => break plan,
+                    MultiDelCascadeProbe::FkLocks(locks) => {
+                        acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
+                    }
                     MultiDelCascadeProbe::NeedLocks(need_locks) => {
                         for (tid, ck) in need_locks {
                             acquire_tx_lock_mode(
