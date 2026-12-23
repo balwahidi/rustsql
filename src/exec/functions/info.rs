@@ -93,7 +93,9 @@ fn last_insert_id(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'stat
         let id = session
             .new_last_insert_id()
             .unwrap_or(call.ctx.last_insert_id);
-        return Ok(EvalValue::UInt(id));
+        return Ok(
+            i64::try_from(id).map_or(EvalValue::UInt(id), |id| EvalValue::Int(i128::from(id)))
+        );
     }
     let id = call.int_arg(0)?;
     call.ctx

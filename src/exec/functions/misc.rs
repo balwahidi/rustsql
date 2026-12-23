@@ -81,7 +81,7 @@ fn parse_uuid(text: &[u8]) -> Option<[u8; 16]> {
         _ => return None,
     };
     let mut out = [0u8; 16];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
         let high = char::from(pair[0]).to_digit(16)?;
         let low = char::from(pair[1]).to_digit(16)?;
         *byte = (high * 16 + low) as u8;

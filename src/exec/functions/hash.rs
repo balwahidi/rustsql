@@ -28,7 +28,7 @@ fn md5(data: &[u8]) -> [u8; 16] {
     let table: [u32; 64] =
         std::array::from_fn(|i| (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32);
     let mut state: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
-    for block in pad(data, u64::to_le_bytes).chunks_exact(64) {
+    for block in pad(data, u64::to_le_bytes).as_chunks::<64>().0 {
         let word = |i: usize| {
             let at = i * 4;
             u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]])
@@ -55,8 +55,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
         }
     }
     let mut out = [0u8; 16];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
-        chunk.copy_from_slice(&word.to_le_bytes());
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *chunk = word.to_le_bytes();
     }
     out
 }
@@ -69,9 +69,9 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    for block in pad(data, u64::to_be_bytes).chunks_exact(64) {
+    for block in pad(data, u64::to_be_bytes).as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..80 {
@@ -102,8 +102,8 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         }
     }
     let mut out = [0u8; 20];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
-        chunk.copy_from_slice(&word.to_be_bytes());
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *chunk = word.to_be_bytes();
     }
     out
 }

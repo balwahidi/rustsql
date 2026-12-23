@@ -2330,7 +2330,8 @@ fn block_a_pr4_review_regressions() {
     assert_eq!(
         rows,
         vec![vec![
-            Value::Decimal(DecimalVal::new(125, 2)),
+            // MySQL 8.4.9 gives a DOUBLE: `ABS('1.50')` is 1.5.
+            Value::Float(1.25),
             // MySQL rounds a string as a DOUBLE, half to even: 1.2.
             Value::Float(1.2),
         ]]
