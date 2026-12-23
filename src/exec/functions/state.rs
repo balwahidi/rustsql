@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::locks::{Owner, UserLocks};
+use crate::auth::CancelRegistry;
+
 /// Most warnings kept for one statement.
 const MAX_WARNINGS: usize = 1024;
 
@@ -73,6 +76,28 @@ struct Inner {
     data: Mutex<Data>,
     /// Counts evaluations of volatile functions, so that a result that used one is not cached.
     volatile_calls: AtomicU64,
+    links: Mutex<Links>,
+}
+
+/// What the session is connected to.
+#[derive(Default)]
+struct Links {
+    /// The server's user-level locks; a session without a server gets its own.
+    locks: Option<Arc<UserLocks>>,
+    /// This session's key in them, set on first use.
+    owner: u64,
+    /// The server's list of connections and this one's id, to see a client that went away.
+    connection: Option<(CancelRegistry, u32)>,
+}
+
+/// A session that ends releases its locks.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let links = self.links.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(locks) = &links.locks {
+            locks.release_all(links.owner);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -94,6 +119,48 @@ impl PartialEq for SessionFunctions {
 impl Eq for SessionFunctions {}
 
 impl SessionFunctions {
+    fn links(&self) -> MutexGuard<'_, Links> {
+        self.0.links.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Uses the user-level locks of a server, shared with its other sessions.
+    pub(crate) fn share_locks(&self, locks: Arc<UserLocks>) {
+        self.links().locks = Some(locks);
+    }
+
+    pub(super) fn locks(&self, connection_id: u32) -> (Arc<UserLocks>, Owner) {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        let mut links = self.links();
+        if links.owner == 0 {
+            links.owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+        }
+        let owner = Owner {
+            key: links.owner,
+            connection_id,
+        };
+        (links.locks.get_or_insert_default().clone(), owner)
+    }
+
+    fn release_locks(&self) {
+        let links = self.links();
+        if let Some(locks) = &links.locks {
+            locks.release_all(links.owner);
+        }
+    }
+
+    pub(crate) fn watch_connection(&self, registry: CancelRegistry, connection_id: u32) {
+        self.links().connection = Some((registry, connection_id));
+    }
+
+    /// Whether the client of a waiting statement has closed its connection.
+    pub(super) fn client_gone(&self) -> bool {
+        let links = self.links();
+        links
+            .connection
+            .as_ref()
+            .is_some_and(|(registry, id)| registry.client_gone(*id))
+    }
+
     fn data(&self) -> MutexGuard<'_, Data> {
         self.0.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -135,6 +202,7 @@ impl SessionFunctions {
     }
 
     pub(crate) fn reset(&self) {
+        self.release_locks();
         let mut data = self.data();
         *data = Data {
             client_host: data.client_host.take(),

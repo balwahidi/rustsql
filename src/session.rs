@@ -1863,6 +1863,7 @@ impl Session {
                 }
             }
         }
+        config.functions.share_locks(catalog.user_locks());
         Self {
             config,
             catalog: CatalogBackend::Shared(catalog),
@@ -5369,6 +5370,12 @@ impl Session {
     /// Records where the client of this session connected from, for `USER()`.
     pub(crate) fn set_client_address(&mut self, address: &str) {
         self.config.functions.set_client_address(address);
+        if let Some(registry) = &self.cancel_registry {
+            let connections = registry.clone();
+            self.config
+                .functions
+                .watch_connection(connections, self.config.connection_id);
+        }
     }
 
     /// Hands what the statement's functions left to the session.

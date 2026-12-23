@@ -15,12 +15,14 @@ use super::*;
 mod compare;
 mod hash;
 mod info;
+mod locks;
 mod misc;
 mod numeric;
 mod regexp;
 mod state;
 mod string;
 
+pub use locks::UserLocks;
 pub use state::SessionFunctions;
 pub(crate) use state::StatementOutcome;
 pub(super) use string::over_max_packet;
@@ -214,6 +216,7 @@ const FAMILIES: &[&[Function]] = &[
     hash::FUNCTIONS,
     info::FUNCTIONS,
     misc::FUNCTIONS,
+    locks::FUNCTIONS,
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {

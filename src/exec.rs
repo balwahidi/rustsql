@@ -2,8 +2,8 @@ mod correlated;
 mod functions;
 mod scan;
 
-pub use functions::SessionFunctions;
 pub(crate) use functions::StatementOutcome;
+pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
 
 use std::borrow::Cow;

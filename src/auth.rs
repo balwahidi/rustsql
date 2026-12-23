@@ -1957,6 +1957,28 @@ impl CancelRegistry {
     /// Signals query cancellation (`KILL QUERY <id>`) enforcing exact `(user, account_host)`
     /// ownership or SUPER/admin privilege. Returns `1094 / HY000` if missing, or `1095 / HY000`
     /// if not owner of thread.
+    /// Whether the client of a connection has closed it. Only the thread that serves the
+    /// connection may ask, while it isn't reading: the socket is briefly made non-blocking.
+    pub(crate) fn client_gone(&self, connection_id: u32) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tcp) = guard.get(&connection_id).and_then(|e| e.peer_tcp.as_ref()) else {
+            return false;
+        };
+        if tcp.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let gone = match tcp.peek(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        };
+        // A socket left non-blocking would fail its next read.
+        let restored = tcp.set_nonblocking(false).is_ok();
+        gone || !restored
+    }
+
     pub fn cancel_query(
         &self,
         target_conn_id: u32,

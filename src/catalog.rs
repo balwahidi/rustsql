@@ -2857,6 +2857,8 @@ pub struct SharedCatalog {
     hot_backup_lock: Arc<Mutex<()>>,
     /// Block R3: lock-free replication metrics handle (never acquires `L2` on read).
     replication_metrics: Arc<crate::replication::ReplicationMetrics>,
+    /// The server's `GET_LOCK` locks.
+    user_locks: Arc<crate::exec::UserLocks>,
 }
 
 impl Default for SharedCatalog {
@@ -2908,7 +2910,12 @@ impl SharedCatalog {
             data_dir,
             hot_backup_lock: Arc::new(Mutex::new(())),
             replication_metrics: Arc::new(crate::replication::ReplicationMetrics::new()),
+            user_locks: Arc::default(),
         }
+    }
+
+    pub(crate) fn user_locks(&self) -> Arc<crate::exec::UserLocks> {
+        Arc::clone(&self.user_locks)
     }
 
     /// Atomically reserves `count` consecutive `AUTO_INCREMENT` IDs for `table_id`, ensuring the

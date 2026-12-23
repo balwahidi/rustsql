@@ -3,8 +3,9 @@
 //! Built-in functions return what MySQL 8.4.9 returns. Every expected value here was taken from a
 //! MySQL 8.4.9 server.
 
+use rustsql::session::SessionConfig;
 use rustsql::types::{ColumnMeta, ColumnType};
-use rustsql::{QueryOutput, Session, Value};
+use rustsql::{QueryOutput, Session, SharedCatalog, Value};
 
 fn exec_ok(session: &mut Session, sql: &str) {
     session
@@ -888,4 +889,76 @@ fn sleep_and_uuid_are_evaluated_for_each_row() {
             "{check}"
         );
     }
+}
+
+fn connect(catalog: &SharedCatalog, connection_id: u32) -> Session {
+    let config = SessionConfig {
+        connection_id,
+        ..SessionConfig::default()
+    };
+    Session::with_shared_catalog(config, catalog.clone())
+}
+
+#[test]
+fn user_locks_belong_to_a_session() {
+    let catalog = SharedCatalog::new();
+    let mut a = connect(&catalog, 11);
+    let mut b = connect(&catalog, 12);
+    let long = "x".repeat(65);
+    check(
+        &mut a,
+        &[
+            ("GET_LOCK('a',0)", "1"),
+            ("GET_LOCK('A',0)", "1"),
+            ("GET_LOCK('b',NULL)", "1"),
+            ("IS_USED_LOCK('a')", "11"),
+            ("IS_FREE_LOCK('a')", "0"),
+            ("IS_FREE_LOCK('nope')", "1"),
+            ("IS_USED_LOCK('nope')", "NULL"),
+            ("RELEASE_LOCK('nope')", "NULL"),
+            ("GET_LOCK(NULL,0)", "E3057"),
+            ("GET_LOCK('',0)", "E3057"),
+            (&format!("GET_LOCK('{long}',0)"), "E4163"),
+            (&format!("GET_LOCK('{}',0)", "é".repeat(64)), "1"),
+        ],
+    );
+    check(
+        &mut b,
+        &[
+            ("GET_LOCK('a',0)", "0"),
+            ("RELEASE_LOCK('a')", "0"),
+            ("IS_USED_LOCK('a')", "11"),
+            ("RELEASE_ALL_LOCKS()", "0"),
+        ],
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(run(&mut b, "SELECT GET_LOCK('a',0.1)"), "0");
+    assert!(started.elapsed().as_millis() >= 100);
+    // Taken twice, so held until released twice.
+    assert_eq!(run(&mut a, "SELECT RELEASE_LOCK('a')"), "1");
+    assert_eq!(run(&mut b, "SELECT GET_LOCK('a',0)"), "0");
+    assert_eq!(run(&mut a, "SELECT RELEASE_LOCK('a')"), "1");
+    assert_eq!(run(&mut b, "SELECT GET_LOCK('a',0)"), "1");
+    assert_eq!(run(&mut a, "SELECT RELEASE_ALL_LOCKS()"), "2");
+    // A session that ends gives its locks up.
+    drop(b);
+    assert_eq!(run(&mut a, "SELECT IS_FREE_LOCK('a')"), "1");
+}
+
+#[test]
+fn a_waiting_get_lock_is_woken_and_detects_deadlocks() {
+    let catalog = SharedCatalog::new();
+    let mut a = connect(&catalog, 21);
+    let mut b = connect(&catalog, 22);
+    assert_eq!(run(&mut a, "SELECT GET_LOCK('one',0)"), "1");
+    assert_eq!(run(&mut b, "SELECT GET_LOCK('two',0)"), "1");
+    let waiter = std::thread::spawn(move || {
+        let got = run(&mut b, "SELECT GET_LOCK('one',20)");
+        (got, run(&mut b, "SELECT RELEASE_ALL_LOCKS()"))
+    });
+    // Waits for the other session to wait for 'one'.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(run(&mut a, "SELECT GET_LOCK('two',20)"), "E3058");
+    assert_eq!(run(&mut a, "SELECT RELEASE_LOCK('one')"), "1");
+    assert_eq!(waiter.join().unwrap(), ("1".to_owned(), "2".to_owned()));
 }
