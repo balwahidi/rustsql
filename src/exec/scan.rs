@@ -774,6 +774,8 @@ enum Node<'e> {
     Case {
         whens: Vec<(Pred<'e>, Node<'e>)>,
         otherwise: Option<Box<Node<'e>>>,
+        /// The collation of the results if they are all strings.
+        text: Option<Collation>,
     },
     Bool(Box<Pred<'e>>),
     Interpreted(&'e Expr<'e>),
@@ -814,7 +816,8 @@ enum Pred<'e> {
     },
     In {
         value: Node<'e>,
-        list: Vec<(EvalValue<'static>, Collation)>,
+        list: Vec<EvalValue<'static>>,
+        collation: Collation,
         span: Span,
     },
     Like {
@@ -866,16 +869,26 @@ impl<'e> Node<'e> {
                 right,
                 span,
             } => eval_arithmetic(*op, left.eval(row, env)?, right.eval(row, env)?, *span),
-            Self::Case { whens, otherwise } => {
+            Self::Case {
+                whens,
+                otherwise,
+                text,
+            } => {
+                let mut chosen = otherwise.as_deref();
                 for (condition, value) in whens {
                     if condition.eval(row, env)?.is_true() {
-                        return value.eval(row, env);
+                        chosen = Some(value);
+                        break;
                     }
                 }
-                match otherwise {
-                    Some(value) => value.eval(row, env),
-                    None => Ok(EvalValue::Null),
-                }
+                let value = match chosen {
+                    Some(node) => node.eval(row, env)?,
+                    None => EvalValue::Null,
+                };
+                Ok(match text {
+                    Some(collation) => as_text_result(value, *collation),
+                    None => value,
+                })
             }
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
@@ -963,10 +976,15 @@ impl Pred<'_> {
                     |bound, op| compare_eval_values_collated(&value, bound, op, *collation, *span);
                 cmp(&low, BinaryOp::GtEq)?.and(cmp(&high, BinaryOp::LtEq)?)
             }
-            Self::In { value, list, span } => {
+            Self::In {
+                value,
+                list,
+                collation,
+                span,
+            } => {
                 let value = value.eval(row, env)?;
                 let mut found = TriBool::False;
-                for (item, collation) in list {
+                for item in list {
                     found = found.or(compare_eval_values_collated(
                         &value,
                         item,
@@ -1032,6 +1050,7 @@ fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
@@ -1205,6 +1224,7 @@ impl<'c> Compiler<'c> {
                     | ExprKind::InSubquery { .. }
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
+                    | ExprKind::SelectRef(_)
             )
         });
         if varies {
@@ -1239,6 +1259,7 @@ impl<'c> Compiler<'c> {
                     | ExprKind::InSubquery { .. }
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
+                    | ExprKind::SelectRef(_)
             )
         }) && collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new())
             .is_ok()
@@ -1297,6 +1318,14 @@ impl<'c> Compiler<'c> {
                     Some(e) => Some(Box::new(self.node(e)?)),
                     None => None,
                 },
+                text: text_result_collation(
+                    when_clauses
+                        .iter()
+                        .map(|(_, then)| then)
+                        .chain(else_expr.as_deref()),
+                    &mut |e| self.operand_collation(e),
+                )
+                .ok()?,
             }),
             ExprKind::Not(_)
             | ExprKind::IsNull { .. }
@@ -1417,9 +1446,11 @@ impl<'c> Compiler<'c> {
                 negated,
             } => {
                 let node = self.node(value)?;
+                let collation =
+                    in_list_collation(value, list, expr.span, &mut |e| self.operand_collation(e))
+                        .ok()?;
                 let mut items = Vec::with_capacity(list.len());
                 for item in list {
-                    let collation = self.collation(&[value, item], expr.span)?;
                     let Some(constant) = self.constant(item) else {
                         return self
                             .needs_only_the_row(expr)
@@ -1430,11 +1461,12 @@ impl<'c> Compiler<'c> {
                     let Node::Const(constant) = constant else {
                         return None;
                     };
-                    items.push((constant, collation));
+                    items.push(constant);
                 }
                 let pred = self.int_in(&node, &items).unwrap_or(Pred::In {
                     value: node,
                     list: items,
+                    collation,
                     span: expr.span,
                 });
                 Some(negate(pred, *negated))
@@ -1477,6 +1509,22 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    fn operand_collation(&self, expr: &Expr<'_>) -> Result<DerivedCollation, SqlError> {
+        let Env {
+            scope,
+            outer,
+            ctx,
+            params,
+        } = self.env;
+        if let Some(collation) = outer_column_collation(expr, Some(scope), outer, ctx)? {
+            return Ok(collation);
+        }
+        derive_collation(expr, Some(scope), None, ctx, &mut |operand| match operand {
+            RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
+            RuntimeOperand::Subquery(_) => None,
+        })
+    }
+
     /// The collation the interpreter compares `operands` with.
     fn collation(&self, operands: &[&Expr<'_>], span: Span) -> Option<Collation> {
         let is_number = |e: &&Expr<'_>| {
@@ -1493,8 +1541,7 @@ impl<'c> Compiler<'c> {
         }
         let mut derived: Option<DerivedCollation> = None;
         for operand in operands {
-            let next =
-                infer_expr_collation(operand, Some(self.env.scope), None, self.env.ctx).ok()?;
+            let next = self.operand_collation(operand).ok()?;
             derived = Some(match derived {
                 None => next,
                 Some(so_far) => resolve_binary_collation(so_far, next, Some(span)).ok()?,
@@ -1558,11 +1605,7 @@ impl<'c> Compiler<'c> {
         })
     }
 
-    fn int_in(
-        &self,
-        value: &Node<'_>,
-        items: &[(EvalValue<'static>, Collation)],
-    ) -> Option<Pred<'static>> {
+    fn int_in(&self, value: &Node<'_>, items: &[EvalValue<'static>]) -> Option<Pred<'static>> {
         if !self.column_type(value)?.is_integer() {
             return None;
         }
@@ -1571,7 +1614,7 @@ impl<'c> Compiler<'c> {
         };
         let mut values = Vec::with_capacity(items.len());
         let mut has_null = false;
-        for (item, _) in items {
+        for item in items {
             if matches!(item, EvalValue::Null) {
                 has_null = true;
             } else {
@@ -1650,15 +1693,8 @@ impl<'e> GroupPlan<'e> {
     ) -> Option<Self> {
         let mut keys = Vec::with_capacity(stmt.group_by.len());
         for expr in &stmt.group_by {
-            // A select item of this name is what the interpreter groups by.
-            let item = match &expr.kind {
-                ExprKind::Column {
-                    schema: None,
-                    table: None,
-                    column,
-                } => expanded
-                    .iter()
-                    .find(|it| it.alias_name.eq_ignore_ascii_case(column.name.as_ref())),
+            let item = match expr.kind {
+                ExprKind::SelectRef(idx) => Some(&expanded[idx]),
                 _ => None,
             };
             let aliases = AliasMap::new(expanded);
@@ -1704,9 +1740,7 @@ impl<'e> GroupPlan<'e> {
                         AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max,
                         [arg],
                     ) => {
-                        let env = compiler.env;
-                        let collation =
-                            infer_expr_collation(arg, Some(env.scope), None, env.ctx).ok()?;
+                        let collation = compiler.operand_collation(arg).ok()?;
                         (Some(compiler.node(arg)?), collation.collation)
                     }
                     _ => return None,
@@ -2034,8 +2068,7 @@ impl<'p, 'e> Groups<'p, 'e> {
                         }
                         (Some(best), value) => {
                             let value = value.to_sql_value(aggregate.expr.span)?;
-                            sql_cmp_values_with_collation(&value, best, aggregate.collation)
-                                == wanted
+                            minmax_cmp(&value, best, aggregate.collation) == wanted
                         }
                     };
                     if better {

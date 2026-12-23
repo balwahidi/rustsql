@@ -454,10 +454,11 @@ impl DerivedCollation {
     }
 }
 
-/// Resolves the collation for a binary comparison or string operation between two operands,
-/// raising MySQL `1267 / HY000` ("Illegal mix of collations") on conflicting explicit or implicit
-/// `utf8mb4_*` collations.
-pub fn resolve_binary_collation(
+/// MySQL's collation aggregation of two operands of a string expression. The lower coercibility
+/// wins; at equal coercibility a binary string, then a `_bin` collation, wins. Two other implicit
+/// collations give `utf8mb4_bin` with no derivation ([`Coercibility::None`]), which a string
+/// function may return but a comparison rejects. Two explicit ones raise `1267 / HY000`.
+pub fn aggregate_collations(
     a: DerivedCollation,
     b: DerivedCollation,
     span: Option<Span>,
@@ -468,14 +469,11 @@ pub fn resolve_binary_collation(
     if b.coercibility == Coercibility::Ignorable {
         return Ok(a);
     }
-    if a.coercibility == Coercibility::Numeric && b.coercibility == Coercibility::Numeric {
+    if b.coercibility == Coercibility::Numeric {
         return Ok(a);
     }
     if a.coercibility == Coercibility::Numeric {
         return Ok(b);
-    }
-    if b.coercibility == Coercibility::Numeric {
-        return Ok(a);
     }
 
     match a.coercibility.cmp(&b.coercibility) {
@@ -485,36 +483,64 @@ pub fn resolve_binary_collation(
             if a.collation == b.collation {
                 return Ok(a);
             }
-            // Binary wins over utf8mb4_* when coercibility >= Implicit (e.g. BINARY expr = 'abc').
-            if a.coercibility >= Coercibility::Implicit {
-                if a.collation == Collation::Binary {
-                    return Ok(a);
-                }
-                if b.collation == Collation::Binary {
-                    return Ok(b);
-                }
+            if a.coercibility == Coercibility::Explicit {
+                return Err(illegal_mix(a, b, span));
             }
-            // Equal coercibility with differing collations: Explicit (0), None (1), Implicit (2)
-            // are illegal mixes per MySQL 8.4.
+            if a.collation == Collation::Binary {
+                return Ok(a);
+            }
+            if b.collation == Collation::Binary {
+                return Ok(b);
+            }
+            if a.collation.is_binary() {
+                return Ok(a);
+            }
+            if b.collation.is_binary() {
+                return Ok(b);
+            }
             if a.coercibility <= Coercibility::Implicit {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1267,
-                    "HY000",
-                    format!(
-                        "Illegal mix of collations ({},{}) and ({},{}) for operation",
-                        a.collation.name(),
-                        coercibility_name(a.coercibility),
-                        b.collation.name(),
-                        coercibility_name(b.coercibility),
-                    ),
-                    span,
+                return Ok(DerivedCollation::new(
+                    Collation::Utf8mb4Bin,
+                    Coercibility::None,
                 ));
             }
             // SysConst/Coercible tie: keep left deterministically.
             Ok(a)
         }
     }
+}
+
+/// Resolves the collation for a comparison (or any operation that needs one collation) between two
+/// operands, raising MySQL `1267 / HY000` ("Illegal mix of collations") when there is none.
+pub fn resolve_binary_collation(
+    a: DerivedCollation,
+    b: DerivedCollation,
+    span: Option<Span>,
+) -> Result<DerivedCollation, SqlError> {
+    let result = aggregate_collations(a, b, span)?;
+    if result.coercibility == Coercibility::None
+        && a.coercibility != Coercibility::Numeric
+        && b.coercibility != Coercibility::Numeric
+    {
+        return Err(illegal_mix(a, b, span));
+    }
+    Ok(result)
+}
+
+fn illegal_mix(a: DerivedCollation, b: DerivedCollation, span: Option<Span>) -> SqlError {
+    SqlError::new(
+        ErrorCategory::TypeError,
+        1267,
+        "HY000",
+        format!(
+            "Illegal mix of collations ({},{}) and ({},{}) for operation",
+            a.collation.name(),
+            coercibility_name(a.coercibility),
+            b.collation.name(),
+            coercibility_name(b.coercibility),
+        ),
+        span,
+    )
 }
 
 const fn coercibility_name(c: Coercibility) -> &'static str {
@@ -1501,8 +1527,20 @@ mod tests {
 
         let a = DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit);
         let b = DerivedCollation::new(Collation::Utf8mb40900AiCi, Coercibility::Implicit);
+        // As in MySQL, `_bin` wins over `_ci`; two different `_ci` collations do not mix.
+        assert_eq!(resolve_binary_collation(a, b, None).unwrap(), a);
+        assert_eq!(resolve_binary_collation(b, a, None).unwrap(), a);
+        let general = DerivedCollation::new(Collation::Utf8mb4GeneralCi, Coercibility::Implicit);
         assert_eq!(
-            resolve_binary_collation(a, b, None).unwrap_err().errno,
+            resolve_binary_collation(general, b, None)
+                .unwrap_err()
+                .errno,
+            1267
+        );
+        let none = aggregate_collations(general, b, None).unwrap();
+        assert_eq!(none.coercibility, Coercibility::None);
+        assert_eq!(
+            resolve_binary_collation(none, a, None).unwrap_err().errno,
             1267
         );
 

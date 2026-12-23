@@ -276,9 +276,9 @@ impl CorrelatedQuery {
                 };
                 // A bare name may mean the projected column instead.
                 let means_projection = table.is_none()
-                    && AliasMap::new(&expanded)
-                        .find_index(column.name.as_ref())
-                        .is_some();
+                    && expanded
+                        .iter()
+                        .any(|it| it.alias_name.eq_ignore_ascii_case(column.name.as_ref()));
                 if means_projection
                     && !matches!(item.kind, ExpandedSelectKind::ColumnGlobal(g) if g == global)
                 {

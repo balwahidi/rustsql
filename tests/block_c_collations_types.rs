@@ -388,8 +388,12 @@ fn run_collation_sql_suite(session: &mut Session) {
         ),
         Vec::<Vec<Value>>::new()
     );
-    // Illegal mix of collations -> 1267.
-    assert_err_code(session, "SELECT code = note FROM users", 1267);
+    // `_bin` wins over `_ci`, as in MySQL 8.4.
+    assert_eq!(
+        query_rows(session, "SELECT code = note FROM users"),
+        vec![vec![Value::BigInt(0)], vec![Value::BigInt(0)]]
+    );
+    // Two explicit collations are an illegal mix -> 1267.
     assert_err_code(
         session,
         "SELECT 'a' COLLATE utf8mb4_bin = 'A' COLLATE utf8mb4_0900_ai_ci",
@@ -1667,12 +1671,15 @@ fn round1_b2_in_subquery_collation_and_1267() {
         ),
         vec![vec![Value::Text("Charlie".into())]]
     );
-    // Conflicting implicit collations -> 1267
-    assert_err_code(
-        &mut s,
-        "SELECT s FROM b2_a WHERE s IN (SELECT s FROM b2_bin)",
-        1267,
+    // `_bin` wins over `_ci` as in MySQL 8.4, so 'Alice' does not match 'ALICE'.
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT s FROM b2_a WHERE s IN (SELECT s FROM b2_bin)"
+        ),
+        Vec::<Vec<Value>>::new()
     );
+    // Conflicting explicit collations -> 1267
     assert_err_code(
         &mut s,
         "SELECT 'a' COLLATE utf8mb4_0900_ai_ci IN (SELECT 'a' COLLATE utf8mb4_bin)",
@@ -1736,8 +1743,11 @@ fn round1_b4_b5_union_collation_and_type_preservation() {
         ),
         vec![vec![Value::Text("a".into())]]
     );
-    // Conflicting implicit/explicit collations in UNION -> 1267!
-    assert_err_code(&mut s, "SELECT s FROM u_ai UNION SELECT s FROM u_bin", 1267);
+    // `_bin` wins over `_ci` as in MySQL 8.4; only two explicit collations are illegal.
+    assert_eq!(
+        query_rows(&mut s, "SELECT s FROM u_ai UNION SELECT s FROM u_bin"),
+        vec![vec![Value::Text("a".into())], vec![Value::Text("A".into())]]
+    );
     assert_err_code(
         &mut s,
         "SELECT 'a' COLLATE utf8mb4_0900_ai_ci UNION SELECT 'a' COLLATE utf8mb4_bin",
@@ -1783,11 +1793,20 @@ fn round1_b6_b7_b8_null_1267_fk_collated_update_and_in_mem_info_schema() {
         "CREATE TABLE b6_t (a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, b VARCHAR(16) COLLATE utf8mb4_bin)",
     );
     exec_ok(&mut s, "INSERT INTO b6_t VALUES (NULL, NULL)");
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a = b", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a LIKE b", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a REGEXP b", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a BETWEEN b AND 'z'", 1267);
-    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a IN (b)", 1267);
+    // `_bin` wins over `_ci`, so these are legal as in MySQL 8.4.
+    for predicate in [
+        "a = b",
+        "a LIKE b",
+        "a REGEXP b",
+        "a BETWEEN b AND 'z'",
+        "a IN (b)",
+    ] {
+        assert_eq!(
+            query_rows(&mut s, &format!("SELECT * FROM b6_t WHERE {predicate}")),
+            Vec::<Vec<Value>>::new(),
+            "{predicate}"
+        );
+    }
 
     // [B-7]: ON UPDATE SET NULL / CASCADE must NOT fire on collation-equal PK update 'Alice' -> 'ALICE'
     exec_ok(

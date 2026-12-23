@@ -1514,6 +1514,21 @@ impl<'a> Parser<'a> {
         Ok(order_by)
     }
 
+    /// `UPDATE` / `DELETE` have no select list, so MySQL reads `ORDER BY 1` as an unknown column.
+    fn parse_dml_order_by_clause(&mut self) -> Result<Vec<OrderByItem<'a>>, SqlError> {
+        let order_by = self.parse_order_by_clause()?;
+        for item in &order_by {
+            if let Some(n) = item.expr.positional_literal() {
+                return Err(SqlError::unknown_column(
+                    &n.to_string(),
+                    "order clause",
+                    Some(item.expr.span),
+                ));
+            }
+        }
+        Ok(order_by)
+    }
+
     fn parse_limit_param(&mut self, label: &str) -> Result<LimitParam, SqlError> {
         if matches!(self.current.kind, TokenKind::Question) {
             let tok = self.advance()?;
@@ -1682,7 +1697,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_intersect_tail(&mut self, first: QueryBody<'a>) -> Result<QueryBody<'a>, SqlError> {
+    fn parse_intersect_tail(
+        &mut self,
+        mut first: QueryBody<'a>,
+    ) -> Result<QueryBody<'a>, SqlError> {
         if !self.is_kw("INTERSECT") {
             return Ok(first);
         }
@@ -1690,7 +1708,8 @@ impl<'a> Parser<'a> {
         while self.is_kw("INTERSECT") {
             let op_span = self.advance()?.span;
             let all = self.parse_set_op_quantifier()?;
-            let (rhs, _) = self.parse_query_term()?;
+            let (mut rhs, _) = self.parse_query_term()?;
+            rhs.mark_set_op_operand();
             branches.push(SetOpBranch {
                 op: SetOpKind::Intersect,
                 all,
@@ -1698,12 +1717,14 @@ impl<'a> Parser<'a> {
                 span: op_span,
             });
         }
+        first.mark_set_op_operand();
         Ok(QueryBody::Union(Box::new(SetOpQuery {
             ctes: Vec::new(),
             first: Box::new(first),
             branches,
             order_by: Vec::new(),
             limit: None,
+            nested: false,
         })))
     }
 
@@ -1738,7 +1759,7 @@ impl<'a> Parser<'a> {
         ctes: Vec<CteDef<'a>>,
         first: QueryBody<'a>,
     ) -> Result<QueryBody<'a>, SqlError> {
-        let first_term = self.parse_intersect_tail(first)?;
+        let mut first_term = self.parse_intersect_tail(first)?;
         let mut branches = Vec::new();
         while self.is_kw("UNION") || self.is_kw("EXCEPT") {
             let op_span = self.current.span;
@@ -1750,7 +1771,8 @@ impl<'a> Parser<'a> {
             };
             let all = self.parse_set_op_quantifier()?;
             let (rhs_raw, _) = self.parse_query_term()?;
-            let rhs = self.parse_intersect_tail(rhs_raw)?;
+            let mut rhs = self.parse_intersect_tail(rhs_raw)?;
+            rhs.mark_set_op_operand();
             branches.push(SetOpBranch {
                 op,
                 all,
@@ -1777,12 +1799,14 @@ impl<'a> Parser<'a> {
             }
             return Ok(QueryBody::Union(u));
         }
+        first_term.mark_set_op_operand();
         Ok(QueryBody::Union(Box::new(SetOpQuery {
             ctes,
             first: Box::new(first_term),
             branches,
             order_by,
             limit,
+            nested: false,
         })))
     }
 
@@ -2254,6 +2278,7 @@ impl<'a> Parser<'a> {
                 branches: Vec::new(),
                 order_by,
                 limit,
+                nested: false,
             }));
         }
         if !order_by.is_empty() {
@@ -3624,7 +3649,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let order_by = self.parse_order_by_clause()?;
+        let order_by = self.parse_dml_order_by_clause()?;
         let limit_span = self.current.span;
         let limit = if self.consume_kw("LIMIT")? {
             Some(self.parse_limit_param("LIMIT")?)
@@ -3727,7 +3752,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let order_by = self.parse_order_by_clause()?;
+            let order_by = self.parse_dml_order_by_clause()?;
             let limit = if self.consume_kw("LIMIT")? {
                 Some(self.parse_limit_param("LIMIT")?)
             } else {
@@ -6103,7 +6128,24 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                let order_by = self.parse_order_by_clause()?;
+                let mut order_by = self.parse_order_by_clause()?;
+                for item in &mut order_by {
+                    let Some(n) = item.expr.positional_literal() else {
+                        continue;
+                    };
+                    let arg = usize::try_from(n)
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| exprs.get(i));
+                    let Some(arg) = arg else {
+                        return Err(SqlError::unknown_column(
+                            &n.to_string(),
+                            "order clause",
+                            Some(item.expr.span),
+                        ));
+                    };
+                    item.expr = arg.clone();
+                }
                 let separator = if self.consume_kw("SEPARATOR")? {
                     let tok = self.expect_kind("separator string literal", |k| {
                         matches!(k, TokenKind::StrLit(_))
@@ -6711,6 +6753,13 @@ impl<'a> Parser<'a> {
                 }
             }
             let order_by = self.parse_order_by_clause()?;
+            if let Some(expr) = partition_by
+                .iter()
+                .chain(order_by.iter().map(|o| &o.expr))
+                .find(|e| e.positional_literal().is_some())
+            {
+                return Err(SqlError::positional_window_order(Some(expr.span)));
+            }
             let frame = if self.is_kw("ROWS") || self.is_kw("RANGE") {
                 let unit_span = self.current.span;
                 let unit = if self.consume_kw("ROWS")? {

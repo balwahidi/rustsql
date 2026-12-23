@@ -318,6 +318,20 @@ const CONDITIONS: &[&str] = &[
     "id IN (1, 4, 1000, 5)",
     "id BETWEEN 10 AND 100 OR id = 1003",
     "vc = 3 + 'x'",
+    "i + '2' = 7",
+    "'1.5' + i > ti",
+    "'1'",
+    "' 0 '",
+    "vc IN (vb, 'abc')",
+    "vb IN ('ABC', 'zz TOP' COLLATE utf8mb4_0900_ai_ci)",
+    "vb IN ('ABC', i)",
+    "vc = CONCAT(vb, '')",
+    "CASE WHEN i > 5 THEN vc ELSE i END > '3'",
+    "CASE WHEN i > 5 THEN i ELSE vb END IN ('abc', 7, 12)",
+    "CASE WHEN i > 5 THEN en ELSE 5 END >= 'x'",
+    "CASE WHEN i > 5 THEN bn ELSE i END = '3'",
+    "COALESCE(en, i) > '2'",
+    "IF(i > 5, dt, 'none') > '2'",
     "missing = 1",
 ];
 
@@ -337,6 +351,8 @@ const AGGREGATES: &[&str] = &[
     "SUM(de / 3), AVG(i / 7) * 7, COUNT(DISTINCT i / 7), SUM(DISTINCT i / 7), MAX(i / 7)",
     "SUM(db), SUM(db * 1e3), AVG(DISTINCT db), SUM(DISTINCT fl), SUM(1.5e-3)",
     "GROUP_CONCAT(id ORDER BY id), COUNT(*)",
+    "MIN(en), MAX(en), MIN(st), MAX(st), MIN(js)",
+    "MIN(CASE WHEN i > 5 THEN i ELSE vb END), MAX(IFNULL(i, vc)), SUM('2'), SUM(i + '1.5')",
     "JSON_ARRAYAGG(i), COUNT(*)",
 ];
 
@@ -368,6 +384,8 @@ const KEYS: &[&str] = &[
     "en, y, dt",
     "bn, vb",
     "CASE WHEN i > 5 THEN vb END",
+    "CASE WHEN i > 5 THEN i ELSE vb END",
+    "COALESCE(en, i)",
 ];
 
 fn queries() -> Vec<(String, String)> {
@@ -414,6 +432,26 @@ fn queries() -> Vec<(String, String)> {
             "DISTINCT COUNT(*) AS n, MAX(i) - MIN(i) AS w",
             format!("t GROUP BY {key} HAVING w IS NOT NULL ORDER BY MAX(i) DESC, n, w"),
         );
+    }
+    for (items, rest) in [
+        ("ti AS k, COUNT(*)", "GROUP BY 1 ORDER BY 1"),
+        (
+            "ti + 1 AS k, SUM(i)",
+            "GROUP BY k HAVING k > 1 ORDER BY 2, k",
+        ),
+        (
+            "ti + 1 AS k, SUM(i) AS total",
+            "GROUP BY k + 1 ORDER BY total + k",
+        ),
+        ("MIN(i) AS ti, COUNT(*)", "GROUP BY ti ORDER BY 2 DESC, ti"),
+        (
+            "vc AS id, id AS vc",
+            "WHERE id > 100 ORDER BY id, 2 LIMIT 40",
+        ),
+    ] {
+        for table in ["t", "heap", "wide"] {
+            add(items, format!("{table} {rest}"));
+        }
     }
     for rest in [
         "t AS x WHERE x.i > 5 GROUP BY x.ti ORDER BY SUM(x.i) DESC, x.ti",

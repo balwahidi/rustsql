@@ -2121,8 +2121,10 @@ fn block_p_audit_regressions_all_8_findings() {
     exec_ok(&mut s, "INSERT INTO t1_fb VALUES (1), (2)");
     exec_ok(&mut s, "INSERT INTO t2_fb VALUES ('1'), ('2')");
 
+    // An INT and VARCHAR `USING` column is typed as a string but holds the INT side's values, which
+    // the string hash table cannot key. (A mixed `CASE` used to do this; it now returns strings.)
     let fb_sql = "SELECT * FROM t2_fb, \
-        (SELECT CASE WHEN id = 1 THEN 1 ELSE '2' END AS k FROM t1_fb) AS d \
+        (SELECT k FROM (SELECT id AS k FROM t1_fb) x JOIN (SELECT k FROM t2_fb) y USING (k)) AS d \
         WHERE t2_fb.k = d.k";
     let fb_rows = assert_hash_join_oracle_eq(&mut s, fb_sql, "audit_5_fb_rows");
     assert_eq!(fb_rows.len(), 2);

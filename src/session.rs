@@ -384,6 +384,7 @@ fn collect_expr_table_refs_scoped<'a>(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
@@ -544,6 +545,7 @@ fn expr_has_window_or_distinct_agg(expr: &Expr<'_>) -> bool {
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
@@ -14539,6 +14541,7 @@ fn expr_has_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
@@ -14650,6 +14653,7 @@ fn collect_expr_subquery_table_refs<'a>(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
@@ -14865,6 +14869,7 @@ fn expr_references_any_qual(expr: &Expr<'_>, quals: &[String]) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
         ExprKind::UnaryPos(e)
@@ -15319,6 +15324,7 @@ fn rewrite_expr_for_view_ctx(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => expr.kind,
         ExprKind::UnaryPos(e) => ExprKind::UnaryPos(Box::new(rw(*e)?)),
@@ -24607,6 +24613,7 @@ fn expr_references_proposed_col(
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId => false,
         ExprKind::Column {
             schema: col_schema,
@@ -34097,6 +34104,7 @@ fn expr_contains_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
@@ -34257,17 +34265,18 @@ fn exec_locking_select_on_tx(
             ..ctx
         };
         // Ensure all ORDER BY items resolve directly against the table schema (no SELECT alias).
-        let order_by_direct = stmt.order_by.iter().all(|ob| {
-            validate_single_table_expr_with_alias(
-                &ob.expr,
-                Some(&meta.schema),
-                alias,
-                lock_ctx,
-                params,
-                "order clause",
-            )
-            .is_ok()
-        });
+        let order_by_direct = !crate::exec::order_by_refers_to_select_list(stmt)
+            && stmt.order_by.iter().all(|ob| {
+                validate_single_table_expr_with_alias(
+                    &ob.expr,
+                    Some(&meta.schema),
+                    alias,
+                    lock_ctx,
+                    params,
+                    "order clause",
+                )
+                .is_ok()
+            });
         if order_by_direct {
             return exec_locking_select_single_table(
                 tx,
@@ -35234,6 +35243,7 @@ fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
+        | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId => None,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)

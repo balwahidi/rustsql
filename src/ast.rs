@@ -443,6 +443,8 @@ pub struct SetOpQuery<'a> {
     pub branches: Vec<SetOpBranch<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
+    /// Whether this is an operand of another set operation, which then decides the collations.
+    pub nested: bool,
 }
 
 /// Query body accepted by `EXPLAIN`, subqueries, and derived tables (`SELECT` or `UNION`).
@@ -1096,6 +1098,119 @@ pub enum ExprKind<'a> {
     ConnectionId,
     // Block T: SQL `DEFAULT` keyword in INSERT VALUES / UPDATE SET / ON DUPLICATE KEY UPDATE.
     DefaultVal,
+    /// The value of the n-th (0-based) select item, referred to by position or alias from
+    /// `GROUP BY` / `HAVING` / `ORDER BY`. The parser never produces this; the executor binds it.
+    SelectRef(usize),
+}
+
+impl<'a> Expr<'a> {
+    /// The position this names in `ORDER BY` / `GROUP BY`: MySQL reads a bare unsigned integer
+    /// that way. `+n` counts (and so does `(n)`, which leaves no AST node); `-n`, `1+1`, `'1'`
+    /// and `?` are constants.
+    pub(crate) fn positional_literal(&self) -> Option<u64> {
+        match &self.kind {
+            ExprKind::IntLit(n) => u64::try_from(*n).ok(),
+            ExprKind::UnaryPos(inner) => inner.positional_literal(),
+            _ => None,
+        }
+    }
+
+    /// Calls `f` on every direct child expression. Subquery bodies are a separate name scope
+    /// and are not visited.
+    pub(crate) fn for_each_child_mut<E>(
+        &mut self,
+        f: &mut impl FnMut(&mut Expr<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match &mut self.kind {
+            ExprKind::NullLit
+            | ExprKind::BoolLit(_)
+            | ExprKind::IntLit(_)
+            | ExprKind::DecLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::HexLit(_)
+            | ExprKind::BitLit(_, _)
+            | ExprKind::Placeholder(_)
+            | ExprKind::Column { .. }
+            | ExprKind::SysVar { .. }
+            | ExprKind::UserVar(_)
+            | ExprKind::ScalarSubquery(_)
+            | ExprKind::Exists { .. }
+            | ExprKind::CurrentUser
+            | ExprKind::ConnectionId
+            | ExprKind::DefaultVal
+            | ExprKind::SelectRef(_) => Ok(()),
+            ExprKind::UnaryPos(e)
+            | ExprKind::UnaryNeg(e)
+            | ExprKind::UnaryBinary(e)
+            | ExprKind::Not(e)
+            | ExprKind::IsNull { expr: e, .. }
+            | ExprKind::AssignUserVar { value: e, .. }
+            | ExprKind::Cast { expr: e, .. }
+            | ExprKind::Collate { expr: e, .. }
+            | ExprKind::ConvertUsing { expr: e, .. }
+            | ExprKind::InSubquery { expr: e, .. }
+            | ExprKind::QuantifiedSubquery { expr: e, .. } => f(e),
+            ExprKind::Binary { left, right, .. } => {
+                f(left)?;
+                f(right)
+            }
+            ExprKind::Between {
+                expr, low, high, ..
+            } => {
+                f(expr)?;
+                f(low)?;
+                f(high)
+            }
+            ExprKind::InList { expr, list, .. } => {
+                f(expr)?;
+                list.iter_mut().try_for_each(f)
+            }
+            ExprKind::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                f(expr)?;
+                f(pattern)?;
+                escape.iter_mut().try_for_each(|e| f(e))
+            }
+            ExprKind::Regexp { expr, pattern, .. } => {
+                f(expr)?;
+                f(pattern)
+            }
+            ExprKind::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                operand.iter_mut().try_for_each(|e| f(e))?;
+                for (when, then) in when_clauses {
+                    f(when)?;
+                    f(then)?;
+                }
+                else_expr.iter_mut().try_for_each(|e| f(e))
+            }
+            ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => {
+                args.iter_mut().try_for_each(f)
+            }
+            ExprKind::Window { args, over, .. } => {
+                args.iter_mut().try_for_each(&mut *f)?;
+                over.partition_by.iter_mut().try_for_each(&mut *f)?;
+                over.order_by.iter_mut().try_for_each(|o| f(&mut o.expr))
+            }
+            ExprKind::GroupConcat {
+                exprs, order_by, ..
+            } => {
+                exprs.iter_mut().try_for_each(&mut *f)?;
+                order_by.iter_mut().try_for_each(|o| f(&mut o.expr))
+            }
+            ExprKind::DateAddSub { base, amount, .. } => {
+                f(base)?;
+                f(amount)
+            }
+        }
+    }
 }
 
 #[inline]
@@ -1298,11 +1413,23 @@ impl SetOpQuery<'_> {
                 .map(OrderByItem::into_owned)
                 .collect(),
             limit: self.limit,
+            nested: self.nested,
         }
     }
 }
 
 impl QueryBody<'_> {
+    /// Marks a set operation as an operand of an outer one, through any `ORDER BY` / `LIMIT`
+    /// wrappers around it.
+    pub fn mark_set_op_operand(&mut self) {
+        if let QueryBody::Union(u) = self {
+            u.nested = true;
+            if u.branches.is_empty() {
+                u.first.mark_set_op_operand();
+            }
+        }
+    }
+
     pub fn into_owned(self) -> QueryBody<'static> {
         match self {
             Self::Select(s) => QueryBody::Select(Box::new(s.into_owned())),
@@ -1934,6 +2061,7 @@ impl ExprKind<'_> {
             Self::CurrentUser => ExprKind::CurrentUser,
             Self::ConnectionId => ExprKind::ConnectionId,
             Self::DefaultVal => ExprKind::DefaultVal,
+            Self::SelectRef(idx) => ExprKind::SelectRef(idx),
         }
     }
 }
