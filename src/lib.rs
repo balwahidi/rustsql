@@ -6,6 +6,7 @@ pub mod ast;
 pub mod auth;
 pub mod binary_proto;
 pub mod catalog;
+mod charset;
 pub mod collation;
 mod dump_text;
 pub mod error;
@@ -29,6 +30,7 @@ pub mod server;
 pub mod session;
 pub mod spill;
 pub mod stats;
+mod stmt_env;
 pub mod storage;
 pub mod types;
 

@@ -2290,6 +2290,19 @@ impl PersistentStore {
             }
         }
 
+        // The version store keeps rows in stored form, so that every session reads its own.
+        if crate::stmt_env::tz_offset_us() != 0 {
+            for image in &mut before_images {
+                if let Some(row) = &mut image.prev_row
+                    && let Some(entry) = overlay
+                        .staged_entries
+                        .values()
+                        .find(|e| e.table_id == image.table_id)
+                {
+                    crate::stmt_env::row_to_storage(&entry.schema.columns, row);
+                }
+            }
+        }
         Ok(before_images)
     }
 
@@ -4565,7 +4578,9 @@ impl PersistentStore {
                     }
                 };
 
-                let encoded = encode_row(&row);
+                let mut stored = row.clone();
+                crate::stmt_env::row_to_storage(&entry.schema.columns, &mut stored);
+                let encoded = encode_row(&stored);
                 let (new_root, existed) =
                     BTree::insert(&mut op, root, &primary_key, &encoded, false)?;
                 if existed {
@@ -4683,7 +4698,9 @@ impl PersistentStore {
                     idx_inserts[i].push(new_sk);
                 }
             }
-            let encoded_new = encode_row(&u.new_row);
+            let mut stored = u.new_row.clone();
+            crate::stmt_env::row_to_storage(&entry.schema.columns, &mut stored);
+            let encoded_new = encode_row(&stored);
             match entry.layout_mode {
                 TableLayoutMode::Clustered => {
                     let new_pk = encode_raw_pk(&entry.schema, &u.new_row)?.ok_or_else(|| {

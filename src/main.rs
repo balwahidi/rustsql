@@ -1116,7 +1116,9 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::EmptyComment
         | Statement::ShowGrants { .. }
         | Statement::ShowTables { .. }
-        | Statement::ShowProcesslist { .. } => true,
+        | Statement::ShowProcesslist { .. }
+        | Statement::ShowExtra { .. }
+        | Statement::ShowWhere { .. } => true,
         Statement::CreateDatabase { .. }
         | Statement::AlterDatabase { .. }
         | Statement::DropDatabase { .. }
@@ -1137,6 +1139,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::Set(_)
         | Statement::Begin
         | Statement::BeginConsistentSnapshot
+        | Statement::StartTransaction { .. }
+        | Statement::EndTransaction { .. }
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint(_)

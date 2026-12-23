@@ -11,7 +11,7 @@ use crate::ast::{
     LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
     PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
     SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
+    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, ShowKind, SortDirection, Statement,
     SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
     UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
     WindowFrameUnit, WindowFunc, WindowSpec,
@@ -195,6 +195,8 @@ struct Parser<'a> {
     next_placeholder: usize,
     /// `||` concatenates.
     pipes_as_concat: bool,
+    /// The column type `REAL` is `FLOAT`.
+    real_as_float: bool,
     /// Where each `||` concatenation starts and ends.
     concat_chains: Vec<(usize, usize)>,
     /// The end of the last string written in pieces, and its first piece.
@@ -227,6 +229,7 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             into_allowed: false,
+            real_as_float: config.has_mode(crate::session::sysvars::MODE_REAL_AS_FLOAT),
             windows: Vec::new(),
             window_names_used: false,
             lexer,
@@ -3444,7 +3447,7 @@ impl<'a> Parser<'a> {
             Ok((ty, 0, dw, zerofill, Vec::new()))
         } else if self.consume_kw("BOOLEAN")? || self.consume_kw("BOOL")? {
             Ok((ColumnType::TinyInt, 0, None, false, Vec::new()))
-        } else if self.consume_kw("FLOAT")? {
+        } else if self.consume_kw("FLOAT")? || (self.real_as_float && self.consume_kw("REAL")?) {
             let mut ty = ColumnType::Float;
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -4244,6 +4247,7 @@ impl<'a> Parser<'a> {
                 charset,
                 collation,
                 span: cs_span,
+                character_set: false,
             });
         }
 
@@ -4257,6 +4261,7 @@ impl<'a> Parser<'a> {
                 charset,
                 collation: None,
                 span: cs_span,
+                character_set: true,
             });
         }
         if self.is_kw("CHARSET") && !matches!(self.peek()?.kind, TokenKind::Eq | TokenKind::ColonEq)
@@ -4267,56 +4272,18 @@ impl<'a> Parser<'a> {
                 charset,
                 collation: None,
                 span: cs_span,
+                character_set: true,
             });
         }
 
-        if self.is_kw("GLOBAL")
-            && matches!(
-                self.peek()?.kind,
-                TokenKind::Word(w) if w.eq_ignore_ascii_case("TRANSACTION")
-            )
-        {
-            let span = self.current.span;
-            return Err(SqlError::unsupported(
-                "SET GLOBAL TRANSACTION is not supported",
-                Some(span),
-            ));
-        }
-
         if self.is_kw("TRANSACTION")
-            || ((self.is_kw("SESSION") || self.is_kw("LOCAL"))
+            || ((self.is_kw("SESSION") || self.is_kw("LOCAL") || self.is_kw("GLOBAL"))
                 && matches!(
                     self.peek()?.kind,
                     TokenKind::Word(w) if w.eq_ignore_ascii_case("TRANSACTION")
                 ))
         {
-            let _ = self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?;
-            self.expect_kw("TRANSACTION")?;
-            self.expect_kw("ISOLATION")?;
-            self.expect_kw("LEVEL")?;
-            let level_span = self.current.span;
-            let level = if self.consume_kw("REPEATABLE")? {
-                self.expect_kw("READ")?;
-                "REPEATABLE READ".to_owned()
-            } else if self.consume_kw("READ")? {
-                if self.consume_kw("COMMITTED")? {
-                    "READ COMMITTED".to_owned()
-                } else if self.consume_kw("UNCOMMITTED")? {
-                    "READ UNCOMMITTED".to_owned()
-                } else {
-                    return Err(self.unexpected_token("COMMITTED or UNCOMMITTED"));
-                }
-            } else if self.consume_kw("SERIALIZABLE")? {
-                "SERIALIZABLE".to_owned()
-            } else {
-                return Err(self.unexpected_token(
-                    "isolation level (REPEATABLE READ, READ COMMITTED, READ UNCOMMITTED, SERIALIZABLE)",
-                ));
-            };
-            return Ok(SetStmt::TransactionIsolation {
-                level,
-                span: level_span,
-            });
+            return self.parse_set_transaction();
         }
 
         let mut assignments = Vec::with_capacity(2);
@@ -4333,6 +4300,60 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(SetStmt::Assignments(assignments))
+    }
+
+    fn parse_set_transaction(&mut self) -> Result<SetStmt<'a>, SqlError> {
+        let span = self.current.span;
+        let scope = if self.consume_kw("GLOBAL")? {
+            Some(SetScope::Global)
+        } else if self.consume_kw("SESSION")? || self.consume_kw("LOCAL")? {
+            Some(SetScope::Session)
+        } else {
+            None
+        };
+        self.expect_kw("TRANSACTION")?;
+        let (mut isolation, mut read_only) = (None, None);
+        loop {
+            if isolation.is_none() && self.consume_kw("ISOLATION")? {
+                self.expect_kw("LEVEL")?;
+                let level = if self.consume_kw("REPEATABLE")? {
+                    self.expect_kw("READ")?;
+                    "REPEATABLE READ"
+                } else if self.consume_kw("READ")? {
+                    if self.consume_kw("COMMITTED")? {
+                        "READ COMMITTED"
+                    } else if self.consume_kw("UNCOMMITTED")? {
+                        "READ UNCOMMITTED"
+                    } else {
+                        return Err(self.unexpected_token("COMMITTED or UNCOMMITTED"));
+                    }
+                } else if self.consume_kw("SERIALIZABLE")? {
+                    "SERIALIZABLE"
+                } else {
+                    return Err(self.unexpected_token("isolation level"));
+                };
+                isolation = Some(level.to_owned());
+            } else if read_only.is_none() && self.consume_kw("READ")? {
+                if self.consume_kw("ONLY")? {
+                    read_only = Some(true);
+                } else {
+                    self.expect_kw("WRITE")?;
+                    read_only = Some(false);
+                }
+            } else {
+                return Err(self.unexpected_token("ISOLATION LEVEL, READ ONLY or READ WRITE"));
+            }
+            if !matches!(self.current.kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance()?;
+        }
+        Ok(SetStmt::Transaction {
+            scope,
+            isolation,
+            read_only,
+            span,
+        })
     }
 
     fn parse_set_assignment_item(
@@ -4503,6 +4524,96 @@ impl<'a> Parser<'a> {
 
     fn parse_show(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("SHOW")?;
+        let show = match self.parse_show_extra()? {
+            Some(show) => show,
+            None => self.parse_show_body()?,
+        };
+        let filterable = matches!(
+            show,
+            Statement::ShowCollation { like: None }
+                | Statement::ShowCharset { like: None }
+                | Statement::DescribeTable { like: None, .. }
+                | Statement::ShowIndexes { .. }
+                | Statement::ShowDatabases { like: None }
+                | Statement::ShowVariables { like: None, .. }
+                | Statement::ShowStatus { like: None, .. }
+                | Statement::ShowTableStatus { like: None, .. }
+                | Statement::ShowTables { like: None, .. }
+                | Statement::ShowExtra { like: None, .. }
+        );
+        if filterable && self.consume_kw("WHERE")? {
+            let filter = self.parse_expr()?;
+            return Ok(Statement::ShowWhere {
+                show: Box::new(show),
+                filter: Box::new(filter),
+            });
+        }
+        Ok(show)
+    }
+
+    fn parse_show_extra(&mut self) -> Result<Option<Statement<'a>>, SqlError> {
+        let kind = if self.consume_kw("ENGINES")? {
+            ShowKind::Engines
+        } else if self.consume_kw("STORAGE")? {
+            self.expect_kw("ENGINES")?;
+            ShowKind::Engines
+        } else if self.consume_kw("PLUGINS")? {
+            ShowKind::Plugins
+        } else if self.consume_kw("PRIVILEGES")? {
+            ShowKind::Privileges
+        } else if self.consume_kw("TRIGGERS")? {
+            ShowKind::Triggers
+        } else if self.consume_kw("EVENTS")? {
+            ShowKind::Events
+        } else if self.consume_kw("FUNCTION")? {
+            self.expect_kw("STATUS")?;
+            ShowKind::FunctionStatus
+        } else if self.consume_kw("PROCEDURE")? {
+            self.expect_kw("STATUS")?;
+            ShowKind::ProcedureStatus
+        } else if self.consume_kw("BINARY")? {
+            if self.consume_kw("LOGS")? {
+                ShowKind::BinaryLogs
+            } else {
+                self.expect_kw("LOG")?;
+                self.expect_kw("STATUS")?;
+                ShowKind::BinaryLogStatus
+            }
+        } else if self.consume_kw("OPEN")? {
+            self.expect_kw("TABLES")?;
+            ShowKind::OpenTables
+        } else if self.consume_kw("ERRORS")? {
+            ShowKind::Errors
+        } else if self.is_kw("COUNT") {
+            self.advance()?;
+            for punct in [TokenKind::LParen, TokenKind::Star, TokenKind::RParen] {
+                if self.current.kind != punct {
+                    return Err(self.unexpected_token("COUNT(*)"));
+                }
+                self.advance()?;
+            }
+            if self.consume_kw("ERRORS")? {
+                ShowKind::CountErrors
+            } else {
+                self.expect_kw("WARNINGS")?;
+                ShowKind::CountWarnings
+            }
+        } else {
+            return Ok(None);
+        };
+        // The database these list holds nothing of theirs, so it only has to be well formed.
+        if matches!(
+            kind,
+            ShowKind::Triggers | ShowKind::Events | ShowKind::OpenTables
+        ) && (self.consume_kw("FROM")? || self.consume_kw("IN")?)
+        {
+            self.parse_ident()?;
+        }
+        let like = self.parse_optional_like_pattern()?.map(Cow::into_owned);
+        Ok(Some(Statement::ShowExtra { kind, like }))
+    }
+
+    fn parse_show_body(&mut self) -> Result<Statement<'a>, SqlError> {
         if self.consume_kw("WARNINGS")? {
             Ok(Statement::ShowWarnings)
         } else if self.consume_kw("REPLICA")? {
@@ -5280,18 +5391,81 @@ impl<'a> Parser<'a> {
             return Ok(Statement::StartReplica);
         }
         self.expect_kw("TRANSACTION")?;
-        if self.consume_kw("WITH")? {
-            self.expect_kw("CONSISTENT")?;
-            self.expect_kw("SNAPSHOT")?;
-            return Ok(Statement::BeginConsistentSnapshot);
+        let (mut snapshot, mut read_only) = (false, None);
+        loop {
+            if self.consume_kw("WITH")? {
+                self.expect_kw("CONSISTENT")?;
+                self.expect_kw("SNAPSHOT")?;
+                snapshot = true;
+            } else if self.consume_kw("READ")? {
+                let only = if self.consume_kw("ONLY")? {
+                    true
+                } else {
+                    self.expect_kw("WRITE")?;
+                    false
+                };
+                if read_only.is_some_and(|before| before != only) {
+                    return Err(SqlError::syntax(
+                        "READ ONLY and READ WRITE cannot be combined",
+                        Some(self.current.span),
+                    ));
+                }
+                read_only = Some(only);
+            } else {
+                break;
+            }
+            if !matches!(self.current.kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance()?;
         }
-        Ok(Statement::Begin)
+        Ok(match read_only {
+            Some(read_only) => Statement::StartTransaction {
+                read_only,
+                snapshot,
+            },
+            None if snapshot => Statement::BeginConsistentSnapshot,
+            None => Statement::Begin,
+        })
+    }
+
+    /// `[AND [NO] CHAIN] [[NO] RELEASE]` after `COMMIT` or `ROLLBACK`.
+    fn parse_end_transaction(&mut self, commit: bool) -> Result<Option<Statement<'a>>, SqlError> {
+        let mut chain = None;
+        if self.consume_kw("AND")? {
+            let no = self.consume_kw("NO")?;
+            self.expect_kw("CHAIN")?;
+            chain = Some(!no);
+        }
+        let release = if self.consume_kw("NO")? {
+            self.expect_kw("RELEASE")?;
+            Some(false)
+        } else if self.consume_kw("RELEASE")? {
+            Some(true)
+        } else {
+            None
+        };
+        if chain == Some(true) && release == Some(true) {
+            return Err(SqlError::syntax(
+                "AND CHAIN and RELEASE cannot be combined",
+                Some(self.current.span),
+            ));
+        }
+        Ok(
+            (chain.is_some() || release.is_some()).then_some(Statement::EndTransaction {
+                commit,
+                chain,
+                release,
+            }),
+        )
     }
 
     fn parse_commit(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("COMMIT")?;
         let _ = self.consume_kw("WORK")?;
-        Ok(Statement::Commit)
+        Ok(self
+            .parse_end_transaction(true)?
+            .unwrap_or(Statement::Commit))
     }
 
     fn parse_rollback(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -5302,7 +5476,9 @@ impl<'a> Parser<'a> {
             let name = self.parse_ident()?;
             return Ok(Statement::RollbackToSavepoint(name));
         }
-        Ok(Statement::Rollback)
+        Ok(self
+            .parse_end_transaction(false)?
+            .unwrap_or(Statement::Rollback))
     }
 
     fn parse_savepoint(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -8065,14 +8241,11 @@ mod stack_and_ast_tests {
     fn set_global_transaction_and_at_at_scope_chaining() {
         let cfg = SessionConfig::default();
 
-        // SET GLOBAL TRANSACTION must fail with 1235 / 42000 (unsupported), not 1064.
-        let err = parse_statement(
+        parse_statement(
             "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED;",
             &cfg,
         )
-        .expect_err("SET GLOBAL TRANSACTION must be rejected");
-        assert_eq!(err.errno, 1235);
-        assert_eq!(err.sqlstate, "42000");
+        .expect("MySQL accepts SET GLOBAL TRANSACTION");
 
         // Chained scopes like @@GLOBAL.SESSION.var must be rejected as syntax errors.
         let err = parse_statement("SET @@GLOBAL.SESSION.long_query_time = 1;", &cfg)

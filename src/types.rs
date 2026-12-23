@@ -34,8 +34,6 @@ pub const MAX_DECIMAL_SCALE: u8 = 18;
 pub const MAX_DECIMAL_RESULT_SCALE: u8 = 30;
 /// Most fraction digits a value carries internally (four 9-digit words, as MySQL counts them).
 pub const MAX_DECIMAL_VALUE_SCALE: u8 = 36;
-/// MySQL's `div_precision_increment` default: the extra fraction digits of a quotient.
-const DIV_PRECISION_INCREMENT: u8 = 4;
 
 const POW10_I128: [i128; 39] = {
     let mut arr = [1i128; 39];
@@ -441,9 +439,10 @@ impl DecimalVal {
         }
         let words = |digits: u8| digits.div_ceil(9) * 9;
         let (frac1, frac2) = (words(self.scale), words(rhs.scale));
+        let precision_increment = crate::stmt_env::get().div_increment;
         let increment =
-            DIV_PRECISION_INCREMENT.saturating_sub((frac1 - self.scale) + (frac2 - rhs.scale));
-        let shown = (self.shown_scale() + DIV_PRECISION_INCREMENT).min(MAX_DECIMAL_RESULT_SCALE);
+            precision_increment.saturating_sub((frac1 - self.scale) + (frac2 - rhs.scale));
+        let shown = (self.shown_scale() + precision_increment).min(MAX_DECIMAL_RESULT_SCALE);
         let narrow = shown.min(MAX_DECIMAL_SCALE);
         let full = words(frac1 + frac2 + increment).min(MAX_DECIMAL_VALUE_SCALE);
         let mut scale = full;

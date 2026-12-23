@@ -157,7 +157,14 @@ impl Operator {
             Self::BitNot => !bits(&args[0], span)?,
             Self::ShiftLeft => shift(bits(&args[0], span)?, bits(&args[1], span)?, true),
             Self::ShiftRight => shift(bits(&args[0], span)?, bits(&args[1], span)?, false),
-            Self::IntDivide => return int_divide(&args[0], &args[1], span),
+            Self::IntDivide => {
+                let operands = !args.iter().any(|a| matches!(a, EvalValue::Null));
+                let quotient = int_divide(&args[0], &args[1], span)?;
+                if operands && matches!(quotient, EvalValue::Null) {
+                    crate::stmt_env::division_by_zero()?;
+                }
+                return Ok(quotient);
+            }
             Self::RowKey => return Ok(row_key(args, collations)),
             Self::DateLiteral | Self::TimeLiteral | Self::TimestampLiteral => {
                 let text = eval_value_to_string(&args[0]);

@@ -1697,7 +1697,7 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
 
         // 3. Multi-assignment SET mixing @var and sysvars atomically + rollback on error.
         exec_ok(s, "SET @x = 42");
-        assert_err(s, "SET @x = 999, sql_mode = ''", 1231, "42000");
+        assert_err(s, "SET @x = 999, sql_mode = 'BOGUS'", 1231, "42000");
         assert_eq!(
             query_scalar(s, "SELECT @x"),
             Value::BigInt(42),
@@ -1778,10 +1778,10 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
         exec_ok(s, "COMMIT");
 
         // 7. Strict-mode safety invariant: versioned comment sql_mode weakening -> 1231 / 42000; SET GLOBAL of session vars -> 1228.
-        assert_err(s, "/*!40100 SET @@SQL_MODE='' */", 1231, "42000");
+        assert_err(s, "/*!40100 SET @@SQL_MODE='BOGUS' */", 1231, "42000");
         assert_err(
             s,
-            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='REAL_AS_FLOAT' */",
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='PAD_CHAR_TO_FULL_LENGTH' */",
             1231,
             "42000",
         );
@@ -1790,24 +1790,22 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
             Value::Null,
             "[{backend}] failed multi-SET must not populate @OLD_SQL_MODE"
         );
-        // Every mysqldump file starts with this and MySQL 8.4 accepts it. Strict mode stays on.
+        // Every mysqldump file starts with this. It turns strict mode off, as in MySQL.
         exec_ok(
             s,
             "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */",
         );
         assert_eq!(
             query_scalar(s, "SELECT @@SQL_MODE"),
-            Value::Text(
-                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO".to_owned()
-            ),
+            Value::Text("NO_AUTO_VALUE_ON_ZERO".to_owned()),
             "[{backend}]"
         );
         exec_ok(s, "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */");
         // Block O: SET GLOBAL is supported for global-scope sysvars; session-only variables
         // now fail precisely with 1228 / HY000 instead of the blanket 1235.
-        assert_err_code(s, "SET GLOBAL autocommit = 1", 1228);
-        assert_err_code(s, "SET @@GLOBAL.sql_mode = ''", 1228);
-        assert_err_code(s, "SET @a = 1, GLOBAL foreign_key_checks = 0", 1228);
+        exec_ok(s, "SET GLOBAL autocommit = 1");
+        assert_err_code(s, "SET @@GLOBAL.sql_mode = 'BOGUS'", 1231);
+        assert_err_code(s, "SET @a = 1, GLOBAL sql_log_bin = 0", 1228);
     });
 
     // 8. Eager MVCC snapshot proof for `START TRANSACTION WITH CONSISTENT SNAPSHOT` on BOTH concurrent backends!
@@ -2185,7 +2183,7 @@ fn block_t_adversarial_review_regressions() {
         // user-variable mutations on ANY error path!
         // ------------------------------------------------------------------
         exec_ok(s, "SET @leak = 0");
-        assert_err_code(s, "SET @a = (@leak := 999), sql_mode = ''", 1231);
+        assert_err_code(s, "SET @a = (@leak := 999), sql_mode = 'BOGUS'", 1231);
         assert_eq!(
             query_rows(s, "SELECT @leak, @a"),
             vec![vec![Value::BigInt(0), Value::Null]],

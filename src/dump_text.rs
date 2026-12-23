@@ -63,6 +63,35 @@ pub fn sql_text_from_bytes(
         .map_err(|_| first_error)
 }
 
+/// The statement of a client whose character set is not UTF-8. `_binary` literals keep
+/// their bytes.
+pub(crate) fn narrow_sql_text(
+    bytes: &[u8],
+    charset: crate::charset::Narrow,
+    no_backslash_escapes: bool,
+) -> Result<String, crate::error::SqlError> {
+    let mut out = String::with_capacity(bytes.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"')
+            && let Some(end) = closing_quote(bytes, i, no_backslash_escapes)
+        {
+            if let Some(introducer) = binary_introducer(&bytes[..i]) {
+                out.push_str(&charset.decode(&bytes[copied..introducer])?);
+                let mut hex = Vec::new();
+                push_hex_literal(&mut hex, &bytes[i + 1..end], bytes[i], no_backslash_escapes);
+                out.push_str(&String::from_utf8_lossy(&hex));
+                copied = end + 1;
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&charset.decode(&bytes[copied..])?);
+    Ok(out)
+}
+
 fn end_of_line(bytes: &[u8], from: usize) -> usize {
     bytes[from..]
         .iter()

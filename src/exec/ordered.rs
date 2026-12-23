@@ -122,6 +122,7 @@ impl IndexCursor {
                     continue;
                 }
                 hidden.insert(ck.clone());
+                let row = row.map(|row| crate::stmt_env::session_row(Some(&schema.columns), row));
                 rows.extend(row.map(|row| (ck, row)));
             }
         }

@@ -1450,12 +1450,11 @@ fn audit_r1_sysvars_ordering_and_live_tcp_plan_cache() {
     let mut s = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
     s.set_observability(obs.clone());
 
-    // Sysvars: SET SESSION, GLOBAL 1228, bounds, DEFAULT, @@..., SHOW VARIABLES, reset_connection().
+    // Sysvars: SET SESSION, SET GLOBAL, bounds, DEFAULT, @@..., SHOW VARIABLES, reset_connection().
     for var in ["sort_buffer_size", "tmp_table_size", "max_heap_table_size"] {
-        let g_err = s
-            .execute_one(&format!("SET GLOBAL {var} = 65536"))
-            .expect_err("expected 1228 for session-only var");
-        assert_eq!(g_err.errno, 1228, "var={var}, err={g_err:?}");
+        // These have a global value in MySQL; this session keeps its own.
+        exec_ok(&mut s, &format!("SET GLOBAL {var} = 131072"));
+        exec_ok(&mut s, &format!("SET GLOBAL {var} = DEFAULT"));
         exec_ok(&mut s, &format!("SET SESSION {var} = 65536"));
         let (_, v) = query_rows(&mut s, &format!("SELECT @@{var}"));
         assert_eq!(v[0][0], Value::BigInt(65536));

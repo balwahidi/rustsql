@@ -1,4 +1,6 @@
 mod correlated;
+mod non_strict;
+pub(crate) use non_strict::implicit_default;
 mod functions;
 mod operators;
 mod ordered;
@@ -56,7 +58,7 @@ use crate::parser::{
     parse_view_body,
 };
 use crate::regex::{RegexFlags, regex_is_match};
-use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
+use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig, sysvars};
 use crate::spill::{
     Charge, ExternalPairSorter, SpillArena, SpillBudget, estimate_row_bytes, run_spilled_distinct,
     run_spilled_group_by,
@@ -125,7 +127,28 @@ pub(crate) fn session_connection_collation(ctx: EvalCtx<'_>) -> Collation {
     Collation::from_name(&ctx.config.collation_connection).unwrap_or(Collation::Utf8mb4Bin)
 }
 
-impl EvalCtx<'_> {
+impl<'a> EvalCtx<'a> {
+    /// A context with nothing but a configuration, for reading variables.
+    pub(crate) fn bare(config: &'a SessionConfig, autocommit: bool) -> Self {
+        Self {
+            config,
+            autocommit,
+            cancel_flag: None,
+            deadline: None,
+            last_insert_id: 0,
+            now_utc_us: 0,
+            active_views: &[],
+            string_wire_params: &[],
+            user_vars: None,
+            file_byte_vars: None,
+            dml_target_db: None,
+            live_database: None,
+            database_collation: Collation::Utf8mb4Bin,
+            spill_arena: None,
+            text_rows: None,
+        }
+    }
+
     // Stage 7:
     #[inline]
     pub fn check_cancelled(&self) -> Result<(), SqlError> {
@@ -908,7 +931,8 @@ impl<'a> QueryStore<'a> {
                 && let VersionLookup::Historical(opt) =
                     snap.mvcc.resolve_version(table_id, raw_pk, snap.snap_seq)
             {
-                return Ok(opt);
+                let columns = self.zoned_columns(name)?;
+                return Ok(opt.map(|row| crate::stmt_env::session_row(columns.as_deref(), row)));
             }
         }
         match self {
@@ -933,6 +957,17 @@ impl<'a> QueryStore<'a> {
         self.pk_range_limit(name, start, start_inc, end, end_inc, covering_only, None)
     }
 
+    /// The columns of `name`, when rows from the version store need converting to the
+    /// session's time zone.
+    fn zoned_columns(&mut self, name: &str) -> Result<Option<Vec<ColumnDef>>, SqlError> {
+        if crate::stmt_env::tz_offset_us() == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .snapshot_table_meta(name)?
+            .map(|(_, schema, _, _)| schema.columns.clone()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pk_range_merged(
         &mut self,
@@ -946,6 +981,7 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<BTreeMap<Vec<u8>, Vec<Value>>, SqlError> {
+        let zoned = self.zoned_columns(name)?;
         let base_rows = match self {
             Self::Persistent { store, .. } => store
                 .scan_committed_pk_range_keyed(name, start, start_inc, end, end_inc, None)
@@ -961,7 +997,7 @@ impl<'a> QueryStore<'a> {
         if has_hist {
             for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
                 if key_in_bounds(&k, start, start_inc, end, end_inc) {
-                    match opt_row {
+                    match opt_row.map(|r| crate::stmt_env::session_row(zoned.as_deref(), r)) {
                         Some(r) => {
                             map.insert(k, r);
                         }
@@ -1126,6 +1162,7 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let zoned = self.zoned_columns(name)?;
         let base_rows = match self {
             Self::Persistent { store, .. } => store
                 .scan_committed_secondary_keyed(name, idx_pos, start, start_inc, end, end_inc)
@@ -1154,7 +1191,7 @@ impl<'a> QueryStore<'a> {
             if has_hist {
                 match snap.mvcc.resolve_version(table_id, &ck, snap.snap_seq) {
                     VersionLookup::Historical(Some(r)) => {
-                        candidates.insert(ck, r);
+                        candidates.insert(ck, crate::stmt_env::session_row(zoned.as_deref(), r));
                     }
                     VersionLookup::Historical(None) => {}
                     VersionLookup::UseCurrent => {
@@ -1177,6 +1214,7 @@ impl<'a> QueryStore<'a> {
                     continue;
                 }
                 if let Some(old_row) = opt_row {
+                    let old_row = crate::stmt_env::session_row(zoned.as_deref(), old_row);
                     candidates.insert(ck, old_row);
                 }
             }
@@ -1427,6 +1465,7 @@ impl<'a> QueryStore<'a> {
         filter: Option<RowColFilter>,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let zoned = self.zoned_columns(name)?;
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1456,7 +1495,7 @@ impl<'a> QueryStore<'a> {
             }
             if has_hist {
                 for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
-                    match opt_row {
+                    match opt_row.map(|r| crate::stmt_env::session_row(zoned.as_deref(), r)) {
                         Some(r) => {
                             map.insert(k, r);
                         }
@@ -3397,7 +3436,77 @@ pub fn format_long_query_time_us(us: u64) -> String {
     format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
 }
 
+/// The type and value of `@@name`, `@@session.name` or `@@global.name`.
 pub fn resolve_sysvar(
+    name: &str,
+    scope: Option<SysVarScope>,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<(ColumnType, EvalValue<'static>), SqlError> {
+    // MySQL 8.4 removed `tx_isolation`; it is still answered for older clients.
+    let name = if name.eq_ignore_ascii_case("tx_isolation") {
+        "transaction_isolation"
+    } else {
+        name
+    };
+    let Some(var) = sysvars::find(name) else {
+        return Err(SqlError::unknown_system_variable(name, Some(span)));
+    };
+    let global = scope == Some(SysVarScope::Global);
+    let wrong_scope = match var.scope {
+        sysvars::Scope::Session => global.then_some("SESSION"),
+        sysvars::Scope::Global | sysvars::Scope::Const => {
+            (scope == Some(SysVarScope::Session)).then_some("GLOBAL")
+        }
+        sysvars::Scope::Both => None,
+    };
+    if let Some(is) = wrong_scope {
+        return Err(SqlError::new(
+            crate::error::ErrorCategory::InvalidSetting,
+            1238,
+            "HY000",
+            format!("Variable '{}' is a {is} variable", var.name),
+            Some(span),
+        ));
+    }
+    let typed = |text: String| {
+        let (column, value) = sysvars::typed(var, text);
+        (column, value_to_eval(&value).into_owned())
+    };
+    let server_value = matches!(
+        var.name,
+        "innodb_lock_wait_timeout"
+            | "max_execution_time"
+            | "cte_max_recursion_depth"
+            | "long_query_time"
+    );
+    if global
+        && var.scope == sysvars::Scope::Both
+        && !server_value
+        && !(var.name == "max_allowed_packet")
+    {
+        let text = ctx.config.globals.get(var.name);
+        return Ok(typed(text.unwrap_or_else(|| var.default.to_owned())));
+    }
+    if matches!(var.kind, sysvars::Kind::Field) {
+        return field_sysvar(var.name, scope, ctx, span);
+    }
+    Ok(typed(match var.name {
+        "hostname" => std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "localhost".to_owned()),
+        "tmpdir" => std::env::temp_dir().display().to_string(),
+        _ if global => ctx
+            .config
+            .globals
+            .get(var.name)
+            .unwrap_or_else(|| var.default.to_owned()),
+        _ => ctx.config.var(var.name).into_owned(),
+    }))
+}
+
+/// Variables kept in a field of the session configuration.
+fn field_sysvar(
     name: &str,
     scope: Option<SysVarScope>,
     ctx: EvalCtx<'_>,
@@ -3428,16 +3537,16 @@ pub fn resolve_sysvar(
         ))
     } else if name.eq_ignore_ascii_case("time_zone") {
         Ok((
-            ColumnType::Varchar(16),
-            EvalValue::Text(Cow::Borrowed("+00:00")),
+            ColumnType::Varchar(64),
+            EvalValue::Text(Cow::Owned(ctx.config.var("time_zone").into_owned())),
         ))
     } else if name.eq_ignore_ascii_case("character_set_connection")
         || name.eq_ignore_ascii_case("character_set_client")
-        || name.eq_ignore_ascii_case("character_set_server")
     {
+        let lower = name.to_ascii_lowercase();
         Ok((
             ColumnType::Varchar(16),
-            EvalValue::Text(Cow::Borrowed("utf8mb4")),
+            EvalValue::Text(Cow::Owned(ctx.config.var(&lower).into_owned())),
         ))
     } else if name.eq_ignore_ascii_case("character_set_results") {
         let csr = ctx.config.character_set_results.clone();
@@ -3458,18 +3567,39 @@ pub fn resolve_sysvar(
             ColumnType::Varchar(16),
             EvalValue::Text(Cow::Borrowed(ctx.database_collation.charset_name())),
         ))
-    } else if name.eq_ignore_ascii_case("collation_server") {
-        Ok((
-            ColumnType::Varchar(32),
-            EvalValue::Text(Cow::Borrowed("utf8mb4_bin")),
-        ))
     } else if name.eq_ignore_ascii_case("transaction_isolation")
         || name.eq_ignore_ascii_case("tx_isolation")
     {
         Ok((
             ColumnType::Varchar(32),
-            EvalValue::Text(Cow::Borrowed(ctx.config.isolation_level.sysvar_str())),
+            EvalValue::Text(Cow::Owned(
+                ctx.config
+                    .vars
+                    .get("transaction_isolation")
+                    .cloned()
+                    .unwrap_or_else(|| ctx.config.isolation_level.sysvar_str().to_owned()),
+            )),
         ))
+    } else if name.eq_ignore_ascii_case("last_insert_id") || name.eq_ignore_ascii_case("identity") {
+        Ok((
+            ColumnType::BigIntUnsigned,
+            EvalValue::UInt(ctx.last_insert_id),
+        ))
+    } else if name.eq_ignore_ascii_case("timestamp") {
+        let at = ctx
+            .config
+            .vars
+            .get("timestamp")
+            .cloned()
+            .unwrap_or_else(|| {
+                let utc = ctx.now_utc_us - ctx.config.tz_offset_us();
+                format!(
+                    "{}.{:06}",
+                    utc.div_euclid(1_000_000),
+                    utc.rem_euclid(1_000_000)
+                )
+            });
+        Ok((ColumnType::Varchar(32), EvalValue::Text(Cow::Owned(at))))
     } else if name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
         let secs = if scope == Some(SysVarScope::Global) {
             ctx.config.server_lock_wait_timeout_secs
@@ -3484,11 +3614,6 @@ pub fn resolve_sysvar(
         Ok((
             ColumnType::BigInt,
             EvalValue::Int(i128::from(u8::from(ctx.autocommit))),
-        ))
-    } else if name.eq_ignore_ascii_case("default_storage_engine") {
-        Ok((
-            ColumnType::Varchar(32),
-            EvalValue::Text(Cow::Borrowed("RustSQL")),
         ))
     } else if name.eq_ignore_ascii_case("max_execution_time") {
         // Stage 7 / Block N1:
@@ -3544,10 +3669,6 @@ pub fn resolve_sysvar(
             ColumnType::BigInt,
             EvalValue::Int(ctx.config.max_packet_bytes as i128),
         ))
-    } else if name.eq_ignore_ascii_case("wait_timeout") {
-        Ok((ColumnType::BigInt, EvalValue::Int(28_800)))
-    } else if name.eq_ignore_ascii_case("lower_case_table_names") {
-        Ok((ColumnType::BigInt, EvalValue::Int(0)))
     } else if name.eq_ignore_ascii_case("foreign_key_checks") {
         Ok((
             ColumnType::BigInt,
@@ -3563,15 +3684,6 @@ pub fn resolve_sysvar(
             ColumnType::BigInt,
             EvalValue::Int(i128::from(u8::from(ctx.config.sql_notes))),
         ))
-    } else if name.eq_ignore_ascii_case("gtid_mode") {
-        Ok((
-            ColumnType::Varchar(16),
-            EvalValue::Text(Cow::Borrowed("OFF")),
-        ))
-    } else if name.eq_ignore_ascii_case("auto_increment_increment")
-        || name.eq_ignore_ascii_case("auto_increment_offset")
-    {
-        Ok((ColumnType::BigInt, EvalValue::Int(1)))
     } else if name.eq_ignore_ascii_case("net_read_timeout") {
         Ok((
             ColumnType::BigInt,
@@ -3643,129 +3755,39 @@ pub fn resolve_sysvar(
     }
 }
 
-/// Returns all known system variables sorted by lowercase name with MySQL 8.4 `SHOW VARIABLES`
-/// string formatting (`"ON"` / `"OFF"` for boolean flags, decimal strings for numeric settings).
+/// Returns all system variables sorted by name with MySQL 8.4 `SHOW VARIABLES` string
+/// formatting (`"ON"` / `"OFF"` for boolean flags, decimal strings for numeric settings).
 pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String)> {
-    let on_off = |b: bool| -> String { if b { "ON".to_owned() } else { "OFF".to_owned() } };
-    let lock_wait_secs = if global {
-        ctx.config.server_lock_wait_timeout_secs
-    } else {
-        ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1)
-    };
-    let max_exec_ms = if global {
-        ctx.config.server_max_execution_time_ms
-    } else {
-        ctx.config.max_execution_time_ms.unwrap_or(0)
-    };
-    let cte_depth = if global {
-        usize::try_from(ctx.config.server_cte_max_recursion_depth).unwrap_or(usize::MAX)
-    } else {
-        ctx.config.cte_max_recursion_depth
-    };
-    let iso = ctx.config.isolation_level.sysvar_str().to_owned();
-    let long_query_us = if global {
-        ctx.config.server_long_query_time_us
-    } else {
-        ctx.config
-            .long_query_time_us
-            .unwrap_or(ctx.config.server_long_query_time_us)
-    };
-    let mut vars = vec![
-        ("auto_increment_increment", "1".to_owned()),
-        ("auto_increment_offset", "1".to_owned()),
-        ("autocommit", on_off(ctx.autocommit)),
-        ("character_set_client", "utf8mb4".to_owned()),
-        ("character_set_connection", "utf8mb4".to_owned()),
-        (
-            "character_set_database",
-            ctx.database_collation.charset_name().to_owned(),
-        ),
-        (
-            "character_set_results",
-            ctx.config.character_set_results.clone(),
-        ),
-        ("character_set_server", "utf8mb4".to_owned()),
-        (
-            "collation_connection",
-            ctx.config.collation_connection.clone(),
-        ),
-        (
-            "collation_database",
-            ctx.database_collation.name().to_owned(),
-        ),
-        ("collation_server", "utf8mb4_bin".to_owned()),
-        ("cte_max_recursion_depth", cte_depth.to_string()),
-        ("default_storage_engine", "RustSQL".to_owned()),
-        ("foreign_key_checks", on_off(ctx.config.foreign_key_checks)),
-        ("gtid_mode", "OFF".to_owned()),
-        (
-            "information_schema_stats_expiry",
-            ctx.config.information_schema_stats_expiry.to_string(),
-        ),
-        ("innodb_lock_wait_timeout", lock_wait_secs.to_string()),
-        ("local_infile", on_off(ctx.config.local_infile)),
-        (
-            "lock_wait_timeout",
-            ctx.config.metadata_lock_wait_timeout_secs.to_string(),
-        ),
-        // Block O: fixed 6-decimal seconds (GLOBAL=server default, SESSION=override else server).
-        ("long_query_time", format_long_query_time_us(long_query_us)),
-        ("lower_case_table_names", "0".to_owned()),
-        (
-            "max_allowed_packet",
-            ctx.config.max_packet_bytes.to_string(),
-        ),
-        (
-            "max_connections",
-            ctx.config.server_max_connections.to_string(),
-        ),
-        ("max_execution_time", max_exec_ms.to_string()),
-        (
-            "max_heap_table_size",
-            ctx.config.max_heap_table_size.to_string(),
-        ),
-        (
-            "max_prepared_stmt_count",
-            ctx.config.server_max_prepared_stmt_count.to_string(),
-        ),
-        ("net_read_timeout", ctx.config.net_read_timeout.to_string()),
-        (
-            "net_write_timeout",
-            ctx.config.net_write_timeout.to_string(),
-        ),
-        ("port", ctx.config.port.to_string()),
-        ("read_only", on_off(ctx.config.read_only)),
-        (
-            "secure_file_priv",
-            ctx.config.secure_file_priv.clone().unwrap_or_default(),
-        ),
-        ("super_read_only", on_off(ctx.config.super_read_only)),
-        // Block O: read-only server slow-query log state.
-        ("slow_query_log", on_off(ctx.config.slow_query_log_enabled)),
-        (
-            "slow_query_log_file",
-            ctx.config.slow_query_log_file.clone().unwrap_or_default(),
-        ),
-        ("socket", String::new()),
-        ("sort_buffer_size", ctx.config.sort_buffer_size.to_string()),
-        ("sql_mode", ctx.config.effective_sql_mode()),
-        ("sql_log_bin", on_off(ctx.config.sql_log_bin)),
-        ("sql_notes", on_off(ctx.config.sql_notes)),
-        (
-            "sql_quote_show_create",
-            on_off(ctx.config.sql_quote_show_create),
-        ),
-        ("time_zone", "+00:00".to_owned()),
-        ("tmp_table_size", ctx.config.tmp_table_size.to_string()),
-        ("transaction_isolation", iso.clone()),
-        ("tx_isolation", iso),
-        ("unique_checks", on_off(ctx.config.unique_checks)),
-        ("version", SERVER_VERSION.to_owned()),
-        ("version_comment", SERVER_VERSION_COMMENT.to_owned()),
-        ("wait_timeout", "28800".to_owned()),
-    ];
-    vars.sort_unstable_by_key(|(k, _)| *k);
-    vars
+    let scope = global.then_some(SysVarScope::Global);
+    let mut out: Vec<(&'static str, String)> = sysvars::VARIABLES
+        .iter()
+        .filter(|var| !(global && var.scope == sysvars::Scope::Session))
+        .filter_map(|var| {
+            let (_, value) = resolve_sysvar(var.name, scope, ctx, Span::new(0, 0, 1, 1)).ok()?;
+            let flag = matches!(var.kind, sysvars::Kind::Bool | sysvars::Kind::PinnedBool)
+                || (matches!(var.kind, sysvars::Kind::Field)
+                    && matches!(var.default, "0" | "1")
+                    && !matches!(var.name, "identity" | "last_insert_id" | "timestamp"));
+            let text = match value {
+                EvalValue::Null => String::new(),
+                EvalValue::Text(text) => text.into_owned(),
+                other if flag => if eval_value_to_string(&other) == "0" {
+                    "OFF"
+                } else {
+                    "ON"
+                }
+                .to_owned(),
+                other => eval_value_to_string(&other),
+            };
+            Some((var.name, text))
+        })
+        .collect();
+    let iso = out.iter().find(|(n, _)| *n == "transaction_isolation");
+    if let Some((_, iso)) = iso.cloned() {
+        out.push(("tx_isolation", iso));
+    }
+    out.sort_unstable_by_key(|(k, _)| *k);
+    out
 }
 
 const MAX_TEXT_CHARS: usize = 65_535;
@@ -4206,6 +4228,22 @@ fn coerce_text(
 }
 
 pub fn coerce_for_column(
+    val: EvalValue<'_>,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    if strict_mode {
+        return coerce_column_value(val, col, row_num, true);
+    }
+    match coerce_column_value(val.clone(), col, row_num, true) {
+        Ok(stored) => Ok(stored),
+        Err(error) if error.errno == 1048 => Err(error),
+        Err(error) => non_strict::coerce_loosely(val, col, row_num, error),
+    }
+}
+
+fn coerce_column_value(
     val: EvalValue<'_>,
     col: &ColumnDef,
     row_num: usize,
@@ -9534,7 +9572,7 @@ fn arithmetic_type(op: BinaryOp, lt: ColumnType, rt: ColumnType) -> ColumnType {
         scale: scale.min(MAX_DECIMAL_RESULT_SCALE),
     };
     if op == BinaryOp::Div {
-        return decimal(scale(lt).saturating_add(4));
+        return decimal(scale(lt).saturating_add(crate::stmt_env::get().div_increment));
     }
     if matches!(lt, ColumnType::Decimal { .. }) || matches!(rt, ColumnType::Decimal { .. }) {
         return decimal(if op == BinaryOp::Mul {
@@ -12452,7 +12490,9 @@ fn eval_cast_value(
                         ));
                     }
                     let norm = normalize_f64(f64::from(*f));
-                    let fmt_prec = (usize::from(scale) + 4).min(usize::from(MAX_DECIMAL_SCALE));
+                    let fmt_prec = (usize::from(scale)
+                        + usize::from(crate::stmt_env::get().div_increment))
+                    .min(usize::from(MAX_DECIMAL_SCALE));
                     DecimalVal::parse_str(&format_f64(norm))
                         .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
                         .map_err(|msg| {
@@ -12472,7 +12512,9 @@ fn eval_cast_value(
                         ));
                     }
                     let norm = normalize_f64(*f);
-                    let fmt_prec = (usize::from(scale) + 4).min(usize::from(MAX_DECIMAL_SCALE));
+                    let fmt_prec = (usize::from(scale)
+                        + usize::from(crate::stmt_env::get().div_increment))
+                    .min(usize::from(MAX_DECIMAL_SCALE));
                     DecimalVal::parse_str(&format_f64(norm))
                         .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
                         .map_err(|msg| {
@@ -12566,7 +12608,9 @@ fn eval_cast_value(
                             ));
                         }
                         let norm = normalize_f64(f);
-                        let fmt_prec = (usize::from(scale) + 4).min(usize::from(MAX_DECIMAL_SCALE));
+                        let fmt_prec = (usize::from(scale)
+                            + usize::from(crate::stmt_env::get().div_increment))
+                        .min(usize::from(MAX_DECIMAL_SCALE));
                         DecimalVal::parse_str(&format_f64(norm))
                             .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
                             .map_err(|_| {
@@ -17104,13 +17148,17 @@ fn eval_expr_with_upsert<'a>(
                         ));
                     };
                     if b == 0.0 {
+                        crate::stmt_env::division_by_zero()?;
                         return Ok(EvalValue::Null);
                     }
                     return finite_double(a / b, expr.span);
                 }
                 if let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) {
                     match a.checked_div(b) {
-                        Ok(None) => Ok(EvalValue::Null),
+                        Ok(None) => {
+                            crate::stmt_env::division_by_zero()?;
+                            Ok(EvalValue::Null)
+                        }
                         Ok(Some(q)) => Ok(EvalValue::Decimal(q)),
                         Err(msg) => Err(SqlError::scalar_out_of_range(
                             format!("Decimal division overflow: {msg}"),
@@ -17139,7 +17187,12 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                eval_mod_values(l, r, expr.span)
+                let operands = !matches!(l, EvalValue::Null) && !matches!(r, EvalValue::Null);
+                let result = eval_mod_values(l, r, expr.span)?;
+                if operands && matches!(result, EvalValue::Null) {
+                    crate::stmt_env::division_by_zero()?;
+                }
+                Ok(result)
             }
             BinaryOp::Eq
             | BinaryOp::Neq
@@ -17878,6 +17931,15 @@ fn eval_group_concat(
             out.push_str(&item);
             first = false;
         }
+    }
+    let max_len = crate::stmt_env::get().group_concat_max_len;
+    if out.len() > max_len {
+        let mut end = max_len;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        crate::stmt_env::warn(1260, "Row was cut by GROUP_CONCAT()");
     }
     Ok(EvalValue::Text(Cow::Owned(out)))
 }
@@ -25740,6 +25802,15 @@ pub fn try_execute_select_wire_text(
         (expanded, plan)
     };
     if plan.has_group_or_agg || plan.has_window {
+        return Ok(None);
+    }
+    // This path sends stored bytes, which hold `TIMESTAMP` values in UTC.
+    if !plan
+        .scope
+        .tables
+        .iter()
+        .all(|t| crate::stmt_env::stored_bytes_are_session_values(&t.schema.columns))
+    {
         return Ok(None);
     }
 

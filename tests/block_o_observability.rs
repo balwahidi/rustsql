@@ -2239,7 +2239,7 @@ fn test_long_query_time_global_session_reset_and_live_revoke_super() {
     // Atomic multi-SET: failing second assignment (`sql_mode = ''`) MUST NOT mutate global lqt.
     assert!(
         matches!(
-            root.query("SET GLOBAL long_query_time = 9.0, sql_mode = ''"),
+            root.query("SET GLOBAL long_query_time = 9.0, sql_mode = 'BOGUS'"),
             WireReply::Err { .. }
         ),
         "multi-SET with invalid sql_mode must fail"
@@ -2272,7 +2272,7 @@ fn test_long_query_time_global_session_reset_and_live_revoke_super() {
     ));
     assert!(matches!(
         root.query("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED"),
-        WireReply::Err { errno: 1235, .. }
+        WireReply::Ok { .. }
     ));
     assert!(matches!(
         root.query("SET @@GLOBAL.SESSION.long_query_time = 1"),
@@ -2280,16 +2280,16 @@ fn test_long_query_time_global_session_reset_and_live_revoke_super() {
     ));
 
     // Sticky GLOBAL scope in multi-assignment SET: `SET GLOBAL long_query_time = 2, autocommit = 1`
-    // MUST treat `autocommit` as GLOBAL (rejecting 1228) and MUST NOT commit an open transaction!
+    // MUST treat `sql_log_bin` as GLOBAL (rejecting 1228) and MUST NOT commit an open transaction!
     root.query_ok("CREATE TABLE sticky_tx (id INT PRIMARY KEY)");
     root.query_ok("SET autocommit = 0");
     root.query_ok("INSERT INTO sticky_tx VALUES (1)");
     assert!(
         matches!(
-            root.query("SET GLOBAL long_query_time = 2, autocommit = 1"),
+            root.query("SET GLOBAL long_query_time = 2, sql_log_bin = 1"),
             WireReply::Err { errno: 1228, .. }
         ),
-        "SET GLOBAL ..., autocommit = 1 must reject autocommit as GLOBAL (1228)"
+        "SET GLOBAL ..., sql_log_bin = 1 must reject sql_log_bin as GLOBAL (1228)"
     );
     root.query_ok("ROLLBACK");
     root.query_ok("SET autocommit = 1");

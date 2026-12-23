@@ -147,6 +147,27 @@ pub enum Statement<'a> {
     Use(Ident<'a>),
     Begin,
     BeginConsistentSnapshot,
+    /// `START TRANSACTION READ ONLY | READ WRITE [, WITH CONSISTENT SNAPSHOT]`.
+    StartTransaction {
+        read_only: bool,
+        snapshot: bool,
+    },
+    /// `COMMIT` or `ROLLBACK` with `AND [NO] CHAIN` or `[NO] RELEASE`.
+    EndTransaction {
+        commit: bool,
+        chain: Option<bool>,
+        release: Option<bool>,
+    },
+    /// A `SHOW` of something that has no storage of its own.
+    ShowExtra {
+        kind: ShowKind,
+        like: Option<String>,
+    },
+    /// `SHOW ... WHERE condition`.
+    ShowWhere {
+        show: Box<Statement<'a>>,
+        filter: Box<Expr<'a>>,
+    },
     Commit,
     Rollback,
     Savepoint(Ident<'a>),
@@ -262,6 +283,24 @@ pub enum PrivilegeKind {
     All,
 }
 
+/// What a [`Statement::ShowExtra`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowKind {
+    Engines,
+    Plugins,
+    Privileges,
+    Triggers,
+    Events,
+    FunctionStatus,
+    ProcedureStatus,
+    BinaryLogStatus,
+    BinaryLogs,
+    OpenTables,
+    Errors,
+    CountWarnings,
+    CountErrors,
+}
+
 /// Optional scope qualifier for a system variable reference (`@@SESSION.x` / `@@GLOBAL.x`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysVarScope {
@@ -351,9 +390,14 @@ pub enum SetStmt<'a> {
         charset: Cow<'a, str>,
         collation: Option<Cow<'a, str>>,
         span: Span,
+        /// Written as `SET CHARACTER SET`, which keeps the database's collation.
+        character_set: bool,
     },
-    TransactionIsolation {
-        level: String,
+    /// `SET [GLOBAL | SESSION] TRANSACTION`. Without a scope it is for the next transaction only.
+    Transaction {
+        scope: Option<SetScope>,
+        isolation: Option<String>,
+        read_only: Option<bool>,
         span: Span,
     },
     Assignments(Vec<SetAssignment<'a>>),
@@ -1346,14 +1390,24 @@ impl SetStmt<'_> {
                 charset,
                 collation,
                 span,
+                character_set,
             } => SetStmt::Names {
                 charset: cow_into_owned(charset),
                 collation: opt_cow_into_owned(collation),
                 span,
+                character_set,
             },
-            Self::TransactionIsolation { level, span } => {
-                SetStmt::TransactionIsolation { level, span }
-            }
+            Self::Transaction {
+                scope,
+                isolation,
+                read_only,
+                span,
+            } => SetStmt::Transaction {
+                scope,
+                isolation,
+                read_only,
+                span,
+            },
             Self::Assignments(list) => {
                 SetStmt::Assignments(list.into_iter().map(SetAssignment::into_owned).collect())
             }
@@ -2190,6 +2244,27 @@ impl Statement<'_> {
             Self::MultiDelete(d) => Statement::MultiDelete(Box::new(d.into_owned())),
             Self::Set(s) => Statement::Set(s.into_owned()),
             Self::ShowWarnings => Statement::ShowWarnings,
+            Self::StartTransaction {
+                read_only,
+                snapshot,
+            } => Statement::StartTransaction {
+                read_only,
+                snapshot,
+            },
+            Self::EndTransaction {
+                commit,
+                chain,
+                release,
+            } => Statement::EndTransaction {
+                commit,
+                chain,
+                release,
+            },
+            Self::ShowExtra { kind, like } => Statement::ShowExtra { kind, like },
+            Self::ShowWhere { show, filter } => Statement::ShowWhere {
+                show: Box::new(show.into_owned()),
+                filter: Box::new(filter.into_owned()),
+            },
             Self::ShowCreateTable(t) => Statement::ShowCreateTable(t.into_owned()),
             Self::ShowCreateView(t) => Statement::ShowCreateView(t.into_owned()),
             Self::ShowCreateDatabase(d) => Statement::ShowCreateDatabase(d.into_owned()),

@@ -2882,6 +2882,8 @@ pub struct SharedCatalog {
     max_transaction_bytes: Arc<AtomicUsize>,
     schema_version: Arc<AtomicU64>,
     stats_version: Arc<AtomicU64>,
+    /// The values `SET GLOBAL` changed, for every session of this server.
+    pub(crate) globals: crate::session::sysvars::Globals,
     /// Leaf lock caching `Arc<TableStats>` per canonical storage key. Never acquire another lock
     /// while holding this `RwLock`.
     stats_cache: Arc<RwLock<HashMap<String, Arc<TableStats>>>>,
@@ -2911,6 +2913,10 @@ impl Default for SharedCatalog {
 }
 
 impl SharedCatalog {
+    pub(crate) fn has_data_directory(&self) -> bool {
+        self.wal.is_some()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -2958,6 +2964,7 @@ impl SharedCatalog {
             hot_backup_lock: Arc::new(Mutex::new(())),
             replication_metrics: Arc::new(crate::replication::ReplicationMetrics::new()),
             user_locks: Arc::default(),
+            globals: Default::default(),
         }
     }
 
@@ -2999,6 +3006,7 @@ impl SharedCatalog {
         if count == 0 {
             return u64::try_from(start).ok();
         }
+        let start = crate::stmt_env::align_auto_inc(start);
         let end = start.checked_add(u128::from(count - 1))?;
         if end > u128::from(max_allowed) {
             return None;
