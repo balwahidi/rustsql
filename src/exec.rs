@@ -2291,8 +2291,12 @@ fn finalize_natural_using_scope(
             }
         }
 
-        // Common columns follow the left operand's order, including explicit USING.
-        matches.sort_unstable_by_key(|&(left, _, _)| left);
+        // `a RIGHT JOIN b` lists and coalesces like `b LEFT JOIN a`: common columns in the
+        // preserved operand's order (also for explicit USING), then its own columns, then the
+        // other's, and the preserved side's value and name come first.
+        let right_preserved = join.join_type == JoinType::Right;
+        matches
+            .sort_unstable_by_key(|&(left, right, _)| if right_preserved { right } else { left });
         let mut left_used = vec![false; chain_len];
         let mut right_used = vec![false; r_col_count];
         let mut pairs = Vec::with_capacity(matches.len());
@@ -2313,10 +2317,18 @@ fn finalize_natural_using_scope(
                     let l_col = &scope.tables[table_idx].schema.columns[local_idx];
                     let l_dc = col_def_derived_collation(l_col);
                     let cc_idx = scope.coalesced_cols.len();
+                    let mut name = l_col.name.clone();
+                    let mut phys_globals = vec![global_idx, r_global];
+                    let mut phys_locs = vec![(table_idx, local_idx), (t_idx, r_li)];
+                    if right_preserved {
+                        name.clone_from(&scope.tables[t_idx].schema.columns[r_li].name);
+                        phys_globals.reverse();
+                        phys_locs.reverse();
+                    }
                     scope.coalesced_cols.push(CoalescedCol {
-                        name: l_col.name.clone(),
-                        phys_globals: vec![global_idx, r_global],
-                        phys_locs: vec![(table_idx, local_idx), (t_idx, r_li)],
+                        name,
+                        phys_globals,
+                        phys_locs,
                         chain_start: chain_t0,
                         merged_at_table: t_idx,
                         superseded_at_table: None,
@@ -2332,8 +2344,15 @@ fn finalize_natural_using_scope(
                     let lg = cc.phys_globals.clone();
                     let ll = cc.phys_locs.clone();
                     scope.coalesced_cols[cc_idx].superseded_at_table = Some(t_idx);
-                    cc.phys_globals.push(r_global);
-                    cc.phys_locs.push((t_idx, r_li));
+                    if right_preserved {
+                        cc.name
+                            .clone_from(&scope.tables[t_idx].schema.columns[r_li].name);
+                        cc.phys_globals.insert(0, r_global);
+                        cc.phys_locs.insert(0, (t_idx, r_li));
+                    } else {
+                        cc.phys_globals.push(r_global);
+                        cc.phys_locs.push((t_idx, r_li));
+                    }
                     cc.merged_at_table = t_idx;
                     let idx = scope.coalesced_cols.len();
                     scope.coalesced_cols.push(cc);
@@ -2351,19 +2370,27 @@ fn finalize_natural_using_scope(
             });
             new_chain_star.push(StarColEntry::Coalesced(cc_idx));
         }
-        for (rel, used) in left_used.into_iter().enumerate() {
-            if !used {
-                new_chain_star.push(scope.star_layout[chain_star_start + rel].clone());
-            }
-        }
-        for (r_li, used) in right_used.into_iter().enumerate() {
-            if !used {
-                new_chain_star.push(StarColEntry::Physical {
-                    table_idx: t_idx,
-                    local_idx: r_li,
-                    global_idx: scope.tables[t_idx].col_offset + r_li,
-                });
-            }
+        let left_rest = left_used
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, used)| !used)
+            .map(|(rel, _)| scope.star_layout[chain_star_start + rel].clone());
+        let r_offset = scope.tables[t_idx].col_offset;
+        let right_rest = right_used
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, used)| !used)
+            .map(|(r_li, _)| StarColEntry::Physical {
+                table_idx: t_idx,
+                local_idx: r_li,
+                global_idx: r_offset + r_li,
+            });
+        if right_preserved {
+            new_chain_star.extend(right_rest);
+            new_chain_star.extend(left_rest);
+        } else {
+            new_chain_star.extend(left_rest);
+            new_chain_star.extend(right_rest);
         }
         scope.star_layout.truncate(chain_star_start);
         scope.star_layout.extend(new_chain_star);

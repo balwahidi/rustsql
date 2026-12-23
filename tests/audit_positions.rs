@@ -2,6 +2,7 @@
 //! from MySQL 8.4.9:
 //! 1. positional `ORDER BY` / `GROUP BY`
 //! 2. name resolution between table columns and select aliases
+//! 3. `SELECT *` column order for right joins with common columns
 
 use rustsql::{QueryOutput, Session, Value};
 
@@ -42,6 +43,13 @@ fn output(s: &mut Session, sql: &str) -> (Vec<String>, Vec<u16>, Vec<String>) {
 #[track_caller]
 fn check(s: &mut Session, sql: &str, expected: &[&str]) {
     assert_eq!(output(s, sql).2, expected, "rows of `{sql}`");
+}
+
+#[track_caller]
+fn check_cols(s: &mut Session, sql: &str, names: &[&str], expected: &[&str]) {
+    let (cols, _, rows) = output(s, sql);
+    assert_eq!(cols, names, "columns of `{sql}`");
+    assert_eq!(rows, expected, "rows of `{sql}`");
 }
 
 #[track_caller]
@@ -400,3 +408,43 @@ fn having_sees_group_columns_and_select_items_only() {
     );
     check(&mut s, "select * from t having a > 2", &["1,3,10,x"]);
 }
+
+#[test]
+fn right_joins_with_common_columns_list_the_right_table_first() {
+    let mut s = session(&[
+        "create table l (a int, id int, lx int)",
+        "create table r (id int, ry int, a int)",
+        "insert into l values (1,1,100),(2,2,200)",
+        "insert into r values (1,11,1),(3,33,3)",
+    ]);
+    for sql in [
+        "select * from l natural right join r order by 1",
+        "select * from l right join r using (id, a) order by 1",
+    ] {
+        check_cols(
+            &mut s,
+            sql,
+            &["id", "a", "ry", "lx"],
+            &["1,1,11,100", "3,3,33,NULL"],
+        );
+    }
+    check_cols(
+        &mut s,
+        "select * from l natural left join r order by 1",
+        &["a", "id", "lx", "ry"],
+        &["1,1,100,11", "2,2,200,NULL"],
+    );
+    check_cols(
+        &mut s,
+        "select * from l right join r on l.id=r.id order by 4",
+        &["a", "id", "lx", "id", "ry", "a"],
+        &["1,1,100,1,11,1", "NULL,NULL,NULL,3,33,3"],
+    );
+}
+
+const COLLATION_SETUP: &[&str] = &[
+    "create table w (id int primary key, ci varchar(10) collate utf8mb4_0900_ai_ci, \
+     bn varchar(10) collate utf8mb4_bin, gc varchar(10) collate utf8mb4_general_ci, i int, d date, j json)",
+    "insert into w values (1,'a','a','a',1,'2024-01-01','{\"k\":\"a\"}'),\
+     (2,'A','A','A',2,'2024-01-02','{\"k\":\"A\"}'),(3,'b','b','b',3,null,null)",
+];
