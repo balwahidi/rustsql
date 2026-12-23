@@ -1183,7 +1183,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
             query_rows(s, "SELECT @@socket, @@max_allowed_packet, @@wait_timeout"),
             vec![vec![
                 Value::Text(String::new()),
-                Value::BigInt(1_048_576),
+                Value::BigInt(67_108_864),
                 Value::BigInt(28_800),
             ]],
             "[{backend}]"

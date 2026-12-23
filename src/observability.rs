@@ -756,11 +756,25 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     let mut prefix = LitPrefix::None;
     let mut lex_failed = false;
 
+    // Rows after the first of a `VALUES` list are dropped as they are read, so that a bulk
+    // insert does not cost a token per value. What is left is bounded like MySQL's
+    // `max_digest_length` bounds its digests.
+    let mut rows = RowList::Outside;
     loop {
         match lexer.next_token() {
             Ok(tok) => {
-                if matches!(tok.kind, TokenKind::Eof) {
+                if matches!(tok.kind, TokenKind::Eof) || tokens.len() >= MAX_DIGEST_TOKENS {
                     break;
+                }
+                if let RowList::Skipping(depth) = rows {
+                    rows = match tok.kind {
+                        TokenKind::LParen => RowList::Skipping(depth + 1),
+                        TokenKind::RParen if depth == 1 => RowList::Between,
+                        TokenKind::RParen => RowList::Skipping(depth - 1),
+                        _ => rows,
+                    };
+                    prefix = LitPrefix::None;
+                    continue;
                 }
                 match (prefix, &tok.kind) {
                     // Merge adjacent scientific exponents (`1e10`, `1.5E-3`), uppercase hex
@@ -877,6 +891,24 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                     TokenKind::Dot => Cow::Borrowed("."),
                     TokenKind::Eof => unreachable!(),
                 };
+                rows = match (rows, &tok.kind) {
+                    (RowList::Expected, TokenKind::LParen) => RowList::First(1),
+                    (RowList::First(depth), TokenKind::LParen) => RowList::First(depth + 1),
+                    (RowList::First(1), TokenKind::RParen) => RowList::Between,
+                    (RowList::First(depth), TokenKind::RParen) => RowList::First(depth - 1),
+                    (RowList::First(depth), _) => RowList::First(depth),
+                    (RowList::Expected, TokenKind::Semicolon) => RowList::Outside,
+                    (RowList::Expected, _) => RowList::Expected,
+                    (RowList::Between, TokenKind::Comma) => RowList::Comma,
+                    (RowList::Comma, TokenKind::LParen) => {
+                        // Drop the comma again, and this row.
+                        tokens.pop();
+                        rows = RowList::Skipping(1);
+                        continue;
+                    }
+                    _ if piece == "VALUES" => RowList::Expected,
+                    _ => RowList::Outside,
+                };
                 tokens.push(piece);
             }
             Err(_) => {
@@ -892,6 +924,25 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
     } else {
         collapse_digest_tokens(&tokens)
     }
+}
+
+/// Longest token list a digest is made of.
+const MAX_DIGEST_TOKENS: usize = 16 * 1024;
+
+/// Where the digest lexer is in a `VALUES (..), (..)` list.
+#[derive(Clone, Copy)]
+enum RowList {
+    Outside,
+    /// After `VALUES`.
+    Expected,
+    /// Inside the first row, this many parentheses deep.
+    First(u32),
+    /// After a row.
+    Between,
+    /// After the comma that follows a row.
+    Comma,
+    /// Inside a further row.
+    Skipping(u32),
 }
 
 /// Joins normalized tokens with single spaces, collapsing `IN ( [+-]? ? , ... )` literal lists to

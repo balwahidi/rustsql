@@ -1,0 +1,439 @@
+//! Limits that must not make ordinary workloads fail: statement size, prepared statements,
+//! transaction size, undo space and large values. Error numbers were checked against MySQL 8.4.9.
+#![forbid(unsafe_code)]
+
+use std::io::Write;
+use std::net::TcpStream;
+use std::time::Duration;
+
+use rustsql::protocol::{
+    AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF,
+    CLIENT_LONG_PASSWORD, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
+    COM_QUERY, compute_caching_sha2_scramble, read_lenenc_int, read_packet, write_packet,
+};
+use rustsql::{
+    CancelRegistry, LoopbackServer, QueryOutput, ServerConfig, Session, Value, import_logical_sql,
+    normalize_sql_digest,
+};
+
+const CLIENT_MAX_PACKET: usize = 64 * 1024 * 1024;
+
+const COM_STMT_PREPARE: u8 = 0x16;
+const COM_STMT_EXECUTE: u8 = 0x17;
+const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
+const COM_STMT_CLOSE: u8 = 0x19;
+const COM_STMT_RESET: u8 = 0x1A;
+
+const TYPE_LONG: u8 = 0x03;
+const TYPE_BLOB: u8 = 0xFC;
+const TYPE_STRING: u8 = 0xFE;
+
+// ---------------------------------------------------------------------------
+// Minimal wire client
+// ---------------------------------------------------------------------------
+
+struct Client(TcpStream);
+
+/// Every column of every row, or the error number.
+type Reply = Result<Vec<Vec<String>>, u16>;
+
+/// One parameter of `COM_STMT_EXECUTE`: a length-encoded value, or data already sent with
+/// `COM_STMT_SEND_LONG_DATA`.
+enum Param<'a> {
+    Inline(u8, &'a [u8]),
+    Long(u8),
+}
+
+fn lenenc(out: &mut Vec<u8>, n: usize) {
+    if n < 251 {
+        out.push(n as u8);
+    } else if n < 65_536 {
+        out.push(0xFC);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < 16_777_216 {
+        out.push(0xFD);
+        out.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
+    } else {
+        out.push(0xFE);
+        out.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+}
+
+fn text_row(row: &[u8], columns: u64) -> Vec<String> {
+    let mut pos = 0;
+    (0..columns)
+        .map(|_| {
+            if row[pos] == 0xFB {
+                pos += 1;
+                return "NULL".to_owned();
+            }
+            let len = read_lenenc_int(row, &mut pos).unwrap() as usize;
+            let value = String::from_utf8_lossy(&row[pos..pos + len]).into_owned();
+            pos += len;
+            value
+        })
+        .collect()
+}
+
+impl Client {
+    fn connect(port: u16) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let (_, greeting) = read_packet(&mut stream, CLIENT_MAX_PACKET)
+            .unwrap()
+            .unwrap();
+        let version_end = greeting[1..].iter().position(|&b| b == 0).unwrap() + 2;
+        let mut pos = version_end + 4;
+        let mut nonce = [0u8; 20];
+        nonce[..8].copy_from_slice(&greeting[pos..pos + 8]);
+        pos += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+        nonce[8..].copy_from_slice(&greeting[pos..pos + 12]);
+
+        let caps = CLIENT_LONG_PASSWORD
+            | CLIENT_CONNECT_WITH_DB
+            | CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_DEPRECATE_EOF;
+        let token = compute_caching_sha2_scramble("secret", &nonce);
+        let mut login = caps.to_le_bytes().to_vec();
+        login.extend_from_slice(&(CLIENT_MAX_PACKET as u32).to_le_bytes());
+        login.push(46);
+        login.extend_from_slice(&[0; 23]);
+        login.extend_from_slice(b"app\0");
+        login.push(token.len() as u8);
+        login.extend_from_slice(&token);
+        login.extend_from_slice(b"appdb\0");
+        login.extend_from_slice(AUTH_PLUGIN_CACHING_SHA2_PASSWORD.as_bytes());
+        login.push(0);
+        write_packet(&mut stream, 1, &login).unwrap();
+        stream.flush().unwrap();
+        let (_, more) = read_packet(&mut stream, CLIENT_MAX_PACKET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(more, [0x01, 0x03]);
+        let (_, ok) = read_packet(&mut stream, CLIENT_MAX_PACKET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok[0], 0x00);
+        Self(stream)
+    }
+
+    fn packet(&mut self) -> Vec<u8> {
+        read_packet(&mut self.0, CLIENT_MAX_PACKET)
+            .expect("server closed the connection")
+            .expect("server closed the connection")
+            .1
+    }
+
+    fn command(&mut self, command: u8, body: &[u8]) {
+        let mut payload = vec![command];
+        payload.extend_from_slice(body);
+        write_packet(&mut self.0, 0, &payload).unwrap();
+        self.0.flush().unwrap();
+    }
+
+    fn query(&mut self, sql: &str) -> Reply {
+        self.command(COM_QUERY, sql.as_bytes());
+        self.reply(false)
+    }
+
+    fn reply(&mut self, binary: bool) -> Reply {
+        let first = self.packet();
+        match first[0] {
+            0x00 => Ok(Vec::new()),
+            0xFF => Err(u16::from_le_bytes([first[1], first[2]])),
+            _ => {
+                let columns = read_lenenc_int(&first, &mut 0).unwrap();
+                for _ in 0..columns {
+                    self.packet();
+                }
+                let mut rows = Vec::new();
+                loop {
+                    let row = self.packet();
+                    if row[0] == 0xFF {
+                        return Err(u16::from_le_bytes([row[1], row[2]]));
+                    }
+                    if row[0] == 0xFE && row.len() < 9 {
+                        return Ok(rows);
+                    }
+                    rows.push(if binary {
+                        // Header and one-byte NULL bitmap, then the only column as an integer.
+                        let mut bytes = [0u8; 8];
+                        let n = (row.len() - 2).min(8);
+                        bytes[..n].copy_from_slice(&row[2..2 + n]);
+                        vec![u64::from_le_bytes(bytes).to_string()]
+                    } else {
+                        text_row(&row, columns)
+                    });
+                }
+            }
+        }
+    }
+
+    /// Returns the statement id.
+    fn prepare(&mut self, sql: &str) -> Result<u32, u16> {
+        self.command(COM_STMT_PREPARE, sql.as_bytes());
+        let first = self.packet();
+        if first[0] == 0xFF {
+            return Err(u16::from_le_bytes([first[1], first[2]]));
+        }
+        let id = u32::from_le_bytes(first[1..5].try_into().unwrap());
+        let columns = u16::from_le_bytes(first[5..7].try_into().unwrap());
+        let params = u16::from_le_bytes(first[7..9].try_into().unwrap());
+        for _ in 0..u32::from(columns) + u32::from(params) {
+            self.packet();
+        }
+        Ok(id)
+    }
+
+    /// The command has no reply.
+    fn send_long_data(&mut self, id: u32, param: u16, data: &[u8]) {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(&param.to_le_bytes());
+        body.extend_from_slice(data);
+        self.command(COM_STMT_SEND_LONG_DATA, &body);
+    }
+
+    fn execute(&mut self, id: u32, params: &[Param<'_>]) -> Reply {
+        let mut body = id.to_le_bytes().to_vec();
+        body.push(0);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        if !params.is_empty() {
+            body.extend(std::iter::repeat_n(0u8, params.len().div_ceil(8)));
+            body.push(1);
+            for p in params {
+                let (Param::Inline(ty, _) | Param::Long(ty)) = p;
+                body.extend_from_slice(&[*ty, 0]);
+            }
+            for p in params {
+                if let Param::Inline(_, value) = p {
+                    lenenc(&mut body, value.len());
+                    body.extend_from_slice(value);
+                }
+            }
+        }
+        self.command(COM_STMT_EXECUTE, &body);
+        self.reply(true)
+    }
+
+    fn reset(&mut self, id: u32) -> Reply {
+        self.command(COM_STMT_RESET, &id.to_le_bytes());
+        self.reply(false)
+    }
+
+    fn close_stmt(&mut self, id: u32) {
+        self.command(COM_STMT_CLOSE, &id.to_le_bytes());
+    }
+}
+
+fn server(max_packet: Option<usize>) -> LoopbackServer {
+    let mut config = ServerConfig::new(0, "app", "secret", "appdb");
+    if let Some(bytes) = max_packet {
+        config = config.with_max_packet_bytes(bytes);
+    }
+    LoopbackServer::bind(config).unwrap()
+}
+
+fn one(value: impl ToString) -> Reply {
+    Ok(vec![vec![value.to_string()]])
+}
+
+const OK: Reply = Ok(Vec::new());
+
+fn exec(s: &mut Session, sql: &str) -> QueryOutput {
+    let shown: String = sql.chars().take(100).collect();
+    s.execute_one(sql)
+        .unwrap_or_else(|e| panic!("{} {}: {shown}", e.errno, e.message))
+}
+
+fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+    let QueryOutput::Rows { rows, .. } = exec(s, sql) else {
+        panic!("{sql}: no rows");
+    };
+    rows
+}
+
+fn values_list(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("({i},'name of row number {i}')"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// ---------------------------------------------------------------------------
+// Statement size
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statements_are_accepted_up_to_max_allowed_packet() {
+    let server = server(None);
+    let mut c = Client::connect(server.port());
+    assert_eq!(c.query("SELECT @@max_allowed_packet"), one(67_108_864));
+    assert_eq!(
+        c.query("CREATE TABLE t (id INT PRIMARY KEY, v TEXT, m LONGTEXT)"),
+        OK
+    );
+    let sql = format!("INSERT INTO t (id, v) VALUES {}", values_list(150));
+    assert!(sql.len() > 4096);
+    assert_eq!(c.query(&sql), OK);
+    let value = "x".repeat(5000);
+    let sql = format!("INSERT INTO t (id, v) VALUES (1000, '{value}')");
+    assert_eq!(c.query(&sql), OK);
+    assert_eq!(
+        c.query("SELECT LENGTH(v) FROM t WHERE id = 1000"),
+        one(5000)
+    );
+    assert_eq!(c.query("SELECT COUNT(*) FROM t"), one(151));
+
+    // A prepared statement with a long text and many parameters.
+    let list = vec!["?"; 600].join(",");
+    let id = c
+        .prepare(&format!("SELECT CONCAT({list}) /*{}*/", "z".repeat(10_000)))
+        .unwrap();
+    let params: Vec<Param<'_>> = (0..600).map(|_| Param::Inline(TYPE_STRING, b"1")).collect();
+    assert_eq!(c.execute(id, &params).map(|rows| rows.len()), Ok(1));
+    // The column of a long expression has a short name, as in MySQL.
+
+    // More than 16 MiB - 1 arrives as several packets.
+    for size in [0x00FF_FFFF - 40, 20 << 20, 34 << 20] {
+        let sql = format!("SELECT LENGTH('{}')", "w".repeat(size));
+        assert_eq!(c.query(&sql), one(size), "{size}");
+    }
+    // A payload of exactly one full packet is followed by an empty one.
+    let mut sql = "SELECT LENGTH('')".to_owned();
+    let fill = 0x00FF_FFFF - 1 - sql.len();
+    sql.insert_str(sql.len() - 2, &"f".repeat(fill));
+    assert_eq!(c.query(&sql), one(fill));
+    assert_eq!(c.query("SELECT 1"), one(1));
+}
+
+#[test]
+fn a_statement_over_max_allowed_packet_gets_error_1153() {
+    for limit in [1usize << 20, 18 << 20] {
+        let server = server(Some(limit));
+        // The command byte counts, and MySQL refuses a payload of exactly the limit.
+        let shell = "SELECT LENGTH('')".len() + 1;
+        let under = format!("SELECT LENGTH('{}')", "x".repeat(limit - shell - 1));
+        let mut c = Client::connect(server.port());
+        assert_eq!(c.query(&under), one(limit - shell - 1));
+        for over in [limit - shell, limit - shell + (1 << 20)] {
+            let mut c = Client::connect(server.port());
+            let sql = format!("SELECT LENGTH('{}')", "x".repeat(over));
+            assert_eq!(c.query(&sql), Err(1153), "{limit} {over}");
+            assert!(matches!(
+                read_packet(&mut c.0, CLIENT_MAX_PACKET),
+                Ok(None) | Err(_)
+            ));
+        }
+        assert_eq!(Client::connect(server.port()).query("SELECT 1"), one(1));
+    }
+}
+
+#[test]
+fn long_data_is_collected_per_parameter() {
+    let server = server(Some(2 << 20));
+    let mut c = Client::connect(server.port());
+    assert_eq!(
+        c.query("CREATE TABLE t (id INT PRIMARY KEY, m LONGTEXT)"),
+        OK
+    );
+    let insert = c.prepare("INSERT INTO t VALUES (1, ?)").unwrap();
+    c.send_long_data(insert, 0, &vec![b'a'; 40_000]);
+    c.send_long_data(insert, 0, &vec![b'b'; 20_000]);
+    assert_eq!(c.execute(insert, &[Param::Long(TYPE_BLOB)]), OK);
+    assert_eq!(
+        c.query("SELECT LENGTH(m), LEFT(m, 1), RIGHT(m, 1) FROM t"),
+        Ok(vec![vec!["60000".into(), "a".into(), "b".into()]])
+    );
+
+    let length = c.prepare("SELECT LENGTH(?)").unwrap();
+    c.send_long_data(length, 0, b"hello");
+    assert_eq!(c.execute(length, &[Param::Long(TYPE_STRING)]), one(5));
+    // Used up by the execution.
+    assert_eq!(
+        c.execute(length, &[Param::Inline(TYPE_STRING, b"abc")]),
+        one(3)
+    );
+    // COM_STMT_RESET drops it.
+    c.send_long_data(length, 0, b"hello");
+    assert_eq!(c.reset(length), OK);
+    assert_eq!(
+        c.execute(length, &[Param::Inline(TYPE_STRING, b"ab")]),
+        one(2)
+    );
+    // Nothing is replied to a wrong parameter number or an unknown statement.
+    c.send_long_data(length, 7, b"zzz");
+    assert_eq!(
+        c.execute(length, &[Param::Inline(TYPE_STRING, b"ab")]),
+        Err(1210)
+    );
+    assert_eq!(c.reset(length), OK);
+    c.send_long_data(9999, 0, b"zzz");
+    assert_eq!(c.query("SELECT 1"), one(1));
+    // Data for a type that cannot take it.
+    c.send_long_data(length, 0, b"12345");
+    assert_eq!(c.execute(length, &[Param::Long(TYPE_LONG)]), Err(1835));
+    // More than max_allowed_packet for one parameter, until the statement is reset.
+    for _ in 0..3 {
+        c.send_long_data(length, 0, &vec![b'q'; 1 << 20]);
+    }
+    assert_eq!(c.execute(length, &[Param::Long(TYPE_BLOB)]), Err(1105));
+    assert_eq!(
+        c.execute(length, &[Param::Inline(TYPE_STRING, b"ab")]),
+        Err(1105)
+    );
+    assert_eq!(c.reset(length), OK);
+    assert_eq!(
+        c.execute(length, &[Param::Inline(TYPE_STRING, b"ab")]),
+        one(2)
+    );
+    c.close_stmt(length);
+    c.send_long_data(length, 0, b"zzz");
+    assert_eq!(c.query("SELECT 1"), one(1));
+}
+
+#[test]
+fn embedded_sessions_and_import_take_long_statements() {
+    let mut s = Session::new();
+    exec(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
+    exec(
+        &mut s,
+        &format!("INSERT INTO t VALUES {}", values_list(2000)),
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT COUNT(*) FROM t"),
+        [[Value::BigInt(2000)]]
+    );
+    let dump = format!(
+        "CREATE TABLE u (id INT PRIMARY KEY, v TEXT);\nINSERT INTO u VALUES {};\n",
+        values_list(60_000)
+    );
+    assert!(dump.len() > 1 << 20);
+    let report = import_logical_sql(&mut s, &dump).unwrap();
+    assert_eq!(report.rows_inserted, 60_000);
+}
+
+#[test]
+fn long_statement_text_is_not_kept_whole() {
+    let sql = format!("INSERT INTO t VALUES {}", values_list(20_000));
+    let registry = CancelRegistry::new();
+    let guard = registry.register(7, "app");
+    guard.set_command("Query", "executing", Some(&sql));
+    let list = registry.snapshot_processlist(None, "localhost", true, true);
+    let info = list[0].info.as_deref().unwrap();
+    assert!(
+        info.len() <= 65_535 && sql.starts_with(info),
+        "{}",
+        info.len()
+    );
+
+    // Many rows still share the digest of one row, whatever follows them.
+    for tail in ["", " ON DUPLICATE KEY UPDATE v = 'x'"] {
+        let many = format!("INSERT INTO t VALUES {}{tail}", values_list(20_000));
+        let few = format!("INSERT INTO t VALUES {}{tail}", values_list(1));
+        assert_eq!(normalize_sql_digest(&many), normalize_sql_digest(&few));
+    }
+}

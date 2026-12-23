@@ -794,7 +794,7 @@ impl Default for SessionConfig {
             found_rows: false,
             no_backslash_escapes: false,
             no_auto_value_on_zero: false,
-            max_sql_bytes: 4096,
+            max_sql_bytes: crate::protocol::DEFAULT_MAX_PACKET_BYTES,
             max_nesting: 63,
             database: Some(DEFAULT_DATABASE.to_owned()),
             connection_id: 0,
@@ -1662,6 +1662,8 @@ pub struct Session {
 }
 
 const MAX_PREPARED_PLAN_CACHE_ENTRIES: usize = 256;
+/// Longer statements are parsed at every execution, which keeps the cache small.
+const MAX_CACHED_PLAN_SQL_BYTES: usize = 64 * 1024;
 
 /// Default and maximum `@@lock_wait_timeout` (one year, as in MySQL).
 const DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS: u64 = 31_536_000;
@@ -1969,6 +1971,7 @@ impl Session {
                 self.config.isolation_level = IsolationLevel::ReadCommitted;
             }
             self.config.max_packet_bytes = snap.max_allowed_packet;
+            self.config.max_sql_bytes = snap.max_allowed_packet;
             self.config.secure_file_priv = rt
                 .secure_file_priv()
                 .filter(|_| self.caller_is_super_or_admin())
@@ -2741,10 +2744,10 @@ impl Session {
         prepare_db: Option<&str>,
         string_wire_params: &[bool],
     ) -> Result<QueryOutput, SqlError> {
-        let cache_key = PlanCacheKey {
+        let cache_key = (sql.len() <= MAX_CACHED_PLAN_SQL_BYTES).then(|| PlanCacheKey {
             sql: sql.to_owned(),
             prepare_db: prepare_db.map(str::to_owned),
-        };
+        });
 
         let staged_ddl = self.active_tx_has_staged_ddl();
         let (param_shapes, params_cacheable) = classify_param_shapes(params, string_wire_params);
@@ -2752,7 +2755,10 @@ impl Session {
         // Fast path: check prepared-statement plan cache (ALWAYS re-checking privileges!).
         if !staged_ddl
             && params_cacheable
-            && let Some(cached) = self.plan_cache.get(&cache_key).cloned()
+            && let Some(cached) = cache_key
+                .as_ref()
+                .and_then(|key| self.plan_cache.get(key))
+                .cloned()
             && cached.fingerprint == self.current_plan_fingerprint(prepare_db)
             && cached.template.param_shapes == param_shapes
             && !Self::stmt_touches_virtual_schema(&cached.stmt, prepare_db)
@@ -2817,6 +2823,7 @@ impl Session {
         };
         let height = statement_height();
         let is_cacheable_select = !staged_ddl
+            && cache_key.is_some()
             && params_cacheable
             && matches!(stmt, Statement::Select(_))
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
@@ -2870,8 +2877,8 @@ impl Session {
                 r
             };
         self.active_string_wire_params.clear();
-        match (res, fingerprint) {
-            (Ok((out, Some(template))), Some(fp)) => {
+        match (res, fingerprint.zip(cache_key)) {
+            (Ok((out, Some(template))), Some((fp, cache_key))) => {
                 let owned_stmt = Arc::new(stmt.into_owned());
                 self.plan_cache.insert(
                     cache_key,
@@ -2909,6 +2916,15 @@ impl Session {
         };
 
         let res = (|| -> Result<Vec<ColumnMeta>, SqlError> {
+            if num_params > usize::from(u16::MAX) {
+                return Err(SqlError::new(
+                    crate::error::ErrorCategory::LimitExceeded,
+                    1390,
+                    "HY000",
+                    "Prepared statement contains too many placeholders",
+                    None,
+                ));
+            }
             self.check_stmt_privileges(&stmt)?;
             self.validate_prepared_stmt(&stmt, num_params)
         })();
@@ -5985,6 +6001,7 @@ impl Session {
                                 }
                                 crate::runtime_config::DynamicGlobalValue::MaxAllowedPacket(n) => {
                                     staged_config.max_packet_bytes = n;
+                                    staged_config.max_sql_bytes = n;
                                 }
                                 crate::runtime_config::DynamicGlobalValue::ReadOnly(b) => {
                                     staged_config.read_only = b;

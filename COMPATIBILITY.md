@@ -56,11 +56,11 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 
 ### Explicit Structural & Parser Bounds
 
-- Default max SQL statement size: **`4,096` bytes** (`SessionConfig::max_sql_bytes`; rejected with `1064 / 42000`). Stored definitions (views / `CHECK` expressions) and `rustsql import` allow up to **`1 MiB`** (`MAX_STORED_SQL_BYTES`).
+- Max SQL statement size: **`max_allowed_packet`** (default **64 MiB**, as MySQL 8.4; `serve --max-packet-bytes`, `SET GLOBAL max_allowed_packet` for new statements). A packet of `max_allowed_packet` bytes or more is refused with `1153 / 08S01` and the connection is closed. Embedded sessions, the CLI and `rustsql import` accept the same 64 MiB. `SHOW PROCESSLIST` keeps the first 65,535 bytes of a statement, the plan cache only keeps statements up to 64 KiB, a statement over 2 MiB that may hold a secret is shown as `<redacted>`, and a prepared statement may have at most 65,535 placeholders (`1390`). Memory while a statement runs is several times its size (worst case about 256 bytes per literal in the parse tree).
 - Max expression depth: **`2,500`** levels of the syntax tree (`parser::MAX_EXPR_DEPTH`; `1436 / HY000`), counted over a statement together with the views it reads. `AND` / `OR` chains are built balanced, and `IN` lists, `CASE` branches, argument lists, joins, CTE lists and `UNION` chains are flat, so their length does not count against it.
 - Default max query block nesting (subqueries, derived tables, CTE bodies, views): **`63`** (`SessionConfig::max_nesting`; `1473 / HY000`). Unlike MySQL, a chain of CTEs that each read the previous one is not limited.
 - Connection threads reserve a **32 MiB** stack in release builds and 512 MiB in debug builds (`CONNECTION_THREAD_STACK_BYTES`; address space only, pages are committed as used). Programs that embed `Session` need a comparable stack on the calling thread for deeply nested statements.
-- Default max wire packet payload: **`1 MiB`** (`DEFAULT_MAX_PACKET_BYTES`, configurable via `--max-packet-bytes`; rejected with `1153 / 08S01`).
+- Default max wire packet payload: **64 MiB** (`DEFAULT_MAX_PACKET_BYTES`), including payloads split over several 16 MiB packets; the handshake is limited to 1 MiB. `COM_STMT_SEND_LONG_DATA` may collect up to `max_allowed_packet` bytes per parameter (`1105` on execute beyond that) and 1 GiB per connection.
 - Default max concurrent connections: **`256`** (`DEFAULT_MAX_CONNECTIONS`, configurable via `--max-connections`; rejected with `1040 / 08004`).
 - Default max live prepared statements per connection: **`256`** (`DEFAULT_MAX_PREPARED_STMTS`; rejected with `1461 / 42000`).
 - Max B+ tree key length: **`1,536` bytes** (`MAX_KEY_BYTES`).
@@ -171,7 +171,7 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 - **Protocol:** MySQL 4.1+ classic (`HandshakeV10`), `SERVER_VERSION = "8.4.9-rustsql"`, loopback `127.0.0.1` listener, `SERVER_STATUS_IN_TRANS` (`0x0001`) and `SERVER_STATUS_AUTOCOMMIT` (`0x0002`) flags, and `last_insert_id` propagation in `OK` packets.
 - **Authentication & TLS:** `caching_sha2_password` (SHA-256 scramble verification using constant-time comparison via `subtle`); optional TLS 1.2/1.3 via `rustls` (`CLIENT_SSL` when `--tls-cert` and `--tls-key` are configured); plaintext passwords are never stored in memory or logged.
 - **Negotiated Capabilities:** `CLIENT_LONG_PASSWORD`, `CLIENT_FOUND_ROWS`, `CLIENT_LONG_FLAG`, `CLIENT_CONNECT_WITH_DB`, `CLIENT_LOCAL_FILES`, `CLIENT_PROTOCOL_41`, `CLIENT_TRANSACTIONS`, `CLIENT_SECURE_CONNECTION`, `CLIENT_MULTI_STATEMENTS`, `CLIENT_MULTI_RESULTS`, `CLIENT_PLUGIN_AUTH`, `CLIENT_CONNECT_ATTRS`, `CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA`, `CLIENT_DEPRECATE_EOF`, and `CLIENT_SSL` (when TLS is configured). `CLIENT_PS_MULTI_RESULTS` is intentionally omitted.
-- **Commands:** `COM_QUIT` (`0x01`), `COM_INIT_DB` (`0x02`), `COM_QUERY` (`0x03`, including opt-in `CLIENT_MULTI_STATEMENTS` up to 1,024 statements with `SERVER_MORE_RESULTS_EXISTS = 0x0008`, and `LOAD DATA LOCAL INFILE` `0xFB` exchange gated by `local_infile` + `CLIENT_LOCAL_FILES`), `COM_PING` (`0x0E`), `COM_STMT_PREPARE` (`0x16`), `COM_STMT_EXECUTE` (`0x17`), `COM_STMT_CLOSE` (`0x19`), `COM_STMT_RESET` (`0x1A`), and `COM_RESET_CONNECTION` (`0x1F`).
+- **Commands:** `COM_QUIT` (`0x01`), `COM_INIT_DB` (`0x02`), `COM_QUERY` (`0x03`, including opt-in `CLIENT_MULTI_STATEMENTS` up to 1,024 statements with `SERVER_MORE_RESULTS_EXISTS = 0x0008`, and `LOAD DATA LOCAL INFILE` `0xFB` exchange gated by `local_infile` + `CLIENT_LOCAL_FILES`), `COM_PING` (`0x0E`), `COM_STMT_PREPARE` (`0x16`), `COM_STMT_EXECUTE` (`0x17`), `COM_STMT_SEND_LONG_DATA` (`0x18`), `COM_STMT_CLOSE` (`0x19`), `COM_STMT_RESET` (`0x1A`), and `COM_RESET_CONNECTION` (`0x1F`).
 - **Binary Prepared Statements:** Native `COM_STMT_PREPARE`/`COM_STMT_EXECUTE` encoding and decoding across all 14 column types, cached parameter type reuse (`new_params_bind_flag = 0`), prepare-time schema binding across `USE`, and **parameterized `LIMIT ? [OFFSET ?]`** in `SELECT`, `UPDATE`, and `DELETE`.
 - **`character_set_results = 'binary'`:** Text-protocol `ColumnDefinition41` packets emit `CHARSET_BINARY` (`63`) for string and JSON columns when `SET character_set_results = 'binary'` is active.
 - **Comment-Only & Empty `COM_QUERY` Handling:** Comment-only SQL statements (including skipped future-version `/*!99999 ... */` comments) return an empty `OK` packet (0 affected rows), whereas genuinely empty or whitespace-only queries return `1065 / 42000` (`Query was empty`).
@@ -203,7 +203,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1060` | `42S21` | `Duplicate column name` |
 | `1061` | `42000` | `Duplicate key name` |
 | `1062` | `23000` | `Duplicate entry` for primary or unique key |
-| `1064` | `42000` | SQL syntax error, reserved keyword misuse, or statement size limit exceeded |
+| `1064` | `42000` | SQL syntax error or reserved keyword misuse |
 | `1065` | `42000` | `Query was empty` |
 | `1066` | `42000` | `Not unique table/alias` |
 | `1067` | `42000` | `Invalid default value` for column |

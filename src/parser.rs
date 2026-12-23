@@ -45,14 +45,7 @@ pub fn parse_statement_with_param_count<'a>(
     config: &SessionConfig,
 ) -> Result<(Statement<'a>, usize), SqlError> {
     if sql.len() > config.max_sql_bytes {
-        return Err(SqlError::limit_exceeded(
-            format!(
-                "SQL statement exceeds maximum allowed size of {} bytes (got {} bytes)",
-                config.max_sql_bytes,
-                sql.len()
-            ),
-            Some(Span::new(0, sql.len(), 1, 1)),
-        ));
+        return Err(SqlError::packet_too_large(config.max_sql_bytes));
     }
 
     let mut parser = Parser::new(sql, config)?;

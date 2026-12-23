@@ -63,7 +63,7 @@ pub const BACKUP_FORMAT_VERSION_V2: u32 = 2;
 pub const BACKUP_FORMAT_VERSION: u32 = 3;
 
 /// Maximum SQL statement byte budget used during logical dump import (supports wide rows).
-const IMPORT_MAX_SQL_BYTES: usize = 1024 * 1024;
+const IMPORT_MAX_SQL_BYTES: usize = crate::protocol::DEFAULT_MAX_PACKET_BYTES;
 
 static VERIFY_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
