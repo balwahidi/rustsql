@@ -15,7 +15,10 @@ use rustsql::protocol::{
     CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, CLIENT_TRANSACTIONS, COM_QUERY,
     compute_caching_sha2_scramble, read_packet, write_packet,
 };
-use rustsql::{QueryOutput, Session, export_logical_sql_from_dir, import_logical_sql};
+use rustsql::storage::PersistentStoreConfig;
+use rustsql::{
+    Catalog, QueryOutput, Session, SessionConfig, export_logical_sql_from_dir, import_logical_sql,
+};
 
 // ============================================================================
 // Temporary directories and in-process sessions
@@ -789,4 +792,87 @@ fn comments_in_checks_and_views_do_not_break_the_dump() {
     ] {
         assert_eq!(s.execute_one(sql).unwrap_err().errno, 3819, "{sql}");
     }
+}
+
+// ============================================================================
+// 4. `import` commits in batches and still leaves everything before a failure
+// ============================================================================
+
+fn commits(session: &Session) -> u64 {
+    session.with_catalog(|c| c.persistent_store().unwrap().wal_metrics().commits)
+}
+
+#[test]
+fn import_commits_inserts_in_batches() {
+    let tmp = TempDir::new("batch");
+    let mut session = Session::open(tmp.join("data")).unwrap();
+    run(&mut session, "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))");
+    let inserts = |ids: std::ops::Range<u32>| -> String {
+        ids.map(|id| format!("INSERT INTO t VALUES ({id}, 'row');\n"))
+            .collect()
+    };
+
+    let before = commits(&session);
+    let report = import_logical_sql(&mut session, &inserts(0..2500)).unwrap();
+    assert_eq!(report.rows_inserted, 2500);
+    assert!(
+        commits(&session) - before <= 3,
+        "{} commits for 2500 rows",
+        commits(&session) - before
+    );
+
+    // A failing statement leaves all the statements before it, as committing each one did.
+    let script = inserts(3000..3010) + "INSERT INTO t VALUES (3010, 'a'), (5, 'b');\n"
+        + &inserts(3020..3030);
+    let err = import_logical_sql(&mut session, &script).unwrap_err();
+    assert_eq!(err.errno, 1062, "{err}");
+    assert!(err.message.contains("statement #11"), "{err}");
+    assert!(!session.in_transaction());
+    drop(session);
+    let mut session = Session::open(tmp.join("data")).unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*), MAX(id) FROM t"),
+        [format!(
+            "{:?}",
+            [rustsql::Value::BigInt(2510), rustsql::Value::Int(3009)]
+        )]
+    );
+
+    // A file that manages its own transactions keeps them.
+    let own = "SET autocommit = 0;\n".to_owned() + &inserts(4000..4005) + "ROLLBACK;\n";
+    import_logical_sql(&mut session, &own).unwrap();
+    assert_eq!(rows(&mut session, "SELECT * FROM t WHERE id >= 4000").len(), 0);
+}
+
+#[test]
+fn import_batch_larger_than_a_transaction_is_split() {
+    let tmp = TempDir::new("batch_big");
+    // A transaction of at most 64 pages: a few dozen of these rows.
+    let config = PersistentStoreConfig {
+        max_tx_dirty_pages: 64,
+        ..PersistentStoreConfig::default()
+    };
+    let catalog = Catalog::open_with_config(tmp.join("data"), config).unwrap();
+    let mut session = Session::with_owned_catalog(SessionConfig::default(), catalog);
+    run(&mut session, "CREATE TABLE t (id INT PRIMARY KEY, v LONGTEXT)");
+    let value = "x".repeat(20_000);
+    let script: String = (0..200)
+        .map(|id| format!("INSERT INTO t VALUES ({id}, '{value}');\n"))
+        .collect();
+    let report = import_logical_sql(&mut session, &script).unwrap();
+    assert_eq!(report.rows_inserted, 200);
+    assert_eq!(rows(&mut session, "SELECT id FROM t").len(), 200);
+    // A statement that no transaction holds still fails as it did, and keeps what was before.
+    let huge: Vec<String> = (501..512)
+        .map(|id| format!("({id}, '{}')", "y".repeat(60_000)))
+        .collect();
+    let script = format!(
+        "INSERT INTO t VALUES (500, 'a');\nINSERT INTO t VALUES {};\n",
+        huge.join(",")
+    );
+    let err = import_logical_sql(&mut session, &script).unwrap_err();
+    assert_eq!(err.errno, 1197, "{err}");
+    assert_eq!(rows(&mut session, "SELECT id FROM t").len(), 201);
+    drop(session);
+    assert!(rustsql::integrity_check(tmp.join("data")).is_ok());
 }

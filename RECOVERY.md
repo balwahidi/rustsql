@@ -165,6 +165,7 @@ rustsql check --data-dir ./mydb-rebuilt
 
 - **MySQL dumps:** `rustsql import` reads files written by MySQL 8.4 `mysqldump`; see *Loading `mysqldump` files* in [COMPATIBILITY.md](COMPATIBILITY.md) for what is ignored and what is rejected.
 - **Fail-before-import validation:** `rustsql import` parses the whole file and reports unsupported clauses (triggers, stored routines, events, generated columns, prefix keys and the like) with their line numbers **before** it changes the target directory, so partial or silently altered schemas cannot slip through.
+- **What a failed import leaves:** `rustsql import` commits up to 1,000 consecutive `INSERT` statements together (a `BEGIN` or `autocommit=0` in the file keeps the file's own transactions). If a statement fails, everything before it is committed and nothing of the failing statement; the error names the statement's number. If the process is killed, what is left ends at the last committed batch, so import into a fresh directory again.
 - **Foreign keys:** A dump turns `FOREIGN_KEY_CHECKS` off while it loads and restores the old value at its end, so self-referencing tables and foreign key cycles load in any row order. The rows are restored as they are, including rows that were inserted while checks were off; `rustsql check` reports those.
 - **Equivalence verification:** After rebuilding via `restore` or `import`, compare canonical `ORDER BY` query digests and run `rustsql check` on both source and destination directories before cutting over.
 

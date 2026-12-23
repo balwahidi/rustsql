@@ -7463,9 +7463,14 @@ pub fn check_import_sql(sql: &str) -> ImportPrecheck {
     }
 }
 
+/// How many consecutive inserts `import` commits together, and their most SQL text.
+const IMPORT_BATCH_STATEMENTS: usize = 1_000;
+const IMPORT_BATCH_SQL_BYTES: usize = 4 * 1024 * 1024;
+
 /// Pre-scans and imports a logical SQL dump into `session`.
 ///
 /// Refuses to execute ANY statement if `check_import_sql` finds unsupported clauses or syntax errors.
+/// Expects to be the only writer, as the `import` command is: it holds the directory's lock.
 pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportReport, SqlError> {
     let precheck = check_import_sql(sql);
     if !precheck.ok {
@@ -7502,10 +7507,37 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
         rows_inserted: 0,
     };
 
-    let exec_res: Result<(), SqlError> = (|| {
-        for stmt_sql in statements {
+    // Consecutive inserts share a transaction, so that a commit is not paid for every row. That
+    // transaction is committed whenever the loop stops, on an error too: a failed statement has
+    // been rolled back by itself, so what is left after a failure is what committing row by row
+    // left, every statement before the failing one. A process that is killed leaves the
+    // statements up to the end of the last full batch.
+    let mut batch_open = false;
+    let mut failed_statement = None;
+    let mut exec_res: Result<(), SqlError> = (|| {
+        let (mut batched, mut batched_bytes) = (0usize, 0usize);
+        for (number, stmt_sql) in statements.into_iter().enumerate() {
+            failed_statement = Some(number + 1);
             let parsed = parse_statement(stmt_sql, session.config())?;
-            let out = session.execute_statement(&parsed, &[])?;
+            let is_insert = matches!(parsed, Statement::Insert(_));
+            if batch_open && !is_insert {
+                session.execute_one("COMMIT")?;
+                batch_open = false;
+            }
+            // A transaction that the file itself opened is left to the file.
+            if is_insert && !batch_open && session.autocommit() && !session.in_transaction() {
+                session.execute_one("BEGIN")?;
+                batch_open = true;
+                (batched, batched_bytes) = (0, 0);
+            }
+            let mut result = session.execute_statement(&parsed, &[]);
+            // Too large to share a transaction: commit the others and run it on its own.
+            if batch_open && result.as_ref().is_err_and(|err| err.errno == 1197) {
+                session.execute_one("COMMIT")?;
+                batch_open = false;
+                result = session.execute_statement(&parsed, &[]);
+            }
+            let out = result?;
             report.statements_executed += 1;
             match parsed {
                 Statement::CreateTable(_) => report.tables_created += 1,
@@ -7517,10 +7549,28 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
                 }
                 _ => {}
             }
+            if batch_open {
+                batched += 1;
+                batched_bytes += stmt_sql.len();
+                if batched >= IMPORT_BATCH_STATEMENTS || batched_bytes >= IMPORT_BATCH_SQL_BYTES {
+                    session.execute_one("COMMIT")?;
+                    batch_open = false;
+                }
+            }
         }
-        session.flush()?;
+        failed_statement = None;
         Ok(())
     })();
+    if let Err(err) = &mut exec_res
+        && let Some(number) = failed_statement
+    {
+        err.message = format!("{} (import statement #{number})", err.message);
+    }
+    if batch_open {
+        let committed = session.execute_one("COMMIT").map(drop);
+        exec_res = exec_res.and(committed);
+    }
+    exec_res = exec_res.and_then(|()| session.flush());
 
     session.config_mut().max_sql_bytes = prev_max_bytes;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
