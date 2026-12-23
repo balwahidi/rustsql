@@ -2,7 +2,7 @@
 //! page checksums, WAL archive verification, spill cleanup and AUTO_INCREMENT after a restart.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -97,7 +97,12 @@ struct Server {
 
 impl Server {
     fn start(data: &Path) -> Self {
-        let mut child = Command::new(BIN)
+        Self::start_with(data, |_| {})
+    }
+
+    fn start_with(data: &Path, configure: impl FnOnce(&mut Command)) -> Self {
+        let mut command = Command::new(BIN);
+        command
             .args([
                 "serve",
                 "--port",
@@ -112,9 +117,9 @@ impl Server {
             .env("RUSTSQL_PASSWORD", PW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        configure(&mut command);
+        let mut child = command.spawn().unwrap();
         let mut ready = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut ready)
@@ -139,6 +144,7 @@ impl Drop for Server {
     }
 }
 
+#[derive(Debug)]
 struct Client(TcpStream);
 
 fn error_of(packet: &[u8]) -> (u16, String) {
@@ -152,6 +158,10 @@ impl Client {
     }
 
     fn connect_as(port: u16, user: &str) -> Self {
+        Self::try_connect(port, user, PW).expect("sign in")
+    }
+
+    fn try_connect(port: u16, user: &str, password: &str) -> Result<Self, (u16, String)> {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_nodelay(true).unwrap();
         stream
@@ -163,7 +173,7 @@ impl Client {
         let mut nonce = greeting[pos..pos + 8].to_vec();
         pos += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
         nonce.extend_from_slice(&greeting[pos..pos + 12]);
-        let scramble = compute_caching_sha2_scramble(PW, &nonce[..20].try_into().unwrap());
+        let scramble = compute_caching_sha2_scramble(password, &nonce[..20].try_into().unwrap());
         let caps = CLIENT_LONG_PASSWORD
             | CLIENT_LONG_FLAG
             | CLIENT_PROTOCOL_41
@@ -187,9 +197,9 @@ impl Client {
         loop {
             let (_, reply) = read_packet(&mut stream, 1 << 24).unwrap().unwrap();
             match reply.first() {
-                Some(0x00) => return Self(stream),
+                Some(0x00) => return Ok(Self(stream)),
                 Some(0x01) => continue,
-                _ => panic!("authentication failed: {reply:?}"),
+                _ => return Err(error_of(&reply)),
             }
         }
     }
@@ -833,7 +843,10 @@ fn commits(session: &Session) -> u64 {
 fn import_commits_inserts_in_batches() {
     let tmp = TempDir::new("batch");
     let mut session = Session::open(tmp.join("data")).unwrap();
-    run(&mut session, "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))");
+    run(
+        &mut session,
+        "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))",
+    );
     let inserts = |ids: std::ops::Range<u32>| -> String {
         ids.map(|id| format!("INSERT INTO t VALUES ({id}, 'row');\n"))
             .collect()
@@ -849,7 +862,8 @@ fn import_commits_inserts_in_batches() {
     );
 
     // A failing statement leaves all the statements before it, as committing each one did.
-    let script = inserts(3000..3010) + "INSERT INTO t VALUES (3010, 'a'), (5, 'b');\n"
+    let script = inserts(3000..3010)
+        + "INSERT INTO t VALUES (3010, 'a'), (5, 'b');\n"
         + &inserts(3020..3030);
     let err = import_logical_sql(&mut session, &script).unwrap_err();
     assert_eq!(err.errno, 1062, "{err}");
@@ -868,7 +882,10 @@ fn import_commits_inserts_in_batches() {
     // A file that manages its own transactions keeps them.
     let own = "SET autocommit = 0;\n".to_owned() + &inserts(4000..4005) + "ROLLBACK;\n";
     import_logical_sql(&mut session, &own).unwrap();
-    assert_eq!(rows(&mut session, "SELECT * FROM t WHERE id >= 4000").len(), 0);
+    assert_eq!(
+        rows(&mut session, "SELECT * FROM t WHERE id >= 4000").len(),
+        0
+    );
 }
 
 #[test]
@@ -881,7 +898,10 @@ fn import_batch_larger_than_a_transaction_is_split() {
     };
     let catalog = Catalog::open_with_config(tmp.join("data"), config).unwrap();
     let mut session = Session::with_owned_catalog(SessionConfig::default(), catalog);
-    run(&mut session, "CREATE TABLE t (id INT PRIMARY KEY, v LONGTEXT)");
+    run(
+        &mut session,
+        "CREATE TABLE t (id INT PRIMARY KEY, v LONGTEXT)",
+    );
     let value = "x".repeat(20_000);
     let script: String = (0..200)
         .map(|id| format!("INSERT INTO t VALUES ({id}, '{value}');\n"))
@@ -911,7 +931,15 @@ fn import_batch_larger_than_a_transaction_is_split() {
 /// Runs `serve` on `data` and returns its exit and messages, or `None` if it started.
 fn serve_refusal(data: &Path) -> Option<String> {
     let mut child = Command::new(BIN)
-        .args(["serve", "--port", "0", "--user", "root", "--database", "app"])
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--user",
+            "root",
+            "--database",
+            "app",
+        ])
         .arg("--data-dir")
         .arg(data)
         .env("RUSTSQL_PASSWORD", PW)
@@ -944,7 +972,9 @@ fn serve_refuses_a_data_directory_without_its_database() {
     let data = tmp.join("data");
     let server = Server::start(&data);
     let mut client = server.connect();
-    client.query_bytes(b"CREATE TABLE app.t (id INT PRIMARY KEY)").unwrap();
+    client
+        .query_bytes(b"CREATE TABLE app.t (id INT PRIMARY KEY)")
+        .unwrap();
     client.query_bytes(b"INSERT INTO app.t VALUES (1)").unwrap();
     drop(server); // killed, so the WAL still holds the commits
 
@@ -961,12 +991,19 @@ fn serve_refuses_a_data_directory_without_its_database() {
             assert!(message.contains("rustsql.db"), "{message}");
             assert!(message.contains(left), "{message}");
             // Nothing was written: the files are as they were.
-            assert_eq!(fs::read(dir.join(left)).unwrap(), fs::read(data.join(left)).unwrap());
+            assert_eq!(
+                fs::read(dir.join(left)).unwrap(),
+                fs::read(data.join(left)).unwrap()
+            );
             assert_eq!(dir.join("rustsql.db").exists(), emptied);
             assert!(Session::open(&dir).is_err(), "library open refuses too");
         }
     }
-    assert_eq!(serve_refusal(&data), None, "the real directory still starts");
+    assert_eq!(
+        serve_refusal(&data),
+        None,
+        "the real directory still starts"
+    );
 }
 
 // ============================================================================
@@ -994,7 +1031,10 @@ fn flipped_byte_is_detected_when_its_page_is_read() {
         let mut s = Session::open(&data).unwrap();
         run(&mut s, "CREATE DATABASE app");
         run(&mut s, "USE app");
-        run(&mut s, "CREATE TABLE small (id INT PRIMARY KEY, v VARCHAR(40))");
+        run(
+            &mut s,
+            "CREATE TABLE small (id INT PRIMARY KEY, v VARCHAR(40))",
+        );
         run(&mut s, "CREATE TABLE big (id INT PRIMARY KEY, v LONGTEXT)");
         run(&mut s, "CREATE TABLE other (id INT PRIMARY KEY)");
         for chunk in (1..=600).collect::<Vec<u32>>().chunks(60) {
@@ -1005,7 +1045,10 @@ fn flipped_byte_is_detected_when_its_page_is_read() {
                     _ => format!("({id}, 'row number {id:020}')"),
                 })
                 .collect();
-            run(&mut s, &format!("INSERT INTO small VALUES {}", values.join(",")));
+            run(
+                &mut s,
+                &format!("INSERT INTO small VALUES {}", values.join(",")),
+            );
         }
         run(&mut s, "INSERT INTO other VALUES (1)");
         run(&mut s, &format!("INSERT INTO big VALUES (1, '{long}')"));
@@ -1109,7 +1152,9 @@ fn shutdown_statement_ends_the_server_cleanly() {
             .unwrap_err()
     });
     std::thread::sleep(Duration::from_millis(300));
-    admin.query_bytes(b"INSERT INTO app.t VALUES (3, 3)").unwrap();
+    admin
+        .query_bytes(b"INSERT INTO app.t VALUES (3, 3)")
+        .unwrap();
 
     admin
         .query_bytes(b"GRANT SHUTDOWN ON *.* TO 'u'@'127.0.0.1'")
@@ -1129,10 +1174,8 @@ fn shutdown_statement_ends_the_server_cleanly() {
     let mut session = Session::open(&data).unwrap();
     assert_eq!(
         rows(&mut session, "SELECT id, v FROM app.t ORDER BY id"),
-        [(1, 0), (3, 3)].map(|(id, v)| format!(
-            "{:?}",
-            [rustsql::Value::Int(id), rustsql::Value::Int(v)]
-        ))
+        [(1, 0), (3, 3)]
+            .map(|(id, v)| format!("{:?}", [rustsql::Value::Int(id), rustsql::Value::Int(v)]))
     );
     let err = session.execute_one("SHUTDOWN").unwrap_err();
     assert!(err.message.contains("server"), "{err}");
@@ -1156,4 +1199,112 @@ fn stop_file_ends_the_server_cleanly() {
     assert!(wait_exit(&mut server).success());
     assert!(!data.join("rustsql.stop").exists());
     assert_checkpointed(&data);
+}
+
+// ============================================================================
+// 8. The server logs what an operator needs, and no statements or passwords
+// ============================================================================
+
+/// Stops the server and returns what it wrote to standard error.
+fn stop_and_read_log(mut server: Server) -> String {
+    let mut stderr = server.child.stderr.take().unwrap();
+    let data_log = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        text
+    });
+    let _ = server.connect().command(COM_QUERY, b"SHUTDOWN");
+    wait_exit(&mut server);
+    data_log.join().unwrap()
+}
+
+fn logged<'a>(log: &'a str, level: &str, text: &str) -> Vec<&'a str> {
+    log.lines()
+        .filter(|line| line.contains(&format!("Z [{level}] ")) && line.contains(text))
+        .collect()
+}
+
+#[test]
+fn server_logs_events_and_no_statements_or_passwords() {
+    let tmp = TempDir::new("log");
+    let data = tmp.join("data");
+    let server = Server::start_with(&data, |c| {
+        c.stderr(Stdio::piped());
+    });
+    server
+        .connect()
+        .query_bytes(b"CREATE TABLE app.t (v VARCHAR(40))")
+        .unwrap();
+    server
+        .connect()
+        .query_bytes(b"INSERT INTO app.t VALUES ('VALUE-IN-A-QUERY')")
+        .unwrap();
+    for _ in 0..30 {
+        Client::try_connect(server.port, "intruder\nfake line", "WRONG-PASSWORD")
+            .expect_err("wrong password");
+    }
+    let port = server.port;
+    let log = stop_and_read_log(server);
+
+    assert_eq!(logged(&log, "INFO", "starting").len(), 1, "{log}");
+    assert_eq!(logged(&log, "INFO", "recovery").len(), 1, "{log}");
+    let listening = format!("listening on 127.0.0.1:{port}");
+    assert_eq!(logged(&log, "INFO", &listening).len(), 1, "{log}");
+    let failures = logged(&log, "WARN", "login failed");
+    assert!((1..=10).contains(&failures.len()), "{log}");
+    assert!(failures[0].contains("intruder"), "{log}");
+    assert_eq!(
+        logged(&log, "INFO", "shutting down: SHUTDOWN").len(),
+        1,
+        "{log}"
+    );
+    assert_eq!(logged(&log, "INFO", "shutdown complete").len(), 1, "{log}");
+    for secret in [
+        "WRONG-PASSWORD",
+        "VALUE-IN-A-QUERY",
+        "INSERT INTO",
+        "\nfake line",
+    ] {
+        assert!(!log.contains(secret), "{secret:?} in {log}");
+    }
+    assert!(log.lines().all(|line| line.starts_with("20")), "{log}");
+
+    let quiet = Server::start_with(&data, |c| {
+        c.args(["--log-level", "error"]).stderr(Stdio::piped());
+    });
+    let log = stop_and_read_log(quiet);
+    assert_eq!(log, "", "nothing to report at the error level");
+}
+
+#[test]
+fn server_logs_storage_failures() {
+    let tmp = TempDir::new("log_storage");
+    let (data, archive) = (tmp.join("data"), tmp.join("archive"));
+    let server = Server::start_with(&data, |c| {
+        c.arg("--wal-archive-dir")
+            .arg(&archive)
+            .stderr(Stdio::piped());
+    });
+    server
+        .connect()
+        .query_bytes(b"CREATE TABLE app.t (id INT PRIMARY KEY)")
+        .unwrap();
+    // The archive disappears: the next checkpoint cannot keep the WAL safe.
+    fs::remove_dir_all(&archive).unwrap();
+    fs::write(&archive, "not a directory").unwrap();
+    let mut server = server;
+    let mut stderr = server.child.stderr.take().unwrap();
+    server.connect().query_bytes(b"SHUTDOWN").unwrap();
+    assert!(!wait_exit(&mut server).success(), "the checkpoint failed");
+    let mut log = String::new();
+    stderr.read_to_string(&mut log).unwrap();
+    assert!(
+        !logged(&log, "ERROR", "checkpoint failed").is_empty(),
+        "{log}"
+    );
+    assert_eq!(
+        logged(&log, "ERROR", "writes are stopped").len(),
+        1,
+        "{log}"
+    );
 }

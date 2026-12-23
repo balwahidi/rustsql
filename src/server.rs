@@ -14,6 +14,7 @@ use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::TlsServerConfig;
 use crate::catalog::{Catalog, SharedCatalog};
 use crate::error::SqlError;
+use crate::log::{self, LogLevel};
 use crate::metrics_http::MetricsHttpServer;
 use crate::observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_MAX_SLOW_LOG_BYTES, ObservabilityRegistry, SlowQueryConfig,
@@ -86,6 +87,8 @@ pub struct ServerConfig {
     replica_password: Option<String>,
     /// Optional PEM CA certificate path enabling TLS verification to `--replica-of`.
     pub replica_tls_ca: Option<PathBuf>,
+    /// What to log on standard error (nothing by default).
+    pub log_level: LogLevel,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -122,6 +125,7 @@ impl fmt::Debug for ServerConfig {
                 &self.replica_password.as_ref().map(|_| "<redacted>"),
             )
             .field("replica_tls_ca", &self.replica_tls_ca)
+            .field("log_level", &self.log_level)
             .finish()
     }
 }
@@ -161,6 +165,7 @@ impl ServerConfig {
             replica_user: None,
             replica_password: None,
             replica_tls_ca: None,
+            log_level: LogLevel::Off,
         }
     }
 
@@ -171,6 +176,12 @@ impl ServerConfig {
 
     pub fn with_max_packet_bytes(mut self, max_packet_bytes: usize) -> Self {
         self.max_packet_bytes = max_packet_bytes;
+        self
+    }
+
+    /// Logs events of the server and its storage on standard error. The level is process-wide.
+    pub fn with_log_level(mut self, level: LogLevel) -> Self {
+        self.log_level = level;
         self
     }
 
@@ -395,6 +406,20 @@ impl LoopbackServer {
                 "--replication-port requires --data-dir",
             ));
         }
+        if config.log_level != LogLevel::Off {
+            log::set_level(config.log_level);
+        }
+        log::write(
+            LogLevel::Info,
+            &format!(
+                "starting RustSQL {}, {}",
+                env!("CARGO_PKG_VERSION"),
+                config.data_dir.as_ref().map_or_else(
+                    || "in memory".to_owned(),
+                    |dir| format!("data directory '{}'", dir.display())
+                )
+            ),
+        );
         let standby_mode = config.replica_of.is_some();
         let wal_keep_bytes = config.wal_keep_bytes.unwrap_or_else(|| {
             if config.replication_port.is_some() {
@@ -424,6 +449,19 @@ impl LoopbackServer {
             }
             None => SharedCatalog::new(),
         };
+        if let Some(metrics) = catalog.recovery_metrics() {
+            log::write(
+                LogLevel::Info,
+                &format!(
+                    "recovery: replayed {} transactions ({} pages), discarded {} uncommitted and {} bytes of torn log in {} ms",
+                    metrics.replayed_txs,
+                    metrics.replayed_pages,
+                    metrics.discarded_uncommitted_txs,
+                    metrics.truncated_tail_bytes,
+                    metrics.duration_us / 1_000
+                ),
+            );
+        }
         // A stop file left from before is not a request. The catalog holds the directory's lock.
         if let Some(dir) = &config.data_dir {
             let _ = std::fs::remove_file(dir.join(STOP_FILE_NAME));
@@ -764,6 +802,10 @@ impl LoopbackServer {
                 .start()
                 .map_err(|e| io::Error::other(e.message))?;
         }
+        log::write(LogLevel::Info, &format!("listening on {local_addr}"));
+        if let Some(address) = server.replication_addr() {
+            log::write(LogLevel::Info, &format!("replication listens on {address}"));
+        }
         Ok(server)
     }
 
@@ -860,10 +902,23 @@ impl LoopbackServer {
         let _ = self.catalog.flush();
     }
 
+    /// Writes a line to the server's log.
+    pub fn log(&self, level: LogLevel, message: &str) {
+        log::write(level, message);
+    }
+
     /// Waits for `SHUTDOWN` or the stop file and says which asked.
+    /// Meanwhile logs changes of the replication state.
     pub fn wait_for_shutdown_request(&self) -> String {
         let stop_file = self.catalog.data_dir().map(|dir| dir.join(STOP_FILE_NAME));
+        let mut replication = String::new();
         loop {
+            if let Some(now) = self.replication_summary()
+                && now != replication
+            {
+                log::write(LogLevel::Info, &now);
+                replication = now;
+            }
             if let Some(requested_by) = self.cancel_registry.shutdown_requested() {
                 return requested_by;
             }
@@ -875,10 +930,50 @@ impl LoopbackServer {
         }
     }
 
+    /// Who replicates from this server, or what this replica follows. `None` without replication.
+    fn replication_summary(&self) -> Option<String> {
+        if self.replication_server.is_some() {
+            let mut replicas: Vec<String> = self
+                .connected_replicas()
+                .into_iter()
+                .map(|r| format!("{} at {}", r.replica_id, r.peer_addr))
+                .collect();
+            replicas.sort();
+            return Some(format!(
+                "replication: {} connected replicas [{}]",
+                replicas.len(),
+                replicas.join(", ")
+            ));
+        }
+        let status = self.replica_controller.status();
+        if status.role == crate::replication::ReplicaRole::Primary {
+            return None;
+        }
+        let mut summary = format!(
+            "replication: {} of {}, {}",
+            status.role.as_str(),
+            status.primary_addr,
+            if status.connected {
+                "connected"
+            } else {
+                "not connected"
+            }
+        );
+        if let Some(error) = status.last_error {
+            summary.push_str(": ");
+            summary.push_str(&error);
+        }
+        Some(summary)
+    }
+
     /// Stops accepting, interrupts running statements and closes every connection, which rolls
     /// back its open transaction, then checkpoints.
     pub fn shutdown_gracefully(&mut self) -> Result<(), SqlError> {
         self.stop_listening();
+        let open = self.active_connections();
+        if open > 0 {
+            log::write(LogLevel::Info, &format!("ending {open} connections"));
+        }
         let started = Instant::now();
         // Running statements end first, while idle transactions keep their row locks: one that
         // waits for such a lock must not be given it by the shutdown, and then commit.
@@ -892,6 +987,15 @@ impl LoopbackServer {
                 self.cancel_registry.close_all();
             }
             thread::sleep(Duration::from_millis(10));
+        }
+        if self.active_connections() > 0 {
+            log::write(
+                LogLevel::Warn,
+                &format!(
+                    "{} connections did not end; their open transactions are not committed",
+                    self.active_connections()
+                ),
+            );
         }
         self.catalog.flush()
     }

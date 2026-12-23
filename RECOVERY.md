@@ -26,6 +26,18 @@ Stop `serve` in one of these ways. Each stops accepting connections, interrupts 
 
 **`Ctrl+C`, `SIGTERM`, closing the console window and a Windows service stop are not handled.** Safe Rust without extra dependencies cannot catch them, so they end the process at once, like a crash: acknowledged commits are kept and recovery runs at the next start, but it is not a clean shutdown. Configure service managers to use one of the two ways above.
 
+### The server log
+
+`serve` writes one line per event to standard error, as `<UTC time> [LEVEL] message`; redirect it to a file or let the service manager collect it. `--log-level` takes `off`, `error`, `warn` or `info` (the default).
+
+| Level | Events |
+|---|---|
+| `ERROR` | `storage: writes are stopped until the server is restarted: ...` (the server is now read-only), `storage: commit failed, the disk is full`, page read and checksum failures, `checkpoint failed`, shutdown that could not checkpoint |
+| `WARN` | failed sign-ins (at most 5 lines in 10 seconds; the next line says how many were left out), connections that did not end at shutdown |
+| `INFO` | start, recovery result, listening addresses, replication state changes, shutdown |
+
+Statements, their values and passwords are never logged. Alert on `ERROR`.
+
 ---
 
 ## 2. Automatic WAL Crash Recovery

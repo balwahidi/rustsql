@@ -1236,6 +1236,7 @@ impl PersistentStore {
 
     /// Permanently mirrors a fault-halt onto this store and its lock-free `/readyz` flag.
     pub fn mark_halted(&mut self, reason: String) {
+        crate::log::storage_halted(&reason);
         self.halted_error = Some(reason);
         self.halted_flag.store(true, Ordering::Release);
     }

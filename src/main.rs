@@ -11,13 +11,14 @@ use rustsql::ast::Statement;
 use rustsql::server::CONNECTION_THREAD_STACK_BYTES;
 use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
 use rustsql::{
-    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
-    QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir_with_wal_archive,
-    check_import_sql, disable_wal_archiving, doctor_report_with_backup,
-    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_locked_readonly_catalog,
-    parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, promote_replica_offline,
-    prune_wal_archive_dir, restore_backup, restore_backup_pitr, seed_replica_from_backup,
-    split_statements, sql_text_from_bytes, status_report, verify_backup, verify_wal_archive_dir,
+    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LogLevel, LoopbackServer, PitrRestoreOptions,
+    PitrTarget, QueryOutput, ServerConfig, Session, SessionConfig, SqlError,
+    backup_data_dir_with_wal_archive, check_import_sql, disable_wal_archiving,
+    doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql, integrity_check,
+    open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
+    preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
+    restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
+    status_report, verify_backup, verify_wal_archive_dir,
 };
 
 enum CliCommand {
@@ -89,7 +90,7 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>] [--log-level <off|error|warn|info>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
            rustsql archive-verify --wal-archive <DIR>\n  \
@@ -127,6 +128,7 @@ fn print_root_help() {
            --metrics-port <PORT>    Loopback HTTP endpoint for /metrics, /healthz, /readyz (omitted = disabled)\n  \
            --slow-query-log <PATH>  JSONL slow-query log file (rotates at 64 MiB)\n  \
            --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)\n  \
+           --log-level <LEVEL>         Events logged on stderr: off, error, warn or info (default: info)\n  \
            --replication-port <PORT>   Loopback replication listener port (0 for ephemeral)\n  \
            --max-replicas <N>          Max concurrent replicas (default: 16)\n  \
            --wal-keep-bytes <BYTES>    Completed WAL kept on disk in <data-dir>/rustsql.replwal for replicas (default: 1 GiB when replication enabled)\n  \
@@ -148,6 +150,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut backup_dir: Option<PathBuf> = None;
     let mut local_infile = false;
     let mut secure_file_priv: Option<PathBuf> = None;
+    let mut log_level = LogLevel::Info;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
     // Stage 7:
@@ -184,6 +187,11 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             );
         } else if flag_matches(arg, "--port") {
             port = Some(parse_flag_num(args, &mut i, "--port")?);
+        } else if flag_matches(arg, "--log-level") {
+            let name = take_flag_value(args, &mut i, "--log-level")?;
+            log_level = LogLevel::parse(name).ok_or_else(|| {
+                format!("--log-level must be off, error, warn or info, not {name}")
+            })?;
         } else if flag_matches(arg, "--user") {
             user = Some(take_raw_flag_value(args, &mut i, "--user")?.to_owned());
         } else if flag_matches(arg, "--database") {
@@ -294,6 +302,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
 
     let mut config =
         ServerConfig::new(port, user, password, database).with_max_connections(max_connections);
+    config = config.with_log_level(log_level);
     if let Some(max_pkt) = max_packet_bytes {
         config = config.with_max_packet_bytes(max_pkt);
     }
@@ -1025,11 +1034,17 @@ fn run_serve(config: ServerConfig) -> ExitCode {
     }
 
     let requested_by = server.wait_for_shutdown_request();
-    eprintln!("shutting down: {requested_by}");
+    server.log(LogLevel::Info, &format!("shutting down: {requested_by}"));
     match server.shutdown_gracefully() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            server.log(LogLevel::Info, "shutdown complete");
+            ExitCode::SUCCESS
+        }
         Err(err) => {
-            eprintln!("error: shutdown could not checkpoint: {err}");
+            server.log(
+                LogLevel::Error,
+                &format!("shutdown could not checkpoint: {err}"),
+            );
             ExitCode::FAILURE
         }
     }

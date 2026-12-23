@@ -18,6 +18,7 @@ use crate::binary_proto::{
 use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
 use crate::error::SqlError;
+use crate::log;
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
 };
@@ -2581,6 +2582,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     else {
         let err = SqlError::access_denied(&resp.username, !auth_response.is_empty());
         ctx.observability.record_auth_failure();
+        log::login_failed(&resp.username, &ctx.peer_addr, "access denied");
         conn_metrics.mark_connect_err_recorded();
         ctx.telemetry.record_connection(ConnectionTelemetry {
             connection_id: ctx.connection_id,
@@ -2626,6 +2628,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     None,
                 );
                 ctx.observability.record_auth_failure();
+                log::login_failed(
+                    &resp.username,
+                    &ctx.peer_addr,
+                    "no access to the requested database",
+                );
                 conn_metrics.mark_connect_err_recorded();
                 ctx.telemetry.record_connection(ConnectionTelemetry {
                     connection_id: ctx.connection_id,
@@ -2664,6 +2671,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             let err =
                 SqlError::db_access_denied(&authed_user.username, &authed_user.host, db, None);
             ctx.observability.record_auth_failure();
+            log::login_failed(
+                &resp.username,
+                &ctx.peer_addr,
+                "no access to the requested database",
+            );
             conn_metrics.mark_connect_err_recorded();
             ctx.telemetry.record_connection(ConnectionTelemetry {
                 connection_id: ctx.connection_id,

@@ -3368,7 +3368,9 @@ impl SharedCatalog {
         // recorded the halt in both `PersistentStore` and `WalCoordinator` so `/readyz` flips to
         // 503 and all future writes fail with `WalHalted`. The triggering write is already durably
         // synced in WAL and visible in Pager, so do not misreport it as failed.
-        let _ = self.run_checkpoint_inner(wal);
+        let _ = self
+            .run_checkpoint_inner(wal)
+            .inspect_err(log_checkpoint_failure);
         Ok(())
     }
 
@@ -3380,6 +3382,7 @@ impl SharedCatalog {
         };
         let _cp_guard = wal.try_begin_checkpoint();
         self.run_checkpoint_inner(wal)
+            .inspect_err(log_checkpoint_failure)
     }
 
     fn run_checkpoint_inner(&self, wal: &Arc<WalCoordinator>) -> Result<(), StorageError> {
@@ -3643,6 +3646,13 @@ impl PageStore for ReadViewPages {
         let store = cat.persistent_store_mut()?;
         Some(store.pager_mut().read_page_at(page_id, self.epoch))
     }
+}
+
+fn log_checkpoint_failure(err: &StorageError) {
+    crate::log::write(
+        crate::log::LogLevel::Error,
+        &format!("checkpoint failed: {err}"),
+    );
 }
 
 /// Validates that dropping `target_db` will not break any foreign key on a table in ANOTHER

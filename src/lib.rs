@@ -16,6 +16,7 @@ pub mod hash_join;
 pub mod json;
 pub mod lexer;
 pub mod load_data;
+mod log;
 pub mod metrics_http;
 pub mod observability;
 pub mod parser;
@@ -64,6 +65,7 @@ pub use collation::{
 pub use dump_text::sql_text_from_bytes;
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::{split_statements, take_next_statement, take_next_statement_for_exec};
+pub use log::LogLevel;
 pub use metrics_http::MetricsHttpServer;
 pub use observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_LONG_QUERY_TIME_US, DEFAULT_MAX_SLOW_LOG_BYTES,

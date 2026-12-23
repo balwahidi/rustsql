@@ -943,9 +943,12 @@ impl Pager {
             shared?
         } else {
             let mut buf = Box::new([0u8; PAGE_SIZE]);
-            self.store.read_page(page_id, &mut buf)?;
+            self.store
+                .read_page(page_id, &mut buf)
+                .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
             self.stats.disk_reads.fetch_add(1, Ordering::Relaxed);
-            verify_page(&buf, page_id)?;
+            verify_page(&buf, page_id)
+                .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
             PageRef::from(buf)
         };
 
