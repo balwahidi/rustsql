@@ -93,19 +93,22 @@ impl Call<'_, '_, '_, '_, '_> {
 
     /// Whether a result of `bytes` bytes is past `max_allowed_packet`, with MySQL's warning.
     pub(super) fn too_large(&self, bytes: u128) -> bool {
-        let max = self.ctx.config.max_packet_bytes;
-        let over = bytes > max as u128;
-        if over {
-            let name = self.name.to_ascii_lowercase();
-            self.warn(
-                1301,
-                format!(
-                    "Result of {name}() was larger than max_allowed_packet ({max}) - truncated"
-                ),
-            );
-        }
-        over
+        over_max_packet(self.ctx, self.name, bytes)
     }
+}
+
+/// Whether a result of `bytes` bytes of the function `name` is past `max_allowed_packet`, with
+/// MySQL's warning: the result is then `NULL`.
+pub(crate) fn over_max_packet(ctx: EvalCtx<'_>, name: &str, bytes: u128) -> bool {
+    let max = ctx.config.max_packet_bytes;
+    let over = bytes > max as u128;
+    if over {
+        let name = name.to_ascii_lowercase();
+        let message =
+            format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated");
+        ctx.config.functions.warn(1301, message);
+    }
+    over
 }
 
 fn ascii(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {

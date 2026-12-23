@@ -19,6 +19,7 @@ mod string;
 
 pub use state::SessionFunctions;
 pub(crate) use state::StatementOutcome;
+pub(super) use string::over_max_packet;
 
 /// What type inference knows about one argument.
 pub(super) struct ArgType<'e, 'a> {

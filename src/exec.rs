@@ -14024,6 +14024,9 @@ fn eval_scalar_func<'a>(
                     return Ok(EvalValue::Null);
                 }
                 out.push_str(&argument_text(a, &v));
+                if functions::over_max_packet(ctx, "concat", out.len() as u128) {
+                    return Ok(EvalValue::Null);
+                }
             }
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
@@ -14065,6 +14068,9 @@ fn eval_scalar_func<'a>(
                 }
                 out.push_str(&argument_text(a, &v));
                 first = false;
+                if functions::over_max_packet(ctx, "concat_ws", out.len() as u128) {
+                    return Ok(EvalValue::Null);
+                }
             }
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
@@ -14214,10 +14220,16 @@ fn eval_scalar_func<'a>(
             let from = eval_value_to_string(&from_val);
             let to = eval_value_to_string(&to_val);
             if from.is_empty() {
-                Ok(EvalValue::Text(Cow::Owned(s)))
-            } else {
-                Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
+                return Ok(EvalValue::Text(Cow::Owned(s)));
             }
+            // Only a longer replacement can grow the string past the limit.
+            if to.len() > from.len() {
+                let grown = (to.len() - from.len()) as u128 * s.matches(&from).count() as u128;
+                if functions::over_max_packet(ctx, "replace", s.len() as u128 + grown) {
+                    return Ok(EvalValue::Null);
+                }
+            }
+            Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
         }
         ScalarFunc::Reverse => {
             let v = eval_expr_with_upsert(

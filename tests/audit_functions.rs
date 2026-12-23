@@ -516,3 +516,16 @@ fn string_results_past_max_allowed_packet_are_null_with_a_warning() {
         assert_eq!(warning_codes(&s), [1301], "{sql}");
     }
 }
+
+#[test]
+fn growing_strings_stop_at_max_allowed_packet() {
+    let mut s = Session::new();
+    for sql in [
+        "SELECT CONCAT(REPEAT('a', 600000), REPEAT('a', 600000))",
+        "SELECT CONCAT_WS(',', REPEAT('a', 600000), REPEAT('a', 600000))",
+        "SELECT REPLACE(REPEAT('a', 10000), 'a', REPEAT('b', 10000))",
+    ] {
+        assert_eq!(run(&mut s, sql), "NULL", "{sql}");
+        assert_eq!(warning_codes(&s), [1301], "{sql}");
+    }
+}
