@@ -31,6 +31,8 @@ use crate::catalog::{
 };
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
+mod dml_syntax;
+
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, KeyRange,
     QueryScope, QueryStore, SnapshotReadCtx, VirtualSchemas, check_constraint_references_column,
@@ -79,6 +81,7 @@ use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
     truncate_datetime_us_to_fsp,
 };
+use dml_syntax::SetSubquery;
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
 pub const SERVER_VERSION: &str = "8.4.9-rustsql";
@@ -4452,10 +4455,12 @@ impl Session {
                                 return Err(SqlError::column_count_mismatch(r_idx + 1));
                             }
                             for expr in row_exprs {
-                                if !matches!(expr.kind, ExprKind::DefaultVal) {
+                                if !matches!(expr.kind, ExprKind::DefaultVal)
+                                    && !expr_has_subquery(expr)
+                                {
                                     validate_single_table_expr(
                                         expr,
-                                        None,
+                                        Some(&schema),
                                         ctx,
                                         &dummy_params,
                                         "field list",
@@ -4556,7 +4561,9 @@ impl Session {
                                 Some(assign.column.span),
                             ));
                         }
-                        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+                        if !matches!(assign.value.kind, ExprKind::DefaultVal)
+                            && !expr_has_subquery(&assign.value)
+                        {
                             validate_single_table_expr_with_alias(
                                 &assign.value,
                                 Some(&schema),
@@ -10935,6 +10942,8 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let bound = self.bind_insert_subqueries(stmt, params)?;
+        let stmt = bound.as_ref().unwrap_or(stmt);
         let outcome = self.exec_insert_outcome(stmt, params, None)?;
         Ok(outcome.output)
     }
@@ -12515,6 +12524,9 @@ impl Session {
             {
                 return Ok(None);
             }
+            if expr_has_subquery(&assign.value) {
+                return Ok(None);
+            }
             if !matches!(assign.value.kind, ExprKind::DefaultVal) {
                 validate_single_table_expr(
                     &assign.value,
@@ -12593,6 +12605,7 @@ impl Session {
                         1,
                         ctx,
                         params,
+                        None,
                     )?;
                     let changed = new_row != old_row;
                     let affected_rows = if ctx.config.found_rows {
@@ -24362,6 +24375,10 @@ fn resolve_insert_column_indices(
     stmt: &InsertStmt<'_>,
 ) -> Result<Vec<usize>, SqlError> {
     if stmt.columns.is_empty() {
+        if matches!(&stmt.source, InsertSource::Values(rows) if rows.first().is_some_and(Vec::is_empty))
+        {
+            return Ok(Vec::new());
+        }
         return Ok((0..schema.columns.len()).collect());
     }
     let mut target_indices = Vec::with_capacity(stmt.columns.len());
@@ -24965,16 +24982,29 @@ fn stage_and_validate_insert_rows(
         PreparedInsertInput::Values(rows) => {
             for (row_offset, exprs) in rows.iter().enumerate() {
                 let row_num = row_offset + 1;
-                let eval_iter = target_indices
-                    .iter()
-                    .zip(exprs.iter())
-                    .map(|(&col_idx, expr)| {
-                        if matches!(expr.kind, ExprKind::DefaultVal) {
+                let read = dml_syntax::row_reads_columns(exprs)
+                    .then(|| {
+                        dml_syntax::eval_row_reading_columns(
+                            schema,
+                            target_indices,
+                            exprs,
+                            row_num,
+                            ctx,
+                            params,
+                        )
+                    })
+                    .transpose()?;
+                let eval_iter = target_indices.iter().zip(exprs.iter()).enumerate().map(
+                    |(i, (&col_idx, expr))| {
+                        if let Some(read) = &read {
+                            Ok(read[i].clone())
+                        } else if matches!(expr.kind, ExprKind::DefaultVal) {
                             resolve_insert_default_eval_value(schema, col_idx, ctx)
                         } else {
                             eval_single_table_expr(expr, None, None, ctx, params, "field list")
                         }
-                    });
+                    },
+                );
                 staged_rows.push(stage_one_insert_row(
                     schema,
                     layout_mode,
@@ -28171,20 +28201,26 @@ fn apply_set_assignments(
     row_num: usize,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(), SqlError> {
-    for (&col_idx, assign) in target_cols.iter().zip(assignments) {
+    for (i, (&col_idx, assign)) in target_cols.iter().zip(assignments).enumerate() {
         row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
             resolve_update_default_value(schema, col_idx, ctx)?
         } else {
-            let value = eval_single_table_expr_with_alias(
-                &assign.value,
-                Some(schema),
-                alias,
-                Some(&*row),
-                ctx,
-                params,
-                "field list",
-            )?;
+            let value = match subquery.as_mut() {
+                Some(subquery) if expr_has_subquery(&assign.value) => {
+                    sql_value_to_eval_value(subquery(i, &assign.value, row)?)
+                }
+                _ => eval_single_table_expr_with_alias(
+                    &assign.value,
+                    Some(schema),
+                    alias,
+                    Some(&*row),
+                    ctx,
+                    params,
+                    "field list",
+                )?,
+            };
             coerce_for_column(
                 value,
                 &schema.columns[col_idx],
@@ -28203,12 +28239,13 @@ fn prepare_updates(
     matched: Vec<KeyedRow>,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(Vec<PreparedUpdate>, bool), SqlError> {
     let alias = stmt.alias.as_ref().map(|a| a.name.as_ref());
     let mut target_cols = Vec::with_capacity(stmt.assignments.len());
     for assign in &stmt.assignments {
         let idx = validate_single_update_assign_target(schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(schema),
@@ -28235,6 +28272,10 @@ fn prepare_updates(
             i + 1,
             ctx,
             params,
+            match subquery {
+                Some(ref mut subquery) => Some(&mut **subquery),
+                None => None,
+            },
         )?;
 
         if !schema.check_constraints.is_empty() {
@@ -28368,7 +28409,7 @@ fn exec_update_in_memory(
     // Validate assignment targets and ORDER BY expressions even if 0 rows match or LIMIT 0.
     for assign in &stmt.assignments {
         validate_single_update_assign_target(&schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(&schema),
@@ -28437,8 +28478,35 @@ fn exec_update_in_memory(
         params,
     )?;
 
-    let (prepared, pk_changed_any) =
-        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+    let (prepared, pk_changed_any) = if dml_syntax::assignments_have_subquery(&stmt.assignments) {
+        let info_tables = build_in_memory_info_schema_opt(
+            stmt.assignments
+                .iter()
+                .any(|a| expr_references_info_schema(&a.value, ctx.config.database.as_deref())),
+            tables,
+            views,
+            databases,
+            db_collations,
+            default_db,
+            Some(ctx),
+            user_filter,
+            true,
+        );
+        let mut qs = QueryStore::InMemory {
+            tables,
+            views,
+            databases,
+            default_db,
+            snapshot: None,
+            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+            table_stats: None,
+        };
+        dml_syntax::with_set_subqueries(&mut qs, &schema, alias, ctx, params, |sub| {
+            prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, Some(sub))
+        })?
+    } else {
+        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, None)?
+    };
     if let Some(ref vc) = vc_env {
         for upd in &prepared {
             vc.eval(tables, &schema, &upd.new_row, ctx)?;
@@ -28612,7 +28680,7 @@ fn exec_update_persistent(
 
     for assign in &stmt.assignments {
         validate_single_update_assign_target(&schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(&schema),
@@ -28674,8 +28742,29 @@ fn exec_update_persistent(
         params,
     )?;
 
-    let (prepared, pk_changed_any) =
-        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+    let (prepared, pk_changed_any) = if dml_syntax::assignments_have_subquery(&stmt.assignments) {
+        let info_tables = build_persistent_info_schema_opt(
+            stmt.assignments
+                .iter()
+                .any(|a| expr_references_info_schema(&a.value, ctx.config.database.as_deref())),
+            store,
+            Some(&*overlay),
+            Some(ctx),
+            user_filter,
+            true,
+        )?;
+        let mut qs = QueryStore::Persistent {
+            store,
+            overlay: Some(&*overlay),
+            snapshot: None,
+            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+        };
+        dml_syntax::with_set_subqueries(&mut qs, &schema, alias, ctx, params, |sub| {
+            prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, Some(sub))
+        })?
+    } else {
+        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, None)?
+    };
     if let Some(ref vc) = vc_env {
         for upd in &prepared {
             vc.eval(store, overlay, &schema, &upd.new_row, ctx)?;
@@ -31917,7 +32006,7 @@ fn exec_update_concurrent(
     let mut target_cols = Vec::with_capacity(stmt.assignments.len());
     for assign in &stmt.assignments {
         let idx = validate_single_update_assign_target(&schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(&schema),
@@ -32013,18 +32102,70 @@ fn exec_update_concurrent(
     let mut pk_changed_any = false;
     let mut unique_changed_any = false;
 
-    for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
-        let mut new_row = old_row.clone();
-        apply_set_assignments(
-            &schema,
-            alias,
-            &target_cols,
-            &stmt.assignments,
-            &mut new_row,
-            i + 1,
-            ctx,
-            params,
+    // `SET` subqueries read the latest committed rows, all before any row is written.
+    let mut computed = if dml_syntax::assignments_have_subquery(&stmt.assignments) {
+        let needs_is = stmt
+            .assignments
+            .iter()
+            .any(|a| expr_references_info_schema(&a.value, ctx.config.database.as_deref()));
+        let mut cat = sc.lock();
+        let snap_ctx = SnapshotReadCtx {
+            mvcc: sc.mvcc(),
+            snap_seq: sc.mvcc().visible_seq(),
+            write_buf: Some(&tx.write_buf),
+        };
+        let rows = with_catalog_query_store(
+            &mut cat,
+            Some(snap_ctx),
+            needs_is,
+            user_filter,
+            Some(ctx),
+            |qs| {
+                dml_syntax::with_set_subqueries(qs, &schema, alias, ctx, params, |sub| {
+                    let mut rows = Vec::with_capacity(matched.len());
+                    for (i, (_, old_row)) in matched.iter().enumerate() {
+                        let mut new_row = old_row.clone();
+                        apply_set_assignments(
+                            &schema,
+                            alias,
+                            &target_cols,
+                            &stmt.assignments,
+                            &mut new_row,
+                            i + 1,
+                            ctx,
+                            params,
+                            Some(&mut *sub),
+                        )?;
+                        rows.push(new_row);
+                    }
+                    Ok(rows)
+                })
+            },
         )?;
+        Some(rows.into_iter())
+    } else {
+        None
+    };
+
+    for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
+        let new_row = match computed.as_mut().and_then(Iterator::next) {
+            Some(row) => row,
+            None => {
+                let mut new_row = old_row.clone();
+                apply_set_assignments(
+                    &schema,
+                    alias,
+                    &target_cols,
+                    &stmt.assignments,
+                    &mut new_row,
+                    i + 1,
+                    ctx,
+                    params,
+                    None,
+                )?;
+                new_row
+            }
+        };
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(&schema, &new_row, ctx, None)?;

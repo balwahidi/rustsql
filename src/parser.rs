@@ -3530,17 +3530,27 @@ impl<'a> Parser<'a> {
             false
         };
         let columns = if matches!(self.current.kind, TokenKind::LParen) && !is_paren_query {
-            self.parse_ident_list_parens()?
+            if matches!(self.peek()?.kind, TokenKind::RParen) {
+                self.advance()?;
+                self.advance()?;
+                Vec::new()
+            } else {
+                self.parse_ident_list_parens()?
+            }
         } else {
             Vec::new()
         };
+        if columns.is_empty() && self.is_kw("SET") {
+            return self.parse_insert_set(mode, table);
+        }
 
         let (source, row_alias) = if self.consume_kw("VALUES")? {
             let mut rows = Vec::with_capacity(1);
             loop {
                 self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
                 let mut values = Vec::with_capacity(columns.len().max(2));
-                loop {
+                // `VALUES ()` is a row of defaults.
+                while !matches!(self.current.kind, TokenKind::RParen) {
                     let val = if self.is_kw("DEFAULT")
                         && matches!(self.peek()?.kind, TokenKind::Comma | TokenKind::RParen)
                     {
@@ -3584,6 +3594,70 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected_token("VALUES, SELECT, or WITH"));
         };
 
+        let on_duplicate = self.parse_on_duplicate(mode)?;
+
+        Ok(InsertStmt {
+            mode,
+            table,
+            columns,
+            source,
+            row_alias,
+            on_duplicate,
+        })
+    }
+
+    /// `INSERT ... SET a = 1, b = DEFAULT`, which is one `VALUES` row.
+    fn parse_insert_set(
+        &mut self,
+        mode: InsertMode,
+        table: QualifiedTable<'a>,
+    ) -> Result<InsertStmt<'a>, SqlError> {
+        self.expect_kw("SET")?;
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        loop {
+            let mut column = self.parse_ident()?;
+            while matches!(self.current.kind, TokenKind::Dot) {
+                self.advance()?;
+                column = self.parse_ident()?;
+            }
+            self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+            columns.push(column);
+            values.push(self.parse_value_or_default()?);
+            if !matches!(self.current.kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance()?;
+        }
+        let row_alias = if mode != InsertMode::Replace && self.consume_kw("AS")? {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        let on_duplicate = self.parse_on_duplicate(mode)?;
+        Ok(InsertStmt {
+            mode,
+            table,
+            columns,
+            source: InsertSource::Values(vec![values]),
+            row_alias,
+            on_duplicate,
+        })
+    }
+
+    fn parse_value_or_default(&mut self) -> Result<Expr<'a>, SqlError> {
+        if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen) {
+            let tok = self.advance()?;
+            Ok(Expr {
+                kind: ExprKind::DefaultVal,
+                span: tok.span,
+            })
+        } else {
+            self.parse_expr()
+        }
+    }
+
+    fn parse_on_duplicate(&mut self, mode: InsertMode) -> Result<Vec<Assignment<'a>>, SqlError> {
         let mut on_duplicate = Vec::new();
         if mode != InsertMode::Replace && self.consume_kw("ON")? {
             self.expect_kw("DUPLICATE")?;
@@ -3615,14 +3689,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(InsertStmt {
-            mode,
-            table,
-            columns,
-            source,
-            row_alias,
-            on_duplicate,
-        })
+        Ok(on_duplicate)
     }
 
     fn parse_update(&mut self) -> Result<Statement<'a>, SqlError> {

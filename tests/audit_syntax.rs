@@ -483,3 +483,152 @@ fn operators_in_stored_definitions_survive_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&copy);
 }
+
+// ---------------------------------------------------------------------------------------------
+// DML
+// ---------------------------------------------------------------------------------------------
+
+/// `affected_rows` of a statement.
+fn affected(session: &mut Session, sql: &str) -> u64 {
+    match session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e:?}"))
+    {
+        QueryOutput::Exec { affected_rows, .. } => affected_rows,
+        QueryOutput::Rows { .. } => panic!("expected no rows for: {sql}"),
+    }
+}
+
+/// Runs `body` on an in-memory session, on a data directory, and there inside a transaction.
+fn everywhere(tag: &str, body: fn(&mut Session)) {
+    body(&mut Session::new());
+    for begin in [false, true] {
+        let dir = temp_dir(tag);
+        let mut s = Session::open(&dir).unwrap();
+        if begin {
+            exec_ok(&mut s, "SET autocommit = 0");
+        }
+        body(&mut s);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn insert_and_replace_set() {
+    everywhere("insert_set", |s| {
+        exec_ok(
+            s,
+            "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT DEFAULT 7, \
+             b VARCHAR(10) DEFAULT 'dd', u INT UNIQUE)",
+        );
+        for (sql, rows) in [
+            ("INSERT INTO t SET a = 1, b = 'x', u = 1", 1),
+            ("INSERT INTO t SET u = 2", 1),
+            ("INSERT t SET id = 10, a = DEFAULT, b = DEFAULT, u = 3", 1),
+            ("INSERT IGNORE INTO t SET id = 10", 0),
+            (
+                "INSERT INTO t SET a = 5, u = 1 ON DUPLICATE KEY UPDATE a = a + 100",
+                2,
+            ),
+            (
+                "INSERT INTO t SET b = 'n', u = 1 AS new ON DUPLICATE KEY UPDATE b = new.b",
+                2,
+            ),
+            ("REPLACE INTO t SET id = 10, a = 9", 2),
+            // A column reads as what was assigned before it, or else as its default.
+            ("INSERT INTO t SET id = 20, a = id + 1", 1),
+            ("INSERT INTO t SET id = 21, b = 'q', a = LENGTH(b)", 1),
+            ("INSERT INTO t SET id = 22, a = a + 1", 1),
+        ] {
+            assert_eq!(affected(s, sql), rows, "{sql}");
+        }
+        check(
+            s,
+            &[(
+                "SELECT id, a, b FROM t WHERE id <> 2 ORDER BY id",
+                "1|101|n;10|9|dd;20|21|dd;21|1|q;22|8|dd",
+            )],
+        );
+        assert_eq!(errno(s, "INSERT INTO t SET a = 1, a = 2"), 1110);
+        assert_eq!(errno(s, "INSERT INTO t SET id = 30, a = b, b = a"), 1366);
+        assert_eq!(errno(s, "INSERT INTO t SET nope = 1"), 1054);
+    });
+}
+
+#[test]
+fn values_of_defaults_only() {
+    everywhere("empty_values", |s| {
+        exec_all(
+            s,
+            &[
+                "CREATE TABLE e (id INT AUTO_INCREMENT PRIMARY KEY, v INT DEFAULT 4)",
+                "INSERT INTO e VALUES ()",
+                "INSERT INTO e () VALUES (), ()",
+                "INSERT INTO e SET id = DEFAULT",
+                "CREATE TABLE n (k INT PRIMARY KEY)",
+            ],
+        );
+        check(s, &[("SELECT * FROM e ORDER BY id", "1|4;2|4;3|4;4|4")]);
+        assert_eq!(errno(s, "INSERT INTO n VALUES ()"), 1364);
+        assert_eq!(errno(s, "INSERT INTO e (v) VALUES ()"), 1136);
+        assert_eq!(errno(s, "INSERT INTO e VALUES (), (1, 2)"), 1136);
+    });
+}
+
+#[test]
+fn subqueries_in_values_and_set() {
+    everywhere("dml_subqueries", |s| {
+        exec_all(
+            s,
+            &[
+                "CREATE TABLE s (k INT PRIMARY KEY, v INT)",
+                "INSERT INTO s VALUES (1,10), (2,20), (3,30)",
+                "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT, b VARCHAR(10))",
+                "INSERT INTO t (a, b) VALUES ((SELECT v FROM s WHERE k = 2), 'x')",
+                "INSERT INTO t (a) VALUES ((SELECT MAX(a) FROM t x) + 1)",
+                "INSERT INTO t (a) VALUES (EXISTS (SELECT 1 FROM s)), ((SELECT v FROM s WHERE k = 9))",
+                "REPLACE INTO t (id, a) VALUES (4, (SELECT SUM(v) FROM s))",
+                "INSERT INTO t SET a = (SELECT COUNT(*) FROM s)",
+            ],
+        );
+        check(
+            s,
+            &[("SELECT id, a FROM t ORDER BY id", "1|20;2|21;3|1;4|60;5|3")],
+        );
+        for (sql, code) in [
+            ("INSERT INTO t (a) VALUES ((SELECT v FROM s))", 1242),
+            (
+                "INSERT INTO t (a) VALUES ((SELECT k, v FROM s LIMIT 1))",
+                1241,
+            ),
+            ("UPDATE t SET a = (SELECT v FROM s) WHERE id = 1", 1242),
+            ("UPDATE t SET a = (SELECT nope FROM s) WHERE id = 1", 1054),
+        ] {
+            assert_eq!(errno(s, sql), code, "{sql}");
+        }
+        assert_eq!(
+            affected(
+                s,
+                "UPDATE t SET a = (SELECT v FROM s WHERE k = t.id) WHERE id <= 3"
+            ),
+            3
+        );
+        exec_ok(
+            s,
+            "UPDATE t SET a = (SELECT MAX(v) FROM s), b = CONCAT((SELECT v FROM s WHERE k = 3), '!') \
+             WHERE id = 4",
+        );
+        exec_ok(
+            s,
+            "UPDATE t SET a = (SELECT v FROM s WHERE k = 1) + a WHERE id IN (SELECT k FROM s)",
+        );
+        check(
+            s,
+            &[(
+                "SELECT id, a, b FROM t ORDER BY id",
+                "1|20|x;2|30|NULL;3|40|NULL;4|30|30!;5|3|NULL",
+            )],
+        );
+    });
+}

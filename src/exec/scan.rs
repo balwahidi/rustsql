@@ -966,7 +966,7 @@ fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
 }
 
 /// Whether `test` holds for `expr` or anything in it, not counting subqueries.
-fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
+pub(super) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
     let mut found = test(&expr.kind);
     if !found {
         for_each_operand(expr, &mut |e| found = found || expr_any(e, test));

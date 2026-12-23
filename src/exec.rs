@@ -4845,6 +4845,78 @@ pub fn eval_single_table_where_with_cache_and_alias(
     .is_true())
 }
 
+/// Whether `expr` names a column, outside subqueries.
+pub fn expr_reads_columns(expr: &Expr<'_>) -> bool {
+    scan::expr_any(expr, &|kind| matches!(kind, ExprKind::Column { .. }))
+}
+
+/// Evaluates a `SET` value that holds a subquery, which may read the row being updated.
+#[allow(clippy::too_many_arguments)] // Mirrors `eval_single_table_where_with_cache_and_alias`.
+pub fn eval_dml_set_subquery(
+    store: &mut QueryStore<'_>,
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    cache: &mut DmlSubqueryCache,
+) -> Result<Value, SqlError> {
+    ctx.check_cancelled()?;
+    if !cache.initialized {
+        let db_name = ctx
+            .dml_target_db
+            .or(ctx.config.database.as_deref())
+            .map(str::to_owned);
+        let scope = QueryScope::single_table_in_db_with_alias(
+            db_name,
+            schema.clone(),
+            alias,
+            TableLayoutMode::Clustered,
+            false,
+        );
+        validate_expr_full(
+            expr,
+            Some(&scope),
+            None,
+            Some(&*store),
+            None,
+            None,
+            ctx,
+            params,
+            "field list",
+            false,
+            false,
+            None,
+            0,
+        )?;
+        collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
+        cache.scope = Some(scope);
+        cache.initialized = true;
+    }
+    let scope = cache.scope.as_ref().expect("initialized above");
+    let mut subq = SubqueryExecCtx {
+        store,
+        outer: None,
+        ctes: None,
+        depth: 0,
+        cache: &mut cache.entries,
+        uncorrelated: &cache.uncorrelated,
+    };
+    let value = eval_expr_with_upsert(
+        expr,
+        Some(scope),
+        EvalSource::Row(row),
+        None,
+        ctx,
+        params,
+        "field list",
+        None,
+        Some(&mut subq),
+    )?;
+    value.to_sql_value(expr.span)
+}
+
 /// Evaluates a table-less expression (e.g. `SET @v = expr`, `KILL expr`) with optional store
 /// support for scalar subqueries.
 pub fn eval_scalar_expr_with_store(
