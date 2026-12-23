@@ -6523,6 +6523,15 @@ impl Session {
         let rows = match &self.replica_controller {
             Some(ctrl) => {
                 let s = ctrl.status();
+                // Like Seconds_Behind_Source: unknown, not zero, once the link has failed.
+                let lag = |value: u64| {
+                    if !s.connected && s.last_error.is_some() {
+                        Value::Null
+                    } else {
+                        Value::BigInt(value as i64)
+                    }
+                };
+                let (lag_lsn, lag_ms) = (lag(s.lag_lsn), lag(s.lag_us / 1_000));
                 vec![vec![
                     Value::Text(s.role.as_str().to_owned()),
                     Value::Text(if s.running { "ON" } else { "OFF" }.to_owned()),
@@ -6532,8 +6541,8 @@ impl Session {
                     Value::BigInt(s.wal_generation as i64),
                     Value::BigInt(s.received_lsn as i64),
                     Value::BigInt(s.applied_lsn as i64),
-                    Value::BigInt(s.lag_lsn as i64),
-                    Value::BigInt((s.lag_us / 1_000) as i64),
+                    lag_lsn,
+                    lag_ms,
                     Value::BigInt(s.reconnects as i64),
                     Value::Text(if s.tls { "YES" } else { "NO" }.to_owned()),
                     s.last_error.map_or(Value::Null, Value::Text),

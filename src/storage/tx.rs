@@ -881,6 +881,8 @@ impl Drop for BackupWalTapGuard {
 /// Metadata passed to `WalCoordinator::advance_replicated_state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicatedCommitState {
+    /// Transactions published together.
+    pub commits: u64,
     pub commit_lsn: u64,
     pub next_tx_id_floor: u64,
     pub wal_len: u64,
@@ -2037,7 +2039,7 @@ impl WalCoordinator {
             if update.wal_len > WAL_HEADER_SIZE as u64 {
                 st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
             }
-            st.metrics.commits += 1;
+            st.metrics.commits += update.commits;
             st.metrics.sync_calls += 1;
             st.metrics.wal_bytes_written = st
                 .metrics

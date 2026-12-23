@@ -1345,7 +1345,19 @@ fn main() -> ExitCode {
             // Acquire the exclusive FilePageStore directory lock (`rustsql.lock`) and hold it
             // across the entire read + atomic rewrite of `rustsql.auth` so a live server cannot
             // race with or overwrite the upgraded auth file.
-            let catalog = match Catalog::open(&data_dir) {
+            // A replica keeps its auth file too; it opens as a standby, without writing data.
+            let standby_mode = rustsql::storage::standby::is_standby_dir(&data_dir);
+            let catalog = match standby_mode
+                .map_err(rustsql::SqlError::from)
+                .and_then(|standby_mode| {
+                    Catalog::open_with_config(
+                        &data_dir,
+                        rustsql::storage::PersistentStoreConfig {
+                            standby_mode,
+                            ..Default::default()
+                        },
+                    )
+                }) {
                 Ok(cat) => cat,
                 Err(err) if err.message.contains("already locked") => {
                     eprintln!(

@@ -4089,6 +4089,11 @@ pub fn backup_data_dir_with_wal_archive(
     let mut checkpointed = None;
     let mut _source_lock = None;
     if archived {
+        if crate::storage::standby::is_standby_dir(src)? {
+            return Err(SqlError::storage(
+                "a replica cannot archive WAL: back it up without --wal-archive-dir",
+            ));
+        }
         let cfg = PersistentStoreConfig {
             wal_archive_dir: wal_archive_dir.map(Path::to_path_buf),
             ..PersistentStoreConfig::default()
@@ -5515,6 +5520,19 @@ pub fn seed_replica_from_backup(
     } else {
         write_fresh_wal_header(work, wal_gen)?;
     }
+    // A replica directory from the start: it must not open writable except through promotion.
+    crate::storage::standby::write_standby_marker(
+        work,
+        &crate::storage::standby::StandbyMarker {
+            timeline_id: db_sb.timeline_id,
+            wal_generation: wal_gen,
+            history: manifest
+                .backup_ts_us
+                .map_or(crate::storage::standby::HistoryPoint::Unknown, |ts_us| {
+                    crate::storage::standby::HistoryPoint::Before { ts_us }
+                }),
+        },
+    )?;
 
     staging.publish()?;
 

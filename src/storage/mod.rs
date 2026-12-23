@@ -4,6 +4,7 @@ pub mod lock_mgr;
 pub mod mvcc;
 pub mod pager;
 pub mod replwal;
+pub mod standby;
 pub mod tx;
 pub mod wal;
 
@@ -693,6 +694,16 @@ impl PersistentStore {
         // Acquire the exclusive directory lock (`rustsql.lock`) BEFORE reading or updating
         // `rustsql.archive.json` so concurrent opens cannot race on archive binding state.
         let mut page_store = FilePageStore::open(dir)?;
+        // Before recovery, which writes: a replica directory takes no writes of its own.
+        if !config.standby_mode && standby::is_standby_dir(dir)? {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "'{0}' is a replica (standby) data directory and local writes would diverge it from its primary; start it with `rustsql serve --data-dir {0} --replica-of <HOST:PORT>`, or make it writable with `rustsql replica-promote --data-dir {0}`",
+                    dir.display()
+                ),
+            )));
+        }
         let persisted = load_persisted_wal_archive_config(dir)?;
         if config.standby_mode && (config.wal_archive_dir.is_some() || persisted.is_some()) {
             return Err(StorageError::Io(std::io::Error::new(
