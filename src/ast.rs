@@ -1,3 +1,5 @@
+mod walk;
+
 use std::borrow::Cow;
 
 use crate::catalog::OnDeleteAction;
@@ -642,6 +644,10 @@ pub struct SelectStmt<'a> {
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
     pub lock: Option<SelectLockClause>,
+    /// `GROUP BY ... WITH ROLLUP`.
+    pub rollup: bool,
+    /// The user variables of `INTO @a, @b`.
+    pub into: Vec<Cow<'a, str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -943,6 +949,9 @@ pub struct WindowFrame<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSpec<'a> {
+    /// The named window this one builds on, and whether it was written `OVER name`. Resolved by
+    /// the parser, so always `None` in a parsed statement.
+    pub base: Option<Box<(Ident<'a>, bool)>>,
     pub partition_by: Vec<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub frame: Option<WindowFrame<'a>>,
@@ -1348,6 +1357,8 @@ impl SelectStmt<'_> {
             joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
             where_clause: self.where_clause.map(Expr::into_owned),
             group_by: self.group_by.into_iter().map(Expr::into_owned).collect(),
+            rollup: self.rollup,
+            into: self.into.into_iter().map(cow_into_owned).collect(),
             having: self.having.map(Expr::into_owned),
             order_by: self
                 .order_by
@@ -1734,6 +1745,7 @@ impl<'a> WindowFrame<'a> {
 impl WindowSpec<'_> {
     pub fn into_owned(self) -> WindowSpec<'static> {
         WindowSpec {
+            base: self.base.map(|b| Box::new((b.0.into_owned(), b.1))),
             partition_by: self
                 .partition_by
                 .into_iter()

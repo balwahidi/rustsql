@@ -24,6 +24,7 @@ use crate::session::SessionConfig;
 use crate::types::ColumnType;
 
 mod operators;
+mod queries;
 
 /// Tallest syntax tree (and deepest parser recursion) a statement may have. Binding, evaluation,
 /// `Clone` and `Drop` all recurse along the tree, so `server::CONNECTION_THREAD_STACK_BYTES` is
@@ -201,6 +202,12 @@ struct Parser<'a> {
     concat_chains: Vec<(usize, usize)>,
     /// The end of the last string written in pieces, and its first piece.
     joined_literal: Option<(usize, Cow<'a, str>)>,
+    /// The next `SELECT` is the statement itself, which may say `INTO`.
+    into_allowed: bool,
+    /// The `WINDOW` clause of the `SELECT` parsed last, for its `ORDER BY`.
+    windows: Vec<(Ident<'a>, WindowSpec<'a>)>,
+    /// An `OVER` in what is being parsed names a window.
+    window_names_used: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -222,6 +229,9 @@ impl<'a> Parser<'a> {
         let mut lexer = Lexer::new(sql, config.no_backslash_escapes).with_ansi_quotes(ansi_quotes);
         let current = lexer.next_token()?;
         Ok(Self {
+            into_allowed: false,
+            windows: Vec::new(),
+            window_names_used: false,
             lexer,
             current,
             peeked: None,
@@ -417,7 +427,10 @@ impl<'a> Parser<'a> {
             return self.parse_ident().map(Some);
         }
         match &self.current.kind {
-            TokenKind::Word(w) if !is_reserved_keyword(w) => self.parse_ident().map(Some),
+            // `WINDOW` begins the clause, as in MySQL where the word is reserved.
+            TokenKind::Word(w) if !is_reserved_keyword(w) && !w.eq_ignore_ascii_case("WINDOW") => {
+                self.parse_ident().map(Some)
+            }
             TokenKind::QuotedIdent(_) => self.parse_ident().map(Some),
             _ => Ok(None),
         }
@@ -425,14 +438,7 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Result<Statement<'a>, SqlError> {
         match self.current.kind {
-            TokenKind::Word(w)
-                if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH") =>
-            {
-                match self.parse_query_body()? {
-                    QueryBody::Select(s) => Ok(Statement::Select(s)),
-                    QueryBody::Union(u) => Ok(Statement::Union(u)),
-                }
-            }
+            TokenKind::Word(w) if self.word_starts_query(w) => self.parse_query_statement(),
             TokenKind::LParen => match self.parse_query_body()? {
                 QueryBody::Select(s) => Ok(Statement::Select(s)),
                 QueryBody::Union(u) => Ok(Statement::Union(u)),
@@ -572,8 +578,7 @@ impl<'a> Parser<'a> {
         };
         if analyze
             || explicit_format.is_some()
-            || self.is_kw("SELECT")
-            || self.is_kw("WITH")
+            || self.at_query_start()
             || matches!(self.current.kind, TokenKind::LParen)
         {
             let q = self.parse_query_body()?;
@@ -1703,6 +1708,13 @@ impl<'a> Parser<'a> {
             let inner_body = inner_res?;
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             Ok((inner_body, true))
+        } else if self.is_kw("TABLE") {
+            Ok((
+                QueryBody::Select(Box::new(self.parse_table_statement()?)),
+                false,
+            ))
+        } else if self.is_kw("VALUES") {
+            Ok((self.parse_values_rows()?, false))
         } else {
             Ok((
                 QueryBody::Select(Box::new(self.parse_select_core(false)?)),
@@ -1745,7 +1757,9 @@ impl<'a> Parser<'a> {
         let (first_body, first_parenthesized) = self.parse_query_term()?;
 
         if !self.is_set_op_kw() {
-            let tail_order = self.parse_order_by_clause()?;
+            let windows = std::mem::take(&mut self.windows);
+            let mut tail_order = self.parse_order_by_clause()?;
+            self.resolve_order_windows(&mut tail_order, &windows)?;
             let tail_limit = self.parse_limit_clause()?;
             let mut first_body = first_body;
             if let QueryBody::Select(first) = &mut first_body {
@@ -1816,6 +1830,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_core(&mut self, parse_tail: bool) -> Result<SelectStmt<'a>, SqlError> {
+        let into_allowed = std::mem::take(&mut self.into_allowed);
         self.expect_kw("SELECT")?;
         let mut distinct = false;
         let mut saw_quantifier = false;
@@ -1968,6 +1983,11 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let mut into = Vec::new();
+        if into_allowed && self.is_kw("INTO") {
+            into = self.parse_into_variables()?;
+        }
+
         // `FROM DUAL` reads no table.
         let (from, joins) = if self.consume_kw("FROM")? {
             if self.is_kw("DUAL") {
@@ -2000,17 +2020,31 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // `WITH` may also begin a view's `WITH CHECK OPTION`.
+        let rollup = !group_by.is_empty()
+            && self.is_kw("WITH")
+            && matches!(self.peek()?.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("ROLLUP"));
+        if rollup {
+            self.advance()?;
+            self.advance()?;
+        }
+
         let having = if from.is_some() && self.consume_kw("HAVING")? {
             Some(self.parse_expr()?)
         } else {
             None
         };
 
-        let order_by = if parse_tail {
+        let windows = self.parse_window_clause()?;
+        self.resolve_projection_windows(&mut projection, &windows)?;
+
+        let mut order_by = if parse_tail {
             self.parse_order_by_clause()?
         } else {
             Vec::new()
         };
+        self.resolve_order_windows(&mut order_by, &windows)?;
+        self.windows = windows;
         let limit = if parse_tail {
             self.parse_limit_clause()?
         } else {
@@ -2034,6 +2068,8 @@ impl<'a> Parser<'a> {
             order_by,
             limit,
             lock,
+            rollup,
+            into,
         })
     }
 
@@ -2157,7 +2193,7 @@ impl<'a> Parser<'a> {
                     steps += 1;
                 }
                 TokenKind::Word(w) => {
-                    return w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH");
+                    return self.word_starts_query(w);
                 }
                 _ => return false,
             }
@@ -2247,7 +2283,7 @@ impl<'a> Parser<'a> {
                         && (w.eq_ignore_ascii_case("ALL") || w.eq_ignore_ascii_case("DISTINCT"))
                     {
                         expect_branch_modifier = false;
-                    } else if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH") {
+                    } else if self.word_starts_query(w) {
                         expect_branch_modifier = false;
                         saw_query_kw = true;
                         query_depth = depth;
@@ -2401,8 +2437,11 @@ impl<'a> Parser<'a> {
             if alias.is_none() {
                 return Err(SqlError::derived_table_must_have_alias(Some(open.span)));
             }
+            let mut query = query;
+            let close_of_columns = self.parse_derived_columns(&mut query)?;
             let start_span = lateral_span.unwrap_or(open.span);
             let end = alias.as_ref().map_or(close.span.end, |a| a.span.end);
+            let end = close_of_columns.unwrap_or(end);
             return Ok(TableRef {
                 source: TableSource::Derived(Box::new(query)),
                 alias,
@@ -3521,9 +3560,7 @@ impl<'a> Parser<'a> {
         let is_paren_query = if matches!(self.current.kind, TokenKind::LParen) {
             match self.peek()?.kind {
                 TokenKind::LParen => true,
-                TokenKind::Word(w) => {
-                    w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
-                }
+                TokenKind::Word(w) => self.word_starts_query(w),
                 _ => false,
             }
         } else {
@@ -3547,6 +3584,10 @@ impl<'a> Parser<'a> {
         let (source, row_alias) = if self.consume_kw("VALUES")? {
             let mut rows = Vec::with_capacity(1);
             loop {
+                // `VALUES ROW(...)` means the same as `VALUES (...)`.
+                if self.is_kw("ROW") {
+                    self.advance()?;
+                }
                 self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
                 let mut values = Vec::with_capacity(columns.len().max(2));
                 // `VALUES ()` is a row of defaults.
@@ -3584,10 +3625,7 @@ impl<'a> Parser<'a> {
                 None
             };
             (InsertSource::Values(rows), row_alias)
-        } else if self.is_kw("SELECT")
-            || self.is_kw("WITH")
-            || matches!(self.current.kind, TokenKind::LParen)
-        {
+        } else if self.at_query_start() || matches!(self.current.kind, TokenKind::LParen) {
             let query = self.parse_query_body()?;
             (InsertSource::Query(Box::new(query)), None)
         } else {
@@ -5152,7 +5190,7 @@ impl<'a> Parser<'a> {
                     return Err(err);
                 }
             };
-            if self.is_kw("SELECT") || self.is_kw("WITH") {
+            if self.at_query_start() {
                 match self.parse_primary_scalar_subquery(open.span) {
                     Ok(subq) => {
                         inner_opt = Some(subq);
@@ -5663,8 +5701,7 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_kw("IN")?;
             let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-            if self.is_kw("SELECT")
-                || self.is_kw("WITH")
+            if self.at_query_start()
                 || (matches!(self.current.kind, TokenKind::LParen)
                     && self.lparen_starts_in_subquery())
             {
@@ -6411,7 +6448,7 @@ impl<'a> Parser<'a> {
                 self.leave_nesting();
                 let args = args_res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                if self.is_kw("OVER") && matches!(self.peek()?.kind, TokenKind::LParen) {
+                if self.at_over_clause()? {
                     return Err(SqlError::unsupported(
                         format!(
                             "This version of RustSQL doesn't yet support '{fname}(...) OVER (...)'"
@@ -6495,7 +6532,7 @@ impl<'a> Parser<'a> {
                 self.leave_nesting();
                 let (func, distinct, args) = res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                if self.is_kw("OVER") && matches!(self.peek()?.kind, TokenKind::LParen) {
+                if self.at_over_clause()? {
                     if distinct {
                         return Err(SqlError::unsupported(
                             format!(
@@ -6861,9 +6898,18 @@ impl<'a> Parser<'a> {
                 Some(fn_span),
             ));
         }
+        if !matches!(self.current.kind, TokenKind::LParen) {
+            return self.parse_over_name();
+        }
+        self.parse_window_definition()
+    }
+
+    /// `( [name] [PARTITION BY ...] [ORDER BY ...] [frame] )`.
+    fn parse_window_definition(&mut self) -> Result<(WindowSpec<'a>, Span), SqlError> {
         let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
         self.enter_nesting(open.span)?;
         let spec_res: Result<WindowSpec<'a>, SqlError> = (|| {
+            let base = self.parse_window_base()?;
             let mut partition_by = Vec::new();
             if self.consume_kw("PARTITION")? {
                 self.expect_kw("BY")?;
@@ -6939,6 +6985,7 @@ impl<'a> Parser<'a> {
                 None
             };
             Ok(WindowSpec {
+                base,
                 partition_by,
                 order_by,
                 frame,

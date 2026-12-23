@@ -102,6 +102,59 @@ impl Session {
     }
 }
 
+impl Session {
+    /// `SELECT ... INTO @a, @b`: stores the only row of the query.
+    pub(super) fn exec_select_into(
+        &mut self,
+        select: &SelectStmt<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        let QueryOutput::Rows { columns, mut rows } =
+            self.exec_query_stmt(QueryRef::Select(select), params)?
+        else {
+            unreachable!("a SELECT returns rows");
+        };
+        if columns.len() != select.into.len() {
+            return Err(SqlError::subquery_column_count(None));
+        }
+        let more = rows.len() > 1;
+        rows.truncate(1);
+        let stored = rows.len() as u64;
+        match rows.pop() {
+            Some(row) => {
+                let mut vars = self.user_vars.borrow_mut();
+                for (name, value) in select.into.iter().zip(row) {
+                    let value = match value {
+                        Value::Decimal(d) => Value::Decimal(d.unhidden()),
+                        other => other,
+                    };
+                    vars.insert(name.to_ascii_lowercase(), value);
+                }
+            }
+            None => self.last_warnings.push(WarningEntry {
+                level: "Warning",
+                code: 1329,
+                message: "No data - zero rows fetched, selected, or processed".into(),
+            }),
+        }
+        // As in MySQL, the first row is stored before the second one is found.
+        if more {
+            return Err(SqlError::new(
+                ErrorCategory::TypeError,
+                1172,
+                "42000",
+                "Result consisted of more than one row",
+                None,
+            ));
+        }
+        Ok(QueryOutput::Exec {
+            matched_rows: stored,
+            changed_rows: stored,
+            affected_rows: stored,
+        })
+    }
+}
+
 /// The values of one `VALUES` row that names columns, as `INSERT ... SET a = 1, b = a + 1` does.
 /// A column reads as what was already assigned to it, or else as its default.
 pub(super) fn eval_row_reading_columns(

@@ -613,6 +613,8 @@ impl CorrelatedQuery {
             joins: stmt.joins.clone(),
             where_clause: combine_and_exprs(&inner_terms),
             group_by: Vec::new(),
+            rollup: false,
+            into: Vec::new(),
             having: None,
             order_by: Vec::new(),
             limit: None,

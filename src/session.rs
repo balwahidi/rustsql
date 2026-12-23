@@ -43,15 +43,15 @@ use crate::exec::{
     eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
     execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns,
-    materialize_ctes_for_select, plan_dml_row_ranges, project_locked_rows, retain_matching_rows,
-    rewrite_check_constraint_column, rewrite_check_constraint_table,
-    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
-    try_extract_dml_point_pk, validate_check_constraint_expr, validate_multi_table_expr_with_store,
-    validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
-    validate_single_table_expr, validate_single_table_expr_with_alias,
-    validate_single_table_where_collecting_outer_spans, validate_single_table_where_with_store,
-    validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr,
-    validate_upsert_expr,
+    materialize_ctes_for_select, plan_dml_row_ranges, project_locked_rows,
+    resolve_listed_order_positions, retain_matching_rows, rewrite_check_constraint_column,
+    rewrite_check_constraint_table, sort_keyed_join_rows_for_select, sql_like_match,
+    try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
+    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
+    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
+    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
+    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
+    validate_stored_check_constraint_expr, validate_upsert_expr,
 };
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -2545,6 +2545,7 @@ impl Session {
             && self.autocommit
             && self.active_tx.is_none()
             && !self.config.force_full_scan
+            && s.into.is_empty()
             && is_wire_text_select_candidate(s, self.config.database.as_deref())
             && let CatalogBackend::Shared(sc_ref) = &self.catalog
         {
@@ -2839,7 +2840,7 @@ impl Session {
         let height = statement_height();
         let is_cacheable_select = !staged_ddl
             && params_cacheable
-            && matches!(stmt, Statement::Select(_))
+            && matches!(&stmt, Statement::Select(s) if s.into.is_empty())
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
         // Fingerprinting reads the catalog. Non-SELECT commands such as
         // prepared KILL must never queue behind the statement being cancelled.
@@ -4389,6 +4390,10 @@ impl Session {
         let dummy_params = vec![Value::Null; num_params];
         match stmt {
             Statement::AnalyzeTable { .. } => Ok(analyze_columns()),
+            // With `INTO` the client gets no result set.
+            Statement::Select(s) if !s.into.is_empty() => self
+                .validate_query_prepare(QueryRef::Select(s), num_params)
+                .map(|_| Vec::new()),
             Statement::Select(s) => self.validate_query_prepare(QueryRef::Select(s), num_params),
             Statement::Union(u) => self.validate_query_prepare(QueryRef::Union(u), num_params),
             Statement::Explain { options, body } => {
@@ -5400,6 +5405,7 @@ impl Session {
         }
 
         let result = match stmt {
+            Statement::Select(s) if !s.into.is_empty() => self.exec_select_into(s, params),
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
             Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
             Statement::Explain { options, body } => {
@@ -11875,6 +11881,8 @@ impl Session {
         lock_clause: SelectLockClause,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let named = resolve_listed_order_positions(stmt);
+        let stmt = named.as_ref().unwrap_or(stmt);
         let CatalogBackend::Shared(sc_ref) = &self.catalog else {
             unreachable!("exec_locking_select_shared requires SharedCatalog");
         };
@@ -14607,6 +14615,8 @@ fn empty_select_body() -> QueryBody<'static> {
         joins: Vec::new(),
         where_clause: None,
         group_by: Vec::new(),
+        rollup: false,
+        into: Vec::new(),
         having: None,
         order_by: Vec::new(),
         limit: None,

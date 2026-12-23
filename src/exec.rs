@@ -1,5 +1,8 @@
 mod correlated;
 mod operators;
+mod order_position;
+mod rollup;
+pub use order_position::resolve_listed_order_positions;
 mod row_subquery;
 mod scan;
 
@@ -5673,6 +5676,8 @@ pub fn sort_keyed_join_rows_for_select(
     if stmt.order_by.is_empty() || jrows.len() <= 1 {
         return Ok(());
     }
+    let named = order_position::resolve(store, stmt, ctx, params, None, active_ctes, 0)?;
+    let stmt = named.as_ref().unwrap_or(stmt);
     let expanded = expand_select_projection(
         stmt,
         Some(scope),
@@ -8507,6 +8512,16 @@ fn validate_expr_full(
             Ok(())
         }
         ExprKind::FuncCall { name, args } => {
+            // `WITH ROLLUP` rewrites the calls it allows before they get here.
+            if name.eq_ignore_ascii_case("GROUPING") {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1111,
+                    "HY000",
+                    "Invalid use of group function",
+                    Some(expr.span),
+                ));
+            }
             if name.eq_ignore_ascii_case("VALUES") {
                 let Some((schema, _)) = upsert_ctx else {
                     return Err(SqlError::syntax(
@@ -23120,6 +23135,10 @@ fn build_plan<'a>(
         }
     }
 
+    for ob in &stmt.order_by {
+        check_order_position(&ob.expr, expanded.len())?;
+    }
+
     let has_agg_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
         ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
@@ -23255,6 +23274,15 @@ fn infer_select_columns(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if stmt.rollup {
+        let detail = rollup::detail_level(stmt)?;
+        let mut columns = infer_select_columns(store, &detail, ctx, params, outer, ctes, depth)?;
+        rollup::mark_nullable(
+            stmt,
+            &mut columns.iter_mut().map(|c| &mut c.meta).collect::<Vec<_>>(),
+        );
+        return Ok(columns);
     }
     let owned_ctes = if stmt.ctes.is_empty() {
         None
@@ -23703,6 +23731,16 @@ fn validate_union_order_by(
     Ok(())
 }
 
+/// `ORDER BY <n>` must name an output column.
+fn check_order_position(expr: &Expr<'_>, columns: usize) -> Result<(), SqlError> {
+    match expr.kind {
+        ExprKind::IntLit(n) if n < 1 || usize::try_from(n).map_or(true, |n| n > columns) => Err(
+            SqlError::unknown_column(&n.to_string(), "order clause", Some(expr.span)),
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn reject_locking_read_on_views(
     store: &QueryStore<'_>,
     stmt: &SelectStmt<'_>,
@@ -23743,6 +23781,15 @@ fn validate_select_inner(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if stmt.rollup {
+        let detail = rollup::detail_level(stmt)?;
+        let mut columns = validate_select_inner(store, &detail, ctx, params, outer, ctes, depth)?;
+        rollup::mark_nullable(
+            stmt,
+            &mut columns.iter_mut().map(|c| &mut c.meta).collect::<Vec<_>>(),
+        );
+        return Ok(columns);
     }
     stmt.limit
         .map(|l| l.check_bound(params.len()))
@@ -25498,6 +25545,23 @@ fn execute_select_inner(
     ctx.check_cancelled()?;
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if stmt.rollup {
+        return rollup::execute(store, stmt, ctx, params, outer_ctx, ctes, depth);
+    }
+    if let Some(named) = order_position::resolve(store, stmt, ctx, params, outer_ctx, ctes, depth)?
+    {
+        return execute_select_inner(
+            store,
+            &named,
+            ctx,
+            params,
+            outer_ctx,
+            ctes,
+            depth,
+            exists_early_stop,
+            telemetry,
+        );
     }
 
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;

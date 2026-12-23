@@ -632,3 +632,234 @@ fn subqueries_in_values_and_set() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------------------
+
+fn sales(s: &mut Session) {
+    exec_all(
+        s,
+        &[
+            "CREATE TABLE t (a VARCHAR(5), b INT, c INT)",
+            "INSERT INTO t VALUES ('x',1,10),('x',2,20),('y',1,30),(NULL,3,40),('y',NULL,50)",
+        ],
+    );
+}
+
+#[test]
+fn group_by_with_rollup() {
+    everywhere("rollup", |s| {
+        sales(s);
+        check(
+            s,
+            &[
+                (
+                    "SELECT a, SUM(c) FROM t GROUP BY a WITH ROLLUP",
+                    "NULL|40;x|30;y|80;NULL|150",
+                ),
+                (
+                    "SELECT a, b, SUM(c), COUNT(*) FROM t GROUP BY a, b WITH ROLLUP",
+                    "NULL|3|40|1;NULL|NULL|40|1;x|1|10|1;x|2|20|1;x|NULL|30|2;\
+                     y|NULL|50|1;y|1|30|1;y|NULL|80|2;NULL|NULL|150|5",
+                ),
+                (
+                    "SELECT a, b, GROUPING(a), GROUPING(b), GROUPING(a, b) FROM t \
+                     GROUP BY a, b WITH ROLLUP",
+                    "NULL|3|0|0|0;NULL|NULL|0|1|1;x|1|0|0|0;x|2|0|0|0;x|NULL|0|1|1;\
+                     y|NULL|0|0|0;y|1|0|0|0;y|NULL|0|1|1;NULL|NULL|1|1|3",
+                ),
+                (
+                    "SELECT a, SUM(c) s FROM t GROUP BY a WITH ROLLUP HAVING GROUPING(a) = 1",
+                    "NULL|150",
+                ),
+                (
+                    "SELECT a, SUM(c) s FROM t GROUP BY a WITH ROLLUP HAVING s > 50",
+                    "y|80;NULL|150",
+                ),
+                (
+                    "SELECT IFNULL(a, 'T'), SUM(c) FROM t GROUP BY a WITH ROLLUP",
+                    "T|40;x|30;y|80;T|150",
+                ),
+                (
+                    "SELECT IF(GROUPING(a), 'total', a) k, SUM(c) FROM t GROUP BY a WITH ROLLUP",
+                    "NULL|40;x|30;y|80;total|150",
+                ),
+                (
+                    "SELECT a, SUM(c) FROM t GROUP BY a WITH ROLLUP ORDER BY SUM(c) DESC",
+                    "NULL|150;y|80;NULL|40;x|30",
+                ),
+                (
+                    "SELECT a, SUM(c) FROM t GROUP BY a WITH ROLLUP ORDER BY a DESC",
+                    "y|80;x|30;NULL|40;NULL|150",
+                ),
+                (
+                    "SELECT a, SUM(c) FROM t GROUP BY a WITH ROLLUP LIMIT 2",
+                    "NULL|40;x|30",
+                ),
+                (
+                    "SELECT a, SUM(c) FROM t WHERE c > 1000 GROUP BY a WITH ROLLUP",
+                    "",
+                ),
+                (
+                    "SELECT b + 1 AS k, SUM(c) FROM t GROUP BY b + 1 WITH ROLLUP",
+                    "NULL|50;2|40;3|20;4|40;NULL|150",
+                ),
+                (
+                    "SELECT a, SUM(c) FROM t GROUP BY 1 WITH ROLLUP",
+                    "NULL|40;x|30;y|80;NULL|150",
+                ),
+                (
+                    "SELECT * FROM (SELECT a, SUM(c) s FROM t GROUP BY a WITH ROLLUP) d \
+                     WHERE d.a IS NULL",
+                    "NULL|40;NULL|150",
+                ),
+            ],
+        );
+        assert_eq!(errno(s, "SELECT GROUPING(a) FROM t GROUP BY a"), 1111);
+        assert_eq!(
+            errno(s, "SELECT GROUPING(c) FROM t GROUP BY a WITH ROLLUP"),
+            3602
+        );
+    });
+}
+
+#[test]
+fn named_windows() {
+    let mut s = Session::new();
+    sales(&mut s);
+    check(
+        &mut s,
+        &[
+            (
+                "SELECT a, b, SUM(c) OVER w, ROW_NUMBER() OVER w FROM t \
+                 WINDOW w AS (PARTITION BY a ORDER BY b)",
+                "NULL|3|40|1;x|1|10|1;x|2|30|2;y|NULL|50|1;y|1|80|2",
+            ),
+            (
+                "SELECT a, SUM(c) OVER w1, COUNT(*) OVER w2 FROM t \
+                 WINDOW w1 AS (ORDER BY b), w2 AS (w1 ROWS BETWEEN UNBOUNDED PRECEDING AND \
+                 CURRENT ROW) ORDER BY b, a",
+                "y|50|1;x|90|2;y|90|3;x|110|4;NULL|150|5",
+            ),
+            (
+                "SELECT a, RANK() OVER w FROM t WINDOW w AS (w2 ORDER BY b), \
+                 w2 AS (PARTITION BY a) ORDER BY a, b",
+                "NULL|1;x|1;x|2;y|1;y|2",
+            ),
+            (
+                "SELECT SUM(c) OVER (w ROWS UNBOUNDED PRECEDING) FROM t WINDOW w AS (ORDER BY a) \
+                 ORDER BY 1",
+                "40;50;70;100;150",
+            ),
+        ],
+    );
+    for (sql, code) in [
+        (
+            "SELECT SUM(c) OVER (w PARTITION BY b) FROM t WINDOW w AS (PARTITION BY a)",
+            3581,
+        ),
+        (
+            "SELECT SUM(c) OVER (w ORDER BY b) FROM t WINDOW w AS (ORDER BY a)",
+            3583,
+        ),
+        (
+            "SELECT SUM(c) OVER (w) FROM t WINDOW w AS (ORDER BY a ROWS UNBOUNDED PRECEDING)",
+            3582,
+        ),
+        ("SELECT SUM(c) OVER nope FROM t", 3579),
+        ("SELECT 1 FROM t WINDOW w AS (w)", 3580),
+        ("SELECT 1 FROM t WINDOW w AS (w2), w2 AS (w)", 3580),
+        ("SELECT 1 FROM t WINDOW w AS (), w AS ()", 3591),
+    ] {
+        assert_eq!(errno(&mut s, sql), code, "{sql}");
+    }
+}
+
+#[test]
+fn table_and_values_statements() {
+    let mut s = Session::new();
+    sales(&mut s);
+    check(
+        &mut s,
+        &[
+            ("TABLE t", "x|1|10;x|2|20;y|1|30;NULL|3|40;y|NULL|50"),
+            ("TABLE t ORDER BY c DESC LIMIT 2", "y|NULL|50;NULL|3|40"),
+            ("TABLE t LIMIT 1, 2", "x|2|20;y|1|30"),
+            ("(TABLE t) ORDER BY b, c LIMIT 1", "y|NULL|50"),
+            ("VALUES ROW(1,'a'), ROW(2,'b')", "1|a;2|b"),
+            (
+                "SELECT * FROM (VALUES ROW(1,2), ROW(3,4)) AS v(x, y) WHERE x > 1",
+                "3|4",
+            ),
+            ("SELECT column_1 FROM (VALUES ROW(1,2), ROW(3,4)) v", "2;4"),
+            (
+                "WITH q AS (VALUES ROW(1), ROW(2)) SELECT SUM(column_0) FROM q",
+                "3",
+            ),
+            ("SELECT (VALUES ROW(5))", "5"),
+        ],
+    );
+    let (names, _) = output(&mut s, "VALUES ROW(1, 2)");
+    assert_eq!(names, ["column_0", "column_1"]);
+    exec_all(
+        &mut s,
+        &[
+            "CREATE TABLE one (x INT)",
+            "INSERT INTO one VALUES ROW(1), ROW(2)",
+            "INSERT INTO one TABLE one",
+        ],
+    );
+    check(
+        &mut s,
+        &[
+            ("SELECT x FROM one ORDER BY x", "1;1;2;2"),
+            (
+                "SELECT 1 IN (TABLE one), EXISTS (TABLE t), 3 IN (VALUES ROW(3))",
+                "1|1|1",
+            ),
+        ],
+    );
+    assert_eq!(errno(&mut s, "VALUES ROW(1), ROW(1, 2)"), 1136);
+    assert_eq!(errno(&mut s, "VALUES ROW()"), 3942);
+}
+
+#[test]
+fn select_into_variables() {
+    everywhere("into", |s| {
+        sales(s);
+        exec_ok(s, "SELECT a INTO @v1 FROM t ORDER BY c LIMIT 1");
+        exec_ok(s, "SELECT 5, 6 INTO @p, @q");
+        exec_ok(s, "SELECT SUM(c) FROM t INTO @s");
+        check(s, &[("SELECT @v1, @p, @q, @s", "x|5|6|150")]);
+        exec_ok(s, "TABLE t ORDER BY c DESC LIMIT 1 INTO @x, @y, @z");
+        exec_ok(s, "SELECT a INTO @v1 FROM t WHERE c = -1");
+        check(s, &[("SELECT @x, @y, @z, @v1", "y|NULL|50|x")]);
+        assert_eq!(errno(s, "SELECT c INTO @v1 FROM t"), 1172);
+        assert_eq!(errno(s, "SELECT a, b INTO @v1 FROM t LIMIT 1"), 1222);
+    });
+}
+
+#[test]
+fn order_by_position() {
+    everywhere("positions", |s| {
+        sales(s);
+        check(
+            s,
+            &[
+                ("SELECT c FROM t ORDER BY 1 DESC", "50;40;30;20;10"),
+                ("SELECT c FROM t ORDER BY 1 DESC LIMIT 2", "50;40"),
+                (
+                    "SELECT * FROM t ORDER BY 3 DESC LIMIT 2",
+                    "y|NULL|50;NULL|3|40",
+                ),
+                (
+                    "SELECT a, c FROM t ORDER BY 2 DESC FOR UPDATE",
+                    "y|50;NULL|40;y|30;x|20;x|10",
+                ),
+                ("SELECT c, c + 0 FROM t ORDER BY 2 DESC LIMIT 1", "50|50"),
+            ],
+        );
+        assert_eq!(errno(s, "SELECT c FROM t ORDER BY 2"), 1054);
+    });
+}
