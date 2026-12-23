@@ -22,6 +22,39 @@ const RIGHTMOST_SPLIT_TARGET_BYTES: usize = (USABLE_PAGE_BYTES * 90) / 100;
 /// Raw `(key_bytes, value_bytes)` entry returned by B+ tree scans.
 pub type KeyValuePair = (Vec<u8>, Vec<u8>);
 
+/// Key range of [`BTree::scan_ordered`]. `None` leaves that side open.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanBounds<'a> {
+    pub lower: Option<&'a [u8]>,
+    pub lower_inclusive: bool,
+    pub upper: Option<&'a [u8]>,
+    pub upper_inclusive: bool,
+}
+
+impl ScanBounds<'_> {
+    fn above_lower(&self, key: &[u8]) -> bool {
+        self.lower
+            .is_none_or(|b| key > b || (self.lower_inclusive && key == b))
+    }
+
+    fn below_upper(&self, key: &[u8]) -> bool {
+        self.upper
+            .is_none_or(|b| key < b || (self.upper_inclusive && key == b))
+    }
+}
+
+/// What [`BTree::scan_ordered`] does after the visitor has seen an entry.
+#[derive(Debug)]
+pub enum ScanStep {
+    /// Go on with the next entry in scan order.
+    Next,
+    /// End the scan.
+    Stop,
+    /// Jump to the first entry with a key `>=` the given one, or, in a reverse scan, to the last
+    /// entry with a key `<` it. Entries already passed are never visited again.
+    Seek(Vec<u8>),
+}
+
 /// Diagnostic and occupancy metrics collected for a B+ tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BTreeStats {
@@ -934,6 +967,38 @@ fn choose_internal_split_index(cells: &[Vec<u8>], page_id: u32) -> Result<usize,
 }
 
 /// Mutable 8 KiB slotted-page B+ tree namespace operating over `PageAccess` (`Pager` or `OverlayPager`).
+/// Parses the leaf cell in slot `idx`.
+fn leaf_cell_at(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    count: usize,
+    free_end: usize,
+    idx: usize,
+) -> Result<LeafCellRef<'_>, StorageError> {
+    let (off, len) = read_slot(page, page_id, count, free_end, idx)?;
+    parse_leaf_cell(&page[off..off + len], page_id)
+}
+
+/// Cell count, end of the free space and header of a page that must be a leaf.
+fn leaf_layout(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+) -> Result<(usize, usize, PageHeader), StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    if header.page_type != PageType::BTreeLeaf {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!(
+                "expected BTreeLeaf in sibling scan, got {:?}",
+                header.page_type
+            ),
+        });
+    }
+    let (cc, fe) = unpack_aux0(header.aux0);
+    let (count, free_end) = validate_slotted_layout(page_id, cc, fe)?;
+    Ok((count, free_end, header))
+}
+
 pub struct BTree;
 
 impl BTree {
@@ -2341,6 +2406,301 @@ impl BTree {
         Ok(total)
     }
 
+    /// The first leaf of the tree, or the last one when `rightmost`.
+    fn edge_leaf<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        rightmost: bool,
+    ) -> Result<u32, StorageError> {
+        let mut cur = root_page_id;
+        for _ in 0..MAX_TREE_DEPTH {
+            let page = pager.read_page(cur)?;
+            let header = PageHeader::decode(page, cur)?;
+            match header.page_type {
+                PageType::BTreeLeaf => return Ok(cur),
+                PageType::BTreeInternal => {
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
+                    let child = if rightmost && count > 0 {
+                        let (off, len) = read_slot(page, cur, count, free_end, count - 1)?;
+                        parse_internal_cell(&page[off..off + len], cur)?.right_child
+                    } else {
+                        header.aux1
+                    };
+                    if child == INVALID_PAGE_ID {
+                        return Err(StorageError::CorruptPage {
+                            page_id: cur,
+                            reason: "internal node has invalid leftmost_child 0".to_owned(),
+                        });
+                    }
+                    cur = child;
+                }
+                other => {
+                    return Err(StorageError::CorruptPage {
+                        page_id: cur,
+                        reason: format!("unexpected page type {other:?} during B+ tree traversal"),
+                    });
+                }
+            }
+        }
+        Err(StorageError::CorruptPage {
+            page_id: root_page_id,
+            reason: format!("B+ tree depth exceeded maximum {MAX_TREE_DEPTH} (possible cycle)"),
+        })
+    }
+
+    /// Scans `bounds` in ascending key order, or descending when `reverse`. The first `skip`
+    /// entries are passed over, then `visitor(key, value)` sees at most `limit` entries.
+    /// Returns how many entries were skipped.
+    ///
+    /// A leaf that lies completely inside `skip` is passed with its cell count; only the cell that
+    /// shows the whole leaf is within the bounds is parsed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_ordered<P, F>(
+        pager: &mut P,
+        root_page_id: u32,
+        bounds: ScanBounds<'_>,
+        reverse: bool,
+        mut skip: u64,
+        mut limit: Option<u64>,
+        mut visitor: F,
+    ) -> Result<u64, StorageError>
+    where
+        P: PageAccess + ?Sized,
+        F: FnMut(&[u8], &[u8]) -> Result<ScanStep, StorageError>,
+    {
+        /// Why the walk over one leaf ended.
+        enum LeafEnd {
+            /// Every slot of the window was visited.
+            Window {
+                bound_reached: bool,
+            },
+            Stop,
+            Overflow {
+                slot: usize,
+                key: Vec<u8>,
+                prefix: Vec<u8>,
+                total_len: u32,
+                head: u32,
+            },
+            Seek {
+                slot: usize,
+                target: Vec<u8>,
+            },
+        }
+
+        if limit == Some(0) {
+            return Ok(0);
+        }
+        if let (Some(lower), Some(upper)) = (bounds.lower, bounds.upper)
+            && (lower > upper
+                || (lower == upper && !(bounds.lower_inclusive && bounds.upper_inclusive)))
+        {
+            return Ok(0);
+        }
+
+        // A position is a leaf and a slot boundary: a forward scan reads the slots from the
+        // boundary up, a reverse scan the slots below it. `None` is the whole leaf.
+        let near = if reverse { bounds.upper } else { bounds.lower };
+        let (mut cur, mut cursor) = match near {
+            Some(key) => {
+                let leaf = Self::find_leaf(pager, root_page_id, key)?;
+                let page = pager.read_page(leaf)?;
+                let at = match search_leaf(page, leaf, key)? {
+                    Ok(i) if reverse => i + usize::from(bounds.upper_inclusive),
+                    Ok(i) => i + usize::from(!bounds.lower_inclusive),
+                    Err(i) => i,
+                };
+                (leaf, Some(at))
+            }
+            None => (Self::edge_leaf(pager, root_page_id, reverse)?, None),
+        };
+
+        let mut skipped = 0u64;
+        let max_leaves = pager.superblock().total_pages;
+        let mut sibling_hops = 0u32;
+
+        while cur != INVALID_PAGE_ID {
+            let (end, prev_leaf, next_leaf) = {
+                let page = pager.read_page(cur)?;
+                let (count, free_end, header) = leaf_layout(page, cur)?;
+                // The window `lo..hi`: slots still to visit that are within the bounds.
+                let (mut lo, mut hi) = if reverse {
+                    (0, cursor.map_or(count, |c| c.min(count)))
+                } else {
+                    (cursor.map_or(0, |c| c.min(count)), count)
+                };
+                let mut bound_reached = false;
+                if lo < hi {
+                    if reverse {
+                        if let Some(key) = bounds.lower
+                            && !bounds
+                                .above_lower(leaf_cell_at(page, cur, count, free_end, lo)?.key)
+                        {
+                            let at = match search_leaf(page, cur, key)? {
+                                Ok(i) => i + usize::from(!bounds.lower_inclusive),
+                                Err(i) => i,
+                            };
+                            lo = at.min(hi);
+                            bound_reached = true;
+                        }
+                    } else if let Some(key) = bounds.upper
+                        && !bounds
+                            .below_upper(leaf_cell_at(page, cur, count, free_end, hi - 1)?.key)
+                    {
+                        let at = match search_leaf(page, cur, key)? {
+                            Ok(i) => i + usize::from(bounds.upper_inclusive),
+                            Err(i) => i,
+                        };
+                        hi = at.max(lo);
+                        bound_reached = true;
+                    }
+                }
+
+                if skip > 0 {
+                    let here = skip.min((hi - lo) as u64);
+                    skip -= here;
+                    skipped += here;
+                    // `here` is at most the window, so it fits in `usize`.
+                    if reverse {
+                        hi -= here as usize;
+                    } else {
+                        lo += here as usize;
+                    }
+                }
+
+                let mut end = LeafEnd::Window { bound_reached };
+                for step in 0..hi - lo {
+                    let slot = if reverse { hi - 1 - step } else { lo + step };
+                    let cell = leaf_cell_at(page, cur, count, free_end, slot)?;
+                    if let Some((total_len, head)) = cell.overflow {
+                        end = LeafEnd::Overflow {
+                            slot,
+                            key: cell.key.to_vec(),
+                            prefix: cell.inline_val.to_vec(),
+                            total_len,
+                            head,
+                        };
+                        break;
+                    }
+                    let next = visitor(cell.key, cell.inline_val)?;
+                    if let Some(left) = limit.as_mut() {
+                        *left -= 1;
+                        if *left == 0 {
+                            end = LeafEnd::Stop;
+                            break;
+                        }
+                    }
+                    match next {
+                        ScanStep::Next => {}
+                        ScanStep::Stop => {
+                            end = LeafEnd::Stop;
+                            break;
+                        }
+                        ScanStep::Seek(target) => {
+                            end = LeafEnd::Seek { slot, target };
+                            break;
+                        }
+                    }
+                }
+                (end, header.aux1, header.aux2)
+            };
+
+            // An overflow entry is visited here, after the borrow of its page has ended.
+            let end = match end {
+                LeafEnd::Overflow {
+                    slot,
+                    key,
+                    prefix,
+                    total_len,
+                    head,
+                } => {
+                    let value = read_overflow_value(pager, &prefix, total_len, head)?;
+                    let next = visitor(&key, &value)?;
+                    if let Some(left) = limit.as_mut() {
+                        *left -= 1;
+                        if *left == 0 {
+                            break;
+                        }
+                    }
+                    match next {
+                        ScanStep::Next => {
+                            // The rest of the window of this leaf.
+                            cursor = Some(if reverse { slot } else { slot + 1 });
+                            continue;
+                        }
+                        ScanStep::Stop => LeafEnd::Stop,
+                        ScanStep::Seek(target) => LeafEnd::Seek { slot, target },
+                    }
+                }
+                other => other,
+            };
+
+            match end {
+                LeafEnd::Stop => break,
+                LeafEnd::Seek { slot, target } => {
+                    let page = pager.read_page(cur)?;
+                    let (count, free_end, _) = leaf_layout(page, cur)?;
+                    // Is the target inside this leaf?
+                    let here = if reverse {
+                        leaf_cell_at(page, cur, count, free_end, 0)?.key < target.as_slice()
+                    } else {
+                        leaf_cell_at(page, cur, count, free_end, count - 1)?.key
+                            >= target.as_slice()
+                    };
+                    let leaf = if here {
+                        cur
+                    } else {
+                        Self::find_leaf(pager, root_page_id, &target)?
+                    };
+                    let page = pager.read_page(leaf)?;
+                    let at = match search_leaf(page, leaf, &target)? {
+                        Ok(i) | Err(i) => i,
+                    };
+                    // Within one leaf the jump always moves at least one entry on.
+                    cursor = Some(match (leaf == cur, reverse) {
+                        (true, true) => at.min(slot),
+                        (true, false) => at.max(slot + 1),
+                        (false, _) => at,
+                    });
+                    cur = leaf;
+                }
+                LeafEnd::Window { bound_reached } => {
+                    if bound_reached {
+                        break;
+                    }
+                    sibling_hops += 1;
+                    if sibling_hops > max_leaves {
+                        return Err(StorageError::CorruptPage {
+                            page_id: cur,
+                            reason: "cycle detected in leaf sibling chain".to_owned(),
+                        });
+                    }
+                    let sibling = if reverse { prev_leaf } else { next_leaf };
+                    if reverse && sibling != INVALID_PAGE_ID {
+                        // A reverse scan depends on the back pointers: check that they agree.
+                        let page = pager.read_page(sibling)?;
+                        let (_, _, header) = leaf_layout(page, sibling)?;
+                        if header.aux2 != cur {
+                            return Err(StorageError::CorruptPage {
+                                page_id: sibling,
+                                reason: format!(
+                                    "leaf sibling pointer mismatch: next={} of the previous leaf of {cur}",
+                                    header.aux2
+                                ),
+                            });
+                        }
+                    }
+                    cur = sibling;
+                    cursor = None;
+                }
+                LeafEnd::Overflow { .. } => unreachable!("handled above"),
+            }
+        }
+
+        Ok(skipped)
+    }
+
     /// Reclaims every page belonging to the B+ tree (internal, leaf, and overflow pages) iteratively.
     pub fn drop_tree<P: PageAccess + ?Sized>(
         pager: &mut P,
@@ -3180,5 +3540,198 @@ mod tests {
         assert_eq!(total_freed, owned_before.len());
         let free = pager.verify_free_list().unwrap();
         assert_eq!(free.len(), expected_data_pages);
+    }
+}
+
+#[cfg(test)]
+mod scan_ordered_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
+    use crate::storage::pager::{MemPageStore, Pager};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    fn key_of(n: u64) -> Vec<u8> {
+        // Keys of different lengths, so that leaves hold different numbers of cells.
+        let mut key = format!("{n:08}").into_bytes();
+        key.resize(8 + (n % 7) as usize * 23, b'k');
+        key
+    }
+
+    fn value_of(n: u64) -> Vec<u8> {
+        // Every 31st value spills into overflow pages.
+        let len = if n % 31 == 0 { 9000 } else { 40 };
+        vec![(n % 251) as u8; len]
+    }
+
+    fn build(pager: &mut Pager, keys: &[u64]) -> (u32, BTreeMap<Vec<u8>, Vec<u8>>) {
+        let mut root = BTree::create(pager).unwrap();
+        let mut model = BTreeMap::new();
+        for &n in keys {
+            root = BTree::insert(pager, root, &key_of(n), &value_of(n), false)
+                .unwrap()
+                .0;
+            model.insert(key_of(n), value_of(n));
+        }
+        (root, model)
+    }
+
+    fn check(
+        pager: &mut Pager,
+        root: u32,
+        model: &BTreeMap<Vec<u8>, Vec<u8>>,
+        bounds: ScanBounds<'_>,
+        reverse: bool,
+        skip: u64,
+        limit: Option<u64>,
+    ) {
+        let mut all: Vec<KeyValuePair> = model
+            .iter()
+            .filter(|(k, _)| bounds.above_lower(k) && bounds.below_upper(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if reverse {
+            all.reverse();
+        }
+        let in_range = all.len() as u64;
+        let expected: Vec<KeyValuePair> = all
+            .into_iter()
+            .skip(skip as usize)
+            .take(limit.map_or(usize::MAX, |l| l as usize))
+            .collect();
+        let mut got = Vec::new();
+        let skipped = BTree::scan_ordered(pager, root, bounds, reverse, skip, limit, |k, v| {
+            got.push((k.to_vec(), v.to_vec()));
+            Ok(ScanStep::Next)
+        })
+        .unwrap();
+        let what = format!("{bounds:?} reverse={reverse} skip={skip} limit={limit:?}");
+        assert_eq!(got.len(), expected.len(), "{what}");
+        assert!(got == expected, "{what}");
+        if limit != Some(0) {
+            assert_eq!(skipped, skip.min(in_range), "{what}");
+        }
+    }
+
+    fn random_checks(pager: &mut Pager, root: u32, model: &BTreeMap<Vec<u8>, Vec<u8>>, seed: u64) {
+        let mut rng = Rng(seed);
+        let keys: Vec<&Vec<u8>> = model.keys().collect();
+        for _ in 0..600 {
+            let mut bound = || match rng.below(4) {
+                0 => None,
+                1 if !keys.is_empty() => Some(keys[rng.below(keys.len() as u64) as usize].clone()),
+                // A key that is not in the tree.
+                2 => Some(format!("{:08}!", rng.below(4200)).into_bytes()),
+                _ => Some(key_of(rng.below(4200))),
+            };
+            let (lower, upper) = (bound(), bound());
+            let bounds = ScanBounds {
+                lower: lower.as_deref(),
+                lower_inclusive: rng.below(2) == 0,
+                upper: upper.as_deref(),
+                upper_inclusive: rng.below(2) == 0,
+            };
+            let skip = match rng.below(4) {
+                0 => 0,
+                1 => rng.below(10),
+                2 => rng.below(3000),
+                _ => model.len() as u64 + rng.below(3),
+            };
+            let limit = match rng.below(4) {
+                0 => None,
+                1 => Some(rng.below(3)),
+                _ => Some(rng.below(200)),
+            };
+            check(pager, root, model, bounds, rng.below(2) == 0, skip, limit);
+        }
+    }
+
+    #[test]
+    fn both_directions_with_skip_and_limit_match_a_sorted_vec() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 4096).unwrap();
+        let mut rng = Rng(7);
+        let mut keys: Vec<u64> = (0..4000).collect();
+        for i in (1..keys.len()).rev() {
+            keys.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        let (mut root, mut model) = build(&mut pager, &keys);
+        assert!(BTree::stats(&mut pager, root).unwrap().height >= 2);
+        random_checks(&mut pager, root, &model, 11);
+
+        // Empty whole leaves in the middle and at both ends.
+        for n in (0..300).chain(1000..2600).chain(3800..4000) {
+            root = BTree::delete(&mut pager, root, &key_of(n)).unwrap().0;
+            model.remove(&key_of(n));
+        }
+        BTree::verify_integrity(&mut pager, root).unwrap();
+        random_checks(&mut pager, root, &model, 13);
+    }
+
+    #[test]
+    fn small_trees() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 64).unwrap();
+        let (root, model) = build(&mut pager, &[]);
+        random_checks(&mut pager, root, &model, 17);
+        let (root, model) = build(&mut pager, &[5, 31, 7, 9]);
+        assert_eq!(BTree::stats(&mut pager, root).unwrap().height, 0);
+        random_checks(&mut pager, root, &model, 19);
+    }
+
+    #[test]
+    fn seek_skips_from_one_key_prefix_to_the_next() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 1024).unwrap();
+        // Groups of very different sizes: some inside one leaf, some over many leaves.
+        let mut root = BTree::create(&mut pager).unwrap();
+        let mut model = BTreeSet::new();
+        for i in 0..5000u32 {
+            let group = match i {
+                0..3000 => 1,
+                3000..3400 => i / 2,
+                _ => 9000 + i / 700,
+            };
+            let mut key = group.to_be_bytes().to_vec();
+            key.extend_from_slice(&i.to_be_bytes());
+            let value = vec![1u8; if i % 97 == 0 { 9000 } else { 8 }];
+            root = BTree::insert(&mut pager, root, &key, &value, false)
+                .unwrap()
+                .0;
+            model.insert(group);
+        }
+        for reverse in [false, true] {
+            let mut groups = Vec::new();
+            let mut visits = 0;
+            BTree::scan_ordered(
+                &mut pager,
+                root,
+                ScanBounds::default(),
+                reverse,
+                0,
+                None,
+                |key, _| {
+                    visits += 1;
+                    let group = u32::from_be_bytes(key[..4].try_into().unwrap());
+                    groups.push(group);
+                    let target = if reverse { group } else { group + 1 };
+                    Ok(ScanStep::Seek(target.to_be_bytes().to_vec()))
+                },
+            )
+            .unwrap();
+            let mut expected: Vec<u32> = model.iter().copied().collect();
+            if reverse {
+                expected.reverse();
+            }
+            assert_eq!(groups, expected, "reverse={reverse}");
+            assert_eq!(visits, expected.len(), "reverse={reverse}");
+        }
     }
 }
