@@ -57,7 +57,9 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 ### Explicit Structural & Parser Bounds
 
 - Default max SQL statement size: **`4,096` bytes** (`SessionConfig::max_sql_bytes`; rejected with `1064 / 42000`). Stored definitions (views / `CHECK` expressions) and `rustsql import` allow up to **`1 MiB`** (`MAX_STORED_SQL_BYTES`).
-- Default max expression / subquery nesting depth: **`24`** (`SessionConfig::max_nesting`; rejected with `1064 / 42000`).
+- Max expression depth: **`2,500`** levels of the syntax tree (`parser::MAX_EXPR_DEPTH`; `1436 / HY000`), counted over a statement together with the views it reads. `AND` / `OR` chains are built balanced, and `IN` lists, `CASE` branches, argument lists, joins, CTE lists and `UNION` chains are flat, so their length does not count against it.
+- Default max query block nesting (subqueries, derived tables, CTE bodies, views): **`63`** (`SessionConfig::max_nesting`; `1473 / HY000`). Unlike MySQL, a chain of CTEs that each read the previous one is not limited.
+- Connection threads reserve a **32 MiB** stack in release builds and 512 MiB in debug builds (`CONNECTION_THREAD_STACK_BYTES`; address space only, pages are committed as used). Programs that embed `Session` need a comparable stack on the calling thread for deeply nested statements.
 - Default max wire packet payload: **`1 MiB`** (`DEFAULT_MAX_PACKET_BYTES`, configurable via `--max-packet-bytes`; rejected with `1153 / 08S01`).
 - Default max concurrent connections: **`256`** (`DEFAULT_MAX_CONNECTIONS`, configurable via `--max-connections`; rejected with `1040 / 08004`).
 - Default max live prepared statements per connection: **`256`** (`DEFAULT_MAX_PREPARED_STMTS`; rejected with `1461 / 42000`).
@@ -67,7 +69,7 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 - Default max in-memory MVCC undo retention: **`64 MiB`** (`DEFAULT_MAX_UNDO_BYTES`; `1197 / HY000`).
 - Default max row locks per transaction: **`100,000`** (`DEFAULT_MAX_LOCKS_PER_TX`; `1206 / HY000`).
 - Default recursive CTE iteration depth: **`1,000`** (`DEFAULT_CTE_MAX_RECURSION_DEPTH`, configurable via `SET SESSION cte_max_recursion_depth`; `3636 / HY000`).
-- JSON & regex safety bounds: `MAX_JSON_DEPTH = 100`, `MAX_PATH_EVAL_STEPS = 65,536`; linear-time NFA regex engine bounded by `MAX_REGEX_PATTERN_BYTES = 8,192`, `MAX_REGEX_NESTING_DEPTH = 64`, `MAX_REGEX_QUANTIFIER = 1,000`, `MAX_REGEX_STATES = 4,096`.
+- JSON & regex safety bounds: `MAX_JSON_DEPTH = 100`, `MAX_PATH_EVAL_STEPS = 65,536`; linear-time NFA regex engine bounded by `MAX_REGEX_PATTERN_BYTES = 8,192`, `MAX_REGEX_NESTING_DEPTH = 99` (one group more is `3687 / HY000`), `MAX_REGEX_QUANTIFIER = 1,000`, `MAX_REGEX_STATES = 4,096`.
 
 ---
 
@@ -201,7 +203,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1060` | `42S21` | `Duplicate column name` |
 | `1061` | `42000` | `Duplicate key name` |
 | `1062` | `23000` | `Duplicate entry` for primary or unique key |
-| `1064` | `42000` | SQL syntax error, reserved keyword misuse, or statement/nesting limit exceeded |
+| `1064` | `42000` | SQL syntax error, reserved keyword misuse, or statement size limit exceeded |
 | `1065` | `42000` | `Query was empty` |
 | `1066` | `42000` | `Not unique table/alias` |
 | `1067` | `42000` | `Invalid default value` for column |
@@ -261,10 +263,12 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1396` | `HY000` | Account operation (`CREATE`/`ALTER`/`DROP USER`) failed |
 | `1406` | `22001` | `Data too long for column` (`VARCHAR(N)` / `TEXT` / `VARBINARY(N)` / `BINARY(N)` overflow) |
 | `1423` | `HY000` | `Field of view '<db>.<v>' underlying table doesn't have a default value` |
+| `1436` | `HY000` | `Thread stack overrun` (expression deeper than 2,500 levels) |
 | `1451` | `23000` | Cannot delete or update a parent row (`FOREIGN KEY` constraint) |
 | `1452` | `23000` | Cannot add or update a child row (`FOREIGN KEY` constraint) |
 | `1461` | `42000` | `max_prepared_stmt_count` exceeded (`256` per connection) |
 | `1467` | `HY000` | Failed to read auto-increment value from storage engine (`BIGINT UNSIGNED AUTO_INCREMENT` exhausted at `u64::MAX`) |
+| `1473` | `HY000` | `Too high level of nesting for select` (more than 63 query blocks or views) |
 | `1471` | `HY000` | `The target table <v> of the INSERT is not insertable-into` |
 | `1553` | `HY000` | Cannot drop index needed in a foreign key constraint |
 | `1582` | `42000` | Incorrect parameter count in the call to native function |
@@ -289,6 +293,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `3593` | `HY000` | Window function not allowed in this context |
 | `3636` | `HY000` | Recursive query aborted after exceeding `@@cte_max_recursion_depth` |
 | `3685` | `HY000` | Invalid regular expression pattern (`REGEXP`/`RLIKE`/`REGEXP_LIKE`) |
+| `3687` | `HY000` | Regular expression groups nested deeper than 99 |
 | `3730` | `HY000` | Cannot drop table referenced by a foreign key constraint |
 | `3780` | `HY000` | Referencing and referenced foreign key columns have incompatible types |
 | `3813` / `3814` | `HY000` | Disallowed expression or cross-column reference in `CHECK` constraint |
