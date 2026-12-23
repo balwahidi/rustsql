@@ -2925,20 +2925,22 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 Ok(())
             }
             COM_QUERY => {
-                match std::str::from_utf8(body) {
+                // `mysql < dump.sql` sends the raw bytes of binary values in `_binary` literals.
+                let escapes_off = session.config().no_backslash_escapes;
+                match crate::dump_text::sql_text_from_bytes(body, escapes_off) {
                     Ok(raw_sql) => {
                         let multi_enabled = (negotiated & CLIENT_MULTI_STATEMENTS) != 0;
                         // Release `pkt_reader`'s borrow only when a query may trigger a
                         // `LOAD DATA LOCAL INFILE` (`0xFB`) client packet exchange; all normal
                         // queries remain strictly zero-allocation.
-                        let may_load_local = starts_with_load_keyword(raw_sql)
+                        let may_load_local = starts_with_load_keyword(&raw_sql)
                             || (multi_enabled
                                 && raw_sql
                                     .as_bytes()
                                     .windows(5)
                                     .any(|w| w.eq_ignore_ascii_case(b"local")));
                         let keep_open = if may_load_local {
-                            let owned = raw_sql.to_owned();
+                            let owned = raw_sql.into_owned();
                             handle_com_query(
                                 &owned,
                                 Some(&mut pkt_reader),
@@ -2958,7 +2960,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             )
                         } else {
                             handle_com_query(
-                                raw_sql,
+                                &raw_sql,
                                 None,
                                 &mut conn,
                                 &mut out_buf,

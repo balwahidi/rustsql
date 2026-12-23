@@ -846,8 +846,11 @@ CREATE TABLE geo (id INT PRIMARY KEY, g VARCHAR(16), SPATIAL INDEX sp_g (g)) PAR
         .iter()
         .map(|c| (c.clause.as_str(), c.line))
         .collect();
-    assert!(clauses.contains(&("/*!...*/", 2)), "clauses={clauses:?}");
-    assert!(clauses.contains(&("LOCK TABLES", 3)), "clauses={clauses:?}");
+    // MySQL 8.4 runs executable comments and LOCK TABLES, which every mysqldump file has.
+    assert!(
+        clauses.iter().all(|&(_, line)| line != 2 && line != 3),
+        "clauses={clauses:?}"
+    );
     assert!(clauses.contains(&("FULLTEXT", 4)), "clauses={clauses:?}");
     assert!(
         clauses.contains(&("ENGINE=MyISAM", 4)),

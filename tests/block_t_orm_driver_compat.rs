@@ -1781,7 +1781,7 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
         assert_err(s, "/*!40100 SET @@SQL_MODE='' */", 1231, "42000");
         assert_err(
             s,
-            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */",
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='ANSI_QUOTES' */",
             1231,
             "42000",
         );
@@ -1790,6 +1790,19 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
             Value::Null,
             "[{backend}] failed multi-SET must not populate @OLD_SQL_MODE"
         );
+        // Every mysqldump file starts with this and MySQL 8.4 accepts it. Strict mode stays on.
+        exec_ok(
+            s,
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */",
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT @@SQL_MODE"),
+            Value::Text(
+                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO".to_owned()
+            ),
+            "[{backend}]"
+        );
+        exec_ok(s, "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */");
         // Block O: SET GLOBAL is supported for global-scope sysvars; session-only variables
         // now fail precisely with 1228 / HY000 instead of the blanket 1235.
         assert_err_code(s, "SET GLOBAL autocommit = 1", 1228);

@@ -7220,22 +7220,20 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
                 }
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                let start_line = line;
-                let is_mysql_exec = bytes.get(i + 2) == Some(&b'!');
-                let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
-                    && bytes.get(i + 3) == Some(&b'!');
-                if is_mysql_exec || is_maria_exec {
-                    let clause = if is_mysql_exec {
-                        "/*!...*/"
-                    } else {
-                        "/*M!...*/"
-                    };
-                    unsupported.push(UnsupportedClause {
-                        line: start_line,
-                        clause: clause.to_owned(),
-                        detail: "MySQL/MariaDB version-gated executable comments are not supported"
-                            .to_owned(),
-                    });
+                // What MySQL executes inside `/*!NNNNN ... */` is read as statement text, so a
+                // trigger written that way is still found.
+                if bytes.get(i + 2) == Some(&b'!') {
+                    let mut j = i + 3;
+                    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                        j += 1;
+                    }
+                    if sql[i + 3..j]
+                        .parse::<u32>()
+                        .map_or(true, |v| v <= crate::lexer::MYSQL_EXEC_COMMENT_VERSION)
+                    {
+                        i = j;
+                        continue;
+                    }
                 }
                 i += 2;
                 while i < len {
@@ -7306,19 +7304,6 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
         return;
     }
 
-    if (first == "LOCK" || first == "UNLOCK") && tokens.get(1).is_some_and(|t| t.word == "TABLES") {
-        out.push(UnsupportedClause {
-            line: tokens[0].line,
-            clause: if first == "LOCK" {
-                "LOCK TABLES".to_owned()
-            } else {
-                "UNLOCK TABLES".to_owned()
-            },
-            detail: "Explicit table locking clauses from mysqldump are not supported".to_owned(),
-        });
-        return;
-    }
-
     // Detect CREATE/DROP/ALTER TRIGGER | PROCEDURE | FUNCTION | EVENT (and ALTER VIEW).
     if matches!(first, "CREATE" | "DROP" | "ALTER") {
         let mut paren_depth = 0usize;
@@ -7338,7 +7323,8 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                             line: tok.line,
                             clause: tok.word.clone(),
                             detail: format!(
-                                "Stored object / DDL clause '{}' is not supported in RustSQL",
+                                "Triggers, stored routines and events are not supported ({}); \
+                                 dump without them: --skip-triggers, and no --routines or --events",
                                 tok.word
                             ),
                         });
@@ -7393,7 +7379,12 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                     detail: "Table PARTITION clauses are not supported".to_owned(),
                 });
             }
-            "ENGINE" if tokens.get(idx + 1).is_some_and(|n| n.word == "=") => {
+            "ENGINE"
+                if tokens.get(idx + 1).is_some_and(|n| n.word == "=")
+                    && !tokens
+                        .get(idx + 2)
+                        .is_some_and(|n| n.word == "INNODB" || n.word == "RUSTSQL") =>
+            {
                 let engine_name = tokens
                     .get(idx + 2)
                     .map(|n| n.word.as_str())
@@ -7416,6 +7407,17 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
     }
 }
 
+/// Lines of blank space and comments that lead a statement.
+fn lines_before_code(statement: &str) -> usize {
+    statement
+        .lines()
+        .take_while(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with("--") || line.starts_with('#')
+        })
+        .count()
+}
+
 /// Pre-scans ALL SQL statements BEFORE executing anything, detecting unsupported mysqldump
 /// clauses with exact 1-based line numbers as well as any syntax errors.
 pub fn check_import_sql(sql: &str) -> ImportPrecheck {
@@ -7431,13 +7433,24 @@ pub fn check_import_sql(sql: &str) -> ImportPrecheck {
     let mut syntax_errors = Vec::new();
     // Only parse-check statements if no unsupported clauses were already found on them,
     // or still parse every statement that doesn't already carry an unsupported clause.
+    // The pieces of a trigger body between `;` are not statements of their own.
+    let has_delimiter = unsupported_clauses.iter().any(|c| c.clause == "DELIMITER");
+    let (mut line, mut counted) = (1, 0);
     for (idx, stmt_sql) in statements.iter().enumerate() {
+        let offset = (stmt_sql.as_ptr() as usize).saturating_sub(sql.as_ptr() as usize);
+        line += sql[counted..offset].matches('\n').count();
+        counted = offset;
         let stmt_unsupported = scan_sql_for_unsupported_clauses(stmt_sql);
-        if !stmt_unsupported.is_empty() {
+        if has_delimiter || !stmt_unsupported.is_empty() {
             continue;
         }
         if let Err(err) = parse_statement(stmt_sql, &parse_cfg) {
-            syntax_errors.push(format!("statement #{}: {}", idx + 1, err.message));
+            let line = line + lines_before_code(stmt_sql);
+            syntax_errors.push(format!(
+                "statement #{} (line {line}): {}",
+                idx + 1,
+                err.message
+            ));
         }
     }
 

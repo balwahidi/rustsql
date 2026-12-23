@@ -607,6 +607,7 @@ impl<'a> Parser<'a> {
                         return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
                     };
                     db_collation = Some((coll, coll_name.into_owned(), coll_span));
+                } else if self.consume_encryption_option()? {
                 } else if had_default {
                     return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
                 } else {
@@ -659,6 +660,8 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("USER") {
             // Stage 7:
             self.parse_create_user_body()
+        } else if let Some(err) = self.stored_program_error() {
+            Err(err)
         } else {
             Err(self.unexpected_token(
                 "DATABASE, SCHEMA, TABLE, VIEW, OR REPLACE VIEW, UNIQUE, INDEX, or USER",
@@ -699,6 +702,9 @@ impl<'a> Parser<'a> {
             if !(self.consume_kw("DEFINER")? || self.consume_kw("INVOKER")?) {
                 return Err(self.unexpected_token("DEFINER or INVOKER"));
             }
+        }
+        if let Some(err) = self.stored_program_error() {
+            return Err(err);
         }
         self.expect_kw("VIEW")?;
         let name = self.parse_qualified_table()?;
@@ -770,8 +776,23 @@ impl<'a> Parser<'a> {
         Ok(Statement::RenameTables(pairs))
     }
 
+    fn stored_program_error(&self) -> Option<SqlError> {
+        ["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]
+            .into_iter()
+            .find(|kind| self.is_kw(kind))
+            .map(|kind| {
+                SqlError::unsupported(
+                    format!("Triggers, stored routines and events are not supported ({kind})"),
+                    Some(self.current.span),
+                )
+            })
+    }
+
     fn parse_drop(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("DROP")?;
+        if let Some(err) = self.stored_program_error() {
+            return Err(err);
+        }
         if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
             let if_exists = if self.consume_kw("IF")? {
                 self.expect_kw("EXISTS")?;
@@ -1473,6 +1494,116 @@ impl<'a> Parser<'a> {
             columns,
             unique,
         })
+    }
+
+    fn unsupported_column_attribute(&self) -> Option<SqlError> {
+        let what = if self.is_kw("GENERATED") || self.is_kw("AS") {
+            "Generated columns"
+        } else if self.is_kw("ON") {
+            "ON UPDATE CURRENT_TIMESTAMP"
+        } else if self.is_kw("INVISIBLE") {
+            "Invisible columns"
+        } else {
+            return None;
+        };
+        Some(SqlError::unsupported(
+            format!("{what} not supported"),
+            Some(self.current.span),
+        ))
+    }
+
+    /// `ENCRYPTION [=] 'N'` of `CREATE DATABASE`; data at rest is never encrypted.
+    fn consume_encryption_option(&mut self) -> Result<bool, SqlError> {
+        if !self.consume_kw("ENCRYPTION")? {
+            return Ok(false);
+        }
+        if matches!(self.current.kind, TokenKind::Eq) {
+            self.advance()?;
+        }
+        let (value, span) = self.parse_word_or_str("ENCRYPTION value")?;
+        if !value.eq_ignore_ascii_case("N") {
+            return Err(SqlError::unsupported(
+                "Encryption is not supported",
+                Some(span),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Table options that describe MySQL's storage and change no result.
+    fn consume_ignored_table_option(&mut self) -> Result<bool, SqlError> {
+        const OPTIONS: [&str; 11] = [
+            "ROW_FORMAT",
+            "STATS_PERSISTENT",
+            "STATS_AUTO_RECALC",
+            "STATS_SAMPLE_PAGES",
+            "PACK_KEYS",
+            "CHECKSUM",
+            "DELAY_KEY_WRITE",
+            "AVG_ROW_LENGTH",
+            "MAX_ROWS",
+            "MIN_ROWS",
+            "KEY_BLOCK_SIZE",
+        ];
+        if !OPTIONS.iter().any(|option| self.is_kw(option)) {
+            return Ok(false);
+        }
+        self.advance()?;
+        if matches!(self.current.kind, TokenKind::Eq) {
+            self.advance()?;
+        }
+        self.expect_kind("table option value", |k| {
+            matches!(k, TokenKind::IntLit(_) | TokenKind::Word(_))
+        })?;
+        Ok(true)
+    }
+
+    /// The column list of a key in `CREATE TABLE`, with the index options that change no result.
+    fn parse_key_definition(&mut self) -> Result<Vec<Ident<'a>>, SqlError> {
+        self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+        let mut cols = Vec::with_capacity(2);
+        loop {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                return Err(SqlError::unsupported(
+                    "Functional index keys are not supported",
+                    Some(self.current.span),
+                ));
+            }
+            cols.push(self.parse_ident()?);
+            if matches!(self.current.kind, TokenKind::LParen) {
+                return Err(SqlError::unsupported(
+                    "Prefix index keys, column(length), are not supported",
+                    Some(self.current.span),
+                ));
+            }
+            let _ = self.consume_kw("ASC")? || self.consume_kw("DESC")?;
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        loop {
+            if self.consume_kw("USING")? {
+                if !(self.consume_kw("BTREE")? || self.consume_kw("HASH")?) {
+                    return Err(self.unexpected_token("BTREE or HASH"));
+                }
+            } else if self.consume_kw("COMMENT")? {
+                self.expect_kind("index comment string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+            } else if self.consume_kw("KEY_BLOCK_SIZE")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                self.expect_kind("KEY_BLOCK_SIZE value", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+            } else if !(self.consume_kw("VISIBLE")? || self.consume_kw("INVISIBLE")?) {
+                return Ok(cols);
+            }
+        }
     }
 
     fn parse_ident_list_parens(&mut self) -> Result<Vec<Ident<'a>>, SqlError> {
@@ -2458,7 +2589,7 @@ impl<'a> Parser<'a> {
                 } else if self.is_kw("PRIMARY") {
                     let span = self.advance()?.span;
                     self.expect_kw("KEY")?;
-                    let pk_cols = self.parse_ident_list_parens()?;
+                    let pk_cols = self.parse_key_definition()?;
                     if !table_pk.is_empty() {
                         return Err(SqlError::multiple_primary_keys(Some(span)));
                     }
@@ -2466,7 +2597,7 @@ impl<'a> Parser<'a> {
                 } else if self.is_kw("UNIQUE") {
                     let start_span = self.advance()?.span;
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
-                    let idx_cols = self.parse_ident_list_parens()?;
+                    let idx_cols = self.parse_key_definition()?;
                     table_indexes.push(TableIndexAst {
                         name: cname,
                         columns: idx_cols,
@@ -2484,7 +2615,7 @@ impl<'a> Parser<'a> {
             } else if self.is_kw("PRIMARY") {
                 let span = self.advance()?.span;
                 self.expect_kw("KEY")?;
-                let pk_cols = self.parse_ident_list_parens()?;
+                let pk_cols = self.parse_key_definition()?;
                 if !table_pk.is_empty() {
                     return Err(SqlError::multiple_primary_keys(Some(span)));
                 }
@@ -2502,7 +2633,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Some(self.parse_ident()?)
                 };
-                let idx_cols = self.parse_ident_list_parens()?;
+                let idx_cols = self.parse_key_definition()?;
                 table_indexes.push(TableIndexAst {
                     name,
                     columns: idx_cols,
@@ -2566,17 +2697,7 @@ impl<'a> Parser<'a> {
                     matches!(k, TokenKind::StrLit(_))
                 })?;
                 parsed_any = true;
-            } else if self.consume_kw("ROW_FORMAT")? {
-                if matches!(self.current.kind, TokenKind::Eq) {
-                    self.advance()?;
-                }
-                let (fmt, fmt_span) = self.parse_word_or_str("ROW_FORMAT value")?;
-                if !fmt.eq_ignore_ascii_case("DYNAMIC") && !fmt.eq_ignore_ascii_case("DEFAULT") {
-                    return Err(SqlError::unsupported(
-                        format!("ROW_FORMAT '{fmt}' is not supported; supported: DYNAMIC, DEFAULT"),
-                        Some(fmt_span),
-                    ));
-                }
+            } else if self.consume_ignored_table_option()? {
                 parsed_any = true;
             } else {
                 let had_default = self.consume_kw("DEFAULT")?;
@@ -2730,6 +2851,14 @@ impl<'a> Parser<'a> {
                 primary_key = true;
             } else if self.consume_kw("AUTO_INCREMENT")? {
                 auto_increment = true;
+            } else if self.consume_kw("COMMENT")? {
+                // Accepted and not stored, like the table comment.
+                self.expect_kind("column comment string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+            } else if self.consume_kw("VISIBLE")? {
+            } else if let Some(err) = self.unsupported_column_attribute() {
+                return Err(err);
             } else if self.consume_kw("NOT")? {
                 let null_span = self.expect_kw("NULL")?;
                 if explicit_not_null {
@@ -4073,6 +4202,18 @@ impl<'a> Parser<'a> {
                     unreachable!();
                 };
                 (SetAssignmentValue::Ident(Cow::Borrowed(word)), tok.span)
+            } else if matches!(self.current.kind, TokenKind::StrLit(_))
+                && matches!(self.peek()?.kind, TokenKind::StrLit(_))
+            {
+                let span = self.current.span;
+                let mut joined = String::new();
+                while matches!(self.current.kind, TokenKind::StrLit(_)) {
+                    if let TokenKind::StrLit(part) = self.advance()?.kind {
+                        joined.push_str(&part);
+                    }
+                }
+                let kind = ExprKind::StrLit(Cow::Owned(joined));
+                (SetAssignmentValue::Expr(Expr { kind, span }), span)
             } else {
                 let expr = self.parse_expr()?;
                 let sp = expr.span;

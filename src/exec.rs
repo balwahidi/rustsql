@@ -3068,6 +3068,11 @@ pub fn resolve_sysvar(
             ColumnType::BigInt,
             EvalValue::Int(i128::from(u8::from(ctx.config.sql_quote_show_create))),
         ))
+    } else if name.eq_ignore_ascii_case("sql_log_bin") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.sql_log_bin))),
+        ))
     } else if name.eq_ignore_ascii_case("information_schema_stats_expiry") {
         Ok((
             ColumnType::BigInt,
@@ -3221,6 +3226,7 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
         ("socket", String::new()),
         ("sort_buffer_size", ctx.config.sort_buffer_size.to_string()),
         ("sql_mode", ctx.config.effective_sql_mode()),
+        ("sql_log_bin", on_off(ctx.config.sql_log_bin)),
         ("sql_notes", on_off(ctx.config.sql_notes)),
         (
             "sql_quote_show_create",

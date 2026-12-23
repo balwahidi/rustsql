@@ -7,6 +7,7 @@ pub mod auth;
 pub mod binary_proto;
 pub mod catalog;
 pub mod collation;
+mod dump_text;
 pub mod error;
 pub mod exec;
 pub mod explain;
@@ -60,6 +61,7 @@ pub use catalog::{
 pub use collation::{
     ALL_COLLATIONS, Coercibility, Collation, DerivedCollation, resolve_binary_collation,
 };
+pub use dump_text::sql_text_from_bytes;
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::{split_statements, take_next_statement, take_next_statement_for_exec};
 pub use metrics_http::MetricsHttpServer;

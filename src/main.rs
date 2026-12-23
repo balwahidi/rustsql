@@ -17,7 +17,7 @@ use rustsql::{
     export_logical_sql_from_dir, import_logical_sql, integrity_check, open_locked_readonly_catalog,
     parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, promote_replica_offline,
     prune_wal_archive_dir, restore_backup, restore_backup_pitr, seed_replica_from_backup,
-    split_statements, status_report, verify_backup, verify_wal_archive_dir,
+    split_statements, sql_text_from_bytes, status_report, verify_backup, verify_wal_archive_dir,
 };
 
 enum CliCommand {
@@ -1244,21 +1244,29 @@ fn run_cli() -> ExitCode {
             input_file,
             check_only,
         } => {
-            let sql = match input_file {
-                Some(path) => match fs::read_to_string(&path) {
-                    Ok(s) => s,
+            let bytes = match input_file {
+                Some(path) => match fs::read(&path) {
+                    Ok(bytes) => bytes,
                     Err(err) => {
                         eprintln!("error: failed to read '{}': {err}", path.display());
                         return ExitCode::FAILURE;
                     }
                 },
                 None => {
-                    let mut buf = String::new();
-                    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                    let mut buf = Vec::new();
+                    if let Err(err) = io::stdin().read_to_end(&mut buf) {
                         eprintln!("error: failed to read stdin: {err}");
                         return ExitCode::from(2);
                     }
                     buf
+                }
+            };
+            let sql = match sql_text_from_bytes(&bytes, false) {
+                Ok(sql) => sql,
+                Err(at) => {
+                    let line = bytes[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+                    eprintln!("error: the input is not UTF-8 (line {line})");
+                    return ExitCode::FAILURE;
                 }
             };
             if check_only {

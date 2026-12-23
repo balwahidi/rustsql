@@ -735,6 +735,8 @@ pub struct SessionConfig {
     pub net_read_timeout: u64,
     pub net_write_timeout: u64,
     pub sql_quote_show_create: bool,
+    /// Only reported back: there is no binary log, so `mysqldump` files may set it freely.
+    pub sql_log_bin: bool,
     pub information_schema_stats_expiry: u64,
     // Block O: `@@long_query_time` session override in microseconds (`None` inherits the
     // server default from the observability registry). MySQL renders it in seconds with
@@ -817,6 +819,7 @@ impl Default for SessionConfig {
             net_read_timeout: 30,
             net_write_timeout: 60,
             sql_quote_show_create: true,
+            sql_log_bin: true,
             information_schema_stats_expiry: 86400,
             long_query_time_us: None,
             server_long_query_time_us: crate::observability::DEFAULT_LONG_QUERY_TIME_US,
@@ -2157,6 +2160,7 @@ impl Session {
         self.config.net_read_timeout = 30;
         self.config.net_write_timeout = 60;
         self.config.sql_quote_show_create = true;
+        self.config.sql_log_bin = true;
         self.config.information_schema_stats_expiry = 86400;
         self.config.sort_buffer_size = DEFAULT_SORT_BUFFER_SIZE;
         self.config.tmp_table_size = DEFAULT_TMP_TABLE_SIZE;
@@ -5892,6 +5896,11 @@ impl Session {
                                 val,
                                 span,
                             } => {
+                                // `mysqldump` sets this from a server with GTIDs on. There are
+                                // no GTIDs here, so there is nothing to record.
+                                if name.eq_ignore_ascii_case("gtid_purged") {
+                                    continue;
+                                }
                                 let dyn_val = self
                                     .validate_global_sysvar_assignment(scope, name, &val, span)?;
                                 if matches!(scope, SetScope::Global | SetScope::Persist) {
@@ -6069,6 +6078,7 @@ impl Session {
             "unique_checks",
             "sql_notes",
             "sql_quote_show_create",
+            "sql_log_bin",
             "character_set_client",
             "character_set_connection",
             "character_set_results",
@@ -9355,7 +9365,13 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 for target in tables {
-                    check_target_not_view(cat, target, session_db.as_deref())?;
+                    if let Err(err) = check_target_not_view(cat, target, session_db.as_deref()) {
+                        if !if_exists {
+                            return Err(err);
+                        }
+                        self.last_warnings
+                            .push(view_not_dropped_note(target, session_db.as_deref()));
+                    }
                 }
                 if let Some(store) = cat.persistent_store_mut() {
                     let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
@@ -9453,7 +9469,14 @@ impl Session {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     for target in tables {
-                        check_target_not_view(&cat, target, session_db.as_deref())?;
+                        if let Err(err) = check_target_not_view(&cat, target, session_db.as_deref())
+                        {
+                            if !if_exists {
+                                return Err(err);
+                            }
+                            self.last_warnings
+                                .push(view_not_dropped_note(target, session_db.as_deref()));
+                        }
                     }
                     if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
@@ -13129,6 +13152,16 @@ impl<'a> UserTableFilter<'a> {
     }
 }
 
+/// `DROP TABLE IF EXISTS` names a view: MySQL keeps the view and says the table is unknown.
+fn view_not_dropped_note(target: &QualifiedTable<'_>, session_db: Option<&str>) -> WarningEntry {
+    let db = target.schema_name().or(session_db).unwrap_or_default();
+    WarningEntry {
+        level: "Note",
+        code: 1051,
+        message: format!("Unknown table '{db}.{}'", target.table_name()),
+    }
+}
+
 fn check_target_not_view(
     cat: &Catalog,
     target: &QualifiedTable<'_>,
@@ -13889,6 +13922,17 @@ fn parse_long_query_time_us(val: &ResolvedSetVal, span: Span) -> Result<Option<u
     }
 }
 
+/// Character sets that `mysqldump` names around a view, after the client that created it. The
+/// session stays `utf8mb4`: statement text that is not UTF-8 is rejected, never reinterpreted.
+fn is_dump_charset(name: &str) -> bool {
+    [
+        "utf8mb4", "utf8mb3", "utf8", "ascii", "latin1", "latin2", "cp850", "cp852", "cp866",
+        "cp1250", "cp1251", "cp1256", "cp1257",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+}
+
 fn apply_sysvar_assignment(
     cfg: &mut SessionConfig,
     autocommit: &mut bool,
@@ -13931,7 +13975,9 @@ fn apply_sysvar_assignment(
                         ));
                     }
                 }
-                if !has_strict_all {
+                // `mysqldump` and phpMyAdmin set NO_AUTO_VALUE_ON_ZERO alone. That is accepted
+                // for its effect on zero; strict mode stays on whatever the list says.
+                if !has_strict_all && !no_auto_value_on_zero {
                     return Err(SqlError::invalid_setting(
                         "sql_mode",
                         mode,
@@ -14043,10 +14089,14 @@ fn apply_sysvar_assignment(
             cfg.sql_quote_show_create = true;
             Ok(())
         }
+        "sql_log_bin" => {
+            cfg.sql_log_bin = parse_bool_setting("sql_log_bin", val, true, span)?;
+            Ok(())
+        }
         "character_set_client" | "character_set_connection" => match val {
             ResolvedSetVal::Default => Ok(()),
             ResolvedSetVal::Val(Value::Text(cs)) | ResolvedSetVal::Ident(cs)
-                if cs.eq_ignore_ascii_case("utf8mb4") =>
+                if is_dump_charset(cs) =>
             {
                 Ok(())
             }
@@ -14063,7 +14113,7 @@ fn apply_sysvar_assignment(
                 Ok(())
             }
             ResolvedSetVal::Val(Value::Text(cs)) | ResolvedSetVal::Ident(cs)
-                if cs.eq_ignore_ascii_case("utf8mb4") =>
+                if is_dump_charset(cs) =>
             {
                 cfg.character_set_results = "utf8mb4".to_owned();
                 Ok(())
@@ -14090,6 +14140,13 @@ fn apply_sysvar_assignment(
                 match Collation::from_name(c) {
                     Some(coll) => {
                         cfg.collation_connection = coll.name().to_owned();
+                        Ok(())
+                    }
+                    // The collation of another character set is left unused, as that is.
+                    None if c.split_once('_').is_some_and(|(cs, _)| {
+                        !cs.starts_with("utf8mb4") && is_dump_charset(cs)
+                    }) =>
+                    {
                         Ok(())
                     }
                     None => Err(SqlError::invalid_setting(

@@ -2,9 +2,19 @@
 //! page checksums, WAL archive verification, spill cleanup and AUTO_INCREMENT after a restart.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use rustsql::protocol::{
+    AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CLIENT_DEPRECATE_EOF, CLIENT_LONG_FLAG,
+    CLIENT_LONG_PASSWORD, CLIENT_PLUGIN_AUTH, CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA,
+    CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, CLIENT_TRANSACTIONS, COM_QUERY,
+    compute_caching_sha2_scramble, read_packet, write_packet,
+};
 use rustsql::{QueryOutput, Session, export_logical_sql_from_dir, import_logical_sql};
 
 // ============================================================================
@@ -68,6 +78,130 @@ fn dump_and_import(tmp: &TempDir, source: &Path, queries: &[&str]) -> String {
         assert_eq!(rows(&mut a, sql), rows(&mut b, sql), "{sql}\n{dump}");
     }
     dump
+}
+
+// ============================================================================
+// A real server process and a minimal wire client
+// ============================================================================
+
+const BIN: &str = env!("CARGO_BIN_EXE_rustsql");
+const PW: &str = "pw";
+
+struct Server {
+    child: Child,
+    port: u16,
+}
+
+impl Server {
+    fn start(data: &Path) -> Self {
+        let mut child = Command::new(BIN)
+            .args([
+                "serve",
+                "--port",
+                "0",
+                "--user",
+                "root",
+                "--database",
+                "app",
+            ])
+            .arg("--data-dir")
+            .arg(data)
+            .env("RUSTSQL_PASSWORD", PW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let port = ready
+            .split_once("\"port\":")
+            .and_then(|(_, rest)| rest.split([',', '}']).next())
+            .and_then(|port| port.parse().ok())
+            .unwrap_or_else(|| panic!("no port in ready line: {ready:?}"));
+        Self { child, port }
+    }
+
+    fn connect(&self) -> Client {
+        Client::connect(self.port)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Client(TcpStream);
+
+impl Client {
+    fn connect(port: u16) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let (_, greeting) = read_packet(&mut stream, 1 << 24).unwrap().unwrap();
+        let nul = greeting[1..].iter().position(|&b| b == 0).unwrap();
+        let mut pos = 1 + nul + 1 + 4;
+        let mut nonce = greeting[pos..pos + 8].to_vec();
+        pos += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+        nonce.extend_from_slice(&greeting[pos..pos + 12]);
+        let scramble = compute_caching_sha2_scramble(PW, &nonce[..20].try_into().unwrap());
+        let caps = CLIENT_LONG_PASSWORD
+            | CLIENT_LONG_FLAG
+            | CLIENT_PROTOCOL_41
+            | CLIENT_TRANSACTIONS
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+            | CLIENT_DEPRECATE_EOF;
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&caps.to_le_bytes());
+        packet.extend_from_slice(&(1u32 << 24).to_le_bytes());
+        packet.push(45);
+        packet.extend_from_slice(&[0u8; 23]);
+        packet.extend_from_slice(b"root\0");
+        packet.push(scramble.len() as u8);
+        packet.extend_from_slice(&scramble);
+        packet.extend_from_slice(AUTH_PLUGIN_CACHING_SHA2_PASSWORD.as_bytes());
+        packet.push(0);
+        write_packet(&mut stream, 1, &packet).unwrap();
+        loop {
+            let (_, reply) = read_packet(&mut stream, 1 << 24).unwrap().unwrap();
+            match reply.first() {
+                Some(0x00) => return Self(stream),
+                Some(0x01) => continue,
+                _ => panic!("authentication failed: {reply:?}"),
+            }
+        }
+    }
+
+    /// Sends one command and returns the first packet of the reply, or the server's error.
+    fn command(&mut self, command: u8, body: &[u8]) -> Result<Vec<u8>, (u16, String)> {
+        let mut request = vec![command];
+        request.extend_from_slice(body);
+        write_packet(&mut self.0, 0, &request).map_err(|e| (0, e.to_string()))?;
+        let (_, reply) = read_packet(&mut self.0, 1 << 24)
+            .map_err(|e| (0, format!("{e:?}")))?
+            .ok_or_else(|| (0, "connection closed".to_owned()))?;
+        if reply[0] == 0xFF {
+            let errno = u16::from_le_bytes([reply[1], reply[2]]);
+            return Err((errno, String::from_utf8_lossy(&reply[9..]).into_owned()));
+        }
+        Ok(reply)
+    }
+
+    /// Runs a statement that returns no rows.
+    fn query_bytes(&mut self, sql: &[u8]) -> Result<(), (u16, String)> {
+        let reply = self.command(COM_QUERY, sql)?;
+        assert_eq!(reply[0], 0x00, "statement returned rows");
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -136,4 +270,479 @@ fn dump_of_self_referencing_and_cyclic_foreign_keys_imports() {
     ] {
         assert!(b.execute_one(sql).is_err(), "{sql}");
     }
+}
+
+// ============================================================================
+// 2. `import` and `mysql < file` accept what mysqldump writes
+// ============================================================================
+
+const MYSQLDUMP: &str = r####"-- MySQL dump 10.13  Distrib 8.4.9, for Win64 (x86_64)
+--
+-- ------------------------------------------------------
+-- Server version	8.4.9
+
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;
+/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;
+/*!50503 SET NAMES utf8mb4 */;
+/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;
+/*!40103 SET TIME_ZONE='+00:00' */;
+/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
+/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
+
+--
+-- Current Database: `ops_fix`
+--
+
+CREATE DATABASE /*!32312 IF NOT EXISTS*/ `ops_fix` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */;
+
+USE `ops_fix`;
+
+--
+-- Table structure for table `a_first`
+--
+
+DROP TABLE IF EXISTS `a_first`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `a_first` (
+  `id` int NOT NULL,
+  `z_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `z_id` (`z_id`),
+  CONSTRAINT `fk_a_z` FOREIGN KEY (`z_id`) REFERENCES `z_last` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Dumping data for table `a_first`
+--
+
+LOCK TABLES `a_first` WRITE;
+/*!40000 ALTER TABLE `a_first` DISABLE KEYS */;
+INSERT INTO `a_first` VALUES (1,1);
+/*!40000 ALTER TABLE `a_first` ENABLE KEYS */;
+UNLOCK TABLES;
+
+--
+-- Temporary view structure for view `a_on_view`
+--
+
+DROP TABLE IF EXISTS `a_on_view`;
+/*!50001 DROP VIEW IF EXISTS `a_on_view`*/;
+SET @saved_cs_client     = @@character_set_client;
+/*!50503 SET character_set_client = utf8mb4 */;
+/*!50001 CREATE VIEW `a_on_view` AS SELECT 
+ 1 AS `id`*/;
+SET character_set_client = @saved_cs_client;
+
+--
+-- Table structure for table `customers`
+--
+
+DROP TABLE IF EXISTS `customers`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `customers` (
+  `id` int NOT NULL AUTO_INCREMENT COMMENT 'surrogate key',
+  `email` varchar(120) NOT NULL,
+  `name` varchar(80) DEFAULT NULL,
+  `notes` text,
+  `pic` blob,
+  `vbin` varbinary(40) DEFAULT NULL,
+  `bits` bit(12) DEFAULT b'0',
+  `kind` enum('a','b','it''s') DEFAULT 'a',
+  `doc` json DEFAULT NULL,
+  `score` double DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_email` (`email`),
+  KEY `idx_name` (`name`) USING BTREE COMMENT 'by name',
+  KEY `idx_desc` (`kind` DESC,`name`) /*!80000 INVISIBLE */,
+  CONSTRAINT `chk_email` CHECK (((`email` <> _utf8mb4'') and (char_length(`email`) > 2)))
+) ENGINE=InnoDB AUTO_INCREMENT=7 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci STATS_PERSISTENT=1 ROW_FORMAT=COMPACT COMMENT='customer table';
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Dumping data for table `customers`
+--
+
+LOCK TABLES `customers` WRITE;
+/*!40000 ALTER TABLE `customers` DISABLE KEYS */;
+INSERT INTO `customers` VALUES (1,'a@x.io','Ann','line1\nline2 \'q\' \\ back ; -- /* x */',_binary '@B0@',_binary '@B1@',_binary '@B2@','it\'s','{\"a\": [1, 2]}',1.5),(2,'b@x.io',NULL,NULL,NULL,NULL,NULL,NULL,NULL,-0.000001),(3,'c@x.io','Zoë 😀','','','',_binary '@B3@','b','[]',2);
+/*!40000 ALTER TABLE `customers` ENABLE KEYS */;
+UNLOCK TABLES;
+
+--
+-- Table structure for table `tree`
+--
+
+DROP TABLE IF EXISTS `tree`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `tree` (
+  `id` int NOT NULL,
+  `parent_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `parent_id` (`parent_id`),
+  CONSTRAINT `fk_tree` FOREIGN KEY (`parent_id`) REFERENCES `tree` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Dumping data for table `tree`
+--
+
+LOCK TABLES `tree` WRITE;
+/*!40000 ALTER TABLE `tree` DISABLE KEYS */;
+INSERT INTO `tree` VALUES (3,NULL),(1,2),(2,3);
+/*!40000 ALTER TABLE `tree` ENABLE KEYS */;
+UNLOCK TABLES;
+
+--
+-- Temporary view structure for view `v_names`
+--
+
+DROP TABLE IF EXISTS `v_names`;
+/*!50001 DROP VIEW IF EXISTS `v_names`*/;
+SET @saved_cs_client     = @@character_set_client;
+/*!50503 SET character_set_client = utf8mb4 */;
+/*!50001 CREATE VIEW `v_names` AS SELECT 
+ 1 AS `id`,
+ 1 AS `name`*/;
+SET character_set_client = @saved_cs_client;
+
+--
+-- Table structure for table `z_last`
+--
+
+DROP TABLE IF EXISTS `z_last`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `z_last` (
+  `id` int NOT NULL,
+  `a_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `a_id` (`a_id`),
+  CONSTRAINT `fk_z_a` FOREIGN KEY (`a_id`) REFERENCES `a_first` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Dumping data for table `z_last`
+--
+
+LOCK TABLES `z_last` WRITE;
+/*!40000 ALTER TABLE `z_last` DISABLE KEYS */;
+INSERT INTO `z_last` VALUES (1,1);
+/*!40000 ALTER TABLE `z_last` ENABLE KEYS */;
+UNLOCK TABLES;
+
+--
+-- Current Database: `ops_fix`
+--
+
+USE `ops_fix`;
+
+--
+-- Final view structure for view `a_on_view`
+--
+
+/*!50001 DROP VIEW IF EXISTS `a_on_view`*/;
+/*!50001 SET @saved_cs_client          = @@character_set_client */;
+/*!50001 SET @saved_cs_results         = @@character_set_results */;
+/*!50001 SET @saved_col_connection     = @@collation_connection */;
+/*!50001 SET character_set_client      = utf8mb4 */;
+/*!50001 SET character_set_results     = utf8mb4 */;
+/*!50001 SET collation_connection      = utf8mb4_0900_ai_ci */;
+/*!50001 CREATE ALGORITHM=UNDEFINED */
+/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+/*!50001 VIEW `a_on_view` AS select `v_names`.`id` AS `id` from `v_names` */;
+/*!50001 SET character_set_client      = @saved_cs_client */;
+/*!50001 SET character_set_results     = @saved_cs_results */;
+/*!50001 SET collation_connection      = @saved_col_connection */;
+
+--
+-- Final view structure for view `v_names`
+--
+
+/*!50001 DROP VIEW IF EXISTS `v_names`*/;
+/*!50001 SET @saved_cs_client          = @@character_set_client */;
+/*!50001 SET @saved_cs_results         = @@character_set_results */;
+/*!50001 SET @saved_col_connection     = @@collation_connection */;
+/*!50001 SET character_set_client      = utf8mb4 */;
+/*!50001 SET character_set_results     = utf8mb4 */;
+/*!50001 SET collation_connection      = utf8mb4_0900_ai_ci */;
+/*!50001 CREATE ALGORITHM=UNDEFINED */
+/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+/*!50001 VIEW `v_names` AS select `c`.`id` AS `id`,`c`.`name` AS `name` from `customers` `c` where (`c`.`id` > 0) */;
+/*!50001 SET character_set_client      = @saved_cs_client */;
+/*!50001 SET character_set_results     = @saved_cs_results */;
+/*!50001 SET collation_connection      = @saved_col_connection */;
+/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
+
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
+/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
+/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
+/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
+/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
+/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
+
+"####;
+
+/// The bytes of the `_binary` literals, escaped as `mysqldump` wrote them.
+const MYSQLDUMP_BINARY: [&[u8]; 4] = [
+    b"\x5c\x30\xff\x10\x20\x7f\x80\x61\x5c\x27\x5c\x5c\x5c\x22\x5c\x6e\x5c\x72\x5c\x5a",
+    b"\xde\xad\xbe\x5c\xef\x5c\x30",
+    b"\x5c\x6e\xaa",
+    b"\x5c\x30\x5c\x30",
+];
+
+/// The dump as the file on disk: the placeholders replaced by the raw bytes.
+fn mysqldump_file() -> Vec<u8> {
+    let mut out = MYSQLDUMP.as_bytes().to_vec();
+    for (i, bytes) in MYSQLDUMP_BINARY.iter().enumerate() {
+        let name = format!("@B{i}@").into_bytes();
+        let at = out.windows(name.len()).position(|w| w == name).unwrap();
+        out.splice(at..at + name.len(), bytes.iter().copied());
+    }
+    out
+}
+
+/// Checks the imported data against what MySQL 8.4.9 returns for the database that was dumped.
+fn assert_mysqldump_data(session: &mut Session) {
+    let customers = rows(
+        session,
+        "SELECT CONCAT_WS('|', id, email, IFNULL(name, '-'), IFNULL(notes, '-'), \
+         IFNULL(HEX(pic), '-'), IFNULL(HEX(vbin), '-'), IFNULL(HEX(bits), '-'), \
+         IFNULL(kind, '-'), IFNULL(doc, '-')) FROM customers ORDER BY id",
+    );
+    let text = |s: &str| format!("{:?}", [rustsql::Value::Text(s.to_owned())]);
+    assert_eq!(
+        customers,
+        [
+            text(
+                "1|a@x.io|Ann|line1\nline2 'q' \\ back ; -- /* x */|00FF10207F8061275C220A0D1A|DEADBEEF00|AAA|it's|{\"a\": [1, 2]}"
+            ),
+            text("2|b@x.io|-|-|-|-|-|-|-"),
+            text("3|c@x.io|Zo\u{eb} \u{1f600}||||0|b|[]"),
+        ]
+    );
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM tree WHERE id + 1 = parent_id", 2),
+        (
+            "SELECT COUNT(*) FROM a_first a JOIN z_last z ON z.id = a.z_id",
+            1,
+        ),
+        ("SELECT COUNT(*) FROM v_names", 3),
+        ("SELECT COUNT(*) FROM a_on_view", 3),
+    ] {
+        assert_eq!(
+            rows(session, sql),
+            [format!("{:?}", [rustsql::Value::BigInt(expected)])],
+            "{sql}"
+        );
+    }
+    // Foreign keys are enforced again, and the counter continues where it was.
+    assert!(
+        session
+            .execute_one("INSERT INTO tree VALUES (9, 99)")
+            .is_err()
+    );
+    run(session, "INSERT INTO customers (email) VALUES ('d@x.io')");
+    assert_eq!(
+        rows(session, "SELECT id FROM customers WHERE email = 'd@x.io'"),
+        [format!("{:?}", [rustsql::Value::Int(7)])]
+    );
+}
+
+#[test]
+fn import_accepts_a_mysqldump_file() {
+    let tmp = TempDir::new("mysqldump");
+    let file = tmp.join("dump.sql");
+    // Windows line ends, as mysqldump writes them there.
+    let mut bytes = Vec::new();
+    for &b in &mysqldump_file() {
+        if b == b'\n' {
+            bytes.push(b'\r');
+        }
+        bytes.push(b);
+    }
+    fs::write(&file, &bytes).unwrap();
+    let data = tmp.join("data");
+    let data_arg = data.to_str().unwrap();
+    let file_arg = file.to_str().unwrap();
+    for args in [
+        &[
+            "import",
+            "--data-dir",
+            data_arg,
+            "--input",
+            file_arg,
+            "--check-only",
+        ][..],
+        &["import", "--data-dir", data_arg, "--input", file_arg],
+        // A second run replaces the tables and views of the first, as it does in MySQL.
+        &["import", "--data-dir", data_arg, "--input", file_arg],
+    ] {
+        let out = Command::new(BIN).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mut session = Session::open(&data).unwrap();
+    run(&mut session, "USE ops_fix");
+    assert_mysqldump_data(&mut session);
+}
+
+#[test]
+fn mysql_client_reads_a_mysqldump_file_into_the_server() {
+    let tmp = TempDir::new("client");
+    let data = tmp.join("data");
+    {
+        let server = Server::start(&data);
+        let mut client = server.connect();
+        // The mysql client sends one statement per packet, without the `;`.
+        let file = mysqldump_file();
+        let mut rest = file.as_slice();
+        while let Some(end) = statement_end(rest) {
+            let statement = rest[..end].trim_ascii();
+            rest = &rest[end + 1..];
+            let code: Vec<&[u8]> = statement
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty() && !line.starts_with(b"--"))
+                .collect();
+            if !code.is_empty() {
+                client
+                    .query_bytes(&code.join(&b'\n'))
+                    .unwrap_or_else(|e| panic!("{e:?}\n{}", String::from_utf8_lossy(statement)));
+            }
+        }
+    }
+    let mut session = Session::open(&data).unwrap();
+    run(&mut session, "USE ops_fix");
+    assert_mysqldump_data(&mut session);
+}
+
+/// Index of the `;` that ends the next statement: the first one outside quotes and comments.
+fn statement_end(sql: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < sql.len() {
+        match sql[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < sql.len() && sql[i] != quote {
+                    i += if sql[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'-' if sql.get(i + 1) == Some(&b'-') => {
+                while i < sql.len() && sql[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b';' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[test]
+fn import_reports_what_it_cannot_load() {
+    // As mysqldump writes a trigger.
+    let trigger = "CREATE TABLE t (id INT PRIMARY KEY);\n\
+        DELIMITER ;;\n\
+        /*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER `trg` \
+        BEFORE INSERT ON `t` FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END */;;\n\
+        DELIMITER ;\n";
+    let mut session = Session::new();
+    let err = import_logical_sql(&mut session, trigger).unwrap_err();
+    assert!(err.message.contains("line 3: TRIGGER"), "{err}");
+    assert!(err.message.contains("--skip-triggers"), "{err}");
+    assert!(
+        session.execute_one("SELECT * FROM t").is_err(),
+        "nothing ran"
+    );
+
+    for (sql, what) in [
+        (
+            "CREATE TABLE t (a INT, b INT GENERATED ALWAYS AS (a) STORED)",
+            "Generated columns",
+        ),
+        ("CREATE TABLE t (a INT, b INT AS (a))", "Generated columns"),
+        (
+            "CREATE TABLE t (a VARCHAR(20), KEY k (a(10)))",
+            "Prefix index keys",
+        ),
+        (
+            "CREATE TABLE t (a INT, KEY k ((a + 1)))",
+            "Functional index keys",
+        ),
+        (
+            "CREATE TABLE t (a TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)",
+            "ON UPDATE CURRENT_TIMESTAMP",
+        ),
+        ("CREATE DATABASE d DEFAULT ENCRYPTION='Y'", "Encryption"),
+        (
+            "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW SET @a = 1",
+            "Triggers",
+        ),
+        (
+            "CREATE DEFINER=`root`@`localhost` PROCEDURE p() SELECT 1",
+            "Triggers",
+        ),
+        ("CREATE FUNCTION f() RETURNS INT RETURN 1", "Triggers"),
+        (
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1",
+            "Triggers",
+        ),
+        ("DROP TRIGGER IF EXISTS x", "Triggers"),
+    ] {
+        let err = Session::new().execute_one(sql).unwrap_err();
+        assert_eq!(err.errno, 1235, "{sql}: {err}");
+        assert!(err.message.contains(what), "{sql}: {err}");
+    }
+    let report = rustsql::check_import_sql(
+        "-- one\nCREATE TABLE a (id INT);\n\n--\n-- two\n--\nCREATE TABLE b (x INT AS (1));\n",
+    );
+    assert!(report.syntax_errors[0].contains("(line 7)"), "{report}");
+}
+
+#[test]
+fn settings_of_dump_files_keep_strict_mode() {
+    let mut s = Session::new();
+    for sql in [
+        "SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO'",
+        "SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN",
+        "SET @@SESSION.SQL_LOG_BIN= 0",
+        "SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ '952aff20-ff0c-11f1-9ca1-00155dd1c001:1-48'",
+        "SET character_set_client = cp850, character_set_results = cp850, \
+         collation_connection = cp850_general_ci",
+        "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(3))",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(
+        s.execute_one("INSERT INTO t VALUES (1, 'long')")
+            .unwrap_err()
+            .errno,
+        1406
+    );
+    assert!(rows(&mut s, "SELECT @@sql_mode")[0].contains("STRICT_ALL_TABLES"));
+    assert!(rows(&mut s, "SELECT @@character_set_client")[0].contains("utf8mb4"));
+    assert_eq!(s.execute_one("SET sql_mode = ''").unwrap_err().errno, 1231);
+    assert_eq!(s.execute_one("SET NAMES latin1").unwrap_err().errno, 1231);
+
+    // MySQL keeps the view and notes that there is no such table.
+    run(&mut s, "CREATE VIEW v AS SELECT id FROM t");
+    run(&mut s, "DROP TABLE IF EXISTS v");
+    assert!(rows(&mut s, "SHOW WARNINGS")[0].contains("1051"));
+    assert!(s.execute_one("SELECT * FROM v").is_ok());
+    assert_eq!(s.execute_one("DROP TABLE v").unwrap_err().errno, 1347);
 }
