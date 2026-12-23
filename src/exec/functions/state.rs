@@ -1,0 +1,196 @@
+//! What registry functions need to know about their session, shared by the clones of its
+//! `SessionConfig`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Most warnings kept for one statement.
+const MAX_WARNINGS: usize = 1024;
+
+/// How a statement ended, for `ROW_COUNT()` and `FOUND_ROWS()`.
+pub(crate) enum StatementOutcome {
+    Rows(u64),
+    Affected(u64),
+    Failed,
+}
+
+/// What a finished statement leaves for the session.
+pub(crate) struct StatementEnd {
+    pub warnings: Vec<(u16, String)>,
+    /// The argument of the last `LAST_INSERT_ID(x)`.
+    pub last_insert_id: Option<u64>,
+    /// `LAST_INSERT_ID()` before the statement.
+    pub previous_insert_id: u64,
+}
+
+/// MySQL's generator for `RAND(seed)`.
+pub(super) struct Rand {
+    seed1: u64,
+    seed2: u64,
+}
+
+impl Rand {
+    const MAX: u64 = 0x3FFF_FFFF;
+
+    pub(super) fn seeded(seed: u32) -> Self {
+        let seed = u64::from(seed);
+        let first = (seed.wrapping_mul(0x1_0001).wrapping_add(55_555_555)) as u32;
+        let second = seed.wrapping_mul(0x1000_0001) as u32;
+        Self {
+            seed1: u64::from(first) % Self::MAX,
+            seed2: u64::from(second) % Self::MAX,
+        }
+    }
+
+    pub(super) fn draw(&mut self) -> f64 {
+        self.seed1 = (self.seed1 * 3 + self.seed2) % Self::MAX;
+        self.seed2 = (self.seed1 + self.seed2 + 33) % Self::MAX;
+        self.seed1 as f64 / Self::MAX as f64
+    }
+}
+
+#[derive(Default)]
+struct Data {
+    /// Statements run inside statements.
+    depth: u32,
+    row_count: i64,
+    found_rows: u64,
+    previous_insert_id: u64,
+    last_insert_id: Option<u64>,
+    warnings: Vec<(u16, String)>,
+    /// `RAND(constant)` generators of this statement, one per call in it.
+    seeded: HashMap<usize, Rand>,
+    /// State of `RAND()`.
+    random: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    data: Mutex<Data>,
+    /// Counts evaluations of volatile functions, so that a result that used one is not cached.
+    volatile_calls: AtomicU64,
+}
+
+#[derive(Clone, Default)]
+pub struct SessionFunctions(Arc<Inner>);
+
+impl std::fmt::Debug for SessionFunctions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionFunctions")
+    }
+}
+
+/// Session state is not part of a configuration's value.
+impl PartialEq for SessionFunctions {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SessionFunctions {}
+
+impl SessionFunctions {
+    fn data(&self) -> MutexGuard<'_, Data> {
+        self.0.data.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin_statement(&self, last_insert_id: u64) {
+        let mut data = self.data();
+        data.depth += 1;
+        if data.depth == 1 {
+            data.previous_insert_id = last_insert_id;
+            data.last_insert_id = None;
+            data.warnings.clear();
+            data.seeded.clear();
+        }
+    }
+
+    /// `None` while an outer statement still runs.
+    pub(crate) fn end_statement(&self, outcome: StatementOutcome) -> Option<StatementEnd> {
+        let mut data = self.data();
+        data.depth = data.depth.saturating_sub(1);
+        if data.depth > 0 {
+            return None;
+        }
+        match outcome {
+            StatementOutcome::Rows(n) => {
+                data.row_count = -1;
+                data.found_rows = n;
+            }
+            StatementOutcome::Affected(n) => data.row_count = n.min(i64::MAX as u64) as i64,
+            StatementOutcome::Failed => data.row_count = -1,
+        }
+        Some(StatementEnd {
+            warnings: std::mem::take(&mut data.warnings),
+            last_insert_id: data.last_insert_id,
+            previous_insert_id: data.previous_insert_id,
+        })
+    }
+
+    pub(crate) fn reset(&self) {
+        *self.data() = Data::default();
+    }
+
+    pub(super) fn warn(&self, code: u16, message: String) {
+        let mut data = self.data();
+        if data.warnings.len() < MAX_WARNINGS {
+            data.warnings.push((code, message));
+        }
+    }
+
+    pub(super) fn row_count(&self) -> i64 {
+        self.data().row_count
+    }
+
+    pub(super) fn found_rows(&self) -> u64 {
+        self.data().found_rows
+    }
+
+    pub(super) fn set_last_insert_id(&self, id: u64) {
+        self.data().last_insert_id = Some(id);
+    }
+
+    pub(super) fn new_last_insert_id(&self) -> Option<u64> {
+        self.data().last_insert_id
+    }
+
+    /// The next number of the `RAND(constant)` call at `call`, seeded on its first use.
+    pub(super) fn seeded_rand(&self, call: usize, seed: impl FnOnce() -> u32) -> f64 {
+        if let Some(rand) = self.data().seeded.get_mut(&call) {
+            return rand.draw();
+        }
+        let mut rand = Rand::seeded(seed());
+        let out = rand.draw();
+        self.data().seeded.insert(call, rand);
+        out
+    }
+
+    /// A number in `[0, 1)` for `RAND()`.
+    pub(super) fn random(&self) -> f64 {
+        let mut data = self.data();
+        if data.random == 0 {
+            let mut seed = [0u8; 8];
+            // Without the OS source the sequence is still different for each session object.
+            data.random = match getrandom::getrandom(&mut seed) {
+                Ok(()) => u64::from_le_bytes(seed) | 1,
+                Err(_) => Arc::as_ptr(&self.0) as u64 | 1,
+            };
+        }
+        // xorshift64*
+        let mut x = data.random;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        data.random = x;
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+
+    pub(crate) fn count_volatile_call(&self) {
+        self.0.volatile_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn volatile_calls(&self) -> u64 {
+        self.0.volatile_calls.load(Ordering::Relaxed)
+    }
+}

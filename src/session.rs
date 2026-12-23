@@ -33,13 +33,14 @@ use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, KeyRange,
-    QueryScope, QueryStore, SnapshotReadCtx, VirtualSchemas, check_constraint_references_column,
-    classify_param_shapes, client_rows, coerce_for_column, eval_check_constraints,
-    eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
-    eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
-    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
-    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
-    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, VirtualSchemas,
+    check_constraint_references_column, classify_param_shapes, client_rows, coerce_for_column,
+    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
+    eval_scalar_expr_with_store, eval_single_table_expr, eval_single_table_expr_with_alias,
+    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
+    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
+    execute_explain_with_options, execute_query_body, execute_select,
+    execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns,
     materialize_ctes_for_select, plan_dml_row_ranges, project_locked_rows, retain_matching_rows,
     rewrite_check_constraint_column, rewrite_check_constraint_table,
@@ -661,6 +662,8 @@ fn is_wire_text_select_candidate(stmt: &SelectStmt<'_>, default_db: Option<&str>
         && stmt.group_by.is_empty()
         && stmt.having.is_none()
         && !stmt.where_clause.as_ref().is_some_and(expr_has_subquery)
+        // May sleep or wait for a lock, which the fast path's catalog lock forbids.
+        && !stmt.where_clause.as_ref().is_some_and(crate::exec::expr_is_volatile)
         && stmt.order_by.len() <= 4
         && stmt
             .order_by
@@ -703,6 +706,8 @@ pub struct SessionConfig {
     /// Maximum query blocks (subqueries, derived tables, CTEs, views) inside each other
     /// (default: `63`, as in MySQL 8.4). Expression depth is `parser::MAX_EXPR_DEPTH`.
     pub max_nesting: usize,
+    /// What the functions of the session keep between statements.
+    pub functions: crate::exec::SessionFunctions,
     /// Configured database name for this session (validated by `USE` / `COM_INIT_DB`).
     pub database: Option<String>,
     /// Connection identifier assigned by the protocol server (`0` for local CLI sessions).
@@ -800,6 +805,7 @@ impl Default for SessionConfig {
             connection_id: 0,
             port: 0,
             collation_connection: "utf8mb4_bin".to_owned(),
+            functions: Default::default(),
             force_full_scan: false,
             lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
             metadata_lock_wait_timeout_secs: DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
@@ -1740,7 +1746,8 @@ impl Session {
         Self::with_config(SessionConfig::default())
     }
 
-    pub fn with_config(config: SessionConfig) -> Self {
+    pub fn with_config(mut config: SessionConfig) -> Self {
+        config.functions = Default::default();
         let mut catalog = Catalog::new();
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
@@ -1775,6 +1782,7 @@ impl Session {
     }
 
     pub fn with_owned_catalog(mut config: SessionConfig, mut catalog: Catalog) -> Self {
+        config.functions = Default::default();
         if let Some(ref db) = config.database {
             if !catalog.databases_explicit() {
                 let _ = catalog.ensure_startup_database(db, false);
@@ -1840,6 +1848,7 @@ impl Session {
     }
 
     pub fn with_shared_catalog(mut config: SessionConfig, catalog: SharedCatalog) -> Self {
+        config.functions = Default::default();
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
             if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
@@ -2158,6 +2167,7 @@ impl Session {
         self.config.net_write_timeout = 60;
         self.config.sql_quote_show_create = true;
         self.config.information_schema_stats_expiry = 86400;
+        self.config.functions.reset();
         self.config.sort_buffer_size = DEFAULT_SORT_BUFFER_SIZE;
         self.config.tmp_table_size = DEFAULT_TMP_TABLE_SIZE;
         self.config.max_heap_table_size = DEFAULT_TMP_TABLE_SIZE;
@@ -2505,7 +2515,18 @@ impl Session {
     pub fn execute_one_wire(&mut self, sql: &str) -> Result<WireQueryOutput, SqlError> {
         self.sync_live_observability_config();
         let embedded_start = self.observability.is_none().then(Instant::now);
+        self.config.functions.begin_statement(self.last_insert_id);
         let res = self.execute_one_wire_inner(sql);
+        self.end_function_statement(match &res {
+            Ok(WireQueryOutput::Rows { rows, .. }) => StatementOutcome::Rows(rows.len() as u64),
+            Ok(WireQueryOutput::WireTextRows { batch, .. }) => {
+                StatementOutcome::Rows(batch.rows.len() as u64)
+            }
+            Ok(WireQueryOutput::Exec { affected_rows, .. }) => {
+                StatementOutcome::Affected(*affected_rows)
+            }
+            Err(_) => StatementOutcome::Failed,
+        });
         if let Some(t0) = embedded_start {
             self.record_embedded_query(sql, t0, res.is_err());
         }
@@ -2642,12 +2663,14 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         self.sync_live_observability_config();
         let embedded_start = self.observability.is_none().then(Instant::now);
+        self.config.functions.begin_statement(self.last_insert_id);
         let res = self.execute_with_params_in_db_and_meta_inner(
             sql,
             params,
             prepare_db,
             string_wire_params,
         );
+        self.end_function_statement(Self::outcome_of(res.as_ref()));
         if let Some(t0) = embedded_start {
             self.record_embedded_query(sql, t0, res.is_err());
         }
@@ -5323,6 +5346,52 @@ impl Session {
     }
 
     pub fn execute_statement(
+        &mut self,
+        stmt: &Statement<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        self.config.functions.begin_statement(self.last_insert_id);
+        let result = self.execute_statement_inner(stmt, params);
+        self.end_function_statement(Self::outcome_of(result.as_ref()));
+        result
+    }
+
+    fn outcome_of(result: Result<&QueryOutput, &SqlError>) -> StatementOutcome {
+        match result {
+            Ok(QueryOutput::Rows { rows, .. }) => StatementOutcome::Rows(rows.len() as u64),
+            Ok(QueryOutput::Exec { affected_rows, .. }) => {
+                StatementOutcome::Affected(*affected_rows)
+            }
+            Err(_) => StatementOutcome::Failed,
+        }
+    }
+
+    /// Hands what the statement's functions left to the session.
+    fn end_function_statement(&mut self, outcome: StatementOutcome) {
+        let Some(end) = self.config.functions.end_statement(outcome) else {
+            return;
+        };
+        self.last_warnings.extend(
+            end.warnings
+                .into_iter()
+                .map(|(code, message)| WarningEntry {
+                    level: "Warning",
+                    code,
+                    message,
+                }),
+        );
+        // `LAST_INSERT_ID(x)` holds unless the statement also generated an id.
+        if let Some(id) = end.last_insert_id
+            && self.last_insert_id == end.previous_insert_id
+        {
+            self.last_insert_id = id;
+            if self.last_ok_insert_id == 0 {
+                self.last_ok_insert_id = id;
+            }
+        }
+    }
+
+    fn execute_statement_inner(
         &mut self,
         stmt: &Statement<'_>,
         params: &[Value],

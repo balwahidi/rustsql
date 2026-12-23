@@ -13,6 +13,10 @@ use std::sync::OnceLock;
 use super::*;
 
 mod numeric;
+mod state;
+
+pub use state::SessionFunctions;
+pub(crate) use state::StatementOutcome;
 
 /// What type inference knows about one argument.
 pub(super) struct ArgType<'e, 'a> {
@@ -121,6 +125,36 @@ impl ResultType {
 pub(super) enum CollationRule {
     /// The result is not a string.
     Numeric,
+    /// A string with the collation of the string arguments that this selects by position, or of
+    /// the connection if none of those is a string.
+    Text(fn(usize) -> bool),
+}
+
+/// The collation of a call of `f`; `arg` gives the collation of an argument.
+pub(super) fn result_collation(
+    f: &Function,
+    argc: usize,
+    connection: Collation,
+    mut arg: impl FnMut(usize) -> Result<DerivedCollation, SqlError>,
+) -> Result<DerivedCollation, SqlError> {
+    let CollationRule::Text(uses) = f.collation else {
+        return Ok(DerivedCollation::new(
+            Collation::Binary,
+            Coercibility::Numeric,
+        ));
+    };
+    let mut all = DerivedCollation::ignorable();
+    for i in (0..argc).filter(|&i| uses(i)) {
+        let c = arg(i)?;
+        if c.coercibility != Coercibility::Numeric {
+            all = resolve_binary_collation(all, c, None)?;
+        }
+    }
+    Ok(if all.coercibility == Coercibility::Ignorable {
+        DerivedCollation::new(connection, Coercibility::Coercible)
+    } else {
+        all
+    })
 }
 
 pub(super) struct Function {
@@ -211,6 +245,107 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
             self.upsert,
             self.subq.as_deref_mut(),
         )
+    }
+
+    pub(super) fn warn(&self, code: u16, message: String) {
+        self.ctx.config.functions.warn(code, message);
+    }
+
+    /// The call as an error message shows it.
+    pub(super) fn text_of_call(&self) -> String {
+        let args: Vec<String> = self
+            .args
+            .iter()
+            .map(|a| format_expr_brief(a, self.scope))
+            .collect();
+        format!("{}({})", self.name.to_ascii_lowercase(), args.join(","))
+    }
+
+    pub(super) fn out_of_range(&self, what: &str) -> SqlError {
+        SqlError::unsigned_out_of_range(
+            format!("{what} value is out of range in '{}'", self.text_of_call()),
+            Some(self.span),
+        )
+    }
+
+    /// The string form of the value of argument `i`.
+    pub(super) fn text_of(&self, i: usize, v: &EvalValue<'_>) -> String {
+        argument_text(&self.args[i], v)
+    }
+
+    pub(super) fn bytes_of(&self, i: usize, v: &EvalValue<'_>) -> Vec<u8> {
+        match v {
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.to_vec(),
+            EvalValue::Bit { value, width } => bit_to_be_bytes(*value, *width),
+            v => self.text_of(i, v).into_bytes(),
+        }
+    }
+
+    /// Whether the string `v` of argument `i` is read as a number: a hexadecimal or bit literal.
+    fn is_number_literal(&self, i: usize) -> bool {
+        matches!(
+            self.args[i].kind,
+            ExprKind::HexLit(_) | ExprKind::BitLit(..)
+        )
+    }
+
+    /// The value of argument `i` as a `DOUBLE`, with MySQL's warning for a string that is not
+    /// a number. `NULL` gives 0.
+    pub(super) fn real(&self, i: usize, v: &EvalValue<'_>) -> f64 {
+        match v {
+            EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {}
+            EvalValue::Bytes(_) if !self.is_number_literal(i) => {}
+            EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
+                // `2024-01-02 03:04:05` is the number 20240102030405.
+                let text = eval_value_to_string(v);
+                let digits: String = text
+                    .char_indices()
+                    .filter(|&(at, c)| c.is_ascii_digit() || c == '.' || (c == '-' && at == 0))
+                    .map(|(_, c)| c)
+                    .collect();
+                return digits.parse().unwrap_or(0.0);
+            }
+            v => return eval_as_f64(v).unwrap_or(0.0),
+        }
+        let text = self.text_of(i, v);
+        match text.trim().parse::<f64>() {
+            Ok(f) if f.is_finite() => f,
+            _ => {
+                if !text.trim().is_empty() {
+                    self.warn(1292, format!("Truncated incorrect DOUBLE value: '{text}'"));
+                }
+                parse_leading_f64_mysql(&text)
+            }
+        }
+    }
+
+    /// The value of argument `i` as an integer: numbers are rounded, strings read up to the
+    /// first other character. `NULL` gives 0.
+    pub(super) fn integer(&self, i: usize, v: &EvalValue<'_>) -> i128 {
+        match v {
+            EvalValue::Int(n) => *n,
+            EvalValue::UInt(u) => i128::from(*u),
+            EvalValue::Decimal(d) => d.to_i128_rounded(),
+            EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
+                self.leading_integer(i, v)
+            }
+            EvalValue::Bytes(_) if !self.is_number_literal(i) => self.leading_integer(i, v),
+            v => self.real(i, v).round_ties_even() as i128,
+        }
+    }
+
+    fn leading_integer(&self, i: usize, v: &EvalValue<'_>) -> i128 {
+        let text = self.text_of(i, v);
+        let trimmed = text.trim();
+        if let Ok(n) = trimmed.parse::<i128>() {
+            return n;
+        }
+        self.warn(1292, format!("Truncated incorrect INTEGER value: '{text}'"));
+        let end = trimmed
+            .char_indices()
+            .find(|&(at, c)| !(c.is_ascii_digit() || (at == 0 && (c == '-' || c == '+'))))
+            .map_or(trimmed.len(), |(at, _)| at);
+        trimmed[..end].parse().unwrap_or(0)
     }
 
     /// All argument values, or `None` if one is `NULL`.

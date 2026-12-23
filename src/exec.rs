@@ -2,6 +2,10 @@ mod correlated;
 mod functions;
 mod scan;
 
+pub use functions::SessionFunctions;
+pub(crate) use functions::StatementOutcome;
+pub(crate) use scan::expr_is_volatile;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -10462,8 +10466,14 @@ fn infer_expr_collation(
                     collation: session_connection_collation(ctx),
                     coercibility: Coercibility::Coercible,
                 }),
-                _ => match functions::lookup(name).map(|f| f.collation) {
-                    Some(functions::CollationRule::Numeric) | None => Ok(numeric),
+                _ => match functions::lookup(name) {
+                    Some(f) => functions::result_collation(
+                        f,
+                        args.len(),
+                        session_connection_collation(ctx),
+                        |i| infer_expr_collation(&args[i], scope, aliases, ctx),
+                    ),
+                    None => Ok(numeric),
                 },
             }
         }
@@ -12109,6 +12119,8 @@ fn eval_scalar_subquery_val(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::Scalar(v)) = sq.cache.get(&key) {
         return Ok(v.clone());
     }
@@ -12159,7 +12171,7 @@ fn eval_scalar_subquery_val(
         1 => rows.pop().expect("1 row").pop().expect("1 col"),
         _ => return Err(SqlError::subquery_more_than_one_row(Some(expr_span))),
     };
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Scalar(val.clone()));
     }
     Ok(val)
@@ -12186,6 +12198,8 @@ fn eval_exists_subquery(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::Exists(b)) = sq.cache.get(&key) {
         return Ok(*b);
     }
@@ -12228,7 +12242,7 @@ fn eval_exists_subquery(
             !rows.is_empty()
         }
     };
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Exists(exists));
     }
     Ok(exists)
@@ -12259,6 +12273,8 @@ fn eval_in_subquery(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) {
         let resolved =
             resolve_binary_collation(lhs_coll, cached.rhs_collation, Some(expr_span))?.collation;
@@ -12328,7 +12344,7 @@ fn eval_in_subquery(
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
             unreachable!();
@@ -12421,6 +12437,8 @@ fn eval_quantified_subquery(
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
+    // A result that used a volatile function is not kept.
+    let calls = ctx.config.functions.volatile_calls();
     if is_uncorrelated && let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) {
         let resolved =
             resolve_binary_collation(lhs_coll, cached.rhs_collation, Some(expr_span))?.collation;
@@ -12489,7 +12507,7 @@ fn eval_quantified_subquery(
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
-    if is_uncorrelated {
+    if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
             unreachable!();
@@ -13798,19 +13816,24 @@ fn eval_scalar_func<'a>(
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
     match func {
-        ScalarFunc::Registry(f) => (f.eval)(&mut functions::Call {
-            name,
-            args,
-            span,
-            scope,
-            src,
-            aliases,
-            ctx,
-            params,
-            context,
-            upsert,
-            subq,
-        }),
+        ScalarFunc::Registry(f) => {
+            if (f.volatile)(args.len()) {
+                ctx.config.functions.count_volatile_call();
+            }
+            (f.eval)(&mut functions::Call {
+                name,
+                args,
+                span,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq,
+            })
+        }
         ScalarFunc::Coalesce => {
             for a in args {
                 let v = eval_expr_with_upsert(

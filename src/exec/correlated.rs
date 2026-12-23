@@ -174,6 +174,16 @@ impl CorrelatedQuery {
         {
             return Ok(None);
         }
+        // The terms are memoized by their outer values, which a volatile function ignores.
+        let projects_volatile = stmt.projection.iter().any(
+            |p| matches!(p, SelectProjectionItem::Expr { expr, .. } if expr_is_volatile(expr)),
+        );
+        let joins_volatile = (stmt.joins.iter())
+            .filter_map(|j| j.on.as_ref())
+            .any(expr_is_volatile);
+        if expr_is_volatile(where_clause) || projects_volatile || joins_volatile {
+            return Ok(None);
+        }
         if let Some(limit) = stmt.limit {
             let limit = limit.resolve(params)?;
             if limit.offset > 0 || limit.count == 0 {
