@@ -2846,6 +2846,8 @@ pub struct SharedCatalog {
     /// while holding this `RwLock`.
     stats_cache: Arc<RwLock<HashMap<String, Arc<TableStats>>>>,
     auto_inc: Arc<Mutex<HashMap<u32, u128>>>,
+    /// A mark in `auto_inc` has advanced since [`SharedCatalog::persist_auto_inc`] last looked.
+    auto_inc_dirty: Arc<AtomicBool>,
     /// Block O: lock-free pager stats handle captured at open time (no `L2` needed to read).
     pager_stats: Option<Arc<crate::storage::pager::PagerStats>>,
     /// Block O: immutable recovery telemetry captured at open time.
@@ -2903,6 +2905,7 @@ impl SharedCatalog {
             stats_version: Arc::new(AtomicU64::new(1)),
             stats_cache: Arc::new(RwLock::new(initial_stats)),
             auto_inc: Arc::new(Mutex::new(HashMap::new())),
+            auto_inc_dirty: Arc::new(AtomicBool::new(false)),
             pager_stats,
             recovery_metrics,
             halted_flag,
@@ -2922,6 +2925,7 @@ impl SharedCatalog {
         let entry = map.entry(table_id).or_insert(1);
         let start = (*entry).max(u128::from(floor.max(1)));
         *entry = start.saturating_add(u128::from(count));
+        self.auto_inc_dirty.store(true, Ordering::Release);
         start.min(u128::from(u64::MAX)) as u64
     }
 
@@ -2950,6 +2954,7 @@ impl SharedCatalog {
             return None;
         }
         *entry = end + 1;
+        self.auto_inc_dirty.store(true, Ordering::Release);
         Some(start as u64)
     }
 
@@ -2974,6 +2979,46 @@ impl SharedCatalog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(table_id).or_insert(1);
         *entry = (*entry).max(u128::from(val) + 1);
+        self.auto_inc_dirty.store(true, Ordering::Release);
+    }
+
+    /// Saves the `AUTO_INCREMENT` marks that are ahead of the catalog: values of rows that were
+    /// rolled back, or not committed yet, are then not handed out again after a restart. Cheap
+    /// when nothing was reserved since the last call. While DDL holds or waits for the schema it
+    /// does nothing, and the next call tries again.
+    pub fn persist_auto_inc(&self) -> Result<(), SqlError> {
+        if self.wal.is_none() || !self.auto_inc_dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let Some(_schema_read) = self.schema_lock.try_read() else {
+            self.auto_inc_dirty.store(true, Ordering::Release);
+            return Ok(());
+        };
+        let maybe_ticket = {
+            let _cp_read = self.checkpoint_gate.read();
+            let mut cat = self.lock();
+            let marks: HashMap<u32, u64> = self
+                .auto_inc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(&table_id, &mark)| (table_id, mark.min(u128::from(u64::MAX)) as u64))
+                .collect();
+            match cat.persistent_store_mut() {
+                Some(store) => store
+                    .raise_auto_inc_staged(&marks)
+                    .map_err(SqlError::from)?,
+                None => None,
+            }
+        };
+        if let Some(ticket) = maybe_ticket
+            && self
+                .commit_staged_ticket_no_checkpoint(ticket)
+                .map_err(SqlError::from)?
+        {
+            self.try_checkpoint().map_err(SqlError::from)?;
+        }
+        Ok(())
     }
 
     /// Resets the tracked `AUTO_INCREMENT` counter for `table_id` back to 1 (used by `TRUNCATE TABLE`).

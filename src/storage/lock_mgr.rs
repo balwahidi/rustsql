@@ -55,6 +55,18 @@ impl SchemaLock {
         }
     }
 
+    /// [`Self::read`] without waiting: `None` while a writer is active or queued.
+    pub fn try_read(self: &Arc<Self>) -> Option<SchemaReadGuard> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.writer_active || st.waiting_writers > 0 {
+            return None;
+        }
+        st.readers += 1;
+        Some(SchemaReadGuard {
+            lock: Arc::clone(self),
+        })
+    }
+
     /// Acquires exclusive write access (drains active readers and blocks new readers until done).
     pub fn write(self: &Arc<Self>) -> SchemaWriteGuard {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);

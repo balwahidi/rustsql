@@ -1497,3 +1497,57 @@ fn startup_removes_spill_directories_of_dead_processes_only() {
         assert!(kept.join("sort_1.run").exists(), "{}", kept.display());
     }
 }
+
+// ============================================================================
+// 11. AUTO_INCREMENT values are not handed out again after a restart
+// ============================================================================
+
+/// Inserts one row and returns its `AUTO_INCREMENT` value (below 251).
+fn insert_id(client: &mut Client, table: &str) -> u8 {
+    let sql = format!("INSERT INTO app.{table} (v) VALUES (0)");
+    client.command(COM_QUERY, sql.as_bytes()).unwrap()[2]
+}
+
+fn shut_down(mut server: Server) {
+    server.connect().query_bytes(b"SHUTDOWN").unwrap();
+    wait_exit(&mut server);
+}
+
+#[test]
+fn auto_increment_values_of_lost_rows_stay_used_after_a_restart() {
+    let tmp = TempDir::new("auto_inc");
+    let data = tmp.join("data");
+    let server = Server::start(&data);
+    let mut client = server.connect();
+    for table in ["rolled_back", "open", "emptied"] {
+        let sql = format!("CREATE TABLE app.{table} (id INT AUTO_INCREMENT PRIMARY KEY, v INT)");
+        client.query_bytes(sql.as_bytes()).unwrap();
+        assert_eq!(insert_id(&mut client, table), 1);
+    }
+    client.query_bytes(b"BEGIN").unwrap();
+    assert_eq!(insert_id(&mut client, "rolled_back"), 2);
+    assert_eq!(insert_id(&mut client, "rolled_back"), 3);
+    client.query_bytes(b"ROLLBACK").unwrap();
+    assert_eq!(insert_id(&mut client, "emptied"), 2);
+    client.query_bytes(b"TRUNCATE TABLE app.emptied").unwrap();
+    drop(client);
+    shut_down(server);
+
+    let server = Server::start(&data);
+    let mut client = server.connect();
+    assert_eq!(insert_id(&mut client, "rolled_back"), 4);
+    assert_eq!(
+        insert_id(&mut client, "emptied"),
+        1,
+        "TRUNCATE starts again"
+    );
+    // Held by a transaction that is open when the server is killed.
+    client.query_bytes(b"BEGIN").unwrap();
+    assert_eq!(insert_id(&mut client, "open"), 2);
+    assert_eq!(insert_id(&mut client, "open"), 3);
+    std::thread::sleep(Duration::from_millis(2500));
+    drop(server); // killed
+
+    let server = Server::start(&data);
+    assert_eq!(insert_id(&mut server.connect(), "open"), 4);
+}

@@ -3396,6 +3396,38 @@ impl PersistentStore {
 
     /// Stages (without performing WAL sync under L2) seeding or creating a startup database
     /// for `SharedCatalog::ensure_startup_database`.
+    /// Raises `next_auto_inc` of the tables whose entry in `marks` (by table id, the next value
+    /// to hand out) is ahead of the catalog. `None` when there is nothing to write.
+    pub(crate) fn raise_auto_inc_staged(
+        &mut self,
+        marks: &HashMap<u32, u64>,
+    ) -> Result<Option<StagedCommitTicket>, StorageError> {
+        if self.standby_mode || self.check_halted().is_err() {
+            return Ok(None);
+        }
+        let ahead: Vec<(String, u64)> = self
+            .latest_entries_for_writer()
+            .iter()
+            .filter_map(|(name, entry)| {
+                let mark = *marks.get(&entry.table_id)?;
+                (mark > entry.next_auto_inc).then(|| (name.clone(), mark))
+            })
+            .collect();
+        if ahead.is_empty() {
+            return Ok(None);
+        }
+        let mut overlay = self.begin_overlay()?;
+        let entries = Arc::make_mut(&mut overlay.staged_entries);
+        for (name, mark) in ahead {
+            if let Some(entry) = entries.get_mut(&name) {
+                entry.next_auto_inc = mark;
+            }
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(&mut overlay)?;
+        self.stage_commit(overlay)
+    }
+
     pub fn ensure_startup_database_staged(
         &mut self,
         db: &str,

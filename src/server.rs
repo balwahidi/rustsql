@@ -4,6 +4,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -325,6 +326,10 @@ fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
 /// Creating this file in the data directory asks the server to stop.
 pub const STOP_FILE_NAME: &str = "rustsql.stop";
 
+/// How often `AUTO_INCREMENT` values of uncommitted and rolled-back rows are written down. A
+/// server that is killed can hand out again only those that it handed out within this time.
+const AUTO_INC_SAVE_INTERVAL: Duration = Duration::from_millis(500);
+
 /// How long shutdown waits for connections to end before it closes their sockets, and again
 /// before it goes on without them.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -341,6 +346,8 @@ pub struct LoopbackServer {
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    /// Saves `AUTO_INCREMENT` marks every [`AUTO_INC_SAVE_INTERVAL`]; dropping the sender ends it.
+    auto_inc_saver: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Block O: server-wide observability registry shared with every connection.
     observability: ObservabilityRegistry,
     /// Block O: optional loopback metrics/health HTTP server.
@@ -785,6 +792,28 @@ impl LoopbackServer {
                 }
             })?;
 
+        let auto_inc_saver = if catalog.data_dir().is_some() {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let counters = catalog.clone();
+            let saver = thread::Builder::new()
+                .name("rustsql-auto-inc".to_owned())
+                .spawn(move || {
+                    while stopped.recv_timeout(AUTO_INC_SAVE_INTERVAL)
+                        == Err(RecvTimeoutError::Timeout)
+                    {
+                        if let Err(err) = counters.persist_auto_inc() {
+                            log::write(
+                                LogLevel::Warn,
+                                &format!("AUTO_INCREMENT values were not saved: {}", err.message),
+                            );
+                        }
+                    }
+                })?;
+            Some((stop, saver))
+        } else {
+            None
+        };
+
         let server = Self {
             local_addr,
             database: config.database,
@@ -796,6 +825,7 @@ impl LoopbackServer {
             active_connections,
             shutdown,
             accept_thread: Some(accept_thread),
+            auto_inc_saver,
             observability,
             metrics_server,
             backup_base_dir,
@@ -906,7 +936,17 @@ impl LoopbackServer {
     /// flushes/syncs the catalog cleanly.
     pub fn shutdown(&mut self) {
         self.stop_listening();
+        self.save_auto_inc();
         let _ = self.catalog.flush();
+    }
+
+    fn save_auto_inc(&self) {
+        if let Err(err) = self.catalog.persist_auto_inc() {
+            log::write(
+                LogLevel::Warn,
+                &format!("AUTO_INCREMENT values were not saved: {}", err.message),
+            );
+        }
     }
 
     /// Writes a line to the server's log.
@@ -1004,6 +1044,7 @@ impl LoopbackServer {
                 ),
             );
         }
+        self.save_auto_inc();
         self.catalog.flush()
     }
 
@@ -1024,6 +1065,10 @@ impl LoopbackServer {
         }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
+        }
+        if let Some((stop, saver)) = self.auto_inc_saver.take() {
+            drop(stop);
+            let _ = saver.join();
         }
     }
 }
