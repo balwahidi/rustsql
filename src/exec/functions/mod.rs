@@ -283,40 +283,13 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 
     /// Whether the string `v` of argument `i` is read as a number: a hexadecimal or bit literal.
     fn is_number_literal(&self, i: usize) -> bool {
-        matches!(
-            self.args[i].kind,
-            ExprKind::HexLit(_) | ExprKind::BitLit(..)
-        )
+        is_number_literal(&self.args[i])
     }
 
     /// The value of argument `i` as a `DOUBLE`, with MySQL's warning for a string that is not
     /// a number. `NULL` gives 0.
     pub(super) fn real(&self, i: usize, v: &EvalValue<'_>) -> f64 {
-        match v {
-            EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {}
-            EvalValue::Bytes(_) if !self.is_number_literal(i) => {}
-            EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
-                // `2024-01-02 03:04:05` is the number 20240102030405.
-                let text = eval_value_to_string(v);
-                let digits: String = text
-                    .char_indices()
-                    .filter(|&(at, c)| c.is_ascii_digit() || c == '.' || (c == '-' && at == 0))
-                    .map(|(_, c)| c)
-                    .collect();
-                return digits.parse().unwrap_or(0.0);
-            }
-            v => return eval_as_f64(v).unwrap_or(0.0),
-        }
-        let text = self.text_of(i, v);
-        match text.trim().parse::<f64>() {
-            Ok(f) if f.is_finite() => f,
-            _ => {
-                if !text.trim().is_empty() {
-                    self.warn(1292, format!("Truncated incorrect DOUBLE value: '{text}'"));
-                }
-                parse_leading_f64_mysql(&text)
-            }
-        }
+        double_of(&self.args[i], v, self.ctx)
     }
 
     /// The value of argument `i` as an integer: numbers are rounded, strings read up to the
@@ -365,4 +338,80 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 /// Whether the call `name(..)` with `argc` arguments must be evaluated each time.
 pub(super) fn is_volatile(name: &str, argc: usize) -> bool {
     lookup(name).is_some_and(|f| (f.volatile)(argc))
+}
+
+fn is_number_literal(expr: &Expr<'_>) -> bool {
+    matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..))
+}
+
+fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> f64 {
+    let warn = |text: &str| {
+        let message = format!("Truncated incorrect DOUBLE value: '{text}'");
+        ctx.config.functions.warn(1292, message);
+    };
+    match v {
+        EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {}
+        EvalValue::Bytes(_) if !is_number_literal(arg) => {}
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
+            // `2024-01-02 03:04:05` is the number 20240102030405.
+            let digits: String = eval_value_to_string(v)
+                .char_indices()
+                .filter(|&(at, c)| c.is_ascii_digit() || c == '.' || (c == '-' && at == 0))
+                .map(|(_, c)| c)
+                .collect();
+            return digits.parse().unwrap_or(0.0);
+        }
+        v => return eval_as_f64(v).unwrap_or(0.0),
+    }
+    let text = argument_text(arg, v);
+    match text.trim().parse::<f64>() {
+        Ok(f) if f.is_finite() => f,
+        _ => {
+            if !text.trim().is_empty() {
+                warn(&text);
+            }
+            parse_leading_f64_mysql(&text)
+        }
+    }
+}
+
+/// A string, temporal or hexadecimal argument of `ABS`, `CEIL`, `FLOOR` or `ROUND` as the number
+/// MySQL computes with.
+pub(super) fn numeric_argument<'a>(
+    arg: &Expr<'_>,
+    v: EvalValue<'a>,
+    ctx: EvalCtx<'_>,
+) -> EvalValue<'a> {
+    match v {
+        EvalValue::Bytes(ref b) if is_number_literal(arg) => {
+            EvalValue::UInt(b.iter().fold(0, |acc, &b| acc << 8 | u64::from(b)))
+        }
+        EvalValue::Text(_)
+        | EvalValue::Json(_)
+        | EvalValue::Bytes(_)
+        | EvalValue::RawStringBytes(_)
+        | EvalValue::Date(_)
+        | EvalValue::DateTime(_)
+        | EvalValue::Time(_) => EvalValue::Float(double_of(arg, &v, ctx)),
+        v => v,
+    }
+}
+
+/// Whether [`numeric_argument`] makes a `DOUBLE` of arguments of this type.
+pub(super) fn read_as_double(arg: &Expr<'_>, col: ColumnType) -> bool {
+    !is_number_literal(arg)
+        && matches!(
+            col,
+            ColumnType::Varchar(_)
+                | ColumnType::Char(_)
+                | ColumnType::Text
+                | ColumnType::VarBinary(_)
+                | ColumnType::Binary(_)
+                | ColumnType::Blob
+                | ColumnType::Json
+                | ColumnType::Date
+                | ColumnType::DateTime
+                | ColumnType::Timestamp
+                | ColumnType::Time
+        )
 }

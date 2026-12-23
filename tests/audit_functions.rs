@@ -301,3 +301,33 @@ fn numeric_column_types() {
     assert_eq!((cols[0].length, cols[0].decimals), (Some(8), 6));
     assert_eq!(cols[3].length, Some(11));
 }
+
+#[test]
+fn abs_ceil_floor_round_read_strings_as_doubles() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("ABS('-1.5')", "1.5"),
+            ("ABS('2abc')", "2"),
+            ("ABS('')", "0"),
+            ("ABS(0x10)", "16"),
+            ("CEIL('1.5')", "2"),
+            ("CEIL('x')", "0"),
+            ("CEILING('')", "0"),
+            ("FLOOR('-1.5abc')", "-2"),
+            ("FLOOR('x')", "0"),
+            ("ROUND('2.567',1)", "2.6"),
+            ("ROUND('abc')", "0"),
+            ("ROUND('2.5')", "2"),
+            ("ROUND('-3.5e0')", "-4"),
+            (
+                "ROUND(CAST('2024-01-01 10:00:00.7' AS DATETIME(1)))",
+                "20240101100001",
+            ),
+            ("FLOOR(CAST('10:00:00' AS TIME))", "100000"),
+        ],
+    );
+    assert_eq!(run(&mut s, "SELECT ABS('2abc')"), "2");
+    assert_eq!(warning_codes(&s), [1292]);
+}

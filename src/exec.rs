@@ -9769,6 +9769,7 @@ fn infer_expr_type(
                     let (ct, nn) =
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
                     let out = match ct {
+                        _ if functions::read_as_double(&args[0], ct) => ColumnType::Double,
                         ColumnType::Float | ColumnType::Double => ColumnType::Double,
                         // A long `DECIMAL` keeps its type. Computed expressions carry the
                         // maximum precision, which says nothing about their size.
@@ -9790,6 +9791,7 @@ fn infer_expr_type(
                     let (ct, nn) =
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
                     let out = match ct {
+                        _ if functions::read_as_double(&args[0], ct) => ColumnType::Double,
                         _ if is_approximate_type(ct) => ColumnType::Double,
                         ColumnType::Decimal { precision, scale } => {
                             ColumnType::Decimal { precision, scale }
@@ -9808,6 +9810,8 @@ fn infer_expr_type(
                         nn = nn && dnn;
                     }
                     let out = match ct {
+                        ColumnType::Time => ColumnType::BigInt,
+                        _ if functions::read_as_double(&args[0], ct) => ColumnType::Double,
                         _ if is_approximate_type(ct) => ColumnType::Double,
                         ColumnType::Decimal { precision, scale } => {
                             let out_scale = match args.get(1) {
@@ -14691,7 +14695,7 @@ fn eval_scalar_func<'a>(
             let v = eval_expr_with_upsert(
                 &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            match v {
+            match functions::numeric_argument(&args[0], v, ctx) {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => i64::try_from(n)
                     .ok()
@@ -14764,6 +14768,10 @@ fn eval_scalar_func<'a>(
                 Some(ref dv) => eval_to_int_arg(dv, args[1].span)?
                     .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
                     as i32,
+            };
+            let x_val = match x_val {
+                EvalValue::Time(_) => x_val,
+                v => functions::numeric_argument(&args[0], v, ctx),
             };
             let x_val = match x_val {
                 EvalValue::Year(y) => EvalValue::Int(i128::from(y)),
@@ -14845,7 +14853,7 @@ fn eval_scalar_func<'a>(
             let v = eval_expr_with_upsert(
                 &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            match v {
+            match functions::numeric_argument(&args[0], v, ctx) {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Int(n)),
                 EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
