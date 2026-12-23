@@ -2939,6 +2939,9 @@ pub fn resolve_sysvar(
             ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1)
         };
         Ok((ColumnType::BigInt, EvalValue::Int(i128::from(secs))))
+    } else if name.eq_ignore_ascii_case("lock_wait_timeout") {
+        let secs = ctx.config.metadata_lock_wait_timeout_secs;
+        Ok((ColumnType::BigInt, EvalValue::Int(i128::from(secs))))
     } else if name.eq_ignore_ascii_case("autocommit") {
         Ok((
             ColumnType::BigInt,
@@ -3153,6 +3156,10 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
         ),
         ("innodb_lock_wait_timeout", lock_wait_secs.to_string()),
         ("local_infile", on_off(ctx.config.local_infile)),
+        (
+            "lock_wait_timeout",
+            ctx.config.metadata_lock_wait_timeout_secs.to_string(),
+        ),
         // Block O: fixed 6-decimal seconds (GLOBAL=server default, SESSION=override else server).
         ("long_query_time", format_long_query_time_us(long_query_us)),
         ("lower_case_table_names", "0".to_owned()),

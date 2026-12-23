@@ -13,11 +13,13 @@ use crate::storage::format::{
     encode_u64_key, next_prefix_key, pack_row_id,
 };
 use crate::storage::lock_mgr::{
-    ActiveLockSnapshot, LockManagerMetrics, LockWaitSnapshot, RowLockManager, SchemaLock,
+    ActiveLockSnapshot, LockManagerMetrics, LockWaitSnapshot, MetadataLocks, RowLockManager,
+    SchemaLock,
 };
 use crate::storage::mvcc::{
     BeforeImage, MvccMetrics, MvccVersionStore, RowMutation, TxWriteBuffer,
 };
+use crate::storage::pager::{PageRef, PageStore, PageVersions};
 use crate::storage::tx::{
     BackupEndFence, StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
 };
@@ -2817,10 +2819,14 @@ pub struct ConcurrencyMetrics {
 /// Thread-safe handle to a shared `Catalog` (in-memory or persistent) across concurrent sessions.
 ///
 /// Obeys the strict Stage 6 + Block R2 global lock hierarchy:
-/// `L_backup (hot_backup_lock) -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io; BackupWalTap::inner is a leaf under L4)`.
+/// `L_backup (hot_backup_lock) -> metadata_locks -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io; BackupWalTap::inner is a leaf under L4)`.
+///
+/// `L0` is held only while a statement runs, never by an idle transaction. What an open
+/// transaction keeps is a shared metadata lock on every table it used.
 #[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
+    metadata_locks: Arc<MetadataLocks>,
     schema_lock: Arc<SchemaLock>,
     checkpoint_gate: Arc<SchemaLock>,
     write_gate: Arc<WriteGate>,
@@ -2879,6 +2885,7 @@ impl SharedCatalog {
             };
         Self {
             inner: Arc::new(Mutex::new(catalog)),
+            metadata_locks: Arc::new(MetadataLocks::default()),
             schema_lock: Arc::new(SchemaLock::new()),
             checkpoint_gate: Arc::new(SchemaLock::new()),
             write_gate,
@@ -2993,6 +3000,36 @@ impl SharedCatalog {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Opens a consistent view of the committed state for one read statement.
+    ///
+    /// Persistent catalogs hand out a frozen private reader and release `L2` at once, so a slow
+    /// query never blocks other sessions. In-memory catalogs keep `L2` until the view is dropped.
+    /// Never call `lock()` or open a second view on the same thread while a view is open.
+    pub fn open_read_view(&self) -> SharedReadView<'_> {
+        let guard = self.lock();
+        // Pages and `visible_seq` are published together under `L2`.
+        let visible_seq = self.mvcc.visible_seq();
+        let state = match guard.persistent_store() {
+            Some(store) => {
+                let (epoch, versions) = store.pager().register_read_view();
+                let pages = ReadViewPages {
+                    catalog: self.clone(),
+                    epoch,
+                    versions,
+                };
+                let reader = store.frozen_reader(Box::new(pages));
+                SharedReadState::Frozen(Box::new(Catalog::from_persistent_store(reader)))
+            }
+            None => SharedReadState::Locked(guard),
+        };
+        SharedReadView { state, visible_seq }
+    }
+
+    /// Per-table metadata locks. Taken before `L0`, never while holding any other lock.
+    pub fn metadata_locks(&self) -> &Arc<MetadataLocks> {
+        &self.metadata_locks
     }
 
     pub fn schema_lock(&self) -> &Arc<SchemaLock> {
@@ -3498,6 +3535,106 @@ impl SharedCatalog {
 
     pub fn estimated_memory_bytes(&self) -> usize {
         self.lock().estimated_memory_bytes()
+    }
+}
+
+#[derive(Debug)]
+enum SharedReadState<'a> {
+    Frozen(Box<Catalog>),
+    Locked(MutexGuard<'a, Catalog>),
+}
+
+/// Committed state seen by one read statement. See [`SharedCatalog::open_read_view`].
+#[derive(Debug)]
+pub struct SharedReadView<'a> {
+    state: SharedReadState<'a>,
+    visible_seq: u64,
+}
+
+impl SharedReadView<'_> {
+    /// Commit sequence whose effects are exactly the ones this view contains.
+    pub fn visible_seq(&self) -> u64 {
+        self.visible_seq
+    }
+}
+
+impl std::ops::Deref for SharedReadView<'_> {
+    type Target = Catalog;
+
+    fn deref(&self) -> &Catalog {
+        match &self.state {
+            SharedReadState::Frozen(cat) => cat,
+            SharedReadState::Locked(guard) => guard,
+        }
+    }
+}
+
+impl std::ops::DerefMut for SharedReadView<'_> {
+    fn deref_mut(&mut self) -> &mut Catalog {
+        match &mut self.state {
+            SharedReadState::Frozen(cat) => cat,
+            SharedReadState::Locked(guard) => guard,
+        }
+    }
+}
+
+/// Serves the pages of a read view from the shared page cache, one short `L2` hold per page.
+struct ReadViewPages {
+    catalog: SharedCatalog,
+    epoch: u64,
+    versions: Arc<PageVersions>,
+}
+
+impl ReadViewPages {
+    fn read_only<T>() -> Result<T, StorageError> {
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "read views cannot modify the database",
+        )))
+    }
+}
+
+impl Drop for ReadViewPages {
+    fn drop(&mut self) {
+        self.versions.release(self.epoch);
+    }
+}
+
+impl PageStore for ReadViewPages {
+    fn page_count(&self) -> Result<u32, StorageError> {
+        let cat = self.catalog.lock();
+        Ok(cat
+            .persistent_store()
+            .map_or(0, PersistentStore::total_pages))
+    }
+
+    fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let mut cat = self.catalog.lock();
+        let store = cat
+            .persistent_store_mut()
+            .expect("read views with pages come from persistent catalogs");
+        let page = store.pager_mut().read_page_at(page_id, self.epoch)?;
+        drop(cat);
+        buf.copy_from_slice(page.as_slice());
+        Ok(())
+    }
+
+    fn write_page(&mut self, _: u32, _: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        Self::read_only()
+    }
+
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        Self::read_only()
+    }
+
+    fn truncate_pages(&mut self, _: u32) -> Result<(), StorageError> {
+        Self::read_only()
+    }
+
+    fn read_page_shared(&mut self, page_id: u32) -> Option<Result<PageRef, StorageError>> {
+        let mut cat = self.catalog.lock();
+        let store = cat.persistent_store_mut()?;
+        Some(store.pager_mut().read_page_at(page_id, self.epoch))
     }
 }
 

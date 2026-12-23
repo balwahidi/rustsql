@@ -558,6 +558,8 @@ pub struct PersistentStore {
     default_db: Option<String>,
     databases_explicit: bool,
     pending_drop_roots: Vec<u32>,
+    /// Publish epoch after which no new read view can reach a page of `pending_drop_roots`.
+    pending_drops_epoch: u64,
     staged: VecDeque<StagedTx>,
     staged_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
     staged_epoch: u64,
@@ -1002,6 +1004,7 @@ impl PersistentStore {
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
             pending_drop_roots: decoded.pending_drop_roots,
+            pending_drops_epoch: 0,
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
@@ -1029,6 +1032,38 @@ impl PersistentStore {
             }
         }
         Ok((store, report))
+    }
+
+    /// Builds the private read-only store of a read view: the committed catalog as it is now, with
+    /// every page served by `pages` as of the current publish epoch.
+    pub(crate) fn frozen_reader(&self, pages: Box<dyn crate::storage::pager::PageStore>) -> Self {
+        Self {
+            pager: Pager::for_read_view(pages, *self.pager.superblock()),
+            entries: Arc::clone(&self.entries),
+            views: Arc::clone(&self.views),
+            databases: Arc::clone(&self.databases),
+            database_collations: Arc::clone(&self.database_collations),
+            table_stats: Arc::clone(&self.table_stats),
+            default_db: self.default_db.clone(),
+            databases_explicit: self.databases_explicit,
+            pending_drop_roots: Vec::new(),
+            pending_drops_epoch: 0,
+            staged: VecDeque::new(),
+            staged_pages: HashMap::new(),
+            staged_epoch: self.staged_epoch,
+            wal: Arc::clone(&self.wal),
+            write_gate: Arc::clone(&self.write_gate),
+            halted_error: None,
+            max_tx_dirty_pages: self.max_tx_dirty_pages,
+            needs_page0_in_wal: false,
+            fpi_logged_pages: HashSet::new(),
+            last_wal_page0: None,
+            recovery_metrics: Arc::clone(&self.recovery_metrics),
+            halted_flag: Arc::clone(&self.halted_flag),
+            wal_archive_dir: None,
+            data_dir: None,
+            standby_mode: self.standby_mode,
+        }
     }
 
     /// Wraps an already-opened `Pager` paired with an in-memory WAL (backward-compatible helper).
@@ -1071,6 +1106,7 @@ impl PersistentStore {
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
             pending_drop_roots: decoded.pending_drop_roots,
+            pending_drops_epoch: 0,
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
@@ -1201,6 +1237,16 @@ impl PersistentStore {
     /// Returns `true` if dropped or truncated B+ tree pages are still pending bounded reclamation.
     pub fn has_pending_drops(&self) -> bool {
         !self.latest_pending_drops_for_writer().is_empty()
+    }
+
+    /// Returns `true` if dropped pages wait to be freed and no open read view can still need them.
+    /// Freeing them earlier would keep a copy of every page in memory for that view.
+    pub fn can_reclaim_pending_drops(&self) -> bool {
+        self.has_pending_drops()
+            && self
+                .pager
+                .oldest_read_view()
+                .is_none_or(|epoch| epoch >= self.pending_drops_epoch)
     }
 
     pub fn get_latest_entry(&self, name: &str) -> Option<&CatalogEntry> {
@@ -4760,6 +4806,11 @@ impl PersistentStore {
                     }
                     self.pager
                         .apply_committed_batch(tx.dirty_pages, tx.superblock)?;
+                    // Reclaim batches change `pending_drop_roots` but no table.
+                    let tables_changed = tx
+                        .entries
+                        .as_ref()
+                        .is_some_and(|new| !Arc::ptr_eq(new, &self.entries));
                     if let Some(new_entries) = tx.entries {
                         self.entries = new_entries;
                     }
@@ -4783,6 +4834,9 @@ impl PersistentStore {
                     }
                     if let Some(new_pending) = tx.pending_drop_roots {
                         self.pending_drop_roots = new_pending;
+                        if tables_changed {
+                            self.pending_drops_epoch = self.pager.epoch();
+                        }
                     }
                 }
                 if self.staged.is_empty() {

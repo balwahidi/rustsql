@@ -401,6 +401,18 @@ impl MvccVersionStore {
         }
     }
 
+    /// Assigns a commit sequence to a finished DDL statement so that older snapshots are
+    /// distinguishable from newer ones. Returns `(ddl_seq, oldest open snapshot)`.
+    /// Called under exclusive `L0`: no commit is staged or in flight.
+    pub fn advance_for_ddl(&self) -> (u64, u64) {
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let seq = st.next_commit_seq.max(st.visible_seq + 1);
+        st.next_commit_seq = seq + 1;
+        st.visible_seq = seq;
+        let oldest = st.active_snapshots.keys().next().copied().unwrap_or(seq);
+        (seq, oldest)
+    }
+
     /// Commits row before-images immediately (used for in-memory `SharedCatalog` where there is no
     /// async WAL sync). When no active snapshots exist, pushes zero undo entries!
     pub fn commit_immediate(&self, before_images: Vec<BeforeImage>) -> u64 {

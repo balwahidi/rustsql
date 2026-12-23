@@ -23,10 +23,10 @@ use crate::ast::{
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
 use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
-    OnDeleteAction, SharedCatalog, Table, TableSchema, ViewDef, encode_storage_table_key,
-    is_reserved_database_name, resolve_database_in_set, resolve_table_key_ci_in_map,
-    resolve_table_key_in_map, split_storage_table_key, validate_database_name,
-    validate_drop_database_fk_safety, validate_table_name,
+    OnDeleteAction, SharedCatalog, SharedReadView, Table, TableSchema, ViewDef,
+    encode_storage_table_key, is_reserved_database_name, resolve_database_in_set,
+    resolve_table_key_ci_in_map, resolve_table_key_in_map, split_storage_table_key,
+    validate_database_name, validate_drop_database_fk_safety, validate_table_name,
 };
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
@@ -60,8 +60,8 @@ use crate::spill::{
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix, next_prefix_key};
 use crate::storage::lock_mgr::{
-    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, SchemaReadGuard, TryLockResult,
-    TxLockToken,
+    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, MetadataWriteGuard,
+    SchemaReadGuard, SchemaWriteGuard, TryLockResult, TxLockToken, TxMetadataLocks,
 };
 use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, ReadViewGuard, RowMutation, TxWriteBuffer, WriteBufferSavepoint,
@@ -712,6 +712,8 @@ pub struct SessionConfig {
     pub force_full_scan: bool,
     /// Bounded row-lock wait timeout in milliseconds (default: `5000` ms -> `1205 / HY000`).
     pub lock_wait_timeout_ms: u64,
+    /// `@@lock_wait_timeout`: seconds DDL waits for transactions that use its tables.
+    pub metadata_lock_wait_timeout_secs: u64,
     /// Session transaction isolation level (default: `IsolationLevel::RepeatableRead`).
     pub isolation_level: IsolationLevel,
     // Stage 7: authenticated account identity and optional query execution time budget.
@@ -796,6 +798,7 @@ impl Default for SessionConfig {
             collation_connection: "utf8mb4_bin".to_owned(),
             force_full_scan: false,
             lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+            metadata_lock_wait_timeout_secs: DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
             isolation_level: IsolationLevel::RepeatableRead,
             // Stage 7:
             current_user: None,
@@ -1045,13 +1048,271 @@ struct CachedTableMeta {
     next_auto_inc_floor: u64,
 }
 
+/// What a statement does with a table, which decides the metadata locks it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TableAccess {
+    /// Reads or inserts: the table itself (a view also needs its base tables).
+    Direct,
+    /// Updates or deletes: also every table that foreign keys can cascade to.
+    Cascading,
+}
+
+/// `(storage key, database, table id, schema, layout)` of one base table.
+type TableMetaRow = (String, String, u32, TableSchema, TableLayoutMode);
+
+/// `(database, table)` as written in a statement.
+type TableNameRef<'a> = (Option<&'a str>, &'a str);
+
+fn metadata_lock_name(db: &str, table: &str) -> String {
+    let mut name = String::with_capacity(db.len() + table.len() + 1);
+    name.push_str(db);
+    name.push('\0');
+    name.push_str(table);
+    name.make_ascii_lowercase();
+    name
+}
+
+/// Pushes `(database, name)` of every table with a foreign key to `db.table`.
+fn push_referencing_tables(
+    metas: &[TableMetaRow],
+    db: &str,
+    table: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    for (_, child_db, _, schema, _) in metas {
+        if schema
+            .foreign_keys
+            .iter()
+            .any(|fk| fk_targets_table_in_metas(metas, child_db, fk, db, table))
+        {
+            out.push((child_db.clone(), schema.name.clone()));
+        }
+    }
+}
+
+/// Metadata locks needed to access `db.table`, following views and foreign keys.
+fn collect_metadata_lock_names(
+    cat: &Catalog,
+    db: &str,
+    table: &str,
+    access: TableAccess,
+    config: &SessionConfig,
+) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let mut metas: Option<Vec<TableMetaRow>> = None;
+    let mut queue = vec![(db.to_owned(), table.to_owned())];
+    while let Some((db, table)) = queue.pop() {
+        if is_reserved_database_name(&db) || !names.insert(metadata_lock_name(&db, &table)) {
+            continue;
+        }
+        let Some(canonical_db) = cat.resolve_database(&db) else {
+            continue;
+        };
+        if let Some(view) = cat.get_view_in_db(&canonical_db, &table) {
+            if let Ok(body) = parse_query_body_standalone(&view.definition_sql, config) {
+                let mut refs = Vec::new();
+                collect_query_table_refs(&body, &mut refs);
+                for (ref_db, ref_table) in refs {
+                    let ref_db = ref_db.unwrap_or(&canonical_db);
+                    queue.push((ref_db.to_owned(), ref_table.to_owned()));
+                }
+            }
+        } else if access == TableAccess::Cascading {
+            let metas = metas.get_or_insert_with(|| catalog_all_table_metas(cat));
+            push_referencing_tables(metas, &canonical_db, &table, &mut queue);
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Objects a DDL statement changes.
+enum DdlTargets<'a> {
+    /// Nothing that an open transaction can be using.
+    None,
+    /// Tables or views. `with_children` adds tables whose foreign keys refer to them, because
+    /// their definitions change too.
+    Tables {
+        tables: Vec<TableNameRef<'a>>,
+        with_children: bool,
+    },
+    /// Every table and view of a database.
+    Database(&'a str),
+}
+
+impl DdlTargets<'_> {
+    fn lock_names(&self, cat: &Catalog, session_db: Option<&str>) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        match self {
+            Self::None => {}
+            Self::Tables {
+                tables,
+                with_children,
+            } => {
+                let metas = with_children.then(|| catalog_all_table_metas(cat));
+                for &(db, table) in tables {
+                    let Some(db) = db.or(session_db) else {
+                        continue;
+                    };
+                    names.insert(metadata_lock_name(db, table));
+                    if let Some(metas) = &metas {
+                        let mut children = Vec::new();
+                        push_referencing_tables(metas, db, table, &mut children);
+                        names.extend(children.iter().map(|(d, t)| metadata_lock_name(d, t)));
+                    }
+                }
+            }
+            Self::Database(db) => {
+                let default_db = cat.effective_default_db();
+                let views = cat.views_entries_cloned();
+                let keys = cat
+                    .table_names()
+                    .chain(views.iter().map(|(k, _)| k.as_str()));
+                names.extend(
+                    keys.map(|k| split_storage_table_key(k, default_db))
+                        .filter(|(d, _)| d.eq_ignore_ascii_case(db))
+                        .map(|(d, t)| metadata_lock_name(d, t)),
+                );
+            }
+        }
+        names.into_iter().collect()
+    }
+}
+
+/// Exclusive access for one DDL statement: metadata locks on its tables, then `L0`.
+struct DdlLocks {
+    sc: SharedCatalog,
+    schema_version: u64,
+    schema_lock: Option<SchemaWriteGuard>,
+    metadata_locks: MetadataWriteGuard,
+}
+
+impl Drop for DdlLocks {
+    fn drop(&mut self) {
+        if self.sc.schema_version() != self.schema_version
+            && !self.metadata_locks.names().is_empty()
+        {
+            let (seq, oldest_snapshot) = self.sc.mvcc().advance_for_ddl();
+            self.metadata_locks.mark_changed(seq, oldest_snapshot);
+        }
+        self.schema_lock = None;
+    }
+}
+
+/// How long one attempt of a DDL statement may keep new statements waiting (`L0`), and how long it
+/// may keep new transactions on its own tables waiting (metadata locks).
+const DDL_SCHEMA_LOCK_WINDOW: Duration = Duration::from_millis(50);
+const DDL_METADATA_LOCK_WINDOWS: (Duration, Duration) =
+    (Duration::from_millis(100), Duration::from_secs(1));
+/// Pause between two attempts, in which waiting statements get through.
+const DDL_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Waits for the transactions that use `targets` and for running statements, for at most
+/// `@@lock_wait_timeout` seconds (`1205`). Other sessions keep working while it waits.
+fn lock_for_ddl(
+    sc: &SharedCatalog,
+    config: &SessionConfig,
+    cancel_flag: Option<&AtomicBool>,
+    targets: &DdlTargets<'_>,
+) -> Result<DdlLocks, SqlError> {
+    let interrupted = || match cancel_flag {
+        Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(SqlError::query_interrupted())
+        }
+        _ => Ok(()),
+    };
+    let started = Instant::now();
+    let limit = Duration::from_secs(config.metadata_lock_wait_timeout_secs);
+    let mut window = DDL_METADATA_LOCK_WINDOWS.0;
+    loop {
+        interrupted()?;
+        let (names, schema_version) = {
+            let _l0 = sc.schema_lock().read();
+            let names = targets.lock_names(&sc.lock(), config.database.as_deref());
+            (names, sc.schema_version())
+        };
+        let left = limit.saturating_sub(started.elapsed());
+        if let Some(metadata_locks) =
+            sc.metadata_locks()
+                .try_exclusive(names, window.min(left), &interrupted)?
+            && let Some(schema_lock) = sc.schema_lock().write_within(DDL_SCHEMA_LOCK_WINDOW)
+        {
+            if sc.schema_version() == schema_version {
+                return Ok(DdlLocks {
+                    sc: sc.clone(),
+                    schema_version,
+                    schema_lock: Some(schema_lock),
+                    metadata_locks,
+                });
+            }
+            // Another DDL statement came first: the set of tables may have changed.
+            continue;
+        }
+        if started.elapsed() >= limit {
+            return Err(SqlError::lock_wait_timeout());
+        }
+        std::thread::sleep(DDL_RETRY_PAUSE);
+        window = (window * 2).min(DDL_METADATA_LOCK_WINDOWS.1);
+    }
+}
+
 #[derive(Debug, Default)]
 struct SessionSchemaCache {
     version: u64,
     tables: HashMap<(String, String), CachedTableMeta>,
+    metadata_lock_names: HashMap<(String, TableAccess), Arc<Vec<String>>>,
 }
 
 impl SessionSchemaCache {
+    /// Metadata locks for a statement that accesses `tables`, valid for `self.version`.
+    fn metadata_lock_names(
+        &mut self,
+        sc: &SharedCatalog,
+        tables: &[TableNameRef<'_>],
+        session_db: Option<&str>,
+        access: TableAccess,
+        config: &SessionConfig,
+    ) -> Arc<Vec<String>> {
+        let version = sc.schema_version();
+        if self.version != version {
+            self.invalidate();
+            self.version = version;
+        }
+        let mut all: Option<Arc<Vec<String>>> = None;
+        for &(db, table) in tables {
+            let Some(db) = db.or(session_db) else {
+                continue;
+            };
+            let key = (metadata_lock_name(db, table), access);
+            let names = match self.metadata_lock_names.get(&key) {
+                Some(names) => Arc::clone(names),
+                None => {
+                    // `L0` keeps a running DDL statement from publishing in between.
+                    let _l0 = sc.schema_lock().read();
+                    let names = Arc::new(collect_metadata_lock_names(
+                        &sc.lock(),
+                        db,
+                        table,
+                        access,
+                        config,
+                    ));
+                    if sc.schema_version() == version {
+                        self.metadata_lock_names.insert(key, Arc::clone(&names));
+                    }
+                    names
+                }
+            };
+            match &mut all {
+                None => all = Some(names),
+                Some(all) => {
+                    if names.iter().any(|n| !all.contains(n)) {
+                        Arc::make_mut(all).extend(names.iter().cloned());
+                    }
+                }
+            }
+        }
+        all.unwrap_or_default()
+    }
+
     fn get_or_load(
         &mut self,
         sc: &SharedCatalog,
@@ -1072,7 +1333,7 @@ impl SessionSchemaCache {
         }
         let ver = sc.schema_version();
         if self.version != ver {
-            self.tables.clear();
+            self.invalidate();
             self.version = ver;
         }
         let cache_key = (req_db.to_ascii_lowercase(), target.table_name().to_owned());
@@ -1151,6 +1412,7 @@ impl SessionSchemaCache {
 
     fn invalidate(&mut self) {
         self.tables.clear();
+        self.metadata_lock_names.clear();
         self.version = 0;
     }
 }
@@ -1159,6 +1421,9 @@ impl SessionSchemaCache {
 struct ConcurrentTx {
     tx_id: u64,
     lock_token: TxLockToken,
+    /// Keeps the definition of every table this transaction used until it ends.
+    metadata_locks: TxMetadataLocks,
+    /// Shared `L0`, held only while a statement of this transaction runs.
     schema_read_guard: Option<SchemaReadGuard>,
     read_view: Option<ReadViewGuard>,
     write_buf: TxWriteBuffer,
@@ -1185,6 +1450,7 @@ impl ConcurrentTx {
         Self {
             tx_id,
             lock_token: TxLockToken::new(tx_id, Arc::clone(sc.lock_mgr())),
+            metadata_locks: TxMetadataLocks::new(Arc::clone(sc.metadata_locks())),
             schema_read_guard: None,
             read_view: None,
             write_buf: TxWriteBuffer::default(),
@@ -1204,6 +1470,52 @@ impl ConcurrentTx {
     fn ensure_schema_read(&mut self, sc: &SharedCatalog) {
         if self.schema_read_guard.is_none() {
             self.schema_read_guard = Some(sc.schema_lock().read());
+        }
+    }
+
+    /// Starts a statement on `tables`: takes their metadata locks and then `L0`.
+    ///
+    /// Autocommit transactions need no metadata locks, because they hold `L0` until they end.
+    fn begin_table_access(
+        &mut self,
+        sc: &SharedCatalog,
+        cache: &mut SessionSchemaCache,
+        tables: &[(Option<&str>, &str)],
+        session_db: Option<&str>,
+        access: TableAccess,
+        ctx: EvalCtx<'_>,
+    ) -> Result<Arc<Vec<String>>, SqlError> {
+        self.schema_read_guard = None;
+        loop {
+            let names = if self.is_autocommit {
+                Arc::default()
+            } else {
+                let names = cache.metadata_lock_names(sc, tables, session_db, access, ctx.config);
+                self.metadata_locks
+                    .lock(&names, &|| ctx.check_cancelled())?;
+                names
+            };
+            self.ensure_schema_read(sc);
+            // DDL may have finished between resolving the names and locking them.
+            if self.is_autocommit || cache.version == sc.schema_version() {
+                return Ok(names);
+            }
+            self.schema_read_guard = None;
+        }
+    }
+
+    /// Ends a statement: from here on DDL on other tables can run.
+    fn end_table_access(&mut self) {
+        self.schema_read_guard = None;
+    }
+
+    /// Fails with `1412` if this transaction's snapshot is older than the definition of a table.
+    fn check_snapshot_covers(&self, names: &[String]) -> Result<(), SqlError> {
+        match &self.read_view {
+            Some(rv) if self.metadata_locks.changed_since(names, rv.snap_seq()) => {
+                Err(SqlError::table_definition_changed())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1346,6 +1658,9 @@ pub struct Session {
 }
 
 const MAX_PREPARED_PLAN_CACHE_ENTRIES: usize = 256;
+
+/// Default and maximum `@@lock_wait_timeout` (one year, as in MySQL).
+const DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS: u64 = 31_536_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PlanCacheKey {
@@ -1827,6 +2142,7 @@ impl Session {
         self.config.no_auto_value_on_zero = false;
         self.config.collation_connection = "utf8mb4_bin".to_owned();
         self.config.lock_wait_timeout_ms = DEFAULT_LOCK_WAIT_TIMEOUT_MS;
+        self.config.metadata_lock_wait_timeout_secs = DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS;
         self.config.cte_max_recursion_depth = DEFAULT_CTE_MAX_RECURSION_DEPTH;
         self.config.foreign_key_checks = true;
         self.config.unique_checks = true;
@@ -4652,17 +4968,8 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = if let Some(ActiveTx {
-                    state: ActiveTxState::Concurrent(tx),
-                    ..
-                }) = self.active_tx.as_mut()
-                {
-                    tx.ensure_schema_read(&sc);
-                    None
-                } else {
-                    Some(sc.schema_lock().read())
-                };
-                let mut cat = sc.lock();
+                let _schema_guard = sc.schema_lock().read();
+                let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
                     None,
@@ -4775,17 +5082,8 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = if let Some(ActiveTx {
-                    state: ActiveTxState::Concurrent(tx),
-                    ..
-                }) = self.active_tx.as_mut()
-                {
-                    tx.ensure_schema_read(&sc);
-                    None
-                } else {
-                    Some(sc.schema_lock().read())
-                };
-                let mut cat = sc.lock();
+                let _schema_guard = sc.schema_lock().read();
+                let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
                     None,
@@ -4929,17 +5227,8 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = if let Some(ActiveTx {
-                    state: ActiveTxState::Concurrent(tx),
-                    ..
-                }) = self.active_tx.as_mut()
-                {
-                    tx.ensure_schema_read(&sc);
-                    None
-                } else {
-                    Some(sc.schema_lock().read())
-                };
-                let mut cat = sc.lock();
+                let _schema_guard = sc.schema_lock().read();
+                let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
                     None,
@@ -5190,7 +5479,6 @@ impl Session {
                         // read `tx.read_view`, so eagerly pinning a transaction-level ReadView here
                         // would block MVCC undo reclamation until transaction end.
                         if self.config.isolation_level == IsolationLevel::RepeatableRead {
-                            tx.ensure_schema_read(sc);
                             tx.read_view = Some(sc.mvcc().register_snapshot());
                         }
                         ActiveTx {
@@ -6001,50 +6289,36 @@ impl Session {
                     ..
                 }) = self.active_tx.as_mut()
                 {
-                    tx.ensure_schema_read(&sc);
-                    let stmt_rv = if self.config.isolation_level == IsolationLevel::RepeatableRead {
-                        if tx.read_view.is_none() {
-                            tx.read_view = Some(sc.mvcc().register_snapshot());
-                        }
-                        None
-                    } else {
-                        Some(sc.mvcc().register_snapshot())
-                    };
-                    let snap_seq = stmt_rv
-                        .as_ref()
-                        .or(tx.read_view.as_ref())
-                        .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
-                    let snap_ctx = SnapshotReadCtx {
-                        mvcc: sc.mvcc(),
-                        snap_seq,
-                        write_buf: Some(&tx.write_buf),
-                    };
-                    let mut cat = sc.lock();
-                    return with_catalog_query_store(
-                        &mut cat,
-                        Some(snap_ctx),
+                    let mut table_refs = Vec::new();
+                    collect_expr_table_refs(expr, &mut table_refs);
+                    let names = tx.begin_table_access(
+                        &sc,
+                        &mut self.schema_cache,
+                        &table_refs,
+                        self.config.database.as_deref(),
+                        TableAccess::Direct,
+                        ctx,
+                    )?;
+                    let mut read =
+                        open_statement_read(&sc, Some(tx), self.config.isolation_level, false);
+                    tx.end_table_access();
+                    tx.check_snapshot_covers(&names)?;
+                    return read.run(
+                        &sc,
+                        Some(&tx.write_buf),
                         needs.info,
                         Some(user_filter),
                         Some(ctx),
                         |qs| eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context),
                     );
                 }
-                let _schema_guard = sc.schema_lock().read();
-                let stmt_rv = sc.mvcc().register_snapshot();
-                let snap_ctx = SnapshotReadCtx {
-                    mvcc: sc.mvcc(),
-                    snap_seq: stmt_rv.snap_seq(),
-                    write_buf: None,
+                let mut read = {
+                    let _schema_guard = sc.schema_lock().read();
+                    open_statement_read(&sc, None, self.config.isolation_level, false)
                 };
-                let mut cat = sc.lock();
-                with_catalog_query_store(
-                    &mut cat,
-                    Some(snap_ctx),
-                    needs.info,
-                    Some(user_filter),
-                    Some(ctx),
-                    |qs| eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context),
-                )
+                read.run(&sc, None, needs.info, Some(user_filter), Some(ctx), |qs| {
+                    eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context)
+                })
             }
             CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
                 Some(ActiveTxState::InMemory { tables, .. }) => {
@@ -7672,16 +7946,7 @@ impl Session {
                 }
                 CatalogBackend::Shared(sc) => {
                     let sc = sc.clone();
-                    let _schema_guard = if let Some(ActiveTx {
-                        state: ActiveTxState::Concurrent(tx),
-                        ..
-                    }) = self.active_tx.as_mut()
-                    {
-                        tx.ensure_schema_read(&sc);
-                        None
-                    } else {
-                        Some(sc.schema_lock().read())
-                    };
+                    let _schema_guard = sc.schema_lock().read();
                     let mut cat = sc.lock();
                     let eff_default = cat.effective_default_db().to_owned();
                     let views = cat.views_entries_cloned();
@@ -7885,7 +8150,7 @@ impl Session {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let _schema_guard = sc.schema_lock().read();
-                let mut cat = sc.lock();
+                let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
                     None,
@@ -7990,7 +8255,12 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::None,
+                )?;
                 let (created, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -8085,7 +8355,12 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::None,
+                )?;
                 let maybe_ticket = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -8211,7 +8486,12 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Database(db),
+                )?;
                 let (dropped_db, dropped_tids, dropped_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -8424,7 +8704,12 @@ impl Session {
                     let stats = collect_sample_stats(&schema, &rows, total, now_us, &check)?;
                     drop(rows);
                     // Phase 3: briefly acquire L0 write -> L1.5 -> L2 to persist & publish stats.
-                    let sw = sc.schema_lock().write();
+                    let sw = lock_for_ddl(
+                        &sc,
+                        &self.config,
+                        self.cancel_flag.as_deref(),
+                        &DdlTargets::None,
+                    )?;
                     let stale = sc.schema_version() != schema_ver_before;
                     if stale {
                         drop(sw);
@@ -8672,54 +8957,37 @@ impl Session {
                 ..
             }) = self.active_tx.as_mut()
             {
-                tx.ensure_schema_read(&sc);
-                let stmt_rv: Option<ReadViewGuard> = if is_non_analyze_explain {
-                    None
-                } else if self.config.isolation_level == IsolationLevel::RepeatableRead {
-                    if tx.read_view.is_none() {
-                        tx.read_view = Some(sc.mvcc().register_snapshot());
-                    }
-                    None
-                } else {
-                    Some(sc.mvcc().register_snapshot())
-                };
-                let snap_seq = stmt_rv
-                    .as_ref()
-                    .or(tx.read_view.as_ref())
-                    .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
-                let snap_ctx = SnapshotReadCtx {
-                    mvcc: sc.mvcc(),
-                    snap_seq,
-                    write_buf: Some(&tx.write_buf),
-                };
-
-                let mut cat = sc.lock();
-                with_catalog_query_store(
-                    &mut cat,
-                    Some(snap_ctx),
+                let names = tx.begin_table_access(
+                    &sc,
+                    &mut self.schema_cache,
+                    &table_refs,
+                    self.config.database.as_deref(),
+                    TableAccess::Direct,
+                    ctx,
+                )?;
+                let mut read = open_statement_read(
+                    &sc,
+                    Some(tx),
+                    self.config.isolation_level,
+                    is_non_analyze_explain,
+                );
+                tx.end_table_access();
+                tx.check_snapshot_covers(&names)?;
+                read.run(
+                    &sc,
+                    Some(&tx.write_buf),
                     needs.info,
                     Some(user_filter),
                     Some(ctx),
                     run,
                 )
             } else {
-                // Autocommit SELECT / UNION / EXPLAIN on SharedCatalog: statement-scoped SchemaLock::read + ReadView!
-                let _schema_guard = sc.schema_lock().read();
-                let stmt_rv = sc.mvcc().register_snapshot();
-                let snap_ctx = SnapshotReadCtx {
-                    mvcc: sc.mvcc(),
-                    snap_seq: stmt_rv.snap_seq(),
-                    write_buf: None,
+                // Autocommit SELECT / UNION / EXPLAIN: `L0` only while the view is opened.
+                let mut read = {
+                    let _schema_guard = sc.schema_lock().read();
+                    open_statement_read(&sc, None, self.config.isolation_level, false)
                 };
-                let mut cat = sc.lock();
-                with_catalog_query_store(
-                    &mut cat,
-                    Some(snap_ctx),
-                    needs.info,
-                    Some(user_filter),
-                    Some(ctx),
-                    run,
-                )
+                read.run(&sc, None, needs.info, Some(user_filter), Some(ctx), run)
             }
         } else {
             // Owned single-session catalog path (Stage 1-5 single-owner CLI / FaultDisk tests).
@@ -8902,7 +9170,15 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: vec![(stmt.table.schema_name(), stmt.table.table_name())],
+                        with_children: false,
+                    },
+                )?;
                 let (created_table_id, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9143,7 +9419,18 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: tables
+                            .iter()
+                            .map(|t| (t.schema_name(), t.table_name()))
+                            .collect(),
+                        with_children: true,
+                    },
+                )?;
                 let (dropped_tids, dropped_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9349,7 +9636,15 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: vec![(table.schema_name(), table.table_name())],
+                        with_children: false,
+                    },
+                )?;
                 let (table_id, target_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9600,7 +9895,15 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: vec![(stmt.name.schema_name(), stmt.name.table_name())],
+                        with_children: false,
+                    },
+                )?;
                 let maybe_ticket = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9723,7 +10026,18 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: views
+                            .iter()
+                            .map(|v| (v.schema_name(), v.table_name()))
+                            .collect(),
+                        with_children: false,
+                    },
+                )?;
                 let (changed, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9951,7 +10265,19 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: pairs
+                            .iter()
+                            .flat_map(|(from, to)| [from, to])
+                            .map(|t| (t.schema_name(), t.table_name()))
+                            .collect(),
+                        with_children: true,
+                    },
+                )?;
                 let (stale_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10119,7 +10445,22 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let mut tables = vec![(stmt.table.schema_name(), stmt.table.table_name())];
+                for action in &stmt.actions {
+                    if let AlterTableAction::AddForeignKey(fk) = action {
+                        // Existing rows are checked against the parent, so no open transaction
+                        // may have changed it.
+                        tables.push((fk.ref_table.schema_name(), fk.ref_table.table_name()));
+                    } else if let AlterTableAction::RenameTable(to) = action {
+                        tables.push((to.schema_name(), to.table_name()));
+                    }
+                }
+                let ddl_targets = DdlTargets::Tables {
+                    tables,
+                    with_children: true,
+                };
+                let schema_write =
+                    lock_for_ddl(&sc, &self.config, self.cancel_flag.as_deref(), &ddl_targets)?;
                 let (affected, old_key, final_key, auto_inc_sync, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10295,7 +10636,15 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: vec![(stmt.table.schema_name(), stmt.table.table_name())],
+                        with_children: false,
+                    },
+                )?;
                 let (stale_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10448,7 +10797,15 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = lock_for_ddl(
+                    &sc,
+                    &self.config,
+                    self.cancel_flag.as_deref(),
+                    &DdlTargets::Tables {
+                        tables: vec![(stmt.table.schema_name(), stmt.table.table_name())],
+                        with_children: false,
+                    },
+                )?;
                 let (stale_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10585,7 +10942,17 @@ impl Session {
             None
         };
         let outcome = if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+            let target = [(stmt.table.schema_name(), stmt.table.table_name())];
+            let mut sources = Vec::new();
+            if let InsertSource::Query(query) = &stmt.source {
+                collect_query_table_refs(query, &mut sources);
+            }
+            let access = if stmt.mode == InsertMode::Replace || !stmt.on_duplicate.is_empty() {
+                TableAccess::Cascading
+            } else {
+                TableAccess::Direct
+            };
+            self.exec_shared_dml(&target, &sources, access, |tx, sc, schema_cache, ctx| {
                 exec_insert_concurrent(
                     tx,
                     sc,
@@ -11271,7 +11638,16 @@ impl Session {
                 return Ok(out);
             }
             let uf = make_filter();
-            return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+            let mut tables = vec![(stmt.table.schema_name(), stmt.table.table_name())];
+            for expr in stmt
+                .where_clause
+                .iter()
+                .chain(stmt.assignments.iter().map(|a| &a.value))
+            {
+                collect_expr_table_refs(expr, &mut tables);
+            }
+            let access = TableAccess::Cascading;
+            return self.exec_shared_dml(&tables, &[], access, |tx, sc, schema_cache, ctx| {
                 exec_update_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
@@ -11384,7 +11760,12 @@ impl Session {
             perf_schema_denied,
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+            let mut tables = vec![(stmt.table.schema_name(), stmt.table.table_name())];
+            if let Some(w) = &stmt.where_clause {
+                collect_expr_table_refs(w, &mut tables);
+            }
+            let access = TableAccess::Cascading;
+            return self.exec_shared_dml(&tables, &[], access, |tx, sc, schema_cache, ctx| {
                 exec_delete_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
@@ -11512,7 +11893,16 @@ impl Session {
             else {
                 unreachable!("SharedCatalog active_tx is always Concurrent");
             };
-            tx.ensure_schema_read(&sc);
+            let mut table_refs = Vec::new();
+            QueryRef::Select(stmt).collect_table_refs(&mut table_refs);
+            tx.begin_table_access(
+                &sc,
+                &mut self.schema_cache,
+                &table_refs,
+                self.config.database.as_deref(),
+                TableAccess::Direct,
+                ctx,
+            )?;
             tx.write_buf.begin_statement();
             let out = match exec_locking_select_on_tx(
                 tx,
@@ -11535,6 +11925,7 @@ impl Session {
                     Err(err)
                 }
             };
+            tx.end_table_access();
             (out, tx.take_lock_wait_us())
         };
         if waited_us > 0 {
@@ -11610,17 +12001,8 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = if let Some(ActiveTx {
-                    state: ActiveTxState::Concurrent(tx),
-                    ..
-                }) = self.active_tx.as_mut()
-                {
-                    tx.ensure_schema_read(&sc);
-                    None
-                } else {
-                    Some(sc.schema_lock().read())
-                };
-                let mut cat = sc.lock();
+                let _schema_guard = sc.schema_lock().read();
+                let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
                     None,
@@ -11752,17 +12134,8 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = if let Some(ActiveTx {
-                    state: ActiveTxState::Concurrent(tx),
-                    ..
-                }) = self.active_tx.as_mut()
-                {
-                    tx.ensure_schema_read(&sc);
-                    None
-                } else {
-                    Some(sc.schema_lock().read())
-                };
-                let mut cat = sc.lock();
+                let _schema_guard = sc.schema_lock().read();
+                let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
                     None,
@@ -11861,7 +12234,16 @@ impl Session {
             perf_schema_denied,
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+            let mut tables = Vec::new();
+            collect_multi_dml_table_refs(
+                &stmt.from,
+                &stmt.joins,
+                &stmt.assignments,
+                stmt.where_clause.as_ref(),
+                &mut tables,
+            );
+            let access = TableAccess::Cascading;
+            return self.exec_shared_dml(&tables, &[], access, |tx, sc, schema_cache, ctx| {
                 exec_multi_update_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
@@ -11936,7 +12318,16 @@ impl Session {
             perf_schema_denied,
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+            let mut tables = Vec::new();
+            collect_multi_dml_table_refs(
+                &stmt.from,
+                &stmt.joins,
+                &[],
+                stmt.where_clause.as_ref(),
+                &mut tables,
+            );
+            let access = TableAccess::Cascading;
+            return self.exec_shared_dml(&tables, &[], access, |tx, sc, schema_cache, ctx| {
                 exec_multi_delete_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
@@ -12244,7 +12635,15 @@ impl Session {
         Ok(Some(output))
     }
 
-    fn exec_shared_dml<R, F>(&mut self, f: F) -> Result<R, SqlError>
+    /// Runs one DML statement that changes (or locks rows of) `tables` and reads `sources`
+    /// through the transaction's snapshot.
+    fn exec_shared_dml<R, F>(
+        &mut self,
+        tables: &[TableNameRef<'_>],
+        sources: &[TableNameRef<'_>],
+        access: TableAccess,
+        f: F,
+    ) -> Result<R, SqlError>
     where
         F: FnOnce(
             &mut ConcurrentTx,
@@ -12314,7 +12713,26 @@ impl Session {
             else {
                 unreachable!("SharedCatalog active_tx is always Concurrent");
             };
-            tx.ensure_schema_read(&sc);
+            let session_db = self.config.database.as_deref();
+            let names = tx.begin_table_access(
+                &sc,
+                &mut self.schema_cache,
+                &[tables, sources].concat(),
+                session_db,
+                access,
+                ctx,
+            )?;
+            drop(names);
+            if !sources.is_empty() {
+                let names = self.schema_cache.metadata_lock_names(
+                    &sc,
+                    sources,
+                    session_db,
+                    TableAccess::Direct,
+                    &self.config,
+                );
+                tx.check_snapshot_covers(&names)?;
+            }
             tx.mark_writer();
             tx.write_buf.begin_statement();
             let out = match f(tx, &sc, &mut self.schema_cache, ctx) {
@@ -12329,6 +12747,7 @@ impl Session {
                     Err(err)
                 }
             };
+            tx.end_table_access();
             (out, tx.take_lock_wait_us())
         };
         if waited_us > 0 {
@@ -12912,6 +13331,78 @@ fn collect_persistent_table_infos(
     Ok(infos)
 }
 
+/// Consistent state for one read statement of a shared session.
+///
+/// `snapshot_guard` pins the undo history when the frozen pages alone are not the whole answer:
+/// the statement also sees uncommitted rows of its own transaction, or an older `ReadView`.
+struct StatementRead<'a> {
+    view: SharedReadView<'a>,
+    snapshot_guard: Option<ReadViewGuard>,
+    snap_seq: Option<u64>,
+}
+
+/// Opens the state that the next read statement of `tx` must see. `L0` must be held.
+fn open_statement_read<'a>(
+    sc: &'a SharedCatalog,
+    tx: Option<&mut ConcurrentTx>,
+    isolation: IsolationLevel,
+    metadata_only: bool,
+) -> StatementRead<'a> {
+    let Some(tx) = tx else {
+        return StatementRead {
+            view: sc.open_read_view(),
+            snapshot_guard: None,
+            snap_seq: None,
+        };
+    };
+    let repeatable = isolation == IsolationLevel::RepeatableRead;
+    if repeatable && !metadata_only && tx.read_view.is_none() {
+        tx.read_view = Some(sc.mvcc().register_snapshot());
+    }
+    let has_own_writes = !tx.write_buf.is_empty();
+    // Register before opening the view, so that undo exists for every later commit it contains.
+    let snapshot_guard = (has_own_writes && !(repeatable && tx.read_view.is_some()))
+        .then(|| sc.mvcc().register_snapshot());
+    let view = sc.open_read_view();
+    let pinned = snapshot_guard
+        .as_ref()
+        .or(tx.read_view.as_ref().filter(|_| repeatable))
+        .map(ReadViewGuard::snap_seq);
+    let snap_seq = pinned.filter(|&seq| has_own_writes || seq != view.visible_seq());
+    StatementRead {
+        view,
+        snapshot_guard,
+        snap_seq,
+    }
+}
+
+impl StatementRead<'_> {
+    fn run<R>(
+        &mut self,
+        sc: &SharedCatalog,
+        write_buf: Option<&TxWriteBuffer>,
+        needs_info_schema: bool,
+        user_filter: Option<UserTableFilter<'_>>,
+        eval_ctx: Option<EvalCtx<'_>>,
+        f: impl FnOnce(&mut QueryStore<'_>) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        debug_assert!(self.snapshot_guard.is_none() || self.snap_seq.is_some());
+        let snapshot = self.snap_seq.map(|snap_seq| SnapshotReadCtx {
+            mvcc: sc.mvcc(),
+            snap_seq,
+            write_buf,
+        });
+        with_catalog_query_store(
+            &mut self.view,
+            snapshot,
+            needs_info_schema,
+            user_filter,
+            eval_ctx,
+            f,
+        )
+    }
+}
+
 fn with_catalog_query_store<R>(
     cat: &mut Catalog,
     snapshot: Option<SnapshotReadCtx<'_>>,
@@ -13482,6 +13973,17 @@ fn apply_sysvar_assignment(
                 span,
             )?;
             cfg.lock_wait_timeout_ms = secs.saturating_mul(1000);
+            Ok(())
+        }
+        "lock_wait_timeout" => {
+            cfg.metadata_lock_wait_timeout_secs = parse_u64_setting(
+                "lock_wait_timeout",
+                val,
+                DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
+                1,
+                DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
+                span,
+            )?;
             Ok(())
         }
         "max_execution_time" => {
@@ -18052,14 +18554,15 @@ fn build_information_schema_tables(
     out
 }
 
+/// Frees the pages of dropped and truncated tables in small committed batches. The pages are no
+/// longer reachable from the catalog, so this needs no `L0`.
 fn drain_shared_pending_drops(sc: &SharedCatalog) -> Result<(), SqlError> {
     loop {
-        let schema_write = sc.schema_lock().write();
         let maybe_ticket = {
             let _cp_read = sc.checkpoint_gate().read();
             let mut cat = sc.lock();
             if let Some(store) = cat.persistent_store_mut() {
-                if !store.has_pending_drops() {
+                if !store.can_reclaim_pending_drops() {
                     None
                 } else {
                     let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
@@ -18077,13 +18580,11 @@ fn drain_shared_pending_drops(sc: &SharedCatalog) -> Result<(), SqlError> {
             }
         };
         let Some(ticket) = maybe_ticket else {
-            drop(schema_write);
             break;
         };
         let needs_cp = sc
             .commit_staged_ticket_no_checkpoint(ticket)
             .map_err(SqlError::from)?;
-        drop(schema_write);
         if needs_cp {
             sc.try_checkpoint().map_err(SqlError::from)?;
         }
@@ -28523,6 +29024,8 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
         return Ok(());
     }
 
+    // `L0` until the commit is published, so that DDL never sees it half-way.
+    tx.ensure_schema_read(sc);
     let maybe_ticket = {
         let _cp_read = sc.checkpoint_gate().read();
         let mut cat = sc.lock();
@@ -28576,6 +29079,9 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
     drop(tx);
     if needs_cp {
         sc.try_checkpoint().map_err(SqlError::from)?;
+        // Free dropped tables that an open read view still needed at the time. This transaction is
+        // already committed, so a failure here is not its failure: the next attempt retries.
+        let _ = drain_shared_pending_drops(sc);
     }
     Ok(())
 }
@@ -31893,9 +32399,7 @@ struct ConcurrentDeleteFkPlan {
     set_null_updates: Vec<(u32, Vec<u8>, Vec<Value>)>,
 }
 
-fn catalog_all_table_metas(
-    cat: &Catalog,
-) -> Vec<(String, String, u32, TableSchema, TableLayoutMode)> {
+fn catalog_all_table_metas(cat: &Catalog) -> Vec<TableMetaRow> {
     let eff_default = cat.effective_default_db().to_owned();
     if let Some(store) = cat.persistent_store() {
         store

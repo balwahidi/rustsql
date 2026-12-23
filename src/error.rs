@@ -661,6 +661,17 @@ impl SqlError {
         )
     }
 
+    /// A consistent read cannot reach back before a DDL statement on the table.
+    pub fn table_definition_changed() -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1412,
+            "HY000",
+            "Table definition has changed, please retry transaction",
+            None,
+        )
+    }
+
     pub fn lock_table_full() -> Self {
         Self::new(
             ErrorCategory::LimitExceeded,

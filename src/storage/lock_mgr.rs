@@ -69,6 +69,35 @@ impl SchemaLock {
         }
     }
 
+    /// Tries to acquire exclusive access for at most `window`, blocking new readers meanwhile.
+    ///
+    /// Readers are let through again when the window ends, so a long-running reader delays only
+    /// the caller. Callers retry with a pause in between.
+    pub fn write_within(self: &Arc<Self>, window: Duration) -> Option<SchemaWriteGuard> {
+        let deadline = Instant::now() + window;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.waiting_writers += 1;
+        while st.writer_active || st.readers > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                st.waiting_writers -= 1;
+                drop(st);
+                self.cvar.notify_all();
+                return None;
+            }
+            st = self
+                .cvar
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        st.waiting_writers -= 1;
+        st.writer_active = true;
+        Some(SchemaWriteGuard {
+            lock: Arc::clone(self),
+        })
+    }
+
     /// Attempts to acquire exclusive write access within `timeout` WITHOUT setting
     /// `waiting_writers`, preventing an idle explicit `BEGIN` reader from starving incoming
     /// autocommit readers while the caller retries.
@@ -140,6 +169,293 @@ impl Drop for SchemaWriteGuard {
             .unwrap_or_else(PoisonError::into_inner);
         st.writer_active = false;
         self.lock.cvar.notify_all();
+    }
+}
+
+// ============================================================================
+// Table Metadata Locks (taken before L0)
+// ============================================================================
+
+/// How often a blocked metadata lock request looks for `KILL` and timeouts.
+const METADATA_LOCK_POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Default)]
+struct MetadataLockEntry {
+    /// Open transactions that used the table.
+    shared: usize,
+    /// DDL statement currently changing the table.
+    exclusive: bool,
+    /// DDL statements waiting for `shared` to drain.
+    waiting_exclusive: usize,
+    /// Commit sequence of the last DDL on the table that an open snapshot may predate.
+    changed_at: u64,
+}
+
+impl MetadataLockEntry {
+    fn is_unused(&self) -> bool {
+        self.shared == 0 && !self.exclusive && self.waiting_exclusive == 0
+    }
+}
+
+#[derive(Debug, Default)]
+struct MetadataLockState {
+    tables: HashMap<String, MetadataLockEntry>,
+    waiters: usize,
+}
+
+/// Per-table metadata locks: an open transaction keeps the definition of every table it used
+/// (`shared`), and DDL waits for those transactions (`exclusive`). Unrelated tables never wait.
+///
+/// Lock order: metadata locks -> `L0`. A DDL statement holds its locks only while it runs, and
+/// gives up and retries when it cannot get all of them within a short window, so a wait can never
+/// turn into a permanent deadlock.
+#[derive(Debug, Default)]
+pub struct MetadataLocks {
+    state: Mutex<MetadataLockState>,
+    cvar: Condvar,
+}
+
+impl MetadataLocks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MetadataLockState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes shared locks on `names` and returns the last DDL commit sequence of each.
+    /// `queue_behind_ddl` makes a new transaction wait for DDL that is already waiting; one that
+    /// holds locks must not, because that DDL may be waiting for it.
+    fn acquire_shared(
+        &self,
+        names: &[String],
+        queue_behind_ddl: bool,
+        interrupted: &dyn Fn() -> Result<(), SqlError>,
+    ) -> Result<Vec<u64>, SqlError> {
+        let mut st = self.lock();
+        loop {
+            let blocked = names.iter().any(|n| {
+                st.tables
+                    .get(n)
+                    .is_some_and(|e| e.exclusive || (queue_behind_ddl && e.waiting_exclusive > 0))
+            });
+            if !blocked {
+                break;
+            }
+            interrupted()?;
+            st.waiters += 1;
+            st = self
+                .cvar
+                .wait_timeout(st, METADATA_LOCK_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            st.waiters -= 1;
+        }
+        Ok(names
+            .iter()
+            .map(|n| {
+                if !st.tables.contains_key(n) {
+                    st.tables.insert(n.clone(), MetadataLockEntry::default());
+                }
+                let entry = st.tables.get_mut(n).expect("inserted above");
+                entry.shared += 1;
+                entry.changed_at
+            })
+            .collect())
+    }
+
+    fn release_shared<'a>(&self, names: impl Iterator<Item = &'a String>) {
+        let mut st = self.lock();
+        for n in names {
+            if let Some(entry) = st.tables.get_mut(n) {
+                entry.shared = entry.shared.saturating_sub(1);
+                if entry.is_unused() && entry.changed_at == 0 {
+                    st.tables.remove(n);
+                }
+            }
+        }
+        let wake = st.waiters > 0;
+        drop(st);
+        if wake {
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Takes exclusive locks on all of `names` at once, or returns `None` when that is not
+    /// possible within `window`. New transactions on these tables wait during the window.
+    pub fn try_exclusive(
+        self: &Arc<Self>,
+        names: Vec<String>,
+        window: Duration,
+        interrupted: &dyn Fn() -> Result<(), SqlError>,
+    ) -> Result<Option<MetadataWriteGuard>, SqlError> {
+        let deadline = Instant::now() + window;
+        let mut st = self.lock();
+        for n in &names {
+            st.tables.entry(n.clone()).or_default().waiting_exclusive += 1;
+        }
+        let outcome = loop {
+            let free = names.iter().all(|n| {
+                st.tables
+                    .get(n)
+                    .is_none_or(|e| e.shared == 0 && !e.exclusive)
+            });
+            if free {
+                break Ok(true);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Ok(false);
+            }
+            if let Err(err) = interrupted() {
+                break Err(err);
+            }
+            st.waiters += 1;
+            st = self
+                .cvar
+                .wait_timeout(st, left.min(METADATA_LOCK_POLL))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            st.waiters -= 1;
+        };
+        let granted = matches!(outcome, Ok(true));
+        for n in &names {
+            if let Some(entry) = st.tables.get_mut(n) {
+                entry.waiting_exclusive = entry.waiting_exclusive.saturating_sub(1);
+                entry.exclusive |= granted;
+                if entry.is_unused() && entry.changed_at == 0 {
+                    st.tables.remove(n);
+                }
+            }
+        }
+        if !granted && st.waiters > 0 {
+            self.cvar.notify_all();
+        }
+        drop(st);
+        outcome.map(|ok| {
+            ok.then(|| MetadataWriteGuard {
+                locks: Arc::clone(self),
+                names,
+                changed_at: None,
+                oldest_snapshot: 0,
+            })
+        })
+    }
+
+    /// Number of tables with a metadata lock that is held or waited for.
+    pub fn locked_tables(&self) -> usize {
+        self.lock()
+            .tables
+            .values()
+            .filter(|e| !e.is_unused())
+            .count()
+    }
+}
+
+/// Exclusive metadata locks of one running DDL statement.
+#[derive(Debug)]
+pub struct MetadataWriteGuard {
+    locks: Arc<MetadataLocks>,
+    names: Vec<String>,
+    changed_at: Option<u64>,
+    oldest_snapshot: u64,
+}
+
+impl MetadataWriteGuard {
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Records that the tables changed at commit sequence `seq`. Snapshots older than `seq` can no
+    /// longer read them; entries that no open snapshot predates are forgotten.
+    pub fn mark_changed(&mut self, seq: u64, oldest_snapshot: u64) {
+        self.changed_at = Some(seq);
+        self.oldest_snapshot = oldest_snapshot;
+    }
+}
+
+impl Drop for MetadataWriteGuard {
+    fn drop(&mut self) {
+        let mut st = self.locks.lock();
+        for n in &self.names {
+            if let Some(entry) = st.tables.get_mut(n) {
+                entry.exclusive = false;
+                if let Some(seq) = self.changed_at {
+                    entry.changed_at = entry.changed_at.max(seq);
+                }
+            }
+        }
+        let oldest = self.oldest_snapshot;
+        if self.changed_at.is_some() {
+            for entry in st.tables.values_mut() {
+                if entry.changed_at <= oldest {
+                    entry.changed_at = 0;
+                }
+            }
+        }
+        st.tables
+            .retain(|_, e| !(e.is_unused() && e.changed_at == 0));
+        drop(st);
+        self.locks.cvar.notify_all();
+    }
+}
+
+/// Shared metadata locks held by one transaction until it ends.
+#[derive(Debug)]
+pub struct TxMetadataLocks {
+    locks: Arc<MetadataLocks>,
+    /// Table -> commit sequence of its last DDL when the lock was taken.
+    held: HashMap<String, u64>,
+}
+
+impl TxMetadataLocks {
+    pub fn new(locks: Arc<MetadataLocks>) -> Self {
+        Self {
+            locks,
+            held: HashMap::new(),
+        }
+    }
+
+    pub fn holds_all(&self, names: &[String]) -> bool {
+        names.iter().all(|n| self.held.contains_key(n))
+    }
+
+    /// Locks every table of `names` that this transaction does not hold yet.
+    pub fn lock(
+        &mut self,
+        names: &[String],
+        interrupted: &dyn Fn() -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let missing: Vec<String> = names
+            .iter()
+            .filter(|n| !self.held.contains_key(*n))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let changed = self
+            .locks
+            .acquire_shared(&missing, self.held.is_empty(), interrupted)?;
+        self.held.extend(missing.into_iter().zip(changed));
+        Ok(())
+    }
+
+    /// Returns `true` if DDL changed one of `names` after the snapshot `snap_seq` was taken.
+    pub fn changed_since(&self, names: &[String], snap_seq: u64) -> bool {
+        names
+            .iter()
+            .any(|n| self.held.get(n).is_some_and(|&seq| seq > snap_seq))
+    }
+
+    pub fn release(&mut self) {
+        if !self.held.is_empty() {
+            let held = std::mem::take(&mut self.held);
+            self.locks.release_shared(held.keys());
+        }
+    }
+}
+
+impl Drop for TxMetadataLocks {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
