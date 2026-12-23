@@ -46,6 +46,8 @@ impl Privilege {
     pub const INDEX: Self = Self(1 << 7);
     pub const GRANT_OPTION: Self = Self(1 << 8);
     pub const SUPER: Self = Self(1 << 9);
+    /// Global only. `ALL PRIVILEGES` on `*.*` includes it.
+    pub const SHUTDOWN: Self = Self(1 << 10);
 
     /// All 8 core data/DDL privileges (`SELECT` through `INDEX`).
     pub const ALL: Self = Self(
@@ -67,7 +69,7 @@ impl Privilege {
     }
 
     pub const fn from_bits(bits: u32) -> Self {
-        Self(bits & (Self::ALL_WITH_GRANT.0 | Self::SUPER.0))
+        Self(bits & (Self::ALL_WITH_GRANT.0 | Self::SUPER.0 | Self::SHUTDOWN.0))
     }
 
     pub const fn is_empty(self) -> bool {
@@ -102,6 +104,7 @@ impl Privilege {
                 PrivilegeKind::GrantOption => Self::GRANT_OPTION,
                 PrivilegeKind::Usage => Self::NONE,
                 PrivilegeKind::Super => Self::SUPER,
+                PrivilegeKind::Shutdown => Self::SHUTDOWN,
                 PrivilegeKind::All => Self::ALL,
             };
         }
@@ -115,7 +118,7 @@ impl Privilege {
     pub fn format_grant_list(self) -> String {
         let core = Self(self.0 & Self::ALL.0);
         let has_super = self.contains(Self::SUPER);
-        if core.is_empty() && !has_super {
+        if core.is_empty() && !has_super && !self.contains(Self::SHUTDOWN) {
             return "USAGE".to_owned();
         }
         if core == Self::ALL {
@@ -134,6 +137,7 @@ impl Privilege {
             (Privilege::ALTER, "ALTER"),
             (Privilege::DROP, "DROP"),
             (Privilege::INDEX, "INDEX"),
+            (Privilege::SHUTDOWN, "SHUTDOWN"),
             (Privilege::SUPER, "SUPER"),
         ];
         let mut parts = Vec::new();
@@ -180,6 +184,16 @@ impl fmt::Debug for Privilege {
             }
         )
     }
+}
+
+fn global_privilege_scope_error(span: Option<Span>) -> SqlError {
+    SqlError::new(
+        crate::error::ErrorCategory::InvalidSetting,
+        1221,
+        "HY000",
+        "Incorrect usage of DB GRANT and GLOBAL PRIVILEGES",
+        span,
+    )
 }
 
 /// Computes MySQL `caching_sha2_password` stage2 hash `SHA256(SHA256(password))`.
@@ -914,6 +928,18 @@ impl AccountStore {
         })
     }
 
+    /// Returns true if the exact `(username, host)` account may run `SHUTDOWN`.
+    pub fn has_shutdown(&self, username: &str, host: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard.accounts.get(&key).is_some_and(|a| {
+            a.global_privs.contains(Privilege::SHUTDOWN) || a.global_privs.contains(Privilege::ALL)
+        })
+    }
+
     /// Returns true if the exact `(username, host)` account holds global administrative/SUPER
     /// privileges (used for `SHOW PROCESSLIST` visibility of all threads and `KILL` of other
     /// users' threads). Never falls back to another host's account if the connection's account
@@ -1115,6 +1141,9 @@ impl AccountStore {
                 span,
             ));
         };
+        if privs.contains(Privilege::SHUTDOWN) && db.is_some() {
+            return Err(global_privilege_scope_error(span));
+        }
         if let Some(acct) = guard.accounts.get_mut(&key) {
             match (db, table) {
                 (None, None) => {
@@ -1175,10 +1204,27 @@ impl AccountStore {
         };
         // `REVOKE ALL [PRIVILEGES]` clears both data/DDL bits and GRANT_OPTION at that scope.
         let effective_revoke = if privs.contains(Privilege::ALL) {
-            privs | Privilege::GRANT_OPTION
+            privs | Privilege::GRANT_OPTION | Privilege::SHUTDOWN
         } else {
             privs
         };
+        if privs.contains(Privilege::SHUTDOWN) {
+            if db.is_some() {
+                return Err(global_privilege_scope_error(span));
+            }
+            // `ALL PRIVILEGES` includes it and cannot be stored with one privilege missing.
+            if !privs.contains(Privilege::ALL)
+                && guard
+                    .accounts
+                    .get(&key)
+                    .is_some_and(|a| a.global_privs.contains(Privilege::ALL))
+            {
+                return Err(SqlError::unsupported(
+                    "Revoking only SHUTDOWN from an account with ALL PRIVILEGES is not supported; revoke ALL PRIVILEGES and grant the privileges to keep",
+                    span,
+                ));
+            }
+        }
         if let Some(acct) = guard.accounts.get_mut(&key) {
             match (db, table) {
                 (None, None) => {
@@ -1814,6 +1860,8 @@ impl fmt::Debug for CancelEntry {
 #[derive(Debug, Default, Clone)]
 pub struct CancelRegistry {
     inner: Arc<Mutex<HashMap<u32, CancelEntry>>>,
+    /// Who asked the server to stop, once someone has.
+    shutdown_request: Arc<Mutex<Option<String>>>,
 }
 
 /// RAII guard unregistering a connection's cancellation/processlist entry on disconnect.
@@ -1951,6 +1999,60 @@ impl CancelRegistry {
             connection_id,
             flag,
             kill_conn_flag,
+        }
+    }
+
+    /// Asks the server to stop (`SHUTDOWN`).
+    pub fn request_shutdown(&self, requested_by: String) {
+        self.shutdown_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(requested_by);
+    }
+
+    pub fn shutdown_requested(&self) -> Option<String> {
+        self.shutdown_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Interrupts the statements that are running and returns how many connections run one.
+    pub fn interrupt_running(&self) -> usize {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut running = 0;
+        for entry in guard.values().filter(|entry| entry.command != "Sleep") {
+            entry.flag.store(true, Ordering::Release);
+            running += 1;
+        }
+        running
+    }
+
+    /// Interrupts every running statement and marks every connection to be closed, for shutdown.
+    pub fn interrupt_all(&self) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.values() {
+            entry.flag.store(true, Ordering::Release);
+            entry.kill_conn_flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Closes the sockets of the connections that are left, to end a blocked read or write.
+    pub fn close_all(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.values_mut() {
+            if let Some(tcp) = entry.peer_tcp.take() {
+                let _ = tcp.shutdown(Shutdown::Both);
+            }
         }
     }
 

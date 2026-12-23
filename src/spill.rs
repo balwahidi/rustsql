@@ -329,6 +329,8 @@ pub struct SpillStatsSnapshot {
 pub struct SpillArena {
     budget: Arc<SpillBudget>,
     dir: OnceLock<PathBuf>,
+    /// Locked for as long as `dir` is in use; see [`remove_abandoned_spill_dirs`].
+    owner: OnceLock<File>,
     next_file_id: AtomicU64,
 }
 
@@ -337,6 +339,7 @@ impl SpillArena {
         Self {
             budget: Arc::new(SpillBudget::new(max_bytes)),
             dir: OnceLock::new(),
+            owner: OnceLock::new(),
             next_file_id: AtomicU64::new(1),
         }
     }
@@ -373,13 +376,20 @@ impl SpillArena {
                 spill_io_err(format!("failed to generate spill directory nonce: {e}"))
             })?;
             let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-            let candidate = base.join(format!("rustsql_spill_{pid}_{id}_{hex}"));
+            let candidate = base.join(format!("{SPILL_DIR_PREFIX}{pid}_{id}_{hex}"));
             match create_private_dir(&candidate) {
                 Ok(()) => {
+                    let owner = lock_owner_file(&candidate).map_err(|e| {
+                        let _ = fs::remove_dir_all(&candidate);
+                        spill_io_err(format!("failed to lock spill directory: {e}"))
+                    })?;
                     if let Err(unused) = self.dir.set(candidate) {
-                        fs::remove_dir(unused).map_err(|e| {
+                        drop(owner);
+                        fs::remove_dir_all(unused).map_err(|e| {
                             spill_io_err(format!("failed to remove unused spill directory: {e}"))
                         })?;
+                    } else {
+                        let _ = self.owner.set(owner);
                     }
                     return Ok(self.dir.get().expect("dir just set").as_path());
                 }
@@ -442,10 +452,61 @@ fn remove_run(arena: &SpillArena, path: &Path, bytes: u64) {
 
 impl Drop for SpillArena {
     fn drop(&mut self) {
+        // Windows cannot remove a file that is still open.
+        drop(self.owner.take());
         if let Some(dir) = self.dir.get() {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+const SPILL_DIR_PREFIX: &str = "rustsql_spill_";
+const OWNER_LOCK_FILE: &str = "owner.lock";
+
+/// Creates the file whose lock says that the directory is in use. It gets its name only once it
+/// is locked, so that a later server never finds it unlocked while its process lives.
+fn lock_owner_file(dir: &Path) -> std::io::Result<File> {
+    let unnamed = dir.join("owner.new");
+    let file = create_private_file(&unnamed)?;
+    file.lock()?;
+    fs::rename(unnamed, dir.join(OWNER_LOCK_FILE))?;
+    Ok(file)
+}
+
+/// Removes the spill directories under `base` that dead processes left behind: those whose owner
+/// file can be locked. The operating system releases the lock of a process that ends in any way.
+/// Returns how many were removed.
+pub(crate) fn remove_abandoned_spill_dirs(base: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SPILL_DIR_PREFIX)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(owner) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(OWNER_LOCK_FILE))
+        else {
+            continue;
+        };
+        if owner.try_lock().is_err() {
+            continue;
+        }
+        drop(owner);
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
@@ -1724,6 +1785,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_in_use_is_not_taken_for_an_abandoned_one() {
+        let arena = SpillArena::new(1 << 20);
+        let dir = arena.ensure_dir().unwrap().to_path_buf();
+        let owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(OWNER_LOCK_FILE))
+            .unwrap();
+        assert!(owner.try_lock().is_err(), "the arena holds the lock");
+        drop(owner);
+        drop(arena);
+        assert!(!dir.exists(), "dropping the arena removes its directory");
+    }
 
     #[test]
     fn spill_codec_round_trips_all_19_value_variants() {

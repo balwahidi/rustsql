@@ -17,6 +17,29 @@ Every persistent RustSQL instance owns one directory (`--data-dir <PATH>`) prote
 
 **Never** point RustSQL at an existing MySQL `datadir`, and **never** allow two processes to copy or mutate `rustsql.db` / `rustsql.wal` concurrently without stopping writes or using `rustsql backup`.
 
+### Stopping the server
+
+Stop `serve` in one of these ways. Each stops accepting connections, interrupts running statements, rolls back open transactions, checkpoints and exits with status `0` (non-zero if the checkpoint failed):
+
+- the SQL statement `SHUTDOWN`, or `mysqladmin --protocol=TCP --port <PORT> --user <USER> -p shutdown` (needs the `SHUTDOWN` privilege);
+- creating the file `rustsql.stop` in the data directory, which the server removes. A file left from before the start is removed and ignored. This needs no account, so a service manager can use it as its stop command.
+
+**`Ctrl+C`, `SIGTERM`, closing the console window and a Windows service stop are not handled.** Safe Rust without extra dependencies cannot catch them, so they end the process at once, like a crash: acknowledged commits are kept and recovery runs at the next start, but it is not a clean shutdown. Configure service managers to use one of the two ways above.
+
+### The server log
+
+`serve` writes one line per event to standard error, as `<UTC time> [LEVEL] message`; redirect it to a file or let the service manager collect it. `--log-level` takes `off`, `error`, `warn` or `info` (the default).
+
+| Level | Events |
+|---|---|
+| `ERROR` | `storage: writes are stopped until the server is restarted: ...` (the server is now read-only), `storage: commit failed, the disk is full`, page read and checksum failures, `checkpoint failed`, shutdown that could not checkpoint |
+| `WARN` | failed sign-ins (at most 5 lines in 10 seconds; the next line says how many were left out), connections that did not end at shutdown |
+| `INFO` | start, recovery result, listening addresses, replication state changes, shutdown |
+
+Statements, their values and passwords are never logged. Alert on `ERROR`.
+
+Large sorts and joins write temporary files to `rustsql_spill_*` folders in the system temporary directory and remove them when the statement ends. A folder left by a server that was killed or lost power is removed when `serve` next starts with the same temporary directory; folders of running processes are kept.
+
 ---
 
 ## 2. Automatic WAL Crash Recovery
@@ -35,7 +58,7 @@ When `rustsql` opens a `--data-dir` after an abrupt process crash (`SIGKILL` / `
    2. Aligns `rustsql.db` to `Superblock.total_pages * 8192` if a prior checkpoint file extension was interrupted.
    3. Calls **`sync_all()` on `rustsql.db`** so replayed pages are durable before modifying the WAL.
    4. **Only after `rustsql.db` is synced**, truncates any incomplete WAL tail and calls `wal.sync_data()`. A second crash mid-recovery is therefore idempotent.
-4. **Full Startup Checksum Audit:** Verifies Page 0 (`Superblock`) and every allocated page `1..total_pages` CRC32 before opening the server socket.
+4. **What startup checks, and what it does not:** Page 0 (`Superblock`) and the catalog pages are verified before the server socket opens. Table and index pages are **not** read at startup, so that a large database starts quickly. Each of them is verified (CRC32) every time it is read from disk: a statement that reaches a damaged page fails with error `1030` (`page checksum mismatch`) and the damaged bytes are never returned as data. A result that is already streaming ends in that error. `rustsql check` reads every page; run it after a hardware or filesystem incident, and against restored backups.
 
 ### Recovery Guarantees & Caveats
 
@@ -98,6 +121,8 @@ rustsql doctor --data-dir ./mydb
    rustsql backup --data-dir ./mydb --output ./backups/mydb-20261217
    ```
    Without a WAL archive the source directory is only read. With one (`--wal-archive-dir`, or a bound `rustsql.archive.json`) the backup first checkpoints and archives the pending WAL.
+
+   To check an archive, name the database it must belong to: `rustsql archive-verify --wal-archive ./wal-archive --data-dir ./mydb` (or `--backup-dir ./backups`). Without that, only the segments' consistency among themselves is checked, and the output says `database: not checked`.
 3. Immediately verify the backup checksums and structural integrity:
    ```sh
    rustsql verify --backup-dir ./backups/mydb-20261217
@@ -163,7 +188,10 @@ rustsql import --data-dir ./mydb-rebuilt --input ./mydb-export.sql
 rustsql check --data-dir ./mydb-rebuilt
 ```
 
-- **Fail-before-import validation:** `rustsql import` inspects and reports unsupported SQL clauses (such as triggers, views, `AUTO_INCREMENT`, or unsupported column types from upstream `mysqldump` files) **before** mutating the target directory so partial or silently altered schemas cannot slip through.
+- **MySQL dumps:** `rustsql import` reads files written by MySQL 8.4 `mysqldump`; see *Loading `mysqldump` files* in [COMPATIBILITY.md](COMPATIBILITY.md) for what is ignored and what is rejected.
+- **Fail-before-import validation:** `rustsql import` parses the whole file and reports unsupported clauses (triggers, stored routines, events, generated columns, prefix keys and the like) with their line numbers **before** it changes the target directory, so partial or silently altered schemas cannot slip through.
+- **What a failed import leaves:** `rustsql import` commits up to 1,000 consecutive `INSERT` statements together (a `BEGIN` or `autocommit=0` in the file keeps the file's own transactions). If a statement fails, everything before it is committed and nothing of the failing statement; the error names the statement's number. If the process is killed, what is left ends at the last committed batch, so import into a fresh directory again.
+- **Foreign keys:** A dump turns `FOREIGN_KEY_CHECKS` off while it loads and restores the old value at its end, so self-referencing tables and foreign key cycles load in any row order. The rows are restored as they are, including rows that were inserted while checks were off; `rustsql check` reports those.
 - **Equivalence verification:** After rebuilding via `restore` or `import`, compare canonical `ORDER BY` query digests and run `rustsql check` on both source and destination directories before cutting over.
 
 ---

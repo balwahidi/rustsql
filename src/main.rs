@@ -11,13 +11,14 @@ use rustsql::ast::Statement;
 use rustsql::server::CONNECTION_THREAD_STACK_BYTES;
 use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
 use rustsql::{
-    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
-    QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir_with_wal_archive,
-    check_import_sql, disable_wal_archiving, doctor_report_with_backup,
-    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_locked_readonly_catalog,
-    parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, promote_replica_offline,
-    prune_wal_archive_dir, restore_backup, restore_backup_pitr, seed_replica_from_backup,
-    split_statements, status_report, verify_backup, verify_wal_archive_dir,
+    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LogLevel, LoopbackServer, PitrRestoreOptions,
+    PitrTarget, QueryOutput, ServerConfig, Session, SessionConfig, SqlError,
+    backup_data_dir_with_wal_archive, check_import_sql, disable_wal_archiving,
+    doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql, integrity_check,
+    open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
+    preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
+    restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
+    status_report, verify_backup, verify_wal_archive_dir, verify_wal_archive_for,
 };
 
 enum CliCommand {
@@ -41,6 +42,8 @@ enum CliCommand {
     Archive {
         archive_dir: PathBuf,
         retain_from_lsn: Option<u64>,
+        /// The data directory or backup that the archive is checked against.
+        database_dir: Option<PathBuf>,
     },
     ArchiveDisable {
         data_dir: PathBuf,
@@ -89,10 +92,10 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>] [--log-level <off|error|warn|info>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
-           rustsql archive-verify --wal-archive <DIR>\n  \
+           rustsql archive-verify --wal-archive <DIR> [--data-dir <DIR> | --backup-dir <DIR>]\n  \
            rustsql archive-prune --wal-archive <DIR> --retain-from-lsn <N>\n  \
            rustsql archive-disable --data-dir <DIR> [--force]\n  \
            rustsql verify --backup-dir <BACKUP_DIR>\n  \
@@ -127,6 +130,7 @@ fn print_root_help() {
            --metrics-port <PORT>    Loopback HTTP endpoint for /metrics, /healthz, /readyz (omitted = disabled)\n  \
            --slow-query-log <PATH>  JSONL slow-query log file (rotates at 64 MiB)\n  \
            --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)\n  \
+           --log-level <LEVEL>         Events logged on stderr: off, error, warn or info (default: info)\n  \
            --replication-port <PORT>   Loopback replication listener port (0 for ephemeral)\n  \
            --max-replicas <N>          Max concurrent replicas (default: 16)\n  \
            --wal-keep-bytes <BYTES>    Completed WAL kept on disk in <data-dir>/rustsql.replwal for replicas (default: 1 GiB when replication enabled)\n  \
@@ -148,6 +152,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut backup_dir: Option<PathBuf> = None;
     let mut local_infile = false;
     let mut secure_file_priv: Option<PathBuf> = None;
+    let mut log_level = LogLevel::Info;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
     // Stage 7:
@@ -184,6 +189,11 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             );
         } else if flag_matches(arg, "--port") {
             port = Some(parse_flag_num(args, &mut i, "--port")?);
+        } else if flag_matches(arg, "--log-level") {
+            let name = take_flag_value(args, &mut i, "--log-level")?;
+            log_level = LogLevel::parse(name).ok_or_else(|| {
+                format!("--log-level must be off, error, warn or info, not {name}")
+            })?;
         } else if flag_matches(arg, "--user") {
             user = Some(take_raw_flag_value(args, &mut i, "--user")?.to_owned());
         } else if flag_matches(arg, "--database") {
@@ -294,6 +304,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
 
     let mut config =
         ServerConfig::new(port, user, password, database).with_max_connections(max_connections);
+    config = config.with_log_level(log_level);
     if let Some(max_pkt) = max_packet_bytes {
         config = config.with_max_packet_bytes(max_pkt);
     }
@@ -585,6 +596,7 @@ fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
 
 fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String> {
     let mut archive_dir = None;
+    let mut database_dir = None;
     let mut retain_from_lsn = None;
     let mut i = 0;
     while i < args.len() {
@@ -604,6 +616,14 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
                 &mut i,
                 "--wal-archive-dir",
             )?));
+        } else if !prune && flag_matches(arg, "--data-dir") {
+            database_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if !prune && flag_matches(arg, "--backup-dir") {
+            database_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
         } else if prune && flag_matches(arg, "--retain-from-lsn") {
             let lsn: u64 = parse_flag_num(args, &mut i, "--retain-from-lsn")?;
             if lsn == 0 {
@@ -622,6 +642,7 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
         archive_dir: archive_dir
             .ok_or_else(|| "Missing required option --wal-archive <DIR>".to_owned())?,
         retain_from_lsn,
+        database_dir,
     })
 }
 
@@ -991,7 +1012,7 @@ fn write_output(out: &mut impl Write, result: &QueryOutput) -> io::Result<()> {
 }
 
 fn run_serve(config: ServerConfig) -> ExitCode {
-    let server = match LoopbackServer::bind(config) {
+    let mut server = match LoopbackServer::bind(config) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error: failed to start loopback server: {err}");
@@ -1024,8 +1045,20 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         eprintln!("Metrics HTTP: http://{maddr}/metrics (healthz, readyz)");
     }
 
-    loop {
-        thread::park();
+    let requested_by = server.wait_for_shutdown_request();
+    server.log(LogLevel::Info, &format!("shutting down: {requested_by}"));
+    match server.shutdown_gracefully() {
+        Ok(()) => {
+            server.log(LogLevel::Info, "shutdown complete");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            server.log(
+                LogLevel::Error,
+                &format!("shutdown could not checkpoint: {err}"),
+            );
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1109,7 +1142,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowReplicas
         | Statement::StartReplica
         | Statement::StopReplica
-        | Statement::PromoteReplica => false,
+        | Statement::PromoteReplica
+        | Statement::Shutdown => false,
     }
 }
 
@@ -1182,25 +1216,54 @@ fn run_cli() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliCommand::Restore { backup_dir, target_dir, pitr } => match pitr {
-            Some((archive_dir, opts)) => print_report(restore_backup_pitr(backup_dir, archive_dir, target_dir, &opts)),
+        CliCommand::Restore {
+            backup_dir,
+            target_dir,
+            pitr,
+        } => match pitr {
+            Some((archive_dir, opts)) => print_report(restore_backup_pitr(
+                backup_dir,
+                archive_dir,
+                target_dir,
+                &opts,
+            )),
             None => print_report(restore_backup(backup_dir, target_dir)),
         },
-        CliCommand::Archive { archive_dir, retain_from_lsn: Some(lsn) } => {
-            print_report(prune_wal_archive_dir(archive_dir, lsn).map(|report| format!(
+        CliCommand::Archive {
+            archive_dir,
+            retain_from_lsn: Some(lsn),
+            ..
+        } => print_report(prune_wal_archive_dir(archive_dir, lsn).map(|report| {
+            format!(
                 "removed_generations: {:?}\nretained_segments: {}\nfreed_bytes: {}\n",
                 report.removed_generations, report.retained_segments, report.freed_bytes
-            )))
-        }
-        CliCommand::Archive { archive_dir, retain_from_lsn: None } => {
-            print_report(verify_wal_archive_dir(archive_dir).and_then(|report| {
+            )
+        })),
+        CliCommand::Archive {
+            archive_dir,
+            retain_from_lsn: None,
+            database_dir,
+        } => {
+            let verified = match &database_dir {
+                Some(database) => verify_wal_archive_for(archive_dir, database),
+                None => verify_wal_archive_dir(archive_dir),
+            };
+            print_report(verified.and_then(|report| {
                 if !report.verified {
                     return Err(SqlError::storage(format!(
                         "WAL archive failed continuity verification (missing generations: {:?}, errors: {:?})",
                         report.missing_generations, report.continuity_errors
                     )));
                 }
-                Ok(format!("segments: {}\ntotal_bytes: {}\nverified: true\n", report.segments.len(), report.total_bytes))
+                let database = database_dir.as_ref().map_or_else(
+                    || "not checked (pass --data-dir or --backup-dir)".to_owned(),
+                    |dir| format!("matches {}", dir.display()),
+                );
+                Ok(format!(
+                    "segments: {}\ntotal_bytes: {}\ndatabase: {database}\nverified: true\n",
+                    report.segments.len(),
+                    report.total_bytes
+                ))
             }))
         }
         CliCommand::ArchiveDisable { data_dir, force } => {
@@ -1244,21 +1307,29 @@ fn run_cli() -> ExitCode {
             input_file,
             check_only,
         } => {
-            let sql = match input_file {
-                Some(path) => match fs::read_to_string(&path) {
-                    Ok(s) => s,
+            let bytes = match input_file {
+                Some(path) => match fs::read(&path) {
+                    Ok(bytes) => bytes,
                     Err(err) => {
                         eprintln!("error: failed to read '{}': {err}", path.display());
                         return ExitCode::FAILURE;
                     }
                 },
                 None => {
-                    let mut buf = String::new();
-                    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                    let mut buf = Vec::new();
+                    if let Err(err) = io::stdin().read_to_end(&mut buf) {
                         eprintln!("error: failed to read stdin: {err}");
                         return ExitCode::from(2);
                     }
                     buf
+                }
+            };
+            let sql = match sql_text_from_bytes(&bytes, false) {
+                Ok(sql) => sql,
+                Err(at) => {
+                    let line = bytes[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+                    eprintln!("error: the input is not UTF-8 (line {line})");
+                    return ExitCode::FAILURE;
                 }
             };
             if check_only {
@@ -1366,9 +1437,8 @@ fn run_cli() -> ExitCode {
             // race with or overwrite the upgraded auth file.
             // A replica keeps its auth file too; it opens as a standby, without writing data.
             let standby_mode = rustsql::storage::standby::is_standby_dir(&data_dir);
-            let catalog = match standby_mode
-                .map_err(rustsql::SqlError::from)
-                .and_then(|standby_mode| {
+            let catalog = match standby_mode.map_err(rustsql::SqlError::from).and_then(
+                |standby_mode| {
                     Catalog::open_with_config(
                         &data_dir,
                         rustsql::storage::PersistentStoreConfig {
@@ -1376,7 +1446,8 @@ fn run_cli() -> ExitCode {
                             ..Default::default()
                         },
                     )
-                }) {
+                },
+            ) {
                 Ok(cat) => cat,
                 Err(err) if err.message.contains("already locked") => {
                     eprintln!(
@@ -1704,6 +1775,7 @@ mod tests {
         let CliCommand::Archive {
             archive_dir,
             retain_from_lsn,
+            database_dir,
         } = parse_archive_args(&s(&["--wal-archive-dir=/a"]), false)
             .expect("archive-verify --wal-archive-dir")
         else {
@@ -1711,6 +1783,7 @@ mod tests {
         };
         assert_eq!(archive_dir, PathBuf::from("/a"));
         assert_eq!(retain_from_lsn, None);
+        assert_eq!(database_dir, None);
 
         let prune_zero_err = parse_archive_args(
             &s(&["--wal-archive-dir=/a", "--retain-from-lsn", "0"]),

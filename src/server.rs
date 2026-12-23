@@ -4,8 +4,9 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::ServerConfig as RustlsServerConfig;
 
@@ -14,6 +15,7 @@ use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::TlsServerConfig;
 use crate::catalog::{Catalog, SharedCatalog};
 use crate::error::SqlError;
+use crate::log::{self, LogLevel};
 use crate::metrics_http::MetricsHttpServer;
 use crate::observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_MAX_SLOW_LOG_BYTES, ObservabilityRegistry, SlowQueryConfig,
@@ -86,6 +88,8 @@ pub struct ServerConfig {
     replica_password: Option<String>,
     /// Optional PEM CA certificate path enabling TLS verification to `--replica-of`.
     pub replica_tls_ca: Option<PathBuf>,
+    /// What to log on standard error (nothing by default).
+    pub log_level: LogLevel,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -122,6 +126,7 @@ impl fmt::Debug for ServerConfig {
                 &self.replica_password.as_ref().map(|_| "<redacted>"),
             )
             .field("replica_tls_ca", &self.replica_tls_ca)
+            .field("log_level", &self.log_level)
             .finish()
     }
 }
@@ -161,6 +166,7 @@ impl ServerConfig {
             replica_user: None,
             replica_password: None,
             replica_tls_ca: None,
+            log_level: LogLevel::Off,
         }
     }
 
@@ -171,6 +177,12 @@ impl ServerConfig {
 
     pub fn with_max_packet_bytes(mut self, max_packet_bytes: usize) -> Self {
         self.max_packet_bytes = max_packet_bytes;
+        self
+    }
+
+    /// Logs events of the server and its storage on standard error. The level is process-wide.
+    pub fn with_log_level(mut self, level: LogLevel) -> Self {
+        self.log_level = level;
         self
     }
 
@@ -311,6 +323,17 @@ fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
     }
 }
 
+/// Creating this file in the data directory asks the server to stop.
+pub const STOP_FILE_NAME: &str = "rustsql.stop";
+
+/// How often `AUTO_INCREMENT` values of uncommitted and rolled-back rows are written down. A
+/// server that is killed can hand out again only those that it handed out within this time.
+const AUTO_INC_SAVE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long shutdown waits for connections to end before it closes their sockets, and again
+/// before it goes on without them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Loopback-only (`127.0.0.1`) MySQL 8.4 classic protocol server for Stage 2.
 pub struct LoopbackServer {
     local_addr: SocketAddr,
@@ -323,6 +346,8 @@ pub struct LoopbackServer {
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    /// Saves `AUTO_INCREMENT` marks every [`AUTO_INC_SAVE_INTERVAL`]; dropping the sender ends it.
+    auto_inc_saver: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Block O: server-wide observability registry shared with every connection.
     observability: ObservabilityRegistry,
     /// Block O: optional loopback metrics/health HTTP server.
@@ -388,6 +413,20 @@ impl LoopbackServer {
                 "--replication-port requires --data-dir",
             ));
         }
+        if config.log_level != LogLevel::Off {
+            log::set_level(config.log_level);
+        }
+        log::write(
+            LogLevel::Info,
+            &format!(
+                "starting RustSQL {}, {}",
+                env!("CARGO_PKG_VERSION"),
+                config.data_dir.as_ref().map_or_else(
+                    || "in memory".to_owned(),
+                    |dir| format!("data directory '{}'", dir.display())
+                )
+            ),
+        );
         let standby_mode = config.replica_of.is_some();
         let wal_keep_bytes = config.wal_keep_bytes.unwrap_or_else(|| {
             if config.replication_port.is_some() {
@@ -417,6 +456,30 @@ impl LoopbackServer {
             }
             None => SharedCatalog::new(),
         };
+        if let Some(metrics) = catalog.recovery_metrics() {
+            log::write(
+                LogLevel::Info,
+                &format!(
+                    "recovery: replayed {} transactions ({} pages), discarded {} uncommitted and {} bytes of torn log in {} ms",
+                    metrics.replayed_txs,
+                    metrics.replayed_pages,
+                    metrics.discarded_uncommitted_txs,
+                    metrics.truncated_tail_bytes,
+                    metrics.duration_us / 1_000
+                ),
+            );
+        }
+        let removed = crate::spill::remove_abandoned_spill_dirs(&std::env::temp_dir());
+        if removed > 0 {
+            log::write(
+                LogLevel::Info,
+                &format!("removed {removed} spill directories left by processes that have ended"),
+            );
+        }
+        // A stop file left from before is not a request. The catalog holds the directory's lock.
+        if let Some(dir) = &config.data_dir {
+            let _ = std::fs::remove_file(dir.join(STOP_FILE_NAME));
+        }
         Self::bind_with_catalog(config, catalog)
     }
 
@@ -729,6 +792,28 @@ impl LoopbackServer {
                 }
             })?;
 
+        let auto_inc_saver = if catalog.data_dir().is_some() {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let counters = catalog.clone();
+            let saver = thread::Builder::new()
+                .name("rustsql-auto-inc".to_owned())
+                .spawn(move || {
+                    while stopped.recv_timeout(AUTO_INC_SAVE_INTERVAL)
+                        == Err(RecvTimeoutError::Timeout)
+                    {
+                        if let Err(err) = counters.persist_auto_inc() {
+                            log::write(
+                                LogLevel::Warn,
+                                &format!("AUTO_INCREMENT values were not saved: {}", err.message),
+                            );
+                        }
+                    }
+                })?;
+            Some((stop, saver))
+        } else {
+            None
+        };
+
         let server = Self {
             local_addr,
             database: config.database,
@@ -740,6 +825,7 @@ impl LoopbackServer {
             active_connections,
             shutdown,
             accept_thread: Some(accept_thread),
+            auto_inc_saver,
             observability,
             metrics_server,
             backup_base_dir,
@@ -752,6 +838,10 @@ impl LoopbackServer {
                 .replica_controller
                 .start()
                 .map_err(|e| io::Error::other(e.message))?;
+        }
+        log::write(LogLevel::Info, &format!("listening on {local_addr}"));
+        if let Some(address) = server.replication_addr() {
+            log::write(LogLevel::Info, &format!("replication listens on {address}"));
         }
         Ok(server)
     }
@@ -845,6 +935,120 @@ impl LoopbackServer {
     /// Signals the listener to stop accepting new connections, joins the accept thread, and
     /// flushes/syncs the catalog cleanly.
     pub fn shutdown(&mut self) {
+        self.stop_listening();
+        self.save_auto_inc();
+        let _ = self.catalog.flush();
+    }
+
+    fn save_auto_inc(&self) {
+        if let Err(err) = self.catalog.persist_auto_inc() {
+            log::write(
+                LogLevel::Warn,
+                &format!("AUTO_INCREMENT values were not saved: {}", err.message),
+            );
+        }
+    }
+
+    /// Writes a line to the server's log.
+    pub fn log(&self, level: LogLevel, message: &str) {
+        log::write(level, message);
+    }
+
+    /// Waits for `SHUTDOWN` or the stop file and says which asked.
+    /// Meanwhile logs changes of the replication state.
+    pub fn wait_for_shutdown_request(&self) -> String {
+        let stop_file = self.catalog.data_dir().map(|dir| dir.join(STOP_FILE_NAME));
+        let mut replication = String::new();
+        loop {
+            if let Some(now) = self.replication_summary()
+                && now != replication
+            {
+                log::write(LogLevel::Info, &now);
+                replication = now;
+            }
+            if let Some(requested_by) = self.cancel_registry.shutdown_requested() {
+                return requested_by;
+            }
+            if let Some(file) = stop_file.as_ref().filter(|file| file.exists()) {
+                let _ = std::fs::remove_file(file);
+                return format!("{STOP_FILE_NAME} in the data directory");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Who replicates from this server, or what this replica follows. `None` without replication.
+    fn replication_summary(&self) -> Option<String> {
+        if self.replication_server.is_some() {
+            let mut replicas: Vec<String> = self
+                .connected_replicas()
+                .into_iter()
+                .map(|r| format!("{} at {}", r.replica_id, r.peer_addr))
+                .collect();
+            replicas.sort();
+            return Some(format!(
+                "replication: {} connected replicas [{}]",
+                replicas.len(),
+                replicas.join(", ")
+            ));
+        }
+        let status = self.replica_controller.status();
+        if status.role == crate::replication::ReplicaRole::Primary {
+            return None;
+        }
+        let mut summary = format!(
+            "replication: {} of {}, {}",
+            status.role.as_str(),
+            status.primary_addr,
+            if status.connected {
+                "connected"
+            } else {
+                "not connected"
+            }
+        );
+        if let Some(error) = status.last_error {
+            summary.push_str(": ");
+            summary.push_str(&error);
+        }
+        Some(summary)
+    }
+
+    /// Stops accepting, interrupts running statements and closes every connection, which rolls
+    /// back its open transaction, then checkpoints.
+    pub fn shutdown_gracefully(&mut self) -> Result<(), SqlError> {
+        self.stop_listening();
+        let open = self.active_connections();
+        if open > 0 {
+            log::write(LogLevel::Info, &format!("ending {open} connections"));
+        }
+        let started = Instant::now();
+        // Running statements end first, while idle transactions keep their row locks: one that
+        // waits for such a lock must not be given it by the shutdown, and then commit.
+        while self.cancel_registry.interrupt_running() > 0 && started.elapsed() < SHUTDOWN_GRACE {
+            thread::sleep(Duration::from_millis(10));
+        }
+        while self.active_connections() > 0 && started.elapsed() < 2 * SHUTDOWN_GRACE {
+            // Repeated, for a connection that was still signing in.
+            self.cancel_registry.interrupt_all();
+            if started.elapsed() >= SHUTDOWN_GRACE {
+                self.cancel_registry.close_all();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.active_connections() > 0 {
+            log::write(
+                LogLevel::Warn,
+                &format!(
+                    "{} connections did not end; their open transactions are not committed",
+                    self.active_connections()
+                ),
+            );
+        }
+        self.save_auto_inc();
+        self.catalog.flush()
+    }
+
+    fn stop_listening(&mut self) {
         // Flip the shutdown flag FIRST so any concurrent `/readyz` or `/metrics` scrape
         // observes `shutting_down: true`, then shut down the metrics HTTP server and wake
         // the blocking MySQL `TcpListener::accept()` call cleanly.
@@ -862,7 +1066,10 @@ impl LoopbackServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        let _ = self.catalog.flush();
+        if let Some((stop, saver)) = self.auto_inc_saver.take() {
+            drop(stop);
+            let _ = saver.join();
+        }
     }
 }
 

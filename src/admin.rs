@@ -36,7 +36,8 @@ use crate::storage::pager::{
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, FileWalStore, PitrRecoveryReport, PitrTarget,
     RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore,
-    inspect_wal_bytes, prune_wal_archive, verify_wal_archive,
+    inspect_wal_bytes, list_archived_segments, mark_wal_archive, prune_wal_archive,
+    read_wal_archive_marker, verify_wal_archive,
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
@@ -4118,6 +4119,24 @@ pub fn backup_data_dir_with_wal_archive(
         })?;
         catalog.flush()?;
         checkpointed = Some(verify_and_digest(&mut catalog)?);
+        // A backup taken before anything was archived: say whose archive the empty one is.
+        let archive = match wal_archive_dir {
+            Some(dir) => Some(dir.to_path_buf()),
+            None => load_persisted_wal_archive_config(src)?.map(|config| config.archive_dir),
+        };
+        if let Some(archive) = archive
+            && list_archived_segments(&archive)?.is_empty()
+        {
+            let superblock = read_db_superblock(&src_db)?;
+            let timeline = format_timeline_id_hex(superblock.timeline_id);
+            if let Some(generation) = read_wal_file_generation(&src.join(WAL_FILE_NAME))? {
+                mark_wal_archive(
+                    &archive,
+                    timeline.as_deref().unwrap_or_default(),
+                    generation,
+                )?;
+            }
+        }
     } else {
         check_restore_marker(src, false)?;
         _source_lock = acquire_shared_dir_lock(src)?;
@@ -5724,7 +5743,7 @@ fn verify_segment_timeline_matches(
                 && (has_timeline_bearing_frames || seg_timeline_hex.is_some())
             {
                 return Err(SqlError::storage(format!(
-                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but base backup has '{expected_hex}'",
+                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but the database has '{expected_hex}'",
                     seg_timeline_hex.unwrap_or("<legacy-unbound>")
                 )));
             }
@@ -5741,8 +5760,91 @@ fn verify_segment_timeline_matches(
 }
 
 /// Verifies every archived WAL segment's SHA-256, frame CRCs, and generation/LSN continuity.
+/// A directory without segments is verified only if a database is bound to it as its archive.
 pub fn verify_wal_archive_dir(archive_dir: impl AsRef<Path>) -> Result<WalArchiveReport, SqlError> {
-    verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)
+    let mut report = verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)?;
+    if report.segments.is_empty() && read_wal_archive_marker(&report.archive_dir).is_none() {
+        report
+            .continuity_errors
+            .push("the directory holds no WAL segments and is no database's archive".to_owned());
+        report.verified = false;
+    }
+    Ok(report)
+}
+
+/// [`verify_wal_archive_dir`], and that the archive belongs to the database in `database_dir`, a
+/// data directory or a backup, and holds everything before the log that the database is writing.
+pub fn verify_wal_archive_for(
+    archive_dir: impl AsRef<Path>,
+    database_dir: impl AsRef<Path>,
+) -> Result<WalArchiveReport, SqlError> {
+    let database_dir = database_dir.as_ref();
+    let report = verify_wal_archive_dir(archive_dir)?;
+    if !report.verified {
+        return Ok(report);
+    }
+    let superblock = read_db_superblock(&database_dir.join(DB_FILE_NAME))?;
+    let timeline = format_timeline_id_hex(superblock.timeline_id);
+    for meta in &report.segments {
+        verify_segment_timeline_matches(
+            timeline.as_deref(),
+            meta.timeline_id.as_deref(),
+            meta.committed_txs > 0 || meta.ended_with_checkpoint,
+            &format!("archived segment '{}'", meta.file_name),
+        )?;
+    }
+    let mut bound_at = None;
+    if report.segments.is_empty()
+        && let Some((marker, generation)) = read_wal_archive_marker(&report.archive_dir)
+    {
+        if marker != timeline.as_deref().unwrap_or_default() {
+            return Err(SqlError::storage(format!(
+                "WAL archive timeline mismatch: the archive was bound to timeline_id '{marker}' but the database has '{}'",
+                timeline.as_deref().unwrap_or("<legacy-unbound>")
+            )));
+        }
+        bound_at = Some(generation);
+    }
+    let manifest_path = database_dir.join(BACKUP_MANIFEST_FILE);
+    let from_manifest = if manifest_path.exists() {
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read backup manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
+        parse_manifest_json(&raw)?.wal_generation
+    } else {
+        None
+    };
+    let generation = match from_manifest {
+        Some(generation) => Some(generation),
+        None => read_wal_file_generation(&database_dir.join(WAL_FILE_NAME))?,
+    };
+    check_archive_reaches(&report.segments, bound_at, generation)?;
+    Ok(report)
+}
+
+/// Every log generation before `generation` must have reached the archive, from the one that was
+/// current at `bound_at` on for an archive that has no segment.
+fn check_archive_reaches(
+    segments: &[ArchivedSegmentMeta],
+    bound_at: Option<u64>,
+    generation: Option<u64>,
+) -> Result<(), SqlError> {
+    let first_missing = segments
+        .last()
+        .map(|last| last.wal_generation.saturating_add(1))
+        .or(bound_at);
+    if let (Some(first_missing), Some(generation)) = (first_missing, generation)
+        && first_missing < generation
+    {
+        return Err(SqlError::storage(format!(
+            "WAL archive is short: the database is at generation {generation} and generations {first_missing} to {} are missing",
+            generation - 1
+        )));
+    }
+    Ok(())
 }
 
 /// Safely removes the oldest contiguous prefix of archived WAL segments strictly older than
@@ -6673,6 +6775,21 @@ pub fn restore_backup_pitr(
         }
     }
 
+    // With nothing to replay, the archive must at least reach the backup. Otherwise it is a wrong
+    // or stale directory, and the restore would quietly give back the backup alone.
+    if selected_metas.is_empty() && live_tail_expected.is_none() {
+        if !archive_report.segments.is_empty() {
+            check_archive_reaches(&archive_report.segments, None, base_wal_gen)?;
+        } else if read_wal_archive_marker(arch).map(|(timeline, _)| timeline)
+            != Some(base_timeline_hex.clone().unwrap_or_default())
+        {
+            return Err(SqlError::storage(format!(
+                "WAL archive '{}' holds no WAL segments and is not the archive of this backup's database; to restore the backup alone, leave out the archive",
+                arch.display()
+            )));
+        }
+    }
+
     // Ensure no generation gap right after base backup's WAL generation!
     let first_gen = match (
         selected_metas.first().map(|m| m.wal_generation),
@@ -6838,7 +6955,7 @@ fn quote_ident(name: &str) -> String {
 fn topological_table_order(
     schemas: &BTreeMap<String, TableSchema>,
     eff_default: &str,
-) -> (Vec<String>, Vec<(String, ForeignKeyDef)>) {
+) -> Vec<String> {
     let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -6902,31 +7019,13 @@ fn topological_table_order(
         }
     }
 
-    // If a mutual FK cycle exists, append remaining tables deterministically and defer cyclic FKs.
-    let mut deferred_fks = Vec::new();
+    // Tables in or below a foreign key cycle have no such order; the dump turns the checks off.
     if order.len() < schemas.len() {
         let placed: HashSet<String> = order.iter().cloned().collect();
-        let mut remaining: Vec<String> = schemas
-            .keys()
-            .filter(|k| !placed.contains(*k))
-            .cloned()
-            .collect();
-        remaining.sort();
-        for t in remaining {
-            let s = &schemas[&t];
-            for fk in &s.foreign_keys {
-                if let Some(parent_key) = resolve_parent_key(&t, fk)
-                    && parent_key != t
-                    && !placed.contains(&parent_key)
-                {
-                    deferred_fks.push((t.clone(), fk.clone()));
-                }
-            }
-            order.push(t);
-        }
+        order.extend(schemas.keys().filter(|k| !placed.contains(*k)).cloned());
     }
 
-    (order, deferred_fks)
+    order
 }
 
 /// Exports the entire logical database (all databases and tables in FK parent-before-child
@@ -6946,17 +7045,15 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         schemas.insert(name.clone(), catalog.get_schema(name)?.clone());
     }
 
-    let (order, deferred_fks) = topological_table_order(&schemas, &eff_default);
-    let deferred_set: HashSet<(String, String)> = deferred_fks
-        .iter()
-        .map(|(t, fk)| (t.clone(), fk.name.clone()))
-        .collect();
+    let order = topological_table_order(&schemas, &eff_default);
 
     let mut out = String::with_capacity(1024);
     out.push_str("-- RustSQL logical SQL export\n");
     out.push_str(
         "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO';\n",
     );
+    // Rows that point at later rows or at tables not loaded yet are restored as they are.
+    out.push_str("SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS;\nSET FOREIGN_KEY_CHECKS=0;\n");
 
     if is_multi_db {
         for db in &databases {
@@ -7001,10 +7098,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             active_db = Some(table_db.to_owned());
         }
 
-        let mut schema = schemas[table_key].clone();
-        schema
-            .foreign_keys
-            .retain(|fk| !deferred_set.contains(&(table_key.clone(), fk.name.clone())));
+        let schema = &schemas[table_key];
 
         let next_ai = catalog.get_table_next_auto_inc(table_key);
         out.push('\n');
@@ -7031,17 +7125,6 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
         let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();
-        // If table has a self-referencing FK, place NULL-FK rows before non-NULL-FK rows.
-        if let Some(self_fk) = schema.foreign_keys.iter().find(|fk| {
-            fk.ref_db
-                .as_deref()
-                .is_none_or(|d| d.eq_ignore_ascii_case(table_db))
-                && fk.ref_table == schema.name
-        }) {
-            let cols = self_fk.columns.clone();
-            rows.sort_by_key(|r| u8::from(!cols.iter().any(|&c| matches!(r[c], Value::Null))));
-        }
-
         if !rows.is_empty() {
             let col_list = schema
                 .columns
@@ -7066,43 +7149,6 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 );
             }
         }
-    }
-
-    for (tkey, fk) in &deferred_fks {
-        let (table_db, _) = split_storage_table_key(tkey, &eff_default);
-        if is_multi_db && active_db.as_deref() != Some(table_db) {
-            let _ = writeln!(out, "\nUSE {};", quote_ident(table_db));
-            active_db = Some(table_db.to_owned());
-        }
-        let schema = &schemas[tkey];
-        let local_cols = fk
-            .columns
-            .iter()
-            .map(|&c| quote_ident(&schema.columns[c].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_cols = fk
-            .ref_columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_target = match &fk.ref_db {
-            Some(db) => format!("{}.{}", quote_ident(db), quote_ident(&fk.ref_table)),
-            None => quote_ident(&fk.ref_table),
-        };
-        let update_clause = if fk.on_update != crate::catalog::OnDeleteAction::Restrict {
-            format!(" ON UPDATE {}", fk.on_update.as_sql())
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            out,
-            "\nALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({local_cols}) REFERENCES {ref_target} ({ref_cols}) ON DELETE {}{update_clause};",
-            quote_ident(&schema.name),
-            quote_ident(&fk.name),
-            fk.on_delete.as_sql()
-        );
     }
 
     // Export views in dependency order using real AST table-ref extraction (resolving each
@@ -7189,6 +7235,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             out.push_str(";\n");
         }
     }
+    out.push_str("\nSET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;\n");
 
     Ok(out)
 }
@@ -7291,22 +7338,20 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
                 }
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                let start_line = line;
-                let is_mysql_exec = bytes.get(i + 2) == Some(&b'!');
-                let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
-                    && bytes.get(i + 3) == Some(&b'!');
-                if is_mysql_exec || is_maria_exec {
-                    let clause = if is_mysql_exec {
-                        "/*!...*/"
-                    } else {
-                        "/*M!...*/"
-                    };
-                    unsupported.push(UnsupportedClause {
-                        line: start_line,
-                        clause: clause.to_owned(),
-                        detail: "MySQL/MariaDB version-gated executable comments are not supported"
-                            .to_owned(),
-                    });
+                // What MySQL executes inside `/*!NNNNN ... */` is read as statement text, so a
+                // trigger written that way is still found.
+                if bytes.get(i + 2) == Some(&b'!') {
+                    let mut j = i + 3;
+                    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                        j += 1;
+                    }
+                    if sql[i + 3..j]
+                        .parse::<u32>()
+                        .map_or(true, |v| v <= crate::lexer::MYSQL_EXEC_COMMENT_VERSION)
+                    {
+                        i = j;
+                        continue;
+                    }
                 }
                 i += 2;
                 while i < len {
@@ -7377,19 +7422,6 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
         return;
     }
 
-    if (first == "LOCK" || first == "UNLOCK") && tokens.get(1).is_some_and(|t| t.word == "TABLES") {
-        out.push(UnsupportedClause {
-            line: tokens[0].line,
-            clause: if first == "LOCK" {
-                "LOCK TABLES".to_owned()
-            } else {
-                "UNLOCK TABLES".to_owned()
-            },
-            detail: "Explicit table locking clauses from mysqldump are not supported".to_owned(),
-        });
-        return;
-    }
-
     // Detect CREATE/DROP/ALTER TRIGGER | PROCEDURE | FUNCTION | EVENT (and ALTER VIEW).
     if matches!(first, "CREATE" | "DROP" | "ALTER") {
         let mut paren_depth = 0usize;
@@ -7409,7 +7441,8 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                             line: tok.line,
                             clause: tok.word.clone(),
                             detail: format!(
-                                "Stored object / DDL clause '{}' is not supported in RustSQL",
+                                "Triggers, stored routines and events are not supported ({}); \
+                                 dump without them: --skip-triggers, and no --routines or --events",
                                 tok.word
                             ),
                         });
@@ -7464,7 +7497,12 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                     detail: "Table PARTITION clauses are not supported".to_owned(),
                 });
             }
-            "ENGINE" if tokens.get(idx + 1).is_some_and(|n| n.word == "=") => {
+            "ENGINE"
+                if tokens.get(idx + 1).is_some_and(|n| n.word == "=")
+                    && !tokens
+                        .get(idx + 2)
+                        .is_some_and(|n| n.word == "INNODB" || n.word == "RUSTSQL") =>
+            {
                 let engine_name = tokens
                     .get(idx + 2)
                     .map(|n| n.word.as_str())
@@ -7487,6 +7525,17 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
     }
 }
 
+/// Lines of blank space and comments that lead a statement.
+fn lines_before_code(statement: &str) -> usize {
+    statement
+        .lines()
+        .take_while(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with("--") || line.starts_with('#')
+        })
+        .count()
+}
+
 /// Pre-scans ALL SQL statements BEFORE executing anything, detecting unsupported mysqldump
 /// clauses with exact 1-based line numbers as well as any syntax errors.
 pub fn check_import_sql(sql: &str) -> ImportPrecheck {
@@ -7502,13 +7551,24 @@ pub fn check_import_sql(sql: &str) -> ImportPrecheck {
     let mut syntax_errors = Vec::new();
     // Only parse-check statements if no unsupported clauses were already found on them,
     // or still parse every statement that doesn't already carry an unsupported clause.
+    // The pieces of a trigger body between `;` are not statements of their own.
+    let has_delimiter = unsupported_clauses.iter().any(|c| c.clause == "DELIMITER");
+    let (mut line, mut counted) = (1, 0);
     for (idx, stmt_sql) in statements.iter().enumerate() {
+        let offset = (stmt_sql.as_ptr() as usize).saturating_sub(sql.as_ptr() as usize);
+        line += sql[counted..offset].matches('\n').count();
+        counted = offset;
         let stmt_unsupported = scan_sql_for_unsupported_clauses(stmt_sql);
-        if !stmt_unsupported.is_empty() {
+        if has_delimiter || !stmt_unsupported.is_empty() {
             continue;
         }
         if let Err(err) = parse_statement(stmt_sql, &parse_cfg) {
-            syntax_errors.push(format!("statement #{}: {}", idx + 1, err.message));
+            let line = line + lines_before_code(stmt_sql);
+            syntax_errors.push(format!(
+                "statement #{} (line {line}): {}",
+                idx + 1,
+                err.message
+            ));
         }
     }
 
@@ -7521,9 +7581,14 @@ pub fn check_import_sql(sql: &str) -> ImportPrecheck {
     }
 }
 
+/// How many consecutive inserts `import` commits together, and their most SQL text.
+const IMPORT_BATCH_STATEMENTS: usize = 1_000;
+const IMPORT_BATCH_SQL_BYTES: usize = 4 * 1024 * 1024;
+
 /// Pre-scans and imports a logical SQL dump into `session`.
 ///
 /// Refuses to execute ANY statement if `check_import_sql` finds unsupported clauses or syntax errors.
+/// Expects to be the only writer, as the `import` command is: it holds the directory's lock.
 pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportReport, SqlError> {
     let precheck = check_import_sql(sql);
     if !precheck.ok {
@@ -7548,6 +7613,7 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     let prev_no_backslash_escapes = session.config().no_backslash_escapes;
     let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
     let prev_database = session.config().database.clone();
+    let prev_foreign_key_checks = session.config().foreign_key_checks;
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
     }
@@ -7559,10 +7625,37 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
         rows_inserted: 0,
     };
 
-    let exec_res: Result<(), SqlError> = (|| {
-        for stmt_sql in statements {
+    // Consecutive inserts share a transaction, so that a commit is not paid for every row. That
+    // transaction is committed whenever the loop stops, on an error too: a failed statement has
+    // been rolled back by itself, so what is left after a failure is what committing row by row
+    // left, every statement before the failing one. A process that is killed leaves the
+    // statements up to the end of the last full batch.
+    let mut batch_open = false;
+    let mut failed_statement = None;
+    let mut exec_res: Result<(), SqlError> = (|| {
+        let (mut batched, mut batched_bytes) = (0usize, 0usize);
+        for (number, stmt_sql) in statements.into_iter().enumerate() {
+            failed_statement = Some(number + 1);
             let parsed = parse_statement(stmt_sql, session.config())?;
-            let out = session.execute_statement(&parsed, &[])?;
+            let is_insert = matches!(parsed, Statement::Insert(_));
+            if batch_open && !is_insert {
+                session.execute_one("COMMIT")?;
+                batch_open = false;
+            }
+            // A transaction that the file itself opened is left to the file.
+            if is_insert && !batch_open && session.autocommit() && !session.in_transaction() {
+                session.execute_one("BEGIN")?;
+                batch_open = true;
+                (batched, batched_bytes) = (0, 0);
+            }
+            let mut result = session.execute_statement(&parsed, &[]);
+            // Too large to share a transaction: commit the others and run it on its own.
+            if batch_open && result.as_ref().is_err_and(|err| err.errno == 1197) {
+                session.execute_one("COMMIT")?;
+                batch_open = false;
+                result = session.execute_statement(&parsed, &[]);
+            }
+            let out = result?;
             report.statements_executed += 1;
             match parsed {
                 Statement::CreateTable(_) => report.tables_created += 1,
@@ -7574,14 +7667,33 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
                 }
                 _ => {}
             }
+            if batch_open {
+                batched += 1;
+                batched_bytes += stmt_sql.len();
+                if batched >= IMPORT_BATCH_STATEMENTS || batched_bytes >= IMPORT_BATCH_SQL_BYTES {
+                    session.execute_one("COMMIT")?;
+                    batch_open = false;
+                }
+            }
         }
-        session.flush()?;
+        failed_statement = None;
         Ok(())
     })();
+    if let Err(err) = &mut exec_res
+        && let Some(number) = failed_statement
+    {
+        err.message = format!("{} (import statement #{number})", err.message);
+    }
+    if batch_open {
+        let committed = session.execute_one("COMMIT").map(drop);
+        exec_res = exec_res.and(committed);
+    }
+    exec_res = exec_res.and_then(|()| session.flush());
 
     session.config_mut().max_sql_bytes = prev_max_bytes;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
     session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
+    session.config_mut().foreign_key_checks = prev_foreign_key_checks;
     if let Some(ref prev_db) = prev_database
         && session.with_catalog(|c| c.has_database(prev_db))
     {

@@ -548,6 +548,38 @@ pub struct RecoveryMetrics {
     pub truncated_tail_bytes: u64,
 }
 
+/// Refuses a data directory whose database file is missing or empty while files that are only
+/// written beside a database remain: opening it would start an empty database over the old one.
+fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
+    let db = dir.join(crate::storage::pager::DB_FILE_NAME);
+    if std::fs::metadata(&db).is_ok_and(|m| m.len() > 0) {
+        return Ok(());
+    }
+    let left: Vec<&str> = [
+        crate::storage::wal::WAL_FILE_NAME,
+        "rustsql.auth",
+        crate::runtime_config::AUTO_CNF_FILE,
+        crate::storage::wal::WAL_ARCHIVE_CONFIG_FILE,
+        replwal::REPLICATION_WAL_DIR,
+        standby::STANDBY_MARKER_FILE,
+    ]
+    .into_iter()
+    .filter(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_dir() || m.len() > 0))
+    .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "'{}' has no database: {} is missing or empty, but {} remain. Restore the directory from a backup. To start an empty database instead, use an empty directory",
+            dir.display(),
+            crate::storage::pager::DB_FILE_NAME,
+            left.join(", "),
+        ),
+    )))
+}
+
 /// Persistent table and catalog storage engine backed by checksummed 8 KiB B+ tree pages,
 /// a binary Redo WAL with `0.25 ms` adaptive bounded group commit, and private `TxOverlay` buffers.
 #[derive(Debug)]
@@ -694,6 +726,9 @@ impl PersistentStore {
             )));
         }
 
+        // Before anything creates a file in the directory.
+        check_database_file_present(dir)?;
+
         // Acquire the exclusive directory lock (`rustsql.lock`) BEFORE reading or updating
         // `rustsql.archive.json` so concurrent opens cannot race on archive binding state.
         let mut page_store = FilePageStore::open(dir)?;
@@ -796,6 +831,15 @@ impl PersistentStore {
         }
 
         if let Some(ref arch_dir) = effective_archive_dir {
+            // Not on the first binding: until then a new archive is an empty directory.
+            if persisted.is_some() {
+                let (generation, ..) = store.wal.wal_generation_and_len();
+                wal::mark_wal_archive(
+                    arch_dir,
+                    store_tid_hex.as_deref().unwrap_or_default(),
+                    generation,
+                )?;
+            }
             let need_save = match &persisted {
                 None => true,
                 Some(p) => p.timeline_id.is_none() && store_tid_hex.is_some(),
@@ -1202,6 +1246,7 @@ impl PersistentStore {
 
     /// Permanently mirrors a fault-halt onto this store and its lock-free `/readyz` flag.
     pub fn mark_halted(&mut self, reason: String) {
+        crate::log::storage_halted(&reason);
         self.halted_error = Some(reason);
         self.halted_flag.store(true, Ordering::Release);
     }
@@ -3367,6 +3412,38 @@ impl PersistentStore {
             self.create_database(db)?;
         }
         Ok(())
+    }
+
+    /// Raises `next_auto_inc` of the tables whose entry in `marks` (by table id, the next value
+    /// to hand out) is ahead of the catalog. `None` when there is nothing to write.
+    pub(crate) fn raise_auto_inc_staged(
+        &mut self,
+        marks: &HashMap<u32, u64>,
+    ) -> Result<Option<StagedCommitTicket>, StorageError> {
+        if self.standby_mode || self.check_halted().is_err() {
+            return Ok(None);
+        }
+        let ahead: Vec<(String, u64)> = self
+            .latest_entries_for_writer()
+            .iter()
+            .filter_map(|(name, entry)| {
+                let mark = *marks.get(&entry.table_id)?;
+                (mark > entry.next_auto_inc).then(|| (name.clone(), mark))
+            })
+            .collect();
+        if ahead.is_empty() {
+            return Ok(None);
+        }
+        let mut overlay = self.begin_overlay()?;
+        let entries = Arc::make_mut(&mut overlay.staged_entries);
+        for (name, mark) in ahead {
+            if let Some(entry) = entries.get_mut(&name) {
+                entry.next_auto_inc = mark;
+            }
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(&mut overlay)?;
+        self.stage_commit(overlay)
     }
 
     /// Stages (without performing WAL sync under L2) seeding or creating a startup database

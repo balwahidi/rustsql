@@ -2336,6 +2336,7 @@ impl WalCoordinator {
     /// Atomically finishes a clean `ENOSPC` append failure while the caller holds `StoreState` (L2).
     /// Strict lock order: L2 -> L3.
     pub fn complete_disk_full_abort(&self, ticket_ids: Vec<u64>, reason: String) {
+        crate::log::storage_error(&format!("commit failed, the disk is full: {reason}"));
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.next_lsn = st.synced_lsn + 1;
         st.abort_epoch = st.abort_epoch.wrapping_add(1);
@@ -2358,6 +2359,7 @@ impl WalCoordinator {
     /// Atomically halts the WAL after an uncertain sync/publish failure while caller holds L2.
     /// Strict lock order: L2 -> L3.
     pub fn complete_halt(&self, ticket_ids: Vec<u64>, reason: String) {
+        crate::log::storage_halted(&reason);
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.halted_error = Some(reason.clone());

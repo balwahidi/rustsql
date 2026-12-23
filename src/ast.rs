@@ -225,6 +225,7 @@ pub enum Statement<'a> {
     StartReplica,
     StopReplica,
     PromoteReplica,
+    Shutdown,
 }
 
 // Stage 7: account specifier `'user'[@'host']`.
@@ -257,6 +258,7 @@ pub enum PrivilegeKind {
     GrantOption,
     Usage,
     Super,
+    Shutdown,
     All,
 }
 
@@ -2282,6 +2284,7 @@ impl Statement<'_> {
             Self::StartReplica => Statement::StartReplica,
             Self::StopReplica => Statement::StopReplica,
             Self::PromoteReplica => Statement::PromoteReplica,
+            Self::Shutdown => Statement::Shutdown,
         }
     }
 }

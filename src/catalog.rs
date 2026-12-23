@@ -473,10 +473,11 @@ impl ViewDef {
             crate::ast::ViewCheckOption::Local => "WITH LOCAL CHECK OPTION",
             crate::ast::ViewCheckOption::Cascaded => "WITH CASCADED CHECK OPTION",
         };
-        let check_sep = if check_suffix.is_empty() {
-            ""
-        } else if sql_ends_with_line_comment(&self.definition_sql) {
+        // After a line comment, the `;` of a dump needs a new line as much as the suffix does.
+        let check_sep = if sql_ends_with_line_comment(&self.definition_sql) {
             "\n"
+        } else if check_suffix.is_empty() {
+            ""
         } else {
             " "
         };
@@ -855,10 +856,11 @@ impl TableSchema {
             ));
         }
         for chk in &self.check_constraints {
+            // Expressions stored before comments were dropped may still hold one.
             lines.push(format!(
                 "  CONSTRAINT {} CHECK ({})",
                 quote_ident(&chk.name),
-                chk.expr_sql
+                crate::exec::canonicalize_check_constraint_sql(&chk.expr_sql, false)
             ));
         }
         let auto_inc_tail = if self.auto_increment_index().is_some()
@@ -2845,6 +2847,8 @@ pub struct SharedCatalog {
     /// while holding this `RwLock`.
     stats_cache: Arc<RwLock<HashMap<String, Arc<TableStats>>>>,
     auto_inc: Arc<Mutex<HashMap<u32, u128>>>,
+    /// A mark in `auto_inc` has advanced since [`SharedCatalog::persist_auto_inc`] last looked.
+    auto_inc_dirty: Arc<AtomicBool>,
     /// Block O: lock-free pager stats handle captured at open time (no `L2` needed to read).
     pager_stats: Option<Arc<crate::storage::pager::PagerStats>>,
     /// Block O: immutable recovery telemetry captured at open time.
@@ -2904,6 +2908,7 @@ impl SharedCatalog {
             stats_version: Arc::new(AtomicU64::new(1)),
             stats_cache: Arc::new(RwLock::new(initial_stats)),
             auto_inc: Arc::new(Mutex::new(HashMap::new())),
+            auto_inc_dirty: Arc::new(AtomicBool::new(false)),
             pager_stats,
             recovery_metrics,
             halted_flag,
@@ -2928,6 +2933,7 @@ impl SharedCatalog {
         let entry = map.entry(table_id).or_insert(1);
         let start = (*entry).max(u128::from(floor.max(1)));
         *entry = start.saturating_add(u128::from(count));
+        self.auto_inc_dirty.store(true, Ordering::Release);
         start.min(u128::from(u64::MAX)) as u64
     }
 
@@ -2956,6 +2962,7 @@ impl SharedCatalog {
             return None;
         }
         *entry = end + 1;
+        self.auto_inc_dirty.store(true, Ordering::Release);
         Some(start as u64)
     }
 
@@ -2980,6 +2987,46 @@ impl SharedCatalog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(table_id).or_insert(1);
         *entry = (*entry).max(u128::from(val) + 1);
+        self.auto_inc_dirty.store(true, Ordering::Release);
+    }
+
+    /// Saves the `AUTO_INCREMENT` marks that are ahead of the catalog: values of rows that were
+    /// rolled back, or not committed yet, are then not handed out again after a restart. Cheap
+    /// when nothing was reserved since the last call. While DDL holds or waits for the schema it
+    /// does nothing, and the next call tries again.
+    pub fn persist_auto_inc(&self) -> Result<(), SqlError> {
+        if self.wal.is_none() || !self.auto_inc_dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let Some(_schema_read) = self.schema_lock.try_read() else {
+            self.auto_inc_dirty.store(true, Ordering::Release);
+            return Ok(());
+        };
+        let maybe_ticket = {
+            let _cp_read = self.checkpoint_gate.read();
+            let mut cat = self.lock();
+            let marks: HashMap<u32, u64> = self
+                .auto_inc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(&table_id, &mark)| (table_id, mark.min(u128::from(u64::MAX)) as u64))
+                .collect();
+            match cat.persistent_store_mut() {
+                Some(store) => store
+                    .raise_auto_inc_staged(&marks)
+                    .map_err(SqlError::from)?,
+                None => None,
+            }
+        };
+        if let Some(ticket) = maybe_ticket
+            && self
+                .commit_staged_ticket_no_checkpoint(ticket)
+                .map_err(SqlError::from)?
+        {
+            self.try_checkpoint().map_err(SqlError::from)?;
+        }
+        Ok(())
     }
 
     /// Resets the tracked `AUTO_INCREMENT` counter for `table_id` back to 1 (used by `TRUNCATE TABLE`).
@@ -3374,7 +3421,9 @@ impl SharedCatalog {
         // recorded the halt in both `PersistentStore` and `WalCoordinator` so `/readyz` flips to
         // 503 and all future writes fail with `WalHalted`. The triggering write is already durably
         // synced in WAL and visible in Pager, so do not misreport it as failed.
-        let _ = self.run_checkpoint_inner(wal);
+        let _ = self
+            .run_checkpoint_inner(wal)
+            .inspect_err(log_checkpoint_failure);
         Ok(())
     }
 
@@ -3386,6 +3435,7 @@ impl SharedCatalog {
         };
         let _cp_guard = wal.try_begin_checkpoint();
         self.run_checkpoint_inner(wal)
+            .inspect_err(log_checkpoint_failure)
     }
 
     fn run_checkpoint_inner(&self, wal: &Arc<WalCoordinator>) -> Result<(), StorageError> {
@@ -3649,6 +3699,13 @@ impl PageStore for ReadViewPages {
         let store = cat.persistent_store_mut()?;
         Some(store.pager_mut().read_page_at(page_id, self.epoch))
     }
+}
+
+fn log_checkpoint_failure(err: &StorageError) {
+    crate::log::write(
+        crate::log::LogLevel::Error,
+        &format!("checkpoint failed: {err}"),
+    );
 }
 
 /// Validates that dropping `target_db` will not break any foreign key on a table in ANOTHER

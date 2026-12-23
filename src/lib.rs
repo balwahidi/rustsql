@@ -7,6 +7,7 @@ pub mod auth;
 pub mod binary_proto;
 pub mod catalog;
 pub mod collation;
+mod dump_text;
 pub mod error;
 pub mod exec;
 pub mod explain;
@@ -15,6 +16,7 @@ pub mod hash_join;
 pub mod json;
 pub mod lexer;
 pub mod load_data;
+mod log;
 pub mod metrics_http;
 pub mod observability;
 pub mod parser;
@@ -42,7 +44,7 @@ pub use admin::{
     open_locked_readonly_catalog, open_readonly_catalog, parse_pitr_timestamp_utc, preview_alter,
     preview_alter_data_dir, prune_wal_archive_dir, redact_secrets, restore_backup,
     restore_backup_pitr, seed_replica_from_backup, status_report, verify_backup,
-    verify_foreign_keys, verify_wal_archive_dir,
+    verify_foreign_keys, verify_wal_archive_dir, verify_wal_archive_for,
 };
 pub use auth::{
     AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
@@ -60,8 +62,10 @@ pub use catalog::{
 pub use collation::{
     ALL_COLLATIONS, Coercibility, Collation, DerivedCollation, resolve_binary_collation,
 };
+pub use dump_text::sql_text_from_bytes;
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::{split_statements, take_next_statement, take_next_statement_for_exec};
+pub use log::LogLevel;
 pub use metrics_http::MetricsHttpServer;
 pub use observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_LONG_QUERY_TIME_US, DEFAULT_MAX_SLOW_LOG_BYTES,
