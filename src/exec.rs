@@ -63,12 +63,13 @@ use crate::storage::{
     WireTextRowBatch, build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MAX_TIME_MICROS,
-    MICROS_PER_DAY, MICROS_PER_SEC, QueryOutput, TriBool, Value, bit_to_be_bytes, compare_u64_f64,
-    datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date, format_datetime, format_time,
-    normalize_f32, normalize_f64, parse_date_str, parse_datetime_str, parse_time_str,
-    parse_year_i64, parse_year_str, pow10_i128, sql_cmp_values_with_collation, time_to_parts,
-    truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
+    ColumnMeta, ColumnType, DecimalVal, LOB_LONG, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE,
+    MAX_TIME_MICROS, MICROS_PER_DAY, MICROS_PER_SEC, QueryOutput, TriBool, Value, bit_to_be_bytes,
+    compare_u64_f64, datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date,
+    format_datetime, format_time, lob_max_bytes, normalize_f32, normalize_f64, parse_date_str,
+    parse_datetime_str, parse_time_str, parse_year_i64, parse_year_str, pow10_i128,
+    sql_cmp_values_with_collation, time_to_parts, truncate_datetime_us_to_fsp,
+    truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 /// Read-only execution context carrying session flags and session-scoped user variables.
@@ -2453,7 +2454,10 @@ fn schema_from_column_metas(
                 Collation::Binary
             },
             zerofill: col.zerofill,
-            display_width: col.display_width,
+            display_width: match col.col_type {
+                ColumnType::Text | ColumnType::Blob => col.display_width.or(Some(LOB_LONG)),
+                _ => col.display_width,
+            },
             enum_values: Vec::new(),
         });
     }
@@ -3684,6 +3688,30 @@ fn coerce_string_len(
     }
 }
 
+/// TEXT columns of a known size count bytes, as in MySQL; older ones count characters.
+fn coerce_text(
+    s: Cow<'_, str>,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    let Some(max) = lob_max_bytes(col.col_type, col.display_width) else {
+        return coerce_string_len(s, MAX_TEXT_CHARS, col, row_num, strict_mode);
+    };
+    let max = max as usize;
+    if s.len() <= max {
+        Ok(Value::Text(s.into_owned()))
+    } else if strict_mode {
+        Err(SqlError::data_too_long(&col.name, row_num))
+    } else {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(Value::Text(s[..end].to_owned()))
+    }
+}
+
 pub fn coerce_for_column(
     val: EvalValue<'_>,
     col: &ColumnDef,
@@ -4222,17 +4250,13 @@ pub fn coerce_for_column(
             EvalValue::Text(s)
             | EvalValue::Json(s)
             | EvalValue::Enum { label: s, .. }
-            | EvalValue::Set { label: s, .. } => {
-                coerce_string_len(s, MAX_TEXT_CHARS, col, row_num, strict_mode)
-            }
+            | EvalValue::Set { label: s, .. } => coerce_text(s, col, row_num, strict_mode),
             EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
                 match String::from_utf8(b.into_owned()) {
-                    Ok(s) => {
-                        coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
-                    }
+                    Ok(s) => coerce_text(Cow::Owned(s), col, row_num, strict_mode),
                     Err(err) if !strict_mode => {
                         let s = String::from_utf8_lossy(err.as_bytes()).into_owned();
-                        coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
+                        coerce_text(Cow::Owned(s), col, row_num, strict_mode)
                     }
                     Err(_) => Err(SqlError::type_error(
                         format!(
@@ -4243,9 +4267,8 @@ pub fn coerce_for_column(
                     )),
                 }
             }
-            other => coerce_string_len(
+            other => coerce_text(
                 Cow::Owned(eval_value_to_string(&other)),
-                MAX_TEXT_CHARS,
                 col,
                 row_num,
                 strict_mode,
@@ -4296,7 +4319,17 @@ pub fn coerce_for_column(
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
-            Ok(Value::Bytes(bytes.into_boxed_slice()))
+            match lob_max_bytes(col.col_type, col.display_width) {
+                Some(max) if bytes.len() > max as usize => {
+                    if strict_mode {
+                        return Err(SqlError::data_too_long(&col.name, row_num));
+                    }
+                    let mut bytes = bytes;
+                    bytes.truncate(max as usize);
+                    Ok(Value::Bytes(bytes.into_boxed_slice()))
+                }
+                _ => Ok(Value::Bytes(bytes.into_boxed_slice())),
+            }
         }
         ColumnType::VarBinary(max_bytes) => {
             let mut bytes = match val {
@@ -11537,11 +11570,11 @@ fn eval_cast_value(
         CastType::Binary(max_len) => {
             let mut bytes = eval_value_to_bytes(&val).into_owned();
             if let Some(n) = max_len {
-                if (n as usize) > crate::storage::format::MAX_VALUE_BYTES {
+                if (n as usize) > crate::storage::format::MAX_CAST_BINARY_BYTES {
                     return Err(SqlError::scalar_out_of_range(
                         format!(
                             "BINARY length {n} exceeds maximum value size of {}",
-                            crate::storage::format::MAX_VALUE_BYTES
+                            crate::storage::format::MAX_CAST_BINARY_BYTES
                         ),
                         Some(span),
                     ));

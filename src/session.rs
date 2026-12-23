@@ -77,7 +77,7 @@ use crate::storage::{
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
-    truncate_datetime_us_to_fsp,
+    lob_max_bytes, lob_type_name, truncate_datetime_us_to_fsp,
 };
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
@@ -13569,7 +13569,7 @@ fn format_mysql_column_def_type(col: &ColumnDef) -> String {
     }
 }
 
-const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
+const fn format_mysql_data_type(col_type: ColumnType, display_width: Option<u8>) -> &'static str {
     match col_type {
         ColumnType::TinyInt | ColumnType::TinyIntUnsigned => "tinyint",
         ColumnType::SmallInt | ColumnType::SmallIntUnsigned => "smallint",
@@ -13587,11 +13587,10 @@ const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
         ColumnType::Bit(_) => "bit",
         ColumnType::Char(_) => "char",
         ColumnType::Varchar(_) => "varchar",
-        ColumnType::Text => "text",
+        ColumnType::Text | ColumnType::Blob => lob_type_name(col_type, display_width),
         ColumnType::Enum => "enum",
         ColumnType::Set => "set",
         ColumnType::Json => "json",
-        ColumnType::Blob => "blob",
         ColumnType::VarBinary(_) => "varbinary",
         ColumnType::Binary(_) => "binary",
     }
@@ -17861,8 +17860,10 @@ fn build_information_schema_tables(
                     let total_len = total_len as i64;
                     (Value::BigInt(total_len), Value::BigInt(total_len * 4))
                 }
-                ColumnType::Text => (Value::BigInt(65_535), Value::BigInt(65_535)),
-                ColumnType::Blob => (Value::BigInt(65_535), Value::BigInt(65_535)),
+                ColumnType::Text | ColumnType::Blob => {
+                    let max = lob_max_bytes(col.col_type, col.display_width).unwrap_or(65_535);
+                    (Value::BigInt(i64::from(max)), Value::BigInt(i64::from(max)))
+                }
                 ColumnType::VarBinary(n) | ColumnType::Binary(n) => {
                     (Value::BigInt(i64::from(n)), Value::BigInt(i64::from(n)))
                 }
@@ -17912,7 +17913,7 @@ fn build_information_schema_tables(
                 Value::BigInt((col_idx + 1) as i64),
                 format_column_default(schema, col_idx),
                 Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned()),
-                Value::Text(format_mysql_data_type(col.col_type).to_owned()),
+                Value::Text(format_mysql_data_type(col.col_type, col.display_width).to_owned()),
                 char_max,
                 char_octet,
                 num_prec,
@@ -17989,9 +17990,12 @@ fn build_information_schema_tables(
                     {
                         format!(
                             "{}({})",
-                            format_mysql_data_type(col.col_type),
+                            format_mysql_data_type(col.col_type, col.display_width),
                             col.decimals.min(6)
                         )
+                    }
+                    ColumnType::Text | ColumnType::Blob => {
+                        lob_type_name(col.col_type, col.display_width).to_owned()
                     }
                     _ => format_mysql_column_type(col.col_type),
                 };
@@ -18003,7 +18007,7 @@ fn build_information_schema_tables(
                     Value::BigInt((col_idx + 1) as i64),
                     Value::Null,
                     Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned()),
-                    Value::Text(format_mysql_data_type(col.col_type).to_owned()),
+                    Value::Text(format_mysql_data_type(col.col_type, col.display_width).to_owned()),
                     char_max,
                     char_octet,
                     num_prec,

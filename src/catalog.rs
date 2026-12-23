@@ -29,7 +29,7 @@ use crate::storage::{
 };
 use crate::types::{
     ColumnMeta, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime, format_time,
-    format_time_fsp,
+    format_time_fsp, lob_type_name,
 };
 
 /// Mutable borrows of an in-memory catalog's table and view maps.
@@ -139,7 +139,7 @@ impl ColumnDef {
             ColumnType::Bit(w) => format!("bit({w})"),
             ColumnType::Char(n) => format!("char({n})"),
             ColumnType::Varchar(n) => format!("varchar({n})"),
-            ColumnType::Text => "text".to_owned(),
+            ColumnType::Text => lob_type_name(self.col_type, self.display_width).to_owned(),
             ColumnType::Enum => {
                 let members = self
                     .enum_values
@@ -159,7 +159,7 @@ impl ColumnDef {
                 format!("set({members})")
             }
             ColumnType::Json => "json".to_owned(),
-            ColumnType::Blob => "blob".to_owned(),
+            ColumnType::Blob => lob_type_name(self.col_type, self.display_width).to_owned(),
             ColumnType::VarBinary(n) => format!("varbinary({n})"),
             ColumnType::Binary(n) => format!("binary({n})"),
         }

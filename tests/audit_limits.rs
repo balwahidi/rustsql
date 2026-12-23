@@ -122,10 +122,18 @@ impl Client {
     }
 
     fn packet(&mut self) -> Vec<u8> {
-        read_packet(&mut self.0, CLIENT_MAX_PACKET)
-            .expect("server closed the connection")
-            .expect("server closed the connection")
-            .1
+        let mut whole = Vec::new();
+        loop {
+            let part = read_packet(&mut self.0, CLIENT_MAX_PACKET)
+                .expect("server closed the connection")
+                .expect("server closed the connection")
+                .1;
+            let split = part.len() == 0x00FF_FFFF;
+            whole.extend_from_slice(&part);
+            if !split {
+                return whole;
+            }
+        }
     }
 
     fn command(&mut self, command: u8, body: &[u8]) {
@@ -725,4 +733,104 @@ fn a_transaction_finds_its_own_rows_through_every_index() {
     assert_eq!(c.query("SELECT COUNT(*) FROM u"), one(201));
     assert_eq!(c.query("COMMIT"), OK);
     checks(&mut c, 21, 7);
+}
+
+// ---------------------------------------------------------------------------
+// TEXT and BLOB sizes
+// ---------------------------------------------------------------------------
+
+const LOB_TABLE: &str = "CREATE TABLE l (id INT PRIMARY KEY, tt TINYTEXT, tx TEXT, mt MEDIUMTEXT, \
+    lt LONGTEXT, tb TINYBLOB, bl BLOB, mb MEDIUMBLOB, lb LONGBLOB)";
+
+#[test]
+fn text_and_blob_columns_hold_as_many_bytes_as_their_type() {
+    let server = DiskServer::new("lobs", |c| c);
+    let mut c = Client::connect(server.port());
+    assert_eq!(c.query(LOB_TABLE), OK);
+    let limits = [("tt", 255), ("tx", 65_535), ("tb", 255), ("bl", 65_535)];
+    for (id, (column, limit)) in limits.into_iter().enumerate() {
+        let insert = |len: usize| {
+            format!(
+                "INSERT INTO l (id, {column}) VALUES ({id}, '{}')",
+                "a".repeat(len)
+            )
+        };
+        assert_eq!(c.query(&insert(limit + 1)), Err(1406), "{column}");
+        assert_eq!(c.query(&insert(limit)), OK, "{column}");
+    }
+    // Bytes, not characters.
+    let accented = |n: usize| format!("UPDATE l SET tt = '{}' WHERE id = 0", "é".repeat(n));
+    assert_eq!(c.query(&accented(128)), Err(1406));
+    assert_eq!(c.query(&accented(127)), OK);
+    // Past a page, past the old 64 KB, and past one network packet.
+    for (id, column, len) in [
+        (10, "mt", 100_000),
+        (11, "mb", 100_000),
+        (12, "lt", 20_000_000),
+        (13, "lb", 20_000_000),
+    ] {
+        let value = "b".repeat(len);
+        let insert = format!("INSERT INTO l (id, {column}) VALUES ({id}, '{value}')");
+        assert_eq!(c.query(&insert), OK, "{column}");
+        let select = format!("SELECT {column} FROM l WHERE id = {id}");
+        assert_eq!(c.query(&select), one(&value), "{column}");
+    }
+    let too_long = format!(
+        "INSERT INTO l (id, mt) VALUES (14, '{}')",
+        "c".repeat(16_777_216)
+    );
+    assert_eq!(c.query(&too_long), Err(1406));
+    assert_eq!(c.query("ALTER TABLE l MODIFY lt TINYTEXT"), Err(1406));
+    assert_eq!(c.query("ALTER TABLE l MODIFY tt LONGTEXT"), OK);
+    let longer = format!("UPDATE l SET tt = '{}' WHERE id = 0", "d".repeat(70_000));
+    assert_eq!(c.query(&longer), OK);
+}
+
+/// What the catalog says, checked against MySQL 8.4.9.
+#[test]
+fn text_and_blob_types_keep_their_names_across_a_restart() {
+    let dir = std::env::temp_dir().join(format!("rustsql_limits_names_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let create = "CREATE TABLE n (a TEXT(10), b TEXT(100), c TEXT(70000), d BLOB(100), \
+        e BLOB(70000), f BLOB, g TEXT(0), h TEXT(16000000), i LONGTEXT, j TINYBLOB)";
+    let expected = [
+        "tinytext",
+        "text",
+        "mediumtext",
+        "tinyblob",
+        "mediumblob",
+        "blob",
+        "tinytext",
+        "longtext",
+        "longtext",
+        "tinyblob",
+    ];
+    let lengths = [
+        "255",
+        "65535",
+        "16777215",
+        "255",
+        "16777215",
+        "65535",
+        "255",
+        "4294967295",
+        "4294967295",
+        "255",
+    ];
+    for run in 0..2 {
+        let mut session = Session::open(&dir).unwrap();
+        if run == 0 {
+            exec(&mut session, create);
+        }
+        let columns = rows(
+            &mut session,
+            "SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns \
+             WHERE table_name = 'n' ORDER BY ordinal_position",
+        );
+        let names: Vec<String> = columns.iter().map(|r| r[0].to_string()).collect();
+        let longest: Vec<String> = columns.iter().map(|r| r[1].to_string()).collect();
+        assert_eq!(names, expected);
+        assert_eq!(longest, lengths);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

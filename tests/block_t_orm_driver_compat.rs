@@ -722,7 +722,7 @@ fn block_t_sqlalchemy_handshake_reflection_and_orm_flows() {
                 ("age", "int"),
                 ("balance", "decimal(12,2)"),
                 ("is_active", "tinyint(1)"),
-                ("avatar", "blob"),
+                ("avatar", "tinyblob"),
             ],
             "[{backend}] DESCRIBE sa_users mismatch"
         );

@@ -25,7 +25,7 @@ use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
 use crate::types::{
     ColumnMeta, ColumnType, QueryOutput, Value, bit_to_be_bytes, format_date, format_datetime,
-    format_time_fsp,
+    format_time_fsp, lob_max_bytes,
 };
 
 /// Block O: records one finished statement into the server registry + session counters.
@@ -1297,11 +1297,19 @@ fn encode_column_definition_into_with_charset(
         ColumnType::Bit(w) => (CHARSET_BINARY, u32::from(w), FIELD_FLAG_UNSIGNED),
         ColumnType::Char(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
         ColumnType::Varchar(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
-        ColumnType::Text => (text_charset, 65_535 * 4, text_bin_flag),
+        ColumnType::Text => {
+            // Room for the characters in 4 bytes each, except for LONGTEXT, which has no more.
+            let length = lob_max_bytes(col.col_type, col.display_width).unwrap_or(65_535);
+            (text_charset, length.saturating_mul(4), text_bin_flag)
+        }
         ColumnType::Enum => (text_charset, 255 * 4, text_bin_flag | FIELD_FLAG_ENUM),
         ColumnType::Set => (text_charset, 255 * 4, text_bin_flag | FIELD_FLAG_SET),
         ColumnType::Json => (text_charset, u32::MAX, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
-        ColumnType::Blob => (CHARSET_BINARY, 65_535, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
+        ColumnType::Blob => (
+            CHARSET_BINARY,
+            lob_max_bytes(col.col_type, col.display_width).unwrap_or(65_535),
+            FIELD_FLAG_BINARY | FIELD_FLAG_BLOB,
+        ),
         ColumnType::VarBinary(len) | ColumnType::Binary(len) => {
             (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
         }

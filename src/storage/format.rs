@@ -41,8 +41,12 @@ pub const MAX_INLINE_VALUE_BYTES: usize = 2000;
 /// Prefix bytes stored inline inside the leaf cell when a value overflows.
 pub const OVERFLOW_INLINE_PREFIX: usize = 128;
 
-/// Upper bound on a single encoded value read from disk (prevents OOM on corrupt lengths).
-pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on a single encoded value (a row) read from disk; prevents OOM on corrupt lengths.
+/// Above the largest `max_allowed_packet`, which is what bounds the values a client can send.
+pub const MAX_VALUE_BYTES: usize = 1 << 30;
+
+/// The longest `BINARY(N)` that `CAST` builds.
+pub const MAX_CAST_BINARY_BYTES: usize = 16 * 1024 * 1024;
 
 const ROW_FORMAT_VERSION: u8 = 1;
 const VALUE_TAG_NULL: u8 = 0;
