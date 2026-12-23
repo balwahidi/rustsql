@@ -15,6 +15,7 @@ use super::*;
 mod compare;
 mod hash;
 mod info;
+mod misc;
 mod numeric;
 mod regexp;
 mod state;
@@ -212,6 +213,7 @@ const FAMILIES: &[&[Function]] = &[
     regexp::FUNCTIONS,
     hash::FUNCTIONS,
     info::FUNCTIONS,
+    misc::FUNCTIONS,
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {

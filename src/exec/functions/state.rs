@@ -163,7 +163,7 @@ impl SessionFunctions {
         self.data().keep_found_rows = true;
     }
 
-    pub(super) fn warn(&self, code: u16, message: String) {
+    pub(crate) fn warn(&self, code: u16, message: String) {
         let mut data = self.data();
         if data.warnings.len() < MAX_WARNINGS {
             data.warnings.push((code, message));

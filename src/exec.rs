@@ -8438,13 +8438,10 @@ fn validate_expr_full(
             Ok(())
         }
         ExprKind::FuncCall { name, args } => {
-            if name.eq_ignore_ascii_case("VALUES") {
-                let Some((schema, _)) = upsert_ctx else {
-                    return Err(SqlError::syntax(
-                        "VALUES() is only valid inside INSERT ... ON DUPLICATE KEY UPDATE",
-                        Some(expr.span),
-                    ));
-                };
+            // Outside an upsert `VALUES()` is `NULL`.
+            if name.eq_ignore_ascii_case("VALUES")
+                && let Some((schema, _)) = upsert_ctx
+            {
                 if args.len() != 1 {
                     return Err(SqlError::syntax(
                         "Incorrect parameter count in the call to native function 'VALUES'",
@@ -9339,6 +9336,13 @@ fn apply_registry_meta(
         return Ok(());
     };
     let t = registry_result_type(f, args, scope, store, outer, ctes, ctx, params, depth)?;
+    // The column of `NAME_CONST` is named after its first argument.
+    if f.names == ["NAME_CONST"] {
+        meta.name = match &args[0].kind {
+            ExprKind::StrLit(s) => s.to_string(),
+            _ => format_expr_brief(&args[0], scope),
+        };
+    }
     meta.length = t.length;
     if let Some(decimals) = t.decimals {
         meta.decimals = decimals;
@@ -16026,13 +16030,10 @@ fn eval_expr_with_upsert<'a>(
             }
         }
         ExprKind::FuncCall { name, args } => {
-            if name.eq_ignore_ascii_case("VALUES") {
-                let Some(u) = upsert else {
-                    return Err(SqlError::syntax(
-                        "VALUES() is only valid inside INSERT ... ON DUPLICATE KEY UPDATE",
-                        Some(expr.span),
-                    ));
-                };
+            // Outside an upsert, the registry's `VALUES` gives `NULL`.
+            if name.eq_ignore_ascii_case("VALUES")
+                && let Some(u) = upsert
+            {
                 if args.len() != 1 {
                     return Err(SqlError::syntax(
                         "Incorrect parameter count in the call to native function 'VALUES'",

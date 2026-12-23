@@ -25,6 +25,9 @@ fn described(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<(&'static str, i128)
     if system {
         return Ok(("utf8mb3_general_ci", 3));
     }
+    if matches!(&arg.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("UUID")) {
+        return Ok(("utf8mb3_general_ci", 4));
+    }
     let t = &call.arg_types()?[0];
     let mut collation = t.collation;
     // A function whose collation isn't derived still returns text.

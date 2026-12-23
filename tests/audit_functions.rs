@@ -716,3 +716,176 @@ fn row_count_found_rows_and_last_insert_id() {
     exec_ok(&mut s, "INSERT INTO d (n) VALUES (LAST_INSERT_ID(55))");
     assert_eq!(run(&mut s, "SELECT LAST_INSERT_ID()"), "4");
 }
+
+#[test]
+fn uuid_and_address_functions() {
+    let mut s = Session::new();
+    let uuid = "'6ccd780c-baba-1026-9564-5b8c656024db'";
+    check(
+        &mut s,
+        &[
+            ("LENGTH(UUID())", "36"),
+            ("IS_UUID(UUID())", "1"),
+            ("CHARSET(UUID())", "utf8mb3"),
+            ("UUID() = UUID()", "0"),
+            ("UUID_SHORT() = UUID_SHORT()", "0"),
+            (
+                &format!("UUID_TO_BIN({uuid})"),
+                "x6ccd780cbaba102695645b8c656024db",
+            ),
+            (
+                &format!("UUID_TO_BIN({uuid},1)"),
+                "x1026baba6ccd780c95645b8c656024db",
+            ),
+            (
+                "UUID_TO_BIN('{6ccd780c-baba-1026-9564-5b8c656024db}')",
+                "x6ccd780cbaba102695645b8c656024db",
+            ),
+            (
+                "BIN_TO_UUID(UUID_TO_BIN('6CCD780CBABA102695645B8C656024DB'))",
+                "6ccd780c-baba-1026-9564-5b8c656024db",
+            ),
+            (
+                &format!("BIN_TO_UUID(UUID_TO_BIN({uuid},1),1)"),
+                "6ccd780c-baba-1026-9564-5b8c656024db",
+            ),
+            ("UUID_TO_BIN(NULL)", "NULL"),
+            ("UUID_TO_BIN('abc')", "E1411"),
+            ("BIN_TO_UUID('abc')", "E1411"),
+            ("IS_UUID('6ccd780c-baba-1026-9564-5b8c656024d')", "0"),
+            ("IS_UUID(NULL)", "NULL"),
+            ("INET_ATON('10.0.5.9')", "167773449"),
+            ("INET_ATON('127.1')", "2130706433"),
+            ("INET_ATON('127.0.1')", "2130706433"),
+            ("INET_ATON('1')", "1"),
+            ("INET_ATON('.1')", "1"),
+            ("INET_ATON(5)", "5"),
+            ("INET_ATON('256.0.0.1')", "NULL"),
+            ("INET_ATON('1.')", "NULL"),
+            ("INET_NTOA(167773449)", "10.0.5.9"),
+            ("INET_NTOA('5')", "0.0.0.5"),
+            ("INET_NTOA(1.6)", "0.0.0.2"),
+            ("INET_NTOA(4294967296)", "NULL"),
+            ("INET_NTOA(-1)", "NULL"),
+            ("LENGTH(INET6_ATON('::1'))", "16"),
+            ("INET6_ATON('10.0.5.9')", "x0a000509"),
+            ("INET6_ATON('1.2.3')", "NULL"),
+            ("INET6_ATON('fe80::1%eth0')", "NULL"),
+            ("INET6_NTOA(INET6_ATON('::1'))", "::1"),
+            ("INET6_NTOA(INET6_ATON('::10.0.5.9'))", "::10.0.5.9"),
+            (
+                "INET6_NTOA(INET6_ATON('::ffff:10.0.5.9'))",
+                "::ffff:10.0.5.9",
+            ),
+            ("INET6_NTOA(INET6_ATON('10.0.5.9'))", "10.0.5.9"),
+            ("INET6_NTOA(INET6_ATON('1:0:0:2::3'))", "1:0:0:2::3"),
+            ("INET6_NTOA(INET6_ATON('1::2:3:4:5:6:7'))", "1::2:3:4:5:6:7"),
+            ("INET6_NTOA(INET6_ATON('::'))", "::"),
+            ("INET6_NTOA(INET6_ATON('::2'))", "::2"),
+            ("INET6_NTOA(INET6_ATON('::ffff:0.0.0.0'))", "::ffff:0.0.0.0"),
+            ("INET6_NTOA(_binary'abc')", "NULL"),
+            ("IS_IPV4('1.2.3')", "0"),
+            ("IS_IPV4('001.002.003.004')", "1"),
+            ("IS_IPV4(NULL)", "NULL"),
+            ("IS_IPV6('::1')", "1"),
+            ("IS_IPV6('10.0.5.9')", "0"),
+            ("IS_IPV4_COMPAT(INET6_ATON('::10.0.5.9'))", "1"),
+            ("IS_IPV4_COMPAT(INET6_ATON('::'))", "0"),
+            ("IS_IPV4_COMPAT(INET6_ATON('::1'))", "0"),
+            ("IS_IPV4_MAPPED(INET6_ATON('::ffff:10.0.5.9'))", "1"),
+            ("IS_IPV4_MAPPED('abc')", "0"),
+        ],
+    );
+}
+
+#[test]
+fn misc_functions() {
+    let mut s = Session::new();
+    check(
+        &mut s,
+        &[
+            ("NAME_CONST('n',14)", "14"),
+            ("NAME_CONST('n',1+1)", "E1210"),
+            ("SLEEP(0)", "0"),
+            ("SLEEP(0.01)", "0"),
+            ("SLEEP('a')", "0"),
+            ("SLEEP(-1)", "E1210"),
+            ("SLEEP(NULL)", "E1210"),
+            ("VALUES(1)", "NULL"),
+            ("FORMAT_BYTES(512)", " 512 bytes"),
+            ("FORMAT_BYTES(18446744073709551615)", "16.00 EiB"),
+            ("FORMAT_BYTES(1024)", "1.00 KiB"),
+            ("FORMAT_BYTES(NULL)", "NULL"),
+            ("FORMAT_BYTES(-2000)", "-1.95 KiB"),
+            ("FORMAT_BYTES(1e30)", "8.67e+11 EiB"),
+            ("FORMAT_BYTES(1500000)", "1.43 MiB"),
+            ("FORMAT_BYTES(5000)", "4.88 KiB"),
+            ("FORMAT_BYTES(0)", "   0 bytes"),
+            ("FORMAT_PICO_TIME(3501)", "3.50 ns"),
+            ("FORMAT_PICO_TIME(188732396662000)", "3.15 min"),
+            ("FORMAT_PICO_TIME(0)", "  0 ps"),
+            ("FORMAT_PICO_TIME(999)", "999 ps"),
+            ("FORMAT_PICO_TIME(1e20)", "1157.41 d"),
+            ("FORMAT_PICO_TIME(-5000)", "-5.00 ns"),
+            ("FORMAT_PICO_TIME(6e13)", "1.00 min"),
+            ("FORMAT_PICO_TIME(3.6e15)", "1.00 h"),
+            ("FORMAT_PICO_TIME(8.64e16)", "1.00 d"),
+            ("FORMAT_PICO_TIME(1.5)", "  1 ps"),
+        ],
+    );
+    let (cols, _) = query(&mut s, "SELECT NAME_CONST('total', 14)");
+    assert_eq!(cols[0].name, "total");
+}
+
+#[test]
+fn default_of_a_column() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE d (id INT AUTO_INCREMENT PRIMARY KEY, i INT DEFAULT 5, \
+         s VARCHAR(10) DEFAULT 'ab', n INT, nn INT NOT NULL, \
+         t TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+    );
+    exec_ok(&mut s, "INSERT INTO d (i, nn) VALUES (1, 1)");
+    assert_eq!(
+        run(
+            &mut s,
+            "SELECT DEFAULT(id), DEFAULT(i), DEFAULT(s), DEFAULT(n), DEFAULT(t) FROM d"
+        ),
+        "0|5|ab|NULL|NULL"
+    );
+    assert_eq!(run(&mut s, "SELECT DEFAULT(nn) FROM d"), "E1364");
+    assert_eq!(run(&mut s, "SELECT DEFAULT(nope) FROM d"), "E1054");
+    assert_eq!(run(&mut s, "SELECT DEFAULT(1) FROM d"), "E1064");
+    exec_ok(&mut s, "UPDATE d SET i = DEFAULT(i) + 1");
+    assert_eq!(run(&mut s, "SELECT i FROM d"), "6");
+}
+
+#[test]
+fn sleep_and_uuid_are_evaluated_for_each_row() {
+    let mut s = Session::new();
+    exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+    exec_ok(&mut s, "INSERT INTO t VALUES (1), (2), (3)");
+    let started = std::time::Instant::now();
+    assert_eq!(run(&mut s, "SELECT SLEEP(0.05) FROM t"), "0;0;0");
+    assert!(started.elapsed().as_millis() >= 150);
+    let mut ids = query(&mut s, "SELECT UUID_SHORT() FROM t")
+        .1
+        .iter()
+        .map(|r| text(&r[0]))
+        .collect::<Vec<_>>();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+    for check in [
+        "UUID() <> ''",
+        "SLEEP(0) = 0",
+        "USER() <> ''",
+        "UUID_SHORT() > 0",
+    ] {
+        assert_eq!(
+            run(&mut s, &format!("CREATE TABLE c (a INT, CHECK ({check}))")),
+            "E3814",
+            "{check}"
+        );
+    }
+}
