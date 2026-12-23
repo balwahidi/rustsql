@@ -290,7 +290,6 @@ fn space(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlE
 /// The type of `REPEAT` and `SPACE`, whose length is known only for a constant count.
 fn repeated_type(count: &ArgType<'_, '_>, unit: u32, binary: bool) -> ResultType {
     match count.expr.kind {
-        ExprKind::UnaryNeg(_) => text_result(binary, 0, false),
         ExprKind::IntLit(n) => {
             let n = u64::try_from(n).unwrap_or(0);
             text_result(binary, n.saturating_mul(u64::from(unit)), false)
@@ -710,7 +709,13 @@ pub(super) const FUNCTIONS: &[Function] = &[
     },
     Function {
         names: &["SPACE"],
-        result: |args| Ok(repeated_type(&args[0], 1, false)),
+        // `SPACE(-1)` is an empty `VARCHAR`, though `REPEAT('a', -1)` is long text.
+        result: |args| {
+            Ok(match args[0].expr.kind {
+                ExprKind::UnaryNeg(_) => text_result(false, 0, false),
+                _ => repeated_type(&args[0], 1, false),
+            })
+        },
         eval: space,
         ..STRING
     },
