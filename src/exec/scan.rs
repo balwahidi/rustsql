@@ -1042,7 +1042,8 @@ impl<'c> Compiler<'c> {
                     | ExprKind::InSubquery { .. }
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
-            )
+            ) || matches!(kind, ExprKind::FuncCall { name, args }
+                if functions::is_volatile(name, args.len()))
         });
         if varies {
             return None;

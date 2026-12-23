@@ -1168,6 +1168,9 @@ fn encode_column_definition_into_with_charset(
             (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
         }
     };
+    if let Some(length) = col.length {
+        column_length = length;
+    }
     if col.unsigned {
         flags |= FIELD_FLAG_UNSIGNED;
     }
@@ -1268,6 +1271,11 @@ fn encode_text_row_into(buf: &mut Vec<u8>, columns: &[ColumnMeta], row: &[Value]
                 } else {
                     write_lenenc_display(buf, val);
                 }
+            }
+            // A function result with a fixed number of decimals, such as `PI()`.
+            Value::Float(v) if col.is_some_and(|c| c.length.is_some() && c.decimals < 31) => {
+                let s = format!("{v:.d$}", d = col.map_or(0, |c| usize::from(c.decimals)));
+                write_lenenc_str(buf, s.as_bytes());
             }
             Value::Float32(_) | Value::Float(_) | Value::Decimal(_) => {
                 write_lenenc_display(buf, val)

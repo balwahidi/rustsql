@@ -1,4 +1,5 @@
 mod correlated;
+mod functions;
 mod scan;
 
 use std::borrow::Cow;
@@ -6312,7 +6313,9 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
                     .any(|(c, r)| expr_has_any_column(c) || expr_has_any_column(r))
                 || else_expr.as_deref().is_some_and(expr_has_any_column)
         }
-        ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_any_column),
+        ExprKind::FuncCall { name, args } => {
+            functions::is_volatile(name, args.len()) || args.iter().any(expr_has_any_column)
+        }
         ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_any_column),
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -7663,6 +7666,8 @@ enum ScalarFunc {
     SubTime,
     Time,
     CurTime,
+    /// A function of the registry in `exec/functions/`.
+    Registry(&'static functions::Function),
 }
 
 fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
@@ -7807,7 +7812,7 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
     } else if name.eq_ignore_ascii_case("CURTIME") || name.eq_ignore_ascii_case("CURRENT_TIME") {
         Some(ScalarFunc::CurTime)
     } else {
-        None
+        functions::lookup(name).map(ScalarFunc::Registry)
     }
 }
 
@@ -7869,6 +7874,7 @@ impl ScalarFunc {
             Self::JsonSet | Self::JsonInsert | Self::JsonReplace => {
                 argc >= 3 && (argc - 1).is_multiple_of(2)
             }
+            Self::Registry(f) => (f.min_args..=f.max_args).contains(&argc),
         };
         if ok {
             Ok(())
@@ -9269,6 +9275,62 @@ fn infer_common_type(
     ))
 }
 
+/// The result type of a registry function, from the types of its arguments.
+#[allow(clippy::too_many_arguments)]
+fn registry_result_type(
+    f: &functions::Function,
+    args: &[Expr<'_>],
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<functions::ResultType, SqlError> {
+    let mut types = Vec::with_capacity(args.len());
+    for expr in args {
+        let (col, not_null) = infer_expr_type(expr, scope, store, outer, ctes, ctx, params, depth)?;
+        types.push(functions::ArgType {
+            expr,
+            col,
+            not_null,
+            collation: infer_expr_collation(expr, scope, None, ctx)?,
+        });
+    }
+    (f.result)(&types)
+}
+
+/// Adds to the metadata of a result column what only a registry function knows.
+#[allow(clippy::too_many_arguments)]
+fn apply_registry_meta(
+    meta: &mut ColumnMeta,
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<(), SqlError> {
+    let ExprKind::FuncCall { name, args } = &expr.kind else {
+        return Ok(());
+    };
+    let Some(ScalarFunc::Registry(f)) = resolve_scalar_func(name) else {
+        return Ok(());
+    };
+    let t = registry_result_type(f, args, scope, store, outer, ctes, ctx, params, depth)?;
+    meta.length = t.length;
+    if let Some(decimals) = t.decimals {
+        meta.decimals = decimals;
+    }
+    if let Some(mysql_type) = t.mysql_type {
+        meta.mysql_type = mysql_type;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_expr_type(
     expr: &Expr<'_>,
@@ -9864,6 +9926,12 @@ fn infer_expr_type(
                 ScalarFunc::JsonLength
                 | ScalarFunc::JsonContains
                 | ScalarFunc::JsonContainsPath => Ok((ColumnType::BigInt, false)),
+                ScalarFunc::Registry(f) => {
+                    let t = registry_result_type(
+                        f, args, scope, store, outer, ctes, ctx, params, depth,
+                    )?;
+                    Ok((t.col, t.not_null))
+                }
             }
         }
         ExprKind::Aggregate {
@@ -10394,7 +10462,9 @@ fn infer_expr_collation(
                     collation: session_connection_collation(ctx),
                     coercibility: Coercibility::Coercible,
                 }),
-                _ => Ok(numeric),
+                _ => match functions::lookup(name).map(|f| f.collation) {
+                    Some(functions::CollationRule::Numeric) | None => Ok(numeric),
+                },
             }
         }
         ExprKind::Aggregate { func, args, .. } => {
@@ -13728,6 +13798,19 @@ fn eval_scalar_func<'a>(
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
     match func {
+        ScalarFunc::Registry(f) => (f.eval)(&mut functions::Call {
+            name,
+            args,
+            span,
+            scope,
+            src,
+            aliases,
+            ctx,
+            params,
+            context,
+            upsert,
+            subq,
+        }),
         ScalarFunc::Coalesce => {
             for a in args {
                 let v = eval_expr_with_upsert(
@@ -22447,6 +22530,9 @@ fn expand_select_projection<'a>(
                                     not_null,
                                     false,
                                 );
+                                apply_registry_meta(
+                                    &mut meta, expr, scope, store, outer, ctes, ctx, params, depth,
+                                )?;
                                 let is_untyped_null = is_untyped_null_expr(expr, params);
                                 let derived_collation = if is_untyped_null {
                                     DerivedCollation::ignorable()
@@ -23423,6 +23509,17 @@ fn infer_select_columns(
                             |a| a.name.as_ref().to_owned(),
                         );
                         let mut meta = ColumnMeta::new(out_name, "", col_type, not_null, false);
+                        apply_registry_meta(
+                            &mut meta,
+                            expr,
+                            scope_ref,
+                            Some(store),
+                            outer,
+                            active_ctes,
+                            ctx,
+                            params,
+                            depth,
+                        )?;
                         let is_untyped_null = is_untyped_null_expr(expr, params);
                         let derived_collation = if is_untyped_null {
                             DerivedCollation::ignorable()
@@ -38173,6 +38270,7 @@ fn check_expr_disallowed_constructs(
                 || name.eq_ignore_ascii_case("CURRENT_DATE")
                 || name.eq_ignore_ascii_case("LAST_INSERT_ID")
                 || name.eq_ignore_ascii_case("VALUES")
+                || functions::lookup(name).is_some_and(|f| !f.check_ok)
             {
                 return Err(SqlError::check_constraint_disallowed(
                     constraint_name,
