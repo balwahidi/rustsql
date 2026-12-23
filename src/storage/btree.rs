@@ -3570,7 +3570,7 @@ mod scan_ordered_tests {
 
     fn value_of(n: u64) -> Vec<u8> {
         // Every 31st value spills into overflow pages.
-        let len = if n % 31 == 0 { 9000 } else { 40 };
+        let len = if n.is_multiple_of(31) { 9000 } else { 40 };
         vec![(n % 251) as u8; len]
     }
 
@@ -3701,7 +3701,7 @@ mod scan_ordered_tests {
             };
             let mut key = group.to_be_bytes().to_vec();
             key.extend_from_slice(&i.to_be_bytes());
-            let value = vec![1u8; if i % 97 == 0 { 9000 } else { 8 }];
+            let value = vec![1u8; if i.is_multiple_of(97) { 9000 } else { 8 }];
             root = BTree::insert(&mut pager, root, &key, &value, false)
                 .unwrap()
                 .0;
