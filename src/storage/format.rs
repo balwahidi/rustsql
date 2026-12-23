@@ -3898,6 +3898,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "label".to_owned(),
@@ -3912,6 +3913,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "big".to_owned(),
@@ -3926,6 +3928,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
         ];
 
@@ -3970,6 +3973,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "n".to_owned(),
@@ -3984,6 +3988,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
         ];
         let samples = vec![
@@ -4081,6 +4086,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "price".to_owned(),
@@ -4098,6 +4104,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "d".to_owned(),
@@ -4112,6 +4119,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "dt".to_owned(),
@@ -4126,6 +4134,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "ts".to_owned(),
@@ -4140,6 +4149,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
             ColumnDef {
                 name: "body".to_owned(),
@@ -4154,6 +4164,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
         ];
 
@@ -4299,6 +4310,7 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             };
             let mut keys = Vec::new();
             for val in &vals {
@@ -4346,6 +4358,7 @@ mod tests {
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            extra: None,
         };
         let mut key = Vec::new();
         encode_index_col(&mut key, &dec_col, &Value::Decimal(DecimalVal::new(15, 1))).unwrap();
@@ -4399,6 +4412,7 @@ mod tests {
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            extra: None,
         }];
         for bad_width in [0u8, 65u8] {
             let mut raw = Vec::with_capacity(13);

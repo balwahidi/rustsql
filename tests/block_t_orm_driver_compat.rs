@@ -1781,7 +1781,7 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
         assert_err(s, "/*!40100 SET @@SQL_MODE='' */", 1231, "42000");
         assert_err(
             s,
-            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='ANSI_QUOTES' */",
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='REAL_AS_FLOAT' */",
             1231,
             "42000",
         );

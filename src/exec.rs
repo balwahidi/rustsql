@@ -1,6 +1,9 @@
 mod correlated;
 mod functions;
+mod operators;
 mod ordered;
+mod rollup;
+mod row_subquery;
 mod scan;
 mod sort;
 mod text_rows;
@@ -2524,6 +2527,7 @@ fn schema_from_column_metas(
             zerofill: col.zerofill,
             display_width: col.display_width,
             enum_values: Vec::new(),
+            extra: None,
         });
     }
     let defaults = vec![None; col_defs.len()];
@@ -2693,6 +2697,8 @@ enum CachedSubquery {
     Scalar(Value),
     Exists(bool),
     InSet(CachedInSet),
+    /// The rows of a subquery that a row constructor is compared with.
+    Rows(std::rc::Rc<(Vec<Vec<Value>>, Vec<DerivedCollation>)>),
     /// How to run a correlated subquery fast, or `None` if it has to take the normal path.
     Correlated(Option<std::rc::Rc<correlated::CorrelatedQuery>>),
 }
@@ -5317,6 +5323,78 @@ pub fn eval_single_table_where_with_cache_and_alias(
     .is_true())
 }
 
+/// Whether `expr` names a column, outside subqueries.
+pub fn expr_reads_columns(expr: &Expr<'_>) -> bool {
+    scan::expr_any(expr, &|kind| matches!(kind, ExprKind::Column { .. }))
+}
+
+/// Evaluates a `SET` value that holds a subquery, which may read the row being updated.
+#[allow(clippy::too_many_arguments)] // Mirrors `eval_single_table_where_with_cache_and_alias`.
+pub fn eval_dml_set_subquery(
+    store: &mut QueryStore<'_>,
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    cache: &mut DmlSubqueryCache,
+) -> Result<Value, SqlError> {
+    ctx.check_cancelled()?;
+    if !cache.initialized {
+        let db_name = ctx
+            .dml_target_db
+            .or(ctx.config.database.as_deref())
+            .map(str::to_owned);
+        let scope = QueryScope::single_table_in_db_with_alias(
+            db_name,
+            schema.clone(),
+            alias,
+            TableLayoutMode::Clustered,
+            false,
+        );
+        validate_expr_full(
+            expr,
+            Some(&scope),
+            None,
+            Some(&*store),
+            None,
+            None,
+            ctx,
+            params,
+            "field list",
+            false,
+            false,
+            None,
+            0,
+        )?;
+        collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
+        cache.scope = Some(scope);
+        cache.initialized = true;
+    }
+    let scope = cache.scope.as_ref().expect("initialized above");
+    let mut subq = SubqueryExecCtx {
+        store,
+        outer: None,
+        ctes: None,
+        depth: 0,
+        cache: &mut cache.entries,
+        uncorrelated: &cache.uncorrelated,
+    };
+    let value = eval_expr_with_upsert(
+        expr,
+        Some(scope),
+        EvalSource::Row(row),
+        None,
+        ctx,
+        params,
+        "field list",
+        None,
+        Some(&mut subq),
+    )?;
+    value.to_sql_value(expr.span)
+}
+
 /// Evaluates a table-less expression (e.g. `SET @v = expr`, `KILL expr`) with optional store
 /// support for scalar subqueries.
 pub fn eval_scalar_expr_with_store(
@@ -7386,8 +7464,7 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
         }
         ExprKind::Case { .. } => "CASE(...)".to_owned(),
         ExprKind::FuncCall { name, args } => {
-            let arg_s: Vec<String> = args.iter().map(|a| format_expr_brief(a, scope)).collect();
-            format!("{name}({})", arg_s.join(", "))
+            operators::print_call(name, args, |a| format_expr_brief(a, scope))
         }
         ExprKind::Aggregate {
             func,
@@ -8155,6 +8232,8 @@ enum ScalarFunc {
     CurTime,
     /// A function of the registry in `exec/functions/`.
     Registry(&'static functions::Function),
+    /// An operator that the parser writes as a call, or a temporal literal.
+    Operator(operators::Operator),
 }
 
 fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
@@ -8299,13 +8378,16 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
     } else if name.eq_ignore_ascii_case("CURTIME") || name.eq_ignore_ascii_case("CURRENT_TIME") {
         Some(ScalarFunc::CurTime)
     } else {
-        functions::lookup(name).map(ScalarFunc::Registry)
+        operators::Operator::from_name(name)
+            .map(ScalarFunc::Operator)
+            .or_else(|| functions::lookup(name).map(ScalarFunc::Registry))
     }
 }
 
 impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
+            Self::Operator(op) => return op.check_arity(argc, span),
             Self::CurrentDate | Self::Database | Self::Version => argc == 0,
             Self::Now | Self::CurTime => matches!(argc, 0 | 1),
             Self::Lower
@@ -8915,6 +8997,16 @@ fn validate_expr_full(
             Ok(())
         }
         ExprKind::FuncCall { name, args } => {
+            // `WITH ROLLUP` rewrites the calls it allows before they get here.
+            if name.eq_ignore_ascii_case("GROUPING") {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1111,
+                    "HY000",
+                    "Invalid use of group function",
+                    Some(expr.span),
+                ));
+            }
             // Outside an upsert `VALUES()` is `NULL`.
             if name.eq_ignore_ascii_case("VALUES")
                 && let Some((schema, _)) = upsert_ctx
@@ -9311,21 +9403,23 @@ fn validate_expr_full(
         | ExprKind::QuantifiedSubquery {
             expr: lhs, query, ..
         } => {
-            validate_expr_full(
-                lhs,
-                scope,
-                aliases,
-                store,
-                outer,
-                ctes,
-                ctx,
-                params,
-                context,
-                allow_aggregates,
-                allow_windows,
-                upsert_ctx,
-                depth,
-            )?;
+            for operand in row_subquery::row_operands(lhs) {
+                validate_expr_full(
+                    operand,
+                    scope,
+                    aliases,
+                    store,
+                    outer,
+                    ctes,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    allow_windows,
+                    upsert_ctx,
+                    depth,
+                )?;
+            }
             if depth + 1 > ctx.config.max_nesting {
                 return Err(SqlError::select_nesting(Some(expr.span)));
             }
@@ -9342,8 +9436,9 @@ fn validate_expr_full(
             let eff_outer = child_outer.as_ref().or(outer);
             let cols =
                 validate_query_body_inner(st, query, ctx, params, eff_outer, ctes, depth + 1)?;
-            if cols.len() != 1 {
-                return Err(SqlError::subquery_operand_columns(1, Some(expr.span)));
+            let width = row_subquery::row_operands(lhs).len();
+            if cols.len() != width {
+                return Err(SqlError::subquery_operand_columns(width, Some(expr.span)));
             }
             Ok(())
         }
@@ -10064,6 +10159,7 @@ fn infer_expr_type(
                 CastType::DateTime => ColumnType::DateTime,
                 CastType::Time(_) => ColumnType::Time,
                 CastType::Json => ColumnType::Json,
+                CastType::Year => ColumnType::Year,
             };
             Ok((out_ct, nn))
         }
@@ -10130,6 +10226,13 @@ fn infer_expr_type(
                 resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
             func.validate_arity(name, args.len(), expr.span)?;
             match func {
+                ScalarFunc::Operator(op) => {
+                    let types = args
+                        .iter()
+                        .map(|a| infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(op.result_type(&types))
+                }
                 ScalarFunc::Coalesce => {
                     let refs: Vec<&Expr<'_>> = args.iter().collect();
                     let (ct, _, any_nn) =
@@ -11099,7 +11202,8 @@ fn derive_collation(
                 | ScalarFunc::JsonContainsPath
                 | ScalarFunc::Strcmp
                 | ScalarFunc::FindInSet
-                | ScalarFunc::Field => Ok(numeric),
+                | ScalarFunc::Field
+                | ScalarFunc::Operator(_) => Ok(numeric),
                 ScalarFunc::Registry(f) => functions::result_collation(
                     f,
                     args.len(),
@@ -11292,11 +11396,13 @@ fn infer_expr_temporal_fsp(
                     Some(ExprKind::IntLit(n)) => (*n).clamp(0, 6) as u8,
                     _ => 0,
                 },
-                "TIME" | "SEC_TO_TIME" => args.first().map_or(0, |a| {
-                    infer_expr_temporal_fsp(
-                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
-                    )
-                }),
+                "TIME" | "SEC_TO_TIME" | "TIME LITERAL" | "TIMESTAMP LITERAL" => {
+                    args.first().map_or(0, |a| {
+                        infer_expr_temporal_fsp(
+                            a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                        )
+                    })
+                }
                 "TIMEDIFF" | "ADDTIME" | "SUBTIME" | "COALESCE" | "IFNULL" | "NULLIF" => args
                     .iter()
                     .map(|a| {
@@ -12444,6 +12550,7 @@ fn eval_cast_value(
             };
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
+        CastType::Year => Ok(operators::cast_year(&val)),
         CastType::Double => match &val {
             EvalValue::Null => unreachable!(),
             EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(*f))),
@@ -13573,6 +13680,27 @@ fn eval_bool_with_upsert(
             query,
             negated,
         } => {
+            if row_subquery::is_row(target) {
+                let mut lhs = Vec::new();
+                for item in row_subquery::row_operands(target) {
+                    let value = eval_expr_with_upsert(
+                        item,
+                        scope,
+                        src,
+                        aliases,
+                        ctx,
+                        params,
+                        context,
+                        upsert,
+                        subq.as_deref_mut(),
+                    )?;
+                    lhs.push((value, infer_expr_collation(item, scope, aliases, ctx)?));
+                }
+                let found = row_subquery::eval_row_in_subquery(
+                    &lhs, query, expr.span, scope, src, ctx, params, subq,
+                )?;
+                return Ok(if *negated { found.not() } else { found });
+            }
             let lhs = eval_expr_with_upsert(
                 target,
                 scope,
@@ -14599,6 +14727,27 @@ fn eval_scalar_func<'a>(
                 upsert,
                 subq,
             })
+        }
+        ScalarFunc::Operator(op) => {
+            let mut values = Vec::with_capacity(args.len());
+            let mut collations = Vec::new();
+            for a in args {
+                if op == operators::Operator::RowKey {
+                    collations.push(infer_expr_collation(a, scope, aliases, ctx)?.collation);
+                }
+                values.push(eval_expr_with_upsert(
+                    a,
+                    scope,
+                    src,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    upsert,
+                    subq.as_deref_mut(),
+                )?);
+            }
+            op.apply(&values, &collations, span)
         }
         ScalarFunc::Coalesce => {
             for a in args {
@@ -24529,6 +24678,15 @@ fn infer_select_columns(
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
     }
+    if stmt.rollup {
+        let detail = rollup::detail_level(stmt)?;
+        let mut columns = infer_select_columns(store, &detail, ctx, params, outer, ctes, depth)?;
+        rollup::mark_nullable(
+            stmt,
+            &mut columns.iter_mut().map(|c| &mut c.meta).collect::<Vec<_>>(),
+        );
+        return Ok(columns);
+    }
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
@@ -25044,6 +25202,15 @@ fn validate_select_inner(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if stmt.rollup {
+        let detail = rollup::detail_level(stmt)?;
+        let mut columns = validate_select_inner(store, &detail, ctx, params, outer, ctes, depth)?;
+        rollup::mark_nullable(
+            stmt,
+            &mut columns.iter_mut().map(|c| &mut c.meta).collect::<Vec<_>>(),
+        );
+        return Ok(columns);
     }
     stmt.limit
         .map(|l| l.check_bound(params.len()))
@@ -26884,6 +27051,9 @@ fn execute_select_once(
     ctx.check_cancelled()?;
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if stmt.rollup {
+        return rollup::execute(store, stmt, ctx, params, outer_ctx, ctes, depth);
     }
 
     // Only the rows of the statement itself are sent. No query inside of it sees this.

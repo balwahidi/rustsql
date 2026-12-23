@@ -53,9 +53,33 @@ pub struct ColumnDef {
     pub zerofill: bool,
     pub display_width: Option<u8>,
     pub enum_values: Vec<String>,
+    /// Attributes few columns have (Catalog V11+).
+    pub extra: Option<Box<ColumnExtra>>,
+}
+
+/// Column attributes that are only written to the catalog when a column has one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnExtra {
+    /// `ON UPDATE CURRENT_TIMESTAMP`, with the column's precision.
+    pub on_update_now: bool,
+    /// The source of `DEFAULT (expr)`.
+    pub default_expr: Option<String>,
+    pub comment: String,
 }
 
 impl ColumnDef {
+    pub fn on_update_now(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.on_update_now)
+    }
+
+    pub fn default_expr(&self) -> Option<&str> {
+        self.extra.as_ref()?.default_expr.as_deref()
+    }
+
+    pub fn comment(&self) -> &str {
+        self.extra.as_ref().map_or("", |e| e.comment.as_str())
+    }
+
     /// Renders the SQL data type specification for this column (used by `SHOW CREATE TABLE`,
     /// `DESCRIBE`, and `INFORMATION_SCHEMA.COLUMNS`).
     pub fn render_type_sql(&self) -> String {
@@ -784,6 +808,8 @@ impl TableSchema {
                 } else {
                     " DEFAULT CURRENT_TIMESTAMP".to_owned()
                 }
+            } else if let Some(expr) = col.default_expr() {
+                format!(" DEFAULT ({expr})")
             } else {
                 match self.column_default(idx) {
                     Some(val) => format!(" DEFAULT {}", format_sql_literal(val)),
@@ -795,8 +821,19 @@ impl TableSchema {
             } else {
                 ""
             };
+            let on_update_sql = match (col.on_update_now(), col.temporal_fsp) {
+                (false, _) => String::new(),
+                (true, 0) => " ON UPDATE CURRENT_TIMESTAMP".to_owned(),
+                (true, fsp) => format!(" ON UPDATE CURRENT_TIMESTAMP({fsp})"),
+            };
+            let comment_sql = if col.comment().is_empty() {
+                String::new()
+            } else {
+                let comment = format_sql_literal(&Value::Text(col.comment().into()));
+                format!(" COMMENT {comment}")
+            };
             lines.push(format!(
-                "  {} {type_sql}{collate_sql}{null_sql}{default_sql}{auto_inc_sql}",
+                "  {} {type_sql}{collate_sql}{null_sql}{default_sql}{on_update_sql}{auto_inc_sql}{comment_sql}",
                 quote_ident(&col.name)
             ));
         }
@@ -3769,6 +3806,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "ts0".to_owned(),
@@ -3783,6 +3821,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "ts3".to_owned(),
@@ -3797,6 +3836,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "ts6".to_owned(),
@@ -3811,6 +3851,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
                 ColumnDef {
                     name: "plain_dt3".to_owned(),
@@ -3825,6 +3866,7 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    extra: None,
                 },
             ],
             pk_index: Some(0),

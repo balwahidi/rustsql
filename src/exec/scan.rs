@@ -13,6 +13,7 @@ mod membership;
 use std::cell::OnceCell;
 
 use self::membership::{Candidate, Membership};
+use super::operators::Operator;
 use super::sort::FirstRows;
 use super::text_rows::TextOutput;
 use super::*;
@@ -800,6 +801,12 @@ enum Node<'e> {
     Bool(Box<Pred<'e>>),
     /// An integer calculation, and its general form for the rows that it is not enough for.
     Int(IntNode, Box<Node<'e>>),
+    /// A bit operator, `DIV`, `XOR` or `IS TRUE`.
+    Operator {
+        op: Operator,
+        args: Vec<Node<'e>>,
+        span: Span,
+    },
     Interpreted(&'e Expr<'e>),
 }
 
@@ -955,6 +962,11 @@ impl<'e> Node<'e> {
                 Ok(Some(n)) => Ok(EvalValue::Int(n.into())),
                 Ok(None) => Ok(EvalValue::Null),
                 Err(NotInt) => general.eval(row, env),
+            },
+            Self::Operator { op, args, span } => match args.as_slice() {
+                [a] => op.apply(&[a.eval(row, env)?], &[], *span),
+                [a, b] => op.apply(&[a.eval(row, env)?, b.eval(row, env)?], &[], *span),
+                _ => unreachable!("compiled operators take one or two operands"),
             },
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
@@ -1452,6 +1464,19 @@ impl<'c> Compiler<'c> {
                 right: Box::new(self.general_node(right)?),
                 span: expr.span,
             }),
+            ExprKind::FuncCall { name, args }
+                if Operator::from_name(name).is_some_and(Operator::is_compiled)
+                    && matches!(args.len(), 1 | 2) =>
+            {
+                Some(Node::Operator {
+                    op: Operator::from_name(name)?,
+                    args: args
+                        .iter()
+                        .map(|a| self.general_node(a))
+                        .collect::<Option<_>>()?,
+                    span: expr.span,
+                })
+            }
             ExprKind::Case {
                 operand: None,
                 when_clauses,

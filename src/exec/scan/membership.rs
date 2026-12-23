@@ -313,6 +313,10 @@ impl<'e> Candidate<'e> {
             } => (query, Some(&**expr), true),
             _ => return None,
         };
+        // Rows are compared by the interpreter.
+        if value.is_some_and(super::row_subquery::is_row) {
+            return None;
+        }
         if env.ctx.config.force_full_scan || sq.depth + 1 > env.ctx.config.max_nesting {
             return None;
         }

@@ -469,6 +469,7 @@ pub enum CastType {
     DateTime,
     Time(u8),
     Json,
+    Year,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -645,6 +646,10 @@ pub struct SelectStmt<'a> {
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
     pub lock: Option<SelectLockClause>,
+    /// `GROUP BY ... WITH ROLLUP`.
+    pub rollup: bool,
+    /// The user variables of `INTO @a, @b`.
+    pub into: Vec<Cow<'a, str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -708,6 +713,11 @@ pub struct ColumnDefAst<'a> {
     pub default_current_timestamp: bool,
     pub default_current_timestamp_fsp: u8,
     pub default_value: Option<Expr<'a>>,
+    /// `DEFAULT (expr)`, evaluated for each row.
+    pub default_expr: Option<Box<DefaultExprAst<'a>>>,
+    /// The precision of `ON UPDATE CURRENT_TIMESTAMP`.
+    pub on_update_now: Option<u8>,
+    pub comment: String,
     pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
     pub collation: Option<Collation>,
@@ -735,6 +745,8 @@ pub struct CreateTableStmt<'a> {
     pub check_constraints: Vec<CheckConstraintAst<'a>>,
     pub auto_increment_start: Option<u64>,
     pub default_collation: Option<Collation>,
+    /// `CREATE TABLE t LIKE other`: everything else is empty.
+    pub like: Option<QualifiedTable<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -745,6 +757,24 @@ pub struct AlterTableStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlterTableAction<'a> {
+    /// The `FIRST`/`AFTER column` of an added or changed column.
+    MoveColumn {
+        name: Ident<'a>,
+        after: Option<Ident<'a>>,
+    },
+    AlterColumnDefault {
+        name: Ident<'a>,
+        /// `None` for `DROP DEFAULT`.
+        default: Option<Expr<'a>>,
+    },
+    AddPrimaryKey {
+        columns: Vec<Ident<'a>>,
+        span: Span,
+    },
+    RenameIndex {
+        old: Ident<'a>,
+        new: Ident<'a>,
+    },
     AddColumn(ColumnDefAst<'a>),
     DropColumn(Ident<'a>),
     ModifyColumn(ColumnDefAst<'a>),
@@ -946,6 +976,9 @@ pub struct WindowFrame<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSpec<'a> {
+    /// The named window this one builds on, and whether it was written `OVER name`. Resolved by
+    /// the parser, so always `None` in a parsed statement.
+    pub base: Option<Box<(Ident<'a>, bool)>>,
     pub partition_by: Vec<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub frame: Option<WindowFrame<'a>>,
@@ -1476,6 +1509,8 @@ impl SelectStmt<'_> {
             joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
             where_clause: self.where_clause.map(Expr::into_owned),
             group_by: self.group_by.into_iter().map(Expr::into_owned).collect(),
+            rollup: self.rollup,
+            into: self.into.into_iter().map(cow_into_owned).collect(),
             having: self.having.map(Expr::into_owned),
             order_by: self
                 .order_by
@@ -1544,6 +1579,12 @@ impl ForeignKeyAst<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultExprAst<'a> {
+    pub expr: Expr<'a>,
+    pub sql: Cow<'a, str>,
+}
+
 impl ColumnDefAst<'_> {
     pub fn into_owned(self) -> ColumnDefAst<'static> {
         ColumnDefAst {
@@ -1558,6 +1599,14 @@ impl ColumnDefAst<'_> {
             default_current_timestamp: self.default_current_timestamp,
             default_current_timestamp_fsp: self.default_current_timestamp_fsp,
             default_value: self.default_value.map(Expr::into_owned),
+            default_expr: self.default_expr.map(|d| {
+                Box::new(DefaultExprAst {
+                    expr: d.expr.into_owned(),
+                    sql: Cow::Owned(d.sql.into_owned()),
+                })
+            }),
+            on_update_now: self.on_update_now,
+            comment: self.comment,
             references: self.references.map(InlineForeignKeyAst::into_owned),
             checks: self
                 .checks
@@ -1593,6 +1642,7 @@ impl CreateTableStmt<'_> {
                 .into_iter()
                 .map(ColumnDefAst::into_owned)
                 .collect(),
+            like: self.like.map(QualifiedTable::into_owned),
             table_pk: self.table_pk.into_iter().map(Ident::into_owned).collect(),
             table_indexes: self
                 .table_indexes
@@ -1618,6 +1668,22 @@ impl CreateTableStmt<'_> {
 impl AlterTableAction<'_> {
     pub fn into_owned(self) -> AlterTableAction<'static> {
         match self {
+            Self::MoveColumn { name, after } => AlterTableAction::MoveColumn {
+                name: name.into_owned(),
+                after: after.map(Ident::into_owned),
+            },
+            Self::AlterColumnDefault { name, default } => AlterTableAction::AlterColumnDefault {
+                name: name.into_owned(),
+                default: default.map(Expr::into_owned),
+            },
+            Self::AddPrimaryKey { columns, span } => AlterTableAction::AddPrimaryKey {
+                columns: columns.into_iter().map(Ident::into_owned).collect(),
+                span,
+            },
+            Self::RenameIndex { old, new } => AlterTableAction::RenameIndex {
+                old: old.into_owned(),
+                new: new.into_owned(),
+            },
             Self::AddColumn(c) => AlterTableAction::AddColumn(c.into_owned()),
             Self::DropColumn(i) => AlterTableAction::DropColumn(i.into_owned()),
             Self::ModifyColumn(c) => AlterTableAction::ModifyColumn(c.into_owned()),
@@ -1862,6 +1928,7 @@ impl<'a> WindowFrame<'a> {
 impl WindowSpec<'_> {
     pub fn into_owned(self) -> WindowSpec<'static> {
         WindowSpec {
+            base: self.base.map(|b| Box::new((b.0.into_owned(), b.1))),
             partition_by: self
                 .partition_by
                 .into_iter()

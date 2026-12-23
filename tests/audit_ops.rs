@@ -735,10 +735,6 @@ fn import_reports_what_it_cannot_load() {
             "CREATE TABLE t (a INT, KEY k ((a + 1)))",
             "Functional index keys",
         ),
-        (
-            "CREATE TABLE t (a TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)",
-            "ON UPDATE CURRENT_TIMESTAMP",
-        ),
         ("CREATE DATABASE d DEFAULT ENCRYPTION='Y'", "Encryption"),
         (
             "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW SET @a = 1",

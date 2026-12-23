@@ -31,6 +31,14 @@ use crate::catalog::{
 };
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
+mod alter_syntax;
+mod column_extra;
+mod create_like;
+pub(crate) use column_extra::column_extra;
+use column_extra::{default_expr_value, stamp_on_update};
+mod dml_syntax;
+pub(crate) use alter_syntax::{Reshape, reshape};
+
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, KeyRange,
     QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, TextRows, VirtualSchemas,
@@ -80,6 +88,7 @@ use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
     truncate_datetime_us_to_fsp,
 };
+use dml_syntax::SetSubquery;
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
 pub const SERVER_VERSION: &str = "8.4.9-rustsql";
@@ -713,6 +722,10 @@ pub struct SessionConfig {
     /// generates the next sequence value. When `true` (`NO_AUTO_VALUE_ON_ZERO`), literal `0` is
     /// stored as `0` verbatim (used by logical SQL dump/restore).
     pub no_auto_value_on_zero: bool,
+    /// `ANSI_QUOTES`: `"..."` is a quoted name instead of a string.
+    pub ansi_quotes: bool,
+    /// `PIPES_AS_CONCAT`: `||` concatenates instead of meaning `OR`.
+    pub pipes_as_concat: bool,
     /// Maximum allowed SQL statement length in bytes (default: `4096`).
     pub max_sql_bytes: usize,
     /// Maximum query blocks (subqueries, derived tables, CTEs, views) inside each other
@@ -791,6 +804,12 @@ impl SessionConfig {
         if self.no_backslash_escapes {
             out.push_str(",NO_BACKSLASH_ESCAPES");
         }
+        if self.ansi_quotes {
+            out.push_str(",ANSI_QUOTES");
+        }
+        if self.pipes_as_concat {
+            out.push_str(",PIPES_AS_CONCAT");
+        }
         if self.no_auto_value_on_zero {
             out.push_str(",NO_AUTO_VALUE_ON_ZERO");
         }
@@ -813,6 +832,8 @@ impl Default for SessionConfig {
             found_rows: false,
             no_backslash_escapes: false,
             no_auto_value_on_zero: false,
+            ansi_quotes: false,
+            pipes_as_concat: false,
             max_sql_bytes: 4096,
             max_nesting: 63,
             database: Some(DEFAULT_DATABASE.to_owned()),
@@ -1702,6 +1723,8 @@ struct PlanFingerprint {
     effective_db: Option<String>,
     no_backslash_escapes: bool,
     no_auto_value_on_zero: bool,
+    ansi_quotes: bool,
+    pipes_as_concat: bool,
     strict_mode: bool,
     collation_connection: String,
     database_collation: Collation,
@@ -2177,6 +2200,8 @@ impl Session {
         self.config.isolation_level = IsolationLevel::RepeatableRead;
         self.config.no_backslash_escapes = false;
         self.config.no_auto_value_on_zero = false;
+        self.config.ansi_quotes = false;
+        self.config.pipes_as_concat = false;
         self.config.collation_connection = "utf8mb4_bin".to_owned();
         self.config.lock_wait_timeout_ms = DEFAULT_LOCK_WAIT_TIMEOUT_MS;
         self.config.metadata_lock_wait_timeout_secs = DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS;
@@ -2585,6 +2610,7 @@ impl Session {
             && self.autocommit
             && self.active_tx.is_none()
             && !self.config.force_full_scan
+            && s.into.is_empty()
             && is_wire_text_select_candidate(s, self.config.database.as_deref())
             && let CatalogBackend::Shared(sc_ref) = &self.catalog
         {
@@ -2728,6 +2754,8 @@ impl Session {
             effective_db: effective_db.map(str::to_owned),
             no_backslash_escapes: self.config.no_backslash_escapes,
             no_auto_value_on_zero: self.config.no_auto_value_on_zero,
+            ansi_quotes: self.config.ansi_quotes,
+            pipes_as_concat: self.config.pipes_as_concat,
             strict_mode: self.config.strict_mode,
             collation_connection: self.config.collation_connection.clone(),
             database_collation,
@@ -2879,7 +2907,7 @@ impl Session {
         let height = statement_height();
         let is_cacheable_select = !staged_ddl
             && params_cacheable
-            && matches!(stmt, Statement::Select(_))
+            && matches!(&stmt, Statement::Select(s) if s.into.is_empty())
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
         // Fingerprinting reads the catalog. Non-SELECT commands such as
         // prepared KILL must never queue behind the statement being cancelled.
@@ -3540,6 +3568,17 @@ impl Session {
                 let child_table = c.table.table_name();
                 if c.if_not_exists && self.table_or_view_exists_in_db(tdb, child_table) {
                     return Ok(());
+                }
+                if let Some(source) = &c.like {
+                    let sdb = check_target_db(source, db, user, host, false)?;
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(sdb),
+                        Some(source.table_name()),
+                        Privilege::SELECT,
+                        "SELECT",
+                    )?;
                 }
                 for fk in &c.foreign_keys {
                     self.check_fk_parent_privilege(
@@ -4439,6 +4478,10 @@ impl Session {
         let dummy_params = vec![Value::Null; num_params];
         match stmt {
             Statement::AnalyzeTable { .. } => Ok(analyze_columns()),
+            // With `INTO` the client gets no result set.
+            Statement::Select(s) if !s.into.is_empty() => self
+                .validate_query_prepare(QueryRef::Select(s), num_params)
+                .map(|_| Vec::new()),
             Statement::Select(s) => self.validate_query_prepare(QueryRef::Select(s), num_params),
             Statement::Union(u) => self.validate_query_prepare(QueryRef::Union(u), num_params),
             Statement::Explain { options, body } => {
@@ -4505,10 +4548,12 @@ impl Session {
                                 return Err(SqlError::column_count_mismatch(r_idx + 1));
                             }
                             for expr in row_exprs {
-                                if !matches!(expr.kind, ExprKind::DefaultVal) {
+                                if !matches!(expr.kind, ExprKind::DefaultVal)
+                                    && !expr_has_subquery(expr)
+                                {
                                     validate_single_table_expr(
                                         expr,
-                                        None,
+                                        Some(&schema),
                                         ctx,
                                         &dummy_params,
                                         "field list",
@@ -4609,7 +4654,9 @@ impl Session {
                                 Some(assign.column.span),
                             ));
                         }
-                        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+                        if !matches!(assign.value.kind, ExprKind::DefaultVal)
+                            && !expr_has_subquery(&assign.value)
+                        {
                             validate_single_table_expr_with_alias(
                                 &assign.value,
                                 Some(&schema),
@@ -5508,6 +5555,7 @@ impl Session {
         }
 
         let result = match stmt {
+            Statement::Select(s) if !s.into.is_empty() => self.exec_select_into(s, params),
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
             Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
             Statement::Explain { options, body } => {
@@ -7629,6 +7677,7 @@ impl Session {
                         zerofill: m.zerofill,
                         display_width: m.display_width,
                         enum_values: Vec::new(),
+                        extra: None,
                     })
                     .collect();
                 let defaults = vec![None; col_defs.len()];
@@ -7657,7 +7706,7 @@ impl Session {
             let null_flag = Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned());
             let key_flag = Value::Text(compute_column_key_flag(&schema, col_idx).to_owned());
             let default_val = format_column_default(&schema, col_idx);
-            let extra = Value::Text(format_column_extra(col).to_owned());
+            let extra = Value::Text(format_column_extra(col));
             if full {
                 let collation = if col.col_type.is_text_like() {
                     Value::Text(col.collation.name().to_owned())
@@ -9270,7 +9319,18 @@ impl Session {
             .or(self.config.database.as_deref())
             .unwrap_or(DEFAULT_DATABASE);
         let db_coll = self.with_catalog(|cat| cat.database_collation(target_db_for_coll));
-        let (mut base_schema, all_fks) = {
+        let like = match &stmt.like {
+            Some(source) => {
+                let session_db = self.config.database.clone();
+                self.with_catalog(|cat| check_target_not_view(cat, source, session_db.as_deref()))?;
+                let (_, _, source) = self.lookup_table_schema(source, false)?;
+                Some(create_like::schema_like(&source, stmt.table.table_name()))
+            }
+            None => None,
+        };
+        let (mut base_schema, all_fks) = if let Some(schema) = like {
+            (schema, Vec::new())
+        } else {
             let deadline = self.compute_deadline();
             let ctx = EvalCtx {
                 config: &self.config,
@@ -9291,7 +9351,9 @@ impl Session {
             };
             validate_create_table_local(stmt, db_coll, ctx)?
         };
-        apply_table_collation_inheritance(&mut base_schema, stmt, db_coll)?;
+        if stmt.like.is_none() {
+            apply_table_collation_inheritance(&mut base_schema, stmt, db_coll)?;
+        }
 
         let initial_auto_inc = stmt.auto_increment_start.unwrap_or(1).max(1);
         let session_db = self.config.database.clone();
@@ -11099,6 +11161,8 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let bound = self.bind_insert_subqueries(stmt, params)?;
+        let stmt = bound.as_ref().unwrap_or(stmt);
         let outcome = self.exec_insert_outcome(stmt, params, None)?;
         Ok(outcome.output)
     }
@@ -12683,6 +12747,9 @@ impl Session {
             {
                 return Ok(None);
             }
+            if expr_has_subquery(&assign.value) {
+                return Ok(None);
+            }
             if !matches!(assign.value.kind, ExprKind::DefaultVal) {
                 validate_single_table_expr(
                     &assign.value,
@@ -12761,6 +12828,7 @@ impl Session {
                         1,
                         ctx,
                         params,
+                        None,
                     )?;
                     let changed = new_row != old_row;
                     let affected_rows = if ctx.config.found_rows {
@@ -13763,6 +13831,8 @@ fn compute_column_key_flag(schema: &TableSchema, col_idx: usize) -> &'static str
 fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
     if schema.columns[col_idx].default_current_timestamp {
         Value::Text("CURRENT_TIMESTAMP".to_owned())
+    } else if let Some(expr) = schema.columns[col_idx].default_expr() {
+        Value::Text(expr.to_owned())
     } else {
         match schema.column_default(col_idx) {
             None | Some(Value::Null) => Value::Null,
@@ -13771,14 +13841,24 @@ fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
     }
 }
 
-const fn format_column_extra(col: &ColumnDef) -> &'static str {
+fn format_column_extra(col: &ColumnDef) -> String {
     if col.auto_increment {
-        "auto_increment"
-    } else if col.default_current_timestamp {
-        "DEFAULT_GENERATED"
-    } else {
-        ""
+        return "auto_increment".to_owned();
     }
+    let mut extra = String::new();
+    if col.default_current_timestamp || col.default_expr().is_some() {
+        extra.push_str("DEFAULT_GENERATED");
+    }
+    if col.on_update_now() {
+        if !extra.is_empty() {
+            extra.push(' ');
+        }
+        extra.push_str("on update CURRENT_TIMESTAMP");
+        if col.temporal_fsp > 0 {
+            extra.push_str(&format!("({})", col.temporal_fsp));
+        }
+    }
+    extra
 }
 
 fn describe_table_columns(full: bool) -> Vec<ColumnMeta> {
@@ -14121,12 +14201,16 @@ fn apply_sysvar_assignment(
                 cfg.strict_mode = true;
                 cfg.no_backslash_escapes = false;
                 cfg.no_auto_value_on_zero = false;
+                cfg.ansi_quotes = false;
+                cfg.pipes_as_concat = false;
                 Ok(())
             }
             ResolvedSetVal::Val(Value::Text(mode)) | ResolvedSetVal::Ident(mode) => {
                 let mut has_strict_all = false;
                 let mut no_backslash_escapes = false;
                 let mut no_auto_value_on_zero = false;
+                let mut ansi_quotes = false;
+                let mut pipes_as_concat = false;
                 for raw in mode.split(',') {
                     let token = raw.trim();
                     if token.is_empty() {
@@ -14140,6 +14224,10 @@ fn apply_sysvar_assignment(
                         no_backslash_escapes = true;
                     } else if token.eq_ignore_ascii_case("NO_AUTO_VALUE_ON_ZERO") {
                         no_auto_value_on_zero = true;
+                    } else if token.eq_ignore_ascii_case("ANSI_QUOTES") {
+                        ansi_quotes = true;
+                    } else if token.eq_ignore_ascii_case("PIPES_AS_CONCAT") {
+                        pipes_as_concat = true;
                     } else {
                         return Err(SqlError::invalid_setting(
                             "sql_mode",
@@ -14162,6 +14250,8 @@ fn apply_sysvar_assignment(
                 cfg.strict_mode = true;
                 cfg.no_backslash_escapes = no_backslash_escapes;
                 cfg.no_auto_value_on_zero = no_auto_value_on_zero;
+                cfg.ansi_quotes = ansi_quotes;
+                cfg.pipes_as_concat = pipes_as_concat;
                 Ok(())
             }
             _ => Err(SqlError::invalid_setting(
@@ -14508,6 +14598,11 @@ fn resolve_load_insert_default_value(
             now_utc_us,
             col.default_current_timestamp_fsp,
         )))
+    } else if col.default_expr().is_some() {
+        Err(SqlError::unsupported(
+            "LOAD DATA cannot fill a column that has a DEFAULT expression",
+            None,
+        ))
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(def.clone())
     } else if !col.not_null {
@@ -14532,6 +14627,8 @@ fn resolve_insert_default_eval_value(
             ctx.now_utc_us,
             col.default_current_timestamp_fsp,
         )))
+    } else if let Some(value) = default_expr_value(col, ctx)? {
+        Ok(value)
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(sql_value_to_eval_value(def.clone()))
     } else if !col.not_null {
@@ -14565,6 +14662,8 @@ fn resolve_update_default_value(
             ctx.now_utc_us,
             col.default_current_timestamp_fsp,
         )))
+    } else if let Some(value) = default_expr_value(col, ctx)? {
+        coerce_for_column(value, col, 1, ctx.config.strict_mode)
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(def.clone())
     } else if !col.not_null {
@@ -14598,6 +14697,7 @@ fn make_virtual_table(
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            extra: None,
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -14790,6 +14890,8 @@ fn empty_select_body() -> QueryBody<'static> {
         joins: Vec::new(),
         where_clause: None,
         group_by: Vec::new(),
+        rollup: false,
+        into: Vec::new(),
         having: None,
         order_by: Vec::new(),
         limit: None,
@@ -17470,6 +17572,7 @@ fn build_view_scope_schema(
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                extra: None,
             },
         })
         .collect::<Vec<_>>();
@@ -17568,6 +17671,7 @@ fn rewrite_insert_for_view(
             && !covered[idx]
             && !exposed[idx]
             && chain.base_schema.column_default(idx).is_none()
+            && chain.base_schema.columns[idx].default_expr().is_none()
             && !col.auto_increment
             && !col.default_current_timestamp
         {
@@ -18093,9 +18197,9 @@ fn build_information_schema_tables(
                 collation,
                 Value::Text(format_mysql_column_def_type(col)),
                 Value::Text(compute_column_key_flag(schema, col_idx).to_owned()),
-                Value::Text(format_column_extra(col).to_owned()),
+                Value::Text(format_column_extra(col)),
                 Value::Text("select,insert,update,references".to_owned()),
-                Value::Text(String::new()),
+                Value::Text(col.comment().to_owned()),
             ]);
         }
     }
@@ -19571,6 +19675,7 @@ fn validate_create_table_local<'a>(
             zerofill: col.zerofill,
             display_width: col.display_width,
             enum_values: col.enum_values.clone(),
+            extra: column_extra(col, ctx)?,
         };
         if col.primary_key || col.unique {
             validate_key_column_type(&col_def, Some(col.name.span))?;
@@ -19636,8 +19741,17 @@ fn validate_create_table_local<'a>(
         pk_index = (pk_columns.len() == 1).then(|| pk_columns[0]);
     }
 
+    // The counter needs a key that starts with its column.
     if let Some(ai_idx) = auto_inc_index
         && pk_columns.first() != Some(&ai_idx)
+        && !inline_uniques.contains(&ai_idx)
+        && !stmt.table_indexes.iter().any(|index| {
+            index.columns.first().is_some_and(|first| {
+                first
+                    .name
+                    .eq_ignore_ascii_case(&stmt.columns[ai_idx].name.name)
+            })
+        })
     {
         return Err(SqlError::new(
             ErrorCategory::Constraint,
@@ -20503,6 +20617,7 @@ pub(crate) fn plan_modify_or_change_column(
         zerofill: new_col_ast.zerofill,
         display_width: new_col_ast.display_width,
         enum_values: new_col_ast.enum_values.clone(),
+        extra: column_extra(new_col_ast, ctx)?,
     };
     validate_enum_set_duplicates(
         &new_col_def.name,
@@ -21124,6 +21239,39 @@ fn exec_alter_table_action_persistent(
             ..ctx
         };
         match action {
+            AlterTableAction::MoveColumn { .. }
+            | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::RenameIndex { .. } => {
+                let rows = || {
+                    Ok(store
+                        .scan_rows_in_tx(Some(&*overlay), &storage_key)
+                        .map_err(SqlError::from)?
+                        .into_iter()
+                        .map(|(_, r)| r)
+                        .collect())
+                };
+                // MySQL reports no affected rows for these.
+                match reshape(&schema, action, rows, ctx)? {
+                    Reshape::Nothing => {}
+                    Reshape::Schema(new_schema) => store
+                        .alter_table_replace_schema_in_tx(overlay, &storage_key, new_schema)
+                        .map_err(SqlError::from)?,
+                    Reshape::Rows(new_schema, new_rows) => {
+                        store
+                            .alter_table_rebuild_in_tx(
+                                overlay,
+                                &storage_key,
+                                new_schema,
+                                new_rows,
+                                existing_next_auto_inc,
+                                None,
+                            )
+                            .map_err(SqlError::from)?;
+                    }
+                }
+                Ok(0)
+            }
             AlterTableAction::AddColumn(col_ast) => {
                 let col_name = col_ast.name.name.as_ref();
                 if schema.find_column(col_name).is_some() {
@@ -21178,6 +21326,7 @@ fn exec_alter_table_action_persistent(
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    extra: column_extra(col_ast, ctx)?,
                 };
                 validate_enum_set_duplicates(
                     &col_def.name,
@@ -21196,6 +21345,12 @@ fn exec_alter_table_action_persistent(
                 let row_count = store
                     .table_entry_count_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?;
+                if row_count > 0 && col_def.default_expr().is_some() {
+                    return Err(SqlError::unsupported(
+                        "ADD COLUMN with a DEFAULT expression needs an empty table",
+                        Some(col_ast.name.span),
+                    ));
+                }
                 if row_count > 0
                     && col_def.not_null
                     && default_val.is_none()
@@ -21939,6 +22094,27 @@ fn exec_alter_table_action_in_memory(
             ..ctx
         };
         match action {
+            AlterTableAction::MoveColumn { .. }
+            | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::RenameIndex { .. } => {
+                let table = tables.get_mut(&storage_key).expect("table exists");
+                let rows = || Ok(table.rows.values().cloned().collect());
+                let (new_schema, new_rows) = match reshape(&schema, action, rows, ctx)? {
+                    Reshape::Nothing => (None, None),
+                    Reshape::Schema(new_schema) => (
+                        Some(new_schema),
+                        Some(table.rows.values().cloned().collect::<Vec<_>>()),
+                    ),
+                    Reshape::Rows(new_schema, new_rows) => (Some(new_schema), Some(new_rows)),
+                };
+                if let Some((new_schema, new_rows)) = new_schema.zip(new_rows) {
+                    table
+                        .rebuild_with_schema(new_schema, new_rows, existing_next_auto_inc)
+                        .map_err(SqlError::from)?;
+                }
+                Ok(0)
+            }
             AlterTableAction::AddColumn(col_ast) => {
                 let col_name = col_ast.name.name.as_ref();
                 if schema.find_column(col_name).is_some() {
@@ -21993,6 +22169,7 @@ fn exec_alter_table_action_in_memory(
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    extra: column_extra(col_ast, ctx)?,
                 };
                 validate_enum_set_duplicates(
                     &col_def.name,
@@ -22009,6 +22186,12 @@ fn exec_alter_table_action_in_memory(
                     None => None,
                 };
                 let row_count = tables.get(&storage_key).expect("table exists").row_count() as u64;
+                if row_count > 0 && col_def.default_expr().is_some() {
+                    return Err(SqlError::unsupported(
+                        "ADD COLUMN with a DEFAULT expression needs an empty table",
+                        Some(col_ast.name.span),
+                    ));
+                }
                 if row_count > 0
                     && col_def.not_null
                     && default_val.is_none()
@@ -24562,6 +24745,10 @@ fn resolve_insert_column_indices(
     stmt: &InsertStmt<'_>,
 ) -> Result<Vec<usize>, SqlError> {
     if stmt.columns.is_empty() {
+        if matches!(&stmt.source, InsertSource::Values(rows) if rows.first().is_some_and(Vec::is_empty))
+        {
+            return Ok(Vec::new());
+        }
         return Ok((0..schema.columns.len()).collect());
     }
     let mut target_indices = Vec::with_capacity(stmt.columns.len());
@@ -24597,6 +24784,7 @@ fn check_missing_required_insert_fields(
         if col.not_null
             && !col_present[idx]
             && schema.column_default(idx).is_none()
+            && schema.columns[idx].default_expr().is_none()
             && !col.auto_increment
             && !col.default_current_timestamp
         {
@@ -24969,6 +25157,13 @@ fn compute_upsert_updated_row(
         };
         updated_row[col_idx] = coerced;
     }
+    stamp_on_update(
+        schema,
+        existing_row,
+        &mut updated_row,
+        |c| target_cols.contains(&c),
+        ctx,
+    );
     // Validate secondary index key sizes on updated_row upfront before mutating anything.
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for idx in &schema.indexes {
@@ -25009,6 +25204,14 @@ fn stage_one_insert_row<'a>(
             }
         })
         .collect();
+    for (idx, column) in schema.columns.iter().enumerate() {
+        if column.default_expr().is_some()
+            && !target_indices.contains(&idx)
+            && let Some(value) = default_expr_value(column, ctx)?
+        {
+            row[idx] = coerce_for_column(value, column, row_num, strict_mode)?;
+        }
+    }
     let mut auto_generated_id: Option<u64> = None;
     let mut pending_auto_inc = false;
 
@@ -25166,16 +25369,29 @@ fn stage_and_validate_insert_rows(
         PreparedInsertInput::Values(rows) => {
             for (row_offset, exprs) in rows.iter().enumerate() {
                 let row_num = row_offset + 1;
-                let eval_iter = target_indices
-                    .iter()
-                    .zip(exprs.iter())
-                    .map(|(&col_idx, expr)| {
-                        if matches!(expr.kind, ExprKind::DefaultVal) {
+                let read = dml_syntax::row_reads_columns(exprs)
+                    .then(|| {
+                        dml_syntax::eval_row_reading_columns(
+                            schema,
+                            target_indices,
+                            exprs,
+                            row_num,
+                            ctx,
+                            params,
+                        )
+                    })
+                    .transpose()?;
+                let eval_iter = target_indices.iter().zip(exprs.iter()).enumerate().map(
+                    |(i, (&col_idx, expr))| {
+                        if let Some(read) = &read {
+                            Ok(read[i].clone())
+                        } else if matches!(expr.kind, ExprKind::DefaultVal) {
                             resolve_insert_default_eval_value(schema, col_idx, ctx)
                         } else {
                             eval_single_table_expr(expr, None, None, ctx, params, "field list")
                         }
-                    });
+                    },
+                );
                 staged_rows.push(stage_one_insert_row(
                     schema,
                     layout_mode,
@@ -28372,20 +28588,31 @@ fn apply_set_assignments(
     row_num: usize,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(), SqlError> {
-    for (&col_idx, assign) in target_cols.iter().zip(assignments) {
+    let before = schema
+        .columns
+        .iter()
+        .any(ColumnDef::on_update_now)
+        .then(|| row.to_vec());
+    for (i, (&col_idx, assign)) in target_cols.iter().zip(assignments).enumerate() {
         row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
             resolve_update_default_value(schema, col_idx, ctx)?
         } else {
-            let value = eval_single_table_expr_with_alias(
-                &assign.value,
-                Some(schema),
-                alias,
-                Some(&*row),
-                ctx,
-                params,
-                "field list",
-            )?;
+            let value = match subquery.as_mut() {
+                Some(subquery) if expr_has_subquery(&assign.value) => {
+                    sql_value_to_eval_value(subquery(i, &assign.value, row)?)
+                }
+                _ => eval_single_table_expr_with_alias(
+                    &assign.value,
+                    Some(schema),
+                    alias,
+                    Some(&*row),
+                    ctx,
+                    params,
+                    "field list",
+                )?,
+            };
             coerce_for_column(
                 value,
                 &schema.columns[col_idx],
@@ -28393,6 +28620,9 @@ fn apply_set_assignments(
                 ctx.config.strict_mode,
             )?
         };
+    }
+    if let Some(before) = before {
+        stamp_on_update(schema, &before, row, |c| target_cols.contains(&c), ctx);
     }
     Ok(())
 }
@@ -28404,12 +28634,13 @@ fn prepare_updates(
     matched: Vec<KeyedRow>,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(Vec<PreparedUpdate>, bool), SqlError> {
     let alias = stmt.alias.as_ref().map(|a| a.name.as_ref());
     let mut target_cols = Vec::with_capacity(stmt.assignments.len());
     for assign in &stmt.assignments {
         let idx = validate_single_update_assign_target(schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(schema),
@@ -28436,6 +28667,10 @@ fn prepare_updates(
             i + 1,
             ctx,
             params,
+            match subquery {
+                Some(ref mut subquery) => Some(&mut **subquery),
+                None => None,
+            },
         )?;
 
         if !schema.check_constraints.is_empty() {
@@ -28569,7 +28804,7 @@ fn exec_update_in_memory(
     // Validate assignment targets and ORDER BY expressions even if 0 rows match or LIMIT 0.
     for assign in &stmt.assignments {
         validate_single_update_assign_target(&schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(&schema),
@@ -28638,8 +28873,35 @@ fn exec_update_in_memory(
         params,
     )?;
 
-    let (prepared, pk_changed_any) =
-        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+    let (prepared, pk_changed_any) = if dml_syntax::assignments_have_subquery(&stmt.assignments) {
+        let info_tables = build_in_memory_info_schema_opt(
+            stmt.assignments
+                .iter()
+                .any(|a| expr_references_info_schema(&a.value, ctx.config.database.as_deref())),
+            tables,
+            views,
+            databases,
+            db_collations,
+            default_db,
+            Some(ctx),
+            user_filter,
+            true,
+        );
+        let mut qs = QueryStore::InMemory {
+            tables,
+            views,
+            databases,
+            default_db,
+            snapshot: None,
+            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+            table_stats: None,
+        };
+        dml_syntax::with_set_subqueries(&mut qs, &schema, alias, ctx, params, |sub| {
+            prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, Some(sub))
+        })?
+    } else {
+        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, None)?
+    };
     if let Some(ref vc) = vc_env {
         for upd in &prepared {
             vc.eval(tables, &schema, &upd.new_row, ctx)?;
@@ -28813,7 +29075,7 @@ fn exec_update_persistent(
 
     for assign in &stmt.assignments {
         validate_single_update_assign_target(&schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(&schema),
@@ -28875,8 +29137,29 @@ fn exec_update_persistent(
         params,
     )?;
 
-    let (prepared, pk_changed_any) =
-        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+    let (prepared, pk_changed_any) = if dml_syntax::assignments_have_subquery(&stmt.assignments) {
+        let info_tables = build_persistent_info_schema_opt(
+            stmt.assignments
+                .iter()
+                .any(|a| expr_references_info_schema(&a.value, ctx.config.database.as_deref())),
+            store,
+            Some(&*overlay),
+            Some(ctx),
+            user_filter,
+            true,
+        )?;
+        let mut qs = QueryStore::Persistent {
+            store,
+            overlay: Some(&*overlay),
+            snapshot: None,
+            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+        };
+        dml_syntax::with_set_subqueries(&mut qs, &schema, alias, ctx, params, |sub| {
+            prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, Some(sub))
+        })?
+    } else {
+        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params, None)?
+    };
     if let Some(ref vc) = vc_env {
         for upd in &prepared {
             vc.eval(store, overlay, &schema, &upd.new_row, ctx)?;
@@ -32118,7 +32401,7 @@ fn exec_update_concurrent(
     let mut target_cols = Vec::with_capacity(stmt.assignments.len());
     for assign in &stmt.assignments {
         let idx = validate_single_update_assign_target(&schema, alias, assign)?;
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             validate_single_table_expr_with_alias(
                 &assign.value,
                 Some(&schema),
@@ -32214,18 +32497,70 @@ fn exec_update_concurrent(
     let mut pk_changed_any = false;
     let mut unique_changed_any = false;
 
-    for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
-        let mut new_row = old_row.clone();
-        apply_set_assignments(
-            &schema,
-            alias,
-            &target_cols,
-            &stmt.assignments,
-            &mut new_row,
-            i + 1,
-            ctx,
-            params,
+    // `SET` subqueries read the latest committed rows, all before any row is written.
+    let mut computed = if dml_syntax::assignments_have_subquery(&stmt.assignments) {
+        let needs_is = stmt
+            .assignments
+            .iter()
+            .any(|a| expr_references_info_schema(&a.value, ctx.config.database.as_deref()));
+        let mut cat = sc.lock();
+        let snap_ctx = SnapshotReadCtx {
+            mvcc: sc.mvcc(),
+            snap_seq: sc.mvcc().visible_seq(),
+            write_buf: Some(&tx.write_buf),
+        };
+        let rows = with_catalog_query_store(
+            &mut cat,
+            Some(snap_ctx),
+            needs_is,
+            user_filter,
+            Some(ctx),
+            |qs| {
+                dml_syntax::with_set_subqueries(qs, &schema, alias, ctx, params, |sub| {
+                    let mut rows = Vec::with_capacity(matched.len());
+                    for (i, (_, old_row)) in matched.iter().enumerate() {
+                        let mut new_row = old_row.clone();
+                        apply_set_assignments(
+                            &schema,
+                            alias,
+                            &target_cols,
+                            &stmt.assignments,
+                            &mut new_row,
+                            i + 1,
+                            ctx,
+                            params,
+                            Some(&mut *sub),
+                        )?;
+                        rows.push(new_row);
+                    }
+                    Ok(rows)
+                })
+            },
         )?;
+        Some(rows.into_iter())
+    } else {
+        None
+    };
+
+    for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
+        let new_row = match computed.as_mut().and_then(Iterator::next) {
+            Some(row) => row,
+            None => {
+                let mut new_row = old_row.clone();
+                apply_set_assignments(
+                    &schema,
+                    alias,
+                    &target_cols,
+                    &stmt.assignments,
+                    &mut new_row,
+                    i + 1,
+                    ctx,
+                    params,
+                    None,
+                )?;
+                new_row
+            }
+        };
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(&schema, &new_row, ctx, None)?;
@@ -35981,6 +36316,13 @@ fn evaluate_multi_update_rows(
                 slot_new[col_idx] = coerced;
             }
 
+            stamp_on_update(
+                &bt.schema,
+                &before_slot,
+                &mut slot_new,
+                |c| targets.contains(&(slot_idx, c)),
+                ctx,
+            );
             matched_rows += 1;
             if slot_new != before_slot {
                 changed_rows += 1;

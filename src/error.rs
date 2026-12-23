@@ -502,6 +502,17 @@ impl SqlError {
         )
     }
 
+    /// `SELECT ... INTO` with another number of variables than columns.
+    pub fn subquery_column_count(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1222,
+            "21000",
+            "The used SELECT statements have a different number of columns",
+            span,
+        )
+    }
+
     pub fn column_count_mismatch(row_num: usize) -> Self {
         Self::new(
             ErrorCategory::TypeError,

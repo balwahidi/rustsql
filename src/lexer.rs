@@ -35,6 +35,15 @@ pub enum TokenKind<'a> {
     Percent,
     Question,
     AtAt,
+    AndAnd,
+    PipePipe,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Bang,
+    Shl,
+    Shr,
     // Stage 7:
     At,
     ColonEq,
@@ -249,6 +258,8 @@ pub struct Lexer<'a> {
     line: usize,
     col: usize,
     no_backslash_escapes: bool,
+    /// `"..."` is a quoted name, not a string.
+    ansi_quotes: bool,
     exec_comment_start: Option<Span>,
     saw_comment: bool,
     /// Where the last unreserved or quoted name ended.
@@ -266,11 +277,21 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             no_backslash_escapes,
+            ansi_quotes: false,
             exec_comment_start: None,
             saw_comment: false,
             name_end: 0,
             part_next: false,
         }
+    }
+
+    pub fn with_ansi_quotes(mut self, ansi_quotes: bool) -> Self {
+        self.ansi_quotes = ansi_quotes;
+        self
+    }
+
+    pub fn ansi_quotes(&self) -> bool {
+        self.ansi_quotes
     }
 
     pub fn source(&self) -> &'a str {
@@ -533,6 +554,10 @@ impl<'a> Lexer<'a> {
                         self.bump();
                         TokenKind::Neq
                     }
+                    Some(b'<') => {
+                        self.bump();
+                        TokenKind::Shl
+                    }
                     _ => TokenKind::Lt,
                 }
             }
@@ -541,9 +566,45 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some(b'=') {
                     self.bump();
                     TokenKind::GtEq
+                } else if self.peek() == Some(b'>') {
+                    self.bump();
+                    TokenKind::Shr
                 } else {
                     TokenKind::Gt
                 }
+            }
+            b'!' => {
+                self.bump();
+                // MySQL reads `!!` as one `!`.
+                if self.peek() == Some(b'!') && self.peek_at(1) != Some(b'=') {
+                    self.bump();
+                }
+                TokenKind::Bang
+            }
+            b'&' | b'|' if self.peek_at(1) == Some(b) => {
+                self.bump();
+                self.bump();
+                if b == b'&' {
+                    TokenKind::AndAnd
+                } else {
+                    TokenKind::PipePipe
+                }
+            }
+            b'&' => {
+                self.bump();
+                TokenKind::Amp
+            }
+            b'|' => {
+                self.bump();
+                TokenKind::Pipe
+            }
+            b'^' => {
+                self.bump();
+                TokenKind::Caret
+            }
+            b'~' => {
+                self.bump();
+                TokenKind::Tilde
             }
             b'+' => {
                 self.bump();
@@ -606,6 +667,13 @@ impl<'a> Lexer<'a> {
                 TokenKind::ColonEq
             }
             b'\'' => self.lex_string(start, line, col)?,
+            b'"' => {
+                let kind = self.lex_string(start, line, col)?;
+                match kind {
+                    TokenKind::StrLit(s) if self.ansi_quotes => TokenKind::QuotedIdent(s),
+                    other => other,
+                }
+            }
             b'`' => self.lex_quoted_ident(start, line, col)?,
             b'0' if matches!(self.peek_at(1), Some(b'x' | b'X'))
                 && self.peek_at(2).is_some_and(|c| c.is_ascii_hexdigit()) =>
@@ -657,15 +725,18 @@ impl<'a> Lexer<'a> {
         line: usize,
         col: usize,
     ) -> Result<TokenKind<'a>, SqlError> {
-        self.bump(); // opening '\''
+        // A name in double quotes takes no escapes.
+        let quote = self.bytes[self.pos];
+        let escapes = !self.no_backslash_escapes && !(quote == b'"' && self.ansi_quotes);
+        self.bump(); // opening quote
         let content_start = self.pos;
         let mut owned: Option<String> = None;
 
         while let Some(b) = self.peek() {
-            if b == b'\'' {
-                if self.peek_at(1) == Some(b'\'') {
+            if b == quote {
+                if self.peek_at(1) == Some(quote) {
                     let buf = owned.get_or_insert_with(|| self.src[content_start..self.pos].into());
-                    buf.push('\'');
+                    buf.push(quote as char);
                     self.bump();
                     self.bump();
                 } else {
@@ -677,7 +748,7 @@ impl<'a> Lexer<'a> {
                     };
                     return Ok(TokenKind::StrLit(value));
                 }
-            } else if b == b'\\' && !self.no_backslash_escapes {
+            } else if b == b'\\' && escapes {
                 let buf = owned.get_or_insert_with(|| self.src[content_start..self.pos].into());
                 self.bump(); // '\\'
                 let Some(next_ch) = self.src[self.pos..].chars().next() else {

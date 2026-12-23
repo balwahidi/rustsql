@@ -768,3 +768,113 @@ fn wide_joins_inside_each_other() {
         assert_eq!(run(s, "SELECT 1"), Ok(vec!["1".to_owned()]));
     });
 }
+
+/// Operators, rows, windows and `VALUES`, whose trees the parser builds itself: every length either
+/// works or is refused as too deep.
+#[test]
+fn operators_rows_and_windows_of_any_length() {
+    on_connection_stack(|s| {
+        type Build = fn(usize) -> String;
+        let kinds: [(&str, Build); 25] = [
+            ("tilde", |n| format!("SELECT {}1", "~".repeat(n))),
+            ("bang", |n| format!("SELECT {}1", "! ".repeat(n))),
+            ("bang paren", |n| {
+                format!("SELECT {}", wrap("!(", "1", ")", n))
+            }),
+            ("caret", |n| format!("SELECT 1{}", " ^ 1".repeat(n))),
+            ("bit or", |n| {
+                format!("SELECT id FROM t WHERE v{} > 0", " | 1".repeat(n))
+            }),
+            ("shift", |n| format!("SELECT 1{}", " << 0".repeat(n))),
+            ("xor", |n| format!("SELECT 1{}", " XOR 1".repeat(n))),
+            ("div", |n| format!("SELECT 1{}", " DIV 1".repeat(n))),
+            ("is true", |n| format!("SELECT 1{}", " IS TRUE".repeat(n))),
+            ("is not true", |n| {
+                format!("SELECT 1{}", " IS NOT TRUE".repeat(n))
+            }),
+            ("equal", |n| format!("SELECT 1{}", " = 1".repeat(n))),
+            ("mixed", |n| {
+                format!("SELECT {}", wrap("(1 IS TRUE) ^ ~(1|", "1", ")", n))
+            }),
+            ("pipes", |n| format!("SELECT 1{}", " || 1".repeat(n))),
+            ("wide <", |n| {
+                let row = list("1", ",", n + 2);
+                format!("SELECT ({row}) < ({row})")
+            }),
+            ("wide column <", |n| {
+                let (l, r) = (list("v", ",", n + 2), list("0", ",", n + 2));
+                format!("SELECT ({l}) < ({r}) FROM t")
+            }),
+            ("wide <>", |n| {
+                let row = list("1", ",", n + 2);
+                format!("SELECT ({row}) <> ({row})")
+            }),
+            ("row in", |n| {
+                format!("SELECT (id, v) IN ({}) FROM t", list("(1,3)", ",", n + 1))
+            }),
+            ("nested row <", |n| {
+                let row = wrap("(", "1", ",1)", n);
+                format!("SELECT {row} < {row}")
+            }),
+            ("nested row <=", |n| {
+                let row = wrap("(1,", "1", ")", n);
+                format!("SELECT {row} <= {row}")
+            }),
+            ("nested row in", |n| {
+                let row = wrap("(1,", "1", ")", n);
+                format!("SELECT {row} IN ({row})")
+            }),
+            ("window chain", |n| {
+                let windows: Vec<String> =
+                    (0..n).map(|i| format!("w{i} AS (w{})", i + 1)).collect();
+                format!(
+                    "SELECT SUM(1) OVER w0 FROM t WINDOW {}, w{n} AS (ORDER BY id)",
+                    windows.join(",")
+                )
+            }),
+            ("values", |n| {
+                format!("VALUES {}", list("ROW(1)", ",", n + 1))
+            }),
+            ("strings", |n| format!("SELECT {}", "'a' ".repeat(n))),
+            ("count distinct", |n| {
+                format!("SELECT COUNT(DISTINCT {}) FROM t", list("id", ",", n + 1))
+            }),
+            ("default", |n| {
+                format!(
+                    "CREATE TABLE IF NOT EXISTS d (a INT DEFAULT ({}))",
+                    wrap("(1+", "1", ")", n)
+                )
+            }),
+        ];
+        for (what, build) in kinds {
+            let mut deepest = 0;
+            for n in [
+                10,
+                LIMIT / 8,
+                LIMIT / 5,
+                LIMIT / 4 - 9,
+                LIMIT / 3 - 9,
+                LIMIT / 2 - 9,
+                LIMIT - 9,
+                LIMIT + 9,
+                20_000,
+            ] {
+                let started = std::time::Instant::now();
+                match run(s, &build(n)) {
+                    Ok(_) => deepest = n,
+                    // Too deep, or more windows than MySQL allows.
+                    Err(1436 | 4086) => {}
+                    Err(other) => panic!("{what} {n}: {other}"),
+                }
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(20), "{what} {n}: {took:?}");
+                if took > Duration::from_millis(500) {
+                    println!("{what} {n}: {took:?}");
+                }
+            }
+            assert!(deepest >= 10, "{what}");
+            println!("{what}: up to {deepest}");
+        }
+        assert_eq!(run(s, "SELECT 1"), Ok(vec!["1".to_owned()]));
+    });
+}
