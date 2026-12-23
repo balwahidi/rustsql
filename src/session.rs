@@ -5582,6 +5582,19 @@ impl Session {
             return Err(err);
         }
 
+        if self.config.strict_mode
+            && matches!(
+                stmt,
+                Statement::Insert(_)
+                    | Statement::Update(_)
+                    | Statement::Delete(_)
+                    | Statement::MultiUpdate(_)
+                    | Statement::MultiDelete(_)
+            )
+        {
+            self.config.functions.set_strict_writes(true);
+        }
+
         let result = match stmt {
             Statement::Select(s) if !s.into.is_empty() => self.exec_select_into(s, params),
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),

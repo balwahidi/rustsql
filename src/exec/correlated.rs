@@ -480,7 +480,7 @@ impl CorrelatedQuery {
         for &k in &probe.key_order {
             let col = &bt.schema.columns[self.keys[k].local_col];
             let span = Span::new(0, 0, 0, 0);
-            match classify_bound_const(col.col_type, &value_to_eval(&key_values[k]), span)? {
+            match classify_bound_const(col.col_type, &value_to_eval(&key_values[k]), ctx, span)? {
                 // `is_join_probe_compatible`: a value that can match has an exact key.
                 BoundConst::Null
                 | BoundConst::BelowMin

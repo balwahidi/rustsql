@@ -148,10 +148,15 @@ fn extremum(
         };
         let better = match &best {
             None => true,
-            Some(b) => {
-                compare_eval_values_collated(&v, b, keep_if, collation.collation, call.span)?
-                    .is_true()
-            }
+            Some(b) => compare_eval_values_collated(
+                &v,
+                b,
+                keep_if,
+                collation.collation,
+                call.ctx,
+                call.span,
+            )?
+            .is_true(),
         };
         if better {
             best = Some(v);
@@ -176,10 +181,15 @@ fn interval(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, S
         let v = call.value(i)?;
         let greater = match &v {
             EvalValue::Null => false,
-            v if exact(v) && exact(&n) => {
-                compare_eval_values_collated(v, &n, BinaryOp::Gt, Collation::Binary, call.span)?
-                    .is_true()
-            }
+            v if exact(v) && exact(&n) => compare_eval_values_collated(
+                v,
+                &n,
+                BinaryOp::Gt,
+                Collation::Binary,
+                call.ctx,
+                call.span,
+            )?
+            .is_true(),
             v => call.real(i, v) > call.real(0, &n),
         };
         if greater {

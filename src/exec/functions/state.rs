@@ -63,6 +63,8 @@ struct Data {
     previous_insert_id: u64,
     last_insert_id: Option<u64>,
     warnings: Vec<(u16, String)>,
+    /// The statement writes rows in strict mode: a value read only in part is an error.
+    strict_writes: bool,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
     /// The host the client connected from, for `USER()`.
@@ -172,6 +174,7 @@ impl SessionFunctions {
             data.previous_insert_id = last_insert_id;
             data.last_insert_id = None;
             data.warnings.clear();
+            data.strict_writes = false;
             data.seeded.clear();
             data.keep_found_rows = false;
         }
@@ -229,6 +232,14 @@ impl SessionFunctions {
     /// not count.
     pub(crate) fn keep_found_rows(&self) {
         self.data().keep_found_rows = true;
+    }
+
+    pub(crate) fn set_strict_writes(&self, strict: bool) {
+        self.data().strict_writes = strict;
+    }
+
+    pub(crate) fn strict_writes(&self) -> bool {
+        self.data().strict_writes
     }
 
     pub(crate) fn warn(&self, code: u16, message: String) {

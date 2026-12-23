@@ -936,7 +936,13 @@ impl<'e> Node<'e> {
                 left,
                 right,
                 span,
-            } => eval_arithmetic(*op, left.eval(row, env)?, right.eval(row, env)?, *span),
+            } => eval_arithmetic(
+                *op,
+                left.eval(row, env)?,
+                right.eval(row, env)?,
+                env.ctx,
+                *span,
+            ),
             Self::Case {
                 whens,
                 otherwise,
@@ -1042,6 +1048,7 @@ impl Pred<'_> {
                 &right.eval(row, env)?,
                 *op,
                 *collation,
+                env.ctx,
                 *span,
             )?,
             Self::IntCompare {
@@ -1068,10 +1075,12 @@ impl Pred<'_> {
                 collation,
                 span,
             } => {
-                let value = value.eval(row, env)?;
-                let (low, high) = (low.eval(row, env)?, high.eval(row, env)?);
-                let cmp =
-                    |bound, op| compare_eval_values_collated(&value, bound, op, *collation, *span);
+                let mut value = value.eval(row, env)?;
+                let (mut low, mut high) = (low.eval(row, env)?, high.eval(row, env)?);
+                convert::between_operands(&mut value, &mut low, &mut high, env.ctx, *span)?;
+                let cmp = |bound, op| {
+                    compare_eval_values_collated(&value, bound, op, *collation, env.ctx, *span)
+                };
                 cmp(&low, BinaryOp::GtEq)?.and(cmp(&high, BinaryOp::LtEq)?)
             }
             Self::In {
@@ -1088,6 +1097,7 @@ impl Pred<'_> {
                         item,
                         BinaryOp::Eq,
                         *collation,
+                        env.ctx,
                         *span,
                     )?);
                     if found == TriBool::True {
@@ -1106,7 +1116,7 @@ impl Pred<'_> {
                 EvalValue::Text(s) => TriBool::from_bool(pattern.matches(&s) != *negated),
                 _ => interpret_condition(expr, row, env)?,
             },
-            Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, *span)?,
+            Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, env.ctx, *span)?,
             Self::Member(membership) => membership.eval(row, env)?,
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
@@ -1525,7 +1535,9 @@ impl<'c> Compiler<'c> {
 
     fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
         if let Some(value) = self.constant(expr) {
-            return eval_truth(&value, expr.span).ok().map(Pred::Const);
+            return eval_truth(&value, self.env.ctx, expr.span)
+                .ok()
+                .map(Pred::Const);
         }
         let negate = |pred: Pred<'e>, negated: bool| {
             if negated {
@@ -1569,6 +1581,16 @@ impl<'c> Compiler<'c> {
             } => {
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
+                if self.is_column_pair_to_interpret(&l, &r)
+                    || self.is_invalid_date(&l, &r)
+                    || self.is_invalid_date(&r, &l)
+                    || self.is_binary_next_to_number(&l, &r)
+                    || self.is_binary_next_to_number(&r, &l)
+                {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then_some(Pred::Interpreted(expr));
+                }
                 self.convert_constant(&mut l, &r);
                 self.convert_constant(&mut r, &l);
                 Some(
@@ -1586,6 +1608,14 @@ impl<'c> Compiler<'c> {
                 let collation = self.collation(&[value, low, high], expr.span)?;
                 let value = self.node(value)?;
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
+                if [&low, &high].iter().any(|bound| {
+                    self.is_binary_next_to_number(&value, bound)
+                        || self.is_binary_next_to_number(bound, &value)
+                }) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then_some(Pred::Interpreted(expr));
+                }
                 self.convert_constant(&mut low, &value);
                 self.convert_constant(&mut high, &value);
                 let pred = match (
@@ -1623,6 +1653,16 @@ impl<'c> Compiler<'c> {
                             .then_some(Pred::Interpreted(expr));
                     };
                     let mut constant = Node::Const(constant);
+                    let year_list =
+                        list.len() > 1 && self.column_type(&node) == Some(ColumnType::Year);
+                    if year_list
+                        || self.is_binary_next_to_number(&node, &constant)
+                        || list.len() == 1 && self.is_invalid_date(&constant, &node)
+                    {
+                        return self
+                            .needs_only_the_row(expr)
+                            .then_some(Pred::Interpreted(expr));
+                    }
                     self.convert_constant(&mut constant, &node);
                     let Node::Const(constant) = constant else {
                         return None;
@@ -1720,30 +1760,68 @@ impl<'c> Compiler<'c> {
         derived.map(|d| d.collation)
     }
 
-    /// Converts a text constant once if every comparison with the column on the `other` side would
-    /// convert it. What cannot be converted is left as it is, for the comparison to report.
+    /// Converts a constant once if every comparison with the column on the `other` side would
+    /// convert it. What cannot be converted as a whole is left as it is, for the comparison to
+    /// report.
     fn convert_constant(&self, constant: &mut Node<'_>, other: &Node<'_>) {
         let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
             return;
         };
-        let EvalValue::Text(text) = value else {
-            return;
-        };
-        let converted = match col_type {
-            ColumnType::Date => match parse_date_str(text) {
-                Ok(date) => Some(EvalValue::Date(date)),
-                Err(_) => parse_datetime_str(text).ok().map(EvalValue::DateTime),
-            },
-            ColumnType::DateTime | ColumnType::Timestamp => {
-                parse_datetime_str(text).ok().map(EvalValue::DateTime)
-            }
-            ColumnType::Time => parse_time_str(text).ok().map(EvalValue::Time),
-            t if t.is_integer() => text.trim().parse().ok().map(EvalValue::Int),
-            _ => None,
-        };
-        if let Some(converted) = converted {
+        // A `YEAR` reads any constant as a year, which the comparison itself does not.
+        let whole = col_type != ColumnType::Year;
+        if let convert::ForColumn::As(converted) = convert::for_column(col_type, value, whole) {
             *value = converted;
         }
+    }
+
+    /// Whether two columns compare otherwise than a column and a constant would: a `TIME` with a
+    /// string, or a date with a number.
+    fn is_column_pair_to_interpret(&self, left: &Node<'_>, right: &Node<'_>) -> bool {
+        let temporal = |col: ColumnType| {
+            matches!(
+                col,
+                ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        };
+        matches!(
+            (self.column_type(left), self.column_type(right)),
+            (Some(a), Some(b)) if temporal(a) != temporal(b)
+        )
+    }
+
+    /// Whether a binary column is compared with a number, which the interpreter does.
+    fn is_binary_next_to_number(&self, column: &Node<'_>, other: &Node<'_>) -> bool {
+        let binary = |node: &Node<'_>| {
+            matches!(
+                self.column_type(node),
+                Some(ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob)
+            )
+        };
+        let number = |node: &Node<'_>| match node {
+            Node::Const(EvalValue::Bytes(_)) => false,
+            Node::Const(value) => convert::double(value).is_some(),
+            node => self.column_type(node).is_some_and(|col| {
+                col.is_integer()
+                    || matches!(
+                        col,
+                        ColumnType::Float
+                            | ColumnType::Double
+                            | ColumnType::Decimal { .. }
+                            | ColumnType::Year
+                            | ColumnType::Bit(_)
+                    )
+            }),
+        };
+        binary(column) && number(other)
+    }
+
+    /// Whether `constant` next to the column `other` is an error that the interpreter reports.
+    fn is_invalid_date(&self, constant: &Node<'_>, other: &Node<'_>) -> bool {
+        matches!(
+            self.column_type(other),
+            Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+        ) && matches!(constant, Node::Const(EvalValue::Text(text))
+            if convert::parse_moment(text).is_none())
     }
 
     /// `column op constant` for integers.
@@ -2246,10 +2324,10 @@ impl<'p, 'e> Groups<'p, 'e> {
             match acc {
                 Accumulator::Count(n) => *n += 1,
                 Accumulator::Sum(sum) => {
-                    sum.add_eval(&value, "SUM", aggregate.expr.span)?;
+                    sum.add_eval(&value, "SUM", env.ctx, aggregate.expr.span)?;
                 }
                 Accumulator::Avg(sum, n) => {
-                    if sum.add_eval(&value, "AVG", aggregate.expr.span)? {
+                    if sum.add_eval(&value, "AVG", env.ctx, aggregate.expr.span)? {
                         *n += 1;
                     }
                 }

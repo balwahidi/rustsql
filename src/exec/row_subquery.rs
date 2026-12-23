@@ -116,6 +116,7 @@ pub(super) fn eval_row_in_subquery(
                 &right,
                 BinaryOp::Eq,
                 collations[i],
+                ctx,
                 expr_span,
             )?);
             if matched == TriBool::False {
