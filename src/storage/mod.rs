@@ -3132,6 +3132,25 @@ impl PersistentStore {
         Ok(stats.entry_count)
     }
 
+    /// About how many rows a table has. This reads a few pages only.
+    pub fn estimated_row_count_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+    ) -> Result<u64, StorageError> {
+        let Some(entry) = self.get_entry_in_tx(overlay, table_name) else {
+            return Ok(0);
+        };
+        let root = entry.root_page_id;
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::estimate_entry_count(&mut reader, root)
+            }
+            None => BTree::estimate_entry_count(&mut self.pager, root),
+        }
+    }
+
     /// Creates a new table exclusively inside `overlay`, auto-selecting Gate B E05 `Clustered`
     /// vs `RowId` (+ hidden `pk_index_root_page`) and allocating all inline/table secondary indexes.
     pub fn create_table_in_tx(

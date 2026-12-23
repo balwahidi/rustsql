@@ -241,6 +241,32 @@ impl Membership<'_> {
         })
     }
 
+    /// The column that has to hold one of a few integers, and those integers in ascending order.
+    pub(super) fn column_values(&self) -> Option<(usize, Vec<i64>)> {
+        let part = self.value.as_ref().or_else(|| self.keys.first())?;
+        let Node::Column(column) = part.node else {
+            return None;
+        };
+        let values = match &self.found {
+            KeySet::Dense { first, words } => words
+                .iter()
+                .zip(0i64..)
+                .filter(|&(&word, _)| word != 0)
+                .flat_map(|(&word, i)| {
+                    let bits = (0..64).filter(move |bit| word >> bit & 1 == 1);
+                    bits.map(move |bit| first.wrapping_add(i * 64 + bit))
+                })
+                .collect(),
+            KeySet::Ints(values) => {
+                let mut values: Vec<i64> = values.iter().copied().collect();
+                values.sort_unstable();
+                values
+            }
+            KeySet::Encoded(_) => return None,
+        };
+        Some((column, values))
+    }
+
     /// The answer for a value that is not in the set of a subquery with a single value.
     fn not_found(&self, value_is_null: bool) -> TriBool {
         match (&self.value, &self.groups) {
@@ -328,7 +354,6 @@ impl<'e> Candidate<'e> {
         &self,
         outer_rows: u64,
         store: &mut QueryStore<'_>,
-        ctx: EvalCtx<'_>,
     ) -> Result<bool, SqlError> {
         let Some(correlated) = &self.correlated else {
             return Ok(outer_rows > 0);
@@ -336,18 +361,8 @@ impl<'e> Candidate<'e> {
         let Some(bt) = correlated.indexed_table() else {
             return Ok(outer_rows >= MIN_ROWS_WITHOUT_INDEX);
         };
-        let max_rows = outer_rows * correlated::HASH_ROWS_PER_PROBE;
-        let mut rows = 0;
-        Scan {
-            bt,
-            method: &AccessMethod::FullScan,
-            needed: Some(0),
-        }
-        .run(store, ctx, 0, &mut |_| {
-            rows += 1;
-            Ok(rows <= max_rows)
-        })?;
-        Ok(rows <= max_rows)
+        let rows = store.estimated_row_count(&bt.table_name)?;
+        Ok(rows <= outer_rows.saturating_mul(correlated::HASH_ROWS_PER_PROBE))
     }
 
     /// Runs the subquery. Returns `None` if the interpreter has to evaluate the condition.

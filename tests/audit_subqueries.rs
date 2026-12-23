@@ -265,3 +265,130 @@ fn correlated_subqueries_do_not_scan_the_table_per_outer_row() {
         );
     }
 }
+
+/// A subquery that finds few keys makes the server read those rows only.
+#[test]
+fn few_found_keys_give_the_same_rows_as_reading_the_table() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    let mut a = session(&sc, false);
+    exec(&mut a, "CREATE DATABASE IF NOT EXISTS app");
+    let types = [
+        ("small_n", "TINYINT", -128i64),
+        ("small_u", "TINYINT UNSIGNED", 0),
+        ("n", "INT", -900),
+        ("u", "BIGINT UNSIGNED", 0),
+        ("big", "BIGINT", -900),
+    ];
+    for (table, key, first) in types {
+        exec(
+            &mut a,
+            &format!("CREATE TABLE {table} (id {key} PRIMARY KEY, g INT, s VARCHAR(10), KEY (g))"),
+        );
+        let values: Vec<String> = (first..first + 250)
+            .chain(
+                first + 250..if key.contains("TINY") {
+                    0
+                } else {
+                    first + 2_000
+                },
+            )
+            .map(|n| format!("({n}, {}, 's{n}')", n.rem_euclid(5)))
+            .collect();
+        exec(
+            &mut a,
+            &format!("INSERT INTO {table} VALUES {}", values.join(",")),
+        );
+    }
+    exec(
+        &mut a,
+        "CREATE TABLE keys_found (id INT PRIMARY KEY, k BIGINT, kind INT)",
+    );
+    exec(
+        &mut a,
+        "INSERT INTO keys_found VALUES (1, 5, 1), (2, 6, 1), (3, 7, 1), (4, 100, 1), (5, 100, 1), \
+         (6, NULL, 1), (7, -3, 1), (8, 99999999999, 1), (9, -9223372036854775808, 1), \
+         (10, 9223372036854775807, 1), (11, 300, 1), (12, 124, 1), (13, 124, 2), (14, NULL, 3), \
+         (15, 1090, 1), (16, 1099, 1)",
+    );
+    let check = |fast: &mut Session, slow: &mut Session, label: &str| {
+        for (table, ..) in types {
+            for kind in 1..=4 {
+                for items in [
+                    "id, s",
+                    "*",
+                    "COUNT(*)",
+                    "SUM(g), MIN(id), MAX(s)",
+                    "g, COUNT(*)",
+                ] {
+                    for condition in [
+                        "EXISTS (SELECT 1 FROM keys_found f WHERE f.k = t.id AND f.kind = K)",
+                        "id IN (SELECT k FROM keys_found WHERE kind = K)",
+                        "NOT EXISTS (SELECT 1 FROM keys_found f WHERE f.k = t.id AND f.kind = K)",
+                        "id NOT IN (SELECT k FROM keys_found WHERE kind = K)",
+                        "g > 1 AND id IN (SELECT k FROM keys_found WHERE kind = K) AND s <> 's6'",
+                        "id < 101 AND id IN (SELECT k FROM keys_found WHERE kind = K)",
+                    ] {
+                        let condition = condition.replace('K', &kind.to_string());
+                        let tail = if items.starts_with("g,") {
+                            " GROUP BY g ORDER BY g"
+                        } else if items.contains('(') {
+                            ""
+                        } else {
+                            " ORDER BY id DESC"
+                        };
+                        let sql = format!("SELECT {items} FROM {table} t WHERE {condition}{tail}");
+                        assert_eq!(outcome(fast, &sql), outcome(slow, &sql), "{label}: {sql}");
+                    }
+                }
+            }
+        }
+    };
+    let mut reference = session(&sc, true);
+    check(&mut a, &mut reference, "committed");
+
+    // Another session changes rows after two snapshots were taken.
+    exec(&mut a, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
+    exec(&mut reference, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
+    let mut b = session(&sc, false);
+    for (table, ..) in types {
+        exec(&mut b, &format!("DELETE FROM {table} WHERE id IN (6, 124)"));
+        exec(
+            &mut b,
+            &format!("UPDATE {table} SET s = 'new', g = 9 WHERE id IN (5, 100)"),
+        );
+    }
+    check(&mut a, &mut reference, "snapshot");
+    exec(&mut a, "COMMIT");
+    exec(&mut reference, "COMMIT");
+    check(&mut a, &mut reference, "after the changes");
+
+    // The changes of an open transaction.
+    exec(&mut a, "BEGIN");
+    for (table, ..) in types {
+        exec(
+            &mut a,
+            &format!("INSERT INTO {table} VALUES (124, 2, 'mine')"),
+        );
+        exec(&mut a, &format!("DELETE FROM {table} WHERE id = 7"));
+    }
+    let wanted =
+        "SELECT id, s FROM n t WHERE id IN (SELECT k FROM keys_found WHERE kind = 1) ORDER BY id";
+    let ids: Vec<String> = rows(&mut a, wanted)
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[1]))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "-3 s-3",
+            "5 new",
+            "100 new",
+            "124 mine",
+            "300 s300",
+            "1090 s1090",
+            "1099 s1099"
+        ]
+    );
+    exec(&mut a, "ROLLBACK");
+}

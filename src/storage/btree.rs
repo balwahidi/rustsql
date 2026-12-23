@@ -1077,6 +1077,45 @@ impl BTree {
         })
     }
 
+    /// About how many entries the tree has, from one page of each level.
+    pub fn estimate_entry_count<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+    ) -> Result<u64, StorageError> {
+        let mut cur = root_page_id;
+        let mut estimate = 1u64;
+        for _ in 0..MAX_TREE_DEPTH {
+            let page = pager.read_page(cur)?;
+            let header = PageHeader::decode(page, cur)?;
+            let (cc, fe) = unpack_aux0(header.aux0);
+            let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
+            match header.page_type {
+                PageType::BTreeLeaf => return Ok(estimate.saturating_mul(count as u64)),
+                PageType::BTreeInternal => {
+                    // The child left of the first key has no cell of its own.
+                    estimate = estimate.saturating_mul(count as u64 + 1);
+                    if count == 0 {
+                        cur = header.aux1;
+                        continue;
+                    }
+                    // A page at an edge may be less full than the others.
+                    let (off, len) = read_slot(page, cur, count, free_end, count / 2)?;
+                    cur = parse_internal_cell(&page[off..off + len], cur)?.right_child;
+                }
+                other => {
+                    return Err(StorageError::CorruptPage {
+                        page_id: cur,
+                        reason: format!("unexpected page type {other:?} during B+ tree traversal"),
+                    });
+                }
+            }
+        }
+        Err(StorageError::CorruptPage {
+            page_id: root_page_id,
+            reason: format!("B+ tree depth exceeded maximum {MAX_TREE_DEPTH} (possible cycle)"),
+        })
+    }
+
     /// Looks up `key` in the B+ tree, using `leaf_hint` to skip root/internal descent whenever
     /// `key` falls within the hinted leaf's `[first_key..=last_key]` range, and invokes `f` on the
     /// borrowed inline value bytes (materializing only when spilled to overflow pages).
@@ -3237,6 +3276,11 @@ mod tests {
 
         let (stats, _) = BTree::verify_integrity(&mut pager, root).unwrap();
         assert_eq!(stats.entry_count, 2000);
+        let estimate = BTree::estimate_entry_count(&mut pager, root).unwrap();
+        assert!(
+            (1000..=4000).contains(&estimate),
+            "about 2000, not {estimate}"
+        );
         assert!(stats.height >= 1, "expected multi-level tree");
         assert!(
             stats.leaf_fill_factor() >= 0.80,

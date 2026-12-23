@@ -887,6 +887,16 @@ impl<'a> QueryStore<'a> {
         }
     }
 
+    /// About how many rows a table has.
+    fn estimated_row_count(&mut self, name: &str) -> Result<u64, SqlError> {
+        match self {
+            Self::Persistent { store, overlay, .. } => store
+                .estimated_row_count_in_tx(*overlay, name)
+                .map_err(SqlError::from),
+            Self::InMemory { .. } => self.table_row_count(name),
+        }
+    }
+
     pub fn pk_get(&mut self, name: &str, raw_pk: &[u8]) -> Result<Option<Vec<Value>>, SqlError> {
         self.pk_get_projected(name, raw_pk, None)
     }
@@ -30516,6 +30526,32 @@ fn combine_minmax_idx(
     }
 }
 
+/// The column that an expression in a window definition is, unless it is an alias.
+fn window_column(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+) -> Option<usize> {
+    let ExprKind::Column {
+        schema,
+        table,
+        column,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if schema.is_none()
+        && table.is_none()
+        && aliases.is_some_and(|aliases| aliases.find(column.name.as_ref()).is_some())
+    {
+        return None;
+    }
+    match scope?.resolve_column_or_coalesced(schema.as_deref(), table.as_ref(), column, "") {
+        Ok(ResolvedCol::Physical { global_idx, .. }) => Some(global_idx),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_windows<'a>(
     expanded: &[ExpandedSelectItem<'a>],
@@ -30589,17 +30625,26 @@ fn evaluate_windows<'a>(
         };
 
         // 1. Partition row/group indices 0..N by `PARTITION BY` in ascending partition-key order
-        //    (matching MySQL 8.4 window sorting, with NULLs comparing equal via `GroupKey`).
+        //    (matching MySQL 8.4 window sorting).
         let partitions: Vec<Vec<usize>> = if over.partition_by.is_empty() {
             vec![(0..n).collect()]
         } else {
-            let mut part_map: BTreeMap<Vec<GroupKey>, Vec<usize>> = BTreeMap::new();
+            let columns: Vec<Option<usize>> = over
+                .partition_by
+                .iter()
+                .map(|e| window_column(e, scope, win_aliases))
+                .collect();
+            let mut pkeys: Vec<Vec<Value>> = Vec::with_capacity(n);
             for (row_idx, &src_base) in sources.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
                 let mut pkey = Vec::with_capacity(over.partition_by.len());
-                for pexpr in &over.partition_by {
+                for (pexpr, column) in over.partition_by.iter().zip(&columns) {
+                    if let (BaseEvalSource::Row(row), &Some(column)) = (src_base, column) {
+                        pkey.push(row[column].clone());
+                        continue;
+                    }
                     let mut sq = SubqueryExecCtx {
                         store,
                         outer: outer_ctx,
@@ -30608,7 +30653,7 @@ fn evaluate_windows<'a>(
                         cache: subq_cache,
                         uncorrelated,
                     };
-                    let pv = eval_projected_with_subq(
+                    pkey.push(eval_projected_with_subq(
                         pexpr,
                         scope,
                         src_base.into_eval_source(),
@@ -30617,16 +30662,38 @@ fn evaluate_windows<'a>(
                         params,
                         eval_ctx_name,
                         Some(&mut sq),
-                    )?;
-                    let pcoll = infer_expr_collation(pexpr, scope, win_aliases, ctx)?.collation;
-                    pkey.push(GroupKey::with_collation(pv, pcoll));
+                    )?);
                 }
-                part_map.entry(pkey).or_default().push(row_idx);
+                pkeys.push(pkey);
             }
-            part_map.into_values().collect()
+            let mut terms = Vec::with_capacity(over.partition_by.len());
+            for pexpr in &over.partition_by {
+                let collation = infer_expr_collation(pexpr, scope, win_aliases, ctx)?.collation;
+                terms.push((SortDirection::Asc, collation));
+            }
+            let sorted = sort::sort_rows(n, &terms, None, ctx, |row, term| &pkeys[row][term])?;
+            let order: Vec<usize> = match sorted {
+                Some(sorted) => sorted.order.into_iter().map(|row| row as usize).collect(),
+                None => {
+                    let mut order: Vec<usize> = (0..n).collect();
+                    order.sort_by(|&a, &b| compare_order_keys(&pkeys[a], &pkeys[b], &terms));
+                    order
+                }
+            };
+            order
+                .chunk_by(|&a, &b| {
+                    compare_order_keys(&pkeys[a], &pkeys[b], &terms) == Ordering::Equal
+                })
+                .map(<[usize]>::to_vec)
+                .collect()
         };
 
         let dir_colls = order_specs(&over.order_by, scope, win_aliases, ctx)?;
+        let order_columns: Vec<Option<usize>> = over
+            .order_by
+            .iter()
+            .map(|ob| window_column(&ob.expr, scope, win_aliases))
+            .collect();
         let has_win_order = !over.partition_by.is_empty() || !over.order_by.is_empty();
         let mut win_perm: Vec<usize> = if has_win_order {
             Vec::with_capacity(n)
@@ -30649,7 +30716,13 @@ fn evaluate_windows<'a>(
                         ctx.check_cancelled()?;
                     }
                     let mut keys = Vec::with_capacity(over.order_by.len());
-                    for ob in &over.order_by {
+                    for (ob, column) in over.order_by.iter().zip(&order_columns) {
+                        if let (BaseEvalSource::Row(row), &Some(column)) =
+                            (sources[row_idx], column)
+                        {
+                            keys.push(row[column].clone());
+                            continue;
+                        }
                         let mut sq = SubqueryExecCtx {
                             store,
                             outer: outer_ctx,

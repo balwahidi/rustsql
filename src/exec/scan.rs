@@ -488,6 +488,62 @@ impl Scan<'_> {
         Ok(scanned.then_some(FilteredRows { rows, read, passed }))
     }
 
+    /// The keys that a set lookup of the filter leaves over, if reading those is less work than
+    /// reading the whole table.
+    fn only_found_keys(
+        &self,
+        store: &mut QueryStore<'_>,
+        filter: &RowFilter<'_>,
+    ) -> Result<Option<AccessMethod>, SqlError> {
+        /// Rows that can be read one after the other in the time that finding one takes.
+        const ROWS_PER_LOOKUP: u64 = 8;
+        let schema = &self.bt.schema;
+        let &[key_column] = schema.pk_cols() else {
+            return Ok(None);
+        };
+        if !self.bt.is_user_table() || !self.in_key_order(store) {
+            return Ok(None);
+        }
+        let values = filter.0.iter().find_map(|pred| match pred {
+            Pred::Member(set) => set.column_values().filter(|&(c, _)| c == key_column),
+            _ => None,
+        });
+        let Some((_, values)) = values else {
+            return Ok(None);
+        };
+        let max_ranges = store.estimated_row_count(&self.bt.table_name)? / ROWS_PER_LOOKUP;
+        let column = &schema.columns[key_column];
+        let mut ranges: Vec<KeyRange> = Vec::new();
+        let mut last = None;
+        for n in values {
+            // A value that the column cannot hold is in no row.
+            let Some(value) = int_of_type(n, column.col_type) else {
+                continue;
+            };
+            let key = encode_raw_pk_val(column, &value)?;
+            match ranges.last_mut() {
+                Some(range) if last.is_some_and(|last: i64| last.checked_add(1) == Some(n)) => {
+                    range.end = Some(key);
+                }
+                _ => ranges.push(KeyRange {
+                    start: Some(key.clone()),
+                    start_inc: true,
+                    end: Some(key),
+                    end_inc: true,
+                }),
+            }
+            last = Some(n);
+            if ranges.len() as u64 > max_ranges {
+                return Ok(None);
+            }
+        }
+        Ok(Some(AccessMethod::PrimaryRange {
+            ranges,
+            matched_cols: 1,
+            covering: false,
+        }))
+    }
+
     /// Whether rows are stored by their key. Otherwise the table has row ids of its own, and its
     /// primary key is an index on them.
     fn in_key_order(&self, store: &QueryStore<'_>) -> bool {
@@ -501,6 +557,22 @@ impl Scan<'_> {
                     tables.get(name).is_none_or(|t| t.pk_map.is_none())
                 }
             }
+    }
+}
+
+/// `n` as an integer column stores it, if it can.
+fn int_of_type(n: i64, col_type: ColumnType) -> Option<Value> {
+    match col_type {
+        ColumnType::TinyInt => n.try_into().ok().map(Value::TinyInt),
+        ColumnType::SmallInt => n.try_into().ok().map(Value::SmallInt),
+        ColumnType::MediumInt | ColumnType::Int => n.try_into().ok().map(Value::Int),
+        ColumnType::BigInt => Some(Value::BigInt(n)),
+        ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => n.try_into().ok().map(Value::UInt),
+        _ => None,
     }
 }
 
@@ -2089,6 +2161,12 @@ pub(super) fn scan_base_table<'e>(
             None => unchecked.push(term),
         }
     }
+    let reads_all = matches!(
+        scan.method,
+        AccessMethod::FullScan
+            | AccessMethod::CoveringPkScan
+            | AccessMethod::CoveringIndexScan { .. }
+    );
     if !candidates.is_empty() {
         let mut trial = FIRST_TRIAL_ROWS;
         loop {
@@ -2106,9 +2184,16 @@ pub(super) fn scan_base_table<'e>(
                     only_first: false,
                 }));
             }
+            let outer_rows = if filter.0.is_empty() && scan.bt.is_user_table() && reads_all {
+                sq.store
+                    .estimated_row_count(&scan.bt.table_name)?
+                    .max(trial as u64)
+            } else {
+                trial as u64
+            };
             let mut enough = true;
             for (_, candidate) in &candidates {
-                enough = enough && candidate.pays_off(trial as u64, sq.store, env.ctx)?;
+                enough = enough && candidate.pays_off(outer_rows, sq.store)?;
             }
             if enough {
                 break;
@@ -2122,6 +2207,23 @@ pub(super) fn scan_base_table<'e>(
             }
         }
     }
+
+    // Rows that come in the order of an index have to keep it, unless they become one row.
+    let order_is_free = matches!(
+        scan.method,
+        AccessMethod::FullScan | AccessMethod::CoveringPkScan
+    ) || matches!(scan.method, AccessMethod::CoveringIndexScan { .. })
+        && grouped_items.is_some()
+        && stmt.group_by.is_empty();
+    let found_keys = if order_is_free {
+        scan.only_found_keys(sq.store, &filter)?
+    } else {
+        None
+    };
+    let scan = &Scan {
+        method: found_keys.as_ref().unwrap_or(scan.method),
+        ..*scan
+    };
 
     if let Some(items) = grouped_items
         && unchecked.is_empty()

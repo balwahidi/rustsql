@@ -288,3 +288,56 @@ fn mixed_kinds_are_still_sorted() {
         [2, 5]
     );
 }
+
+/// Window functions number the rows of each partition in the order of the values.
+#[test]
+fn windows_follow_the_order_of_their_values() {
+    let dir = TempDir::new("windows");
+    let sc = catalog(&dir);
+    let table = table(&sc, 1_500, 5);
+    let mut s = session(&sc, 32_768);
+    let partitions: [(&str, Compare); 5] = [
+        ("s", ITEMS[2].1),
+        ("n", ITEMS[0].1),
+        ("d, s", |a, b| {
+            ITEMS[4].1(a, b).then_with(|| ITEMS[2].1(a, b))
+        }),
+        // Not a column.
+        ("n + 0", ITEMS[0].1),
+        ("LOWER(s)", ITEMS[2].1),
+    ];
+    for (partition, by_partition) in partitions {
+        for (order, by_order) in ITEMS {
+            let mut sorted: Vec<&Row> = table.iter().collect();
+            sorted.sort_by(|a, b| by_partition(a, b).then_with(|| by_order(a, b)));
+            let mut expected = vec![(0, 0, 0); table.len()];
+            let (mut number, mut rank, mut dense) = (0, 0, 0);
+            for (i, row) in sorted.iter().enumerate() {
+                let before = i.checked_sub(1).map(|i| sorted[i]);
+                if before.is_none_or(|b| by_partition(b, row).is_ne()) {
+                    (number, rank, dense) = (1, 1, 1);
+                } else {
+                    number += 1;
+                    if before.is_some_and(|b| by_order(b, row).is_ne()) {
+                        rank = number;
+                        dense += 1;
+                    }
+                }
+                expected[row.id as usize] = (number, rank, dense);
+            }
+            let over = format!("OVER (PARTITION BY {partition} ORDER BY {order})");
+            let sql = format!(
+                "SELECT id, ROW_NUMBER() {over}, RANK() {over}, DENSE_RANK() {over} FROM t \
+                 ORDER BY id"
+            );
+            let found: Vec<(i64, i64, i64)> = rows(&mut s, &sql)
+                .iter()
+                .map(|row| {
+                    let n = |i: usize| row[i].to_string().parse().unwrap();
+                    (n(1), n(2), n(3))
+                })
+                .collect();
+            assert_eq!(found, expected, "{sql}");
+        }
+    }
+}
