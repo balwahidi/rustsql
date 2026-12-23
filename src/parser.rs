@@ -440,6 +440,10 @@ impl<'a> Parser<'a> {
                 self.expect_kw("REPLICA")?;
                 Ok(Statement::StopReplica)
             }
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("SHUTDOWN") => {
+                self.advance()?;
+                Ok(Statement::Shutdown)
+            }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("PROMOTE") => {
                 self.advance()?;
                 self.expect_kw("REPLICA")?;
@@ -4523,6 +4527,8 @@ impl<'a> Parser<'a> {
                 PrivilegeKind::Usage
             } else if self.consume_kw("SUPER")? {
                 PrivilegeKind::Super
+            } else if self.consume_kw("SHUTDOWN")? {
+                PrivilegeKind::Shutdown
             } else if self.consume_kw("GRANT")? {
                 self.expect_kw("OPTION")?;
                 PrivilegeKind::GrantOption

@@ -683,6 +683,16 @@ pub struct WarningEntry {
 /// Default maximum recursion depth for `WITH RECURSIVE` CTEs (MySQL 8.4 default = 1000).
 pub const DEFAULT_CTE_MAX_RECURSION_DEPTH: usize = 1000;
 
+fn shutdown_privilege_required() -> SqlError {
+    SqlError::new(
+        ErrorCategory::InvalidSetting,
+        1227,
+        "42000",
+        "Access denied; you need (at least one of) the SHUTDOWN privilege(s) for this operation",
+        None,
+    )
+}
+
 /// Session configuration controlling SQL mode, row-count mode, planner oracle, and parser bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
@@ -3917,6 +3927,10 @@ impl Session {
                 {
                     return Err(SqlError::super_privilege_required(None));
                 }
+                if privileges.contains(&PrivilegeKind::Shutdown) && !store.has_shutdown(user, host)
+                {
+                    return Err(shutdown_privilege_required());
+                }
                 if target.database.is_none() && target.table.is_some() && db.is_none() {
                     return Err(SqlError::no_database_selected(Some(target.span)));
                 }
@@ -4022,6 +4036,12 @@ impl Session {
             Statement::ResetPersist { .. } => {
                 if !store.has_super_or_admin(user, host) {
                     return Err(SqlError::super_privilege_required(None));
+                }
+                Ok(())
+            }
+            Statement::Shutdown => {
+                if !store.has_shutdown(user, host) {
+                    return Err(shutdown_privilege_required());
                 }
                 Ok(())
             }
@@ -4683,9 +4703,10 @@ impl Session {
             Statement::BackupDatabase { .. } => Ok(backup_database_columns()),
             Statement::ShowReplicaStatus => Ok(show_replica_status_columns()),
             Statement::ShowReplicas => Ok(show_replicas_columns()),
-            Statement::StartReplica | Statement::StopReplica | Statement::PromoteReplica => {
-                Ok(Vec::new())
-            }
+            Statement::StartReplica
+            | Statement::StopReplica
+            | Statement::PromoteReplica
+            | Statement::Shutdown => Ok(Vec::new()),
             Statement::LoadData(_) | Statement::ResetPersist { .. } => {
                 Err(SqlError::unsupported_prepared_stmt())
             }
@@ -5582,6 +5603,7 @@ impl Session {
             Statement::StartReplica => self.exec_start_replica(),
             Statement::StopReplica => self.exec_stop_replica(),
             Statement::PromoteReplica => self.exec_promote_replica(),
+            Statement::Shutdown => self.exec_shutdown(),
         };
 
         if let Err(err) = &result {
@@ -6476,6 +6498,26 @@ impl Session {
             if_exists,
             Some(user.span),
         )?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    /// `SHUTDOWN`: the server answers, then stops.
+    fn exec_shutdown(&self) -> Result<QueryOutput, SqlError> {
+        let Some(registry) = &self.cancel_registry else {
+            return Err(SqlError::unsupported(
+                "SHUTDOWN requires a running server",
+                None,
+            ));
+        };
+        registry.request_shutdown(format!(
+            "SHUTDOWN from '{}'@'{}'",
+            self.config.current_user.as_deref().unwrap_or("root"),
+            self.config.current_host
+        ));
         Ok(QueryOutput::Exec {
             matched_rows: 0,
             changed_rows: 0,

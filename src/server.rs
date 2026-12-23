@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::ServerConfig as RustlsServerConfig;
 
@@ -311,6 +311,13 @@ fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
     }
 }
 
+/// Creating this file in the data directory asks the server to stop.
+pub const STOP_FILE_NAME: &str = "rustsql.stop";
+
+/// How long shutdown waits for connections to end before it closes their sockets, and again
+/// before it goes on without them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Loopback-only (`127.0.0.1`) MySQL 8.4 classic protocol server for Stage 2.
 pub struct LoopbackServer {
     local_addr: SocketAddr,
@@ -417,6 +424,10 @@ impl LoopbackServer {
             }
             None => SharedCatalog::new(),
         };
+        // A stop file left from before is not a request. The catalog holds the directory's lock.
+        if let Some(dir) = &config.data_dir {
+            let _ = std::fs::remove_file(dir.join(STOP_FILE_NAME));
+        }
         Self::bind_with_catalog(config, catalog)
     }
 
@@ -845,6 +856,47 @@ impl LoopbackServer {
     /// Signals the listener to stop accepting new connections, joins the accept thread, and
     /// flushes/syncs the catalog cleanly.
     pub fn shutdown(&mut self) {
+        self.stop_listening();
+        let _ = self.catalog.flush();
+    }
+
+    /// Waits for `SHUTDOWN` or the stop file and says which asked.
+    pub fn wait_for_shutdown_request(&self) -> String {
+        let stop_file = self.catalog.data_dir().map(|dir| dir.join(STOP_FILE_NAME));
+        loop {
+            if let Some(requested_by) = self.cancel_registry.shutdown_requested() {
+                return requested_by;
+            }
+            if let Some(file) = stop_file.as_ref().filter(|file| file.exists()) {
+                let _ = std::fs::remove_file(file);
+                return format!("{STOP_FILE_NAME} in the data directory");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Stops accepting, interrupts running statements and closes every connection, which rolls
+    /// back its open transaction, then checkpoints.
+    pub fn shutdown_gracefully(&mut self) -> Result<(), SqlError> {
+        self.stop_listening();
+        let started = Instant::now();
+        // Running statements end first, while idle transactions keep their row locks: one that
+        // waits for such a lock must not be given it by the shutdown, and then commit.
+        while self.cancel_registry.interrupt_running() > 0 && started.elapsed() < SHUTDOWN_GRACE {
+            thread::sleep(Duration::from_millis(10));
+        }
+        while self.active_connections() > 0 && started.elapsed() < 2 * SHUTDOWN_GRACE {
+            // Repeated, for a connection that was still signing in.
+            self.cancel_registry.interrupt_all();
+            if started.elapsed() >= SHUTDOWN_GRACE {
+                self.cancel_registry.close_all();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.catalog.flush()
+    }
+
+    fn stop_listening(&mut self) {
         // Flip the shutdown flag FIRST so any concurrent `/readyz` or `/metrics` scrape
         // observes `shutting_down: true`, then shut down the metrics HTTP server and wake
         // the blocking MySQL `TcpListener::accept()` call cleanly.
@@ -862,7 +914,6 @@ impl LoopbackServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        let _ = self.catalog.flush();
     }
 }
 

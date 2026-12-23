@@ -96,6 +96,8 @@ Connect with the Oracle MySQL 8.4 CLI, Node.js `mysql2`, or PHP `PDO_MYSQL`:
 mysql --protocol=TCP --host=127.0.0.1 --port=3307 --user=app --database=app_db --ssl-mode=DISABLED
 ```
 
+To stop the server cleanly, run `SHUTDOWN` (or `mysqladmin shutdown`), or create the file `rustsql.stop` in the data directory. `Ctrl+C` and `SIGTERM` end it like a crash; see [RECOVERY.md](RECOVERY.md).
+
 ### Administration & Recovery CLI (Stage 8 Tooling)
 
 Run maintenance, integrity checks, offline/snapshot backups, and logical SQL migrations directly from the `rustsql` binary (see [RECOVERY.md](RECOVERY.md) for the complete operational runbook):

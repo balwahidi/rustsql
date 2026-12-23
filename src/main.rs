@@ -991,7 +991,7 @@ fn write_output(out: &mut impl Write, result: &QueryOutput) -> io::Result<()> {
 }
 
 fn run_serve(config: ServerConfig) -> ExitCode {
-    let server = match LoopbackServer::bind(config) {
+    let mut server = match LoopbackServer::bind(config) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error: failed to start loopback server: {err}");
@@ -1024,8 +1024,14 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         eprintln!("Metrics HTTP: http://{maddr}/metrics (healthz, readyz)");
     }
 
-    loop {
-        thread::park();
+    let requested_by = server.wait_for_shutdown_request();
+    eprintln!("shutting down: {requested_by}");
+    match server.shutdown_gracefully() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: shutdown could not checkpoint: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1109,7 +1115,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowReplicas
         | Statement::StartReplica
         | Statement::StopReplica
-        | Statement::PromoteReplica => false,
+        | Statement::PromoteReplica
+        | Statement::Shutdown => false,
     }
 }
 

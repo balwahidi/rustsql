@@ -7,7 +7,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustsql::protocol::{
     AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CLIENT_DEPRECATE_EOF, CLIENT_LONG_FLAG,
@@ -148,6 +148,10 @@ fn error_of(packet: &[u8]) -> (u16, String) {
 
 impl Client {
     fn connect(port: u16) -> Self {
+        Self::connect_as(port, "root")
+    }
+
+    fn connect_as(port: u16, user: &str) -> Self {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_nodelay(true).unwrap();
         stream
@@ -173,7 +177,8 @@ impl Client {
         packet.extend_from_slice(&(1u32 << 24).to_le_bytes());
         packet.push(45);
         packet.extend_from_slice(&[0u8; 23]);
-        packet.extend_from_slice(b"root\0");
+        packet.extend_from_slice(user.as_bytes());
+        packet.push(0);
         packet.push(scramble.len() as u8);
         packet.extend_from_slice(&scramble);
         packet.extend_from_slice(AUTH_PLUGIN_CACHING_SHA2_PASSWORD.as_bytes());
@@ -1039,4 +1044,116 @@ fn flipped_byte_is_detected_when_its_page_is_read() {
         fs::write(&db, saved).unwrap();
     }
     assert!(rustsql::integrity_check(&data).is_ok());
+}
+
+// ============================================================================
+// 7. SHUTDOWN and the stop file end the server cleanly
+// ============================================================================
+
+/// The exit status of a server that was asked to stop.
+fn wait_exit(server: &mut Server) -> std::process::ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the server did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A checkpointed server leaves a write-ahead log of one header.
+fn assert_checkpointed(data: &Path) {
+    assert_eq!(fs::metadata(data.join("rustsql.wal")).unwrap().len(), 32);
+}
+
+#[test]
+fn shutdown_statement_ends_the_server_cleanly() {
+    let tmp = TempDir::new("shutdown");
+    let data = tmp.join("data");
+    let mut server = Server::start(&data);
+    let mut admin = server.connect();
+    for sql in [
+        "CREATE TABLE app.t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO app.t VALUES (1, 0)",
+        "CREATE USER 'u'@'127.0.0.1' IDENTIFIED BY 'pw'",
+        "GRANT SELECT ON app.* TO 'u'@'127.0.0.1'",
+    ] {
+        admin.query_bytes(sql.as_bytes()).unwrap();
+    }
+    let mut user = Client::connect_as(server.port, "u");
+    let err = user.query_bytes(b"SHUTDOWN").unwrap_err();
+    assert_eq!(err.0, 1227, "{}", err.1);
+    assert!(err.1.contains("SHUTDOWN privilege"), "{}", err.1);
+    let err = admin
+        .query_bytes(b"GRANT SHUTDOWN ON app.* TO 'u'@'127.0.0.1'")
+        .unwrap_err();
+    assert_eq!(err.0, 1221, "{}", err.1);
+
+    // An open transaction holds a row lock, another statement waits for it.
+    let mut holder = server.connect();
+    holder.query_bytes(b"BEGIN").unwrap();
+    holder
+        .query_bytes(b"UPDATE app.t SET v = 1 WHERE id = 1")
+        .unwrap();
+    holder
+        .query_bytes(b"INSERT INTO app.t VALUES (2, 2)")
+        .unwrap();
+    let mut waiter = server.connect();
+    let waiting = std::thread::spawn(move || {
+        waiter
+            .query_bytes(b"UPDATE app.t SET v = 3 WHERE id = 1")
+            .unwrap_err()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    admin.query_bytes(b"INSERT INTO app.t VALUES (3, 3)").unwrap();
+
+    admin
+        .query_bytes(b"GRANT SHUTDOWN ON *.* TO 'u'@'127.0.0.1'")
+        .unwrap();
+    let asked = Instant::now();
+    user.query_bytes(b"SHUTDOWN").unwrap();
+    assert!(wait_exit(&mut server).success());
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "the waiting statement was not interrupted: {:?}",
+        asked.elapsed()
+    );
+    waiting.join().unwrap();
+    assert!(holder.query_bytes(b"COMMIT").is_err());
+    assert_checkpointed(&data);
+
+    let mut session = Session::open(&data).unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT id, v FROM app.t ORDER BY id"),
+        [(1, 0), (3, 3)].map(|(id, v)| format!(
+            "{:?}",
+            [rustsql::Value::Int(id), rustsql::Value::Int(v)]
+        ))
+    );
+    let err = session.execute_one("SHUTDOWN").unwrap_err();
+    assert!(err.message.contains("server"), "{err}");
+}
+
+#[test]
+fn stop_file_ends_the_server_cleanly() {
+    let tmp = TempDir::new("stopfile");
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).unwrap();
+    // Left from before the server started: it is no request to stop.
+    fs::write(data.join("rustsql.stop"), "").unwrap();
+    let mut server = Server::start(&data);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(server.child.try_wait().unwrap().is_none());
+    server
+        .connect()
+        .query_bytes(b"CREATE TABLE app.t (id INT PRIMARY KEY)")
+        .unwrap();
+    fs::write(data.join("rustsql.stop"), "").unwrap();
+    assert!(wait_exit(&mut server).success());
+    assert!(!data.join("rustsql.stop").exists());
+    assert_checkpointed(&data);
 }

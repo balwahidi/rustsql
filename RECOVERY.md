@@ -17,6 +17,15 @@ Every persistent RustSQL instance owns one directory (`--data-dir <PATH>`) prote
 
 **Never** point RustSQL at an existing MySQL `datadir`, and **never** allow two processes to copy or mutate `rustsql.db` / `rustsql.wal` concurrently without stopping writes or using `rustsql backup`.
 
+### Stopping the server
+
+Stop `serve` in one of these ways. Each stops accepting connections, interrupts running statements, rolls back open transactions, checkpoints and exits with status `0` (non-zero if the checkpoint failed):
+
+- the SQL statement `SHUTDOWN`, or `mysqladmin --protocol=TCP --port <PORT> --user <USER> -p shutdown` (needs the `SHUTDOWN` privilege);
+- creating the file `rustsql.stop` in the data directory, which the server removes. A file left from before the start is removed and ignored. This needs no account, so a service manager can use it as its stop command.
+
+**`Ctrl+C`, `SIGTERM`, closing the console window and a Windows service stop are not handled.** Safe Rust without extra dependencies cannot catch them, so they end the process at once, like a crash: acknowledged commits are kept and recovery runs at the next start, but it is not a clean shutdown. Configure service managers to use one of the two ways above.
+
 ---
 
 ## 2. Automatic WAL Crash Recovery
