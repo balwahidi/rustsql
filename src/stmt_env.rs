@@ -30,6 +30,8 @@ pub struct StmtEnv {
     pub auto_inc_offset: u64,
     /// `@@group_concat_max_len`.
     pub group_concat_max_len: usize,
+    /// A generated column or an index key is computed.
+    pub stored_expression: bool,
 }
 
 impl StmtEnv {
@@ -42,6 +44,7 @@ impl StmtEnv {
         auto_inc_step: 1,
         auto_inc_offset: 1,
         group_concat_max_len: 1024 * 1024,
+        stored_expression: false,
     };
 }
 

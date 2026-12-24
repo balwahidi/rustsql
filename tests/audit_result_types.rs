@@ -274,3 +274,165 @@ fn lag_and_lead_with_a_default_have_one_type() {
         ],
     );
 }
+
+#[test]
+fn a_time_is_a_string_with_all_fraction_digits_of_its_type() {
+    let mut s = session(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, d3 DATETIME(3), d0 DATETIME, t2 TIME(2), n INT)",
+        "INSERT INTO t VALUES \
+         (1, '2024-01-02 03:04:05.120', '2024-01-02 03:04:05', '-10:11:12.5', 1), \
+         (2, '2024-01-02 03:04:05', '2024-01-02 03:04:05', '10:11:12', 1), \
+         (3, NULL, NULL, NULL, 1)",
+        "CREATE VIEW v AS SELECT id, d3 x, CAST(d3 AS CHAR) y FROM t",
+        "CREATE TABLE log (a VARCHAR(60))",
+        "CREATE TRIGGER tr AFTER DELETE ON t FOR EACH ROW INSERT INTO log VALUES (CONCAT(OLD.d3))",
+    ]);
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "SELECT CONCAT(d3), CONCAT_WS('/', t2, d0), CAST(d3 AS CHAR), CAST(d3 AS CHAR(21)) \
+             FROM t WHERE id < 3",
+            &[
+                "2024-01-02 03:04:05.120|-10:11:12.50/2024-01-02 03:04:05\
+                 |2024-01-02 03:04:05.120|2024-01-02 03:04:05.1",
+                "2024-01-02 03:04:05.000|10:11:12.00/2024-01-02 03:04:05\
+                 |2024-01-02 03:04:05.000|2024-01-02 03:04:05.0",
+            ],
+        ),
+        (
+            "SELECT LENGTH(d3), RIGHT(d3, 4), LPAD(t2, 12, '*'), REPLACE(d3, '.', ','), \
+             SUBSTRING_INDEX(d3, '.', -1), LOCATE('.', d3), REPEAT(t2, 2), LENGTH(NOW(2)) \
+             FROM t WHERE id = 2",
+            &["23|.000|*10:11:12.00|2024-01-02 03:04:05,000|000|20|10:11:12.0010:11:12.00|22"],
+        ),
+        (
+            "SELECT GROUP_CONCAT(d3 ORDER BY id), GROUP_CONCAT(DISTINCT t2 ORDER BY id) FROM t",
+            &["2024-01-02 03:04:05.120,2024-01-02 03:04:05.000|-10:11:12.50,10:11:12.00"],
+        ),
+        ("SELECT id FROM t WHERE d3 LIKE '%.120'", &["1"]),
+        ("SELECT id FROM t WHERE d3 LIKE '%.000'", &["2"]),
+        ("SELECT id FROM t WHERE d3 LIKE '%:05'", &[]),
+        ("SELECT id FROM t WHERE d3 REGEXP '[.]0+$'", &["2"]),
+        (
+            "SELECT id FROM t WHERE CAST(d3 AS CHAR) IN ('2024-01-02 03:04:05.120')",
+            &["1"],
+        ),
+        (
+            "SELECT IFNULL(d3, 'none'), COALESCE(d3, 'x'), IF(id < 9, t2, 'x'), \
+             CASE id WHEN 1 THEN d3 WHEN 2 THEN d0 ELSE 'x' END FROM t",
+            &[
+                "2024-01-02 03:04:05.120|2024-01-02 03:04:05.120|-10:11:12.50\
+                 |2024-01-02 03:04:05.120",
+                "2024-01-02 03:04:05.000|2024-01-02 03:04:05.000|10:11:12.00|2024-01-02 03:04:05",
+                "none|x|NULL|x",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE CASE WHEN n = 1 THEN d3 ELSE 'x' END LIKE '%.000'",
+            &["2"],
+        ),
+        (
+            "SELECT id FROM t WHERE IFNULL(d3, 'none') = '2024-01-02 03:04:05.000'",
+            &["2"],
+        ),
+        (
+            "SELECT LAG(d3, 1, 'x') OVER (ORDER BY id) FROM t",
+            &["x", "2024-01-02 03:04:05.120", "2024-01-02 03:04:05.000"],
+        ),
+        (
+            "SELECT CONCAT(GREATEST(d3, d0)), CONCAT(NULLIF(d0, d3)), CONCAT(MAX(d3)), \
+             CONCAT(d3 + INTERVAL 1 DAY), CONCAT(TIME(d3)) FROM t WHERE id = 1 GROUP BY id",
+            &[
+                "2024-01-02 03:04:05.120|2024-01-02 03:04:05|2024-01-02 03:04:05.120\
+                 |2024-01-03 03:04:05.120|03:04:05.120",
+            ],
+        ),
+        (
+            "SELECT (SELECT CONCAT(o.d3) FROM log RIGHT JOIN (SELECT 1 a) q ON 1) FROM t o \
+             WHERE id = 2",
+            &["2024-01-02 03:04:05.000"],
+        ),
+        (
+            "SELECT CONCAT(x), CONCAT(x) = y FROM v WHERE id < 3",
+            &["2024-01-02 03:04:05.120|1", "2024-01-02 03:04:05.000|1"],
+        ),
+        (
+            "SELECT d3 FROM t WHERE id < 3 UNION SELECT 'x'",
+            &["2024-01-02 03:04:05.120", "2024-01-02 03:04:05.000", "x"],
+        ),
+        // JSON always has six digits.
+        (
+            "SELECT JSON_OBJECT(d3, t2) FROM t WHERE id = 2",
+            &["{\"2024-01-02 03:04:05.000\": \"10:11:12.000000\"}"],
+        ),
+    ];
+    check(&mut s, cases);
+    s.execute_one("DELETE FROM t WHERE id = 2").unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT * FROM log"),
+        ["2024-01-02 03:04:05.000"]
+    );
+}
+
+/// Generated columns and index keys keep the form of older versions, so that the indexes of existing
+/// databases stay valid. A query must not look for its own form in them.
+#[test]
+fn an_index_on_the_text_of_a_time_is_not_read() {
+    let mut s = session(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, d DATETIME(3), s VARCHAR(40) AS (CONCAT(d)) STORED, \
+         v VARCHAR(40) AS (LEFT(d, 30)) VIRTUAL, UNIQUE KEY k ((CONCAT(d))), KEY kv (v), \
+         KEY kd ((DATE(d))))",
+        "INSERT INTO t (id, d) VALUES (1, '2024-01-02 03:04:05.120'), (2, '2024-01-02 03:04:05')",
+    ]);
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "SELECT s, v FROM t",
+            &[
+                "2024-01-02 03:04:05.120000|2024-01-02 03:04:05.120000",
+                "2024-01-02 03:04:05|2024-01-02 03:04:05",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE CONCAT(d) = '2024-01-02 03:04:05.120'",
+            &["1"],
+        ),
+        (
+            "SELECT id FROM t WHERE CONCAT(d) = '2024-01-02 03:04:05.120000'",
+            &[],
+        ),
+        (
+            "SELECT id FROM t WHERE CONCAT(d) IN ('2024-01-02 03:04:05.000')",
+            &["2"],
+        ),
+        (
+            "SELECT id FROM t WHERE v = '2024-01-02 03:04:05.120000'",
+            &["1"],
+        ),
+        (
+            "SELECT CONCAT(d) FROM t ORDER BY CONCAT(d) DESC",
+            &["2024-01-02 03:04:05.120", "2024-01-02 03:04:05.000"],
+        ),
+    ];
+    check(&mut s, cases);
+    // The other indexes are still used.
+    let plan = rows(
+        &mut s,
+        "EXPLAIN SELECT id FROM t WHERE DATE(d) = '2024-01-02'",
+    );
+    assert!(plan[0].contains("kd"), "{plan:?}");
+    assert_eq!(
+        s.execute_one("INSERT INTO t (id, d) VALUES (3, '2024-01-02 03:04:05')")
+            .unwrap_err()
+            .errno,
+        1062
+    );
+    s.execute_one("UPDATE t SET d = '2024-01-03' WHERE id = 1")
+        .unwrap();
+    s.execute_one("DELETE FROM t WHERE id = 2").unwrap();
+    check(
+        &mut s,
+        &[(
+            "SELECT id, CONCAT(d) FROM t",
+            &["1|2024-01-03 00:00:00.000"],
+        )],
+    );
+}

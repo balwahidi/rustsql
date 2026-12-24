@@ -901,6 +901,10 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
         })
     }
 
+    fn outer(&self) -> Option<&OuterCtx<'_>> {
+        self.env.outer
+    }
+
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError> {
         let Env {
             scope,
@@ -1100,7 +1104,20 @@ impl<'e> Node<'e> {
                 }
             }
             Self::Unary(expr, operand, node) => {
-                apply_to_operand(expr, operand, node.eval(row, env)?, env.ctx)
+                let mut value = node.eval(row, env)?;
+                if reads_a_string(expr) {
+                    value = as_string_operand(
+                        operand,
+                        value,
+                        Some(env.scope),
+                        None,
+                        None,
+                        env.outer,
+                        env.ctx,
+                        env.params,
+                    );
+                }
+                apply_to_operand(expr, operand, value, env.ctx)
             }
             Self::Case {
                 whens,
@@ -1340,7 +1357,7 @@ fn interpret_condition(
 }
 
 /// Calls `f` with each direct operand of an expression. Subqueries are not looked into.
-fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
+pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
     match &expr.kind {
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
@@ -1761,27 +1778,15 @@ impl<'c> Compiler<'c> {
                 operand: None,
                 when_clauses,
                 else_expr,
-            } => Some(Node::Case {
-                whens: when_clauses
-                    .iter()
-                    .map(|(when, then)| {
-                        let when = if can_be_json(when) {
-                            Pred::BranchTruth(self.node(when)?, when.span)
-                        } else {
-                            self.pred(when)?
-                        };
-                        Some((when, self.node(then)?))
-                    })
-                    .collect::<Option<_>>()?,
-                otherwise: match else_expr {
-                    Some(e) => Some(Box::new(self.node(e)?)),
-                    None => None,
-                },
-                result: CommonType::of(
+            } => {
+                let branches = || {
                     when_clauses
                         .iter()
                         .map(|(_, then)| then)
-                        .chain(else_expr.as_deref()),
+                        .chain(else_expr.as_deref())
+                };
+                let result = CommonType::of(
+                    branches(),
                     Digits::OfBranch,
                     Some(self.env.scope),
                     None,
@@ -1790,8 +1795,32 @@ impl<'c> Compiler<'c> {
                     self.env.params,
                     &mut |e| self.operand_collation(e),
                 )
-                .ok()?,
-            }),
+                .ok()?;
+                // How a date and time is printed depends on the branch it comes from.
+                if matches!(result, CommonType::Text(_)) && branches().any(|e| self.is_time(e)) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then_some(Node::Interpreted(expr));
+                }
+                Some(Node::Case {
+                    whens: when_clauses
+                        .iter()
+                        .map(|(when, then)| {
+                            let when = if can_be_json(when) {
+                                Pred::BranchTruth(self.node(when)?, when.span)
+                            } else {
+                                self.pred(when)?
+                            };
+                            Some((when, self.node(then)?))
+                        })
+                        .collect::<Option<_>>()?,
+                    otherwise: match else_expr {
+                        Some(e) => Some(Box::new(self.node(e)?)),
+                        None => None,
+                    },
+                    result,
+                })
+            }
             ExprKind::Not(_)
             | ExprKind::IsNull { .. }
             | ExprKind::Between { .. }
@@ -1815,6 +1844,26 @@ impl<'c> Compiler<'c> {
                 .needs_only_the_row(expr)
                 .then_some(Node::Interpreted(expr)),
         }
+    }
+
+    fn is_time(&self, expr: &Expr<'_>) -> bool {
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        infer_expr_type(
+            expr,
+            Some(self.env.scope),
+            None,
+            outer.as_ref(),
+            None,
+            self.env.ctx,
+            self.env.params,
+            0,
+        )
+        .is_ok_and(|(t, _)| {
+            matches!(
+                t,
+                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+            )
+        })
     }
 
     fn func_call<'e>(&self, span: Span, name: &'e str, exprs: &'e [Expr<'e>]) -> Option<Node<'e>> {

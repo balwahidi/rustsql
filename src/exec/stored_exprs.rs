@@ -76,6 +76,10 @@ fn eval(
     label: &str,
 ) -> Result<EvalValue<'static>, SqlError> {
     let expr = parsed(sql)?;
+    let _guard = stmt_env::enter(StmtEnv {
+        stored_expression: true,
+        ..stmt_env::get()
+    });
     let value = eval_expr_inner(
         &expr,
         Some(scope),
@@ -390,6 +394,47 @@ pub(super) fn index_varies(schema: &TableSchema, index: &IndexDef) -> bool {
             }
             IndexKeyPart::Expr { expr_sql, .. } => varies(schema, expr_sql, env),
         })
+}
+
+/// Whether a key of the index is made from the text of a time with a fraction. Keys keep the form
+/// that they always had, `05.120000` and `05` for a `DATETIME(3)`, so that the indexes of existing
+/// databases stay valid. A query computes `05.120` and `05.000` and cannot look for them there.
+pub(super) fn index_prints_times(schema: &TableSchema, index: &IndexDef) -> bool {
+    let has_fraction = |c: &ColumnDef| c.temporal_fsp > 0;
+    index.key_parts.iter().any(|part| match part {
+        IndexKeyPart::Column { .. } => false,
+        IndexKeyPart::Expr { expr_sql, .. } => {
+            schema.columns.iter().any(has_fraction)
+                && parsed(expr_sql).map_or(true, |expr| prints_times(&expr, &scope_of(schema)))
+        }
+    })
+}
+
+fn prints_times(expr: &Expr<'_>, scope: &QueryScope) -> bool {
+    let config = config();
+    let ctx = context(&config);
+    let is_time = |e: &Expr<'_>| {
+        infer_expr_type(e, Some(scope), None, None, None, ctx, &[], 0).is_ok_and(|(t, _)| {
+            matches!(
+                t,
+                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+            )
+        })
+    };
+    let has_fraction = |e: &Expr<'_>| {
+        infer_expr_temporal_fsp(e, Some(scope), None, None, None, None, Some(ctx), &[], 0) > 0
+    };
+    let reads_text = match &expr.kind {
+        ExprKind::FuncCall { name, .. } => !functions::datetime::is_time_function(name),
+        ExprKind::Case { .. } | ExprKind::Like { .. } | ExprKind::Regexp { .. } => true,
+        _ => reads_a_string(expr),
+    };
+    let reads_text = reads_text && !is_time(expr);
+    let mut found = false;
+    scan::for_each_operand(expr, &mut |e| {
+        found = found || (reads_text && is_time(e) && has_fraction(e)) || prints_times(e, scope);
+    });
+    found
 }
 
 /// For an index that [varies](index_varies), `row` as the index sees it, and the settings to

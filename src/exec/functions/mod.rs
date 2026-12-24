@@ -256,6 +256,8 @@ pub(super) fn by_name(name: &str) -> Option<ScalarFunc> {
 pub(super) trait CompiledArgs<'a> {
     fn value(&self, i: usize) -> Result<EvalValue<'a>, SqlError>;
     fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError>;
+    /// The enclosing query.
+    fn outer(&self) -> Option<&OuterCtx<'_>>;
     /// The type of a result that is one of the arguments from `first` on.
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError>;
 }
@@ -295,6 +297,29 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         )
     }
 
+    /// The value of argument `i` for a function that reads it as a string.
+    pub(super) fn text_value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
+        let v = self.value(i)?;
+        Ok(self.string_operand(i, v))
+    }
+
+    fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
+        let subq = self.subq.as_deref();
+        as_string_operand(
+            &self.args[i],
+            v,
+            self.scope,
+            self.aliases,
+            subq.map(|sq| (&*sq.store, sq.ctes, sq.depth)),
+            match self.compiled {
+                Some(compiled) => compiled.outer(),
+                None => subq.and_then(|sq| sq.outer),
+            },
+            self.ctx,
+            self.params,
+        )
+    }
+
     pub(super) fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
         match self.compiled {
             Some(compiled) => compiled.collation(i),
@@ -302,10 +327,12 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         }
     }
 
-    /// `value` as the result of a function that gives one of its arguments from `first` on.
+    /// `value`, that of argument `chosen`, as the result of a function that gives one of its
+    /// arguments from `first` on.
     pub(super) fn result(
         &mut self,
         value: EvalValue<'a>,
+        chosen: usize,
         first: usize,
         digits: Digits,
     ) -> Result<EvalValue<'a>, SqlError> {
@@ -313,10 +340,12 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
             if !is_not_text(&value) {
                 return Ok(value);
             }
-            return Ok(compiled.result_type(first, digits)?.convert(value));
+            let result = compiled.result_type(first, digits)?;
+            return Ok(result.convert_with(value, |v| self.string_operand(chosen, v)));
         }
         as_result_type(
             value,
+            &self.args[chosen],
             self.args[first..].iter(),
             digits,
             self.scope,
@@ -350,6 +379,10 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 
     /// The string form of the value of argument `i`.
     pub(super) fn text_of(&self, i: usize, v: &EvalValue<'_>) -> String {
+        if let EvalValue::DateTime(_) | EvalValue::Time(_) = v {
+            let text = self.string_operand(i, v.clone());
+            return argument_text(&self.args[i], &text).into_owned();
+        }
         argument_text(&self.args[i], v).into_owned()
     }
 

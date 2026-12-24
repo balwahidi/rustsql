@@ -77,6 +77,25 @@ impl CommonType {
         })
     }
 
+    /// The same with `text`, which gives a temporal value as a string.
+    pub(super) fn convert_with<'a>(
+        self,
+        value: EvalValue<'a>,
+        text: impl FnOnce(EvalValue<'a>) -> EvalValue<'a>,
+    ) -> EvalValue<'a> {
+        match (self, value) {
+            (Self::Text(collation), v @ (EvalValue::DateTime(_) | EvalValue::Time(_))) => {
+                match text(v) {
+                    EvalValue::Text(s) if collation == Collation::Binary => {
+                        EvalValue::Bytes(Cow::Owned(s.into_owned().into_bytes()))
+                    }
+                    v => as_text_result(v, collation),
+                }
+            }
+            (common, v) => common.convert(v),
+        }
+    }
+
     pub(super) fn convert(self, value: EvalValue<'_>) -> EvalValue<'_> {
         match (self, value) {
             (Self::Text(collation), value) => as_text_result(value, collation),
@@ -167,10 +186,12 @@ fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
     }
 }
 
-/// Converts the value of one of the `branches` to the result type of the whole expression.
+/// Converts `val`, the value of `chosen`, to the result type of the whole expression, which gives one
+/// of the `branches`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
     val: EvalValue<'a>,
+    chosen: &Expr<'_>,
     branches: impl Iterator<Item = &'x Expr<'e>> + Clone,
     digits: Digits,
     scope: Option<&QueryScope>,
@@ -183,7 +204,9 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
         return Ok(val);
     }
     let result = common_type(branches, digits, scope, aliases, ctx, params, subq)?;
-    Ok(result.convert(val))
+    Ok(result.convert_with(val, |v| {
+        subq_string_operand(chosen, v, scope, aliases, ctx, params, subq)
+    }))
 }
 
 /// The type that all `branches` have in common, whatever they contain.

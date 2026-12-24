@@ -1965,16 +1965,99 @@ fn bytes_to_u64_be(bytes: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
+/// `v`, the value of `expr`, for a place that reads a string. MySQL prints all fraction digits of
+/// the type there: a `DATETIME(3)` is `2024-01-02 03:04:05.000`. Stored expressions keep an older
+/// form, see [`stored_exprs::index_prints_times`].
+#[allow(clippy::too_many_arguments)]
+fn as_string_operand<'a>(
+    expr: &Expr<'_>,
+    v: EvalValue<'a>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    subq: Option<(&QueryStore<'_>, Option<&CteScope>, usize)>,
+    outer: Option<&OuterCtx<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> EvalValue<'a> {
+    if !matches!(v, EvalValue::DateTime(_) | EvalValue::Time(_))
+        || crate::stmt_env::get().stored_expression
+    {
+        return v;
+    }
+    let outer = outer.map(OuterScope::Ctx);
+    let (store, ctes, depth) = match subq {
+        Some((store, ctes, depth)) => (Some(store), ctes, depth),
+        None => (None, None, 0),
+    };
+    let fsp = infer_expr_temporal_fsp(
+        expr,
+        scope,
+        aliases,
+        store,
+        outer.as_ref(),
+        ctes,
+        Some(ctx),
+        params,
+        depth,
+    );
+    EvalValue::Text(Cow::Owned(temporal_text(&v, fsp)))
+}
+
+/// [`as_string_operand`] with what evaluating the operand used.
+fn subq_string_operand<'a>(
+    expr: &Expr<'_>,
+    v: EvalValue<'a>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: &Option<&mut SubqueryExecCtx<'_, '_>>,
+) -> EvalValue<'a> {
+    let subq = subq.as_deref();
+    let query = subq.map(|sq| (&*sq.store, sq.ctes, sq.depth));
+    let outer = subq.and_then(|sq| sq.outer);
+    as_string_operand(expr, v, scope, aliases, query, outer, ctx, params)
+}
+
+/// A temporal value with the fraction digits of its type. A value with more digits than that comes
+/// from a place without a type, such as a variable, and keeps them.
+fn temporal_text(v: &EvalValue<'_>, fsp: u8) -> String {
+    let text = eval_value_to_string(v);
+    let (EvalValue::DateTime(us) | EvalValue::Time(us)) = v else {
+        return text;
+    };
+    if us % 10_i64.pow(6 - u32::from(fsp.min(6))) == 0 {
+        functions::datetime::with_precision(text, fsp)
+    } else {
+        text
+    }
+}
+
+/// Whether an operator with one operand reads it as a string.
+fn reads_a_string(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::ConvertUsing { .. }
+            | ExprKind::UnaryBinary(_)
+            | ExprKind::Cast {
+                target: CastType::Char(_) | CastType::Binary(_),
+                ..
+            }
+    )
+}
+
 /// The text of a `CONCAT`, `CAST` or `LENGTH` operand. MySQL shortens a computed `DOUBLE` more
 /// than the value of a column.
 fn argument_text<'v>(expr: &Expr<'_>, v: &'v EvalValue<'_>) -> Cow<'v, str> {
+    // Times are only left in stored expressions.
     if matches!(v, EvalValue::DateTime(_) | EvalValue::Time(_))
-        && let Some(fsp) = functions::datetime::written_precision(expr)
+        && let ExprKind::Cast {
+            target: CastType::Time(fsp) | CastType::DateTime(fsp),
+            ..
+        } = expr.kind
     {
-        return Cow::Owned(functions::datetime::with_precision(
-            eval_value_to_string(v),
-            fsp,
-        ));
+        let text = eval_value_to_string(v);
+        return Cow::Owned(functions::datetime::with_precision(text, fsp));
     }
     match v {
         EvalValue::Float(f) if !matches!(expr.kind, ExprKind::Column { .. }) => {
@@ -11745,6 +11828,17 @@ fn infer_expr_temporal_fsp(
                             .unwrap_or(0);
                     }
                 }
+            } else if let Some(out) = outer
+                && let Ok(Some((_, c, _))) =
+                    out.resolve_column_meta(schema.as_deref(), table.as_ref(), column, "field list")
+            {
+                return c.temporal_fsp.min(6);
+            } else if schema.is_none()
+                && let Some(t_ident) = table
+                && let Some(tr) = ctx.and_then(|ctx| ctx.trigger_rows)
+                && let Ok(Some((_, c))) = tr.resolve_col_def(t_ident, column, "field list")
+            {
+                return c.temporal_fsp.min(6);
             }
             0
         }
@@ -11792,7 +11886,12 @@ fn infer_expr_temporal_fsp(
                         a, scope, aliases, store, outer, ctes, ctx, params, depth,
                     )
                 }),
-                "COALESCE" | "IFNULL" | "NULLIF" => args
+                "NULLIF" => args.first().map_or(0, |a| {
+                    infer_expr_temporal_fsp(
+                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                    )
+                }),
+                "COALESCE" | "IFNULL" => args
                     .iter()
                     .map(|a| {
                         infer_expr_temporal_fsp(
@@ -13603,6 +13702,8 @@ fn eval_bool_with_upsert(
                 )?),
                 None => None,
             };
+            let text = |e, v| subq_string_operand(e, v, scope, aliases, ctx, params, &subq);
+            let (val, pat) = (text(target, val), text(pattern, pat));
             let is_binary_operand =
                 matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
                     || matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
@@ -13713,6 +13814,8 @@ fn eval_bool_with_upsert(
             if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
                 return Ok(TriBool::Unknown);
             }
+            let text = |e, v| subq_string_operand(e, v, scope, aliases, ctx, params, &subq);
+            let (val, pat) = (text(target, val), text(pattern, pat));
             let text_str = eval_value_to_string(&val);
             let pat_str = eval_value_to_string(&pat);
             let is_binary_operand =
@@ -14181,19 +14284,19 @@ fn eval_scalar_func_loosely<'a>(
             for i in 0..args.len() {
                 let v = call.value(i)?;
                 if !matches!(v, EvalValue::Null) {
-                    return call.result(v, 0, Digits::OfType);
+                    return call.result(v, i, 0, Digits::OfType);
                 }
             }
             Ok(EvalValue::Null)
         }
         ScalarFunc::IfNull => {
             let a = call.value(0)?;
-            let val = if matches!(a, EvalValue::Null) {
-                call.value(1)?
+            let (val, chosen) = if matches!(a, EvalValue::Null) {
+                (call.value(1)?, 1)
             } else {
-                a
+                (a, 0)
             };
-            call.result(val, 0, Digits::OfType)
+            call.result(val, chosen, 0, Digits::OfType)
         }
         ScalarFunc::NullIf => {
             let c0 = call.collation(0)?;
@@ -14215,11 +14318,12 @@ fn eval_scalar_func_loosely<'a>(
         ScalarFunc::If => {
             let cond = call.value(0)?;
             let is_true = branch_truth(&cond, ctx, args[0].span)?.is_true();
-            let val = call.value(if is_true { 1 } else { 2 })?;
-            call.result(val, 1, Digits::OfBranch)
+            let chosen = if is_true { 1 } else { 2 };
+            let val = call.value(chosen)?;
+            call.result(val, chosen, 1, Digits::OfBranch)
         }
         ScalarFunc::Lower | ScalarFunc::Upper => {
-            let v = call.value(0)?;
+            let v = call.text_value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14249,7 +14353,7 @@ fn eval_scalar_func_loosely<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Length | ScalarFunc::CharLength | ScalarFunc::BitLength => {
-            let v = call.value(0)?;
+            let v = call.text_value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14274,7 +14378,7 @@ fn eval_scalar_func_loosely<'a>(
         ScalarFunc::Concat => {
             let mut out = String::new();
             for (i, a) in args.iter().enumerate() {
-                let v = call.value(i)?;
+                let v = call.text_value(i)?;
                 if matches!(v, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -14286,7 +14390,7 @@ fn eval_scalar_func_loosely<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::ConcatWs => {
-            let sep = call.value(0)?;
+            let sep = call.text_value(0)?;
             if matches!(sep, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14294,7 +14398,7 @@ fn eval_scalar_func_loosely<'a>(
             let mut out = String::new();
             let mut first = true;
             for (i, a) in args.iter().enumerate().skip(1) {
-                let v = call.value(i)?;
+                let v = call.text_value(i)?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
@@ -14310,7 +14414,7 @@ fn eval_scalar_func_loosely<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Substring => {
-            let s_val = call.value(0)?;
+            let s_val = call.text_value(0)?;
             let pos_val = call.value(1)?;
             let len_val = match args.get(2) {
                 Some(_) => Some(call.value(2)?),
@@ -14344,7 +14448,7 @@ fn eval_scalar_func_loosely<'a>(
             }))
         }
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
-            let v = call.value(0)?;
+            let v = call.text_value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14361,7 +14465,7 @@ fn eval_scalar_func_loosely<'a>(
             }))
         }
         ScalarFunc::Left | ScalarFunc::Right => {
-            let s_val = call.value(0)?;
+            let s_val = call.text_value(0)?;
             let n_val = call.value(1)?;
             if matches!(s_val, EvalValue::Null) || matches!(n_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
@@ -14377,9 +14481,9 @@ fn eval_scalar_func_loosely<'a>(
             }))
         }
         ScalarFunc::Replace => {
-            let s_val = call.value(0)?;
-            let from_val = call.value(1)?;
-            let to_val = call.value(2)?;
+            let s_val = call.text_value(0)?;
+            let from_val = call.text_value(1)?;
+            let to_val = call.text_value(2)?;
             if matches!(s_val, EvalValue::Null)
                 || matches!(from_val, EvalValue::Null)
                 || matches!(to_val, EvalValue::Null)
@@ -14402,7 +14506,7 @@ fn eval_scalar_func_loosely<'a>(
             Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
         }
         ScalarFunc::Reverse => {
-            let v = call.value(0)?;
+            let v = call.text_value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14411,9 +14515,9 @@ fn eval_scalar_func_loosely<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Lpad | ScalarFunc::Rpad => {
-            let s_val = call.value(0)?;
+            let s_val = call.text_value(0)?;
             let len_val = call.value(1)?;
-            let pad_val = call.value(2)?;
+            let pad_val = call.text_value(2)?;
             if matches!(s_val, EvalValue::Null)
                 || matches!(len_val, EvalValue::Null)
                 || matches!(pad_val, EvalValue::Null)
@@ -14454,8 +14558,8 @@ fn eval_scalar_func_loosely<'a>(
         ScalarFunc::Instr => {
             // As in MySQL, the string that is searched decides, whatever the other one has.
             let coll = call.collation(0)?.collation;
-            let str_val = call.value(0)?;
-            let sub_val = call.value(1)?;
+            let str_val = call.text_value(0)?;
+            let sub_val = call.text_value(1)?;
             if matches!(str_val, EvalValue::Null) || matches!(sub_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14464,8 +14568,8 @@ fn eval_scalar_func_loosely<'a>(
         ScalarFunc::Locate => {
             // As in MySQL, the string that is searched decides, whatever the other one has.
             let coll = call.collation(1)?.collation;
-            let sub_val = call.value(0)?;
-            let str_val = call.value(1)?;
+            let sub_val = call.text_value(0)?;
+            let str_val = call.text_value(1)?;
             let pos_val = match args.get(2) {
                 Some(_) => Some(call.value(2)?),
                 None => None,
@@ -14492,8 +14596,8 @@ fn eval_scalar_func_loosely<'a>(
             let c0 = call.collation(0)?;
             let c1 = call.collation(1)?;
             let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
-            let v0 = call.value(0)?;
-            let v1 = call.value(1)?;
+            let v0 = call.text_value(0)?;
+            let v1 = call.text_value(1)?;
             if matches!(v0, EvalValue::Null) || matches!(v1, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14510,8 +14614,8 @@ fn eval_scalar_func_loosely<'a>(
             let c0 = call.collation(0)?;
             let c1 = call.collation(1)?;
             let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
-            let v0 = call.value(0)?;
-            let v1 = call.value(1)?;
+            let v0 = call.text_value(0)?;
+            let v1 = call.text_value(1)?;
             if matches!(v0, EvalValue::Null) || matches!(v1, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14554,8 +14658,8 @@ fn eval_scalar_func_loosely<'a>(
             Ok(EvalValue::Int(0))
         }
         ScalarFunc::SubstringIndex => {
-            let s_val = call.value(0)?;
-            let d_val = call.value(1)?;
+            let s_val = call.text_value(0)?;
+            let d_val = call.text_value(1)?;
             let c_val = call.value(2)?;
             if matches!(s_val, EvalValue::Null)
                 || matches!(d_val, EvalValue::Null)
@@ -14795,8 +14899,8 @@ fn eval_scalar_func_loosely<'a>(
             eval_modulo(l, r, ctx, span)
         }
         ScalarFunc::RegexpLike => {
-            let v_text = call.value(0)?;
-            let v_pat = call.value(1)?;
+            let v_text = call.text_value(0)?;
+            let v_pat = call.text_value(1)?;
             let v_mt = if args.len() > 2 {
                 Some(call.value(2)?)
             } else {
@@ -14835,7 +14939,7 @@ fn eval_scalar_func_loosely<'a>(
         }
         ScalarFunc::Version => Ok(EvalValue::Text(Cow::Borrowed(SERVER_VERSION))),
         ScalarFunc::Hex => {
-            let v = call.value(0)?;
+            let v = call.text_value(0)?;
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Text(Cow::Owned(format!("{:X}", n as u64)))),
@@ -15040,7 +15144,7 @@ fn eval_scalar_func_loosely<'a>(
         ScalarFunc::JsonObject => {
             let mut map = BTreeMap::new();
             for (n, pair) in args.as_chunks::<2>().0.iter().enumerate() {
-                let kv = call.value(2 * n)?;
+                let kv = call.text_value(2 * n)?;
                 if matches!(kv, EvalValue::Null) {
                     return Err(SqlError::new(
                         ErrorCategory::TypeError,
@@ -15517,9 +15621,20 @@ fn eval_expr_with_upsert<'a>(
         | ExprKind::UnaryNeg(inner)
         | ExprKind::UnaryBinary(inner)
         | ExprKind::Cast { expr: inner, .. } => {
-            let value = eval_expr_with_upsert(
-                inner, scope, src, aliases, ctx, params, context, upsert, subq,
+            let mut value = eval_expr_with_upsert(
+                inner,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
             )?;
+            if reads_a_string(expr) {
+                value = subq_string_operand(inner, value, scope, aliases, ctx, params, &subq);
+            }
             apply_to_operand(expr, inner, value, ctx)
         }
         ExprKind::ScalarSubquery(query) => {
@@ -15653,6 +15768,7 @@ fn eval_expr_with_upsert<'a>(
                 .chain(else_expr.as_deref());
             as_result_type(
                 val,
+                chosen,
                 branches,
                 Digits::OfBranch,
                 scope,
@@ -16670,6 +16786,7 @@ fn eval_aggregate(
                 if matches!(kv, EvalValue::Null) {
                     return Err(SqlError::json_null_member_name(Some(key_expr.span)));
                 }
+                let kv = subq_string_operand(key_expr, kv, scope, None, ctx, params, &subq);
                 let key_str = eval_value_to_string(&kv);
                 let vv = eval_expr_with_upsert(
                     val_expr,
@@ -16746,6 +16863,7 @@ fn eval_group_concat(
                 has_null = true;
                 break;
             }
+            let v = subq_string_operand(e, v, scope, None, ctx, params, &subq);
             let part = eval_value_to_string(&v);
             item.push_str(&part);
             if distinct {
@@ -16948,6 +17066,7 @@ fn eval_projected_with_subq<'a>(
             if !matches!(v, Value::Text(_) | Value::Bytes(_)) {
                 let typed = as_result_type(
                     value_to_eval(&v),
+                    a,
                     args.iter(),
                     Digits::OfType,
                     scope,
@@ -21406,7 +21525,7 @@ fn execute_recursive_cte(
         None,
     )?;
     let mut anchor_rows = first_res.rows;
-    coerce_union_rows(&mut anchor_rows, &final_metas);
+    coerce_union_rows(&mut anchor_rows, first_res.columns.iter(), &final_metas);
 
     for &(br_all, br_sel, _) in &flat_branches[..rec_start] {
         ctx.check_cancelled()?;
@@ -21421,7 +21540,7 @@ fn execute_recursive_cte(
             false,
             None,
         )?;
-        coerce_union_rows(&mut br_res.rows, &final_metas);
+        coerce_union_rows(&mut br_res.rows, br_res.columns.iter(), &final_metas);
         anchor_rows.append(&mut br_res.rows);
         if !br_all {
             anchor_rows = distinct_rows(anchor_rows, &final_metas, ctx)?;
@@ -26207,11 +26326,22 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
     }
 }
 
-fn coerce_union_rows(rows: &mut [Vec<Value>], columns: &[ColumnMeta]) {
+/// Converts rows of the types `from` to the types `to`.
+fn coerce_union_rows<'m>(
+    rows: &mut [Vec<Value>],
+    from: impl Iterator<Item = &'m ColumnMeta> + Clone,
+    to: &[ColumnMeta],
+) {
     for row in rows {
-        for (cell, meta) in row.iter_mut().zip(columns.iter()) {
+        for ((cell, from), to) in row.iter_mut().zip(from.clone()).zip(to) {
             let v = std::mem::replace(cell, Value::Null);
-            *cell = coerce_union_value(v, meta.col_type);
+            *cell = match (&v, to.col_type) {
+                (
+                    Value::DateTime(_) | Value::Time(_),
+                    ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Text,
+                ) => Value::Text(temporal_text(&value_to_eval(&v), from.decimals)),
+                _ => coerce_union_value(v, to.col_type),
+            };
         }
     }
 }
@@ -26605,12 +26735,14 @@ fn execute_union_inner(
     let t_union = collect_timing.then(Instant::now);
     let mut rows = first_res.rows;
     if !stmt.branches.is_empty() {
-        coerce_union_rows(&mut rows, &output_cols);
+        let from = all_branch_cols[0].iter().map(|c| &c.meta);
+        coerce_union_rows(&mut rows, from, &output_cols);
     }
 
-    for (op, all, mut br_rows) in branch_results {
+    for (i, (op, all, mut br_rows)) in branch_results.into_iter().enumerate() {
         ctx.check_cancelled()?;
-        coerce_union_rows(&mut br_rows, &output_cols);
+        let from = all_branch_cols[i + 1].iter().map(|c| &c.meta);
+        coerce_union_rows(&mut br_rows, from, &output_cols);
         rows = apply_set_op_step(op, all, rows, br_rows, &output_cols, ctx)?;
     }
     if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_union) {
@@ -30350,6 +30482,7 @@ fn evaluate_windows<'a>(
                             WindowFunc::Lead => i.checked_add(offset).filter(|&t| t < len),
                             _ => unreachable!(),
                         };
+                        let chosen = args.get(if target.is_some() { 0 } else { 2 });
                         let val = if let Some(t) = target {
                             let target_row_idx = items[t].0;
                             let mut sq = SubqueryExecCtx {
@@ -30395,7 +30528,22 @@ fn evaluate_windows<'a>(
                         let val = match common_type {
                             CommonType::AsIs => val,
                             common => common
-                                .convert(value_to_eval(&val))
+                                .convert_with(value_to_eval(&val), |v| match chosen {
+                                    Some(e) => {
+                                        let query = Some((&*store, active_ctes, depth));
+                                        as_string_operand(
+                                            e,
+                                            v,
+                                            scope,
+                                            win_aliases,
+                                            query,
+                                            outer_ctx,
+                                            ctx,
+                                            params,
+                                        )
+                                    }
+                                    None => v,
+                                })
                                 .to_sql_value(args[0].span)?,
                         };
                         out_vals[cur_row_idx] = materialized_value(val);
