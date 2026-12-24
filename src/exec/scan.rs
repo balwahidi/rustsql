@@ -1006,6 +1006,8 @@ enum Pred<'e> {
         span: Span,
         /// See [`Compiler::by_expression`].
         expr: Option<&'e Expr<'e>>,
+        /// The result of a subquery is compared with an expression.
+        with_subquery: bool,
     },
     IntCompare {
         op: BinaryOp,
@@ -1067,6 +1069,11 @@ impl EvalValue<'_> {
 }
 
 impl<'e> Node<'e> {
+    /// Whether the type of the value is known, as that of a column or a constant is.
+    fn is_known(&self) -> bool {
+        matches!(self, Self::Column(_) | Self::Const(_))
+    }
+
     fn eval<'r>(
         &'r self,
         row: &'r RowRef<'_>,
@@ -1216,8 +1223,16 @@ impl Pred<'_> {
                 collation,
                 span,
                 expr,
+                with_subquery,
             } => {
-                let (left, right) = (left.eval(row, env)?, right.eval(row, env)?);
+                let (mut left, mut right) = (left.eval(row, env)?, right.eval(row, env)?);
+                if *with_subquery {
+                    if convert::is_string(&right) {
+                        convert::time_as_text(&mut left);
+                    } else if convert::is_string(&left) {
+                        convert::time_as_text(&mut right);
+                    }
+                }
                 match expr {
                     Some(expr) if mixes_kinds(&left, &right) => {
                         interpret_condition(expr, row, env)?
@@ -1675,8 +1690,8 @@ impl<'c> Compiler<'c> {
         expr: &'e Expr<'e>,
         operands: &[&Node<'_>],
     ) -> Option<&'e Expr<'e>> {
-        let known = |node: &&Node<'_>| matches!(node, Node::Column(_) | Node::Const(_));
-        (!operands.iter().all(known) && self.needs_only_the_row(expr)).then_some(expr)
+        (!operands.iter().copied().all(Node::is_known) && self.needs_only_the_row(expr))
+            .then_some(expr)
     }
 
     fn compare<'e>(
@@ -1688,6 +1703,7 @@ impl<'c> Compiler<'c> {
         expr: &'e Expr<'e>,
     ) -> Pred<'e> {
         let by_expression = self.by_expression(expr, &[&left, &right]);
+        let all_known = left.is_known() && right.is_known();
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
             node => (self.int_node(&node), node),
@@ -1699,6 +1715,7 @@ impl<'c> Compiler<'c> {
             right,
             collation,
             span: expr.span,
+            with_subquery: by_expression.is_none() && !all_known,
             expr: by_expression,
         };
         match (left_int, right_int) {

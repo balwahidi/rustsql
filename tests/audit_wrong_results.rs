@@ -1666,3 +1666,161 @@ fn a_time_next_to_a_string_column_is_its_text() {
         ),
     ]);
 }
+
+#[test]
+fn a_computed_time_next_to_a_string_is_its_text() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, h DATETIME, s VARCHAR(10))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'09:00:00','2024-01-01 09:00:00','9:00'),(2,'17:00:00','2024-01-02 17:00:00','17:00:00'),(3,NULL,NULL,NULL),(4,'00:00:05','2024-01-03 00:00:05','5'),(5,'23:59:59','2024-01-04 23:59:59','abc')",
+            "OK 5",
+        ),
+        ("SELECT id FROM t WHERE TIME(h) = '9:00' ORDER BY id", ""),
+        (
+            "SELECT id FROM t WHERE TIME(h) = '09:00:00' ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) <= '17:00' ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) < '5' ORDER BY id",
+            "1;2;4;5",
+        ),
+        ("SELECT id FROM t WHERE '9:00' <= TIME(h) ORDER BY id", ""),
+        (
+            "SELECT id FROM t WHERE TIME(h) BETWEEN '09:00' AND '17:00' ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id, TIME(h) = '9:00', TIME(h) <= '17:00', TIME(h) <=> '17:00', TIME(h) <> '9:00', '9:00' < TIME(h) FROM t ORDER BY id",
+            "1|0|1|0|1|0;2|0|0|0|1|0;3|NULL|NULL|0|NULL|NULL;4|0|1|0|1|0;5|0|0|0|1|0",
+        ),
+        ("SELECT id FROM t WHERE tm = '9:00' ORDER BY id", "1"),
+        ("SELECT id FROM t WHERE tm <= '17:00' ORDER BY id", "1;2;4"),
+        (
+            "SELECT id FROM t WHERE tm < CONCAT('9:0', 1) ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id, tm = '9:00', tm <= '17:00', tm IN ('9:00', '17:00') FROM t ORDER BY id",
+            "1|1|1|1;2|0|1|1;3|NULL|NULL|NULL;4|0|1|0;5|0|0|0",
+        ),
+        (
+            "SELECT id FROM t WHERE IFNULL(tm, tm) = '9:00' OR SEC_TO_TIME(TIME_TO_SEC(tm)) = '17:00' ORDER BY id",
+            "",
+        ),
+        ("SELECT id FROM t WHERE TIME(h) IN ('9:00') ORDER BY id", ""),
+        (
+            "SELECT id FROM t WHERE TIME(h) IN ('9:00', '17:00') ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) IN ('9:00', '17:00:00') ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id, TIME(h) IN ('9:00', '17:00:00'), TIME(h) NOT IN ('9:00', '17:00') FROM t ORDER BY id",
+            "1|0|1;2|1|1;3|NULL|NULL;4|0|1;5|0|1",
+        ),
+        (
+            "SELECT TIME('9:00') = '9:00', TIME('9:00') = '09:00:00', TIME'09:00:00' < '9:00', '9:00' IN (TIME('9:00')), '9:00' IN (TIME('9:00'), TIME('10:00'))",
+            "0|1|1|0|0",
+        ),
+        (
+            "SELECT id FROM t WHERE CONCAT(s) < (SELECT MAX(tm) FROM t) ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) = (SELECT s FROM t WHERE id = 1) ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) = (SELECT s FROM t WHERE id = 2) ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) = (SELECT tm FROM t WHERE id = 1) ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) + 0 = (SELECT tm FROM t WHERE id = 1) ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE (id + 90000 - 1) = (SELECT tm FROM t WHERE id = 1) ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE COALESCE(s, 'x') >= (SELECT TIME('17:00')) ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME(h) > 90000 AND TIME(h) < TIME('17:00') + INTERVAL 1 HOUR ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM t HAVING (SELECT TIME(h)) = '9:00' ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON TIME(x.h) = y.s ORDER BY 1, 2",
+            "2|2",
+        ),
+        (
+            "UPDATE t SET s = 'ok' WHERE TIME(h) = '9:00' OR TIME(h) = '17:00:00'",
+            "OK 1",
+        ),
+        (
+            "SELECT id, s FROM t ORDER BY id",
+            "1|9:00;2|ok;3|NULL;4|5;5|abc",
+        ),
+    ]);
+}
+
+#[test]
+fn parameters_next_to_a_time_are_times() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, h DATETIME, s VARCHAR(10))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'09:00:00','2024-01-01 09:00:00','9:00'),(2,'17:00:00','2024-01-02 17:00:00','17:00:00'),(3,NULL,NULL,NULL),(4,'00:00:05','2024-01-03 00:00:05','5')",
+            "OK 4",
+        ),
+        ("SET @a = '9:00', @b = '17:00'", "OK 0"),
+        (
+            "PREPARE p1 FROM 'SELECT id FROM t WHERE TIME(h) BETWEEN ? AND ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE p1 USING @a, @b", "1;2"),
+        (
+            "PREPARE p2 FROM 'SELECT id FROM t WHERE tm BETWEEN ? AND ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE p2 USING @a, @b", "1;2"),
+        (
+            "PREPARE p3 FROM 'SELECT id FROM t WHERE TIME(h) >= ? AND TIME(h) <= ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE p3 USING @a, @b", "1;2"),
+        (
+            "PREPARE p4 FROM 'SELECT id FROM t WHERE TIME(h) IN (?, ?) ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE p4 USING @a, @b", ""),
+        (
+            "PREPARE p5 FROM 'SELECT ? BETWEEN ? AND ?, id, ? BETWEEN tm AND tm, s BETWEEN ? AND ? FROM t ORDER BY id'",
+            "OK 0",
+        ),
+        (
+            "EXECUTE p5 USING @a, @b, @b, @a, @a, @a",
+            "0|1|1|1;0|2|0|0;0|3|NULL|NULL;0|4|0|0",
+        ),
+    ]);
+}

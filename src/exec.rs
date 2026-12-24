@@ -13754,6 +13754,7 @@ fn eval_bool_with_upsert(
                 conform((target, &mut v), (low, &mut lo));
                 conform((target, &mut v), (high, &mut hi));
             } else {
+                times_of_parameters([(target, &mut v), (low, &mut lo), (high, &mut hi)]);
                 let mut kinds = convert::Kinds::default();
                 for (operand, value) in [(target, &v), (low, &lo), (high, &hi)] {
                     if !matches!(value, EvalValue::Null) {
@@ -13848,8 +13849,16 @@ fn eval_bool_with_upsert(
                             std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind)
                         });
                     convert::beside(item, year, &mut iv, &v);
-                    if convert::is_string(&v) && expr_has_any_column(target) {
+                    if convert::is_string(&v)
+                        && (expr_has_any_column(target) || is_time_beside_text(item, &iv, target))
+                    {
                         convert::time_as_text(&mut iv);
+                    }
+                    if convert::is_string(&iv)
+                        && !matches!(target.kind, ExprKind::Column { .. })
+                        && !list.iter().any(expr_has_any_column)
+                    {
+                        convert::time_as_text(&mut v);
                     }
                 }
                 let eq = compare_eval_values_collated(&v, &iv, BinaryOp::Eq, coll, ctx, expr.span)?;
@@ -14253,10 +14262,10 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
         )
     };
     if temporal(left.1) != temporal(right.1) {
-        if expr_has_any_column(right.0) {
+        if expr_has_any_column(right.0) || is_time_beside_text(left.0, left.1, right.0) {
             convert::beside_column(left.1, right.1);
         }
-        if expr_has_any_column(left.0) {
+        if expr_has_any_column(left.0) || is_time_beside_text(right.0, right.1, left.0) {
             convert::beside_column(right.1, left.1);
         }
     }
@@ -14269,6 +14278,34 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
         convert::beside(left.0, constant, left.1, right.1);
         let constant = !expr_has_any_column(right.0);
         convert::beside(right.0, constant, right.1, left.1);
+    }
+}
+
+/// Whether a `TIME` is its text if `other` is a string. Only next to a column of type `TIME` a
+/// string is read as a time, and a parameter takes the type of the time.
+fn is_time_beside_text(expr: &Expr<'_>, value: &EvalValue<'_>, other: &Expr<'_>) -> bool {
+    matches!(value, EvalValue::Time(_))
+        && !matches!(expr.kind, ExprKind::Column { .. })
+        && !matches!(other.kind, ExprKind::Placeholder(_))
+}
+
+/// Strings that are parameters of a `BETWEEN` are read as times if the other operands are times.
+fn times_of_parameters(operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) {
+    let is_parameter = |expr: &Expr<'_>| matches!(expr.kind, ExprKind::Placeholder(_));
+    let is_time = |value: &EvalValue<'_>| matches!(value, EvalValue::Time(_));
+    let mut others = operands.iter().filter(|(expr, _)| !is_parameter(expr));
+    let Some((_, first)) = others.next() else {
+        return;
+    };
+    if !is_time(first) || !others.all(|(_, value)| is_time(value)) {
+        return;
+    }
+    for (expr, value) in operands {
+        if is_parameter(expr)
+            && let convert::ForColumn::As(time) = convert::for_column(ColumnType::Time, value, true)
+        {
+            *value = time;
+        }
     }
 }
 
