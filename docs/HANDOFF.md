@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 990 tests in 64 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 993 tests in 65 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -90,7 +90,11 @@ report and notes on how the code works are in `docs/audit/`.
 
 - `STR_TO_DATE` with a format that is constant but not a literal (`CONCAT('%Y-%m-%d')`) gives a
   `DATETIME`, MySQL a `DATE`; two equal warnings of one row are given once.
-- A `DATETIME(n)` or `TIME(n)` column written directly into a string column has six digits or none.
+- A time in a user variable or parameter has no type, so a string column gets six digits or none of its
+  fraction. Generated string columns and indexes keep that form too, because their keys depend on it.
+- The default of a `TIMESTAMP` column is a time in the zone of whoever inserts; MySQL keeps the moment.
+- A `TIME` column cannot be changed to `DATETIME` (MySQL adds the current date). `ALTER TABLE` often
+  reports 0 affected rows where MySQL counts all.
 - `GRANT SHOW VIEW` and `GRANT CREATE VIEW` give 1064. A `CHECK` on an `AUTO_INCREMENT` column (3818),
   a `CHECK` that is not a condition (3812) and renaming a column that a functional index uses (3837) are
   accepted or give other errors.
@@ -118,6 +122,8 @@ report and notes on how the code works are in `docs/audit/`.
   refused), writes the keys in the session's time zone and ends with a corrupt index. Here the keys are
   computed in UTC with the default settings, and a session for which they would differ does not read
   that index (`src/exec/stored_exprs.rs`).
+- A `DATE` in a number column is `20240102`. MySQL does the same, except that it stores
+  `20240102000000` when `INSERT ... SELECT` reads the date from a column.
 - `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)`: the rows were right. MySQL 8.4.2 and 8.4.10 are wrong here
   unless `optimizer_switch='semijoin=off'`; all differences found by the random comparison went away
   with it. `tests/audit_result_types.rs` pins the correct rows. Run the comparison with semi-joins

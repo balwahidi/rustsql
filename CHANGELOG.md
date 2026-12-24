@@ -14,6 +14,11 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - Upgrade a primary and its replicas together.
 - `CREATE SQL SECURITY INVOKER VIEW` was accepted but had no effect: such views read their tables with the rights of the administrator. They are now checked against the caller's rights. **Views created before the upgrade have lost the clause; create them again.**
 
+### Fixed
+- `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.
+- A `DATETIME(n)` or `TIME(n)` stored in a string column has all `n` fraction digits, as in MySQL, not six or none.
+- Times can be stored in number columns (`20240102030405`), which gave error 1366.
+
 ## `[0.1.0-rc]` — Stages 1–10 Milestone Summary
 
 ### Phase 0 — Evidence-Gated Architecture Lab (Waves A, Gate B, Gate C)

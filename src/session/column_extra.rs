@@ -59,6 +59,7 @@ pub(super) fn default_expr_value(
     };
     let expr = crate::parser::parse_expr_standalone(sql, ctx.config)?;
     let value = eval_single_table_expr_with_alias(&expr, None, None, None, ctx, &[], "default")?;
+    let value = assigned_value(&expr, value, column, None, None, ctx, &[]);
     Ok(Some(value.into_owned()))
 }
 

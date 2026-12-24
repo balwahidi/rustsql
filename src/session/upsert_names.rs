@@ -2,6 +2,7 @@
 //! aliases of `VALUES ... AS v(x, y)`, and the columns of the tables of `INSERT ... SELECT`.
 
 use super::*;
+use crate::ast::CastType;
 
 /// `params` followed by what the assignments read from the source row `row_num`.
 pub(super) fn with_source_row<'a>(
@@ -208,15 +209,23 @@ impl Session {
                 let ExprKind::Column { table, column, .. } = &expr.kind else {
                     return Ok(());
                 };
-                let in_source = source.tables.iter().any(|(shown, schema)| {
-                    table
+                let read = source.tables.iter().find_map(|(shown, schema)| {
+                    let named = table
                         .as_ref()
-                        .is_none_or(|t| t.name.eq_ignore_ascii_case(shown))
-                        && has_column(schema, &column.name)
+                        .is_none_or(|t| t.name.eq_ignore_ascii_case(shown));
+                    schema.find_column(&column.name).filter(|_| named)
                 });
-                if !in_source {
+                let Some((_, read)) = read else {
                     return Ok(());
-                }
+                };
+                // A parameter does not say how many fraction digits its time has.
+                let time = match read.col_type {
+                    ColumnType::Time => Some(CastType::Time(read.temporal_fsp)),
+                    ColumnType::DateTime | ColumnType::Timestamp => {
+                        Some(CastType::DateTime(read.temporal_fsp))
+                    }
+                    _ => None,
+                };
                 let in_target = match table {
                     Some(t) => t.name.eq_ignore_ascii_case(stmt.table.table_name()),
                     None => has_column(&target, &column.name),
@@ -230,6 +239,13 @@ impl Session {
                 let index = source.read.len();
                 source.read.push(expr.clone());
                 expr.kind = replacement(index);
+                if let Some(target) = time {
+                    let value = Box::new(expr.clone());
+                    expr.kind = ExprKind::Cast {
+                        expr: value,
+                        target,
+                    };
+                }
                 Ok(())
             })?;
         }
@@ -283,6 +299,10 @@ impl Session {
         if read.is_empty() {
             // The assignments are still checked.
             read.push(vec![Value::Null; extra]);
+        }
+        let (_, _, target) = self.lookup_table_schema(&stmt.table, false)?;
+        if let Ok(targets) = resolve_insert_column_indices(&target, stmt) {
+            assign_query_rows(&mut rows, &columns[..width], &target, &targets);
         }
         self.config.functions.set_row_params(read);
         let outcome = self.exec_insert_outcome(&rewritten, params, Some((width, rows)))?;

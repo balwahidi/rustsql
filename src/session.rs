@@ -52,7 +52,10 @@ use column_extra::{default_expr_value, stamp_on_update};
 mod dml_forms;
 mod dml_reads;
 mod dml_syntax;
-pub(crate) use alter_plan::{check_algorithm_and_lock, implicit_default, number_rows, plan_alter};
+pub(crate) use alter_plan::{
+    check_algorithm_and_lock, implicit_default, in_session_zone, number_rows, plan_alter,
+    stored_backfill,
+};
 mod lock_alias;
 mod trigger_access;
 mod upsert_names;
@@ -62,23 +65,24 @@ pub(crate) use alter_syntax::{Reshape, reshape};
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
     EvalValue, KeyRange, QueryScope, QueryStore, RowSettings, SnapshotReadCtx, StatementOutcome,
-    TextRows, TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
-    check_constraint_references_column, check_index_parts, classify_param_shapes, client_rows,
-    coerce_dml, coerce_for_column, compute_added_column, compute_altered_columns,
-    compute_generated_columns, compute_inserted_columns, eval_check_constraints,
-    eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
-    eval_scoped_expr, eval_single_table_expr, eval_single_table_expr_with_alias,
-    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
-    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
-    execute_explain_with_options, execute_query_body, execute_select,
-    execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    TextRows, TriggerRowCtx, VirtualSchemas, assign_query_rows, assigned_value,
+    canonicalize_check_constraint_sql, check_constraint_references_column, check_index_parts,
+    classify_param_shapes, client_rows, coerce_dml, coerce_for_column, compute_added_column,
+    compute_altered_columns, compute_generated_columns, compute_inserted_columns,
+    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
+    eval_scalar_expr_with_store, eval_scoped_expr, eval_single_table_expr,
+    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
+    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
+    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, plan_dml_row_ranges, preview_generated_columns,
     project_locked_rows, retain_matching_rows, rewrite_check_constraint_column,
     rewrite_check_constraint_table, rows_are_in_stored_form, single_table_scope,
-    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
-    try_extract_dml_point_pk, validate_check_constraint_expr, validate_deterministic_expr,
+    sort_keyed_join_rows_for_select, sql_like_match, stores_times_as_text, temporal_text,
+    time_as_text, try_execute_select_wire_text, try_extract_dml_point_pk,
+    validate_check_constraint_expr, validate_deterministic_expr,
     validate_multi_table_expr_with_store, validate_multi_table_join_scope,
     validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
     validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
@@ -6893,7 +6897,8 @@ impl Session {
                                 SetAssignmentTarget::UserVar(name),
                                 SetAssignmentValue::Expr(expr),
                             ) => {
-                                let val = self.eval_tableless_expr(expr, params, "field list")?;
+                                let val =
+                                    self.eval_tableless_expr(expr, params, "field list", false)?;
                                 evaluated
                                     .push(EvaluatedAssign::UserVar(name.to_ascii_lowercase(), val));
                             }
@@ -6922,8 +6927,12 @@ impl Session {
                                         ResolvedSetVal::Ident(w.as_ref().to_owned())
                                     }
                                     SetAssignmentValue::Expr(expr) => {
-                                        let v =
-                                            self.eval_tableless_expr(expr, params, "field list")?;
+                                        let v = self.eval_tableless_expr(
+                                            expr,
+                                            params,
+                                            "field list",
+                                            false,
+                                        )?;
                                         ResolvedSetVal::Val(v)
                                     }
                                 };
@@ -7397,6 +7406,7 @@ impl Session {
         expr: &Expr<'_>,
         params: &[Value],
         context: &str,
+        times_as_text: bool,
     ) -> Result<Value, SqlError> {
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
@@ -7418,7 +7428,7 @@ impl Session {
             trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         if !expr_has_subquery(expr) {
-            return eval_scalar_expr_with_store(expr, None, ctx, params, context);
+            return eval_scalar_expr_with_store(expr, None, ctx, params, context, times_as_text);
         }
         let needs = self.expr_virtual_schema_needs(expr);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -7461,7 +7471,16 @@ impl Session {
                         needs.info,
                         Some(user_filter),
                         Some(ctx),
-                        |qs| eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context),
+                        |qs| {
+                            eval_scalar_expr_with_store(
+                                expr,
+                                Some(qs),
+                                ctx,
+                                params,
+                                context,
+                                times_as_text,
+                            )
+                        },
                     );
                 }
                 let mut read = {
@@ -7469,7 +7488,7 @@ impl Session {
                     open_statement_read(&sc, None, self.config.isolation_level, false)
                 };
                 read.run(&sc, None, needs.info, Some(user_filter), Some(ctx), |qs| {
-                    eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context)
+                    eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context, times_as_text)
                 })
             }
             CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
@@ -7500,7 +7519,14 @@ impl Session {
                         ),
                         table_stats: None,
                     };
-                    eval_scalar_expr_with_store(expr, Some(&mut qs), ctx, params, context)
+                    eval_scalar_expr_with_store(
+                        expr,
+                        Some(&mut qs),
+                        ctx,
+                        params,
+                        context,
+                        times_as_text,
+                    )
                 }
                 Some(ActiveTxState::Persistent { overlay }) => {
                     let store = cat.persistent_store_mut().expect("persistent catalog");
@@ -7521,7 +7547,14 @@ impl Session {
                             Some(user_filter),
                         ),
                     };
-                    eval_scalar_expr_with_store(expr, Some(&mut qs), ctx, params, context)
+                    eval_scalar_expr_with_store(
+                        expr,
+                        Some(&mut qs),
+                        ctx,
+                        params,
+                        context,
+                        times_as_text,
+                    )
                 }
                 _ => with_catalog_query_store(
                     cat,
@@ -7529,7 +7562,16 @@ impl Session {
                     needs.info,
                     Some(user_filter),
                     Some(ctx),
-                    |qs| eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context),
+                    |qs| {
+                        eval_scalar_expr_with_store(
+                            expr,
+                            Some(qs),
+                            ctx,
+                            params,
+                            context,
+                            times_as_text,
+                        )
+                    },
                 ),
             },
         }
@@ -8298,9 +8340,9 @@ impl Session {
                 text_rows: None,
                 trigger_rows: self.active_trigger_ctx.as_ref(),
             };
-            eval_scalar_expr_with_store(conn_id_expr, None, ctx, params, "field list")?
+            eval_scalar_expr_with_store(conn_id_expr, None, ctx, params, "field list", false)?
         } else {
-            self.eval_tableless_expr(conn_id_expr, params, "field list")?
+            self.eval_tableless_expr(conn_id_expr, params, "field list", false)?
         };
         let target_id: u32 = match val {
             Value::Int(n) if n >= 0 => n as u32,
@@ -24409,6 +24451,7 @@ fn inherit_charset(column: &mut ColumnDef, ast: &ColumnDefAst<'_>, table: &Table
 
 fn coerce_for_alter_column(
     val: &Value,
+    from: &ColumnDef,
     col: &ColumnDef,
     row_num: usize,
     strict_mode: bool,
@@ -24426,6 +24469,14 @@ fn coerce_for_alter_column(
             Ok(Value::Null)
         };
     }
+    let text;
+    let val = if matches!(val, Value::DateTime(_) | Value::Time(_)) && stores_times_as_text(col) {
+        let value = sql_value_to_eval_value(val.clone());
+        text = Value::Text(temporal_text(&value, from.temporal_fsp));
+        &text
+    } else {
+        val
+    };
     // A column with a character set of its own is checked like any stored value.
     if let ColumnType::Varchar(max_chars) = col.col_type
         && col
@@ -25020,28 +25071,31 @@ pub(crate) fn plan_modify_or_change_column(
     // Convert all existing rows atomically (any conversion/NULL/CHECK error aborts cleanly!).
     let mut new_rows = Vec::with_capacity(existing_rows.len());
     let mut max_ai_val: u64 = 0;
-    for (idx, mut row) in existing_rows.into_iter().enumerate() {
+    for (idx, row) in existing_rows.into_iter().enumerate() {
         let row_num = idx + 1;
-        if !new_col_def.is_generated() {
-            row[col_idx] = coerce_for_alter_column(
-                &row[col_idx],
-                &new_col_def,
-                row_num,
-                ctx.config.strict_mode,
-            )
-            // A NULL that also changes type is a failed conversion to MySQL.
-            .map_err(|err| {
-                if err.errno == 1138 && retyped {
-                    SqlError::data_truncated(&new_col_def.name, row_num)
-                } else {
-                    err
-                }
-            })?;
-        }
-        if new_schema.has_generated_column() {
-            compute_altered_columns(&new_schema, &mut row, ctx.config)?;
-        }
-        eval_check_constraints(&new_schema, &row, ctx, None)?;
+        let row = in_session_zone(ctx, schema, &new_schema, row, |row| {
+            if !new_col_def.is_generated() {
+                row[col_idx] = coerce_for_alter_column(
+                    &row[col_idx],
+                    old_col,
+                    &new_col_def,
+                    row_num,
+                    ctx.config.strict_mode,
+                )
+                // A NULL that also changes type is a failed conversion to MySQL.
+                .map_err(|err| {
+                    if err.errno == 1138 && retyped {
+                        SqlError::data_truncated(&new_col_def.name, row_num)
+                    } else {
+                        err
+                    }
+                })?;
+            }
+            if new_schema.has_generated_column() {
+                compute_altered_columns(&new_schema, row, ctx.config)?;
+            }
+            eval_check_constraints(&new_schema, row, ctx, None)
+        })?;
         if new_col_def.auto_increment
             && let Some(v) = row[col_idx].as_u64()
             && v > 0
@@ -25580,6 +25634,7 @@ fn exec_alter_table_action_persistent(
                 } else {
                     default_val.clone().unwrap_or(Value::Null)
                 };
+                let backfill = stored_backfill(ctx, &col_def, backfill);
                 let unique_index = if col_ast.unique {
                     let idx_name = allocate_auto_index_name(&col_def.name, &schema.indexes);
                     if !col_def.is_generated() && row_count > 1 && !matches!(backfill, Value::Null)
@@ -25704,7 +25759,9 @@ fn exec_alter_table_action_persistent(
                             .map_err(SqlError::from)?;
                         for (_, mut row) in existing {
                             row.push(backfill.clone());
-                            eval_check_constraints(&tmp_schema, &row, ctx, None)?;
+                            in_session_zone(ctx, &tmp_schema, &tmp_schema, row, |row| {
+                                eval_check_constraints(&tmp_schema, row, ctx, None)
+                            })?;
                         }
                     }
                 }
@@ -25723,11 +25780,18 @@ fn exec_alter_table_action_persistent(
                         .scan_rows_in_tx(Some(&*overlay), &storage_key)
                         .map_err(SqlError::from)?;
                     let mut rebuilt_rows = Vec::with_capacity(existing.len());
-                    for (_, mut row) in existing {
-                        row.push(Value::Null);
-                        compute_added_column(&new_schema, &mut row, ctx.config)?;
-                        eval_check_constraints(&new_schema, &row, ctx, None)?;
-                        rebuilt_rows.push(row);
+                    for (_, row) in existing {
+                        rebuilt_rows.push(in_session_zone(
+                            ctx,
+                            &schema,
+                            &new_schema,
+                            row,
+                            |row| {
+                                row.push(Value::Null);
+                                compute_added_column(&new_schema, row, ctx.config)?;
+                                eval_check_constraints(&new_schema, row, ctx, None)
+                            },
+                        )?);
                     }
                     if ctx.config.foreign_key_checks
                         && let Some(ref fk) = foreign_key
@@ -26238,8 +26302,10 @@ fn exec_alter_table_action_persistent(
                 let existing = store
                     .scan_rows_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?;
-                for (_, row) in &existing {
-                    eval_check_constraints(&tmp_schema, row, ctx, Some(chk_ast.span))?;
+                for (_, row) in existing {
+                    in_session_zone(ctx, &tmp_schema, &tmp_schema, row, |row| {
+                        eval_check_constraints(&tmp_schema, row, ctx, Some(chk_ast.span))
+                    })?;
                 }
                 store
                     .alter_table_add_check_in_tx(overlay, &storage_key, chk_def)
@@ -26640,6 +26706,7 @@ fn exec_alter_table_action_in_memory(
                 } else {
                     default_val.clone().unwrap_or(Value::Null)
                 };
+                let backfill = stored_backfill(ctx, &col_def, backfill);
                 let unique_index = if col_ast.unique {
                     let idx_name = allocate_auto_index_name(&col_def.name, &schema.indexes);
                     if !col_def.is_generated() && row_count > 1 && !matches!(backfill, Value::Null)
@@ -26754,7 +26821,9 @@ fn exec_alter_table_action_in_memory(
                         for row in tbl.rows.values() {
                             let mut r = row.clone();
                             r.push(backfill.clone());
-                            eval_check_constraints(&tmp_schema, &r, ctx, None)?;
+                            in_session_zone(ctx, &tmp_schema, &tmp_schema, r, |row| {
+                                eval_check_constraints(&tmp_schema, row, ctx, None)
+                            })?;
                         }
                     }
                 }
@@ -26772,11 +26841,12 @@ fn exec_alter_table_action_in_memory(
                         let tbl = tables.get(&storage_key).expect("table exists");
                         let mut rows = Vec::with_capacity(tbl.rows.len());
                         for row in tbl.rows.values() {
-                            let mut r = row.clone();
-                            r.push(Value::Null);
-                            compute_added_column(&new_schema, &mut r, ctx.config)?;
-                            eval_check_constraints(&new_schema, &r, ctx, None)?;
-                            rows.push(r);
+                            let row = row.clone();
+                            rows.push(in_session_zone(ctx, &schema, &new_schema, row, |row| {
+                                row.push(Value::Null);
+                                compute_added_column(&new_schema, row, ctx.config)?;
+                                eval_check_constraints(&new_schema, row, ctx, None)
+                            })?);
                         }
                         rows
                     };
@@ -27348,7 +27418,9 @@ fn exec_alter_table_action_in_memory(
                 tmp_schema.check_constraints.push(chk_def.clone());
                 let tbl = tables.get(&storage_key).expect("table exists");
                 for row in tbl.rows.values() {
-                    eval_check_constraints(&tmp_schema, row, ctx, Some(chk_ast.span))?;
+                    in_session_zone(ctx, &tmp_schema, &tmp_schema, row.clone(), |row| {
+                        eval_check_constraints(&tmp_schema, row, ctx, Some(chk_ast.span))
+                    })?;
                 }
                 tables
                     .get_mut(&storage_key)
@@ -29900,6 +29972,7 @@ fn compute_upsert_updated_row(
                 row_alias,
                 ctx,
                 params,
+                &schema.columns[col_idx],
             )?;
             coerce_dml(
                 eval_val,
@@ -30211,7 +30284,16 @@ fn stage_and_validate_insert_rows(
                         } else if matches!(expr.kind, ExprKind::DefaultVal) {
                             resolve_insert_default_eval_value(schema, col_idx, ctx)
                         } else {
-                            eval_single_table_expr(expr, None, None, ctx, params, "field list")
+                            let value = eval_single_table_expr(
+                                expr,
+                                None,
+                                None,
+                                ctx,
+                                params,
+                                "field list",
+                            )?;
+                            let column = &schema.columns[col_idx];
+                            Ok(assigned_value(expr, value, column, None, None, ctx, params))
                         }
                     },
                 );
@@ -30721,11 +30803,12 @@ fn exec_insert_in_memory(
                     virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
                     table_stats: None,
                 };
-                let QueryOutput::Rows { columns, rows } =
+                let QueryOutput::Rows { columns, mut rows } =
                     execute_query_body(&mut qs, query, ctx, params)?
                 else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
+                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -31724,11 +31807,12 @@ fn exec_insert_persistent(
                     snapshot: None,
                     virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
                 };
-                let QueryOutput::Rows { columns, rows } =
+                let QueryOutput::Rows { columns, mut rows } =
                     execute_query_body(&mut qs, query, ctx, params)?
                 else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
+                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -33451,10 +33535,15 @@ fn apply_set_assignments(
             resolve_update_default_value(schema, col_idx, ctx)?
         } else {
             let value = match subquery.as_mut() {
-                Some(subquery) if expr_has_subquery(&assign.value) => {
-                    sql_value_to_eval_value(subquery(i, &assign.value, row)?)
+                Some(subquery) if expr_has_subquery(&assign.value) => sql_value_to_eval_value(
+                    subquery(i, &assign.value, row, &schema.columns[col_idx])?,
+                ),
+                _ => {
+                    let value =
+                        eval_scoped_expr(&assign.value, scope, row, ctx, params, "field list")?;
+                    let column = &schema.columns[col_idx];
+                    assigned_value(&assign.value, value, column, Some(scope), None, ctx, params)
                 }
-                _ => eval_scoped_expr(&assign.value, scope, row, ctx, params, "field list")?,
             };
             coerce_dml(
                 value,
@@ -35781,9 +35870,10 @@ fn exec_insert_concurrent(
                         |qs| execute_query_body(qs, query, ctx, params),
                     )?
                 };
-                let QueryOutput::Rows { columns, rows } = out else {
+                let QueryOutput::Rows { columns, mut rows } = out else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
+                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -41693,6 +41783,15 @@ fn evaluate_multi_update_rows(
                         "field list",
                         &mut sq_cache,
                     )?;
+                    let eval_val = assigned_value(
+                        &assign.value,
+                        eval_val,
+                        &bt.schema.columns[col_idx],
+                        Some(scope),
+                        Some(&*qs),
+                        ctx,
+                        params,
+                    );
                     coerce_dml(
                         eval_val,
                         &bt.schema.columns[col_idx],
@@ -45974,7 +46073,8 @@ impl Session {
                             }
                             TriggerSetTarget::UserVar { name, value, .. } => {
                                 self.check_trigger_expr_privileges(value)?;
-                                let val = self.eval_trigger_scalar_expr(value, "trigger SET")?;
+                                let val =
+                                    self.eval_trigger_scalar_expr(value, "trigger SET", false)?;
                                 self.user_vars
                                     .borrow_mut()
                                     .insert(name.to_ascii_lowercase(), val);
@@ -46021,7 +46121,11 @@ impl Session {
                                     ));
                                 }
                                 self.check_trigger_expr_privileges(value)?;
-                                let raw = self.eval_trigger_scalar_expr(value, "field list")?;
+                                let raw = self.eval_trigger_scalar_expr(
+                                    value,
+                                    "field list",
+                                    stores_times_as_text(col_def),
+                                )?;
                                 // The write itself refuses a `NULL` that is still there then.
                                 let coerced = if matches!(raw, Value::Null) {
                                     Value::Null
@@ -46055,7 +46159,7 @@ impl Session {
                     let mut matched = false;
                     for (cond, body) in branches {
                         self.check_trigger_expr_privileges(cond)?;
-                        let val = self.eval_trigger_scalar_expr(cond, "trigger IF")?;
+                        let val = self.eval_trigger_scalar_expr(cond, "trigger IF", false)?;
                         if value_is_truthy(&val) {
                             self.exec_trigger_stmts(body)?;
                             matched = true;
@@ -46078,7 +46182,7 @@ impl Session {
                     let msg = match message_text {
                         Some(e) => {
                             self.check_trigger_expr_privileges(e)?;
-                            let v = self.eval_trigger_scalar_expr(e, "SIGNAL")?;
+                            let v = self.eval_trigger_scalar_expr(e, "SIGNAL", false)?;
                             if matches!(v, Value::Null) {
                                 return Err(SqlError::signal_bad_condition_item_range(
                                     "MESSAGE_TEXT",
@@ -46103,7 +46207,7 @@ impl Session {
                     let errno = match mysql_errno {
                         Some(e) => {
                             self.check_trigger_expr_privileges(e)?;
-                            let v = self.eval_trigger_scalar_expr(e, "SIGNAL")?;
+                            let v = self.eval_trigger_scalar_expr(e, "SIGNAL", false)?;
                             let n = value_as_i128(&v).ok_or_else(|| {
                                 SqlError::signal_bad_condition_item_range(
                                     "MYSQL_ERRNO",
@@ -46169,6 +46273,7 @@ impl Session {
         &mut self,
         expr: &Expr<'_>,
         context: &str,
+        times_as_text: bool,
     ) -> Result<Value, SqlError> {
         let mut refs = Vec::new();
         collect_expr_table_refs(expr, &mut refs);
@@ -46189,7 +46294,7 @@ impl Session {
             )?;
         }
         let _locks = self.acquire_planned_table_locks(tables, views)?;
-        self.eval_expr_standalone(expr, &[], context)
+        self.eval_expr_standalone(expr, &[], context, times_as_text)
     }
 
     fn build_initial_trigger_insert_row(
@@ -47404,7 +47509,12 @@ impl Session {
                                     let ev = resolve_insert_default_eval_value(&schema, cidx, ctx)?;
                                     r.push(eval_val_to_value(ev));
                                 } else {
-                                    r.push(sess.eval_expr_standalone(e, params, "field list")?);
+                                    r.push(sess.eval_expr_standalone(
+                                        e,
+                                        params,
+                                        "field list",
+                                        stores_times_as_text(&schema.columns[cidx]),
+                                    )?);
                                 }
                             }
                             out.push(r);
@@ -47423,7 +47533,7 @@ impl Session {
                                 Some(eff_stmt.table.span()),
                             ));
                         }
-                        let QueryOutput::Rows { columns, rows } =
+                        let QueryOutput::Rows { columns, mut rows } =
                             sess.exec_query_body_for_trigger(query, params)?
                         else {
                             unreachable!("QueryBody always returns Rows");
@@ -47431,6 +47541,7 @@ impl Session {
                         if !rows.is_empty() && columns.len() != target_indices.len() {
                             return Err(SqlError::column_count_mismatch(1));
                         }
+                        assign_query_rows(&mut rows, &columns, &schema, &target_indices);
                         rows
                     }
                 }
@@ -47638,6 +47749,7 @@ impl Session {
                                         row_alias,
                                         u_ctx,
                                         params,
+                                        col_def,
                                     )?;
                                     let strict = u_ctx.config.strict_mode;
                                     coerce_dml(ev, col_def, idx + 1, strict, u_ctx)?
@@ -48086,11 +48198,17 @@ impl Session {
         expr: &Expr<'_>,
         params: &[Value],
         context: &str,
+        times_as_text: bool,
     ) -> Result<Value, SqlError> {
         let ctx = self.make_eval_ctx();
         if !expr_has_subquery(expr) {
-            return eval_single_table_expr_with_alias(expr, None, None, None, ctx, params, context)
-                .map(eval_val_to_value);
+            let value =
+                eval_single_table_expr_with_alias(expr, None, None, None, ctx, params, context)?;
+            return Ok(eval_val_to_value(if times_as_text {
+                time_as_text(expr, value, None, None, ctx, params)
+            } else {
+                value
+            }));
         }
         let needs = self.expr_virtual_schema_needs(expr);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -48150,7 +48268,14 @@ impl Session {
                             Some(user_filter),
                         ),
                     };
-                    eval_scalar_expr_with_store(expr, Some(&mut qs), ctx, params, context)
+                    eval_scalar_expr_with_store(
+                        expr,
+                        Some(&mut qs),
+                        ctx,
+                        params,
+                        context,
+                        times_as_text,
+                    )
                 } else {
                     let (_, views, databases, default_db) =
                         cat.in_memory_all_parts().expect("in-memory catalog");
@@ -48182,7 +48307,14 @@ impl Session {
                         ),
                         table_stats: None,
                     };
-                    eval_scalar_expr_with_store(expr, Some(&mut qs), ctx, params, context)
+                    eval_scalar_expr_with_store(
+                        expr,
+                        Some(&mut qs),
+                        ctx,
+                        params,
+                        context,
+                        times_as_text,
+                    )
                 }
             }
             CatalogBackend::Shared(sc) => {
@@ -48216,7 +48348,16 @@ impl Session {
                     needs.info,
                     Some(user_filter),
                     Some(ctx),
-                    |qs| eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context),
+                    |qs| {
+                        eval_scalar_expr_with_store(
+                            expr,
+                            Some(qs),
+                            ctx,
+                            params,
+                            context,
+                            times_as_text,
+                        )
+                    },
                 )
             }
         }
@@ -48828,6 +48969,15 @@ impl Session {
                                             "field list",
                                             &mut sq_cache,
                                         )?;
+                                        let ev = assigned_value(
+                                            &assign.value,
+                                            ev,
+                                            &entry.1.columns[col_idx],
+                                            Some(&scope),
+                                            Some(&qs),
+                                            ctx,
+                                            params,
+                                        );
                                         coerce_dml(
                                             ev,
                                             &entry.1.columns[col_idx],
@@ -48975,6 +49125,15 @@ impl Session {
                                             "field list",
                                             &mut sq_cache,
                                         )?;
+                                        let ev = assigned_value(
+                                            &assign.value,
+                                            ev,
+                                            &entry.1.columns[col_idx],
+                                            Some(&scope),
+                                            Some(&qs),
+                                            ctx,
+                                            params,
+                                        );
                                         coerce_dml(
                                             ev,
                                             &entry.1.columns[col_idx],
@@ -49179,6 +49338,15 @@ impl Session {
                                                     "field list",
                                                     &mut sq_cache,
                                                 )?;
+                                                let ev = assigned_value(
+                                                    &assign.value,
+                                                    ev,
+                                                    &entry.2.columns[col_idx],
+                                                    Some(&scope),
+                                                    Some(&*qs),
+                                                    ctx,
+                                                    params,
+                                                );
                                                 coerce_dml(
                                                     ev,
                                                     &entry.2.columns[col_idx],

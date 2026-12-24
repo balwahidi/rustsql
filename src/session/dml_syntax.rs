@@ -2,7 +2,7 @@
 //! subqueries in `VALUES` and `SET`, and `VALUES` that read other columns of the new row.
 
 use super::*;
-use crate::exec::{NullRule, eval_dml_set_subquery, expr_reads_columns};
+use crate::exec::{NullRule, eval_dml_set_subquery, expr_reads_columns, table_scope};
 
 /// Whether a `SET` list contains a subquery.
 pub(super) fn assignments_have_subquery(assignments: &[Assignment<'_>]) -> bool {
@@ -11,7 +11,7 @@ pub(super) fn assignments_have_subquery(assignments: &[Assignment<'_>]) -> bool 
 
 /// Evaluates one `SET` value that contains a subquery against the row being updated.
 pub(super) type SetSubquery<'f> =
-    dyn FnMut(usize, &Expr<'_>, &[Value]) -> Result<Value, SqlError> + 'f;
+    dyn FnMut(usize, &Expr<'_>, &[Value], &ColumnDef) -> Result<Value, SqlError> + 'f;
 
 /// Runs `apply` with an evaluator of subqueries in `SET`, reading from `store`.
 pub(super) fn with_set_subqueries<R>(
@@ -23,7 +23,7 @@ pub(super) fn with_set_subqueries<R>(
     apply: impl FnOnce(&mut SetSubquery<'_>) -> Result<R, SqlError>,
 ) -> Result<R, SqlError> {
     let mut caches: Vec<DmlSubqueryCache> = Vec::new();
-    apply(&mut |index, expr, row| {
+    apply(&mut |index, expr, row, column| {
         if caches.len() <= index {
             caches.resize_with(index + 1, DmlSubqueryCache::new);
         }
@@ -36,6 +36,7 @@ pub(super) fn with_set_subqueries<R>(
             ctx,
             params,
             &mut caches[index],
+            stores_times_as_text(column),
         )
     })
 }
@@ -79,7 +80,7 @@ impl Session {
             for expr in row {
                 values.push(if expr_has_subquery(expr) {
                     literal(
-                        self.eval_tableless_expr(expr, params, "field list")?,
+                        self.eval_tableless_expr(expr, params, "field list", true)?,
                         expr.span,
                     )
                 } else {
@@ -189,6 +190,9 @@ pub(super) fn eval_row_reading_columns(
         } else {
             let value =
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;
+            let column = &schema.columns[col_idx];
+            let scope = table_scope(ctx, schema);
+            let value = assigned_value(expr, value, column, Some(&scope), None, ctx, params);
             sql_value_to_eval_value(value.to_sql_value(expr.span)?)
         };
         let col = &schema.columns[col_idx];
