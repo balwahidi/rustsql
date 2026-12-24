@@ -40,7 +40,8 @@ const size = (n) => render(n, null).length;
       };
       const differs = async (node) => {
         const m = await run(conns.my, node), x = await run(conns[key], node);
-        if (!r.dml) return compare(m, x, r.ordered);
+        // Without the ORDER BY at the end the order means nothing.
+        if (!r.dml) return compare(m, x, r.ordered && /ORDER BY/.test(node.t ?? ""));
         for (let i = 0; i < 3; i++) { const c = compare(m[i], x[i], true); if (c) return c; }
         return null;
       };
