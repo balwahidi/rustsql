@@ -359,7 +359,7 @@ fn explained(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, &format!("EXPLAIN {sql}"))
         .into_iter()
         .map(|row| {
-            [&row[2], &row[3], &row[5], &row[9]]
+            [&row[2], &row[4], &row[6], &row[11]]
                 .map(String::as_str)
                 .join(" ")
         })

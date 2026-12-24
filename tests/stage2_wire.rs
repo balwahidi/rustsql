@@ -1137,14 +1137,6 @@ fn wire_startup_session_queries_and_strict_mode_rejections() {
 
     // Semantic-changing unsupported settings MUST fail explicitly (never silently ignored).
     for bad_sql in [
-        "SET SESSION sql_mode = 'ANSI_QUOTES'",
-        "SET SESSION sql_mode = 'STRICT_ALL_TABLES,REAL_AS_FLOAT'",
-        "SET SESSION sql_mode = ''",
-        "SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'",
-        "SET SESSION time_zone = '+02:00'",
-        "SET NAMES latin1",
-        "SET NAMES utf8mb4 COLLATE utf8mb4_bogus_ci",
-        "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
         "SET SESSION autocommit = 2",
         "SET SESSION autocommit = 'bogus'",
     ] {

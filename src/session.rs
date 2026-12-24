@@ -1,4 +1,9 @@
 use std::borrow::Cow;
+mod client_rules;
+mod client_show;
+mod full_group_by;
+pub(crate) mod sysvars;
+
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -94,8 +99,8 @@ use crate::storage::{
     build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
-    lob_max_bytes, lob_type_name, truncate_datetime_us_to_fsp,
+    ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, lob_max_bytes, lob_type_name,
+    truncate_datetime_us_to_fsp,
 };
 use dml_syntax::SetSubquery;
 
@@ -805,27 +810,17 @@ pub struct SessionConfig {
     /// Slow-query log path — populated ONLY for SUPER / unauthenticated sessions so
     /// `@@slow_query_log_file` never leaks host filesystem paths to unprivileged users.
     pub slow_query_log_file: Option<String>,
+    /// `@@sql_mode` as bits; the mode fields above and `strict_mode` win over them.
+    #[doc(hidden)]
+    pub sql_modes: u32,
+    /// Session values of the system variables that have no field of their own.
+    #[doc(hidden)]
+    pub vars: BTreeMap<&'static str, String>,
+    #[doc(hidden)]
+    pub globals: sysvars::Globals,
 }
 
 impl SessionConfig {
-    /// Returns the effective `@@sql_mode` string for this session.
-    pub fn effective_sql_mode(&self) -> String {
-        let mut out = String::from("STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION");
-        if self.no_backslash_escapes {
-            out.push_str(",NO_BACKSLASH_ESCAPES");
-        }
-        if self.ansi_quotes {
-            out.push_str(",ANSI_QUOTES");
-        }
-        if self.pipes_as_concat {
-            out.push_str(",PIPES_AS_CONCAT");
-        }
-        if self.no_auto_value_on_zero {
-            out.push_str(",NO_AUTO_VALUE_ON_ZERO");
-        }
-        out
-    }
-
     // Stage 7: formatted `CURRENT_USER()` identity (`user@host`).
     pub fn current_user_display(&self) -> String {
         match &self.current_user {
@@ -839,6 +834,9 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             strict_mode: true,
+            sql_modes: sysvars::DEFAULT_SQL_MODES,
+            vars: BTreeMap::new(),
+            globals: Default::default(),
             found_rows: false,
             no_backslash_escapes: false,
             no_auto_value_on_zero: false,
@@ -1725,6 +1723,10 @@ pub struct Session {
     replication_server: Option<Arc<crate::replication::ReplicationServer>>,
     // Block Q2: bounded per-session prepared-statement plan cache (capacity 256).
     plan_cache: PreparedPlanCache,
+    tx_options: client_rules::TxOptions,
+    handshake_collation: Option<u8>,
+    /// Protocol version and cipher of an encrypted connection.
+    tls: Option<(String, String)>,
 }
 
 const MAX_PREPARED_PLAN_CACHE_ENTRIES: usize = 256;
@@ -1844,6 +1846,9 @@ impl Session {
             replica_controller: None,
             replication_server: None,
             plan_cache: PreparedPlanCache::default(),
+            tx_options: Default::default(),
+            handshake_collation: None,
+            tls: None,
         }
     }
 
@@ -1889,6 +1894,9 @@ impl Session {
             replica_controller: None,
             replication_server: None,
             plan_cache: PreparedPlanCache::default(),
+            tx_options: Default::default(),
+            handshake_collation: None,
+            tls: None,
         }
     }
 
@@ -1932,7 +1940,10 @@ impl Session {
             }
         }
         config.functions.share_locks(catalog.user_locks());
-        Self {
+        config.globals = catalog.globals.clone();
+        let mut autocommit = true;
+        sysvars::apply_globals(&mut config, &mut autocommit);
+        let mut session = Self {
             config,
             catalog: CatalogBackend::Shared(catalog),
             autocommit: true,
@@ -1960,7 +1971,12 @@ impl Session {
             replica_controller: None,
             replication_server: None,
             plan_cache: PreparedPlanCache::default(),
-        }
+            tx_options: Default::default(),
+            handshake_collation: None,
+            tls: None,
+        };
+        session.autocommit = autocommit;
+        session
     }
 
     // Stage 7: attach server auth store and query cancellation handles.
@@ -2141,7 +2157,7 @@ impl Session {
             CatalogBackend::Shared(sc) => (Some(sc), None),
             CatalogBackend::Owned(cat) => (None, Some(cat)),
         };
-        crate::perf_schema::build_performance_schema_tables(
+        let mut tables = crate::perf_schema::build_performance_schema_tables(
             &self.session_counters,
             self.observability.as_ref(),
             self.runtime_config
@@ -2149,7 +2165,15 @@ impl Session {
                 .filter(|_| self.caller_has_super()),
             shared_cat,
             owned_cat,
-        )
+        );
+        for (name, global) in [("global_variables", true), ("session_variables", false)] {
+            let rows = crate::exec::list_sysvars(self.make_eval_ctx(), global);
+            tables.insert(
+                name.to_owned(),
+                crate::perf_schema::variables_table(name, rows),
+            );
+        }
+        tables
     }
 
     pub(crate) fn compute_deadline(&self) -> Option<Instant> {
@@ -2208,7 +2232,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline: self.compute_deadline(),
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -2269,6 +2293,13 @@ impl Session {
         self.user_vars.borrow_mut().clear();
         self.live_database_override = None;
         self.locked_tables.clear();
+        self.reset_tx_options();
+        self.config.vars.clear();
+        self.config.set_sql_modes(sysvars::DEFAULT_SQL_MODES);
+        sysvars::apply_globals(&mut self.config, &mut self.autocommit);
+        if let Some(id) = self.handshake_collation {
+            self.set_handshake_collation(id);
+        }
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -2448,6 +2479,11 @@ impl Session {
         let Some(tx) = self.active_tx.take() else {
             return Ok(());
         };
+        // The buffered rows hold session values, whatever statement ends the transaction.
+        let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
+            tz_offset_us: self.config.tz_offset_us(),
+            ..crate::stmt_env::get()
+        });
         match tx.state {
             ActiveTxState::ReadOnly => Ok(()),
             ActiveTxState::InMemory { tables, has_writes } => {
@@ -2652,6 +2688,10 @@ impl Session {
             && self.active_tx.is_none()
             && !self.config.force_full_scan
             && dml_forms::is_plain_select(s)
+            && self.results_charset().is_none()
+            && !self.config.is_serializable()
+            && !self.config.has_mode(sysvars::MODE_ONLY_FULL_GROUP_BY)
+            && self.select_limit().is_none()
             && is_wire_text_select_candidate(s, self.config.database.as_deref())
             && let CatalogBackend::Shared(sc_ref) = &self.catalog
         {
@@ -2902,8 +2942,11 @@ impl Session {
                 let Statement::Select(ref s) = *cached.stmt else {
                     return Err(SqlError::unsupported("unexpected cached statement", None));
                 };
-                this.exec_query_stmt_inner(QueryRef::Select(s), params, false)
-                    .map(|(out, _)| out)
+                this.with_stmt_env(client_rules::flags(&cached.stmt), |this| {
+                    this.apply_tx_rules(&cached.stmt)?;
+                    this.exec_query_stmt_inner(QueryRef::Select(s), params, false)
+                        .map(|(out, _)| out)
+                })
             };
             let res = if self.config.database.as_deref() == prepare_db {
                 run_cached(self)
@@ -2975,7 +3018,10 @@ impl Session {
                     this.check_cancelled_no_lock()
                         .and_then(|()| reject_unsupported_nested_locks(&stmt))
                         .and_then(|()| this.check_stmt_privileges(&stmt))?;
-                    this.exec_query_stmt_inner(QueryRef::Select(s), params, true)
+                    this.with_stmt_env(client_rules::flags(&stmt), |this| {
+                        this.apply_tx_rules(&stmt)?;
+                        this.exec_query_stmt_inner(QueryRef::Select(s), params, true)
+                    })
                 } else {
                     this.execute_statement(&stmt, params).map(|o| (o, None))
                 }
@@ -4257,6 +4303,10 @@ impl Session {
             | Statement::Use(_)
             | Statement::Begin
             | Statement::BeginConsistentSnapshot
+            | Statement::StartTransaction { .. }
+            | Statement::EndTransaction { .. }
+            | Statement::ShowExtra { .. }
+            | Statement::ShowWhere { .. }
             | Statement::Commit
             | Statement::Rollback
             | Statement::Savepoint(_)
@@ -5137,7 +5187,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -5320,7 +5370,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -5466,7 +5516,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -5583,7 +5633,9 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         self.config.functions.begin_statement(self.last_insert_id);
-        let result = self.execute_statement_inner(stmt, params);
+        let result = self.with_stmt_env(client_rules::flags(stmt), |this| {
+            this.execute_statement_inner(stmt, params)
+        });
         self.end_function_statement(Self::outcome_of(result.as_ref()));
         result
     }
@@ -5607,6 +5659,56 @@ impl Session {
                 .functions
                 .watch_connection(connections, self.config.connection_id);
         }
+    }
+
+    /// The character set of the client's statements, where it is not UTF-8.
+    pub(crate) fn client_charset(&self) -> Option<crate::charset::Narrow> {
+        crate::charset::Narrow::of(self.config.vars.get("character_set_client")?)
+    }
+
+    pub(crate) fn results_charset(&self) -> Option<crate::charset::Narrow> {
+        crate::charset::Narrow::of(&self.config.character_set_results)
+    }
+
+    /// The character set and collation the client named in its handshake.
+    pub(crate) fn set_handshake_collation(&mut self, id: u8) {
+        let Some((charset, collation)) = sysvars::handshake_collation(id) else {
+            return;
+        };
+        if charset != "utf8mb4" {
+            self.config
+                .vars
+                .insert("character_set_client", charset.to_owned());
+            self.config
+                .vars
+                .insert("character_set_connection", charset.to_owned());
+            self.config.character_set_results = charset.to_owned();
+        }
+        self.config.collation_connection = collation.to_owned();
+        self.handshake_collation = Some(id);
+    }
+
+    pub(crate) fn set_tls(&mut self, tls: Option<(String, String)>) {
+        self.tls = tls;
+    }
+
+    /// `Ssl_cipher` and `Ssl_version`, empty on a connection without TLS.
+    fn add_tls_status(&self, rows: &mut Vec<(&'static str, String)>) {
+        let (version, cipher) = self.tls.clone().unwrap_or_default();
+        for (name, value) in [("Ssl_cipher", cipher), ("Ssl_version", version)] {
+            let at = rows.partition_point(|(other, _)| *other < name);
+            rows.insert(at, (name, value));
+        }
+    }
+
+    /// The session's `wait_timeout`, if it or the server set one.
+    pub(crate) fn wait_timeout(&self) -> Option<Duration> {
+        let secs = self.config.vars.get("wait_timeout")?.parse().ok()?;
+        Some(Duration::from_secs(secs))
+    }
+
+    pub(crate) fn net_read_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.net_read_timeout.max(1))
     }
 
     /// Hands what the statement's functions left to the session.
@@ -5650,6 +5752,10 @@ impl Session {
         if matches!(stmt, Statement::ShowWarnings) {
             self.config.functions.keep_found_rows();
             return Ok(self.exec_show_warnings());
+        }
+        if let Some(out) = self.exec_show_diagnostics(stmt) {
+            self.config.functions.keep_found_rows();
+            return Ok(out);
         }
         if matches!(stmt, Statement::EmptyComment) {
             return Ok(QueryOutput::Exec {
@@ -5727,6 +5833,9 @@ impl Session {
                 }
                 Ok(())
             })
+            .and_then(|()| self.apply_tx_rules(stmt))
+            .and_then(|()| self.check_safe_update(stmt))
+            .and_then(|()| self.check_required_key(stmt))
         {
             self.record_error_warning(&err);
             return Err(err);
@@ -5834,44 +5943,8 @@ impl Session {
             Statement::Use(ident) => {
                 return self.use_database(ident.name.as_ref(), Some(ident.span));
             }
-            Statement::Begin => {
-                if self.active_tx.is_some() {
-                    self.commit_active_tx()?;
-                }
-                // MySQL 8.4 parity: starting an explicit transaction implicitly releases LOCK TABLES.
-                self.locked_tables.clear();
-                self.active_tx = Some(match &self.catalog {
-                    CatalogBackend::Owned(_) => ActiveTx::read_only(),
-                    CatalogBackend::Shared(sc) => ActiveTx::concurrent(sc),
-                });
-                Ok(QueryOutput::Exec {
-                    matched_rows: 0,
-                    changed_rows: 0,
-                    affected_rows: 0,
-                })
-            }
-            Statement::BeginConsistentSnapshot => {
-                if self.active_tx.is_some() {
-                    self.commit_active_tx()?;
-                }
-                // MySQL 8.4 parity: starting an explicit transaction implicitly releases LOCK TABLES.
-                self.locked_tables.clear();
-                self.active_tx = Some(match &self.catalog {
-                    CatalogBackend::Owned(_) => ActiveTx::read_only(),
-                    CatalogBackend::Shared(sc) => {
-                        let mut tx = ConcurrentTx::new(sc);
-                        // Under READ COMMITTED, statements use statement-scoped snapshots and never
-                        // read `tx.read_view`, so eagerly pinning a transaction-level ReadView here
-                        // would block MVCC undo reclamation until transaction end.
-                        if self.config.isolation_level == IsolationLevel::RepeatableRead {
-                            tx.read_view = Some(sc.mvcc().register_snapshot());
-                        }
-                        ActiveTx {
-                            state: ActiveTxState::Concurrent(Box::new(tx)),
-                            savepoints: Vec::new(),
-                        }
-                    }
-                });
+            Statement::Begin | Statement::BeginConsistentSnapshot => {
+                self.begin_transaction(matches!(stmt, Statement::BeginConsistentSnapshot))?;
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
                     changed_rows: 0,
@@ -5879,15 +5952,37 @@ impl Session {
                 })
             }
             Statement::Commit => {
-                self.commit_active_tx()?;
+                self.end_transaction(true, None, None)?;
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
                     changed_rows: 0,
                     affected_rows: 0,
                 })
             }
+            Statement::EndTransaction {
+                commit,
+                chain,
+                release,
+            } => {
+                self.end_transaction(*commit, *chain, *release)?;
+                Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                })
+            }
+            Statement::StartTransaction { snapshot, .. } => {
+                self.begin_transaction(*snapshot)?;
+                Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                })
+            }
+            Statement::ShowExtra { kind, like } => self.exec_show_extra(*kind, like.as_deref()),
+            Statement::ShowWhere { show, filter } => self.exec_show_where(show, filter, params),
             Statement::Rollback => {
-                self.active_tx = None;
+                self.end_transaction(false, None, None)?;
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
                     changed_rows: 0,
@@ -5962,6 +6057,32 @@ impl Session {
             self.record_error_warning(err);
         }
         result
+    }
+
+    fn begin_transaction(&mut self, snapshot: bool) -> Result<(), SqlError> {
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+        // MySQL 8.4 parity: starting an explicit transaction implicitly releases LOCK TABLES.
+        self.locked_tables.clear();
+        self.active_tx = Some(match &self.catalog {
+            CatalogBackend::Owned(_) => ActiveTx::read_only(),
+            CatalogBackend::Shared(sc) if snapshot => {
+                let mut tx = ConcurrentTx::new(sc);
+                // Under READ COMMITTED, statements use statement-scoped snapshots and never
+                // read `tx.read_view`, so eagerly pinning a transaction-level ReadView here
+                // would block MVCC undo reclamation until transaction end.
+                if self.config.isolation_level == IsolationLevel::RepeatableRead {
+                    tx.read_view = Some(sc.mvcc().register_snapshot());
+                }
+                ActiveTx {
+                    state: ActiveTxState::Concurrent(Box::new(tx)),
+                    savepoints: Vec::new(),
+                }
+            }
+            CatalogBackend::Shared(sc) => ActiveTx::concurrent(sc),
+        });
+        Ok(())
     }
 
     fn exec_savepoint(&mut self, name: &Ident<'_>) -> QueryOutput {
@@ -6114,52 +6235,27 @@ impl Session {
                 charset,
                 collation,
                 span,
+                character_set,
             } => {
-                if !charset.eq_ignore_ascii_case("utf8mb4") {
-                    return Err(SqlError::invalid_setting(
-                        "character_set_client",
-                        charset.as_ref(),
-                        "only 'utf8mb4' is supported",
-                        Some(*span),
-                    ));
+                sysvars::set_names(
+                    &mut self.config,
+                    charset.as_ref(),
+                    collation.as_deref(),
+                    *span,
+                )?;
+                if *character_set {
+                    // `SET CHARACTER SET` leaves the connection on the database's collation.
+                    self.config.vars.remove("character_set_connection");
+                    self.config.collation_connection =
+                        self.active_database_collation().name().to_owned();
                 }
-                match collation.as_deref() {
-                    None => {
-                        self.config.collation_connection = "utf8mb4_0900_ai_ci".to_owned();
-                    }
-                    Some(c) => match Collation::from_name(c) {
-                        Some(coll) if coll.charset_name() == "utf8mb4" => {
-                            self.config.collation_connection = coll.name().to_owned();
-                        }
-                        _ => {
-                            return Err(SqlError::invalid_setting(
-                                "collation_connection",
-                                c,
-                                "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci, utf8mb4_general_ci, utf8mb4_0900_as_cs, utf8mb4_0900_bin",
-                                Some(*span),
-                            ));
-                        }
-                    },
-                }
-                self.config.character_set_results = "utf8mb4".to_owned();
             }
-            SetStmt::TransactionIsolation { level, span } => match level.as_str() {
-                "REPEATABLE READ" => {
-                    self.check_replica_isolation(IsolationLevel::RepeatableRead)?;
-                    self.config.isolation_level = IsolationLevel::RepeatableRead;
-                }
-                "READ COMMITTED" => {
-                    self.config.isolation_level = IsolationLevel::ReadCommitted;
-                }
-                _ => {
-                    return Err(SqlError::invalid_setting(
-                        "transaction_isolation",
-                        level,
-                        "supported isolation levels: REPEATABLE READ, READ COMMITTED",
-                        Some(*span),
-                    ));
-                }
-            },
+            SetStmt::Transaction {
+                scope,
+                isolation,
+                read_only,
+                span,
+            } => self.exec_set_transaction(*scope, isolation.as_deref(), *read_only, *span)?,
             SetStmt::Assignments(items) => {
                 // Two-phase evaluation: evaluate all RHS expressions against the pre-statement
                 // snapshot first (matching MySQL 8.4 atomic `@a = @b, @b = @a` and
@@ -6237,6 +6333,7 @@ impl Session {
                     let mut staged_persist_writes: Vec<crate::runtime_config::DynamicGlobalValue> =
                         Vec::new();
                     let mut user_var_writes: Vec<(String, Value)> = Vec::new();
+                    let mut stored_global_writes = Vec::new();
 
                     for entry in evaluated {
                         match entry {
@@ -6274,6 +6371,23 @@ impl Session {
                                 if name.eq_ignore_ascii_case("gtid_purged") {
                                     continue;
                                 }
+                                if let Some(var) =
+                                    sysvars::find(name).filter(|v| v.is_stored_global())
+                                {
+                                    if scope != SetScope::Global {
+                                        return Err(SqlError::unsupported(
+                                            "SET PERSIST is not supported for this variable",
+                                            Some(span),
+                                        ));
+                                    }
+                                    if !self.caller_is_super_or_admin() {
+                                        return Err(SqlError::super_privilege_required(Some(span)));
+                                    }
+                                    let value =
+                                        sysvars::global_value(var, &val, &self.config, span)?;
+                                    stored_global_writes.push((var.name, value));
+                                    continue;
+                                }
                                 let dyn_val = self
                                     .validate_global_sysvar_assignment(scope, name, &val, span)?;
                                 if matches!(scope, SetScope::Global | SetScope::Persist) {
@@ -6287,6 +6401,7 @@ impl Session {
                     }
 
                     self.check_replica_isolation(staged_config.isolation_level)?;
+                    self.check_time_zone_backend(staged_config.tz_offset_us())?;
                     // Reject combining PERSIST/PERSIST_ONLY with an implicit autocommit=1 commit
                     // inside an active transaction so disk and live state can never diverge if the
                     // commit fails.
@@ -6324,6 +6439,11 @@ impl Session {
 
                     if will_implicitly_commit {
                         self.commit_active_tx()?;
+                    }
+                    for (name, value) in stored_global_writes {
+                        self.config.globals.set(name, value.clone());
+                        // The staged configuration replaces this one below.
+                        staged_config.globals.set(name, value);
                     }
                     if !staged_global_writes.is_empty() {
                         if staged_persist_writes.is_empty()
@@ -6444,16 +6564,12 @@ impl Session {
             "default_storage_engine",
             "gtid_mode",
             "lower_case_table_names",
-            "time_zone",
             "slow_query_log",
             "slow_query_log_file",
             "secure_file_priv",
             "backup_dir",
             "tls_cert",
             "tls_key",
-            "auto_increment_increment",
-            "auto_increment_offset",
-            "wait_timeout",
         ];
         const KNOWN_SESSION_SYSVARS: &[&str] = &[
             "sql_mode",
@@ -6675,7 +6791,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -7513,7 +7629,7 @@ impl Session {
                 cancel_flag: self.cancel_flag.as_deref(),
                 deadline: self.compute_deadline(),
                 last_insert_id: self.last_insert_id,
-                now_utc_us: current_utc_datetime_us_precise(),
+                now_utc_us: self.config.now_us(),
                 active_views: &[],
                 string_wire_params: &self.active_string_wire_params,
                 user_vars: Some(&self.user_vars),
@@ -8109,6 +8225,7 @@ impl Session {
             shared_cat,
             owned_cat,
         );
+        self.add_tls_status(&mut rows);
         if let Some(pat) = like {
             let pat_lc = pat.to_ascii_lowercase();
             rows.retain(|(name, _)| sql_like_match(&name.to_ascii_lowercase(), &pat_lc, '\\'));
@@ -8582,7 +8699,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -9099,7 +9216,7 @@ impl Session {
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
         }
-        let now_us = current_utc_datetime_us_precise();
+        let now_us = self.config.now_us();
         let mut out_rows = Vec::with_capacity(tables.len());
 
         for qt in tables {
@@ -9330,6 +9447,24 @@ impl Session {
         params: &[Value],
         capture_template: bool,
     ) -> Result<(QueryOutput, Option<CachedSelectTemplate>), SqlError> {
+        // `SERIALIZABLE` reads lock, and `sql_select_limit` limits.
+        if let QueryRef::Select(s) = query {
+            let lock = self.serializable_read(s.lock) && s.from.is_some();
+            let limit = if s.limit.is_none() {
+                self.select_limit()
+            } else {
+                None
+            };
+            if lock || limit.is_some() {
+                let mut changed = s.clone();
+                if lock {
+                    changed.lock = Some(client_rules::share_lock());
+                }
+                changed.limit = changed.limit.or(limit);
+                // A template of the changed statement must not answer the original one.
+                return self.exec_query_stmt_inner(QueryRef::Select(&changed), params, false);
+            }
+        }
         if let QueryRef::Select(s) = query
             && let Some(lock_clause) = s.lock
             && matches!(self.catalog, CatalogBackend::Shared(_))
@@ -9359,7 +9494,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -9608,7 +9743,7 @@ impl Session {
                 cancel_flag: self.cancel_flag.as_deref(),
                 deadline,
                 last_insert_id: self.last_insert_id,
-                now_utc_us: current_utc_datetime_us_precise(),
+                now_utc_us: self.config.now_us(),
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
@@ -9634,7 +9769,7 @@ impl Session {
         let mut inserted = None;
         let records = rows.as_ref().map_or(0, |(_, rows)| rows.len() as u64);
         let deadline = self.compute_deadline();
-        let now_utc_us = current_utc_datetime_us_precise();
+        let now_utc_us = self.config.now_us();
 
         let initial_auto_inc = stmt.auto_increment_start.unwrap_or(1).max(1);
         let session_db = self.config.database.clone();
@@ -10537,7 +10672,7 @@ impl Session {
                 cancel_flag: self.cancel_flag.as_deref(),
                 deadline,
                 last_insert_id: self.last_insert_id,
-                now_utc_us: current_utc_datetime_us_precise(),
+                now_utc_us: self.config.now_us(),
                 active_views: &active_views,
                 string_wire_params: &[],
                 user_vars: None,
@@ -11137,7 +11272,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -12696,7 +12831,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -12813,7 +12948,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -12948,7 +13083,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -13299,7 +13434,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -13447,7 +13582,10 @@ impl Session {
                         let before_image = BeforeImage {
                             table_id: meta.table_id,
                             key: raw_pk,
-                            prev_row: Some(old_row.clone()),
+                            prev_row: Some(crate::stmt_env::stored_row(
+                                &meta.schema.columns,
+                                old_row.clone(),
+                            )),
                         };
                         store
                             .apply_row_updates_in_tx(
@@ -13519,7 +13657,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -13642,7 +13780,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -13698,7 +13836,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us_precise(),
+            now_utc_us: self.config.now_us(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -14777,17 +14915,6 @@ fn parse_long_query_time_us(val: &ResolvedSetVal, span: Span) -> Result<Option<u
     }
 }
 
-/// Character sets that `mysqldump` names around a view, after the client that created it. The
-/// session stays `utf8mb4`: statement text that is not UTF-8 is rejected, never reinterpreted.
-fn is_dump_charset(name: &str) -> bool {
-    [
-        "utf8mb4", "utf8mb3", "utf8", "ascii", "latin1", "latin2", "cp850", "cp852", "cp866",
-        "cp1250", "cp1251", "cp1256", "cp1257",
-    ]
-    .iter()
-    .any(|known| name.eq_ignore_ascii_case(known))
-}
-
 fn apply_sysvar_assignment(
     cfg: &mut SessionConfig,
     autocommit: &mut bool,
@@ -14796,88 +14923,10 @@ fn apply_sysvar_assignment(
     span: Span,
 ) -> Result<(), SqlError> {
     let lower = var_name.to_ascii_lowercase();
+    if let Some(done) = sysvars::assign(cfg, &lower, val, span) {
+        return done;
+    }
     match lower.as_str() {
-        "sql_mode" => match val {
-            ResolvedSetVal::Default => {
-                cfg.strict_mode = true;
-                cfg.no_backslash_escapes = false;
-                cfg.no_auto_value_on_zero = false;
-                cfg.ansi_quotes = false;
-                cfg.pipes_as_concat = false;
-                Ok(())
-            }
-            ResolvedSetVal::Val(Value::Text(mode)) | ResolvedSetVal::Ident(mode) => {
-                let mut has_strict_all = false;
-                let mut no_backslash_escapes = false;
-                let mut no_auto_value_on_zero = false;
-                let mut ansi_quotes = false;
-                let mut pipes_as_concat = false;
-                for raw in mode.split(',') {
-                    let token = raw.trim();
-                    if token.is_empty() {
-                        continue;
-                    }
-                    if token.eq_ignore_ascii_case("STRICT_ALL_TABLES") {
-                        has_strict_all = true;
-                    } else if token.eq_ignore_ascii_case("NO_ENGINE_SUBSTITUTION") {
-                        // Always active.
-                    } else if token.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES") {
-                        no_backslash_escapes = true;
-                    } else if token.eq_ignore_ascii_case("NO_AUTO_VALUE_ON_ZERO") {
-                        no_auto_value_on_zero = true;
-                    } else if token.eq_ignore_ascii_case("ANSI_QUOTES") {
-                        ansi_quotes = true;
-                    } else if token.eq_ignore_ascii_case("PIPES_AS_CONCAT") {
-                        pipes_as_concat = true;
-                    } else {
-                        return Err(SqlError::invalid_setting(
-                            "sql_mode",
-                            mode,
-                            &format!("unsupported sql_mode token '{token}'"),
-                            Some(span),
-                        ));
-                    }
-                }
-                // `mysqldump` and phpMyAdmin set NO_AUTO_VALUE_ON_ZERO alone. That is accepted
-                // for its effect on zero; strict mode stays on whatever the list says.
-                if !has_strict_all && !no_auto_value_on_zero {
-                    return Err(SqlError::invalid_setting(
-                        "sql_mode",
-                        mode,
-                        "STRICT_ALL_TABLES is required and cannot be disabled",
-                        Some(span),
-                    ));
-                }
-                cfg.strict_mode = true;
-                cfg.no_backslash_escapes = no_backslash_escapes;
-                cfg.no_auto_value_on_zero = no_auto_value_on_zero;
-                cfg.ansi_quotes = ansi_quotes;
-                cfg.pipes_as_concat = pipes_as_concat;
-                Ok(())
-            }
-            _ => Err(SqlError::invalid_setting(
-                "sql_mode",
-                &val.display_for_error(),
-                "expected sql_mode string",
-                Some(span),
-            )),
-        },
-        "time_zone" => match val {
-            ResolvedSetVal::Default => Ok(()),
-            ResolvedSetVal::Val(Value::Text(tz)) | ResolvedSetVal::Ident(tz)
-                if tz == "+00:00"
-                    || tz.eq_ignore_ascii_case("UTC")
-                    || tz.eq_ignore_ascii_case("SYSTEM") =>
-            {
-                Ok(())
-            }
-            _ => Err(SqlError::invalid_setting(
-                "time_zone",
-                &val.display_for_error(),
-                "only '+00:00', 'UTC', and 'SYSTEM' are supported",
-                Some(span),
-            )),
-        },
         "autocommit" => {
             *autocommit = parse_bool_setting("autocommit", val, true, span)?;
             Ok(())
@@ -14958,77 +15007,6 @@ fn apply_sysvar_assignment(
             cfg.sql_log_bin = parse_bool_setting("sql_log_bin", val, true, span)?;
             Ok(())
         }
-        "character_set_client" | "character_set_connection" => match val {
-            ResolvedSetVal::Default => Ok(()),
-            ResolvedSetVal::Val(Value::Text(cs)) | ResolvedSetVal::Ident(cs)
-                if is_dump_charset(cs) =>
-            {
-                Ok(())
-            }
-            _ => Err(SqlError::invalid_setting(
-                &lower,
-                &val.display_for_error(),
-                "only 'utf8mb4' is supported",
-                Some(span),
-            )),
-        },
-        "character_set_results" => match val {
-            ResolvedSetVal::Default | ResolvedSetVal::Val(Value::Null) => {
-                cfg.character_set_results = "utf8mb4".to_owned();
-                Ok(())
-            }
-            ResolvedSetVal::Val(Value::Text(cs)) | ResolvedSetVal::Ident(cs)
-                if is_dump_charset(cs) =>
-            {
-                cfg.character_set_results = "utf8mb4".to_owned();
-                Ok(())
-            }
-            ResolvedSetVal::Val(Value::Text(cs)) | ResolvedSetVal::Ident(cs)
-                if cs.eq_ignore_ascii_case("binary") =>
-            {
-                cfg.character_set_results = "binary".to_owned();
-                Ok(())
-            }
-            _ => Err(SqlError::invalid_setting(
-                "character_set_results",
-                &val.display_for_error(),
-                "only 'utf8mb4', 'binary', or NULL is supported",
-                Some(span),
-            )),
-        },
-        "collation_connection" => match val {
-            ResolvedSetVal::Default => {
-                cfg.collation_connection = "utf8mb4_bin".to_owned();
-                Ok(())
-            }
-            ResolvedSetVal::Val(Value::Text(c)) | ResolvedSetVal::Ident(c) => {
-                match Collation::from_name(c) {
-                    Some(coll) => {
-                        cfg.collation_connection = coll.name().to_owned();
-                        Ok(())
-                    }
-                    // The collation of another character set is left unused, as that is.
-                    None if c.split_once('_').is_some_and(|(cs, _)| {
-                        !cs.starts_with("utf8mb4") && is_dump_charset(cs)
-                    }) =>
-                    {
-                        Ok(())
-                    }
-                    None => Err(SqlError::invalid_setting(
-                        "collation_connection",
-                        c,
-                        "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci, utf8mb4_general_ci, utf8mb4_0900_as_cs, utf8mb4_0900_bin, binary",
-                        Some(span),
-                    )),
-                }
-            }
-            _ => Err(SqlError::invalid_setting(
-                "collation_connection",
-                &val.display_for_error(),
-                "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci, utf8mb4_general_ci, utf8mb4_0900_as_cs, utf8mb4_0900_bin, binary",
-                Some(span),
-            )),
-        },
         "net_read_timeout" => {
             cfg.net_read_timeout =
                 parse_u64_setting("net_read_timeout", val, 30, 1, 31_536_000, span)?;
@@ -15101,38 +15079,69 @@ fn apply_sysvar_assignment(
         | "secure_file_priv" => Err(SqlError::variable_is_readonly(&lower, Some(span))),
         "transaction_isolation" | "tx_isolation" => match val {
             ResolvedSetVal::Default => {
-                cfg.isolation_level = IsolationLevel::RepeatableRead;
+                cfg.set_isolation(IsolationLevel::RepeatableRead, None);
                 Ok(())
             }
             ResolvedSetVal::Val(Value::Text(s)) | ResolvedSetVal::Ident(s) => {
-                if s.eq_ignore_ascii_case("REPEATABLE-READ")
-                    || s.eq_ignore_ascii_case("REPEATABLE READ")
-                {
-                    cfg.isolation_level = IsolationLevel::RepeatableRead;
-                    Ok(())
-                } else if s.eq_ignore_ascii_case("READ-COMMITTED")
-                    || s.eq_ignore_ascii_case("READ COMMITTED")
-                {
-                    cfg.isolation_level = IsolationLevel::ReadCommitted;
-                    Ok(())
-                } else {
-                    Err(SqlError::invalid_setting(
-                        &lower,
-                        s,
-                        "supported isolation levels: REPEATABLE-READ, READ-COMMITTED",
-                        Some(span),
-                    ))
+                match parse_isolation(s) {
+                    Some((level, alias)) => {
+                        cfg.set_isolation(level, alias);
+                        Ok(())
+                    }
+                    None => Err(SqlError::invalid_setting(&lower, s, "", Some(span))),
                 }
             }
             _ => Err(SqlError::invalid_setting(
                 &lower,
                 &val.display_for_error(),
-                "supported isolation levels: REPEATABLE-READ, READ-COMMITTED",
+                "",
                 Some(span),
             )),
         },
         _ => Err(SqlError::unknown_system_variable(var_name, Some(span))),
     }
+}
+
+/// The level the storage engine runs for a requested isolation level, and the name to report
+/// when that is not it: `READ UNCOMMITTED` reads committed rows, and `SERIALIZABLE` is
+/// `REPEATABLE READ` whose plain reads inside a transaction lock.
+fn parse_isolation(name: &str) -> Option<(IsolationLevel, Option<&'static str>)> {
+    Some(match name.to_ascii_uppercase().replace('-', " ").as_str() {
+        "REPEATABLE READ" => (IsolationLevel::RepeatableRead, None),
+        "READ COMMITTED" => (IsolationLevel::ReadCommitted, None),
+        "READ UNCOMMITTED" => (IsolationLevel::ReadCommitted, Some("READ-UNCOMMITTED")),
+        "SERIALIZABLE" => (IsolationLevel::RepeatableRead, Some("SERIALIZABLE")),
+        _ => return None,
+    })
+}
+
+impl SessionConfig {
+    fn set_isolation(&mut self, level: IsolationLevel, alias: Option<&'static str>) {
+        self.isolation_level = level;
+        match alias {
+            Some(alias) => self.vars.insert("transaction_isolation", alias.to_owned()),
+            None => self.vars.remove("transaction_isolation"),
+        };
+    }
+
+    fn isolation_alias(&self) -> Option<&'static str> {
+        match self.vars.get("transaction_isolation").map(String::as_str) {
+            Some("SERIALIZABLE") => Some("SERIALIZABLE"),
+            Some("READ-UNCOMMITTED") => Some("READ-UNCOMMITTED"),
+            _ => None,
+        }
+    }
+
+    fn is_serializable(&self) -> bool {
+        self.vars.get("transaction_isolation").map(String::as_str) == Some("SERIALIZABLE")
+    }
+}
+
+/// What the statement environment needs to know about a statement.
+#[derive(Debug, Clone, Copy)]
+struct StatementKindFlags {
+    writes: bool,
+    rewrites_table: bool,
 }
 
 #[derive(Debug)]
@@ -15235,6 +15244,12 @@ fn resolve_insert_default_eval_value(
         Ok(sql_value_to_eval_value(def.clone()))
     } else if !col.not_null {
         Ok(EvalValue::Null)
+    } else if !ctx.config.strict_mode
+        && let Some(value) = crate::exec::omitted_default(col)
+    {
+        let missing = SqlError::missing_required_field(&col.name);
+        crate::stmt_env::warn(missing.errno, missing.message);
+        Ok(value)
     } else {
         Err(SqlError::missing_required_field(&col.name))
     }
@@ -18682,8 +18697,17 @@ fn build_information_schema_tables(
             Value::BigInt(10),
             Value::Text("Dynamic".to_owned()),
             Value::BigInt(*row_count as i64),
+            Value::BigInt(0),
+            Value::BigInt(0),
+            Value::BigInt(0),
+            Value::BigInt(0),
+            Value::BigInt(0),
             auto_inc_val,
+            Value::Null,
+            Value::Null,
+            Value::Null,
             Value::Text(schema.default_collation.name().to_owned()),
+            Value::Null,
             Value::Text(String::new()),
             Value::Text(String::new()),
         ]);
@@ -18694,6 +18718,15 @@ fn build_information_schema_tables(
             Value::Text(view_db.clone()),
             Value::Text(view.name.clone()),
             Value::Text("VIEW".to_owned()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -18717,8 +18750,17 @@ fn build_information_schema_tables(
                 ("VERSION", ColumnType::BigInt, false),
                 ("ROW_FORMAT", ColumnType::Varchar(16), false),
                 ("TABLE_ROWS", ColumnType::BigInt, false),
+                ("AVG_ROW_LENGTH", ColumnType::BigInt, false),
+                ("DATA_LENGTH", ColumnType::BigInt, false),
+                ("MAX_DATA_LENGTH", ColumnType::BigInt, false),
+                ("INDEX_LENGTH", ColumnType::BigInt, false),
+                ("DATA_FREE", ColumnType::BigInt, false),
                 ("AUTO_INCREMENT", ColumnType::BigInt, false),
+                ("CREATE_TIME", ColumnType::DateTime, false),
+                ("UPDATE_TIME", ColumnType::DateTime, false),
+                ("CHECK_TIME", ColumnType::DateTime, false),
                 ("TABLE_COLLATION", ColumnType::Varchar(64), false),
+                ("CHECKSUM", ColumnType::BigInt, false),
                 ("CREATE_OPTIONS", ColumnType::Varchar(256), true),
                 ("TABLE_COMMENT", ColumnType::Varchar(256), true),
             ],
@@ -18819,6 +18861,8 @@ fn build_information_schema_tables(
                 Value::Text(format_column_extra(col)),
                 Value::Text("select,insert,update,references".to_owned()),
                 Value::Text(col.comment().to_owned()),
+                Value::Text(String::new()),
+                Value::Null,
             ]);
         }
     }
@@ -18913,6 +18957,8 @@ fn build_information_schema_tables(
                     Value::Text(String::new()),
                     Value::Text("select,insert,update,references".to_owned()),
                     Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Null,
                 ]);
             }
         }
@@ -18942,6 +18988,8 @@ fn build_information_schema_tables(
                 ("EXTRA", ColumnType::Varchar(64), true),
                 ("PRIVILEGES", ColumnType::Varchar(154), true),
                 ("COLUMN_COMMENT", ColumnType::Varchar(1024), true),
+                ("GENERATION_EXPRESSION", ColumnType::Text, true),
+                ("SRS_ID", ColumnType::BigInt, false),
             ],
             columns_rows,
         ),
@@ -19521,6 +19569,7 @@ fn build_information_schema_tables(
             Vec::new(),
         ),
     );
+    client_show::add_static_information_schema(&mut out);
 
     out
 }
@@ -26074,6 +26123,24 @@ fn stage_one_insert_row<'a>(
             }
         }
     }
+    // Without strict mode an omitted `NOT NULL` column takes its type's implicit default.
+    if !strict_mode {
+        for (idx, column) in schema.columns.iter().enumerate() {
+            if column.not_null
+                && !column.auto_increment
+                && column.default_expr().is_none()
+                && matches!(row[idx], Value::Null)
+                && !target_indices.contains(&idx)
+            {
+                let missing = SqlError::missing_required_field(&column.name);
+                let Some(value) = crate::exec::omitted_default(column) else {
+                    return Err(missing);
+                };
+                row[idx] = coerce_for_column(value, column, row_num, strict_mode)?;
+                crate::stmt_env::warn(missing.errno, missing.message);
+            }
+        }
+    }
     let mut auto_generated_id: Option<u64> = None;
     let mut pending_auto_inc = false;
 
@@ -26215,7 +26282,7 @@ fn stage_and_validate_insert_rows(
     }
 
     let ignore = ctx.config.functions.ignores_errors();
-    if !ignore {
+    if strict_mode && !ignore {
         check_missing_required_insert_fields(schema, target_indices)?;
     }
     ctx.config.functions.set_records(row_count as u64);
@@ -26758,7 +26825,8 @@ fn exec_insert_in_memory(
         input,
         params,
         |_row_num| {
-            let id = next_ai_cell.get().max(1);
+            let id = crate::stmt_env::align_auto_inc(u128::from(next_ai_cell.get().max(1)))
+                .min(u128::from(u64::MAX)) as u64;
             if id == u64::MAX && u64_max_used.get() {
                 return Err(SqlError::auto_inc_read_failed(None));
             }
@@ -27762,7 +27830,8 @@ fn exec_insert_persistent(
         input,
         params,
         |_row_num| {
-            let id = next_ai_cell.get().max(1);
+            let id = crate::stmt_env::align_auto_inc(u128::from(next_ai_cell.get().max(1)))
+                .min(u128::from(u64::MAX)) as u64;
             if id == u64::MAX && u64_max_used.get() {
                 return Err(SqlError::auto_inc_read_failed(None));
             }
@@ -40695,7 +40764,7 @@ mod tests {
             );
             // Failed multi-assignment leaves zero partial state
             let err = s
-                .execute_one("SET FOREIGN_KEY_CHECKS = 1, sql_mode = '';")
+                .execute_one("SET FOREIGN_KEY_CHECKS = 1, sql_mode = 'BOGUS';")
                 .unwrap_err();
             assert_eq!(err.errno, 1231, "backend={backend}");
             assert_eq!(
@@ -40704,11 +40773,6 @@ mod tests {
                 "backend={backend}"
             );
             for bad in [
-                "SET SESSION sql_mode = ''",
-                "SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'",
-                "SET SESSION time_zone = '+02:00'",
-                "SET NAMES latin1",
-                "SET NAMES utf8mb4 COLLATE utf8mb4_bogus_ci",
                 "SET SESSION autocommit = 2",
                 "SET SESSION autocommit = 'bogus'",
             ] {
@@ -40718,6 +40782,14 @@ mod tests {
                     "expected 1231 for `{bad}` on backend={backend}"
                 );
             }
+
+            assert_eq!(
+                s.execute_one("SET NAMES utf8mb4 COLLATE utf8mb4_bogus_ci")
+                    .unwrap_err()
+                    .errno,
+                1273,
+                "backend={backend}"
+            );
 
             // 7. Real FOREIGN_KEY_CHECKS = 0 enforcement (forward CREATE TABLE, orphan INSERT, DROP/TRUNCATE)
             s.execute_one(
@@ -40838,13 +40910,7 @@ mod tests {
             vec![vec![Value::Text("1.000000".to_owned())]]
         );
         // Read-only global sysvars return 1238 / HY000.
-        for ro in [
-            "version",
-            "time_zone",
-            "port",
-            "slow_query_log",
-            "slow_query_log_file",
-        ] {
+        for ro in ["version", "port", "slow_query_log", "slow_query_log_file"] {
             let err = emb
                 .execute_one(&format!("SET GLOBAL {ro} = 'x';"))
                 .unwrap_err();

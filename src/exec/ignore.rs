@@ -1,7 +1,7 @@
 //! What `IGNORE` does with a value a column cannot take: MySQL stores the closest value it can
 //! and warns, where the statement would otherwise fail.
 
-use super::{EvalCtx, EvalValue, coerce_for_column};
+use super::{EvalCtx, EvalValue, coerce_column_value, coerce_for_column};
 use crate::catalog::ColumnDef;
 use crate::error::SqlError;
 use crate::types::{ColumnType, Value};
@@ -48,7 +48,7 @@ pub fn coerce_dml(
         }
         let prefix = || EvalValue::Text(prefix.to_owned().into());
         return coerce_for_column(prefix(), col, row_num, true).or_else(|error| {
-            let value = coerce_for_column(prefix(), col, row_num, false)?;
+            let value = coerce_column_value(prefix(), col, row_num, false)?;
             warn(error.errno, error.message);
             Ok(value)
         });
@@ -61,7 +61,7 @@ pub fn coerce_dml(
             label: "".into(),
         });
     }
-    match coerce_for_column(val, col, row_num, false) {
+    match coerce_column_value(val, col, row_num, false) {
         Ok(value) => {
             if error.errno == 1406 {
                 warn(1265, truncated());

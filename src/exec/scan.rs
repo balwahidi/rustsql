@@ -103,7 +103,9 @@ impl<'a> RowRef<'a> {
                 ValueRef::Float(v) => EvalValue::Float(v),
                 ValueRef::Decimal(v) => EvalValue::Decimal(v),
                 ValueRef::Date(v) => EvalValue::Date(v),
-                ValueRef::DateTime(v) => EvalValue::DateTime(v),
+                ValueRef::DateTime(v) => {
+                    EvalValue::DateTime(crate::storage::format::session_us(&columns[idx], v))
+                }
                 ValueRef::Time(v) => EvalValue::Time(v),
                 ValueRef::Year(v) => EvalValue::Year(v),
                 ValueRef::Bit { value, width } => EvalValue::Bit { value, width },
@@ -284,7 +286,9 @@ impl Scan<'_> {
         let changes = store
             .snapshot_change_flags(name)?
             .filter(|&(_, has_local, has_history, _)| has_local || has_history)
-            .map(|(table_id, _, has_history, snap)| Changes::new(table_id, has_history, snap));
+            .map(|(table_id, _, has_history, snap)| {
+                Changes::new(table_id, has_history, snap, &self.bt.schema)
+            });
         let ranges: &[KeyRange] = match self.method {
             AccessMethod::FullScan | AccessMethod::CoveringPkScan => &whole_table,
             AccessMethod::PrimaryRange { ranges, .. } => ranges,
@@ -664,10 +668,16 @@ fn key_bounds(range: &KeyRange) -> Option<Bounds<'_>> {
 struct Changes<'a>(BTreeMap<Vec<u8>, Option<Cow<'a, [Value]>>>);
 
 impl<'a> Changes<'a> {
-    fn new(table_id: u32, has_history: bool, snap: SnapshotReadCtx<'a>) -> Self {
+    fn new(
+        table_id: u32,
+        has_history: bool,
+        snap: SnapshotReadCtx<'a>,
+        schema: &TableSchema,
+    ) -> Self {
         let mut rows = BTreeMap::new();
         if has_history {
             for (key, row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                let row = row.map(|r| crate::stmt_env::session_row(Some(&schema.columns), r));
                 rows.insert(key, row.map(Cow::Owned));
             }
         }
@@ -1014,7 +1024,7 @@ impl<'e> Node<'e> {
                 let (left, right) = (left.eval(row, env)?, right.eval(row, env)?);
                 match op {
                     BinaryOp::Div => eval_division(left, right, *span),
-                    _ => eval_mod_values(left, right, *span),
+                    _ => eval_modulo(left, right, *span),
                 }
             }
             Self::Unary(expr, operand, node) => {

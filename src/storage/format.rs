@@ -944,6 +944,26 @@ pub fn decode_escaped_str(bytes: &[u8], pos: &mut usize) -> Result<String, Stora
     ))
 }
 
+/// A `DATETIME`-shaped value of `col` as stored: `TIMESTAMP` is kept in UTC.
+#[inline]
+fn stored_us(col: &ColumnDef, us: i64) -> i64 {
+    if col.col_type == ColumnType::Timestamp {
+        us.saturating_sub(crate::stmt_env::tz_offset_us())
+    } else {
+        us
+    }
+}
+
+/// A stored `DATETIME`-shaped value of `col` in the session's time zone.
+#[inline]
+pub(crate) fn session_us(col: &ColumnDef, us: i64) -> i64 {
+    if col.col_type == ColumnType::Timestamp {
+        us.saturating_add(crate::stmt_env::tz_offset_us())
+    } else {
+        us
+    }
+}
+
 /// Appends one null-prefixed, lexicographically order-preserving index column value.
 pub fn encode_index_col(
     out: &mut Vec<u8>,
@@ -1022,7 +1042,7 @@ pub fn encode_index_col(
         }
         (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(us)) => {
             out.push(INDEX_NON_NULL_PREFIX);
-            out.extend_from_slice(&encode_i64_key(*us));
+            out.extend_from_slice(&encode_i64_key(stored_us(col, *us)));
             Ok(())
         }
         (ColumnType::Time, Value::Time(us)) => {
@@ -1190,7 +1210,7 @@ pub fn decode_index_col(
                     .get(*pos..end)
                     .ok_or_else(|| corrupt("truncated DATETIME in index key".to_owned()))?;
                 *pos = end;
-                Ok(Value::DateTime(decode_i64_key(slice)?))
+                Ok(Value::DateTime(session_us(col, decode_i64_key(slice)?)))
             }
             ColumnType::Time => {
                 let end = pos
@@ -1412,7 +1432,7 @@ pub fn encode_pk_locator(
             Ok(())
         }
         (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(us)) => {
-            out.extend_from_slice(&encode_i64_key(*us));
+            out.extend_from_slice(&encode_i64_key(stored_us(pk_col, *us)));
             Ok(())
         }
         (ColumnType::Time, Value::Time(us)) => {
@@ -1569,7 +1589,7 @@ pub fn decode_pk_locator<'a>(
                 .ok_or_else(|| corrupt("truncated DATETIME PK locator".to_owned()))?;
             *pos = end;
             Ok((
-                Value::DateTime(decode_i64_key(slice)?),
+                Value::DateTime(session_us(pk_col, decode_i64_key(slice)?)),
                 Cow::Borrowed(slice),
             ))
         }
@@ -2236,9 +2256,13 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                     .get(pos..end)
                     .ok_or_else(|| corrupt(format!("truncated DATETIME value at column {idx}")))?;
                 pos = end;
-                Value::DateTime(i64::from_le_bytes([
-                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-                ]))
+                Value::DateTime(session_us(
+                    col,
+                    i64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]),
+                ))
             }
             VALUE_TAG_JSON => {
                 if col.col_type != ColumnType::Json {
@@ -2995,10 +3019,13 @@ pub fn decode_row_projected(
                     .ok_or_else(|| corrupt(format!("truncated DATETIME value at column {idx}")))?;
                 pos = end;
                 if want {
-                    Value::DateTime(i64::from_le_bytes([
-                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
-                        slice[7],
-                    ]))
+                    Value::DateTime(session_us(
+                        col,
+                        i64::from_le_bytes([
+                            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                            slice[7],
+                        ]),
+                    ))
                 } else {
                     Value::Null
                 }

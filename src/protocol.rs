@@ -1255,6 +1255,7 @@ fn encode_column_definition_into_with_charset(
     };
 
     let (charset, mut column_length, mut flags): (u16, u32, u16) = match col.col_type {
+        ColumnType::TinyInt if col.display_width == Some(1) => (CHARSET_BINARY, 1, FIELD_FLAG_NUM),
         ColumnType::TinyInt => (CHARSET_BINARY, 4, FIELD_FLAG_NUM),
         ColumnType::TinyIntUnsigned => (CHARSET_BINARY, 3, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
         ColumnType::SmallInt => (CHARSET_BINARY, 6, FIELD_FLAG_NUM),
@@ -1647,6 +1648,16 @@ impl ConnStream {
             Self::Plain(tcp) => tcp.read_timeout(),
             Self::Tls(tls) => tls.sock.read_timeout(),
         }
+    }
+
+    /// Protocol version and cipher suite of a TLS connection, under MySQL's names.
+    fn tls_info(&self) -> Option<(String, String)> {
+        let Self::Tls(tls) = self else {
+            return None;
+        };
+        let version = format!("{:?}", tls.conn.protocol_version()?).replace('_', ".");
+        let cipher = format!("{:?}", tls.conn.negotiated_cipher_suite()?.suite());
+        Some((version, cipher.replace("TLS13_", "TLS_")))
     }
 
     /// Reads and drops what a client is still sending, so that it gets as far as reading the
@@ -2273,7 +2284,13 @@ fn handle_com_query(
                     );
                 });
             }
-            Ok(WireQueryOutput::Rows { columns, rows }) => {
+            Ok(WireQueryOutput::Rows {
+                mut columns,
+                mut rows,
+            }) => {
+                if let Some(charset) = session.results_charset() {
+                    charset.recode_result(&mut columns, &mut rows);
+                }
                 let status = session_status_flags(session);
                 let current_db = session.config().database.as_deref().unwrap_or("");
                 let binary_results = session
@@ -2887,6 +2904,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         session = session.with_backup_dir(backup_dir);
     }
     session.set_client_address(&ctx.peer_addr);
+    session.set_handshake_collation(resp.charset);
+    session.set_tls(conn.tls_info());
     session.set_observability(ctx.observability.clone());
     session.record_bytes_received(handshake_bytes_in);
     session.record_bytes_sent(handshake_bytes_out);
@@ -2908,6 +2927,9 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         }
         let mut idle_start = std::time::Instant::now();
         let mut received = pkt_reader.received;
+        let at_start = received;
+        let idle_limit = session.wait_timeout().or(configured_read_timeout);
+        let idle_limit = idle_limit.unwrap_or(Duration::from_secs(28_800));
         let (seq, cmd_pkt) = loop {
             let eff_max_pkt = ctx.runtime_config.max_allowed_packet();
             match pkt_reader.read_packet(&mut conn, eff_max_pkt) {
@@ -2946,7 +2968,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     if received != pkt_reader.received {
                         received = pkt_reader.received;
                         idle_start = std::time::Instant::now();
-                    } else if configured_read_timeout.is_some_and(|lim| idle_start.elapsed() >= lim)
+                    } else if idle_start.elapsed()
+                        >= if received == at_start {
+                            idle_limit
+                        } else {
+                            session.net_read_timeout()
+                        }
                     {
                         break 'cmd_loop;
                     }
@@ -2969,6 +2996,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             session.record_bytes_sent(sent);
             continue;
         };
+
+        if session.release_requested() {
+            break;
+        }
 
         let write_res = match cmd {
             COM_QUIT => {
@@ -3043,7 +3074,13 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             COM_QUERY => {
                 // `mysql < dump.sql` sends the raw bytes of binary values in `_binary` literals.
                 let escapes_off = session.config().no_backslash_escapes;
-                match crate::dump_text::sql_text_from_bytes(body, escapes_off) {
+                let text = match session.client_charset() {
+                    Some(charset) => crate::dump_text::narrow_sql_text(body, charset, escapes_off)
+                        .map(std::borrow::Cow::Owned)
+                        .map_err(|_| 0),
+                    None => crate::dump_text::sql_text_from_bytes(body, escapes_off),
+                };
+                match text {
                     Ok(raw_sql) => {
                         let multi_enabled = (negotiated & CLIENT_MULTI_STATEMENTS) != 0;
                         // Release `pkt_reader`'s borrow only when a query may trigger a
@@ -3116,7 +3153,16 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 ctx.observability
                     .record_simple_command(SimpleCommand::StmtPrepare);
                 session.record_session_simple_command(SimpleCommand::StmtPrepare);
-                match std::str::from_utf8(body) {
+                let text = match session.client_charset() {
+                    Some(charset) => charset
+                        .decode(body)
+                        .map(std::borrow::Cow::Owned)
+                        .map_err(|_| ()),
+                    None => std::str::from_utf8(body)
+                        .map(std::borrow::Cow::Borrowed)
+                        .map_err(|_| ()),
+                };
+                match text.as_deref() {
                     Ok(sql) => {
                         // Checked again when the statement is stored, but refuse before parsing.
                         let max_stmts = ctx.runtime_config.max_prepared_stmt_count();
@@ -3206,7 +3252,21 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 }
             }
             COM_STMT_EXECUTE => match decode_stmt_execute_full(body, &mut prepared_stmts) {
-                Ok(decoded) => {
+                Ok(mut decoded) => {
+                    if let Some(charset) = session.client_charset() {
+                        for (param, is_string) in
+                            decoded.params.iter_mut().zip(&decoded.string_wire_raw)
+                        {
+                            let bytes = match param {
+                                Value::Text(t) => t.as_bytes(),
+                                Value::Bytes(b) if *is_string => b,
+                                _ => continue,
+                            };
+                            if let Ok(text) = charset.decode(bytes) {
+                                *param = Value::Text(text);
+                            }
+                        }
+                    }
                     let no_backslash_escapes = session.config().no_backslash_escapes;
                     cancel_guard.set_command_with_mode(
                         "Execute",
@@ -3265,7 +3325,13 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             });
                             Ok(())
                         }
-                        Ok(QueryOutput::Rows { columns, rows }) => {
+                        Ok(QueryOutput::Rows {
+                            mut columns,
+                            mut rows,
+                        }) => {
+                            if let Some(charset) = session.results_charset() {
+                                charset.recode_result(&mut columns, &mut rows);
+                            }
                             let status = session_status_flags(&session);
                             let current_db = session.config().database.as_deref().unwrap_or("");
                             let binary_results = session

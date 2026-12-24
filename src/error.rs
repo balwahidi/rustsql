@@ -630,6 +630,16 @@ impl SqlError {
         )
     }
 
+    pub fn division_by_zero() -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            1365,
+            "22012",
+            "Division by 0",
+            None,
+        )
+    }
+
     pub fn unknown_system_variable(name: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::InvalidSetting,

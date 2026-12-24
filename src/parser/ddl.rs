@@ -784,6 +784,7 @@ impl<'a> Parser<'a> {
             "DOUBLE" => {
                 self.consume_kw("PRECISION")?;
             }
+            "REAL" if self.real_as_float => name = "FLOAT",
             "LONG" => {
                 if self.consume_kw("VARBINARY")? {
                     name = "MEDIUMBLOB";

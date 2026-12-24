@@ -293,7 +293,9 @@ impl<'e, 's> BatchScan<'e, 's> {
         let changes = store
             .snapshot_change_flags(&table.bt.table_name)?
             .filter(|&(_, has_local, has_history, _)| has_local || has_history)
-            .map(|(table_id, _, has_history, snap)| Changes::new(table_id, has_history, snap));
+            .map(|(table_id, _, has_history, snap)| {
+                Changes::new(table_id, has_history, snap, &table.bt.schema)
+            });
         let in_key_order = scan.in_key_order(store);
         // Changed rows then come last, after the rows of which the last key is known.
         if !in_key_order

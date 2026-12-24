@@ -1118,6 +1118,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowGrants { .. }
         | Statement::ShowTables { .. }
         | Statement::ShowProcesslist { .. }
+        | Statement::ShowExtra { .. }
+        | Statement::ShowWhere { .. }
         | Statement::TableMaintenance {
             op: TableOp::Check | TableOp::Checksum,
             ..
@@ -1148,6 +1150,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::Set(_)
         | Statement::Begin
         | Statement::BeginConsistentSnapshot
+        | Statement::StartTransaction { .. }
+        | Statement::EndTransaction { .. }
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint(_)

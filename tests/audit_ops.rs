@@ -775,6 +775,9 @@ fn settings_of_dump_files_keep_strict_mode() {
     ] {
         run(&mut s, sql);
     }
+    // The dump's mode has no strictness, as in MySQL; restoring the old one brings it back.
+    assert!(!rows(&mut s, "SELECT @@sql_mode")[0].contains("STRICT_ALL_TABLES"));
+    run(&mut s, "SET SQL_MODE=@OLD_SQL_MODE");
     assert_eq!(
         s.execute_one("INSERT INTO t VALUES (1, 'long')")
             .unwrap_err()
@@ -783,8 +786,11 @@ fn settings_of_dump_files_keep_strict_mode() {
     );
     assert!(rows(&mut s, "SELECT @@sql_mode")[0].contains("STRICT_ALL_TABLES"));
     assert!(rows(&mut s, "SELECT @@character_set_client")[0].contains("utf8mb4"));
-    assert_eq!(s.execute_one("SET sql_mode = ''").unwrap_err().errno, 1231);
-    assert_eq!(s.execute_one("SET NAMES latin1").unwrap_err().errno, 1231);
+    assert_eq!(
+        s.execute_one("SET sql_mode = 'BOGUS'").unwrap_err().errno,
+        1231
+    );
+    assert_eq!(s.execute_one("SET NAMES klingon").unwrap_err().errno, 1115);
 
     // MySQL keeps the view and notes that there is no such table.
     run(&mut s, "CREATE VIEW v AS SELECT id FROM t");

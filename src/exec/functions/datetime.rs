@@ -9,14 +9,20 @@ use crate::temporal::{self, MAX_TIME, Parsed, ParsedTime};
 use crate::types::current_utc_datetime_us_precise;
 
 /// The session's distance from UTC in microseconds. Every conversion between UTC and the
-/// session's clock goes through here; the session time zone is not implemented yet.
-pub(in crate::exec) fn session_offset_us(_ctx: EvalCtx<'_>) -> i64 {
-    0
+/// session's clock goes through here.
+pub(in crate::exec) fn session_offset_us(ctx: EvalCtx<'_>) -> i64 {
+    ctx.config.tz_offset_us()
 }
 
 /// The start of this statement on the session's clock.
 pub(in crate::exec) fn local_now(ctx: EvalCtx<'_>) -> i64 {
-    ctx.now_utc_us + session_offset_us(ctx)
+    // `SessionConfig::now_us` has added the offset already.
+    ctx.now_utc_us
+}
+
+/// The start of this statement in UTC.
+fn utc_now(ctx: EvalCtx<'_>) -> i64 {
+    ctx.now_utc_us - session_offset_us(ctx)
 }
 
 const MONTHS: [&str; 12] = [
@@ -965,8 +971,10 @@ fn week<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlErr
     let p = datetime_arg(call, 0)?;
     let mode = if call.args.len() > 1 {
         int_value(call, 1)?.unwrap_or(0)
-    } else {
+    } else if call.name.eq_ignore_ascii_case("YEARWEEK") {
         0
+    } else {
+        i128::from(crate::stmt_env::get().week_format)
     };
     let Some(p) = p else {
         return Ok(EvalValue::Null);
@@ -1224,7 +1232,7 @@ fn from_unixtime<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a
 
 fn unix_timestamp<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
     if call.args.is_empty() {
-        return int(call.ctx.now_utc_us.div_euclid(MICROS_PER_SEC));
+        return int(utc_now(call.ctx).div_euclid(MICROS_PER_SEC));
     }
     let value = call.value(0)?;
     if matches!(value, EvalValue::Null) {
@@ -1479,9 +1487,9 @@ fn now<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlErro
     Ok(match name.as_str() {
         "CURDATE" | "CURRENT_DATE" => day(local),
         "CURTIME" | "CURRENT_TIME" => time(local),
-        "UTC_DATE" => day(call.ctx.now_utc_us),
-        "UTC_TIME" => time(call.ctx.now_utc_us),
-        "UTC_TIMESTAMP" => at(call.ctx.now_utc_us),
+        "UTC_DATE" => day(utc_now(call.ctx)),
+        "UTC_TIME" => time(utc_now(call.ctx)),
+        "UTC_TIMESTAMP" => at(utc_now(call.ctx)),
         "SYSDATE" => at(current_utc_datetime_us_precise() + session_offset_us(call.ctx)),
         _ => at(local),
     })
