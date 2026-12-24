@@ -214,3 +214,71 @@ fn a_range_write_behind_a_lock_finds_the_rows_of_the_last_holder() {
         },
     );
 }
+
+fn rows(session: &mut Session, sql: &str) -> Vec<Vec<i64>> {
+    match session.execute_one(sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => rows
+            .iter()
+            .map(|row| row.iter().map(|v| v.to_string().parse().unwrap()).collect())
+            .collect(),
+        other => panic!("{sql}\n  -> {other:?}"),
+    }
+}
+
+/// Under `REPEATABLE READ` only `SELECT` reads the snapshot of the transaction. Statements that
+/// write read the latest committed rows, as MySQL does: otherwise a transaction that copies rows
+/// and then deletes them would delete rows it never copied.
+#[test]
+fn the_reads_of_a_write_see_the_latest_rows_and_not_the_snapshot() {
+    for persistent in [true, false] {
+        let tmp = TempDir::new("latest");
+        let shared = if persistent {
+            SharedCatalog::open(&tmp.0).unwrap()
+        } else {
+            SharedCatalog::new()
+        };
+        let (mut a, mut b) = (session(&shared), session(&shared));
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO t VALUES (1, 10), (2, 20)",
+            "CREATE TABLE copy (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE sums (id INT PRIMARY KEY, n INT)",
+            "CREATE TABLE one (id INT PRIMARY KEY)",
+            "INSERT INTO one VALUES (1)",
+            "CREATE TRIGGER sums_bu BEFORE UPDATE ON sums FOR EACH ROW SET @seen = NEW.n",
+            "CREATE TABLE fire (id INT PRIMARY KEY)",
+            "CREATE TRIGGER fire_ai AFTER INSERT ON fire FOR EACH ROW \
+             REPLACE INTO copy SELECT id + 100, v FROM t",
+        ] {
+            run(&mut b, sql);
+        }
+        run(&mut a, "BEGIN");
+        assert_eq!(number(&mut a, "SELECT COUNT(*) FROM t"), 2);
+        run(&mut b, "INSERT INTO t VALUES (3, 30)");
+
+        run(&mut a, "INSERT INTO copy SELECT * FROM t WHERE id < 10");
+        assert_eq!(number(&mut a, "SELECT COUNT(*) FROM copy"), 3);
+        run(&mut a, "INSERT INTO fire VALUES (1)");
+        assert_eq!(number(&mut a, "SELECT COUNT(*) FROM copy"), 6);
+        run(&mut a, "INSERT INTO sums VALUES (1, 0)");
+        run(
+            &mut a,
+            "UPDATE sums JOIN one ON one.id = sums.id SET n = 100 + (SELECT COUNT(*) FROM t)",
+        );
+        assert_eq!(rows(&mut a, "SELECT * FROM sums"), [[1, 103]]);
+        run(&mut a, "SET @n = (SELECT COUNT(*) FROM t)");
+        assert_eq!(number(&mut a, "SELECT @n"), 3);
+        // The snapshot itself has not moved.
+        assert_eq!(number(&mut a, "SELECT COUNT(*) FROM t"), 2);
+        run(&mut a, "DELETE FROM t WHERE id < 10");
+        run(&mut a, "COMMIT");
+        assert_eq!(rows(&mut a, "SELECT * FROM t"), Vec::<Vec<i64>>::new());
+
+        // Such a read does not fix the snapshot either.
+        run(&mut a, "BEGIN");
+        run(&mut a, "INSERT INTO copy SELECT 50, COUNT(*) FROM t");
+        run(&mut b, "INSERT INTO t VALUES (4, 40)");
+        assert_eq!(number(&mut a, "SELECT COUNT(*) FROM t"), 1);
+        run(&mut a, "COMMIT");
+    }
+}

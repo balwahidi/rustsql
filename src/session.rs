@@ -7348,7 +7348,7 @@ impl Session {
                 {
                     let mut table_refs = Vec::new();
                     collect_expr_table_refs(expr, &mut table_refs);
-                    let names = tx.begin_table_access(
+                    tx.begin_table_access(
                         &sc,
                         &mut self.schema_cache,
                         &table_refs,
@@ -7356,10 +7356,10 @@ impl Session {
                         TableAccess::Direct,
                         ctx,
                     )?;
+                    // Only `SELECT` reads the snapshot of the transaction, `SET` and `DO` do not.
                     let mut read =
-                        open_statement_read(&sc, Some(tx), self.config.isolation_level, false);
+                        open_statement_read(&sc, Some(tx), IsolationLevel::ReadCommitted, false);
                     tx.end_table_access();
-                    tx.check_snapshot_covers(&names)?;
                     return read.run(
                         &sc,
                         Some(&tx.write_buf),
@@ -35607,27 +35607,12 @@ fn exec_insert_concurrent(
                     let needs_is =
                         refs_direct_virtual_needs(&table_refs, ctx.config.database.as_deref()).info;
                     tx.await_seen_commits(sc);
-                    let stmt_rv: Option<ReadViewGuard> = if !tx.is_autocommit
-                        && ctx.config.isolation_level == IsolationLevel::RepeatableRead
-                    {
-                        if tx.read_view.is_none() {
-                            tx.read_view = Some(sc.mvcc().register_snapshot());
-                        }
-                        None
-                    } else {
-                        Some(sc.mvcc().register_snapshot())
-                    };
-                    // Under this lock nobody commits, so the history cannot be given up later.
+                    // Only `SELECT` reads the snapshot of a transaction. As in MySQL, a statement
+                    // that writes reads the latest committed rows; nobody commits under `L2`.
                     let mut cat = sc.lock();
-                    let read_view = stmt_rv.as_ref().or(tx.read_view.as_ref());
-                    if read_view.is_some_and(ReadViewGuard::is_expired) {
-                        return Err(SqlError::snapshot_expired());
-                    }
-                    let snap_seq =
-                        read_view.map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
                     let snap_ctx = SnapshotReadCtx {
                         mvcc: sc.mvcc(),
-                        snap_seq,
+                        snap_seq: sc.mvcc().visible_seq(),
                         write_buf: Some(&tx.write_buf),
                     };
                     with_catalog_query_store(
@@ -46891,25 +46876,9 @@ impl Session {
                 tx.await_seen_commits(&sc);
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
-                let stmt_rv: Option<ReadViewGuard> = if tx.read_view.is_none() {
-                    if !tx.is_autocommit
-                        && ctx.config.isolation_level == IsolationLevel::RepeatableRead
-                    {
-                        tx.read_view = Some(sc.mvcc().register_snapshot());
-                        None
-                    } else {
-                        Some(sc.mvcc().register_snapshot())
-                    }
-                } else {
-                    None
-                };
-                let snap_seq = stmt_rv
-                    .as_ref()
-                    .or(tx.read_view.as_ref())
-                    .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
                 let snap_ctx = SnapshotReadCtx {
                     mvcc: sc.mvcc(),
-                    snap_seq,
+                    snap_seq: sc.mvcc().visible_seq(),
                     write_buf: Some(&tx.write_buf),
                 };
                 with_catalog_query_store(
@@ -47714,49 +47683,26 @@ impl Session {
                     tx.await_seen_commits(&sc);
                 }
                 let mut cat = sc.lock();
-                let (stmt_rv, snap_seq, write_buf) =
-                    match self.active_tx.as_mut().map(|t| &mut t.state) {
-                        Some(ActiveTxState::Concurrent(tx)) => {
-                            tx.observe_staged_epoch(&cat);
-                            let srv = if tx.read_view.is_none() {
-                                if !tx.is_autocommit
-                                    && ctx.config.isolation_level == IsolationLevel::RepeatableRead
-                                {
-                                    tx.read_view = Some(sc.mvcc().register_snapshot());
-                                    None
-                                } else {
-                                    Some(sc.mvcc().register_snapshot())
-                                }
-                            } else {
-                                None
-                            };
-                            let seq = srv
-                                .as_ref()
-                                .or(tx.read_view.as_ref())
-                                .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
-                            (srv, seq, Some(&tx.write_buf))
-                        }
-                        _ => {
-                            let srv = sc.mvcc().register_snapshot();
-                            let seq = srv.snap_seq();
-                            (Some(srv), seq, None)
-                        }
-                    };
+                let write_buf = match self.active_tx.as_mut().map(|t| &mut t.state) {
+                    Some(ActiveTxState::Concurrent(tx)) => {
+                        tx.observe_staged_epoch(&cat);
+                        Some(&tx.write_buf)
+                    }
+                    _ => None,
+                };
                 let snap = SnapshotReadCtx {
                     mvcc: sc.mvcc(),
-                    snap_seq,
+                    snap_seq: sc.mvcc().visible_seq(),
                     write_buf,
                 };
-                let out = with_catalog_query_store(
+                with_catalog_query_store(
                     &mut cat,
                     Some(snap),
                     needs.info,
                     Some(user_filter),
                     Some(ctx),
                     |qs| execute_query_body(qs, query, ctx, params),
-                );
-                drop(stmt_rv);
-                out
+                )
             }
         }
     }
@@ -47878,6 +47824,8 @@ impl Session {
                     tx.await_seen_commits(&sc);
                 }
                 let mut cat = sc.lock();
+                // Unlike MySQL, which reads the latest rows here too: `block_m1_triggers` asks for the
+                // snapshot of the transaction in the expressions of a trigger.
                 let (stmt_rv, snap_seq, write_buf) =
                     match self.active_tx.as_mut().map(|t| &mut t.state) {
                         Some(ActiveTxState::Concurrent(tx)) => {
@@ -48763,28 +48711,12 @@ impl Session {
                                     }
                                 }
                             }
-                            let stmt_rv: Option<ReadViewGuard> = if tx.read_view.is_none() {
-                                if !tx.is_autocommit
-                                    && ctx.config.isolation_level == IsolationLevel::RepeatableRead
-                                {
-                                    tx.read_view = Some(sc.mvcc().register_snapshot());
-                                    None
-                                } else {
-                                    Some(sc.mvcc().register_snapshot())
-                                }
-                            } else {
-                                None
-                            };
-                            let snap_seq = stmt_rv
-                                .as_ref()
-                                .or(tx.read_view.as_ref())
-                                .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
                             let snap = SnapshotReadCtx {
                                 mvcc: sc.mvcc(),
-                                snap_seq,
+                                snap_seq: sc.mvcc().visible_seq(),
                                 write_buf: Some(&tx.write_buf),
                             };
-                            let res = with_catalog_query_store(
+                            with_catalog_query_store(
                                 &mut cat,
                                 Some(snap),
                                 needs.info,
@@ -48967,9 +48899,7 @@ impl Session {
                                         .collect();
                                     Ok((rows, keys, non_target_verify, missing))
                                 },
-                            );
-                            drop(stmt_rv);
-                            res
+                            )
                         }?;
                         if !missing.is_empty() {
                             for (tid, ck, mode) in missing {
@@ -49402,25 +49332,9 @@ impl Session {
                                     }
                                 }
                             }
-                            let stmt_rv: Option<ReadViewGuard> = if tx.read_view.is_none() {
-                                if !tx.is_autocommit
-                                    && ctx.config.isolation_level == IsolationLevel::RepeatableRead
-                                {
-                                    tx.read_view = Some(sc.mvcc().register_snapshot());
-                                    None
-                                } else {
-                                    Some(sc.mvcc().register_snapshot())
-                                }
-                            } else {
-                                None
-                            };
-                            let snap_seq = stmt_rv
-                                .as_ref()
-                                .or(tx.read_view.as_ref())
-                                .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
                             let snap = SnapshotReadCtx {
                                 mvcc: sc.mvcc(),
-                                snap_seq,
+                                snap_seq: sc.mvcc().visible_seq(),
                                 write_buf: Some(&tx.write_buf),
                             };
                             let res = with_catalog_query_store(
@@ -49450,7 +49364,6 @@ impl Session {
                                     Ok((scope, jrows, target_slots))
                                 },
                             );
-                            drop(stmt_rv);
                             let (scope, jrows, target_slots) = res?;
                             let mut keys = Vec::new();
                             for &slot_idx in &target_slots {
