@@ -4275,6 +4275,29 @@ fn coerce_eval_to_i128_int(
     }
 }
 
+/// The 1-based position of `needle` from position `from` on, 0 without one: in bytes in a binary
+/// string, else in characters.
+fn locate(coll: Collation, text: &EvalValue<'_>, needle: &EvalValue<'_>, from: usize) -> usize {
+    let bytes = |v: &EvalValue<'_>| match v {
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.to_vec(),
+        v => eval_value_to_string(v).into_bytes(),
+    };
+    if coll != Collation::Binary || !matches!(text, EvalValue::Bytes(_)) {
+        let (text, needle) = (eval_value_to_string(text), eval_value_to_string(needle));
+        return coll.locate_char_pos(&text, &needle, from);
+    }
+    let (text, needle) = (bytes(text), bytes(needle));
+    let Some(rest) = from.checked_sub(1).and_then(|skipped| text.get(skipped..)) else {
+        return 0;
+    };
+    if needle.is_empty() {
+        return from;
+    }
+    rest.windows(needle.len())
+        .position(|w| w == needle)
+        .map_or(0, |at| from + at)
+}
+
 /// `ENUM` and `SET` take the whole part of a number as a member's position.
 fn whole_member_number(val: EvalValue<'_>) -> EvalValue<'_> {
     let number = match &val {
@@ -14776,11 +14799,7 @@ fn eval_scalar_func<'a>(
             if matches!(str_val, EvalValue::Null) || matches!(sub_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let haystack = eval_value_to_string(&str_val);
-            let needle = eval_value_to_string(&sub_val);
-            Ok(EvalValue::Int(
-                coll.locate_char_pos(&haystack, &needle, 1) as i128
-            ))
+            Ok(EvalValue::Int(locate(coll, &str_val, &sub_val, 1) as i128))
         }
         ScalarFunc::Locate => {
             // As in MySQL, the string that is searched decides, whatever the other one has.
@@ -14797,8 +14816,6 @@ fn eval_scalar_func<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let needle = eval_value_to_string(&sub_val);
-            let haystack = eval_value_to_string(&str_val);
             let pos = match pos_val {
                 Some(ref pv) => eval_to_int_arg(pv, args[2].span)?,
                 None => 1,
@@ -14806,8 +14823,9 @@ fn eval_scalar_func<'a>(
             if pos < 1 {
                 return Ok(EvalValue::Int(0));
             }
+            let from = usize::try_from(pos).unwrap_or(usize::MAX);
             Ok(EvalValue::Int(
-                coll.locate_char_pos(&haystack, &needle, pos as usize) as i128,
+                locate(coll, &str_val, &sub_val, from) as i128
             ))
         }
         ScalarFunc::Strcmp => {
@@ -14839,12 +14857,17 @@ fn eval_scalar_func<'a>(
             }
             let needle = eval_value_to_string(&v0);
             let list = eval_value_to_string(&v1);
-            if list.is_empty() || needle.contains(',') {
+            if list.is_empty() || list.len() < needle.len() || needle.contains(',') {
                 return Ok(EvalValue::Int(0));
             }
-            let idx = list
+            // An empty last member is found only by an empty string, not by one without weight.
+            let members = match list.strip_suffix(',') {
+                Some(rest) if !needle.is_empty() => rest,
+                _ => &list,
+            };
+            let idx = members
                 .split(',')
-                .position(|part| coll.eq_str(part, &needle))
+                .position(|part| coll.eq_unpadded(part, &needle))
                 .map_or(0i128, |i| (i + 1) as i128);
             Ok(EvalValue::Int(idx))
         }

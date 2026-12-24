@@ -210,15 +210,20 @@ impl Collation {
             Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => {
                 LikeTokens::Exact(parse_like_pattern_chars(pattern, escape))
             }
-            Self::Utf8mb40900AiCi | Self::Utf8mb4UnicodeCi | Self::Utf8mb4GeneralCi => {
-                let general = matches!(self, Self::Utf8mb4GeneralCi);
-                LikeTokens::Folded {
-                    general,
-                    tokens: parse_like_pattern_chars_ci_ai(pattern, escape, general),
-                }
-            }
-            Self::Utf8mb40900AsCs => {
-                LikeTokens::Units(parse_like_pattern_units_as_cs(pattern, escape))
+            _ => {
+                let chars = LikeChars {
+                    general: matches!(self, Self::Utf8mb4GeneralCi),
+                    cased: matches!(self, Self::Utf8mb40900AsCs),
+                };
+                let tokens = parse_like_pattern_chars(pattern, escape)
+                    .into_iter()
+                    .map(|token| match token {
+                        LikeToken::Percent => LikeToken::Percent,
+                        LikeToken::Underscore => LikeToken::Underscore,
+                        LikeToken::Literal(ch) => LikeToken::Literal(chars.of(ch)),
+                    })
+                    .collect();
+                LikeTokens::Folded { chars, tokens }
             }
         };
         LikePattern {
@@ -229,186 +234,85 @@ impl Collation {
         }
     }
 
+    /// Equality without the padding of [`Self::eq_str`]: `'a'` and `'a '` differ in all collations.
+    pub fn eq_unpadded(&self, a: &str, b: &str) -> bool {
+        match self {
+            Self::Utf8mb4UnicodeCi | Self::Utf8mb4GeneralCi => {
+                let general = matches!(self, Self::Utf8mb4GeneralCi);
+                fold_ci_ai_bytes(a, general) == fold_ci_ai_bytes(b, general)
+            }
+            _ => self.eq_str(a, b),
+        }
+    }
+
     /// Finds the 1-based character position of `needle` in `haystack` starting at `start_1based`
     /// (returns `0` if not found; empty `needle` returns `start_1based` if in range else `0` per MySQL).
+    ///
+    /// Like MySQL, this compares `needle` with as many bytes of `haystack` as it has itself, so
+    /// `'é'` is not found in `'ae'`. A character that those bytes cut off does not count, except
+    /// in `utf8mb4_general_ci`, where nothing equals it.
     pub fn locate_char_pos(&self, haystack: &str, needle: &str, start_1based: usize) -> usize {
-        if start_1based == 0 {
+        let Some(skipped) = start_1based.checked_sub(1) else {
             return 0;
-        }
-        let h_chars: Vec<char> = haystack.chars().collect();
-        let start_idx = start_1based - 1;
+        };
         if needle.is_empty() {
-            return if start_idx <= h_chars.len() {
+            return if skipped <= haystack.chars().count() {
                 start_1based
             } else {
                 0
             };
         }
-        if start_idx >= h_chars.len() {
+        if needle.len() > haystack.len() {
             return 0;
         }
+        let Some((from, _)) = haystack.char_indices().nth(skipped) else {
+            return 0;
+        };
         if self.is_binary() {
-            let n_chars: Vec<char> = needle.chars().collect();
-            if n_chars.len() > h_chars.len() - start_idx {
-                return 0;
-            }
-            for i in start_idx..=(h_chars.len() - n_chars.len()) {
-                if h_chars[i..i + n_chars.len()] == n_chars[..] {
-                    return i + 1;
-                }
-            }
-            return 0;
+            return haystack[from..].find(needle).map_or(0, |at| {
+                start_1based + haystack[from..from + at].chars().count()
+            });
+        }
+        let cased = matches!(self, Self::Utf8mb40900AsCs);
+        if haystack.is_ascii() && needle.is_ascii() {
+            let needle = needle.as_bytes();
+            return haystack.as_bytes()[from..]
+                .windows(needle.len())
+                .position(|w| w == needle || (!cased && w.eq_ignore_ascii_case(needle)))
+                .map_or(0, |at| start_1based + at);
         }
 
-        if matches!(self, Self::Utf8mb40900AsCs) {
-            return locate_char_pos_as_cs(haystack, needle, start_1based);
-        }
-
-        // Pre-fold haystack once into contiguous cluster-aligned folded bytes so matching runs in
-        // O(N + M) typical / O(N*M) worst case with zero per-position re-folding allocations.
-        let general_ci = matches!(self, Self::Utf8mb4GeneralCi);
-        let n_key = fold_ci_ai_bytes(needle, general_ci);
-        if n_key.is_empty() {
-            // Combining-mark-only needle carries zero weight under accent-insensitive collations.
-            return start_1based;
-        }
-        let mut h_folded: Vec<u8> = Vec::with_capacity(haystack.len());
-        let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(h_chars.len() + 1);
-        for (idx, &ch) in h_chars.iter().enumerate() {
-            if is_combining_mark(ch) {
-                continue;
+        let general = matches!(self, Self::Utf8mb4GeneralCi);
+        let key = fold_ci_ai_bytes(needle, general);
+        // Where each character starts in the string and in its folded bytes.
+        let mut folded: Vec<u8> = Vec::with_capacity(haystack.len());
+        let mut starts: Vec<(usize, usize)> = Vec::with_capacity(haystack.len() + 1);
+        for (at, ch) in haystack.char_indices() {
+            starts.push((at, folded.len()));
+            if !is_combining_mark(ch) {
+                folded.extend_from_slice(decompose_char(ch, general).0.as_bytes());
             }
-            cluster_starts.push((idx + 1, h_folded.len()));
-            let (base, _, _) = decompose_char(ch, general_ci);
-            h_folded.extend_from_slice(base.as_bytes());
         }
-        let total_folded = h_folded.len();
-        if n_key.len() > total_folded || cluster_starts.is_empty() {
-            return 0;
-        }
-        let mut is_boundary = vec![false; total_folded + 1];
-        for &(_, off) in &cluster_starts {
-            is_boundary[off] = true;
-        }
-        is_boundary[total_folded] = true;
-
-        let n_bytes = n_key.as_ref();
-        for &(char_pos_1based, b_start) in &cluster_starts {
-            if char_pos_1based < start_1based {
-                continue;
-            }
-            let Some(b_end) = b_start.checked_add(n_bytes.len()) else {
-                break;
-            };
-            if b_end > total_folded {
+        starts.push((haystack.len(), folded.len()));
+        let mut end = skipped;
+        for (index, &(at, folded_at)) in starts.iter().enumerate().skip(skipped) {
+            let cut = at + needle.len();
+            if cut > haystack.len() {
                 break;
             }
-            if is_boundary[b_end] && &h_folded[b_start..b_end] == n_bytes {
-                return char_pos_1based;
+            while starts.get(end + 1).is_some_and(|next| next.0 <= cut) {
+                end += 1;
+            }
+            let (whole, folded_end) = starts[end];
+            if folded[folded_at..folded_end] == *key
+                && (whole == cut || !general)
+                && (!cased || self.eq_str(&haystack[at..whole], needle))
+            {
+                return index + 1;
             }
         }
         0
     }
-}
-
-struct AsCsClusters {
-    char_pos_1based: Vec<usize>,
-    l1_starts: Vec<usize>,
-    l2_starts: Vec<usize>,
-    l1: Vec<u8>,
-    l2: Vec<u8>,
-    l3: Vec<u8>,
-}
-
-fn build_as_cs_clusters(s: &str) -> AsCsClusters {
-    let mut char_pos_1based = Vec::new();
-    let mut l1_starts = Vec::new();
-    let mut l2_starts = Vec::new();
-    let mut l1 = Vec::with_capacity(s.len());
-    let mut l2 = Vec::with_capacity(s.len());
-    let mut l3 = Vec::new();
-    let mut accents: Vec<u16> = Vec::new();
-    let mut chars = s.chars().enumerate().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        char_pos_1based.push(idx + 1);
-        l1_starts.push(l1.len());
-        l2_starts.push(l2.len());
-        if is_combining_mark(ch) {
-            accents.clear();
-            accents.push(ch as u16);
-            while let Some(&(_, next)) = chars.peek() {
-                if is_combining_mark(next) {
-                    accents.push(next as u16);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            accents.sort_unstable();
-            push_accents_l2(&mut l2, &accents);
-            l3.push(0x01);
-            continue;
-        }
-        let (base, acc, is_upper) = decompose_char(ch, false);
-        for &b in base.as_bytes() {
-            push_escaped_byte(&mut l1, b);
-        }
-        accents.clear();
-        if acc != 0 {
-            accents.push(acc);
-        }
-        if let Some(extra) = extra_combining_accent(ch) {
-            accents.push(extra);
-        }
-        while let Some(&(_, next)) = chars.peek() {
-            if is_combining_mark(next) {
-                accents.push(next as u16);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        accents.sort_unstable();
-        push_accents_l2(&mut l2, &accents);
-        l3.push(if is_upper { 0x02 } else { 0x01 });
-    }
-    l1_starts.push(l1.len());
-    l2_starts.push(l2.len());
-    AsCsClusters {
-        char_pos_1based,
-        l1_starts,
-        l2_starts,
-        l1,
-        l2,
-        l3,
-    }
-}
-
-fn locate_char_pos_as_cs(haystack: &str, needle: &str, start_1based: usize) -> usize {
-    let n = build_as_cs_clusters(needle);
-    let n_count = n.l3.len();
-    if n_count == 0 {
-        return start_1based;
-    }
-    let h = build_as_cs_clusters(haystack);
-    let h_count = h.l3.len();
-    if n_count > h_count {
-        return 0;
-    }
-    for i in 0..=(h_count - n_count) {
-        let pos_1based = h.char_pos_1based[i];
-        if pos_1based < start_1based {
-            continue;
-        }
-        let j = i + n_count;
-        if h.l1[h.l1_starts[i]..h.l1_starts[j]] == n.l1[..]
-            && h.l2[h.l2_starts[i]..h.l2_starts[j]] == n.l2[..]
-            && h.l3[i..j] == n.l3[..]
-        {
-            return pos_1based;
-        }
-    }
-    0
 }
 
 /// MySQL expression collation coercibility levels (lower value wins).
@@ -1075,12 +979,58 @@ pub struct LikePattern {
 
 #[derive(Debug, Clone)]
 enum LikeTokens {
-    Exact(Vec<LikePatChar>),
+    Exact(Vec<LikeToken<char>>),
     Folded {
-        general: bool,
-        tokens: Vec<LikePatChar>,
+        chars: LikeChars,
+        tokens: Vec<LikeToken<LikeChar>>,
     },
-    Units(Vec<LikePatUnit>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LikeToken<T> {
+    Percent,
+    Underscore,
+    Literal(T),
+}
+
+/// What a character compares as. MySQL matches a pattern character by character, so `'ß'` is not
+/// `LIKE 'ss'` although the two strings are equal, and a combining mark is a character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LikeChar {
+    base: [u8; 8],
+    accents: [u16; 2],
+    upper: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LikeChars {
+    general: bool,
+    cased: bool,
+}
+
+impl LikeChars {
+    fn of(self, ch: char) -> LikeChar {
+        let mut out = LikeChar {
+            base: [0; 8],
+            accents: [0; 2],
+            upper: false,
+        };
+        if is_combining_mark(ch) {
+            if self.cased {
+                out.accents[0] = ch as u16;
+            }
+            return out;
+        }
+        let (base, accent, upper) = decompose_char(ch, self.general);
+        for (to, from) in out.base.iter_mut().zip(base.bytes()) {
+            *to = from;
+        }
+        if self.cased {
+            out.accents = [accent, extra_combining_accent(ch).unwrap_or(0)];
+            out.upper = upper;
+        }
+        out
+    }
 }
 
 impl LikePattern {
@@ -1091,13 +1041,11 @@ impl LikePattern {
             return ascii.matches(text.as_bytes());
         }
         match &self.tokens {
-            LikeTokens::Exact(tokens) => {
-                like_match_pat_chars(&text.chars().collect::<Vec<_>>(), tokens)
+            LikeTokens::Exact(tokens) => like_match(&text.chars().collect::<Vec<_>>(), tokens),
+            LikeTokens::Folded { chars, tokens } => {
+                let text: Vec<LikeChar> = text.chars().map(|ch| chars.of(ch)).collect();
+                like_match(&text, tokens)
             }
-            LikeTokens::Folded { general, tokens } => {
-                like_match_pat_chars(&like_chars_ci_ai(text, *general), tokens)
-            }
-            LikeTokens::Units(tokens) => like_match_units(&like_units_as_cs(text), tokens),
         }
     }
 }
@@ -1115,9 +1063,9 @@ impl AsciiLike {
         for token in parse_like_pattern_chars(pattern, escape) {
             let part = parts.last_mut().expect("never empty");
             match token {
-                LikePatChar::Percent => parts.push(Vec::new()),
-                LikePatChar::Underscore => part.push(None),
-                LikePatChar::Literal(ch) => {
+                LikeToken::Percent => parts.push(Vec::new()),
+                LikeToken::Underscore => part.push(None),
+                LikeToken::Literal(ch) => {
                     let byte = ch as u8;
                     part.push(Some(if ignore_case {
                         byte.to_ascii_lowercase()
@@ -1163,196 +1111,38 @@ impl AsciiLike {
     }
 }
 
-fn parse_like_pattern_chars(pattern: &str, escape: Option<char>) -> Vec<LikePatChar> {
+fn parse_like_pattern_chars(pattern: &str, escape: Option<char>) -> Vec<LikeToken<char>> {
     let mut out = Vec::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         out.push(if Some(ch) == escape && chars.peek().is_some() {
-            LikePatChar::Literal(chars.next().expect("peeked"))
+            LikeToken::Literal(chars.next().expect("peeked"))
         } else if ch == '%' {
-            LikePatChar::Percent
+            LikeToken::Percent
         } else if ch == '_' {
-            LikePatChar::Underscore
+            LikeToken::Underscore
         } else {
-            LikePatChar::Literal(ch)
+            LikeToken::Literal(ch)
         });
     }
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LikePatChar {
-    Percent,
-    Underscore,
-    Literal(char),
-}
-
-fn like_chars_ci_ai(s: &str, general_ci: bool) -> Vec<char> {
-    let mut out = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        if is_combining_mark(ch) {
-            continue;
-        }
-        let (base, _, _) = decompose_char(ch, general_ci);
-        out.extend(base.chars());
-    }
-    out
-}
-
-fn parse_like_pattern_chars_ci_ai(
-    pattern: &str,
-    escape: Option<char>,
-    general_ci: bool,
-) -> Vec<LikePatChar> {
-    let p_raw: Vec<char> = pattern.chars().collect();
-    let mut out = Vec::with_capacity(p_raw.len());
-    let mut idx = 0usize;
-    while idx < p_raw.len() {
-        let ch = p_raw[idx];
-        if Some(ch) == escape && idx + 1 < p_raw.len() {
-            let next = p_raw[idx + 1];
-            idx += 2;
-            if is_combining_mark(next) {
-                continue;
-            }
-            let (base, _, _) = decompose_char(next, general_ci);
-            for bch in base.chars() {
-                out.push(LikePatChar::Literal(bch));
-            }
-        } else if ch == '%' {
-            out.push(LikePatChar::Percent);
-            idx += 1;
-        } else if ch == '_' {
-            out.push(LikePatChar::Underscore);
-            idx += 1;
-        } else if is_combining_mark(ch) {
-            idx += 1;
-        } else {
-            let (base, _, _) = decompose_char(ch, general_ci);
-            for bch in base.chars() {
-                out.push(LikePatChar::Literal(bch));
-            }
-            idx += 1;
-        }
-    }
-    out
-}
-
-fn like_match_pat_chars(text: &[char], pattern: &[LikePatChar]) -> bool {
+fn like_match<T: PartialEq>(text: &[T], pattern: &[LikeToken<T>]) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
     while ti < text.len() {
-        if pi < pattern.len() && matches!(pattern[pi], LikePatChar::Percent) {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < pattern.len()
-            && match pattern[pi] {
-                LikePatChar::Underscore => true,
-                LikePatChar::Literal(lit) => text[ti] == lit,
-                LikePatChar::Percent => false,
-            }
-        {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < pattern.len() && matches!(pattern[pi], LikePatChar::Percent) {
-        pi += 1;
-    }
-    pi == pattern.len()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LikePatUnit {
-    Percent,
-    Underscore,
-    Literal(Vec<u8>),
-}
-
-fn like_units_as_cs(s: &str) -> Vec<Vec<u8>> {
-    let mut units = Vec::new();
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let mut cluster = String::new();
-        cluster.push(ch);
-        while let Some(&next) = chars.peek() {
-            if is_combining_mark(next) {
-                cluster.push(next);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        units.push(encode_as_cs_sort_key(&cluster));
-    }
-    units
-}
-
-fn parse_like_pattern_units_as_cs(pattern: &str, escape: Option<char>) -> Vec<LikePatUnit> {
-    let mut out = Vec::new();
-    let mut chars = pattern.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if Some(ch) == escape
-            && let Some(next) = chars.next()
-        {
-            let mut cluster = String::new();
-            cluster.push(next);
-            while let Some(&m) = chars.peek() {
-                if is_combining_mark(m) {
-                    cluster.push(m);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            out.push(LikePatUnit::Literal(encode_as_cs_sort_key(&cluster)));
-            continue;
-        }
-        if ch == '%' {
-            out.push(LikePatUnit::Percent);
-        } else if ch == '_' {
-            out.push(LikePatUnit::Underscore);
-        } else {
-            let mut cluster = String::new();
-            cluster.push(ch);
-            while let Some(&m) = chars.peek() {
-                if is_combining_mark(m) {
-                    cluster.push(m);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            out.push(LikePatUnit::Literal(encode_as_cs_sort_key(&cluster)));
-        }
-    }
-    out
-}
-
-fn like_match_units(text: &[Vec<u8>], pattern: &[LikePatUnit]) -> bool {
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < text.len() {
-        if pi < pattern.len() && matches!(pattern[pi], LikePatUnit::Percent) {
+        if pi < pattern.len() && matches!(pattern[pi], LikeToken::Percent) {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
         } else if pi < pattern.len()
             && match &pattern[pi] {
-                LikePatUnit::Underscore => true,
-                LikePatUnit::Literal(lit) => text[ti] == *lit,
-                LikePatUnit::Percent => false,
+                LikeToken::Underscore => true,
+                LikeToken::Literal(lit) => text[ti] == *lit,
+                LikeToken::Percent => false,
             }
         {
             ti += 1;
@@ -1365,7 +1155,7 @@ fn like_match_units(text: &[Vec<u8>], pattern: &[LikePatUnit]) -> bool {
             return false;
         }
     }
-    while pi < pattern.len() && matches!(pattern[pi], LikePatUnit::Percent) {
+    while pi < pattern.len() && matches!(pattern[pi], LikeToken::Percent) {
         pi += 1;
     }
     pi == pattern.len()
@@ -1510,14 +1300,17 @@ mod tests {
     #[test]
     fn like_and_locate_and_coercibility() {
         assert!(Collation::Utf8mb40900AiCi.like_match("Café Latte", "%fe%", None));
-        assert!(Collation::Utf8mb40900AiCi.like_match("Straße", "%ss%", None));
+        // `LIKE` compares single characters.
+        assert!(!Collation::Utf8mb40900AiCi.like_match("Straße", "%ss%", None));
+        assert!(Collation::Utf8mb40900AiCi.like_match("Straße", "%\u{1e9e}%", None));
         assert!(!Collation::Utf8mb40900AiCi.like_match("a", "a ", None));
         assert!(!Collation::Utf8mb4UnicodeCi.like_match("a", "a ", None));
-        assert!(Collation::Utf8mb40900AsCs.like_match("café", "cafe\u{0301}", None));
+        assert!(!Collation::Utf8mb40900AsCs.like_match("café", "cafe\u{0301}", None));
         assert!(!Collation::Utf8mb40900AsCs.like_match("café", "cafe", None));
         assert_eq!(
             Collation::Utf8mb40900AiCi.locate_char_pos("Café", "FE", 1),
-            3
+            0,
+            "MySQL compares pieces with as many bytes as the needle"
         );
         assert_eq!(
             Collation::Utf8mb40900AiCi.locate_char_pos("Straße", "SS", 1),

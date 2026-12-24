@@ -265,3 +265,133 @@ fn locate_follows_the_searched_string() {
         [["2", "2", "2", "0", "2", "0", "0"]]
     );
 }
+
+#[test]
+fn searches_compare_as_many_bytes_as_the_needle_has() {
+    let mut s = Session::new();
+    // The results are those of MySQL 8.4.10.
+    let mut check = |collation: &str, cases: &[(&str, &str, &str)]| {
+        for (text, needle, expected) in cases {
+            let sql = format!(
+                "SELECT LOCATE('{needle}', '{text}' COLLATE {collation}), \
+                 INSTR('{text}' COLLATE {collation}, '{needle}'), \
+                 POSITION('{needle}' IN '{text}' COLLATE {collation})"
+            );
+            assert_eq!(rows(&mut s, &sql), [[*expected; 3]], "{sql}");
+        }
+    };
+    check(
+        "utf8mb4_0900_ai_ci",
+        &[
+            ("aE", "é", "0"),
+            ("aÉ", "e", "0"),
+            ("aé", "É", "2"),
+            ("Eé", "é", "1"),
+            ("aeé", "é", "2"),
+            ("Café", "FE", "0"),
+            ("aß", "ss", "2"),
+            ("ass", "ß", "2"),
+            ("Straße", "SS", "5"),
+            ("xæ", "ae", "2"),
+            ("xeaa", "éa", "0"),
+            ("xaéB", "éb", "3"),
+            ("xeyéX", "éx", "4"),
+            ("ae\u{301}", "é", "2"),
+            ("ae\u{301}", "\u{301}", "3"),
+            ("abc", "\u{301}", "0"),
+            ("xae\u{301}y", "aé", "2"),
+            ("xaéy", "ae\u{301}", "0"),
+        ],
+    );
+    check(
+        "utf8mb4_0900_as_cs",
+        &[
+            ("aeé", "é", "3"),
+            ("ae\u{301}", "é", "0"),
+            ("aeE", "E", "3"),
+            ("aß", "ss", "0"),
+            ("eaéa", "éa", "3"),
+            ("e\u{301}e", "e", "1"),
+        ],
+    );
+    check(
+        "utf8mb4_unicode_ci",
+        &[
+            ("aeé", "é", "2"),
+            ("aß", "ss", "2"),
+            ("xa", "a ", "0"),
+            ("xA y", "a ", "2"),
+        ],
+    );
+    check(
+        "utf8mb4_general_ci",
+        &[("aeé", "é", "3"), ("aé", "e", "0"), ("aß", "s", "0")],
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT LOCATE('é', 'éaE' COLLATE utf8mb4_0900_ai_ci, 2), \
+             LOCATE('e', 'aéE' COLLATE utf8mb4_0900_ai_ci), \
+             LOCATE('e', CAST('straße' AS BINARY)), LOCATE('ß', CAST('straße' AS BINARY)), \
+             REPLACE('aß' COLLATE utf8mb4_0900_ai_ci, 'ss', 'x'), \
+             SUBSTRING_INDEX('aéb' COLLATE utf8mb4_0900_ai_ci, 'e', 1)"
+        ),
+        [["0", "3", "7", "5", "aß", "aéb"]]
+    );
+}
+
+#[test]
+fn like_and_find_in_set_do_not_expand_characters() {
+    let mut s = Session::new();
+    // The results are those of MySQL 8.4.10.
+    let mut check = |collation: &str, cases: &[(&str, &str, &str)]| {
+        for (text, pattern, expected) in cases {
+            let sql = format!("SELECT '{text}' LIKE '{pattern}' COLLATE {collation}");
+            assert_eq!(rows(&mut s, &sql), [[*expected]], "{sql}");
+        }
+    };
+    check(
+        "utf8mb4_0900_ai_ci",
+        &[
+            ("Café Latte", "%fe%", "1"),
+            ("Straße", "%ss%", "0"),
+            ("ass", "%ß%", "0"),
+            ("aß", "a_", "1"),
+            ("aß", "a__", "0"),
+            ("ß", "ẞ", "1"),
+            ("æ", "ae", "0"),
+            ("æ", "Æ", "1"),
+            ("é", "e", "1"),
+            ("é", "e\u{301}", "0"),
+            ("e\u{301}", "é", "0"),
+            ("e\u{301}", "_", "0"),
+            ("e\u{301}", "__", "1"),
+            ("e\u{301}", "e", "0"),
+            ("e\u{301}", "e%", "1"),
+            ("x", "x\u{301}", "0"),
+        ],
+    );
+    check(
+        "utf8mb4_0900_as_cs",
+        &[
+            ("café", "cafe\u{301}", "0"),
+            ("cafe\u{301}", "caf_", "0"),
+            ("cafe\u{301}", "caf__", "1"),
+            ("café", "cafe", "0"),
+            ("ß", "ss", "0"),
+        ],
+    );
+    check("utf8mb4_unicode_ci", &[("ß", "ss", "0"), ("ß", "ß", "1")]);
+    check("utf8mb4_general_ci", &[("ß", "s", "1")]);
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT FIND_IN_SET(n, l COLLATE utf8mb4_0900_ai_ci) FROM (VALUES ROW(1, 'é', 'e'), \
+             ROW(2, 'é', 'x,e'), ROW(3, 'ß', 'ss'), ROW(4, 'ß', 's,ss'), ROW(5, 'a ', 'x,a'), \
+             ROW(6, '', 'a,'), ROW(7, '', ',a'), ROW(8, 'a', ',a'), ROW(9, '', ''), \
+             ROW(10, '\u{301}', 'né,')) v(id, n, l) ORDER BY id"
+        )
+        .concat(),
+        ["0", "2", "1", "2", "0", "2", "1", "2", "0", "0"]
+    );
+}
