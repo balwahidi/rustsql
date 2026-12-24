@@ -943,6 +943,8 @@ enum Pred<'e> {
         right: Node<'e>,
         collation: Collation,
         span: Span,
+        /// See [`Compiler::by_expression`].
+        expr: Option<&'e Expr<'e>>,
     },
     IntCompare {
         op: BinaryOp,
@@ -957,8 +959,9 @@ enum Pred<'e> {
         high: Node<'e>,
         collation: Collation,
         span: Span,
+        expr: Option<&'e Expr<'e>>,
     },
-    In(Node<'e>, InList),
+    In(Node<'e>, InList, Option<&'e Expr<'e>>),
     Like {
         value: Node<'e>,
         pattern: LikePattern,
@@ -1014,7 +1017,13 @@ impl<'e> Node<'e> {
                 left,
                 right,
                 span,
-            } => eval_arithmetic(*op, left.eval(row, env)?, right.eval(row, env)?, *span),
+            } => eval_arithmetic(
+                *op,
+                left.eval(row, env)?,
+                right.eval(row, env)?,
+                env.ctx,
+                *span,
+            ),
             Self::Divide {
                 op,
                 left,
@@ -1023,8 +1032,8 @@ impl<'e> Node<'e> {
             } => {
                 let (left, right) = (left.eval(row, env)?, right.eval(row, env)?);
                 match op {
-                    BinaryOp::Div => eval_division(left, right, *span),
-                    _ => eval_modulo(left, right, *span),
+                    BinaryOp::Div => eval_division(left, right, env.ctx, *span),
+                    _ => eval_modulo(left, right, env.ctx, *span),
                 }
             }
             Self::Unary(expr, operand, node) => {
@@ -1146,13 +1155,18 @@ impl Pred<'_> {
                 right,
                 collation,
                 span,
-            } => compare_eval_values_collated(
-                &left.eval(row, env)?,
-                &right.eval(row, env)?,
-                *op,
-                *collation,
-                *span,
-            )?,
+                expr,
+            } => {
+                let (left, right) = (left.eval(row, env)?, right.eval(row, env)?);
+                match expr {
+                    Some(expr) if mixes_kinds(&left, &right) => {
+                        interpret_condition(expr, row, env)?
+                    }
+                    _ => compare_eval_values_collated(
+                        &left, &right, *op, *collation, env.ctx, *span,
+                    )?,
+                }
+            }
             Self::IntCompare {
                 op,
                 left,
@@ -1176,14 +1190,28 @@ impl Pred<'_> {
                 high,
                 collation,
                 span,
+                expr,
             } => {
-                let value = value.eval(row, env)?;
-                let (low, high) = (low.eval(row, env)?, high.eval(row, env)?);
-                let cmp =
-                    |bound, op| compare_eval_values_collated(&value, bound, op, *collation, *span);
+                let mut value = value.eval(row, env)?;
+                let (mut low, mut high) = (low.eval(row, env)?, high.eval(row, env)?);
+                if let Some(expr) = expr
+                    && (mixes_kinds(&value, &low) || mixes_kinds(&value, &high))
+                {
+                    return interpret_condition(expr, row, env);
+                }
+                convert::between_operands(&mut value, &mut low, &mut high, env.ctx, *span)?;
+                let cmp = |bound, op| {
+                    compare_eval_values_collated(&value, bound, op, *collation, env.ctx, *span)
+                };
                 cmp(&low, BinaryOp::GtEq)?.and(cmp(&high, BinaryOp::LtEq)?)
             }
-            Self::In(value, list) => list.has(&value.eval(row, env)?)?,
+            Self::In(value, list, expr) => {
+                let value = value.eval(row, env)?;
+                match expr {
+                    Some(expr) if list.mixes_kinds(&value) => interpret_condition(expr, row, env)?,
+                    _ => list.has(&value, env.ctx)?,
+                }
+            }
             Self::Like {
                 value,
                 pattern,
@@ -1204,11 +1232,32 @@ impl Pred<'_> {
                 EvalValue::Text(s) => TriBool::from_bool(regex.is_match(&s) != *negated),
                 _ => interpret_condition(expr, row, env)?,
             },
-            Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, *span)?,
+            Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, env.ctx, *span)?,
             Self::Member(membership) => membership.eval(row, env)?,
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
     }
+}
+
+/// Whether how two values compare can depend on the expressions they come from, as it does for a
+/// date next to something else, a `YEAR` and a binary string.
+fn mixes_kinds(left: &EvalValue<'_>, right: &EvalValue<'_>) -> bool {
+    !matches!(left, EvalValue::Null)
+        && !matches!(right, EvalValue::Null)
+        && (is_temporal(left) != is_temporal(right)
+            || is_year_or_binary(left)
+            || is_year_or_binary(right))
+}
+
+fn is_temporal(value: &EvalValue<'_>) -> bool {
+    matches!(
+        value,
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
+    )
+}
+
+fn is_year_or_binary(value: &EvalValue<'_>) -> bool {
+    matches!(value, EvalValue::Year(_) | EvalValue::Bytes(_))
 }
 
 fn interpret_condition(
@@ -1494,14 +1543,27 @@ impl<'c> Compiler<'c> {
     }
 
     /// The comparison of `left` with `right`, done with integers where that is possible.
+    /// The whole comparison if an operand is computed. A comparison of a column with a constant is
+    /// compiled only if its values say how they compare; what an expression gives is only known
+    /// for each row, and the interpreter compares those that need more (see [`mixes_kinds`]).
+    fn by_expression<'e>(
+        &self,
+        expr: &'e Expr<'e>,
+        operands: &[&Node<'_>],
+    ) -> Option<&'e Expr<'e>> {
+        let known = |node: &&Node<'_>| matches!(node, Node::Column(_) | Node::Const(_));
+        (!operands.iter().all(known) && self.needs_only_the_row(expr)).then_some(expr)
+    }
+
     fn compare<'e>(
         &self,
         op: BinaryOp,
         left: Node<'e>,
         right: Node<'e>,
         collation: Collation,
-        span: Span,
+        expr: &'e Expr<'e>,
     ) -> Pred<'e> {
+        let by_expression = self.by_expression(expr, &[&left, &right]);
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
             node => (self.int_node(&node), node),
@@ -1512,7 +1574,8 @@ impl<'c> Compiler<'c> {
             left,
             right,
             collation,
-            span,
+            span: expr.span,
+            expr: by_expression,
         };
         match (left_int, right_int) {
             (Some(left), Some(right)) => Pred::IntCompare {
@@ -1671,7 +1734,9 @@ impl<'c> Compiler<'c> {
 
     fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
         if let Some(value) = self.constant(expr) {
-            return eval_truth(&value, expr.span).ok().map(Pred::Const);
+            return eval_truth(&value, self.env.ctx, expr.span)
+                .ok()
+                .map(Pred::Const);
         }
         let negate = |pred: Pred<'e>, negated: bool| {
             if negated {
@@ -1725,12 +1790,24 @@ impl<'c> Compiler<'c> {
             } => {
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
+                if self.is_column_pair_to_interpret(&l, &r)
+                    || self.is_invalid_date(&l, &r)
+                    || self.is_invalid_date(&r, &l)
+                    || self.is_no_date_parameter(left, &l, &r)
+                    || self.is_no_date_parameter(right, &r, &l)
+                    || self.is_binary_next_to_number(&l, &r)
+                    || self.is_binary_next_to_number(&r, &l)
+                {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then_some(Pred::Interpreted(expr));
+                }
                 self.convert_constant(left, &mut l, &r);
                 self.convert_constant(right, &mut r, &l);
                 Some(
                     self.int_range(*op, &l, &r)
                         .or_else(|| self.int_range(swap_sides(*op), &r, &l))
-                        .unwrap_or_else(|| self.compare(*op, l, r, collation, expr.span)),
+                        .unwrap_or_else(|| self.compare(*op, l, r, collation, expr)),
                 )
             }
             ExprKind::Between {
@@ -1743,6 +1820,14 @@ impl<'c> Compiler<'c> {
                 let value = self.node(value)?;
                 let (low_expr, high_expr) = (low, high);
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
+                if [&low, &high].iter().any(|bound| {
+                    self.is_binary_next_to_number(&value, bound)
+                        || self.is_binary_next_to_number(bound, &value)
+                }) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then_some(Pred::Interpreted(expr));
+                }
                 self.convert_constant(low_expr, &mut low, &value);
                 self.convert_constant(high_expr, &mut high, &value);
                 let pred = match (
@@ -1754,6 +1839,7 @@ impl<'c> Compiler<'c> {
                         Some(Pred::IntRange { high, .. }),
                     ) => Pred::IntRange { column, low, high },
                     _ => Pred::Between {
+                        expr: self.by_expression(expr, &[&value, &low, &high]),
                         value,
                         low,
                         high,
@@ -1780,15 +1866,30 @@ impl<'c> Compiler<'c> {
                             .then_some(Pred::Interpreted(expr));
                     };
                     let mut constant = Node::Const(constant);
+                    let year_list =
+                        list.len() > 1 && self.column_type(&node) == Some(ColumnType::Year);
+                    if year_list
+                        || self.is_binary_next_to_number(&node, &constant)
+                        || list.len() == 1 && self.is_invalid_date(&constant, &node)
+                    {
+                        return self
+                            .needs_only_the_row(expr)
+                            .then_some(Pred::Interpreted(expr));
+                    }
                     self.convert_constant(item, &mut constant, &node);
                     let Node::Const(constant) = constant else {
                         return None;
                     };
                     items.push(constant);
                 }
-                let pred = self
-                    .int_in(&node, &items)
-                    .unwrap_or_else(|| Pred::In(node, InList::new(items, collation, expr.span)));
+                let pred = self.int_in(&node, &items).unwrap_or_else(|| {
+                    let by_expression = self.by_expression(expr, &[&node]);
+                    Pred::In(
+                        node,
+                        InList::new(items, collation, expr.span),
+                        by_expression,
+                    )
+                });
                 Some(negate(pred, *negated))
             }
             ExprKind::Like {
@@ -1907,8 +2008,9 @@ impl<'c> Compiler<'c> {
         derived.map(|d| d.collation)
     }
 
-    /// Converts a text constant once if every comparison with the column on the `other` side would
-    /// convert it. What cannot be converted is left as it is, for the comparison to report.
+    /// Converts a constant once if every comparison with the column on the `other` side would
+    /// convert it. What cannot be converted as a whole is left as it is, for the comparison to
+    /// report.
     fn convert_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
         // Only what is written in the statement is a constant to the comparison.
         if matches!(expr.kind, ExprKind::ScalarSubquery(_)) {
@@ -1917,24 +2019,71 @@ impl<'c> Compiler<'c> {
         let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
             return;
         };
-        let EvalValue::Text(text) = value else {
-            return;
-        };
-        let converted = match col_type {
-            ColumnType::Date => match parse_date_str(text) {
-                Ok(date) => Some(EvalValue::Date(date)),
-                Err(_) => parse_datetime_str(text).ok().map(EvalValue::DateTime),
-            },
-            ColumnType::DateTime | ColumnType::Timestamp => {
-                parse_datetime_str(text).ok().map(EvalValue::DateTime)
-            }
-            ColumnType::Time => parse_time_str(text).ok().map(EvalValue::Time),
-            t if t.is_integer() => text.trim().parse().ok().map(EvalValue::Int),
-            _ => None,
-        };
-        if let Some(converted) = converted {
+        // A `YEAR` reads any constant as a year, which the comparison itself does not.
+        let whole = col_type != ColumnType::Year;
+        if let convert::ForColumn::As(converted) = convert::for_column(col_type, value, whole) {
             *value = converted;
         }
+    }
+
+    /// Whether two columns compare otherwise than a column and a constant would: a `TIME` with a
+    /// string, or a date with a number.
+    fn is_column_pair_to_interpret(&self, left: &Node<'_>, right: &Node<'_>) -> bool {
+        let temporal = |col: ColumnType| {
+            matches!(
+                col,
+                ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        };
+        matches!(
+            (self.column_type(left), self.column_type(right)),
+            (Some(a), Some(b)) if temporal(a) != temporal(b)
+        )
+    }
+
+    /// Whether a binary column is compared with a number, which the interpreter does.
+    fn is_binary_next_to_number(&self, column: &Node<'_>, other: &Node<'_>) -> bool {
+        let binary = |node: &Node<'_>| {
+            matches!(
+                self.column_type(node),
+                Some(ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob)
+            )
+        };
+        let number = |node: &Node<'_>| match node {
+            Node::Const(EvalValue::Bytes(_)) => false,
+            Node::Const(value) => convert::double(value).is_some(),
+            node => self.column_type(node).is_some_and(|col| {
+                col.is_integer()
+                    || matches!(
+                        col,
+                        ColumnType::Float
+                            | ColumnType::Double
+                            | ColumnType::Decimal { .. }
+                            | ColumnType::Year
+                            | ColumnType::Bit(_)
+                    )
+            }),
+        };
+        binary(column) && number(other)
+    }
+
+    /// Whether `constant` next to the column `other` is an error that the interpreter reports.
+    fn is_invalid_date(&self, constant: &Node<'_>, other: &Node<'_>) -> bool {
+        matches!(
+            self.column_type(other),
+            Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+        ) && matches!(constant, Node::Const(EvalValue::Text(text))
+            if convert::parse_moment(text).is_none())
+    }
+
+    /// Whether a parameter next to a date column is no date, which the interpreter handles.
+    fn is_no_date_parameter(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
+        matches!(expr.kind, ExprKind::Placeholder(_))
+            && matches!(
+                self.column_type(other),
+                Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+            )
+            && matches!(value, Node::Const(v) if convert::stored_moment(v).is_none())
     }
 
     /// `column op constant` for integers.
@@ -2451,10 +2600,10 @@ impl<'p, 'e> Groups<'p, 'e> {
             match acc {
                 Accumulator::Count(n) => *n += 1,
                 Accumulator::Sum(sum) => {
-                    sum.add_eval(&value, "SUM", aggregate.expr.span)?;
+                    sum.add_eval(&value, "SUM", env.ctx, aggregate.expr.span)?;
                 }
                 Accumulator::Avg(sum, n) => {
-                    if sum.add_eval(&value, "AVG", aggregate.expr.span)? {
+                    if sum.add_eval(&value, "AVG", env.ctx, aggregate.expr.span)? {
                         *n += 1;
                     }
                 }

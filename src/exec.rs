@@ -1,5 +1,6 @@
 mod aggregates;
 mod column_rules;
+mod convert;
 mod correlated;
 mod first_rows;
 mod non_strict;
@@ -56,8 +57,8 @@ use crate::explain::{
     render_explain_tree,
 };
 use crate::hash_join::{
-    HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, should_use_top_k,
-    top_k_sort_in_place,
+    HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, numeric_join_domain,
+    should_use_top_k, top_k_sort_in_place,
 };
 use crate::json::{
     JsonKey, JsonModifyMode, JsonValue, json_compare, json_compare_str, json_contains,
@@ -449,6 +450,11 @@ fn extract_raw_col_filter_for_table(
 }
 
 #[inline]
+/// The number that a string stands for next to a number.
+pub(crate) fn string_as_double(text: &str) -> f64 {
+    convert::number_prefix(text).value
+}
+
 fn value_matches_hash_domain(domain: HashJoinDomain, val: &Value) -> bool {
     match val {
         Value::Null => true,
@@ -471,6 +477,7 @@ fn value_matches_hash_domain(domain: HashJoinDomain, val: &Value) -> bool {
             HashJoinDomain::Bytes => matches!(val, Value::Bytes(_) | Value::Text(_)),
             HashJoinDomain::Temporal => matches!(val, Value::Date(_) | Value::DateTime(_)),
             HashJoinDomain::Time => matches!(val, Value::Time(_)),
+            HashJoinDomain::Numeric => !matches!(val, Value::Bytes(_)),
         },
     }
 }
@@ -2543,7 +2550,11 @@ fn finalize_natural_using_scope(
     Ok(())
 }
 
-fn eval_join_using_cond(cond: &JoinUsingCond, row: &[Value]) -> Result<bool, SqlError> {
+fn eval_join_using_cond(
+    cond: &JoinUsingCond,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+) -> Result<bool, SqlError> {
     for pair in &cond.pairs {
         let lv = eval_coalesced_ref(row, &pair.left_globals);
         let rv = &row[pair.right_global];
@@ -2552,6 +2563,7 @@ fn eval_join_using_cond(cond: &JoinUsingCond, row: &[Value]) -> Result<bool, Sql
             &value_to_eval(rv),
             BinaryOp::Eq,
             pair.collation,
+            ctx,
             pair.span,
         )?
         .is_true();
@@ -4091,11 +4103,10 @@ fn coerce_set_value(
             }
             let mut bits = 0u64;
             for part in s.split(',') {
-                if let Some((pos, _)) = members
-                    .iter()
-                    .enumerate()
-                    .find(|(_, m)| col.collation.eq_str(m, part))
-                {
+                if let Some((pos, _)) = members.iter().enumerate().find(|(_, m)| {
+                    col.collation.eq_str(m, part)
+                        || col.collation.eq_str(m, part.trim_end_matches(' '))
+                }) {
                     if pos < 64 {
                         bits |= 1u64 << pos;
                     }
@@ -4253,6 +4264,33 @@ fn coerce_text(
         }
         Ok(Value::Text(s[..end].to_owned()))
     }
+}
+
+/// `10000-01-01 00:00:00`, the first moment that no `DATETIME` holds.
+const END_OF_TIME_US: i64 = 253_402_300_800_000_000;
+/// `2038-01-19 03:14:07.999999`, the last `TIMESTAMP`.
+const TIMESTAMP_MAX_US: i64 = 2_147_483_647_999_999;
+
+fn incorrect_temporal(
+    kind: &str,
+    val: &EvalValue<'_>,
+    col: &ColumnDef,
+    row_num: usize,
+) -> SqlError {
+    let value = match val {
+        EvalValue::Text(s) => format!(": '{s}'"),
+        _ => String::new(),
+    };
+    SqlError::new(
+        ErrorCategory::TypeError,
+        1292,
+        "22007",
+        format!(
+            "Incorrect {kind} value{value} for column '{}' at row {row_num}",
+            col.name
+        ),
+        None,
+    )
 }
 
 pub fn coerce_for_column(
@@ -4550,6 +4588,16 @@ fn coerce_to_column_type(
                         + i64::from(micro);
                     truncate_time_us_to_fsp(total, col.temporal_fsp)
                 }
+                EvalValue::Int(_) | EvalValue::UInt(_) | EvalValue::Decimal(_)
+                    if eval_as_f64(&val)
+                        .and_then(convert::time_of_number)
+                        .is_some() =>
+                {
+                    let raw = eval_as_f64(&val)
+                        .and_then(convert::time_of_number)
+                        .unwrap_or(0);
+                    truncate_time_us_to_fsp(raw, col.temporal_fsp)
+                }
                 EvalValue::Text(ref s) => {
                     let raw = parse_time_str(s).map_err(|reason| {
                         if reason.starts_with("TIME value out of range") {
@@ -4621,71 +4669,18 @@ fn coerce_to_column_type(
         ColumnType::Bit(width) => coerce_bit_value(val, width, col, row_num, strict_mode),
         ColumnType::Enum => coerce_enum_value(val, col, row_num),
         ColumnType::Set => coerce_set_value(val, col, row_num),
-        ColumnType::Date => match val {
-            EvalValue::Date(d) => Ok(Value::Date(d)),
-            EvalValue::DateTime(us) => Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32)),
-            EvalValue::Text(ref s) => {
-                let parsed = parse_date_str(s).or_else(|_| {
-                    parse_datetime_str(s).map(|us| us.div_euclid(MICROS_PER_DAY) as i32)
-                });
-                match parsed {
-                    Ok(d) => Ok(Value::Date(d)),
-                    Err(_) => Err(SqlError::new(
-                        ErrorCategory::TypeError,
-                        1292,
-                        "22007",
-                        format!(
-                            "Incorrect date value: '{s}' for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    )),
-                }
-            }
-            _ => Err(SqlError::new(
-                ErrorCategory::TypeError,
-                1292,
-                "22007",
-                format!(
-                    "Incorrect date value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
+        ColumnType::Date => match convert::stored_moment(&val) {
+            Some(us) => Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32)),
+            None => Err(incorrect_temporal("date", &val, col, row_num)),
         },
         ColumnType::DateTime | ColumnType::Timestamp => {
-            let us = match val {
-                EvalValue::DateTime(us) => us,
-                EvalValue::Date(d) => i64::from(d) * MICROS_PER_DAY,
-                EvalValue::Text(ref s) => match parse_datetime_str(s) {
-                    Ok(us) => us,
-                    Err(_) => {
-                        return Err(SqlError::new(
-                            ErrorCategory::TypeError,
-                            1292,
-                            "22007",
-                            format!(
-                                "Incorrect datetime value: '{s}' for column '{}' at row {row_num}",
-                                col.name
-                            ),
-                            None,
-                        ));
-                    }
-                },
-                _ => {
-                    return Err(SqlError::new(
-                        ErrorCategory::TypeError,
-                        1292,
-                        "22007",
-                        format!(
-                            "Incorrect datetime value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    ));
-                }
+            let Some(us) = convert::stored_moment(&val).filter(|&us| us < END_OF_TIME_US) else {
+                return Err(incorrect_temporal("datetime", &val, col, row_num));
             };
-            if col.col_type == ColumnType::Timestamp && strict_mode && us < 1_000_000 {
+            if col.col_type == ColumnType::Timestamp
+                && strict_mode
+                && !(1_000_000..=TIMESTAMP_MAX_US).contains(&us)
+            {
                 return Err(SqlError::new(
                     ErrorCategory::TypeError,
                     1292,
@@ -6002,7 +5997,7 @@ pub fn eval_keyed_join_with_store(
                         combined.extend_from_slice(r_row);
 
                         let keep = if let Some(ref uc) = scope.using_conds[j_idx] {
-                            eval_join_using_cond(uc, &combined)?
+                            eval_join_using_cond(uc, &combined, ctx)?
                         } else {
                             match join.on {
                                 None => true,
@@ -6081,7 +6076,7 @@ pub fn eval_keyed_join_with_store(
                         combined.extend_from_slice(r_row);
 
                         let keep = if let Some(ref uc) = scope.using_conds[j_idx] {
-                            eval_join_using_cond(uc, &combined)?
+                            eval_join_using_cond(uc, &combined, ctx)?
                         } else {
                             match join.on {
                                 None => true,
@@ -6799,7 +6794,7 @@ pub fn try_extract_dml_point_pk(
         "where clause",
     )?;
     let pk_col_def = &schema.columns[pk_col];
-    match classify_bound_const(pk_col_def.col_type, &rhs, val_expr.span)? {
+    match classify_bound_const(pk_col_def.col_type, &rhs, ctx, val_expr.span)? {
         BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => Ok(Some(None)),
         BoundConst::Exact(val) => match encode_raw_pk_val(pk_col_def, &val) {
             Ok(raw_pk) => Ok(Some(Some(raw_pk))),
@@ -10651,154 +10646,6 @@ fn infer_expr_type(
     }
 }
 
-fn check_col_const_type_compat(
-    col_type: ColumnType,
-    rhs: &EvalValue<'_>,
-    span: Span,
-) -> Result<(), SqlError> {
-    match (col_type, rhs) {
-        (_, EvalValue::Null) => Ok(()),
-        (
-            ColumnType::TinyInt
-            | ColumnType::TinyIntUnsigned
-            | ColumnType::SmallInt
-            | ColumnType::SmallIntUnsigned
-            | ColumnType::MediumInt
-            | ColumnType::MediumIntUnsigned
-            | ColumnType::Int
-            | ColumnType::IntUnsigned
-            | ColumnType::BigInt
-            | ColumnType::BigIntUnsigned
-            | ColumnType::Float
-            | ColumnType::Double
-            | ColumnType::Decimal { .. }
-            | ColumnType::Year
-            | ColumnType::Bit(_),
-            EvalValue::Int(_)
-            | EvalValue::UInt(_)
-            | EvalValue::Float32(_)
-            | EvalValue::Float(_)
-            | EvalValue::Bool(_)
-            | EvalValue::Decimal(_)
-            | EvalValue::Year(_)
-            | EvalValue::Bit { .. }
-            | EvalValue::Bytes(_),
-        ) => Ok(()),
-        (
-            ColumnType::TinyInt
-            | ColumnType::TinyIntUnsigned
-            | ColumnType::SmallInt
-            | ColumnType::SmallIntUnsigned
-            | ColumnType::MediumInt
-            | ColumnType::MediumIntUnsigned
-            | ColumnType::Int
-            | ColumnType::IntUnsigned
-            | ColumnType::BigInt
-            | ColumnType::BigIntUnsigned
-            | ColumnType::Float
-            | ColumnType::Double
-            | ColumnType::Decimal { .. }
-            | ColumnType::Year
-            | ColumnType::Bit(_),
-            EvalValue::Text(s),
-        ) => {
-            // Stage 7: allow exact numeric strings (e.g. PHP PDO default PARAM_STR bindings).
-            if s.trim().parse::<i128>().is_ok()
-                || DecimalVal::parse_str(s).is_ok()
-                || s.trim().parse::<f64>().is_ok_and(f64::is_finite)
-            {
-                Ok(())
-            } else {
-                Err(SqlError::type_error(
-                    "Cannot compare numeric column against string literal",
-                    Some(span),
-                ))
-            }
-        }
-        (ColumnType::Time, EvalValue::Time(_)) => Ok(()),
-        (ColumnType::Time, EvalValue::Text(s)) => {
-            if parse_time_str(s).is_ok() {
-                Ok(())
-            } else {
-                Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect TIME value: '{s}'"),
-                    Some(span),
-                ))
-            }
-        }
-        (
-            ColumnType::Enum,
-            EvalValue::Enum { .. } | EvalValue::Text(_) | EvalValue::Int(_) | EvalValue::UInt(_),
-        ) => Ok(()),
-        (
-            ColumnType::Set,
-            EvalValue::Set { .. } | EvalValue::Text(_) | EvalValue::Int(_) | EvalValue::UInt(_),
-        ) => Ok(()),
-        (
-            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
-            EvalValue::Date(_) | EvalValue::DateTime(_),
-        ) => Ok(()),
-        (ColumnType::Date, EvalValue::Text(s)) => {
-            if parse_date_str(s).is_ok() || parse_datetime_str(s).is_ok() {
-                Ok(())
-            } else {
-                Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect DATE value: '{s}'"),
-                    Some(span),
-                ))
-            }
-        }
-        (ColumnType::DateTime | ColumnType::Timestamp, EvalValue::Text(s)) => {
-            if parse_datetime_str(s).is_ok() {
-                Ok(())
-            } else {
-                Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect DATETIME value: '{s}'"),
-                    Some(span),
-                ))
-            }
-        }
-        (
-            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text,
-            EvalValue::Text(_)
-            | EvalValue::Bytes(_)
-            | EvalValue::RawStringBytes(_)
-            | EvalValue::Enum { .. }
-            | EvalValue::Set { .. },
-        ) => Ok(()),
-        (
-            ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob,
-            EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) | EvalValue::Text(_),
-        ) => Ok(()),
-        (ColumnType::Json, _) => Ok(()),
-        (
-            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text,
-            EvalValue::Int(_)
-            | EvalValue::UInt(_)
-            | EvalValue::Float32(_)
-            | EvalValue::Float(_)
-            | EvalValue::Bool(_)
-            | EvalValue::Decimal(_),
-        ) => Err(SqlError::type_error(
-            "Cannot compare VARCHAR column against numeric literal",
-            Some(span),
-        )),
-        _ => Err(SqlError::type_error(
-            "Cannot compare incompatible column and literal types",
-            Some(span),
-        )),
-    }
-}
-
 fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlError> {
     match val {
         EvalValue::Null => Ok(JsonValue::Null),
@@ -11525,6 +11372,7 @@ fn compare_eval_values_collated(
     r: &EvalValue<'_>,
     op: BinaryOp,
     collation: Collation,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<TriBool, SqlError> {
     if matches!(op, BinaryOp::NullSafeEq) {
@@ -11534,7 +11382,7 @@ fn compare_eval_values_collated(
         if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
             return Ok(TriBool::False);
         }
-        return compare_eval_values_collated(l, r, BinaryOp::Eq, collation, span);
+        return compare_eval_values_collated(l, r, BinaryOp::Eq, collation, ctx, span);
     }
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(TriBool::Unknown);
@@ -11550,10 +11398,6 @@ fn compare_eval_values_collated(
         (EvalValue::Bool(a), EvalValue::UInt(b)) => u64::from(*a).cmp(b),
         (EvalValue::UInt(a), EvalValue::Bool(b)) => a.cmp(&u64::from(*b)),
         (EvalValue::Year(a), EvalValue::Year(b)) => a.cmp(b),
-        (EvalValue::Year(a), EvalValue::Int(b)) => i128::from(*a).cmp(b),
-        (EvalValue::Int(a), EvalValue::Year(b)) => a.cmp(&i128::from(*b)),
-        (EvalValue::Year(a), EvalValue::UInt(b)) => u64::from(*a).cmp(b),
-        (EvalValue::UInt(a), EvalValue::Year(b)) => a.cmp(&u64::from(*b)),
         (EvalValue::Bit { value: a, .. }, EvalValue::Bit { value: b, .. }) => a.cmp(b),
         (EvalValue::Bit { value: a, .. }, EvalValue::Int(b)) => i128::from(*a).cmp(b),
         (EvalValue::Int(a), EvalValue::Bit { value: b, .. }) => a.cmp(&i128::from(*b)),
@@ -11641,88 +11485,10 @@ fn compare_eval_values_collated(
             normalize_f64(*a).total_cmp(&normalize_f64(b.to_f64()))
         }
         (EvalValue::Time(a), EvalValue::Time(b)) => a.cmp(b),
-        (EvalValue::Time(a), EvalValue::Text(s)) => match parse_time_str(s) {
-            Ok(b_us) => a.cmp(&b_us),
-            Err(_) => {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect TIME value: '{s}'"),
-                    Some(span),
-                ));
-            }
-        },
-        (EvalValue::Text(s), EvalValue::Time(b)) => match parse_time_str(s) {
-            Ok(a_us) => a_us.cmp(b),
-            Err(_) => {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect TIME value: '{s}'"),
-                    Some(span),
-                ));
-            }
-        },
         (EvalValue::Date(a), EvalValue::Date(b)) => a.cmp(b),
         (EvalValue::DateTime(a), EvalValue::DateTime(b)) => a.cmp(b),
         (EvalValue::Date(a), EvalValue::DateTime(b)) => (i64::from(*a) * MICROS_PER_DAY).cmp(b),
         (EvalValue::DateTime(a), EvalValue::Date(b)) => a.cmp(&(i64::from(*b) * MICROS_PER_DAY)),
-        (EvalValue::Date(a), EvalValue::Text(s)) => {
-            if let Ok(b) = parse_date_str(s) {
-                a.cmp(&b)
-            } else if let Ok(b_us) = parse_datetime_str(s) {
-                (i64::from(*a) * MICROS_PER_DAY).cmp(&b_us)
-            } else {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect DATE value: '{s}'"),
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Text(s), EvalValue::Date(b)) => {
-            if let Ok(a) = parse_date_str(s) {
-                a.cmp(b)
-            } else if let Ok(a_us) = parse_datetime_str(s) {
-                a_us.cmp(&(i64::from(*b) * MICROS_PER_DAY))
-            } else {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect DATE value: '{s}'"),
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::DateTime(a), EvalValue::Text(s)) => match parse_datetime_str(s) {
-            Ok(b_us) => a.cmp(&b_us),
-            Err(_) => {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect DATETIME value: '{s}'"),
-                    Some(span),
-                ));
-            }
-        },
-        (EvalValue::Text(s), EvalValue::DateTime(b)) => match parse_datetime_str(s) {
-            Ok(a_us) => a_us.cmp(b),
-            Err(_) => {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect DATETIME value: '{s}'"),
-                    Some(span),
-                ));
-            }
-        },
         (EvalValue::Text(a), EvalValue::Text(b)) => collation.cmp_str(a.as_ref(), b.as_ref()),
         (
             EvalValue::Bytes(a) | EvalValue::RawStringBytes(a),
@@ -11793,153 +11559,15 @@ fn compare_eval_values_collated(
             let jb = parse_json(b, Some(span))?;
             json_compare(&ja, &jb)
         }
-        // Stage 7: allow comparing numeric values against exact numeric strings (PDO PARAM_STR).
-        (EvalValue::Int(a), EvalValue::Text(s)) => {
-            if let Ok(b) = s.trim().parse::<i128>() {
-                a.cmp(&b)
-            } else if let Ok(d) = DecimalVal::parse_str(s) {
-                DecimalVal::from_i128(*a).cmp_numeric(d)
-            } else if let Ok(b) = s.trim().parse::<f64>()
-                && b.is_finite()
-            {
-                normalize_f64(*a as f64).total_cmp(&normalize_f64(b))
-            } else {
+        _ => match convert::mixed_order(l, r, collation, ctx, span)? {
+            Some(order) => order,
+            None => {
                 return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
+                    "Cannot compare incompatible types",
                     Some(span),
                 ));
             }
-        }
-        (EvalValue::Text(s), EvalValue::Int(b)) => {
-            if let Ok(a) = s.trim().parse::<i128>() {
-                a.cmp(b)
-            } else if let Ok(d) = DecimalVal::parse_str(s) {
-                d.cmp_numeric(DecimalVal::from_i128(*b))
-            } else if let Ok(a) = s.trim().parse::<f64>()
-                && a.is_finite()
-            {
-                normalize_f64(a).total_cmp(&normalize_f64(*b as f64))
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Decimal(a), EvalValue::Text(s)) => {
-            if let Ok(b) = DecimalVal::parse_str(s) {
-                a.cmp_numeric(b)
-            } else if let Ok(b) = s.trim().parse::<f64>()
-                && b.is_finite()
-            {
-                normalize_f64(a.to_f64()).total_cmp(&normalize_f64(b))
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Text(s), EvalValue::Decimal(b)) => {
-            if let Ok(a) = DecimalVal::parse_str(s) {
-                a.cmp_numeric(*b)
-            } else if let Ok(a) = s.trim().parse::<f64>()
-                && a.is_finite()
-            {
-                normalize_f64(a).total_cmp(&normalize_f64(b.to_f64()))
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::UInt(a), EvalValue::Text(s)) => {
-            if let Ok(b) = s.trim().parse::<i128>() {
-                i128::from(*a).cmp(&b)
-            } else if let Ok(d) = DecimalVal::parse_str(s) {
-                DecimalVal::from_i128(i128::from(*a)).cmp_numeric(d)
-            } else if let Ok(b) = s.trim().parse::<f64>()
-                && b.is_finite()
-            {
-                compare_u64_f64(*a, b)
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Text(s), EvalValue::UInt(b)) => {
-            if let Ok(a) = s.trim().parse::<i128>() {
-                a.cmp(&i128::from(*b))
-            } else if let Ok(d) = DecimalVal::parse_str(s) {
-                d.cmp_numeric(DecimalVal::from_i128(i128::from(*b)))
-            } else if let Ok(a) = s.trim().parse::<f64>()
-                && a.is_finite()
-            {
-                compare_u64_f64(*b, a).reverse()
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Float32(a), EvalValue::Text(s)) => {
-            if let Ok(b) = s.trim().parse::<f64>()
-                && b.is_finite()
-            {
-                normalize_f64(f64::from(*a)).total_cmp(&normalize_f64(b))
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Text(s), EvalValue::Float32(b)) => {
-            if let Ok(a) = s.trim().parse::<f64>()
-                && a.is_finite()
-            {
-                normalize_f64(a).total_cmp(&normalize_f64(f64::from(*b)))
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Float(a), EvalValue::Text(s)) => {
-            if let Ok(b) = s.trim().parse::<f64>()
-                && b.is_finite()
-            {
-                normalize_f64(*a).total_cmp(&normalize_f64(b))
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        (EvalValue::Text(s), EvalValue::Float(b)) => {
-            if let Ok(a) = s.trim().parse::<f64>()
-                && a.is_finite()
-            {
-                normalize_f64(a).total_cmp(&normalize_f64(*b))
-            } else {
-                return Err(SqlError::type_error(
-                    "Cannot compare incompatible types (string vs numeric)",
-                    Some(span),
-                ));
-            }
-        }
-        _ => {
-            return Err(SqlError::type_error(
-                "Cannot compare incompatible types",
-                Some(span),
-            ));
-        }
+        },
     };
     let b = match op {
         BinaryOp::Eq => ord == Ordering::Equal,
@@ -12738,6 +12366,7 @@ fn eval_in_set(
     lhs: &EvalValue<'_>,
     cached: &CachedInSet,
     negated: bool,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<TriBool, SqlError> {
     // SQL standard / MySQL 8.4: `x IN (empty)` is FALSE and `x NOT IN (empty)` is TRUE even for NULL!
@@ -12804,6 +12433,7 @@ fn eval_in_set(
             &value_to_eval(v),
             BinaryOp::Eq,
             cached.collation,
+            ctx,
             span,
         )?
         .is_true()
@@ -12999,7 +12629,7 @@ fn eval_in_subquery(
         let resolved =
             resolve_binary_collation(lhs_coll, cached.rhs_collation, Some(expr_span))?.collation;
         if cached.collation == resolved {
-            return eval_in_set(lhs, cached, negated, expr_span);
+            return eval_in_set(lhs, cached, negated, ctx, expr_span);
         }
         let rebuilt = build_cached_in_set(
             cached.values.iter().cloned().map(|v| vec![v]).collect(),
@@ -13009,7 +12639,7 @@ fn eval_in_subquery(
         let mut rebuilt = rebuilt;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
-        return eval_in_set(lhs, &rebuilt, negated, expr_span);
+        return eval_in_set(lhs, &rebuilt, negated, ctx, expr_span);
     }
     let next_outer = if is_uncorrelated {
         None
@@ -13069,9 +12699,9 @@ fn eval_in_subquery(
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
             unreachable!();
         };
-        eval_in_set(lhs, cached, negated, expr_span)
+        eval_in_set(lhs, cached, negated, ctx, expr_span)
     } else {
-        eval_in_set(lhs, &in_set, negated, expr_span)
+        eval_in_set(lhs, &in_set, negated, ctx, expr_span)
     }
 }
 
@@ -13084,10 +12714,10 @@ fn eval_quantified_set(
     ctx: EvalCtx<'_>,
 ) -> Result<TriBool, SqlError> {
     if op == BinaryOp::Eq && quantifier == SubqueryQuantifier::Any {
-        return eval_in_set(lhs, cached, false, span);
+        return eval_in_set(lhs, cached, false, ctx, span);
     }
     if op == BinaryOp::Neq && quantifier == SubqueryQuantifier::All {
-        return eval_in_set(lhs, cached, true, span);
+        return eval_in_set(lhs, cached, true, ctx, span);
     }
     if cached.is_empty {
         return Ok(TriBool::from_bool(quantifier == SubqueryQuantifier::All));
@@ -13104,7 +12734,7 @@ fn eval_quantified_set(
             ctx.check_cancelled()?;
         }
         let rv = value_to_eval(v);
-        let cmp = compare_eval_values_collated(lhs, &rv, op, cached.collation, span)?;
+        let cmp = compare_eval_values_collated(lhs, &rv, op, cached.collation, ctx, span)?;
         acc = match quantifier {
             SubqueryQuantifier::Any => {
                 let next = acc.or(cmp);
@@ -13587,8 +13217,12 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, coll, expr.span)?;
-            let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, coll, expr.span)?;
+            let (mut v, mut lo, mut hi) = (v, lo, hi);
+            conform((target, &mut v), (low, &mut lo));
+            conform((target, &mut v), (high, &mut hi));
+            convert::between_operands(&mut v, &mut lo, &mut hi, ctx, expr.span)?;
+            let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, coll, ctx, expr.span)?;
+            let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, coll, ctx, expr.span)?;
             let res = ge.and(le);
             Ok(if *negated { res.not() } else { res })
         }
@@ -13638,7 +13272,21 @@ fn eval_bool_with_upsert(
                     upsert,
                     subq.as_deref_mut(),
                 )?;
-                let eq = compare_eval_values_collated(&v, &iv, BinaryOp::Eq, coll, expr.span)?;
+                let (mut v, mut iv) = (v.clone(), iv);
+                if list.len() == 1 {
+                    conform((target, &mut v), (item, &mut iv));
+                    reject_invalid_temporal((target, &v), (item, &iv), ctx)?;
+                } else {
+                    convert::beside(target, false, &mut v, &iv);
+                    // In a list a `YEAR` reads decimals, and strings if all are strings, as
+                    // years; integers stay as they are.
+                    let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_))
+                        && list.iter().all(|e| {
+                            std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind)
+                        });
+                    convert::beside(item, year, &mut iv, &v);
+                }
+                let eq = compare_eval_values_collated(&v, &iv, BinaryOp::Eq, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
             }
             Ok(if *negated { acc.not() } else { acc })
@@ -13984,22 +13632,90 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            compare_eval_values_collated(&l, &r, *op, coll, expr.span)
+            let (mut l, mut r) = (l, r);
+            conform((left, &mut l), (right, &mut r));
+            reject_invalid_temporal((left, &l), (right, &r), ctx)?;
+            compare_eval_values_collated(&l, &r, *op, coll, ctx, expr.span)
         }
         _ => eval_truth(
             &eval_expr_with_upsert(
                 expr, scope, src, aliases, ctx, params, context, upsert, subq,
             )?,
+            ctx,
             expr.span,
         ),
     }
 }
 
-/// Whether a value counts as true in a condition.
-fn eval_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> {
-    if let Some(number) = text_as_number(value) {
-        return Ok(TriBool::from_bool(number != 0.0));
+/// [`convert::beside`] for both operands of a comparison.
+fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
+    let temporal = |v: &EvalValue<'_>| {
+        matches!(
+            v,
+            EvalValue::Time(_) | EvalValue::Date(_) | EvalValue::DateTime(_)
+        )
+    };
+    if temporal(left.1) != temporal(right.1) {
+        if expr_has_any_column(right.0) {
+            convert::beside_column(left.1, right.1);
+        }
+        if expr_has_any_column(left.0) {
+            convert::beside_column(right.1, left.1);
+        }
     }
+    null_if_no_date(left.0, left.1, right.1);
+    null_if_no_date(right.0, right.1, left.1);
+    if matches!(left.1, EvalValue::Bytes(_) | EvalValue::Year(_))
+        || matches!(right.1, EvalValue::Bytes(_) | EvalValue::Year(_))
+    {
+        let constant = !expr_has_any_column(left.0);
+        convert::beside(left.0, constant, left.1, right.1);
+        let constant = !expr_has_any_column(right.0);
+        convert::beside(right.0, constant, right.1, left.1);
+    }
+}
+
+/// A parameter next to a date takes its type: what is no date matches nothing.
+fn null_if_no_date(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
+    if matches!(expr.kind, ExprKind::Placeholder(_))
+        && matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && convert::stored_moment(value).is_none()
+    {
+        *value = EvalValue::Null;
+    }
+}
+
+/// Fails a comparison of a date with a constant string that is no date, unless the comparison
+/// itself already fails it.
+fn reject_invalid_temporal(
+    left: (&Expr<'_>, &EvalValue<'_>),
+    right: (&Expr<'_>, &EvalValue<'_>),
+    ctx: EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    for ((_, temporal), (expr, constant)) in [(left, right), (right, left)] {
+        if matches!(temporal, EvalValue::Date(_) | EvalValue::DateTime(_))
+            && matches!(constant, EvalValue::Text(_))
+            && !expr_has_any_column(expr)
+            && !ctx.config.functions.strict_writes()
+        {
+            convert::invalid_temporal(temporal, constant, expr.span)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a value counts as true in a condition.
+fn eval_truth(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<TriBool, SqlError> {
+    if let Some(text) = convert::string_of(value) {
+        return Ok(TriBool::from_bool(
+            convert::double_of_text(&text, ctx, span)? != 0.0,
+        ));
+    }
+    number_truth(value, span)
+}
+
+/// [`eval_truth`] of a value that is not a string.
+fn number_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> {
     Ok(TriBool::from_bool(match value {
         EvalValue::Null => return Ok(TriBool::Unknown),
         EvalValue::Bool(b) => *b,
@@ -14013,12 +13729,8 @@ fn eval_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> {
         EvalValue::Float(f) => *f != 0.0,
         EvalValue::Decimal(d) => !d.is_zero(),
         EvalValue::Bytes(b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
-        EvalValue::Date(_)
-        | EvalValue::DateTime(_)
-        | EvalValue::Time(_)
-        | EvalValue::Text(_)
-        | EvalValue::Json(_)
-        | EvalValue::RawStringBytes(_) => {
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => true,
+        EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
             return Err(SqlError::type_error(
                 "Boolean expression expected",
                 Some(span),
@@ -14058,21 +13770,6 @@ fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
         Value::Json(s) => EvalValue::Json(Cow::Borrowed(s.as_ref())),
         Value::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b.as_ref())),
     }
-}
-
-/// The number that a string is wholly written as.
-fn text_as_number(val: &EvalValue<'_>) -> Option<f64> {
-    let EvalValue::Text(s) = val else {
-        return None;
-    };
-    s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
-}
-
-/// A string used as a number is read as `DOUBLE`, as MySQL does. A string that is not wholly a
-/// number is returned as it is, for the caller to reject.
-#[inline]
-fn numeric_text(val: EvalValue<'_>) -> EvalValue<'_> {
-    text_as_number(&val).map_or(val, EvalValue::Float)
 }
 
 /// `CASE`, `IF`, `IFNULL` and `COALESCE` have one result type. Returns the collation of the first
@@ -14274,10 +13971,11 @@ fn floor_or_ceil_f64(f: f64, is_floor: bool, span: Span) -> Result<EvalValue<'st
 fn eval_modulo<'a>(
     l: EvalValue<'a>,
     r: EvalValue<'a>,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
     let operands = !matches!(l, EvalValue::Null) && !matches!(r, EvalValue::Null);
-    let result = eval_mod_values(l, r, span)?;
+    let result = eval_mod_values(l, r, ctx, span)?;
     if operands && matches!(result, EvalValue::Null) {
         crate::stmt_env::division_by_zero()?;
     }
@@ -14287,9 +13985,13 @@ fn eval_modulo<'a>(
 fn eval_mod_values<'a>(
     l: EvalValue<'a>,
     r: EvalValue<'a>,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
-    let (l, r) = (numeric_text(l), numeric_text(r));
+    let (l, r) = (
+        convert::numeric_operand(l, ctx, span)?,
+        convert::numeric_operand(r, ctx, span)?,
+    );
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
@@ -14403,8 +14105,10 @@ fn eval_scalar_func<'a>(
             if matches!(a, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let b = call.value(1)?;
-            if compare_eval_values_collated(&a, &b, BinaryOp::Eq, coll, span)?.is_true() {
+            let (mut x, mut y) = (a.clone(), call.value(1)?);
+            conform((&args[0], &mut x), (&args[1], &mut y));
+            reject_invalid_temporal((&args[0], &x), (&args[1], &y), ctx)?;
+            if compare_eval_values_collated(&x, &y, BinaryOp::Eq, coll, ctx, span)?.is_true() {
                 Ok(EvalValue::Null)
             } else {
                 Ok(a)
@@ -14771,7 +14475,7 @@ fn eval_scalar_func<'a>(
             for i in 0..args.len() - 1 {
                 let cand = call.value(i + 1)?;
                 if !matches!(cand, EvalValue::Null)
-                    && compare_eval_values_collated(&needle, &cand, BinaryOp::Eq, coll, span)?
+                    && compare_eval_values_collated(&needle, &cand, BinaryOp::Eq, coll, ctx, span)?
                         .is_true()
                 {
                     return Ok(EvalValue::Int((i + 1) as i128));
@@ -15017,7 +14721,7 @@ fn eval_scalar_func<'a>(
         ScalarFunc::Mod => {
             let l = call.value(0)?;
             let r = call.value(1)?;
-            eval_modulo(l, r, span)
+            eval_modulo(l, r, ctx, span)
         }
         ScalarFunc::RegexpLike => {
             let v_text = call.value(0)?;
@@ -15667,11 +15371,16 @@ fn eval_expr_with_upsert<'a>(
                             Some(when_expr.span),
                         )?
                         .collation;
+                        let (mut x, mut w_val) = (op_val.clone(), w_val);
+                        // `CASE y WHEN 1` does not read the constant as a year.
+                        convert::beside(op_expr, false, &mut x, &w_val);
+                        convert::beside(when_expr, false, &mut w_val, &x);
                         if compare_eval_values_collated(
-                            &op_val,
+                            &x,
                             &w_val,
                             BinaryOp::Eq,
                             coll,
+                            ctx,
                             when_expr.span,
                         )?
                         .is_true()
@@ -15798,7 +15507,7 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                eval_arithmetic(*op, l, r, expr.span)
+                eval_arithmetic(*op, l, r, ctx, expr.span)
             }
             BinaryOp::Div => {
                 let l = eval_expr_with_upsert(
@@ -15815,7 +15524,7 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                eval_division(l, r, expr.span)
+                eval_division(l, r, ctx, expr.span)
             }
             BinaryOp::Mod => {
                 let l = eval_expr_with_upsert(
@@ -15832,7 +15541,7 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                eval_modulo(l, r, expr.span)
+                eval_modulo(l, r, ctx, expr.span)
             }
             BinaryOp::Eq
             | BinaryOp::Neq
@@ -15964,7 +15673,8 @@ fn apply_to_operand<'a>(
                 Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&value))))
             }
         }
-        ExprKind::UnaryPos(_) => match numeric_text(value) {
+        // `+x` is `x`, also when `x` is a string.
+        ExprKind::UnaryPos(_) => match value {
             EvalValue::Int(n) => Ok(EvalValue::Int(n)),
             EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
             EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
@@ -15981,18 +15691,15 @@ fn apply_to_operand<'a>(
                     SqlError::scalar_out_of_range("Numeric value out of range", Some(expr.span))
                 }),
             EvalValue::Null => Ok(EvalValue::Null),
-            EvalValue::Date(_)
+            value @ (EvalValue::Date(_)
             | EvalValue::DateTime(_)
             | EvalValue::Time(_)
             | EvalValue::Text(_)
             | EvalValue::Json(_)
-            | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
-                "Unary '+' requires a numeric operand",
-                Some(expr.span),
-            )),
+            | EvalValue::RawStringBytes(_)) => Ok(value),
         },
         ExprKind::UnaryNeg(_) => {
-            match numeric_text(value) {
+            match convert::numeric_operand(value, ctx, expr.span)? {
                 // Beyond `BIGINT` on either side the result is a `DECIMAL`, as in MySQL.
                 EvalValue::Int(n) => n
                     .checked_neg()
@@ -16058,9 +15765,13 @@ fn apply_to_operand<'a>(
 fn eval_division<'a>(
     l: EvalValue<'_>,
     r: EvalValue<'_>,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
-    let (l, r) = (numeric_text(l), numeric_text(r));
+    let (l, r) = (
+        convert::numeric_operand(l, ctx, span)?,
+        convert::numeric_operand(r, ctx, span)?,
+    );
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
@@ -16103,9 +15814,13 @@ fn eval_arithmetic(
     op: BinaryOp,
     l: EvalValue<'_>,
     r: EvalValue<'_>,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
-    let (l, r) = (numeric_text(l), numeric_text(r));
+    let (l, r) = (
+        convert::numeric_operand(l, ctx, span)?,
+        convert::numeric_operand(r, ctx, span)?,
+    );
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
@@ -16180,10 +15895,11 @@ impl SumAcc {
     fn from_eval(
         val: &EvalValue<'_>,
         func_name: &str,
+        ctx: EvalCtx<'_>,
         span: Span,
     ) -> Result<(Self, u64), SqlError> {
-        if let Some(f) = text_as_number(val) {
-            return Ok((Self::Float(f), 1));
+        if let Some(text) = convert::string_of(val) {
+            return Ok((Self::Float(convert::double_of_text(&text, ctx, span)?), 1));
         }
         match val {
             EvalValue::Null => Ok((Self::Empty, 0)),
@@ -16206,7 +15922,7 @@ impl SumAcc {
             | EvalValue::Bytes(_)
             | EvalValue::RawStringBytes(_) => {
                 let mut acc = Self::Empty;
-                acc.add_eval(&summand(val), func_name, span)?;
+                acc.add_eval(&summand(val), func_name, ctx, span)?;
                 Ok((acc, 1))
             }
         }
@@ -16235,26 +15951,32 @@ impl SumAcc {
         &mut self,
         val: &EvalValue<'_>,
         func_name: &str,
+        ctx: EvalCtx<'_>,
         span: Span,
     ) -> Result<bool, SqlError> {
-        if let Some(f) = text_as_number(val) {
-            return self.add_eval(&EvalValue::Float(f), func_name, span);
+        if let Some(text) = convert::string_of(val) {
+            let f = convert::double_of_text(&text, ctx, span)?;
+            return self.add_eval(&EvalValue::Float(f), func_name, ctx, span);
         }
         match val {
             EvalValue::Null => Ok(false),
-            EvalValue::UInt(u) => self.add_eval(&EvalValue::Int(i128::from(*u)), func_name, span),
-            EvalValue::Year(y) => self.add_eval(&EvalValue::Int(i128::from(*y)), func_name, span),
+            EvalValue::UInt(u) => {
+                self.add_eval(&EvalValue::Int(i128::from(*u)), func_name, ctx, span)
+            }
+            EvalValue::Year(y) => {
+                self.add_eval(&EvalValue::Int(i128::from(*y)), func_name, ctx, span)
+            }
             EvalValue::Bit { value, .. } => {
-                self.add_eval(&EvalValue::Int(i128::from(*value)), func_name, span)
+                self.add_eval(&EvalValue::Int(i128::from(*value)), func_name, ctx, span)
             }
             EvalValue::Enum { idx, .. } => {
-                self.add_eval(&EvalValue::Int(i128::from(*idx)), func_name, span)
+                self.add_eval(&EvalValue::Int(i128::from(*idx)), func_name, ctx, span)
             }
             EvalValue::Set { bits, .. } => {
-                self.add_eval(&EvalValue::Int(i128::from(*bits)), func_name, span)
+                self.add_eval(&EvalValue::Int(i128::from(*bits)), func_name, ctx, span)
             }
             EvalValue::Float32(f) => {
-                self.add_eval(&EvalValue::Float(f64::from(*f)), func_name, span)
+                self.add_eval(&EvalValue::Float(f64::from(*f)), func_name, ctx, span)
             }
             EvalValue::Int(n) => {
                 match self {
@@ -16279,7 +16001,9 @@ impl SumAcc {
                 }
                 Ok(true)
             }
-            EvalValue::Bool(b) => self.add_eval(&EvalValue::Int(i128::from(*b)), func_name, span),
+            EvalValue::Bool(b) => {
+                self.add_eval(&EvalValue::Int(i128::from(*b)), func_name, ctx, span)
+            }
             EvalValue::Decimal(d) => {
                 match self {
                     Self::Empty => *self = Self::Decimal(*d),
@@ -16319,7 +16043,7 @@ impl SumAcc {
             | EvalValue::Time(_)
             | EvalValue::Json(_)
             | EvalValue::Bytes(_)
-            | EvalValue::RawStringBytes(_) => self.add_eval(&summand(val), func_name, span),
+            | EvalValue::RawStringBytes(_) => self.add_eval(&summand(val), func_name, ctx, span),
         }
     }
 
@@ -16560,11 +16284,11 @@ fn eval_aggregate(
                     s.insert(GroupKey::with_collation(sql_v, coll));
                     continue;
                 }
-                let _ = acc.add_eval(&v, "SUM", span)?;
+                let _ = acc.add_eval(&v, "SUM", ctx, span)?;
             }
             // Distinct values are added in key order, as MySQL does (it matters for `DOUBLE`).
             for key in seen.iter().flatten() {
-                let _ = acc.add_eval(&value_to_eval(&key.val), "SUM", span)?;
+                let _ = acc.add_eval(&value_to_eval(&key.val), "SUM", ctx, span)?;
             }
             Ok(acc.finalize_sum_eval())
         }
@@ -16598,12 +16322,12 @@ fn eval_aggregate(
                     s.insert(GroupKey::with_collation(sql_v, coll));
                     continue;
                 }
-                if acc.add_eval(&v, "AVG", span)? {
+                if acc.add_eval(&v, "AVG", ctx, span)? {
                     count += 1;
                 }
             }
             for key in seen.iter().flatten() {
-                if acc.add_eval(&value_to_eval(&key.val), "AVG", span)? {
+                if acc.add_eval(&value_to_eval(&key.val), "AVG", ctx, span)? {
                     count += 1;
                 }
             }
@@ -17808,9 +17532,18 @@ const MAX_EXACT_INT_IN_F64: f64 = 9_007_199_254_740_992.0;
 fn classify_bound_const(
     col_type: ColumnType,
     ev: &EvalValue<'_>,
-    span: Span,
+    ctx: EvalCtx<'_>,
+    _span: Span,
 ) -> Result<BoundConst, SqlError> {
-    check_col_const_type_compat(col_type, ev, span)?;
+    let converted;
+    let ev = match convert::for_column(col_type, ev, ctx.config.functions.strict_writes()) {
+        convert::ForColumn::Same => ev,
+        convert::ForColumn::As(value) => {
+            converted = value;
+            &converted
+        }
+        convert::ForColumn::Rows => return Ok(BoundConst::NonIndexable),
+    };
     match (col_type, ev) {
         (_, EvalValue::Null) => Ok(BoundConst::Null),
         // An integer column compares with a DOUBLE as DOUBLE. Below 2^53 every integer has its own
@@ -17828,7 +17561,7 @@ fn classify_bound_const(
             | ColumnType::BigIntUnsigned,
             EvalValue::Float(f),
         ) if f.fract() == 0.0 && f.abs() < MAX_EXACT_INT_IN_F64 => {
-            classify_bound_const(col_type, &EvalValue::Int(*f as i128), span)
+            classify_bound_const(col_type, &EvalValue::Int(*f as i128), ctx, _span)
         }
         (ColumnType::TinyInt, EvalValue::Int(n)) => Ok(classify_i128_bound_tinyint(*n)),
         (ColumnType::TinyInt, EvalValue::UInt(u)) => {
@@ -18201,15 +17934,23 @@ fn extract_table_predicates(
                             params,
                             "where clause",
                         )?;
+                        // A number as one bound makes both bounds of a string numbers.
+                        if col_type.is_text_like()
+                            && [&lo_ev, &hi_ev]
+                                .iter()
+                                .any(|bound| convert::double(bound).is_some())
+                        {
+                            continue;
+                        }
                         push_cmp_pred(
                             preds.entry(local_idx).or_default(),
                             BinaryOp::GtEq,
-                            classify_bound_const(col_type, &lo_ev, low.span)?,
+                            classify_bound_const(col_type, &lo_ev, ctx, low.span)?,
                         );
                         push_cmp_pred(
                             preds.entry(local_idx).or_default(),
                             BinaryOp::LtEq,
-                            classify_bound_const(col_type, &hi_ev, high.span)?,
+                            classify_bound_const(col_type, &hi_ev, ctx, high.span)?,
                         );
                     }
                 }
@@ -18261,7 +18002,7 @@ fn extract_table_predicates(
                                 params,
                                 "where clause",
                             )?;
-                            match classify_bound_const(col_type, &iv, item.span)? {
+                            match classify_bound_const(col_type, &iv, ctx, item.span)? {
                                 BoundConst::Exact(v) => vals.push(v),
                                 BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => {}
                                 BoundConst::NonIndexable => {
@@ -18361,7 +18102,13 @@ fn extract_table_predicates(
                             params,
                             "where clause",
                         )?;
-                        let bc = classify_bound_const(col_type, &ev, val_expr.span)?;
+                        let (eff_op, ev) = convert::integer_bound(
+                            col_type,
+                            eff_op,
+                            ev,
+                            ctx.config.functions.strict_writes(),
+                        );
+                        let bc = classify_bound_const(col_type, &ev, ctx, val_expr.span)?;
                         push_cmp_pred(preds.entry(local_idx).or_default(), eff_op, bc);
                     }
                 }
@@ -19480,7 +19227,7 @@ fn plan_join_step<'a>(
                     clause_ctx,
                 )
                 && let Ok(BoundConst::Exact(v)) =
-                    classify_bound_const(inner_type, &ev, other_expr.span)
+                    classify_bound_const(inner_type, &ev, ctx, other_expr.span)
             {
                 eq_sources.entry(local_idx).or_insert((
                     JoinKeySource::ConstVal(v),
@@ -19600,12 +19347,15 @@ fn plan_join_step<'a>(
                 inner_coll_opt.map_or(Collation::Utf8mb4Bin, |d| d.collation),
                 inner_coll_opt.map_or(Coercibility::Implicit, |d| d.coercibility),
             )
+            .or_else(|| numeric_join_domain(outer_type, inner_type))
         {
+            // Equal keys of this domain do not show that the term is true.
+            let lossy = domain == HashJoinDomain::Numeric;
             let duplicate_exact = outer_col_global.is_some()
                 && hash_keys.iter().any(|k| {
                     k.inner_col_idx == local_idx && k.outer_col_global == outer_col_global
                 });
-            if duplicate_exact {
+            if duplicate_exact && !lossy {
                 if let Some(w_idx) = from_where_idx {
                     from_where_terms.push(w_idx);
                 } else {
@@ -19623,7 +19373,8 @@ fn plan_join_step<'a>(
                     inner_label,
                     from_where: !from_on,
                 });
-                if let Some(w_idx) = from_where_idx {
+                if lossy {
+                } else if let Some(w_idx) = from_where_idx {
                     from_where_terms.push(w_idx);
                 } else {
                     on_keys_matched_count += 1;
@@ -20199,6 +19950,34 @@ fn split_recursive_cte_union<'a, 'b>(
     Ok((u, first_sel.as_ref(), flat_branches, rec_start))
 }
 
+/// The widths that the non-recursive part gives the columns of a recursive CTE: an empty string
+/// has no room for anything, and a parameter any string at all.
+fn widen_recursive_anchor(
+    metas: &mut [ColumnMeta],
+    branches: &[Vec<TypedCol>],
+    anchors: &[&SelectStmt<'_>],
+) {
+    for (i, meta) in metas.iter_mut().enumerate() {
+        let parameter = anchors.iter().any(|select| {
+            matches!(
+                select.projection.get(i),
+                Some(SelectProjectionItem::Expr { expr, .. })
+                    if matches!(expr.kind, ExprKind::Placeholder(_))
+            )
+        });
+        if parameter && matches!(meta.col_type, ColumnType::Varchar(_) | ColumnType::Char(_)) {
+            meta.col_type = ColumnType::Text;
+        } else if parameter && matches!(meta.col_type, ColumnType::VarBinary(_)) {
+            meta.col_type = ColumnType::Blob;
+        } else if branches
+            .iter()
+            .all(|cols| cols[i].meta.col_type == ColumnType::Varchar(0))
+        {
+            meta.col_type = ColumnType::Varchar(0);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_or_infer_recursive_cte(
     store: &QueryStore<'_>,
@@ -20296,6 +20075,10 @@ fn validate_or_infer_recursive_cte(
 
     let anchor_merged = merge_union_column_metas(&anchor_branch_cols, false)?;
     let mut anchor_metas: Vec<ColumnMeta> = anchor_merged.iter().map(|c| c.meta.clone()).collect();
+    let anchors: Vec<&SelectStmt<'_>> = std::iter::once(first_sel)
+        .chain(flat_branches[..rec_start].iter().map(|branch| branch.1))
+        .collect();
+    widen_recursive_anchor(&mut anchor_metas, &anchor_branch_cols, &anchors);
     let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
     let anchor_schema = build_cte_schema(cte, &anchor_metas)?;
 
@@ -29098,8 +28881,13 @@ struct SumWindowState {
 }
 
 impl SumWindowState {
-    fn from_eval(val: &EvalValue<'_>, func_name: &str, span: Span) -> Result<Self, SqlError> {
-        let (acc, count) = SumAcc::from_eval(val, func_name, span)?;
+    fn from_eval(
+        val: &EvalValue<'_>,
+        func_name: &str,
+        ctx: EvalCtx<'_>,
+        span: Span,
+    ) -> Result<Self, SqlError> {
+        let (acc, count) = SumAcc::from_eval(val, func_name, ctx, span)?;
         Ok(Self {
             acc: Some(acc),
             count,
@@ -30112,7 +29900,7 @@ fn evaluate_windows<'a>(
                                     if (k & 0xFF) == 0 {
                                         ctx.check_cancelled()?;
                                     }
-                                    if acc.add_eval(ev, func_name, win_expr.span)? {
+                                    if acc.add_eval(ev, func_name, ctx, win_expr.span)? {
                                         count += 1;
                                     }
                                 }
@@ -30151,6 +29939,7 @@ fn evaluate_windows<'a>(
                                                 if acc.add_eval(
                                                     &part_evals[next_idx],
                                                     func_name,
+                                                    ctx,
                                                     win_expr.span,
                                                 )? {
                                                     count += 1;
@@ -30211,6 +30000,7 @@ fn evaluate_windows<'a>(
                                                 let elem = SumWindowState::from_eval(
                                                     &part_evals[swag.win_hi],
                                                     func_name,
+                                                    ctx,
                                                     win_expr.span,
                                                 )?;
                                                 swag.push(elem, &SumWindowState::combine);
@@ -30258,7 +30048,12 @@ fn evaluate_windows<'a>(
                                                 if (k & 0xFF) == 0 {
                                                     ctx.check_cancelled()?;
                                                 }
-                                                if acc.add_eval(ev, func_name, win_expr.span)? {
+                                                if acc.add_eval(
+                                                    ev,
+                                                    func_name,
+                                                    ctx,
+                                                    win_expr.span,
+                                                )? {
                                                     count += 1;
                                                 }
                                             }
@@ -30451,7 +30246,7 @@ fn where_fully_covered_by_single_col(
                     "where clause",
                 )?;
                 if !matches!(
-                    classify_bound_const(col_type, &ev, val_expr.span)?,
+                    classify_bound_const(col_type, &ev, ctx, val_expr.span)?,
                     BoundConst::Exact(_)
                 ) {
                     return Ok(false);
@@ -30522,10 +30317,10 @@ fn where_fully_covered_by_single_col(
                     "where clause",
                 )?;
                 if !matches!(
-                    classify_bound_const(col_type, &lo_ev, low.span)?,
+                    classify_bound_const(col_type, &lo_ev, ctx, low.span)?,
                     BoundConst::Exact(_)
                 ) || !matches!(
-                    classify_bound_const(col_type, &hi_ev, high.span)?,
+                    classify_bound_const(col_type, &hi_ev, ctx, high.span)?,
                     BoundConst::Exact(_)
                 ) {
                     return Ok(false);

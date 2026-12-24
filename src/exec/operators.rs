@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use super::{EvalValue, TriBool, eval_truth, eval_value_to_string};
+use super::{EvalValue, TriBool, eval_value_to_string, number_truth};
 use crate::ast::Expr;
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
@@ -253,7 +253,7 @@ fn truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> {
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
             Ok(TriBool::from_bool(temporal_number(value) != 0))
         }
-        other => eval_truth(other, span),
+        other => number_truth(other, span),
     }
 }
 

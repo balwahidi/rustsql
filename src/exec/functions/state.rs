@@ -70,6 +70,8 @@ struct Data {
     row_params: Vec<Vec<Value>>,
     /// Rows the `INSERT` of this statement handled, for its info text.
     records: u64,
+    /// The statement writes rows in strict mode: a value read only in part is an error.
+    strict_writes: bool,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
     /// The host the client connected from, for `USER()`.
@@ -182,6 +184,7 @@ impl SessionFunctions {
             data.ignores_errors = false;
             data.records = 0;
             data.row_params.clear();
+            data.strict_writes = false;
             data.seeded.clear();
             data.keep_found_rows = false;
         }
@@ -271,6 +274,16 @@ impl SessionFunctions {
 
     pub(crate) fn records(&self) -> u64 {
         self.data().records
+    }
+
+    pub(crate) fn set_strict_writes(&self, strict: bool) {
+        self.data().strict_writes = strict;
+    }
+
+    pub(crate) fn strict_writes(&self) -> bool {
+        // `IGNORE` turns these errors into warnings.
+        let data = self.data();
+        data.strict_writes && !data.ignores_errors
     }
 
     pub(crate) fn warn(&self, code: u16, message: String) {

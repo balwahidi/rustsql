@@ -165,7 +165,7 @@ impl On<'_> {
     #[inline]
     fn matches(&self, env: &mut JoinEnv<'_, '_>, row: &[Value]) -> Result<bool, SqlError> {
         if let Some(using) = self.using {
-            return eval_join_using_cond(using, row);
+            return eval_join_using_cond(using, row, env.ctx);
         }
         for term in &self.terms {
             if !term.passes(env, row, "on clause")? {
@@ -745,7 +745,7 @@ fn pk_lookup<'c>(
             None,
             Some(&mut sq),
         )?;
-        classify_bound_const(pk.pk_type, &value, pk.outer_expr.span)?
+        classify_bound_const(pk.pk_type, &value, env.ctx, pk.outer_expr.span)?
     };
     let BoundConst::Exact(value) = bound else {
         return Ok(None);
@@ -795,7 +795,7 @@ fn sec_lookup(
                     None,
                     Some(&mut sq),
                 )?;
-                match classify_bound_const(col.col_type, &value, expr.span)? {
+                match classify_bound_const(col.col_type, &value, env.ctx, expr.span)? {
                     BoundConst::Exact(v) => v,
                     _ => return Ok(Vec::new()),
                 }
@@ -1201,7 +1201,9 @@ struct HashSide {
 impl HashSide {
     /// For hashing the table that the keys call the inner one.
     fn new(bt: &BoundTable, keys: &[HashJoinKeySpec<'_>]) -> Self {
-        let float = keys.iter().any(|k| k.domain == HashJoinDomain::Float);
+        let float = keys
+            .iter()
+            .any(|k| matches!(k.domain, HashJoinDomain::Float | HashJoinDomain::Numeric));
         let probe_cols: Option<Vec<usize>> = keys.iter().map(|k| k.outer_col_global).collect();
         Self {
             build_cols: keys.iter().map(|k| k.inner_col_idx).collect(),

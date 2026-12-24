@@ -1,0 +1,925 @@
+//! Comparison and conversion of values of different types, as in MySQL 8.4 ("Type Conversion in
+//! Expression Evaluation"): a string next to a number is read as a number, a string or a number
+//! next to a date or time is read as one, and `ENUM` and `SET` members are their index next to a
+//! number and their label next to a string.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::collation::Collation;
+use crate::error::{ErrorCategory, Span, SqlError};
+use crate::types::{
+    ColumnType, DecimalVal, format_date, format_datetime, format_time, normalize_f64,
+    parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
+};
+
+use super::{EvalCtx, EvalValue, compare_u64_f64};
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// Reports a value that could only be read in part. A statement that writes rows in strict mode
+/// fails instead, so that it cannot change rows that a lenient reading would select.
+pub(super) fn truncated(ctx: EvalCtx<'_>, message: String, span: Span) -> Result<(), SqlError> {
+    if ctx.config.functions.strict_writes() {
+        return Err(SqlError::new(
+            ErrorCategory::TypeError,
+            1292,
+            "22007",
+            message,
+            Some(span),
+        ));
+    }
+    ctx.config.functions.warn(1292, message);
+    Ok(())
+}
+
+/// The number at the start of a string.
+pub(super) struct NumberPrefix<'s> {
+    /// The characters that are the number, empty if there is none.
+    pub digits: &'s str,
+    pub value: f64,
+    /// Whether something other than spaces follows the number.
+    pub rest: bool,
+}
+
+impl NumberPrefix<'_> {
+    /// The number if it is whole, exactly.
+    pub(super) fn integer(&self) -> Option<i128> {
+        if let Ok(n) = self.digits.parse::<i128>() {
+            return Some(n);
+        }
+        DecimalVal::parse_str(self.digits).ok()?.to_i128_exact()
+    }
+
+    fn decimal(&self) -> Option<DecimalVal> {
+        if self.digits.is_empty() {
+            return Some(DecimalVal::from_i128(0));
+        }
+        DecimalVal::parse_str(self.digits).ok()
+    }
+}
+
+/// Reads the number that MySQL reads from a string: leading white space, a sign, digits with an
+/// optional fraction and exponent.
+pub(super) fn number_prefix(text: &str) -> NumberPrefix<'_> {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\r']);
+    let bytes = text.as_bytes();
+    let count = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let mut end = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let whole = count(end);
+    end += whole;
+    let mut fraction = 0;
+    if bytes.get(end) == Some(&b'.') {
+        fraction = count(end + 1);
+        if whole + fraction > 0 {
+            end += 1 + fraction;
+        }
+    }
+    if whole + fraction == 0 {
+        end = 0;
+    } else if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = count((end + 1 + sign).min(bytes.len()));
+        if exponent > 0 {
+            end += 1 + sign + exponent;
+        }
+    }
+    let digits = &text[..end];
+    let value = match digits.parse::<f64>() {
+        Ok(v) if v.is_finite() => v,
+        Ok(v) => f64::MAX.copysign(v),
+        Err(_) => 0.0,
+    };
+    NumberPrefix {
+        digits,
+        value,
+        rest: !text[end..]
+            .trim_end_matches([' ', '\t', '\n', '\r'])
+            .is_empty(),
+    }
+}
+
+/// The string of a value that is read as text in numeric context.
+pub(super) fn string_of<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
+    match value {
+        EvalValue::Text(s) => Some(Cow::Borrowed(s.as_ref())),
+        EvalValue::Json(s) => Some(
+            match s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                Some(inner) => Cow::Borrowed(inner),
+                None => Cow::Borrowed(s.as_ref()),
+            },
+        ),
+        EvalValue::RawStringBytes(b) => Some(String::from_utf8_lossy(b)),
+        _ => None,
+    }
+}
+
+/// A string read as `DOUBLE`, with MySQL's warning.
+pub(super) fn double_of_text(text: &str, ctx: EvalCtx<'_>, span: Span) -> Result<f64, SqlError> {
+    let prefix = number_prefix(text);
+    if prefix.rest {
+        truncated(
+            ctx,
+            format!("Truncated incorrect DOUBLE value: '{text}'"),
+            span,
+        )?;
+    }
+    Ok(prefix.value)
+}
+
+// ---------------------------------------------------------------------------
+// Dates and times
+// ---------------------------------------------------------------------------
+
+/// A date and time read from a string or a number.
+pub(super) struct Moment {
+    pub micros: i64,
+    /// Whether characters were left over.
+    pub truncated: bool,
+}
+
+fn moment(parts: [u32; 6], year_digits: usize, micros: u32) -> Option<i64> {
+    let [mut year, month, day, hour, minute, second] = parts;
+    if year_digits <= 2 {
+        year += if year < 70 { 2000 } else { 1900 };
+    }
+    if year > 9999 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    ymd_to_days(year as i32, month as u8, day as u8)?;
+    let base = ymdhms_us_to_datetime(
+        year as i32,
+        month as u8,
+        day as u8,
+        hour as u8,
+        minute as u8,
+        second as u8,
+        0,
+    )?;
+    base.checked_add(i64::from(micros))
+}
+
+/// Microseconds of the digits after the point, rounded.
+fn fraction_micros(digits: &[u8]) -> u32 {
+    let mut micros = 0;
+    for i in 0..6 {
+        micros = micros * 10 + digits.get(i).map_or(0, |d| u32::from(d - b'0'));
+    }
+    micros + u32::from(digits.get(6).is_some_and(|&d| d >= b'5'))
+}
+
+fn digits_at(bytes: &[u8], at: usize) -> usize {
+    bytes.get(at..).map_or(0, |rest| {
+        rest.iter().take_while(|b| b.is_ascii_digit()).count()
+    })
+}
+
+fn number_at(bytes: &[u8], at: usize, len: usize) -> u32 {
+    bytes[at..at + len]
+        .iter()
+        .fold(0u32, |n, d| n.saturating_mul(10) + u32::from(d - b'0'))
+}
+
+/// Reads a date, or a date and time, in MySQL's relaxed formats: any punctuation between the
+/// parts, or none, and a two-digit year.
+pub(super) fn parse_moment(raw: &str) -> Option<Moment> {
+    let text = raw.trim_start().trim_end_matches(' ');
+    let b = text.as_bytes();
+    let mut parts = [0u32; 6];
+    let mut at = digits_at(b, 0);
+    let year_digits;
+    let mut has_time = false;
+    let mut micros = 0;
+    if matches!(at, 6 | 8 | 12 | 14) && matches!(b.get(at), None | Some(b'.')) {
+        // YYMMDD, YYYYMMDD, and either followed by hhmmss.
+        year_digits = if at.is_multiple_of(8) || at == 14 {
+            4
+        } else {
+            2
+        };
+        parts[0] = number_at(b, 0, year_digits);
+        let mut from = year_digits;
+        for part in parts.iter_mut().skip(1) {
+            if from + 2 > at {
+                break;
+            }
+            *part = number_at(b, from, 2);
+            from += 2;
+        }
+        has_time = at >= 12;
+        if b.get(at) == Some(&b'.') && has_time {
+            let len = digits_at(b, at + 1);
+            micros = fraction_micros(&b[at + 1..at + 1 + len]);
+            at += 1 + len;
+        }
+    } else {
+        year_digits = at;
+        if at == 0 || at > 4 {
+            return None;
+        }
+        parts[0] = number_at(b, 0, at);
+        for part in parts.iter_mut().take(3).skip(1) {
+            if !b.get(at).is_some_and(u8::is_ascii_punctuation) {
+                return None;
+            }
+            at += 1;
+            let len = digits_at(b, at);
+            if len == 0 || len > 2 {
+                return None;
+            }
+            *part = number_at(b, at, len);
+            at += len;
+        }
+        // The time follows a `T`, spaces or punctuation.
+        let mut from = at;
+        if matches!(b.get(from), Some(b'T')) {
+            from += 1;
+        } else {
+            while b
+                .get(from)
+                .is_some_and(|c| c.is_ascii_whitespace() || c.is_ascii_punctuation())
+            {
+                from += 1;
+            }
+        }
+        if from > at && digits_at(b, from) > 0 {
+            for (i, part) in parts.iter_mut().skip(3).enumerate() {
+                if i > 0 {
+                    if !(b.get(from).is_some_and(u8::is_ascii_punctuation)
+                        && digits_at(b, from + 1) > 0)
+                    {
+                        break;
+                    }
+                    from += 1;
+                }
+                let len = digits_at(b, from).min(2);
+                *part = number_at(b, from, len);
+                from += len;
+                has_time = true;
+                at = from;
+                if i == 2 && b.get(at) == Some(&b'.') {
+                    let len = digits_at(b, at + 1);
+                    micros = fraction_micros(&b[at + 1..at + 1 + len]);
+                    at += 1 + len;
+                }
+            }
+        }
+    }
+    let mut value = moment(parts, year_digits, micros)?;
+    let mut rest = &b[at..];
+    // A time zone, `+hh:mm`, gives the time in UTC, which is read on the session's clock.
+    if has_time
+        && rest.len() == 6
+        && matches!(rest[0], b'+' | b'-')
+        && rest[3] == b':'
+        && digits_at(rest, 1) == 2
+        && digits_at(rest, 4) == 2
+    {
+        let minutes = i64::from(number_at(rest, 1, 2) * 60 + number_at(rest, 4, 2));
+        let offset = minutes * 60_000_000;
+        value = value
+            .checked_add(if rest[0] == b'+' { -offset } else { offset })?
+            .checked_add(crate::stmt_env::tz_offset_us())?;
+        rest = &[];
+    }
+    // A single trailing delimiter is accepted.
+    let truncated =
+        !(rest.is_empty() || !has_time && rest.len() == 1 && rest[0].is_ascii_punctuation());
+    Some(Moment {
+        micros: value,
+        truncated,
+    })
+}
+
+/// A number as a date (`YYYYMMDD`, `YYMMDD`) or a date and time (`YYYYMMDDhhmmss`). `None` if it
+/// is neither.
+pub(super) fn moment_of_number(n: i128, micros: u32) -> Option<i64> {
+    let n = u64::try_from(n).ok()?;
+    let (date, time, long) = match n {
+        101..=991_231 => (n, 0, false),
+        10_000_101..=99_991_231 => (n, 0, true),
+        101_000_000..=991_231_235_959 => (n / 1_000_000, n % 1_000_000, false),
+        10_000_101_000_000..=99_991_231_235_959 => (n / 1_000_000, n % 1_000_000, true),
+        _ => return None,
+    };
+    let parts = [
+        date / 10_000,
+        date / 100 % 100,
+        date % 100,
+        time / 10_000,
+        time / 100 % 100,
+        time % 100,
+    ]
+    .map(|v| v as u32);
+    moment(parts, if long { 4 } else { 2 }, micros)
+}
+
+/// A number as a `TIME`: `hhmmss`, or the time of a date and time.
+pub(super) fn time_of_number(value: f64) -> Option<i64> {
+    let magnitude = value.abs();
+    if magnitude >= 1e10 {
+        let micros = moment_of_number(magnitude as i128, 0)?;
+        return Some(micros.rem_euclid(MICROS_PER_DAY));
+    }
+    let whole = magnitude.trunc() as i64;
+    let (hours, minutes, seconds) = (whole / 10_000, whole / 100 % 100, whole % 100);
+    if hours > 838 || minutes > 59 || seconds > 59 {
+        return None;
+    }
+    let micros = (hours * 3600 + minutes * 60 + seconds) * 1_000_000
+        + ((magnitude.fract() * 1e6).round() as i64);
+    Some(if value < 0.0 { -micros } else { micros })
+}
+
+/// A `TIME` next to a date is that time of today.
+fn today(time: i64, ctx: EvalCtx<'_>) -> i64 {
+    ctx.now_utc_us - ctx.now_utc_us.rem_euclid(MICROS_PER_DAY) + time
+}
+
+// ---------------------------------------------------------------------------
+// Comparison
+// ---------------------------------------------------------------------------
+
+/// The value as an integer, if its type is one.
+fn exact_integer(value: &EvalValue<'_>) -> Option<i128> {
+    Some(match value {
+        EvalValue::Int(n) => *n,
+        EvalValue::UInt(u) => i128::from(*u),
+        EvalValue::Bool(b) => i128::from(*b),
+        EvalValue::Year(y) => i128::from(*y),
+        EvalValue::Bit { value, .. } => i128::from(*value),
+        EvalValue::Enum { idx, .. } => i128::from(*idx),
+        EvalValue::Set { bits, .. } => i128::from(*bits),
+        _ => return None,
+    })
+}
+
+pub(super) fn double(value: &EvalValue<'_>) -> Option<f64> {
+    Some(match value {
+        EvalValue::Float(f) => *f,
+        EvalValue::Float32(f) => f64::from(*f),
+        EvalValue::Decimal(d) => d.to_f64(),
+        other => exact_integer(other)? as f64,
+    })
+}
+
+fn total(a: f64, b: f64) -> Ordering {
+    normalize_f64(a).total_cmp(&normalize_f64(b))
+}
+
+/// Two numbers of any types.
+fn numbers(a: &EvalValue<'_>, b: &EvalValue<'_>) -> Option<Ordering> {
+    match (exact_integer(a), exact_integer(b)) {
+        (Some(x), Some(y)) => return Some(x.cmp(&y)),
+        (Some(x), None) => {
+            if let EvalValue::Decimal(d) = b {
+                return Some(DecimalVal::from_i128(x).cmp_numeric(*d));
+            }
+            if let EvalValue::Float(f) = b
+                && let Ok(u) = u64::try_from(x)
+            {
+                return Some(compare_u64_f64(u, *f));
+            }
+        }
+        (None, Some(_)) => return numbers(b, a).map(Ordering::reverse),
+        (None, None) => {
+            if let (EvalValue::Decimal(x), EvalValue::Decimal(y)) = (a, b) {
+                return Some(x.cmp_numeric(*y));
+            }
+        }
+    }
+    Some(total(double(a)?, double(b)?))
+}
+
+/// A number against a string. Whole and exact values are compared without rounding, as MySQL
+/// compares a column with a constant; everything else as `DOUBLE`.
+fn number_text(
+    number: &EvalValue<'_>,
+    text: &str,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<Option<Ordering>, SqlError> {
+    let prefix = number_prefix(text);
+    let decimal = matches!(number, EvalValue::Decimal(_));
+    if prefix.rest || decimal && prefix.digits.is_empty() {
+        let kind = if decimal { "DECIMAL" } else { "DOUBLE" };
+        truncated(
+            ctx,
+            format!("Truncated incorrect {kind} value: '{text}'"),
+            span,
+        )?;
+    }
+    if let EvalValue::Decimal(d) = number {
+        if let Some(other) = prefix.decimal() {
+            return Ok(Some(d.cmp_numeric(other)));
+        }
+    } else if let Some(n) = exact_integer(number)
+        && let Some(other) = prefix.integer()
+    {
+        return Ok(Some(n.cmp(&other)));
+    }
+    Ok(double(number).map(|n| total(n, prefix.value)))
+}
+
+/// A `YEAR` against a number: a one or two digit number stands for a year of this or the last
+/// century.
+/// The year that a constant stands for: two digits name a year of 1970 to 2069.
+fn full_year(n: f64) -> f64 {
+    let n = n.round();
+    if (1.0..70.0).contains(&n) {
+        n + 2000.0
+    } else if (70.0..100.0).contains(&n) {
+        n + 1900.0
+    } else {
+        n
+    }
+}
+
+/// The string a value is next to a date or time.
+fn text_next_to_temporal<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
+    match value {
+        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
+            Some(Cow::Borrowed(label.as_ref()))
+        }
+        EvalValue::Bytes(b) => Some(String::from_utf8_lossy(b)),
+        other => string_of(other),
+    }
+}
+
+/// A date or date and time against a string or a number. What is no date sorts before all dates.
+fn moment_other(
+    micros: i64,
+    date: bool,
+    other: &EvalValue<'_>,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<Option<Ordering>, SqlError> {
+    let kind = if date { "date" } else { "datetime" };
+    if let Some(text) = text_next_to_temporal(other) {
+        let parsed = parse_moment(&text);
+        if parsed.as_ref().is_none_or(|m| m.truncated) {
+            truncated(ctx, format!("Incorrect {kind} value: '{text}'"), span)?;
+        }
+        return Ok(Some(
+            parsed.map_or(Ordering::Greater, |m| micros.cmp(&m.micros)),
+        ));
+    }
+    if let EvalValue::Time(time) = other {
+        return Ok(Some(micros.cmp(&today(*time, ctx))));
+    }
+    let Some(n) = double(other) else {
+        return Ok(None);
+    };
+    let whole = match other {
+        EvalValue::Decimal(d) => d.unscaled() / 10i128.pow(u32::from(d.scale())),
+        EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
+        v => exact_integer(v).unwrap_or(0),
+    };
+    let fraction = if n > 0.0 {
+        (n.fract() * 1e6).round() as u32
+    } else {
+        0
+    };
+    let parsed = moment_of_number(whole, fraction.min(999_999));
+    // `0` is the zero date, which is before every date.
+    if parsed.is_none() && whole != 0 {
+        truncated(ctx, format!("Incorrect {kind} value: '{whole}'"), span)?;
+    }
+    Ok(Some(parsed.map_or(Ordering::Greater, |m| micros.cmp(&m))))
+}
+
+fn time_other(
+    time: i64,
+    other: &EvalValue<'_>,
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<Option<Ordering>, SqlError> {
+    if let Some(text) = text_next_to_temporal(other) {
+        if let Ok(parsed) = parse_time_str(&text) {
+            return Ok(Some(time.cmp(&parsed)));
+        }
+        truncated(ctx, format!("Incorrect time value: '{text}'"), span)?;
+        // The digits that the string starts with, as in a date written for a time.
+        let digits = number_prefix(&text);
+        if digits.rest
+            && let Some(parsed) = time_of_number(digits.value.abs().trunc())
+            && !digits.digits.is_empty()
+        {
+            return Ok(Some(time.cmp(&parsed)));
+        }
+        return Ok(Some(collation.cmp_str(&format_time(time), &text)));
+    }
+    // Next to a number a `TIME` is the number that its digits spell.
+    Ok(double(other).and_then(|n| {
+        // A number that spells a date and a time stands for its time of day.
+        let n = if n >= 1e10 { n % 1e6 } else { n };
+        let own = double(&temporal_number(&EvalValue::Time(time)))?;
+        Some(total(own, n))
+    }))
+}
+
+/// The order of `l` against `r` when `l` decides how they compare.
+fn ordered(
+    l: &EvalValue<'_>,
+    r: &EvalValue<'_>,
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<Option<Ordering>, SqlError> {
+    Ok(match l {
+        EvalValue::Date(days) => {
+            moment_other(i64::from(*days) * MICROS_PER_DAY, true, r, ctx, span)?
+        }
+        EvalValue::DateTime(micros) => moment_other(*micros, false, r, ctx, span)?,
+        EvalValue::Time(time) => time_other(*time, r, collation, ctx, span)?,
+        EvalValue::Year(year) => match string_of(r) {
+            Some(text) => Some(total(f64::from(*year), double_of_text(&text, ctx, span)?)),
+            None => double(r).map(|n| total(f64::from(*year), n)),
+        },
+        _ => None,
+    })
+}
+
+/// How values of different types compare. `None` if MySQL has no rule for the pair.
+/// A hex constant is a string next to an `ENUM` or `SET`, and a number next to a `YEAR` or `BIT`.
+fn hex_order(hex: &EvalValue<'_>, other: &EvalValue<'_>) -> Option<Ordering> {
+    let EvalValue::Bytes(bytes) = hex else {
+        return None;
+    };
+    match other {
+        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
+            Some(bytes.as_ref().cmp(label.as_bytes()))
+        }
+        EvalValue::Year(_) | EvalValue::Bit { .. } => {
+            let number = i128::from(super::bytes_to_u64_be(bytes)?);
+            numbers(&EvalValue::Int(number), other)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn mixed_order(
+    l: &EvalValue<'_>,
+    r: &EvalValue<'_>,
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<Option<Ordering>, SqlError> {
+    if let Some(order) = ordered(l, r, collation, ctx, span)? {
+        return Ok(Some(order));
+    }
+    if let Some(order) = ordered(r, l, collation, ctx, span)? {
+        return Ok(Some(order.reverse()));
+    }
+    // An `ENUM` next to a `SET` compares by their labels.
+    if let (EvalValue::Enum { label: a, .. }, EvalValue::Set { label: b, .. })
+    | (EvalValue::Set { label: a, .. }, EvalValue::Enum { label: b, .. }) = (l, r)
+    {
+        return Ok(Some(collation.cmp_str(a, b)));
+    }
+    if let Some(order) = hex_order(l, r) {
+        return Ok(Some(order));
+    }
+    if let Some(order) = hex_order(r, l) {
+        return Ok(Some(order.reverse()));
+    }
+    if let (Some(a), Some(b)) = (string_of(l), string_of(r)) {
+        return Ok(Some(collation.cmp_str(&a, &b)));
+    }
+    if let Some(text) = string_of(r) {
+        return number_text(l, &text, ctx, span);
+    }
+    if let Some(text) = string_of(l) {
+        return Ok(number_text(r, &text, ctx, span)?.map(Ordering::reverse));
+    }
+    Ok(numbers(l, r))
+}
+
+/// A value in numeric context: a string is read as `DOUBLE`, a date or time as the number that its
+/// digits spell. Other values are returned as they are.
+#[inline]
+pub(super) fn numeric_operand<'a>(
+    value: EvalValue<'a>,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<EvalValue<'a>, SqlError> {
+    Ok(match value {
+        EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
+            let text = string_of(&value).unwrap_or_default();
+            EvalValue::Float(double_of_text(&text, ctx, span)?)
+        }
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => temporal_number(&value),
+        other => other,
+    })
+}
+
+/// `2024-01-02 03:04:05` as the number `20240102030405`, with its fraction.
+fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
+    let text = match value {
+        EvalValue::Date(days) => format_date(*days),
+        EvalValue::DateTime(micros) => format_datetime(*micros),
+        EvalValue::Time(micros) => format_time(*micros),
+        _ => return EvalValue::Null,
+    };
+    let digits: String = text
+        .char_indices()
+        .filter(|&(at, c)| c.is_ascii_digit() || c == '.' || c == '-' && at == 0)
+        .map(|(_, c)| c)
+        .collect();
+    match digits.parse::<i128>() {
+        Ok(n) => EvalValue::Int(n),
+        Err(_) => DecimalVal::parse_str(&digits).map_or(EvalValue::Null, EvalValue::Decimal),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants next to a column
+// ---------------------------------------------------------------------------
+
+fn is_number(value: &EvalValue<'_>) -> bool {
+    double(value).is_some()
+}
+
+/// What a constant is for a column of another type.
+pub(super) enum ForColumn {
+    /// The constant is compared as it is.
+    Same,
+    /// Comparing the column with this value gives the same result.
+    As(EvalValue<'static>),
+    /// No value of the column's type stands for the constant, so the rows must be compared.
+    Rows,
+}
+
+/// Converts a constant that is compared with a column of type `col`, so that an index or a typed
+/// comparison can use it. A string that was read only in part is not used by a statement that
+/// writes rows in strict mode, which must fail on it.
+pub(super) fn for_column(col: ColumnType, value: &EvalValue<'_>, strict: bool) -> ForColumn {
+    // A hex constant next to these is a number or a label, which only the comparison knows.
+    if matches!(col, ColumnType::Enum | ColumnType::Set | ColumnType::Bit(_))
+        && matches!(value, EvalValue::Bytes(_))
+    {
+        return ForColumn::Rows;
+    }
+    // An index orders binary strings byte by byte, not as the numbers they spell.
+    if matches!(
+        col,
+        ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+    ) && is_number(value)
+        && !matches!(value, EvalValue::Bytes(_))
+    {
+        return ForColumn::Rows;
+    }
+    let (constant, complete) = converted(col, value);
+    match constant {
+        Some(constant) if complete || !strict => ForColumn::As(constant),
+        None if complete => ForColumn::Same,
+        _ => ForColumn::Rows,
+    }
+}
+
+/// The value that stands for a constant next to a column, and whether all of it was read. `None`
+/// and complete means that no conversion applies.
+fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'static>>, bool) {
+    let text = string_of(value);
+    let none = (None, true);
+    match col {
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
+            if let Some(text) = text {
+                return match parse_moment(&text) {
+                    Some(m) => (Some(EvalValue::DateTime(m.micros)), !m.truncated),
+                    None => (None, false),
+                };
+            }
+            match value {
+                EvalValue::Int(n) => match moment_of_number(*n, 0) {
+                    Some(micros) => (Some(EvalValue::DateTime(micros)), true),
+                    None => (None, false),
+                },
+                _ => none,
+            }
+        }
+        ColumnType::Time => {
+            if let Some(text) = text {
+                return match parse_time_str(&text) {
+                    Ok(time) => (Some(EvalValue::Time(time)), true),
+                    Err(_) => (None, false),
+                };
+            }
+            match value {
+                EvalValue::Int(n) => match time_of_number(*n as f64) {
+                    Some(time) => (Some(EvalValue::Time(time)), true),
+                    // No time is that number, so the rows are compared.
+                    None => (None, false),
+                },
+                _ => none,
+            }
+        }
+        ColumnType::Year => {
+            let (n, complete) = match &text {
+                Some(text) => {
+                    let prefix = number_prefix(text);
+                    let n = prefix.value.round();
+                    let short = !prefix.rest && !prefix.digits.is_empty() && text.trim().len() < 4;
+                    (if n == 0.0 && short { 2000.0 } else { n }, !prefix.rest)
+                }
+                None => match double(value).or_else(|| match value {
+                    EvalValue::Bytes(b) => super::bytes_to_u64_be(b).map(|n| n as f64),
+                    _ => None,
+                }) {
+                    Some(n) => (n.round(), true),
+                    None => return none,
+                },
+            };
+            let n = full_year(n);
+            (Some(EvalValue::Int(n as i128)), complete)
+        }
+        ColumnType::Decimal { .. } => match text {
+            Some(text) => {
+                let prefix = number_prefix(&text);
+                let complete = !prefix.rest && !prefix.digits.is_empty();
+                (prefix.decimal().map(EvalValue::Decimal), complete)
+            }
+            None => none,
+        },
+        ColumnType::Float | ColumnType::Double => match text {
+            Some(text) => {
+                let prefix = number_prefix(&text);
+                (Some(EvalValue::Float(prefix.value)), !prefix.rest)
+            }
+            None => none,
+        },
+        col if col.is_integer() => match text {
+            Some(text) => {
+                let prefix = number_prefix(&text);
+                let n = match prefix.integer() {
+                    Some(n) => EvalValue::Int(n),
+                    None => EvalValue::Float(prefix.value),
+                };
+                (Some(n), !prefix.rest)
+            }
+            None => none,
+        },
+        _ => none,
+    }
+}
+
+/// For an integer column a bound with a fraction becomes the next integer, and an equality with
+/// one matches nothing (`NULL`).
+pub(super) fn integer_bound(
+    col: ColumnType,
+    op: BinaryOp,
+    value: EvalValue<'_>,
+    strict: bool,
+) -> (BinaryOp, EvalValue<'_>) {
+    if !col.is_integer() {
+        return (op, value);
+    }
+    let number = match for_column(col, &value, strict) {
+        ForColumn::As(EvalValue::Float(f)) => f,
+        ForColumn::Same => match &value {
+            EvalValue::Float(f) => *f,
+            EvalValue::Decimal(d) => d.to_f64(),
+            _ => return (op, value),
+        },
+        _ => return (op, value),
+    };
+    // Beyond 2^53 a `DOUBLE` does not tell neighbouring integers apart.
+    if number.fract() == 0.0 || number.abs() >= 9_007_199_254_740_992.0 {
+        return (op, value);
+    }
+    match op {
+        BinaryOp::Eq => (op, EvalValue::Null),
+        BinaryOp::Gt | BinaryOp::GtEq => (BinaryOp::GtEq, EvalValue::Int(number.ceil() as i128)),
+        BinaryOp::Lt | BinaryOp::LtEq => (BinaryOp::LtEq, EvalValue::Int(number.floor() as i128)),
+        _ => (op, value),
+    }
+}
+
+/// The error MySQL gives for a string constant that is no date next to a date.
+pub(super) fn invalid_temporal(
+    temporal: &EvalValue<'_>,
+    constant: &EvalValue<'_>,
+    span: Span,
+) -> Result<(), SqlError> {
+    let kind = match temporal {
+        EvalValue::Date(_) => "DATE",
+        EvalValue::DateTime(_) => "DATETIME",
+        _ => return Ok(()),
+    };
+    match string_of(constant) {
+        Some(text) if parse_moment(&text).is_none() => Err(SqlError::new(
+            ErrorCategory::TypeError,
+            1525,
+            "HY000",
+            format!("Incorrect {kind} value: '{text}'"),
+            Some(span),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `BETWEEN` compares its three operands in one way: a string value next to a numeric bound makes
+/// all of them numbers, and next to a date bound all of them dates.
+pub(super) fn between_operands<'a>(
+    value: &mut EvalValue<'a>,
+    low: &mut EvalValue<'a>,
+    high: &mut EvalValue<'a>,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<(), SqlError> {
+    if string_of(value).is_none() {
+        return Ok(());
+    }
+    let temporal = |v: &EvalValue<'_>| matches!(v, EvalValue::Date(_) | EvalValue::DateTime(_));
+    if temporal(low) || temporal(high) {
+        for operand in [value, low, high] {
+            if let Some(text) = string_of(operand)
+                && let Some(m) = parse_moment(&text)
+            {
+                *operand = EvalValue::DateTime(m.micros);
+            }
+        }
+    } else if is_number(low) || is_number(high) {
+        for operand in [value, low, high] {
+            if let Some(text) = string_of(operand) {
+                *operand = EvalValue::Float(double_of_text(&text, ctx, span)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Values stored in date and time columns
+// ---------------------------------------------------------------------------
+
+/// The date and time that a string or a number gives a column. `None` if it is none, or if only a
+/// part of it could be read.
+pub(super) fn stored_moment(value: &EvalValue<'_>) -> Option<i64> {
+    let (number, fraction) = match value {
+        EvalValue::DateTime(micros) => return Some(*micros),
+        EvalValue::Date(days) => return Some(i64::from(*days) * MICROS_PER_DAY),
+        EvalValue::Int(n) => (*n, 0),
+        EvalValue::UInt(n) => (i128::from(*n), 0),
+        EvalValue::Decimal(d) => {
+            let unit = 10i128.pow(u32::from(d.scale()));
+            let fraction = (d.unscaled() % unit) as f64 / unit as f64;
+            (d.unscaled() / unit, (fraction.abs() * 1e6).round() as u32)
+        }
+        EvalValue::Float(f) if f.is_finite() => {
+            (f.trunc() as i128, (f.fract().abs() * 1e6).round() as u32)
+        }
+        other => {
+            let parsed = parse_moment(&text_next_to_temporal(other)?)?;
+            return (!parsed.truncated).then_some(parsed.micros);
+        }
+    };
+    moment_of_number(number, fraction.min(999_999))
+}
+
+/// Two columns that do not convert like a column and a constant: a `TIME` next to a string
+/// column is its text, and a date next to a number column is the number that its digits spell.
+pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_>) {
+    match (&*value, column) {
+        (EvalValue::Time(time), EvalValue::Text(_)) => {
+            *value = EvalValue::Text(Cow::Owned(format_time(*time)));
+        }
+        (EvalValue::Date(_) | EvalValue::DateTime(_), column)
+            if is_number(column)
+                && !matches!(column, EvalValue::Date(_) | EvalValue::DateTime(_)) =>
+        {
+            *value = temporal_number(value);
+        }
+        _ => {}
+    }
+}
+
+/// What a comparison makes of one operand because of the other one: a stored binary string next
+/// to a number is read as a string, and a constant next to a `YEAR` as a year.
+pub(super) fn beside<'a>(
+    expr: &Expr<'_>,
+    constant: bool,
+    value: &mut EvalValue<'a>,
+    other: &EvalValue<'_>,
+) {
+    if matches!(value, EvalValue::Bytes(_))
+        && is_number(other)
+        && !matches!(expr.kind, ExprKind::HexLit(_))
+    {
+        if let EvalValue::Bytes(bytes) = std::mem::replace(value, EvalValue::Null) {
+            *value = EvalValue::RawStringBytes(bytes);
+        }
+    } else if constant
+        && matches!(other, EvalValue::Year(_))
+        && let (Some(year), _) = converted(ColumnType::Year, value)
+    {
+        *value = year;
+    }
+}

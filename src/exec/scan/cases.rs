@@ -83,6 +83,8 @@ pub(super) struct InList {
     /// The same constants without `NULL`, if there are many.
     keys: Option<Keys<()>>,
     has_null: bool,
+    /// Whether [`mixes_kinds`] holds for some of the constants and any string or number.
+    has_special: bool,
 }
 
 impl InList {
@@ -94,13 +96,21 @@ impl InList {
                 .then(|| Keys::new(constants, collation, |(), _| ()))
                 .flatten(),
             has_null: items.iter().any(|item| is_null(&item)),
+            has_special: items
+                .iter()
+                .any(|item| is_temporal(item) || is_year_or_binary(item)),
             items,
             collation,
             span,
         }
     }
 
-    pub(super) fn has(&self, value: &EvalValue<'_>) -> Result<TriBool, SqlError> {
+    pub(super) fn mixes_kinds(&self, value: &EvalValue<'_>) -> bool {
+        let special = self.has_special || is_temporal(value) || is_year_or_binary(value);
+        special && self.items.iter().any(|item| mixes_kinds(value, item))
+    }
+
+    pub(super) fn has(&self, value: &EvalValue<'_>, ctx: EvalCtx<'_>) -> Result<TriBool, SqlError> {
         match self.keys.as_ref().map(|keys| keys.find(value)) {
             Some(Found::Key(())) => return Ok(TriBool::True),
             Some(Found::No) if self.has_null => return Ok(TriBool::Unknown),
@@ -114,6 +124,7 @@ impl InList {
                 item,
                 BinaryOp::Eq,
                 self.collation,
+                ctx,
                 self.span,
             )?);
             if found == TriBool::True {

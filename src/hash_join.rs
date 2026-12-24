@@ -30,6 +30,9 @@ pub enum HashJoinDomain {
     Temporal,
     /// `Time` -> signed microseconds duration.
     Time,
+    /// A string next to a number -> the `DOUBLE` of both. Not lossless: a join compares the rows
+    /// that share a key again.
+    Numeric,
 }
 
 /// Returns the shared lossless [`HashJoinDomain`] for an equi-join predicate
@@ -238,7 +241,33 @@ pub fn canonicalize_hash_key_part(domain: HashJoinDomain, val: &Value) -> Option
         }
         HashJoinDomain::Temporal => canonicalize_temporal(val).map(HashJoinKeyPart::Temporal),
         HashJoinDomain::Time => canonicalize_time(val).map(HashJoinKeyPart::Time),
+        HashJoinDomain::Numeric => canonicalize_numeric(val).map(HashJoinKeyPart::Float),
     }
+}
+
+/// The bits of the `DOUBLE` that a number, or the start of a string, stands for.
+fn canonicalize_numeric(val: &Value) -> Option<u64> {
+    let number = match val {
+        Value::Text(s) => crate::exec::string_as_double(s),
+        Value::Float(f) => *f,
+        Value::Float32(f) => f64::from(*f),
+        Value::Decimal(d) => d.to_f64(),
+        other => other.as_i128()? as f64,
+    };
+    (!number.is_nan()).then(|| normalize_f64(number).to_bits())
+}
+
+/// The domain of a string column joined with a number column.
+pub fn numeric_join_domain(left: ColumnType, right: ColumnType) -> Option<HashJoinDomain> {
+    let text = |t: ColumnType| t.is_text_like() && !matches!(t, ColumnType::Enum | ColumnType::Set);
+    let number = |t: ColumnType| {
+        t.is_integer()
+            || matches!(
+                t,
+                ColumnType::Float | ColumnType::Double | ColumnType::Decimal { .. }
+            )
+    };
+    (text(left) && number(right) || number(left) && text(right)).then_some(HashJoinDomain::Numeric)
 }
 
 /// Builds a canonical [`HashJoinKey`] by projecting `cols` out of `row`.
