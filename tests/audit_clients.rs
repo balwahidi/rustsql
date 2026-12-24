@@ -387,3 +387,21 @@ fn information_schema_columns_that_orms_select() {
         "SELECT column_name FROM information_schema.column_statistics",
     );
 }
+
+#[test]
+fn performance_schema_variable_tables() {
+    let mut s = Session::new();
+    run(&mut s, &["SET SESSION wait_timeout = 99"]);
+    check(
+        &mut s,
+        "SELECT variable_value FROM performance_schema.session_variables \
+         WHERE variable_name = 'wait_timeout'",
+        &["99"],
+    );
+    check(
+        &mut s,
+        "SELECT variable_value FROM performance_schema.global_variables \
+         WHERE variable_name = 'wait_timeout'",
+        &["28800"],
+    );
+}

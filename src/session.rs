@@ -2143,7 +2143,7 @@ impl Session {
             CatalogBackend::Shared(sc) => (Some(sc), None),
             CatalogBackend::Owned(cat) => (None, Some(cat)),
         };
-        crate::perf_schema::build_performance_schema_tables(
+        let mut tables = crate::perf_schema::build_performance_schema_tables(
             &self.session_counters,
             self.observability.as_ref(),
             self.runtime_config
@@ -2151,7 +2151,15 @@ impl Session {
                 .filter(|_| self.caller_has_super()),
             shared_cat,
             owned_cat,
-        )
+        );
+        for (name, global) in [("global_variables", true), ("session_variables", false)] {
+            let rows = crate::exec::list_sysvars(self.make_eval_ctx(), global);
+            tables.insert(
+                name.to_owned(),
+                crate::perf_schema::variables_table(name, rows),
+            );
+        }
+        tables
     }
 
     pub(crate) fn compute_deadline(&self) -> Option<Instant> {
