@@ -12,6 +12,7 @@ use crate::ast::{
 use crate::catalog::TableSchema;
 use crate::error::Span;
 use crate::error::{ErrorCategory, SqlError};
+use crate::exec::lock_clauses;
 use crate::stmt_env;
 
 /// Transaction characteristics of a session.
@@ -156,7 +157,7 @@ impl Session {
         }
         let locks_for_write = matches!(
             stmt,
-            Statement::Select(s) if s.lock.is_some_and(|l| l.mode == SelectLockMode::Update)
+            Statement::Select(s) if lock_clauses::locks_for_update(s)
         );
         let read_only = if writes_rows(stmt) || (locks_for_write && !idle) {
             self.tx_options.read_only && !self.changes_only_temporary(stmt)
@@ -269,13 +270,6 @@ impl Session {
         Ok(())
     }
 
-    /// Whether the statement's plain reads must lock, as under `SERIALIZABLE`.
-    pub(super) fn serializable_read(&self, lock: Option<SelectLockClause>) -> bool {
-        lock.is_none()
-            && self.config.is_serializable()
-            && (self.active_tx.is_some() || !self.autocommit)
-    }
-
     /// The `LIMIT` that `sql_select_limit` puts on a top-level query without one.
     pub(super) fn select_limit(&self) -> Option<LimitClause> {
         let limit = self.config.vars.get("sql_select_limit")?;
@@ -378,7 +372,7 @@ pub(super) fn load_flags() -> StatementKindFlags {
     }
 }
 
-/// The clause a plain read gets under `SERIALIZABLE`.
+/// The clause that a table without one gets under `SERIALIZABLE`.
 pub(super) fn share_lock() -> SelectLockClause {
     SelectLockClause {
         mode: SelectLockMode::Share,

@@ -95,6 +95,22 @@ pub(crate) fn names_temporary(db: &str, table: &str) -> bool {
     read.is_ok() && found
 }
 
+/// The columns of a table that is in the second store.
+pub(crate) fn columns_elsewhere(db: &str, table: &str) -> Option<Vec<String>> {
+    let mut columns = None;
+    let _paused = read_log::pause();
+    let read = other_tables()?.read(&mut |store| {
+        let found = store.own_table(db, table);
+        columns = found.map(|table| {
+            let columns = table.info.schema.columns.iter();
+            columns.map(|column| column.name.clone()).collect()
+        });
+        Ok(())
+    });
+    read.ok()?;
+    columns
+}
+
 /// Changes the temporary table with the bound name `name`.
 pub(crate) fn change_temporary(
     name: &str,

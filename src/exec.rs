@@ -10,6 +10,7 @@ mod functions;
 mod hints;
 mod ignore;
 mod json_table;
+pub(crate) mod lock_clauses;
 mod non_strict;
 mod operators;
 mod ordered;
@@ -26,6 +27,7 @@ mod stored_exprs;
 mod text_rows;
 mod unique_rows;
 mod unused_columns;
+mod upsert_subquery;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
 pub use self::json_table::JsonTablePlan;
@@ -40,6 +42,7 @@ pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub(crate) use functions::{NullRule, StatementOutcome};
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
+pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -4948,15 +4951,7 @@ fn coerce_eval_to_i128_int(
             .trim()
             .parse::<i128>()
             .or_else(|_| DecimalVal::parse_str(s.trim()).map(DecimalVal::to_i128_rounded))
-            .map_err(|_| {
-                SqlError::type_error(
-                    format!(
-                        "Incorrect integer value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                )
-            }),
+            .map_err(|_| ignore::no_number(s, col, row_num)),
         EvalValue::Bytes(b) => bytes_to_u64_be(b)
             .map(i128::from)
             .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
@@ -5451,15 +5446,9 @@ fn coerce_to_column_type(
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b)
                     .map(|u| u as f64)
                     .ok_or_else(|| SqlError::out_of_range(&col.name, row_num))?,
-                EvalValue::Text(ref s) => s.trim().parse::<f64>().map_err(|_| {
-                    SqlError::type_error(
-                        format!(
-                            "Incorrect float value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    )
-                })?,
+                EvalValue::Text(ref s) => {
+                    (s.trim().parse::<f64>()).map_err(|_| ignore::no_number(s, col, row_num))?
+                }
                 _ => {
                     return Err(SqlError::type_error(
                         format!(
@@ -5505,13 +5494,7 @@ fn coerce_to_column_type(
                 {
                     Ok(Value::float(f))
                 } else {
-                    Err(SqlError::type_error(
-                        format!(
-                            "Incorrect double value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    ))
+                    Err(ignore::no_number(s, col, row_num))
                 }
             }
             _ => Err(SqlError::type_error(
@@ -6178,6 +6161,16 @@ pub struct DmlSubqueryCache {
 impl DmlSubqueryCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The subqueries that it has something about.
+    pub(crate) fn known(&self) -> HashSet<(usize, usize)> {
+        self.entries.keys().copied().collect()
+    }
+
+    /// Forgets what it has about other subqueries than `known`.
+    pub(crate) fn keep_only(&mut self, known: &HashSet<(usize, usize)>) {
+        self.entries.retain(|key, _| known.contains(key));
     }
 }
 
@@ -13517,7 +13510,14 @@ fn eval_scalar_subquery_val(
     let val = match rows.len() {
         0 => Value::Null,
         1 => label_of(rows.pop().expect("1 row").pop().expect("1 col")),
-        _ => return Err(SqlError::subquery_more_than_one_row(Some(expr_span))),
+        _ => {
+            let error = SqlError::subquery_more_than_one_row(Some(expr_span));
+            if !ctx.config.functions.ignores_errors() {
+                return Err(error);
+            }
+            ctx.config.functions.warn(error.errno, error.message);
+            Value::Null
+        }
     };
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Scalar(val.clone()));
@@ -26266,25 +26266,17 @@ fn reject_locking_read_on_views(
     active_ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
 ) -> Result<(), SqlError> {
-    let Some(lock_clause) = stmt.lock else {
-        return Ok(());
-    };
-    let check_ref = |tr: &TableRef<'_>| -> Result<(), SqlError> {
-        if let TableSource::Named { schema, name } = &tr.source
+    let clauses = lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
+    let tables = (stmt.from.iter()).chain(stmt.joins.iter().map(|join| &join.table));
+    for (tr, clause) in tables.zip(clauses) {
+        if let (TableSource::Named { schema, name }, Some(clause)) = (&tr.source, clause)
             && lookup_named_view(store, active_ctes, schema.as_ref(), name, ctx).is_some()
         {
             return Err(SqlError::unsupported(
                 "Locking reads on views are not supported",
-                Some(lock_clause.span),
+                Some(clause.span),
             ));
         }
-        Ok(())
-    };
-    if let Some(ref from_ref) = stmt.from {
-        check_ref(from_ref)?;
-    }
-    for j in &stmt.joins {
-        check_ref(&j.table)?;
     }
     Ok(())
 }
@@ -26300,6 +26292,9 @@ fn validate_select_inner(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if !stmt.lock_of.is_empty() {
+        lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     }
     if let Some(table) = &stmt.json_table {
         let document = json_table_document(stmt);
