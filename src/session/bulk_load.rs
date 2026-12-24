@@ -43,10 +43,10 @@ impl Target {
             .checked_sub(1)
             .map(|i| &schema.indexes[self.unique[i]])
         else {
-            let key = format_index_tuple_display(row, schema.pk_cols());
+            let key = primary_key_text(schema, row);
             return SqlError::duplicate_primary_key(&schema.name, &key);
         };
-        let key = format_index_key_display(schema, index, row);
+        let key = index_key_text(schema, index, row);
         SqlError::duplicate_key(&schema.name, &index.name, &key)
     }
 
@@ -307,6 +307,7 @@ impl Session {
             places.push(sorter.finish()?);
         }
         let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
+        read_locks::lock_table_for_write(tx, sc, target.table_id, lock_timeout, ctx.cancel_flag)?;
         let conflicts = loop {
             let held = sc.lock_mgr().claim_table(
                 tx.tx_id,

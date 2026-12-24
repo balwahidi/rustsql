@@ -169,6 +169,35 @@ impl Session {
             .collect()
     }
 
+    /// Runs the query with its rows locked, so that it waits for those that others are changing.
+    /// The locks are gone before the table is made: that needs the schema lock, for which nobody
+    /// may wait with row locks.
+    fn query_for_new_table(
+        &mut self,
+        query: &QueryBody<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        if let CatalogBackend::Shared(sc) = &self.catalog {
+            self.active_tx = Some(ActiveTx::concurrent(sc));
+        }
+        let output = self.read_and_lock(|sess| {
+            // The snapshot of the attempt before.
+            if let Some(ActiveTxState::Concurrent(tx)) =
+                sess.active_tx.as_mut().map(|tx| &mut tx.state)
+            {
+                tx.read_view = None;
+            }
+            sess.exec_query_stmt(QueryRef::Body(query), params)
+        });
+        if matches!(self.catalog, CatalogBackend::Shared(_)) {
+            match &output {
+                Ok(_) => self.commit_active_tx()?,
+                Err(_) => self.active_tx = None,
+            }
+        }
+        output
+    }
+
     /// Runs the query and works out the columns that its result gives the new table.
     pub(crate) fn ctas_columns(
         &mut self,
@@ -177,7 +206,7 @@ impl Session {
         params: &[Value],
     ) -> Result<(Vec<DerivedColumn>, Vec<Vec<Value>>), SqlError> {
         let text_rows = self.text_rows.take();
-        let output = self.exec_query_stmt(QueryRef::Body(&source.query), params);
+        let output = self.query_for_new_table(&source.query, params);
         self.text_rows = text_rows;
         let QueryOutput::Rows { columns, rows } = output? else {
             return Err(SqlError::unsupported("CREATE TABLE needs a query", None));

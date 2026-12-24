@@ -14,7 +14,7 @@ use crate::ast::{
     QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
     SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
     SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, ShowKind, SortDirection, StatFunc,
-    Statement, SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef,
+    Statement, SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableLocks, TableRef,
     TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
     TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
     WindowFrameUnit, WindowFunc, WindowSpec,
@@ -704,7 +704,11 @@ impl<'a> Parser<'a> {
             || self.at_query_start()
             || matches!(self.current.kind, TokenKind::LParen)
         {
-            let q = self.parse_query_body()?;
+            let mut q = self.parse_query_body()?;
+            if let QueryBody::Select(select) = &mut q {
+                // MySQL takes any name here.
+                select.lock_of.clear();
+            }
             Ok(Statement::Explain {
                 options: ExplainOptions {
                     analyze,
@@ -1618,7 +1622,20 @@ impl<'a> Parser<'a> {
                 AlterTableAction::DropColumn(col)
             }
         } else if self.consume_kw("ALTER")? {
-            self.parse_alter_column_default()?
+            let is_check = self.consume_kw("CHECK")?;
+            if is_check || self.consume_kw("CONSTRAINT")? {
+                let name = self.parse_ident()?;
+                let Some(enforced) = self.consume_enforced()? else {
+                    return Err(self.unexpected_token("ENFORCED or NOT ENFORCED"));
+                };
+                AlterTableAction::AlterCheck {
+                    name,
+                    is_generic_constraint: !is_check,
+                    enforced,
+                }
+            } else {
+                self.parse_alter_column_default()?
+            }
         } else if self.consume_kw("RENAME")? {
             if self.consume_kw("INDEX")? || self.consume_kw("KEY")? {
                 let old = self.parse_ident()?;
@@ -1659,9 +1676,25 @@ impl<'a> Parser<'a> {
         Ok(action)
     }
 
+    /// `ENFORCED` or `NOT ENFORCED`, if it comes next.
+    fn consume_enforced(&mut self) -> Result<Option<bool>, SqlError> {
+        if self.consume_kw("ENFORCED")? {
+            return Ok(Some(true));
+        }
+        if self.is_kw("NOT")
+            && matches!(self.peek()?.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("ENFORCED"))
+        {
+            self.advance()?;
+            self.advance()?;
+            return Ok(Some(false));
+        }
+        Ok(None)
+    }
+
     fn parse_check_constraint(
         &mut self,
         name: Option<Ident<'a>>,
+        only_column: Option<Ident<'a>>,
         start_span: Span,
     ) -> Result<CheckConstraintAst<'a>, SqlError> {
         self.expect_kw("CHECK")?;
@@ -1676,19 +1709,20 @@ impl<'a> Parser<'a> {
             Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
             Cow::Owned(text) => Cow::Owned(text.trim().to_owned()),
         };
-        // Optional ENFORCED / NOT ENFORCED clause (MySQL 8.4 syntax).
-        if self.consume_kw("NOT")? {
-            let span = self.expect_kw("ENFORCED")?;
-            return Err(SqlError::unsupported(
-                "NOT ENFORCED CHECK constraints are not supported; remove NOT ENFORCED",
-                Some(span),
-            ));
+        // In a column definition a later clause replaces an earlier one, as in MySQL.
+        let mut enforced = true;
+        while let Some(value) = self.consume_enforced()? {
+            enforced = value;
+            if only_column.is_none() {
+                break;
+            }
         }
-        let _ = self.consume_kw("ENFORCED")?;
         Ok(CheckConstraintAst {
             name,
             expr_sql,
             expr,
+            enforced,
+            only_column,
             span: start_span,
         })
     }
@@ -2142,9 +2176,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The locking clauses at the end of a query. The list is empty if one is enough to say it all.
+    pub(super) fn parse_lock_clauses(
+        &mut self,
+    ) -> Result<(Option<SelectLockClause>, Vec<TableLocks<'a>>), SqlError> {
+        let mut all = Vec::new();
+        while all.is_empty() || self.is_kw("FOR") || self.is_kw("LOCK") {
+            let mut tables = Vec::new();
+            let Some(clause) = self.parse_select_lock_clause(&mut tables)? else {
+                return Ok((None, all));
+            };
+            all.push(TableLocks { clause, tables });
+        }
+        let first = all[0].clause;
+        if all.len() == 1 && all[0].tables.is_empty() {
+            all.clear();
+        }
+        Ok((Some(first), all))
+    }
+
     fn parse_select_lock_clause(
         &mut self,
-        of: &mut Vec<Ident<'a>>,
+        of: &mut Vec<QualifiedTable<'a>>,
     ) -> Result<Option<SelectLockClause>, SqlError> {
         if self.is_kw("FOR") {
             let start = self.advance()?.span;
@@ -2161,7 +2214,7 @@ impl<'a> Parser<'a> {
                 loop {
                     let table = self.parse_qualified_table()?;
                     end = table.table.span.end;
-                    of.push(table.table);
+                    of.push(table);
                     if !matches!(self.current.kind, TokenKind::Comma) {
                         break;
                     }
@@ -2342,9 +2395,21 @@ impl<'a> Parser<'a> {
             let tail_limit = self.parse_limit_clause()?;
             let mut first_body = first_body;
             if let QueryBody::Select(first) = &mut first_body {
-                let mut lock_of = Vec::new();
-                let lock = self.parse_select_lock_clause(&mut lock_of)?;
-                if lock.is_some() || !first_parenthesized {
+                let (lock, lock_of) = self.parse_lock_clauses()?;
+                if let (Some(inner), Some(outer)) = (first.lock, lock) {
+                    // `(SELECT ... FOR SHARE) FOR UPDATE`
+                    let for_all = |clause| TableLocks {
+                        clause,
+                        tables: Vec::new(),
+                    };
+                    if first.lock_of.is_empty() {
+                        first.lock_of.push(for_all(inner));
+                    }
+                    if lock_of.is_empty() {
+                        first.lock_of.push(for_all(outer));
+                    }
+                    first.lock_of.extend(lock_of);
+                } else if lock.is_some() || !first_parenthesized {
                     first.lock = lock;
                     first.lock_of = lock_of;
                 }
@@ -2651,11 +2716,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let mut lock_of = Vec::new();
-        let lock = if parse_tail {
-            self.parse_select_lock_clause(&mut lock_of)?
+        let (lock, lock_of) = if parse_tail {
+            self.parse_lock_clauses()?
         } else {
-            None
+            (None, Vec::new())
         };
 
         // The executor calls each joined table from the one before, and any expression of the
@@ -2678,6 +2742,7 @@ impl<'a> Parser<'a> {
             json_table: None,
             outfile,
             calc_found_rows,
+            into_before_lock: false,
             lock_of,
         })
     }
@@ -3547,10 +3612,10 @@ impl<'a> Parser<'a> {
                 } else {
                     Some(self.parse_ident()?)
                 };
-                checks.push(self.parse_check_constraint(cname, start_span)?);
+                checks.push(self.parse_check_constraint(cname, Some(name.clone()), start_span)?);
             } else if self.is_kw("CHECK") {
                 let start_span = self.current.span;
-                checks.push(self.parse_check_constraint(None, start_span)?);
+                checks.push(self.parse_check_constraint(None, Some(name.clone()), start_span)?);
             } else if self.is_kw("GENERATED") || self.is_kw("AS") {
                 let gen_span = self.current.span;
                 if generated.is_some() {

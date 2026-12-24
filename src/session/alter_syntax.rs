@@ -1,5 +1,5 @@
 //! `ALTER TABLE` actions that only reshape a table: `FIRST`/`AFTER`, `ALTER COLUMN ...
-//! DEFAULT`, `ADD PRIMARY KEY` and `RENAME INDEX`.
+//! DEFAULT`, `ADD PRIMARY KEY`, `RENAME INDEX` and those for `CHECK` constraints.
 
 use super::*;
 use crate::catalog::IndexExtra;
@@ -107,6 +107,7 @@ fn add_primary_key(
         _ => None,
     };
     keyed.pk_columns = columns;
+    check_primary_key(&keyed, span)?;
     let mut seen = HashSet::with_capacity(rows.len());
     for row in &rows {
         if keyed.pk_columns.iter().any(|&c| row[c] == Value::Null) {
@@ -117,12 +118,7 @@ fn add_primary_key(
         }
         let key = crate::storage::encode_raw_pk(&keyed, row).map_err(SqlError::from)?;
         if !seen.insert(key) {
-            let shown = keyed
-                .pk_columns
-                .iter()
-                .map(|&c| row[c].to_string())
-                .collect::<Vec<_>>()
-                .join("-");
+            let shown = primary_key_text(&keyed, row);
             return Err(SqlError::duplicate_key(&keyed.name, "PRIMARY", &shown));
         }
     }
@@ -192,6 +188,12 @@ pub(crate) fn reshape(
         AlterTableAction::CheckDefaults => {
             check_default_exprs(schema, ctx)?;
             Ok(Reshape::Nothing)
+        }
+        AlterTableAction::AddCheck(_)
+        | AlterTableAction::DropCheck { .. }
+        | AlterTableAction::AlterCheck { .. } => {
+            let changed = change_check(schema, action, rows, ctx)?;
+            Ok(changed.map_or(Reshape::Nothing, Reshape::Schema))
         }
         AlterTableAction::SetColumnVisibility { name, visible } => {
             let index = column_index(schema, name)?;

@@ -43,6 +43,47 @@ struct Merge {
     added: VecDeque<(Vec<u8>, Vec<Value>)>,
     /// Committed rows read ahead.
     committed: VecDeque<(Vec<u8>, Vec<Value>)>,
+    noted: Noted,
+}
+
+/// What goes into the [`read_log`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Noted {
+    /// There is no log, or it has the whole table already.
+    Nothing,
+    /// Every row returned.
+    Rows,
+    /// Every row returned, and the table once all have been.
+    Table,
+}
+
+impl Noted {
+    fn of(spec: &CursorSpec, schema: &TableSchema) -> Self {
+        if !read_log::recording() {
+            Self::Nothing
+        } else if !read_log::has_row_keys(schema) {
+            read_log::note_whole(&spec.table);
+            Self::Nothing
+        } else if spec.lower.is_none() && spec.upper.is_none() {
+            Self::Table
+        } else {
+            Self::Rows
+        }
+    }
+}
+
+impl CursorSpec {
+    /// Has the primary key read too: the canonical key of a row is computed from the row.
+    fn read_keys(&mut self, schema: &TableSchema, layout_mode: TableLayoutMode) {
+        if let Some(mask) = self.needed_mask.as_mut() {
+            for &col in schema.pk_cols() {
+                *mask |= 1 << col;
+            }
+        }
+        if layout_mode == TableLayoutMode::RowId && schema.has_pk() && self.index.is_some() {
+            self.covering = false;
+        }
+    }
 }
 
 impl QueryStore<'_> {
@@ -97,9 +138,11 @@ impl IndexCursor {
             }));
         }
         let changes = store.snapshot_change_flags(&spec.table)?;
-        let Some((table_id, has_local, has_history, snap)) =
-            changes.filter(|&(_, local, history, _)| local || history)
-        else {
+        let changes = changes.filter(|&(_, local, history, _)| local || history);
+        if changes.is_none() && read_log::recording() {
+            return Self::open_noted(store, spec);
+        }
+        let Some((table_id, has_local, has_history, snap)) = changes else {
             return Ok(Some(Self {
                 spec,
                 done: false,
@@ -123,15 +166,7 @@ impl IndexCursor {
             return Ok(None);
         };
 
-        // The canonical key of a committed row is computed from the row.
-        if let Some(mask) = spec.needed_mask.as_mut() {
-            for &col in schema.pk_cols() {
-                *mask |= 1 << col;
-            }
-        }
-        if layout_mode == TableLayoutMode::RowId && schema.has_pk() && spec.index.is_some() {
-            spec.covering = false;
-        }
+        spec.read_keys(&schema, layout_mode);
 
         let local = snap.write_buf.filter(|_| has_local);
         let mut hidden = HashSet::new();
@@ -196,6 +231,7 @@ impl IndexCursor {
             added.reverse();
         }
 
+        let noted = Noted::of(&spec, &schema);
         Ok(Some(Self {
             spec,
             done: false,
@@ -204,6 +240,34 @@ impl IndexCursor {
                 hidden,
                 added: added.into(),
                 committed: VecDeque::new(),
+                noted,
+            })),
+        }))
+    }
+
+    /// A cursor on a table without changes that the snapshot must not see, with the rows it
+    /// returns noted.
+    fn open_noted(
+        store: &mut QueryStore<'_>,
+        mut spec: CursorSpec,
+    ) -> Result<Option<Self>, SqlError> {
+        let Some(info) = store.get_table_info(&spec.table) else {
+            return Ok(None);
+        };
+        if spec.distinct_cols.is_some() {
+            return Ok(None);
+        }
+        spec.read_keys(&info.schema, info.layout_mode);
+        let noted = Noted::of(&spec, &info.schema);
+        Ok(Some(Self {
+            spec,
+            done: false,
+            merge: Some(Box::new(Merge {
+                schema: info.schema,
+                hidden: HashSet::new(),
+                added: VecDeque::new(),
+                committed: VecDeque::new(),
+                noted,
             })),
         }))
     }
@@ -304,7 +368,12 @@ impl IndexCursor {
                 }
                 (None, Some(_)) => true,
                 (Some(_), None) => false,
-                (None, None) => break,
+                (None, None) => {
+                    if merge.noted == Noted::Table {
+                        read_log::note_whole(&self.spec.table);
+                    }
+                    break;
+                }
             };
             let queue = if from_added {
                 &mut merge.added
@@ -312,6 +381,9 @@ impl IndexCursor {
                 &mut merge.committed
             };
             let (_, row) = queue.pop_front().expect("a front row");
+            if merge.noted != Noted::Nothing {
+                read_log::note_row(&self.spec.table, &merge.schema, &row)?;
+            }
             if self.spec.skip > 0 {
                 self.spec.skip -= 1;
             } else {

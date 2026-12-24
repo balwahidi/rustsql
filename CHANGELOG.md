@@ -19,7 +19,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 ### Added
 - **Replication, point-in-time recovery and hot backup:** asynchronous replicas (`--replica-of`, `replica-init`, `replica-promote`), a WAL archive with `restore --target-time | --target-lsn | --target-tx`, and `BACKUP DATABASE TO` while the server runs.
 - **Network:** `--bind-address` with TLS required beyond the loopback interface unless plaintext is allowed on purpose, IPv6, client certificates, and hosts in account names.
-- **SQL:** triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
+- **SQL:** temporary tables, invisible columns, triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
 - **Import:** files written by MySQL 8.4 `mysqldump` load with `rustsql import` and through the `mysql` client.
 - **Operation:** Prometheus metrics, a slow-query log, statement digests, an event log on stderr, `CHECK TABLE`, `SHUTDOWN` and optimizer statistics (`ANALYZE TABLE`).
 - `tools/compare`: scripts that run the same statements, random queries, crashes and benchmarks on RustSQL and MySQL 8.4 and compare the results.
@@ -45,6 +45,8 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - Expressions over the columns of an outer query used the connection's collation instead of the column's.
 - `NOT IN` and `NOT BETWEEN` over values of different types, comparisons of binary strings, `ENUM`, `SET`, `TIME` and `BIT`, and `COALESCE`, `IF` and `CASE` over a number and a date.
 - `SELECT @n := @n + 1 ... ORDER BY` numbers the rows in the order of the result.
+- `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
+- `LOAD DATA LOCAL` treats bad values like `IGNORE`, and a failed `LOAD DATA` leaves user variables as they are.
 - `LIMIT` with `ORDER BY` on some indexes, binary keys of nine bytes, and `TIMESTAMP` values of rows that are not committed yet.
 - Types and labels of nested set operations, `ROLLUP`, `LAG` and `LEAD`; aggregates of an outer query; `YEAR` in prepared statements; results for `latin1` clients; string functions over binary strings.
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.

@@ -153,8 +153,7 @@ impl<'a, 'sql> FileRows<'a, 'sql> {
         file_byte_vars: &RefCell<HashSet<String>>,
     ) -> Result<LoadedRow, SqlError> {
         let (stmt, plan) = (self.stmt, self.plan);
-        let strict =
-            !stmt.local && plan.insert_mode != InsertMode::Ignore && session.config.strict_mode;
+        let strict = plan.insert_mode != InsertMode::Ignore && session.config.strict_mode;
         let row_num = self.lines as usize;
         for _ in self.fields.len()..plan.target_slots.len() {
             let message = format!("Row {row_num} doesn't contain data for all columns");
@@ -264,15 +263,12 @@ impl Session {
             }
             None => false,
         };
-        if stmt.duplicate_mode == LoadDataDuplicateMode::Ignore {
+        // `LOCAL` without `REPLACE` is the same as `IGNORE`.
+        if plan.insert_mode == InsertMode::Ignore {
             self.config.functions.ignore_errors();
         }
-        let user_vars = self.user_vars.borrow().clone();
-        let result = self.load_rows(stmt, source, plan, fires_triggers);
-        if result.is_err() {
-            *self.user_vars.borrow_mut() = user_vars;
-        }
-        result
+        // User variables keep what they were given, also if the statement fails.
+        self.load_rows(stmt, source, plan, fires_triggers)
     }
 
     fn load_target_with_triggers(

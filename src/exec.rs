@@ -1,5 +1,6 @@
 mod aggregates;
 mod cast_number;
+mod checks;
 mod column_rules;
 mod convert;
 mod correlated;
@@ -9,12 +10,14 @@ mod functions;
 mod hints;
 mod ignore;
 mod json_table;
+pub(crate) mod lock_clauses;
 mod non_strict;
 mod operators;
 mod ordered;
 pub(crate) mod other_tables;
 mod outer_aggregates;
 mod param_types;
+pub(crate) mod read_log;
 mod result_type;
 mod rollup;
 mod row_subquery;
@@ -24,11 +27,13 @@ mod stored_exprs;
 mod text_rows;
 mod unique_rows;
 mod unused_columns;
+mod upsert_subquery;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
 pub use self::json_table::JsonTablePlan;
 pub use self::param_types::ParamType;
 pub(crate) use self::param_types::bind_param_types;
+use self::read_log::RowLimits;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
@@ -37,6 +42,7 @@ pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub(crate) use functions::{NullRule, StatementOutcome};
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
+pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -119,6 +125,10 @@ use crate::types::{
 use self::other_tables::{FoundTable, key_elsewhere};
 use self::result_type::{CommonType, Digits, as_result_type, common_type, is_converted};
 mod join_pipeline;
+pub(crate) use self::checks::{
+    add_new_checks, change_check, check_not_read_auto_increment, check_prefix, next_number,
+    rename_table, resolve_constraint,
+};
 pub(crate) use self::default_exprs::{
     check_added_default, check_default_expr, check_default_exprs, check_not_read_by_default,
     default_expr_value, default_reads_columns, fill_added_column, fill_default_exprs,
@@ -858,6 +868,9 @@ impl<'a> QueryStore<'a> {
         else {
             return Ok(None);
         };
+        if read_log::recording() {
+            return Ok(None);
+        }
         let roots = store
             .resolve_pk_lookup(*overlay, name)
             .map_err(SqlError::from)?;
@@ -910,6 +923,9 @@ impl<'a> QueryStore<'a> {
         else {
             return Ok(None);
         };
+        if read_log::recording() {
+            return Ok(None);
+        }
         let roots = store
             .resolve_sec_lookup(*overlay, name, idx_pos)
             .map_err(SqlError::from)?;
@@ -1075,6 +1091,7 @@ impl<'a> QueryStore<'a> {
         {
             return row;
         }
+        read_log::note_key(name, raw_pk);
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)? {
             if has_local
                 && let Some(wb) = snap.write_buf
@@ -1246,6 +1263,19 @@ impl<'a> QueryStore<'a> {
             )
         }) {
             return rows;
+        }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit,
+            };
+            let all = start.is_none() && end.is_none();
+            return log.read(self, name, all, limits, |store, l| {
+                store.pk_range_projected(
+                    name, start, start_inc, end, end_inc, false, l.needed, l.filter, l.limit,
+                )
+            });
         }
         let _counted = crate::memory::count_rows_read();
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
@@ -1504,6 +1534,35 @@ impl<'a> QueryStore<'a> {
         }) {
             return rows;
         }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit: limit.filter(|_| !prefix_group_limit),
+            };
+            let all = start.is_none() && end.is_none();
+            return log.read(self, name, all, limits, |store, l| {
+                // Without the filter, a limit of rows for each value is not one of rows read.
+                let limit = if prefix_group_limit && l.filter == filter {
+                    limit
+                } else {
+                    l.limit
+                };
+                store.sec_range_projected(
+                    name,
+                    idx_pos,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    false,
+                    l.needed,
+                    l.filter,
+                    limit,
+                    prefix_group_limit,
+                )
+            });
+        }
         let _counted = crate::memory::count_rows_read();
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
@@ -1589,6 +1648,22 @@ impl<'a> QueryStore<'a> {
         }) {
             return count;
         }
+        if read_log::recording() {
+            let rows = self.sec_range_projected(
+                name,
+                idx_pos,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                false,
+                Some(0),
+                None,
+                None,
+                false,
+            )?;
+            return Ok(rows.len() as u64);
+        }
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1640,6 +1715,20 @@ impl<'a> QueryStore<'a> {
         }) {
             return count;
         }
+        if read_log::recording() {
+            let rows = self.pk_range_projected(
+                name,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                false,
+                Some(0),
+                None,
+                None,
+            )?;
+            return Ok(rows.len() as u64);
+        }
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
         {
@@ -1681,6 +1770,29 @@ impl<'a> QueryStore<'a> {
         }) {
             return hits;
         }
+        let hits = self.fulltext_hits(name, idx_pos, query, mode, ctx)?;
+        if read_log::recording()
+            && let Some(schema) = self.table_schema(name)
+        {
+            if read_log::has_row_keys(schema) {
+                for (_, row, _) in &hits {
+                    read_log::note_row(name, schema, row)?;
+                }
+            } else {
+                read_log::note_whole(name);
+            }
+        }
+        Ok(hits)
+    }
+
+    fn fulltext_hits(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        query: &str,
+        mode: FulltextMode,
+        ctx: EvalCtx<'_>,
+    ) -> Result<Vec<fulltext::FulltextHit>, SqlError> {
         let mut cancel_check = || {
             ctx.check_cancelled()
                 .map_err(|_| StorageError::QueryCancelled)
@@ -1837,6 +1949,16 @@ impl<'a> QueryStore<'a> {
             s.full_scan_projected(key, needed_mask, filter, limit)
         }) {
             return rows;
+        }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit,
+            };
+            return log.read(self, name, true, limits, |store, l| {
+                store.full_scan_projected(name, l.needed, l.filter, l.limit)
+            });
         }
         let _counted = crate::memory::count_rows_read();
         let zoned = self.zoned_schema(name)?;
@@ -4829,15 +4951,7 @@ fn coerce_eval_to_i128_int(
             .trim()
             .parse::<i128>()
             .or_else(|_| DecimalVal::parse_str(s.trim()).map(DecimalVal::to_i128_rounded))
-            .map_err(|_| {
-                SqlError::type_error(
-                    format!(
-                        "Incorrect integer value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                )
-            }),
+            .map_err(|_| ignore::no_number(s, col, row_num)),
         EvalValue::Bytes(b) => bytes_to_u64_be(b)
             .map(i128::from)
             .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
@@ -5332,15 +5446,9 @@ fn coerce_to_column_type(
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b)
                     .map(|u| u as f64)
                     .ok_or_else(|| SqlError::out_of_range(&col.name, row_num))?,
-                EvalValue::Text(ref s) => s.trim().parse::<f64>().map_err(|_| {
-                    SqlError::type_error(
-                        format!(
-                            "Incorrect float value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    )
-                })?,
+                EvalValue::Text(ref s) => {
+                    (s.trim().parse::<f64>()).map_err(|_| ignore::no_number(s, col, row_num))?
+                }
                 _ => {
                     return Err(SqlError::type_error(
                         format!(
@@ -5386,13 +5494,7 @@ fn coerce_to_column_type(
                 {
                     Ok(Value::float(f))
                 } else {
-                    Err(SqlError::type_error(
-                        format!(
-                            "Incorrect double value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    ))
+                    Err(ignore::no_number(s, col, row_num))
                 }
             }
             _ => Err(SqlError::type_error(
@@ -6059,6 +6161,16 @@ pub struct DmlSubqueryCache {
 impl DmlSubqueryCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The subqueries that it has something about.
+    pub(crate) fn known(&self) -> HashSet<(usize, usize)> {
+        self.entries.keys().copied().collect()
+    }
+
+    /// Forgets what it has about other subqueries than `known`.
+    pub(crate) fn keep_only(&mut self, known: &HashSet<(usize, usize)>) {
+        self.entries.retain(|key, _| known.contains(key));
     }
 }
 
@@ -13398,7 +13510,14 @@ fn eval_scalar_subquery_val(
     let val = match rows.len() {
         0 => Value::Null,
         1 => label_of(rows.pop().expect("1 row").pop().expect("1 col")),
-        _ => return Err(SqlError::subquery_more_than_one_row(Some(expr_span))),
+        _ => {
+            let error = SqlError::subquery_more_than_one_row(Some(expr_span));
+            if !ctx.config.functions.ignores_errors() {
+                return Err(error);
+            }
+            ctx.config.functions.warn(error.errno, error.message);
+            Value::Null
+        }
     };
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Scalar(val.clone()));
@@ -26147,25 +26266,17 @@ fn reject_locking_read_on_views(
     active_ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
 ) -> Result<(), SqlError> {
-    let Some(lock_clause) = stmt.lock else {
-        return Ok(());
-    };
-    let check_ref = |tr: &TableRef<'_>| -> Result<(), SqlError> {
-        if let TableSource::Named { schema, name } = &tr.source
+    let clauses = lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
+    let tables = (stmt.from.iter()).chain(stmt.joins.iter().map(|join| &join.table));
+    for (tr, clause) in tables.zip(clauses) {
+        if let (TableSource::Named { schema, name }, Some(clause)) = (&tr.source, clause)
             && lookup_named_view(store, active_ctes, schema.as_ref(), name, ctx).is_some()
         {
             return Err(SqlError::unsupported(
                 "Locking reads on views are not supported",
-                Some(lock_clause.span),
+                Some(clause.span),
             ));
         }
-        Ok(())
-    };
-    if let Some(ref from_ref) = stmt.from {
-        check_ref(from_ref)?;
-    }
-    for j in &stmt.joins {
-        check_ref(&j.table)?;
     }
     Ok(())
 }
@@ -26181,6 +26292,9 @@ fn validate_select_inner(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if !stmt.lock_of.is_empty() {
+        lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     }
     if let Some(table) = &stmt.json_table {
         let document = json_table_document(stmt);
@@ -36545,6 +36659,8 @@ pub(crate) enum DeterministicExprContext<'a> {
         name: &'a str,
         /// The column whose definition contains the constraint.
         only_column: Option<&'a str>,
+        /// Whether `ALTER TABLE` adds it, which has another error for an unknown column.
+        altered: bool,
     },
     /// The name of the column.
     Default(&'a str),
@@ -36604,6 +36720,7 @@ impl DeterministicExprContext<'_> {
             ]
             .iter()
             .any(|f| f.eq_ignore_ascii_case(name)),
+            Self::Check { .. } if name.eq_ignore_ascii_case("DEFAULT") => true,
             // With an argument its result depends on the time zone of the session.
             _ if name.eq_ignore_ascii_case("UNIX_TIMESTAMP") => false,
             _ => !is_nondeterministic_func_name(name, arg_count),
@@ -36689,6 +36806,19 @@ impl DeterministicExprContext<'_> {
             Self::GeneratedCol(_) => "generated column function",
             Self::FunctionalIndex(_) => "functional index",
             Self::Default(_) => "default value expression",
+            Self::Check {
+                name,
+                only_column: Some(_),
+                ..
+            } => return SqlError::column_check_references_other(name, Some(span)),
+            Self::Check {
+                name,
+                altered: true,
+                ..
+            } => {
+                let clause = format!("check constraint {name} expression");
+                return SqlError::unknown_column(column, &clause, Some(span));
+            }
             Self::Check { name, .. } => {
                 return SqlError::new(
                     ErrorCategory::UnknownColumn,
@@ -36703,8 +36833,8 @@ impl DeterministicExprContext<'_> {
     }
 }
 
-/// Shared validator for the expressions of a table definition. `CHECK` constraints may read an
-/// `AUTO_INCREMENT` column, which MySQL refuses. Without a schema columns are not looked up.
+/// Shared validator for the expressions of a table definition. Without a schema columns are not
+/// looked up.
 /// Returns deduplicated column indices referenced by `expr`.
 pub(crate) fn validate_deterministic_expr(
     expr: &Expr<'_>,
@@ -36809,6 +36939,7 @@ pub(crate) fn validate_deterministic_expr(
                     DeterministicExprContext::Check {
                         name,
                         only_column: Some(only),
+                        ..
                     } if !column.name.eq_ignore_ascii_case(only) => {
                         return Err(SqlError::column_check_references_other(
                             name,
@@ -37616,7 +37747,7 @@ pub(crate) fn infer_functional_index_expr_type(
                     Ok(mk(ColumnType::Text, default_coercible))
                 }
             }
-            ExprKind::Cast { expr: _, target } => match target {
+            ExprKind::Cast { expr: arg, target } => match target {
                 CastType::Signed => Ok(mk(ColumnType::BigInt, numeric)),
                 CastType::Unsigned => Ok(mk(ColumnType::BigIntUnsigned, numeric)),
                 CastType::Decimal { precision, scale } => Ok(mk(
@@ -37628,7 +37759,14 @@ pub(crate) fn infer_functional_index_expr_type(
                 )),
                 CastType::Year => Ok(mk(ColumnType::Year, numeric)),
                 CastType::Char(Some(n)) => Ok(mk(ColumnType::Varchar(*n), default_coercible)),
-                CastType::Char(None) => Ok(mk(ColumnType::Text, default_coercible)),
+                CastType::Char(None) => {
+                    let arg = infer(arg, schema)?;
+                    let ty = match bounded_char_width(arg.ty, arg.enum_width) {
+                        Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
+                        None => ColumnType::Text,
+                    };
+                    Ok(mk(ty, default_coercible))
+                }
                 CastType::Binary(Some(n)) => Ok(mk(
                     ColumnType::VarBinary(*n),
                     DerivedCollation {
@@ -37733,10 +37871,10 @@ pub(crate) fn infer_functional_index_expr_type(
                             .map(|a| infer(a, schema))
                             .transpose()?
                             .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
-                        // Unicode case folding can expand chars up to 3x (e.g., 'ß' -> 'SS', 'ﬃ' -> 'FFI').
+                        // Each character becomes one character.
                         let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
-                                ColumnType::Varchar(n.saturating_mul(3).clamp(1, 65_535))
+                                ColumnType::Varchar(n)
                             }
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
@@ -37749,11 +37887,64 @@ pub(crate) fn infer_functional_index_expr_type(
                             .map(|a| infer(a, schema))
                             .transpose()?
                             .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
-                        let out_t = match inf.ty {
-                            InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
+                        let count = match args.get(1).map(|a| &a.kind) {
+                            Some(ExprKind::IntLit(k)) => u32::try_from(*k).ok(),
+                            _ => None,
+                        };
+                        let text = bounded_char_width(inf.ty, inf.enum_width);
+                        let width = match upper.as_str() {
+                            "LPAD" | "RPAD" => count,
+                            "REPEAT" => text.zip(count).map(|(n, k)| n.saturating_mul(k)),
+                            _ => {
+                                let width_of = |i: usize| match args.get(i) {
+                                    Some(a) => infer(a, schema)
+                                        .map(|arg| bounded_char_width(arg.ty, arg.enum_width)),
+                                    None => Ok(None),
+                                };
+                                let (from, to) = (width_of(1)?, width_of(2)?);
+                                text.zip(from).zip(to).map(|((n, from), to)| {
+                                    let found = n.checked_div(from).unwrap_or(0);
+                                    n.saturating_add(found.saturating_mul(to.saturating_sub(from)))
+                                })
+                            }
+                        };
+                        let out_t = match (inf.ty, width) {
+                            (InferType::Concrete(bt), _) if is_binary_type(bt) => ColumnType::Blob,
+                            (_, Some(n)) => ColumnType::Varchar(n.clamp(1, 65_535)),
                             _ => ColumnType::Text,
                         };
                         Ok(mk(out_t, inf.coll))
+                    }
+                    "HEX" => {
+                        let inf = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                        let digits = match inf.ty {
+                            InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
+                                Some(n.saturating_mul(8))
+                            }
+                            InferType::Concrete(
+                                ColumnType::Binary(n) | ColumnType::VarBinary(n),
+                            ) => Some(n.saturating_mul(2)),
+                            _ => bounded_char_width(inf.ty, inf.enum_width)
+                                .map(|n| n.saturating_mul(2).max(16)),
+                        };
+                        let out_t = match digits {
+                            Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
+                            None => ColumnType::Text,
+                        };
+                        Ok(mk(out_t, default_coercible))
+                    }
+                    "MD5" | "SHA1" | "SHA2" | "JSON_TYPE" => {
+                        let length = match upper.as_str() {
+                            "MD5" => 32,
+                            "SHA1" => 40,
+                            "SHA2" => 128,
+                            _ => 17,
+                        };
+                        Ok(mk(ColumnType::Varchar(length), default_coercible))
                     }
                     "LEFT" | "RIGHT" | "SUBSTRING" | "SUBSTR" | "MID" => {
                         let inf = args
@@ -37937,8 +38128,7 @@ pub(crate) fn infer_functional_index_expr_type(
                         };
                         Ok(mk(out_t, numeric))
                     }
-                    "JSON_UNQUOTE" | "JSON_TYPE" | "HEX" | "MD5" | "SHA1" | "SHA2"
-                    | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
+                    "JSON_UNQUOTE" | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
                     "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
                     | "BIT_LENGTH" | "LOCATE" | "INSTR" | "POSITION" | "ASCII" | "ORD" | "SIGN"
                     | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"
@@ -39101,19 +39291,32 @@ fn collect_select_wildcard_rewrites(
 
 /// Validates a `CHECK` constraint expression against `schema` under the creator's SQL mode,
 /// returning the canonicalized (`no_backslash_escapes = false`) SQL string for storage.
-pub fn validate_check_constraint_expr(
+fn validate_check_constraint_expr(
     constraint_name: &str,
     expr_sql: &str,
     schema: &TableSchema,
     ctx: EvalCtx<'_>,
     single_col_only: Option<&str>,
+    altered: bool,
 ) -> Result<String, SqlError> {
     let expr = parse_expr_standalone(expr_sql, ctx.config)?;
     let check = DeterministicExprContext::Check {
         name: constraint_name,
         only_column: single_col_only,
+        altered,
     };
-    validate_deterministic_expr(&expr, Some(schema), &check)?;
+    if !checks::is_condition(&expr) {
+        return Err(checks::not_a_condition(constraint_name));
+    }
+    // What a check cannot contain comes before the columns.
+    validate_deterministic_expr(&expr, None, &check)?;
+    let read = validate_deterministic_expr(&expr, Some(schema), &check)?;
+    if read
+        .iter()
+        .any(|&column| schema.columns[column].auto_increment)
+    {
+        return Err(checks::reads_auto_increment(constraint_name));
+    }
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
     let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
     let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
@@ -39148,6 +39351,7 @@ pub fn validate_stored_check_constraint_expr(
     let check = DeterministicExprContext::Check {
         name: constraint_name,
         only_column: None,
+        altered: false,
     };
     validate_deterministic_expr(&expr, Some(schema), &check)?;
     validate_single_table_expr(&expr, Some(schema), canonical_ctx, &[], "check constraint")?;
@@ -39179,7 +39383,7 @@ pub fn eval_check_constraints(
     };
     let canonical_ctx = EvalCtx { config, ..ctx };
     let scope = stored_exprs::row_scope(None, schema, None);
-    for chk in &schema.check_constraints {
+    for chk in schema.check_constraints.iter().filter(|chk| chk.enforced) {
         let expr = stored_exprs::parsed(&chk.expr_sql)?;
         let res = eval_bool_inner(
             &expr,

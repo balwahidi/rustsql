@@ -337,7 +337,7 @@ impl<'a> Parser<'a> {
             let key = self.parse_table_foreign_key_after_name(cname, start_span)?;
             into.foreign_keys.push(key);
         } else if self.is_kw("CHECK") {
-            let check = self.parse_check_constraint(cname, start_span)?;
+            let check = self.parse_check_constraint(cname, None, start_span)?;
             into.check_constraints.push(check);
         } else if self.is_kw("PRIMARY") {
             let span = self.advance()?.span;
@@ -600,7 +600,7 @@ impl<'a> Parser<'a> {
                 self.parse_table_foreign_key_after_name(cname, start_span)?,
             )
         } else if self.is_kw("CHECK") {
-            AlterTableAction::AddCheck(self.parse_check_constraint(cname, start_span)?)
+            AlterTableAction::AddCheck(self.parse_check_constraint(cname, None, start_span)?)
         } else if self.starts_index_definition(constraint)? {
             add_index(self.parse_index_definition(cname, start_span)?)
         } else if constraint {
