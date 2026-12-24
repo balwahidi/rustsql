@@ -7,7 +7,6 @@ pub(crate) mod sysvars;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::Bound;
 use std::ops::Deref;
 use std::path::Path;
 // Stage 7:
@@ -61,26 +60,28 @@ pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
-    EvalValue, KeyRange, QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, TextRows,
-    TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
+    EvalValue, KeyRange, QueryScope, QueryStore, RowSettings, SnapshotReadCtx, StatementOutcome,
+    TextRows, TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
     check_constraint_references_column, classify_param_shapes, client_rows, coerce_dml,
     coerce_for_column, compute_generated_columns, eval_check_constraints,
     eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
-    eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
-    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
-    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
-    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    eval_scoped_expr, eval_single_table_expr, eval_single_table_expr_with_alias,
+    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
+    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
+    execute_explain_with_options, execute_query_body, execute_select,
+    execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, plan_dml_row_ranges, project_locked_rows,
     retain_matching_rows, rewrite_check_constraint_column, rewrite_check_constraint_table,
-    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
-    try_extract_dml_point_pk, validate_check_constraint_expr, validate_deterministic_expr,
-    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
-    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
-    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
-    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
-    validate_stored_check_constraint_expr, validate_upsert_expr,
+    rows_are_in_stored_form, single_table_scope, sort_keyed_join_rows_for_select, sql_like_match,
+    try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
+    validate_deterministic_expr, validate_multi_table_expr_with_store,
+    validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
+    validate_single_table_expr, validate_single_table_expr_with_alias,
+    validate_single_table_where_collecting_outer_spans, validate_single_table_where_with_store,
+    validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr,
+    validate_upsert_expr,
 };
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -100,13 +101,13 @@ use crate::storage::lock_mgr::{
 };
 use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
-    WriteBufferSavepoint, is_synthetic_heap_key,
+    WriteBufferSavepoint, is_synthetic_heap_key, synthetic_heap_seq,
 };
 use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
     KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, WireTextRowBatch,
     build_secondary_index_key_for_def, encode_index_prefix_for_def, encode_raw_pk,
-    encode_raw_pk_val, select_layout_mode,
+    encode_raw_pk_val, select_layout_mode, update_keeps_index_entry,
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, lob_max_bytes, lob_type_name,
@@ -2752,14 +2753,12 @@ impl Session {
         if has_buffered_writes && let Some(opt) = self.read_only_block_option() {
             return Err(SqlError::option_prevents_statement(opt));
         }
+        // The buffered rows hold session values, whatever statement ends the transaction.
+        let _env = RowSettings::of(self.config.stmt_env(false)).enter();
+        self.convert_buffered_rows()?;
         let Some(tx) = self.active_tx.take() else {
             return Ok(());
         };
-        // The buffered rows hold session values, whatever statement ends the transaction.
-        let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
-            tz_offset_us: self.config.tz_offset_us(),
-            ..crate::stmt_env::get()
-        });
         match tx.state {
             ActiveTxState::ReadOnly => Ok(()),
             ActiveTxState::InMemory { tables, has_writes } => {
@@ -2787,6 +2786,29 @@ impl Session {
                 commit_concurrent_tx(*ctx, sc)
             }
         }
+    }
+
+    /// The rows that the transaction has not committed yet are values of the session. They follow
+    /// when its time zone or another setting that they depend on has changed since.
+    fn convert_buffered_rows(&mut self) -> Result<(), SqlError> {
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return Ok(());
+        };
+        let Some(ActiveTxState::Concurrent(tx)) = self.active_tx.as_mut().map(|tx| &mut tx.state)
+        else {
+            return Ok(());
+        };
+        if !tx.write_buf.has_other_settings() {
+            return Ok(());
+        }
+        let cat = sc.lock();
+        // Tables in memory only know the default time zone.
+        let Some(store) = cat.persistent_store() else {
+            return Ok(());
+        };
+        tx.write_buf
+            .follow_settings(|table_id| store.schema_of_table_id(table_id))
+            .map_err(SqlError::from)
     }
 
     fn ensure_tx_overlay(&mut self) -> Result<(), SqlError> {
@@ -15874,7 +15896,7 @@ impl Session {
                     let mut new_row = old_row.clone();
                     apply_set_assignments(
                         &meta.schema,
-                        None,
+                        &single_table_scope(&meta.schema, None, ctx),
                         &target_cols,
                         &stmt.assignments,
                         &mut new_row,
@@ -15900,7 +15922,15 @@ impl Session {
                         let dummy_rid =
                             (meta.layout_mode == TableLayoutMode::RowId).then_some(1u64);
                         for idx in &meta.schema.indexes {
-                            if idx.is_fulltext() {
+                            if idx.is_fulltext()
+                                || update_keeps_index_entry(
+                                    meta.layout_mode,
+                                    &meta.schema,
+                                    idx,
+                                    &old_row,
+                                    &new_row,
+                                )
+                            {
                                 continue;
                             }
                             build_secondary_index_key_for_def(
@@ -33360,7 +33390,7 @@ struct PreparedUpdate {
 #[allow(clippy::too_many_arguments)] // the statement parts plus the evaluation context
 fn apply_set_assignments(
     schema: &TableSchema,
-    alias: Option<&str>,
+    scope: &QueryScope,
     target_cols: &[usize],
     assignments: &[crate::ast::Assignment<'_>],
     row: &mut [Value],
@@ -33386,15 +33416,7 @@ fn apply_set_assignments(
                 Some(subquery) if expr_has_subquery(&assign.value) => {
                     sql_value_to_eval_value(subquery(i, &assign.value, row)?)
                 }
-                _ => eval_single_table_expr_with_alias(
-                    &assign.value,
-                    Some(schema),
-                    alias,
-                    Some(&*row),
-                    ctx,
-                    params,
-                    "field list",
-                )?,
+                _ => eval_scoped_expr(&assign.value, scope, row, ctx, params, "field list")?,
             };
             coerce_dml(
                 value,
@@ -33450,12 +33472,13 @@ fn prepare_updates(
 
     let mut prepared = Vec::with_capacity(matched.len());
     let mut pk_changed_any = false;
+    let scope = single_table_scope(schema, alias, ctx);
 
     for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
         apply_set_assignments(
             schema,
-            alias,
+            &scope,
             &target_cols,
             &stmt.assignments,
             &mut new_row,
@@ -34424,11 +34447,11 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
                 check_staged_epoch(store, expected_epoch)?;
             }
             let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
-            let before_images = store
-                .apply_logical_write_buffer_in_tx(&mut overlay, &tx.write_buf)
-                .map_err(SqlError::from)?;
             // Not needed from here on, and a large commit needs the memory.
-            tx.write_buf = TxWriteBuffer::default();
+            let write_buf = std::mem::take(&mut tx.write_buf);
+            let before_images = store
+                .apply_logical_write_buffer_in_tx(&mut overlay, write_buf)
+                .map_err(SqlError::from)?;
             sc.mvcc().make_undo_room(&before_images);
             let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
             if let Some(ref t) = ticket {
@@ -34648,6 +34671,42 @@ fn pk_exists_in_concurrent_tx(
             .get(storage_key)
             .is_some_and(|t| t.contains_pk(raw_pk)))
     }
+}
+
+/// [`pk_exists_in_concurrent_tx`] for the keys of many rows. A row without a key has no conflict.
+fn pks_exist_in_concurrent_tx(
+    cat: &mut Catalog,
+    tx: &ConcurrentTx,
+    table_id: u32,
+    storage_key: &str,
+    raw_pks: &[Option<&[u8]>],
+) -> Result<Vec<bool>, SqlError> {
+    let mut exist = vec![false; raw_pks.len()];
+    let mut stored: Vec<(usize, &[u8])> = Vec::with_capacity(raw_pks.len());
+    for (i, raw_pk) in raw_pks.iter().enumerate() {
+        let Some(raw_pk) = *raw_pk else { continue };
+        match tx.write_buf.get_mutation(table_id, raw_pk) {
+            Some(own) => exist[i] = matches!(own, RowMutation::Upsert { .. }),
+            None => stored.push((i, raw_pk)),
+        }
+    }
+    if let Some(store) = cat.persistent_store_mut() {
+        let found = store
+            .latest_contains_keys(storage_key, stored.iter().map(|&(_, raw_pk)| raw_pk))
+            .map_err(SqlError::from)?;
+        for ((i, _), found) in stored.into_iter().zip(found) {
+            exist[i] = found;
+        }
+    } else if let Some(table) = cat
+        .in_memory_tables()
+        .expect("in-memory catalog")
+        .get(storage_key)
+    {
+        for (i, raw_pk) in stored {
+            exist[i] = table.contains_pk(raw_pk);
+        }
+    }
+    Ok(exist)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -35830,17 +35889,15 @@ fn exec_insert_concurrent(
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
                 let empty_excl: HashSet<&[u8]> = HashSet::new();
+                let raw_pks: Vec<Option<&[u8]>> = staged
+                    .iter()
+                    .map(|entry| entry.raw_pk.as_deref().filter(|_| schema.has_pk()))
+                    .collect();
+                let pk_exists =
+                    pks_exist_in_concurrent_tx(&mut cat, tx, table_id, &storage_key, &raw_pks)?;
                 for (row_idx, entry) in staged.iter().enumerate() {
-                    if schema.has_pk()
+                    if pk_exists[row_idx]
                         && let Some(pk_bytes) = entry.raw_pk.as_ref()
-                        && pk_exists_in_concurrent_tx(
-                            &mut cat,
-                            tx,
-                            table_id,
-                            &storage_key,
-                            pk_bytes,
-                            &empty_excl,
-                        )?
                     {
                         let written_by_self = matches!(
                             tx.write_buf.get_mutation(table_id, pk_bytes),
@@ -36721,22 +36778,41 @@ struct DmlRowSource<'a> {
 /// Canonical key of a locked row and its latest version, if it still exists.
 type LatestRow = (Vec<u8>, Option<Vec<Value>>);
 
+/// A row found in the order of the primary key or of an index.
+struct OrderedRow {
+    /// The key in the index that is read. `None` when that is the canonical key.
+    index_key: Option<Vec<u8>>,
+    row: KeyedRow,
+}
+
+impl OrderedRow {
+    fn place(&self) -> &[u8] {
+        self.index_key.as_ref().unwrap_or(&self.row.0)
+    }
+}
+
 /// First and largest number of rows read per step of a table scan.
 const DML_SCAN_CHUNK: (usize, usize) = (256, 16 * 1024);
+
+/// First number of rows read per step through an index, unless more are wanted.
+const DML_INDEX_CHUNK: usize = 16;
 
 impl DmlRowSource<'_> {
     /// Finds the rows that match in the committed state overlaid with the transaction's own
     /// changes and with `latest` (rows it holds locks on), ordered by canonical key.
     ///
     /// Runs on a read view, so other sessions go on meanwhile. Rows can change until the caller
-    /// has locked them. Stops after `stop_after` rows outside `latest`.
+    /// has locked them. Stops after `stop_after` rows outside `latest`, which are the first ones in
+    /// the order of the index that is read, as in MySQL.
+    ///
+    /// Also returns the commit sequence that the rows were read at.
     fn find(
         &self,
         tx: &ConcurrentTx,
         sc: &SharedCatalog,
         latest: &BTreeMap<Vec<u8>, Option<Vec<Value>>>,
         stop_after: Option<usize>,
-    ) -> Result<Vec<KeyedRow>, SqlError> {
+    ) -> Result<(Vec<KeyedRow>, u64), SqlError> {
         let ranges = self.where_clause.and_then(|w| {
             plan_dml_row_ranges(
                 w,
@@ -36812,48 +36888,82 @@ impl DmlRowSource<'_> {
             overlay.contains_key(ck) || muts.is_some_and(|m| m.contains_key(ck))
         };
 
+        let seen_at = view.visible_seq();
         let mut cache = DmlSubqueryCache::new();
-        if ranges.is_none() && (stop_after.is_some() || self.scans_well_in_chunks(&view)) {
-            // Primary key order: read just as far as needed, and never the whole table at once.
+        if stop_after.is_some() || (ranges.is_none() && self.scans_well_in_chunks(&view)) {
+            // Read just as far as needed, and never the whole table at once.
             let limit = stop_after.unwrap_or(usize::MAX);
-            let mut out: Vec<KeyedRow> = Vec::new();
-            let mut after: Option<Vec<u8>> = None;
-            let mut chunk = match stop_after {
-                Some(limit) => DML_SCAN_CHUNK.0.max(limit).min(DML_SCAN_CHUNK.1),
-                None => DML_SCAN_CHUNK.1,
+            let (idx_pos, mut ranges) = match ranges {
+                Some(found) => (found.idx_pos, found.ranges),
+                None => (None, vec![KeyRange::ALL]),
             };
-            let mut found = 0;
-            loop {
-                self.ctx.check_cancelled()?;
-                let mut rows = self.scan_table_chunk(&mut view, after.as_deref(), chunk)?;
-                let exhausted = rows.len() < chunk;
-                let last = rows.last().map(|(ck, _)| ck.clone());
-                if !overlay.is_empty() {
-                    rows.retain(|(ck, _)| !replaced(ck, &overlay));
-                    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-                    let to = match &last {
-                        Some(last) if !exhausted => Bound::Included(last.clone()),
-                        _ => Bound::Unbounded,
-                    };
-                    rows.extend(
-                        overlay
-                            .range((from, to))
-                            .filter_map(|(ck, row)| row.as_ref().map(|r| (ck.clone(), r.clone()))),
-                    );
-                    rows.sort_by(|a, b| a.0.cmp(&b.0));
+            ranges.sort_by(|a, b| a.start.cmp(&b.start));
+            let mut chunk = match (stop_after, idx_pos) {
+                (None, _) => DML_SCAN_CHUNK.1,
+                (Some(limit), Some(_)) => limit.clamp(DML_INDEX_CHUNK, DML_SCAN_CHUNK.1),
+                (Some(limit), None) => limit.clamp(DML_SCAN_CHUNK.0, DML_SCAN_CHUNK.1),
+            };
+            let mut overlaid: Vec<OrderedRow> = Vec::with_capacity(overlay.len());
+            for (ck, row) in &overlay {
+                if let Some(row) = row {
+                    overlaid.push(OrderedRow {
+                        index_key: self.index_key(idx_pos, ck, row)?,
+                        row: (ck.clone(), row.clone()),
+                    });
                 }
-                let matched = self.filter(tx, sc, &mut view, &mut cache, rows)?;
-                found += matched
-                    .iter()
-                    .filter(|(ck, _)| !latest.contains_key(ck))
-                    .count();
-                out.extend(matched);
-                if exhausted || found >= limit {
-                    return Ok(out);
-                }
-                after = last;
-                chunk = (chunk * 2).min(DML_SCAN_CHUNK.1);
             }
+            self.sort_in_order(&mut overlaid);
+            let mut overlaid = overlaid.into_iter().peekable();
+
+            let mut out: Vec<KeyedRow> = Vec::new();
+            let mut taken: HashSet<Vec<u8>> = HashSet::new();
+            let is_split = ranges.len() > 1;
+            let mut found = 0;
+            for mut range in ranges {
+                loop {
+                    self.ctx.check_cancelled()?;
+                    let (mut rows, exhausted) =
+                        self.scan_in_order(&mut view, idx_pos, &range, chunk)?;
+                    let last = rows.last().map(|r| r.place().to_vec());
+                    // The transaction's own rows up to the last one read, or to the end of the range.
+                    let read = match (&last, exhausted) {
+                        (Some(last), false) => KeyRange {
+                            end: Some(last.clone()),
+                            end_inc: true,
+                            ..range.clone()
+                        },
+                        _ => range.clone(),
+                    };
+                    rows.retain(|r| !replaced(&r.row.0, &overlay));
+                    while let Some(own) = overlaid.next_if(|own| !read.ends_before(own.place())) {
+                        if read.contains(own.place()) {
+                            rows.push(own);
+                        }
+                    }
+                    self.sort_in_order(&mut rows);
+                    let rows = rows
+                        .into_iter()
+                        .map(|r| r.row)
+                        .filter(|(ck, _)| !is_split || taken.insert(ck.clone()))
+                        .collect();
+                    let matched = self.filter(tx, sc, &mut view, &mut cache, rows)?;
+                    found += matched
+                        .iter()
+                        .filter(|(ck, _)| !latest.contains_key(ck))
+                        .count();
+                    out.extend(matched);
+                    if found >= limit {
+                        return Ok((out, seen_at));
+                    }
+                    if exhausted {
+                        break;
+                    }
+                    range.start = last;
+                    range.start_inc = false;
+                    chunk = (chunk * 2).min(DML_SCAN_CHUNK.1);
+                }
+            }
+            return Ok((out, seen_at));
         }
 
         let mut rows: Vec<KeyedRow> = Vec::new();
@@ -36874,7 +36984,9 @@ impl DmlRowSource<'_> {
                 )?;
             }
         }
-        rows.retain(|(ck, _)| !replaced(ck, &overlay));
+        if !overlay.is_empty() || muts.is_some() {
+            rows.retain(|(ck, _)| !replaced(ck, &overlay));
+        }
         rows.extend(
             overlay
                 .into_iter()
@@ -36883,7 +36995,55 @@ impl DmlRowSource<'_> {
         let mut out = self.filter(tx, sc, &mut view, &mut cache, rows)?;
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
-        Ok(out)
+        Ok((out, seen_at))
+    }
+
+    /// The place of a row in index `idx_pos`, or `None` for the order of canonical keys.
+    fn index_key(
+        &self,
+        idx_pos: Option<usize>,
+        ck: &[u8],
+        row: &[Value],
+    ) -> Result<Option<Vec<u8>>, SqlError> {
+        let Some(idx_pos) = idx_pos else {
+            return Ok(None);
+        };
+        // The row id is only known of rows without a primary key. New rows come last.
+        let row_id = (self.layout_mode == TableLayoutMode::RowId).then(|| {
+            if let Some(seq) = synthetic_heap_seq(ck) {
+                1 << 63 | seq
+            } else if self.schema.has_pk() {
+                1 << 63
+            } else {
+                decode_u64_key(ck).unwrap_or_default()
+            }
+        });
+        let idx = &self.schema.indexes[idx_pos];
+        build_secondary_index_key_for_def(self.layout_mode, self.schema, idx, row, row_id)
+            .map(|(key, _, _)| Some(key))
+            .map_err(SqlError::from)
+    }
+
+    /// Whether rows that are equal in an index are there in the order that they were added in, not
+    /// in that of the primary key as in MySQL.
+    fn has_unordered_index_ties(&self) -> bool {
+        self.schema.has_pk() && self.layout_mode == TableLayoutMode::RowId
+    }
+
+    fn sort_in_order(&self, rows: &mut [OrderedRow]) {
+        let row_id_len = if self.has_unordered_index_ties() {
+            8
+        } else {
+            0
+        };
+        rows.sort_by(|a, b| {
+            let columns = |r: &OrderedRow| match &r.index_key {
+                Some(key) => key.len().saturating_sub(row_id_len),
+                None => r.row.0.len(),
+            };
+            let (a_key, b_key) = (&a.place()[..columns(a)], &b.place()[..columns(b)]);
+            a_key.cmp(b_key).then_with(|| a.row.0.cmp(&b.row.0))
+        });
     }
 
     /// Whether the table's own order is the canonical key order on disk.
@@ -36932,36 +37092,63 @@ impl DmlRowSource<'_> {
         }
     }
 
-    /// Next `limit` rows of the table after key `after`, in canonical key order.
-    fn scan_table_chunk(
+    /// The first `limit` rows of `range` or more, in its order, and whether these are all.
+    fn scan_in_order(
         &self,
         cat: &mut Catalog,
-        after: Option<&[u8]>,
+        idx_pos: Option<usize>,
+        range: &KeyRange,
         limit: usize,
-    ) -> Result<Vec<KeyedRow>, SqlError> {
+    ) -> Result<(Vec<OrderedRow>, bool), SqlError> {
+        let (start, end) = (range.start.as_deref(), range.end.as_deref());
         if let Some(store) = cat.persistent_store_mut() {
-            return store
-                .scan_committed_pk_range_keyed(
-                    self.storage_key,
-                    after,
-                    false,
-                    None,
-                    false,
-                    Some(limit),
-                )
-                .map_err(SqlError::from);
+            let limit = (idx_pos.is_none() || !self.has_unordered_index_ties()).then_some(limit);
+            let rows: Vec<OrderedRow> = match idx_pos {
+                Some(idx) => store
+                    .scan_committed_secondary_entries(
+                        self.storage_key,
+                        idx,
+                        start,
+                        range.start_inc,
+                        end,
+                        range.end_inc,
+                        limit,
+                    )
+                    .map_err(SqlError::from)?
+                    .into_iter()
+                    .map(|(index_key, row)| OrderedRow {
+                        index_key: Some(index_key),
+                        row,
+                    })
+                    .collect(),
+                None => store
+                    .scan_committed_pk_range_keyed(
+                        self.storage_key,
+                        start,
+                        range.start_inc,
+                        end,
+                        range.end_inc,
+                        limit,
+                    )
+                    .map_err(SqlError::from)?
+                    .into_iter()
+                    .map(|row| OrderedRow {
+                        index_key: None,
+                        row,
+                    })
+                    .collect(),
+            };
+            let is_all = limit.is_none_or(|limit| rows.len() < limit);
+            return Ok((rows, is_all));
         }
-        let mut rows = scan_latest_canonical_rows(
-            cat,
-            self.storage_key,
-            self.schema,
-            self.layout_mode,
-            self.table_id,
-            &TxWriteBuffer::default(),
-        )?;
-        rows.retain(|(ck, _)| after.is_none_or(|a| ck.as_slice() > a));
-        rows.truncate(limit);
-        Ok(rows)
+        let mut rows = Vec::new();
+        for (ck, row) in self.scan_range(cat, idx_pos, range)? {
+            rows.push(OrderedRow {
+                index_key: self.index_key(idx_pos, &ck, &row)?,
+                row: (ck, row),
+            });
+        }
+        Ok((rows, true))
     }
 
     /// Keeps the rows that match the `WHERE` clause.
@@ -37034,20 +37221,47 @@ impl DmlRowSource<'_> {
         sc: &SharedCatalog,
         keys: impl Iterator<Item = Vec<u8>>,
     ) -> Result<Vec<LatestRow>, SqlError> {
+        let mut rows: Vec<LatestRow> = keys.map(|ck| (ck, None)).collect();
+        let mut stored: Vec<usize> = Vec::new();
+        for (i, (ck, row)) in rows.iter_mut().enumerate() {
+            match tx.write_buf.get_mutation(self.table_id, ck) {
+                Some(RowMutation::Upsert { row: own, .. }) => *row = Some(own.clone()),
+                Some(RowMutation::Delete) => {}
+                None if is_synthetic_heap_key(ck) => {}
+                None => stored.push(i),
+            }
+        }
         let mut cat = sc.lock();
         tx.observe_staged_epoch(&cat);
-        keys.map(|ck| {
-            let row = get_latest_row_overlaid(
-                &mut cat,
-                tx,
-                self.table_id,
-                self.storage_key,
-                self.schema,
-                &ck,
-            )?;
-            Ok((ck, row))
-        })
-        .collect()
+        if let Some(store) = cat.persistent_store_mut() {
+            let keys = stored.iter().map(|&i| rows[i].0.as_slice());
+            let found = store
+                .get_latest_rows(self.storage_key, keys)
+                .map_err(SqlError::from)?;
+            for (i, row) in stored.into_iter().zip(found) {
+                rows[i].1 = row;
+            }
+        } else {
+            for i in stored {
+                rows[i].1 = get_latest_row_by_canonical_key(
+                    &mut cat,
+                    self.storage_key,
+                    self.schema,
+                    &rows[i].0,
+                )?;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether the rows, which the transaction has locked by now, are still as a view at `seen_at`
+    /// showed them.
+    fn is_unchanged_since(&self, tx: &mut ConcurrentTx, sc: &SharedCatalog, seen_at: u64) -> bool {
+        // Commits are staged and published under this lock.
+        let cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        !sc.mvcc()
+            .table_may_have_changed_since(self.table_id, seen_at)
     }
 
     fn lock_row(
@@ -37098,7 +37312,7 @@ impl DmlRowSource<'_> {
                     .into_iter()
                     .collect()
             };
-            let mut selected = self.find(tx, sc, &latest, stop_after)?;
+            let (mut selected, seen_at) = self.find(tx, sc, &latest, stop_after)?;
             if order_by.is_empty() {
                 // Prefer rows that are locked already, so that no more than needed get locked.
                 selected.sort_by_key(|(ck, _)| !locked.contains(ck));
@@ -37131,6 +37345,9 @@ impl DmlRowSource<'_> {
             for ck in to_lock {
                 self.lock_row(tx, sc, &ck, lock_mode, lock_timeout)?;
                 locked.insert(ck);
+            }
+            if !self.has_subquery && self.is_unchanged_since(tx, sc, seen_at) {
+                return Ok(selected);
             }
         }
     }
@@ -37279,18 +37496,22 @@ fn select_and_lock_dml_rows_concurrent(
         return source.select_and_lock_limited(tx, sc, order_by, limit, lock_mode, lock_timeout);
     }
 
-    let candidates = source.find(tx, sc, &BTreeMap::new(), None)?;
+    let (candidates, seen_at) = source.find(tx, sc, &BTreeMap::new(), None)?;
     for (ck, _) in &candidates {
         source.lock_row(tx, sc, ck, lock_mode, lock_timeout)?;
     }
-    let latest = source.load_latest(tx, sc, candidates.iter().map(|(ck, _)| ck.clone()))?;
-    let mut rows: Vec<KeyedRow> = Vec::with_capacity(latest.len());
+    let mut rows: Vec<KeyedRow> = Vec::new();
     let mut changed: Vec<KeyedRow> = Vec::new();
-    for ((_, seen), (ck, now)) in candidates.into_iter().zip(latest) {
-        match now {
-            Some(now) if now == seen => rows.push((ck, now)),
-            Some(now) => changed.push((ck, now)),
-            None => {}
+    if source.is_unchanged_since(tx, sc, seen_at) {
+        rows = candidates;
+    } else {
+        let latest = source.load_latest(tx, sc, candidates.iter().map(|(ck, _)| ck.clone()))?;
+        for ((_, seen), (ck, now)) in candidates.into_iter().zip(latest) {
+            match now {
+                Some(now) if now == seen => rows.push((ck, now)),
+                Some(now) => changed.push((ck, now)),
+                None => {}
+            }
         }
     }
     if !changed.is_empty() {
@@ -37474,6 +37695,7 @@ fn exec_update_concurrent(
     )?;
 
     // 4. Evaluate SET assignments & coerce values (zero locks held).
+    let scope = single_table_scope(&schema, alias, ctx);
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
 
     // `SET` subqueries read the latest committed rows, all before any row is written.
@@ -37502,7 +37724,7 @@ fn exec_update_concurrent(
                         let mut new_row = old_row.clone();
                         apply_set_assignments(
                             &schema,
-                            alias,
+                            &scope,
                             &target_cols,
                             &stmt.assignments,
                             &mut new_row,
@@ -37535,7 +37757,7 @@ fn exec_update_concurrent(
                     let mut new_row = old_row.clone();
                     apply_set_assignments(
                         &schema,
-                        alias,
+                        &scope,
                         &target_cols,
                         &stmt.assignments,
                         &mut new_row,
@@ -37570,7 +37792,9 @@ fn exec_update_concurrent(
             // Validate secondary key sizes up front and detect UNIQUE column changes.
             let changed = new_row != old_row;
             for idx in &schema.indexes {
-                if idx.is_fulltext() {
+                if idx.is_fulltext()
+                    || update_keeps_index_entry(layout_mode, &schema, idx, &old_row, &new_row)
+                {
                     continue;
                 }
                 let (_, new_prefix, new_null) = build_secondary_index_key_for_def(
@@ -37717,6 +37941,12 @@ fn exec_update_concurrent(
             }
             if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
                 record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
+            } else if !pk_changed_any && rows_are_in_stored_form(&schema) {
+                // The rows are as they were when they got locked.
+                for u in prepared.into_iter().filter(|u| u.changed) {
+                    tx.write_buf
+                        .record_update(table_id, u.new_ck, u.old_row, u.new_row)?;
+                }
             } else {
                 record_concurrent_updates_to_write_buf(tx, table_id, prepared)?;
             }
@@ -46560,7 +46790,7 @@ impl Session {
                         ctx,
                     )?;
                     if let Some(self_casc) = fk_plan.cascaded_updates.remove(storage_key) {
-                        let ops = self_casc
+                        let ops: Vec<_> = self_casc
                             .into_iter()
                             .map(|u| RowUpdateOp {
                                 old_primary_key: u.old_primary_key,
@@ -46573,7 +46803,7 @@ impl Session {
                             .apply_row_updates_in_tx(overlay, storage_key, ops)
                             .map_err(SqlError::from)?;
                     } else {
-                        let ops = prepared
+                        let ops: Vec<_> = prepared
                             .into_iter()
                             .map(|u| RowUpdateOp {
                                 old_primary_key: u.old_primary_key,
@@ -46587,7 +46817,7 @@ impl Session {
                             .map_err(SqlError::from)?;
                     }
                     for (child_key, preps) in fk_plan.cascaded_updates {
-                        let ops = preps
+                        let ops: Vec<_> = preps
                             .into_iter()
                             .map(|u| RowUpdateOp {
                                 old_primary_key: u.old_primary_key,
@@ -48153,7 +48383,7 @@ impl Session {
                     };
                     apply_set_assignments(
                         &schema,
-                        alias,
+                        &single_table_scope(&schema, alias, row_ctx),
                         &target_cols,
                         &eff_stmt.assignments,
                         &mut new_row,

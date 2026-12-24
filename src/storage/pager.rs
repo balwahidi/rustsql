@@ -396,6 +396,11 @@ pub trait PageAccess {
     fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError>;
     fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError>;
     fn write_page(&mut self, page_id: u32, data: Box<[u8; PAGE_SIZE]>) -> Result<(), StorageError>;
+    /// The page to change in place, as if it had been written back. `None` where pages are only
+    /// replaced as a whole, with [`PageAccess::write_page`].
+    fn page_mut(&mut self, _page_id: u32) -> Result<Option<&mut [u8; PAGE_SIZE]>, StorageError> {
+        Ok(None)
+    }
     fn alloc_page(&mut self) -> Result<u32, StorageError>;
     fn free_page(&mut self, page_id: u32) -> Result<(), StorageError>;
 }
@@ -1297,7 +1302,7 @@ impl Pager {
     /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(
         &mut self,
-        dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        dirty_pages: Vec<(u32, impl Into<PageRef>)>,
         superblock: Option<Superblock>,
     ) -> Result<(), StorageError> {
         let old_total_pages = self.superblock.total_pages;
@@ -1328,7 +1333,7 @@ impl Pager {
             {
                 self.retain_replaced_page(page_id, newest_view);
             }
-            let data = PageRef::from(data);
+            let data = data.into();
             let since_epoch = self.epoch + 1;
             if let Some(idx) = self.slot_index(page_id) {
                 let entry = &mut self.frames[idx];

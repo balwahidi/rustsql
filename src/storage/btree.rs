@@ -465,6 +465,42 @@ fn search_leaf(
     Ok(Err(lo))
 }
 
+/// [`search_leaf`] on a leaf that may not be the one `target_key` belongs to: `None` when the key can
+/// be on another leaf, or when the page is no leaf.
+fn search_leaf_if_owner(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    target_key: &[u8],
+) -> Result<Option<Result<usize, usize>>, StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    if header.page_type != PageType::BTreeLeaf {
+        return Ok(None);
+    }
+    let (count, _) = unpack_aux0(header.aux0);
+    let slot = search_leaf(page, page_id, target_key)?;
+    let is_owner = match slot {
+        Ok(_) => true,
+        Err(0) if header.aux1 != INVALID_PAGE_ID => false,
+        Err(idx) => idx < usize::from(count) || header.aux2 == INVALID_PAGE_ID,
+    };
+    Ok(is_owner.then_some(slot))
+}
+
+/// Changes page `page_id` with `f`, in place where the pager allows it.
+fn edit_page<P: PageAccess + ?Sized, T>(
+    pager: &mut P,
+    page_id: u32,
+    f: impl FnOnce(&mut [u8; PAGE_SIZE]) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    if let Some(page) = pager.page_mut(page_id)? {
+        return f(page);
+    }
+    let mut page = pager.read_page_box(page_id)?;
+    let out = f(&mut page)?;
+    pager.write_page(page_id, page)?;
+    Ok(out)
+}
+
 /// Result of binary-searching a single loaded leaf page for a key.
 enum LeafCellMatch<'a> {
     NotFound,
@@ -1165,6 +1201,10 @@ impl BTree {
                                 read_slot(page, hint_pid, count, free_end, count - 1)?;
                             let last_cell = parse_leaf_cell(&page[l_off..l_off + l_len], hint_pid)?;
                             match key.cmp(last_cell.key) {
+                                Ordering::Greater if header.aux2 == INVALID_PAGE_ID => {
+                                    // Behind the last key of the last leaf.
+                                    return Ok(None);
+                                }
                                 Ordering::Greater => {
                                     next_leaf_candidate = header.aux2;
                                 }
@@ -1383,6 +1423,25 @@ impl BTree {
         Ok(search_leaf(page, leaf_id, key)?.is_ok())
     }
 
+    /// [`Self::contains_key`] that first looks at the leaf in `leaf_hint`, and leaves there the one
+    /// that `key` belongs to.
+    pub fn contains_key_with_leaf_hint<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        key: &[u8],
+        leaf_hint: &mut Option<u32>,
+    ) -> Result<bool, StorageError> {
+        if let Some(leaf_id) = *leaf_hint
+            && let Some(slot) = search_leaf_if_owner(pager.read_page(leaf_id)?, leaf_id, key)?
+        {
+            return Ok(slot.is_ok());
+        }
+        let leaf_id = Self::find_leaf(pager, root_page_id, key)?;
+        *leaf_hint = Some(leaf_id);
+        let page = pager.read_page(leaf_id)?;
+        Ok(search_leaf(page, leaf_id, key)?.is_ok())
+    }
+
     /// O(log N) existence check returning `true` iff at least one key exists in
     /// `[start_key..end_key]` without allocating key/value buffers or touching overflow pages.
     #[allow(clippy::too_many_arguments)]
@@ -1498,6 +1557,25 @@ impl BTree {
         Ok(false)
     }
 
+    /// Finds the leaf and slot where `key` is (`Ok`) or belongs (`Err`). `leaf_hint` is the leaf of the
+    /// previous key of a run: neighbouring keys mostly share it, which saves the way from the root.
+    fn find_slot<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        key: &[u8],
+        leaf_hint: &mut Option<u32>,
+    ) -> Result<(u32, Result<usize, usize>), StorageError> {
+        if let Some(leaf_id) = *leaf_hint
+            && let Some(slot) = search_leaf_if_owner(pager.read_page(leaf_id)?, leaf_id, key)?
+        {
+            return Ok((leaf_id, slot));
+        }
+        let leaf_id = Self::find_leaf(pager, root_page_id, key)?;
+        *leaf_hint = Some(leaf_id);
+        let slot = search_leaf(pager.read_page(leaf_id)?, leaf_id, key)?;
+        Ok((leaf_id, slot))
+    }
+
     /// Inserts or upserts `(key, value)` into the B+ tree.
     ///
     /// Returns `(new_root_page_id, existed)`. When `overwrite` is `false` and `key` already
@@ -1509,6 +1587,19 @@ impl BTree {
         value: &[u8],
         overwrite: bool,
     ) -> Result<(u32, bool), StorageError> {
+        Self::insert_with_leaf_hint(pager, root_page_id, key, value, overwrite, &mut None)
+    }
+
+    /// [`Self::insert`] for a run of keys, fastest in ascending order. `leaf_hint` starts as `None` and
+    /// is only good for one tree, and while nothing but this run changes it.
+    pub fn insert_with_leaf_hint<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        key: &[u8],
+        value: &[u8],
+        overwrite: bool,
+        leaf_hint: &mut Option<u32>,
+    ) -> Result<(u32, bool), StorageError> {
         if key.len() > MAX_KEY_BYTES {
             return Err(StorageError::KeyTooLarge {
                 len: key.len(),
@@ -1516,68 +1607,71 @@ impl BTree {
             });
         }
 
-        let (leaf_id, path) = Self::find_leaf_path(pager, root_page_id, key)?;
-        let mut leaf = pager.read_page_box(leaf_id)?;
-        let leaf_header = PageHeader::decode(leaf.as_ref(), leaf_id)?;
-        let (cc, fe) = unpack_aux0(leaf_header.aux0);
-        let (count, free_end) = validate_slotted_layout(leaf_id, cc, fe)?;
-        let prev_leaf = leaf_header.aux1;
-        let next_leaf = leaf_header.aux2;
-
-        match search_leaf(leaf.as_ref(), leaf_id, key)? {
+        let (leaf_id, slot) = Self::find_slot(pager, root_page_id, key, leaf_hint)?;
+        match slot {
             Ok(existing_idx) => {
                 if !overwrite {
                     return Ok((root_page_id, true));
                 }
                 let old_overflow = {
-                    let (off, len) =
-                        read_slot(leaf.as_ref(), leaf_id, count, free_end, existing_idx)?;
-                    let old_cell = parse_leaf_cell(&leaf[off..off + len], leaf_id)?;
-                    old_cell.overflow.map(|(_, head)| head)
+                    let leaf = pager.read_page(leaf_id)?;
+                    let (count, free_end, _) = leaf_layout(leaf, leaf_id)?;
+                    leaf_cell_at(leaf, leaf_id, count, free_end, existing_idx)?.overflow
                 };
 
                 let new_cell = build_leaf_cell(pager, key, value)?;
-                let new_root =
-                    if try_replace_slot_cell(leaf.as_mut(), leaf_id, existing_idx, &new_cell)? {
-                        pager.write_page(leaf_id, leaf)?;
-                        root_page_id
-                    } else {
-                        let mut cells = extract_all_cells(leaf.as_ref(), leaf_id)?;
-                        cells[existing_idx] = new_cell;
-                        Self::split_leaf_and_propagate(
-                            pager,
-                            root_page_id,
-                            leaf_id,
-                            prev_leaf,
-                            next_leaf,
-                            cells,
-                            false,
-                            path,
-                        )?
-                    };
+                let fits = edit_page(pager, leaf_id, |leaf| {
+                    try_replace_slot_cell(leaf, leaf_id, existing_idx, &new_cell)
+                })?;
+                let new_root = if fits {
+                    root_page_id
+                } else {
+                    *leaf_hint = None;
+                    let leaf = pager.read_page(leaf_id)?;
+                    let header = PageHeader::decode(leaf, leaf_id)?;
+                    let mut cells = extract_all_cells(leaf, leaf_id)?;
+                    cells[existing_idx] = new_cell;
+                    let (_, path) = Self::find_leaf_path(pager, root_page_id, key)?;
+                    Self::split_leaf_and_propagate(
+                        pager,
+                        root_page_id,
+                        leaf_id,
+                        header.aux1,
+                        header.aux2,
+                        cells,
+                        false,
+                        path,
+                    )?
+                };
 
-                if let Some(old_head) = old_overflow {
+                if let Some((_, old_head)) = old_overflow {
                     free_overflow_chain(pager, old_head)?;
                 }
                 Ok((new_root, true))
             }
             Err(insert_idx) => {
                 let new_cell = build_leaf_cell(pager, key, value)?;
-                if try_insert_cell_at(leaf.as_mut(), leaf_id, insert_idx, &new_cell)? {
-                    pager.write_page(leaf_id, leaf)?;
+                let fits = edit_page(pager, leaf_id, |leaf| {
+                    try_insert_cell_at(leaf, leaf_id, insert_idx, &new_cell)
+                })?;
+                if fits {
                     return Ok((root_page_id, false));
                 }
 
                 // Leaf full -> split! Detect sequential rightmost append for 90% fill optimization.
-                let rightmost_append = next_leaf == INVALID_PAGE_ID && insert_idx == count;
-                let mut cells = extract_all_cells(leaf.as_ref(), leaf_id)?;
+                *leaf_hint = None;
+                let leaf = pager.read_page(leaf_id)?;
+                let header = PageHeader::decode(leaf, leaf_id)?;
+                let mut cells = extract_all_cells(leaf, leaf_id)?;
+                let rightmost_append = header.aux2 == INVALID_PAGE_ID && insert_idx == cells.len();
                 cells.insert(insert_idx, new_cell);
+                let (_, path) = Self::find_leaf_path(pager, root_page_id, key)?;
                 let new_root = Self::split_leaf_and_propagate(
                     pager,
                     root_page_id,
                     leaf_id,
-                    prev_leaf,
-                    next_leaf,
+                    header.aux1,
+                    header.aux2,
                     cells,
                     rightmost_append,
                     path,
@@ -1697,33 +1791,36 @@ impl BTree {
         root_page_id: u32,
         key: &[u8],
     ) -> Result<(u32, bool), StorageError> {
-        let (leaf_id, mut path) = Self::find_leaf_path(pager, root_page_id, key)?;
-        let mut leaf = pager.read_page_box(leaf_id)?;
-        let leaf_hdr = PageHeader::decode(leaf.as_ref(), leaf_id)?;
-        let (cc, fe) = unpack_aux0(leaf_hdr.aux0);
-        let (count, free_end) = validate_slotted_layout(leaf_id, cc, fe)?;
+        Self::delete_with_leaf_hint(pager, root_page_id, key, &mut None)
+    }
 
-        let Ok(slot_idx) = search_leaf(leaf.as_ref(), leaf_id, key)? else {
+    /// [`Self::delete`] for a run of keys; `leaf_hint` is as in [`Self::insert_with_leaf_hint`].
+    pub fn delete_with_leaf_hint<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        key: &[u8],
+        leaf_hint: &mut Option<u32>,
+    ) -> Result<(u32, bool), StorageError> {
+        let (leaf_id, slot) = Self::find_slot(pager, root_page_id, key, leaf_hint)?;
+        let Ok(slot_idx) = slot else {
             return Ok((root_page_id, false));
         };
+        let leaf = pager.read_page(leaf_id)?;
+        let (count, free_end, leaf_hdr) = leaf_layout(leaf, leaf_id)?;
+        let overflow = leaf_cell_at(leaf, leaf_id, count, free_end, slot_idx)?.overflow;
 
-        let overflow_head = {
-            let (off, len) = read_slot(leaf.as_ref(), leaf_id, count, free_end, slot_idx)?;
-            parse_leaf_cell(&leaf[off..off + len], leaf_id)?
-                .overflow
-                .map(|(_, head)| head)
-        };
-
-        remove_slot_at(leaf.as_mut(), leaf_id, slot_idx)?;
-        if let Some(head) = overflow_head {
+        edit_page(pager, leaf_id, |leaf| {
+            remove_slot_at(leaf, leaf_id, slot_idx)
+        })?;
+        if let Some((_, head)) = overflow {
             free_overflow_chain(pager, head)?;
         }
 
-        let remaining = count - 1;
-        if remaining > 0 || path.is_empty() {
-            pager.write_page(leaf_id, leaf)?;
+        if count > 1 || leaf_id == root_page_id {
             return Ok((root_page_id, true));
         }
+        *leaf_hint = None;
+        let (_, mut path) = Self::find_leaf_path(pager, root_page_id, key)?;
 
         // Non-root leaf became empty: unlink from sibling chain and reclaim the page!
         let prev_leaf = leaf_hdr.aux1;

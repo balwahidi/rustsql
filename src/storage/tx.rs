@@ -13,9 +13,9 @@ use crate::stats::TableStats;
 use crate::storage::CatalogEntry;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
-    stamp_page_checksum, stamp_page_lsn_and_checksum,
+    stamp_page_lsn_and_checksum,
 };
-use crate::storage::pager::{PageAccess, Pager};
+use crate::storage::pager::{PageAccess, PageRef, Pager};
 use crate::storage::replwal;
 use crate::storage::wal::{
     WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
@@ -181,7 +181,7 @@ struct StatementSavepoint {
     prev_catalog_dirty: bool,
     prev_has_writes: bool,
     /// Previous value in `TxOverlay::dirty_pages` for each `page_id` first touched by this stmt.
-    prev_pages: HashMap<u32, Option<Box<[u8; PAGE_SIZE]>>>,
+    prev_pages: HashMap<u32, Option<PageRef>>,
 }
 
 /// Reusable snapshot of a `TxOverlay`'s uncommitted state captured by a SQL `SAVEPOINT`.
@@ -190,7 +190,7 @@ struct StatementSavepoint {
 /// savepoints and repeated `ROLLBACK TO SAVEPOINT` work cleanly.
 #[derive(Debug, Clone)]
 pub struct OverlaySavepoint {
-    dirty_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    dirty_pages: HashMap<u32, PageRef>,
     staged_superblock: Superblock,
     superblock_dirty: bool,
     staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
@@ -209,9 +209,11 @@ pub struct OverlaySavepoint {
 /// Private per-transaction dirty page buffer and staged catalog metadata.
 ///
 /// Uncommitted pages live EXCLUSIVELY here and NEVER enter `Pager::cache` or touch `rustsql.db`.
+/// Their checksums are stale: [`WalCoordinator::enqueue_commit`] stamps each page once, with the LSN
+/// of the commit.
 #[derive(Debug)]
 pub struct TxOverlay {
-    pub dirty_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    pub dirty_pages: HashMap<u32, PageRef>,
     pub staged_superblock: Superblock,
     pub superblock_dirty: bool,
     pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
@@ -384,14 +386,14 @@ impl TxOverlay {
 /// all writes/allocs/frees EXCLUSIVELY into `TxOverlay::dirty_pages`.
 pub struct OverlayPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_pages: &'a HashMap<u32, PageRef>,
     overlay: &'a mut TxOverlay,
 }
 
 impl<'a> OverlayPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        staged_pages: &'a HashMap<u32, PageRef>,
         overlay: &'a mut TxOverlay,
     ) -> Self {
         Self {
@@ -399,6 +401,18 @@ impl<'a> OverlayPager<'a> {
             staged_pages,
             overlay,
         }
+    }
+
+    /// Fails when `page_id` would be one changed page more than the transaction may have.
+    fn check_dirty_limit(&self, page_id: u32) -> Result<(), StorageError> {
+        let pages = &self.overlay.dirty_pages;
+        if pages.len() >= self.overlay.max_dirty_pages && !pages.contains_key(&page_id) {
+            return Err(StorageError::TransactionTooLarge {
+                dirty_pages: pages.len() + 1,
+                max_pages: self.overlay.max_dirty_pages,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -433,11 +447,7 @@ impl PageAccess for OverlayPager<'_> {
         Ok(boxed)
     }
 
-    fn write_page(
-        &mut self,
-        page_id: u32,
-        mut data: Box<[u8; PAGE_SIZE]>,
-    ) -> Result<(), StorageError> {
+    fn write_page(&mut self, page_id: u32, data: Box<[u8; PAGE_SIZE]>) -> Result<(), StorageError> {
         if page_id == INVALID_PAGE_ID || page_id >= self.overlay.staged_superblock.total_pages {
             return Err(StorageError::CorruptPage {
                 page_id,
@@ -457,20 +467,32 @@ impl PageAccess for OverlayPager<'_> {
                 ),
             });
         }
-        if !self.overlay.dirty_pages.contains_key(&page_id)
-            && self.overlay.dirty_pages.len() >= self.overlay.max_dirty_pages
-        {
-            return Err(StorageError::TransactionTooLarge {
-                dirty_pages: self.overlay.dirty_pages.len() + 1,
-                max_pages: self.overlay.max_dirty_pages,
-            });
-        }
-
-        stamp_page_checksum(&mut data);
+        self.check_dirty_limit(page_id)?;
         self.overlay.record_savepoint_before_page_write(page_id);
-        self.overlay.dirty_pages.insert(page_id, data);
+        self.overlay.dirty_pages.insert(page_id, data.into());
         self.overlay.has_writes = true;
         Ok(())
+    }
+
+    fn page_mut(&mut self, page_id: u32) -> Result<Option<&mut [u8; PAGE_SIZE]>, StorageError> {
+        if !self.overlay.dirty_pages.contains_key(&page_id) {
+            self.check_dirty_limit(page_id)?;
+            let page = match self.staged_pages.get(&page_id) {
+                Some(page) => Arc::clone(page),
+                None => self.pager.read_page_at(page_id, self.pager.epoch())?,
+            };
+            self.overlay.record_savepoint_before_page_write(page_id);
+            self.overlay.dirty_pages.insert(page_id, page);
+        } else {
+            self.overlay.record_savepoint_before_page_write(page_id);
+        }
+        self.overlay.has_writes = true;
+        // Copies the page if others hold it: the page cache at first, or a savepoint.
+        Ok(self
+            .overlay
+            .dirty_pages
+            .get_mut(&page_id)
+            .map(Arc::make_mut))
     }
 
     fn alloc_page(&mut self) -> Result<u32, StorageError> {
@@ -517,14 +539,7 @@ impl PageAccess for OverlayPager<'_> {
         }
 
         let new_id = self.overlay.staged_superblock.total_pages;
-        if !self.overlay.dirty_pages.contains_key(&new_id)
-            && self.overlay.dirty_pages.len() >= self.overlay.max_dirty_pages
-        {
-            return Err(StorageError::TransactionTooLarge {
-                dirty_pages: self.overlay.dirty_pages.len() + 1,
-                max_pages: self.overlay.max_dirty_pages,
-            });
-        }
+        self.check_dirty_limit(new_id)?;
         let next_total = new_id
             .checked_add(1)
             .ok_or_else(|| StorageError::CorruptPage {
@@ -575,14 +590,14 @@ impl PageAccess for OverlayPager<'_> {
 /// pages on top of `Pager` (used by `SELECT` inside an open transaction).
 pub struct ReadOverlayPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_pages: &'a HashMap<u32, PageRef>,
     overlay: &'a TxOverlay,
 }
 
 impl<'a> ReadOverlayPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        staged_pages: &'a HashMap<u32, PageRef>,
         overlay: &'a TxOverlay,
     ) -> Self {
         Self {
@@ -655,14 +670,14 @@ impl PageAccess for ReadOverlayPager<'_> {
 /// exact latest staged row state without lost updates).
 pub struct ReadStagedPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_pages: &'a HashMap<u32, PageRef>,
     superblock: Superblock,
 }
 
 impl<'a> ReadStagedPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        staged_pages: &'a HashMap<u32, PageRef>,
         superblock: Superblock,
     ) -> Self {
         Self {
@@ -1309,7 +1324,7 @@ pub struct EnqueuedCommit {
     pub ticket: StagedCommitTicket,
     pub tx_id: u64,
     pub commit_lsn: u64,
-    pub stamped_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+    pub stamped_pages: Vec<(u32, PageRef)>,
     pub logged_page0: Option<Box<[u8; PAGE_SIZE]>>,
 }
 
@@ -2246,7 +2261,7 @@ impl WalCoordinator {
     /// Called under `StoreState` lock (L2 -> L3). Does NO disk I/O!
     pub fn enqueue_commit<'a, F>(
         self: &Arc<Self>,
-        mut dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        mut dirty_pages: Vec<(u32, PageRef)>,
         superblock_to_log: Option<Superblock>,
         prev_page0: Option<&'a [u8; PAGE_SIZE]>,
         prev_image_for: F,
@@ -2301,7 +2316,7 @@ impl WalCoordinator {
 
         // Stamp commit_lsn + CRC32 FIRST on every dirty page, then diff against prior WAL image!
         for (pid, page) in &mut dirty_pages {
-            stamp_page_lsn_and_checksum(page.as_mut(), commit_lsn);
+            stamp_page_lsn_and_checksum(Arc::make_mut(page), commit_lsn);
             if let Some(prev_img) = prev_image_for(*pid) {
                 let delta = encode_page_delta(prev_img, page.as_ref());
                 if delta.len() < PAGE_SIZE / 2 {
@@ -3063,6 +3078,9 @@ impl WalCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::btree::BTree;
+    use crate::storage::format::encode_u64_key;
+    use crate::storage::pager::MemPageStore;
     use crate::storage::wal::MemWalStore;
 
     struct SlowSyncWalStore {
@@ -3095,6 +3113,133 @@ mod tests {
         }
     }
 
+    fn test_overlay(pager: &Pager) -> TxOverlay {
+        TxOverlay::new(
+            *pager.superblock(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            None,
+            false,
+            Vec::new(),
+            0,
+            100_000,
+        )
+    }
+
+    /// Runs of sorted inserts, upserts and deletes, which share the leaf of the key before and change
+    /// the pages of the overlay in place. A savepoint gets back all of its pages, and the committed
+    /// pages never change.
+    #[test]
+    fn runs_of_keys_match_a_sorted_map_and_roll_back() {
+        type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 4096).unwrap();
+        let committed_root = BTree::create(&mut pager).unwrap();
+        let mut root = committed_root;
+        let mut committed = Model::new();
+        for i in 0..3000u64 {
+            let (key, value) = (encode_u64_key(i * 7).to_vec(), vec![1; 40]);
+            (root, _) = BTree::insert(&mut pager, root, &key, &value, false).unwrap();
+            committed.insert(key, value);
+        }
+        let committed_root = root;
+        let staged = HashMap::new();
+        let mut overlay = test_overlay(&pager);
+        let mut model = committed.clone();
+        let mut sql_savepoint: Option<(OverlaySavepoint, u32, Model)> = None;
+
+        for round in 0..400 {
+            let before = (root, model.clone());
+            overlay.begin_statement();
+            let mut keys: Vec<u64> = match random(3) {
+                // One stretch of the table, everything in it.
+                0 => {
+                    let start = random(24_000);
+                    (start..start + random(3000)).collect()
+                }
+                1 => (0..random(300)).map(|_| random(24_000)).collect(),
+                // Appended.
+                _ => {
+                    let start = 24_000 + round * 1000;
+                    (start..start + random(300)).collect()
+                }
+            };
+            if random(4) > 0 {
+                keys.sort_unstable();
+            }
+            let kind = random(5);
+            let mut hint = None;
+            let mut op = OverlayPager::new(&mut pager, &staged, &mut overlay);
+            for key in keys {
+                let key = encode_u64_key(key).to_vec();
+                let kind = if kind == 4 { random(3) } else { kind };
+                if kind == 0 {
+                    let (new_root, existed) =
+                        BTree::delete_with_leaf_hint(&mut op, root, &key, &mut hint).unwrap();
+                    root = new_root;
+                    assert_eq!(existed, model.remove(&key).is_some());
+                    continue;
+                }
+                let len = match random(200) {
+                    0 => 5000,
+                    n => n as usize,
+                };
+                let value = vec![round as u8; len];
+                let (new_root, existed) =
+                    BTree::insert_with_leaf_hint(&mut op, root, &key, &value, kind == 1, &mut hint)
+                        .unwrap();
+                root = new_root;
+                assert_eq!(existed, model.contains_key(&key));
+                if !existed || kind == 1 {
+                    model.insert(key, value);
+                }
+            }
+            match random(4) {
+                0 => {
+                    overlay.rollback_statement();
+                    (root, model) = before;
+                }
+                _ => overlay.commit_statement(),
+            }
+            match random(20) {
+                0 => sql_savepoint = Some((overlay.capture_savepoint(), root, model.clone())),
+                1 => {
+                    if let Some((savepoint, old_root, old_model)) = &sql_savepoint {
+                        overlay.restore_savepoint(savepoint);
+                        (root, model) = (*old_root, old_model.clone());
+                    }
+                }
+                _ => {}
+            }
+            if round % 10 == 0 {
+                let mut op = OverlayPager::new(&mut pager, &staged, &mut overlay);
+                BTree::verify_integrity(&mut op, root).unwrap();
+                let rows = BTree::scan_all(&mut op, root).unwrap();
+                assert!(rows.into_iter().eq(model.clone()), "round {round}");
+                let mut hint = None;
+                for key in (0..24_000).step_by(5).map(|k| encode_u64_key(k).to_vec()) {
+                    let found = BTree::get_with_leaf_hint(&mut op, root, &key, &mut hint, |v| {
+                        Ok(v.to_vec())
+                    });
+                    assert_eq!(found.unwrap().as_ref(), model.get(&key));
+                }
+                let rows = BTree::scan_all(&mut pager, committed_root).unwrap();
+                assert!(rows.into_iter().eq(committed.clone()), "round {round}");
+            }
+        }
+    }
+
     #[test]
     fn wal_metrics_unclamped_sync_us_idle_checkpoint_age_and_lock_free_halted() {
         let mut mem = MemWalStore::new();
@@ -3124,7 +3269,7 @@ mod tests {
         let mut page = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, page)], None, None, |_| None)
+            .enqueue_commit(vec![(1, page.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
 
@@ -3186,7 +3331,7 @@ mod tests {
         let mut page = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, page)], None, None, |_| None)
+            .enqueue_commit(vec![(1, page.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
 
@@ -3275,7 +3420,7 @@ mod tests {
         let mut p = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(p.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, p)], None, None, |_| None)
+            .enqueue_commit(vec![(1, p.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
 
@@ -3305,7 +3450,7 @@ mod tests {
         let mut p2 = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(p2.as_mut());
         let enq2 = wal
-            .enqueue_commit(vec![(1, p2)], None, None, |_| None)
+            .enqueue_commit(vec![(1, p2.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq2.ticket, |_| Ok(false)).unwrap();
 
@@ -3354,7 +3499,7 @@ mod tests {
         let mut p = Box::new([0u8; PAGE_SIZE]);
         PageHeader::new(PageType::BTreeLeaf, 1).encode(p.as_mut());
         let enq = wal
-            .enqueue_commit(vec![(1, p)], None, None, |_| None)
+            .enqueue_commit(vec![(1, p.into())], None, None, |_| None)
             .unwrap();
         wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
         let wal_bytes = {

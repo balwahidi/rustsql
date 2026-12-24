@@ -111,8 +111,8 @@ use crate::types::{
 use self::result_type::{CommonType, Digits, as_result_type, is_not_text};
 mod join_pipeline;
 pub(crate) use self::stored_exprs::{
-    compute_generated_columns, eval_index_expr_value, index_row,
-    materialize_virtual_columns_storage, row_to_storage, session_row,
+    RowSettings, compute_generated_columns, eval_index_expr_value, index_row,
+    materialize_virtual_columns_storage, row_to_storage, rows_are_in_stored_form, session_row,
 };
 use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};
 
@@ -5429,6 +5429,11 @@ pub fn validate_single_table_expr(
     validate_expr(expr, scope.as_ref(), None, ctx, params, context, false)
 }
 
+/// The database that a `db.table.column` of a single-table statement may name.
+fn target_db(ctx: EvalCtx<'_>) -> Option<&str> {
+    ctx.dml_target_db.or(ctx.config.database.as_deref())
+}
+
 pub fn eval_single_table_expr<'a>(
     expr: &'a Expr<'a>,
     schema: Option<&TableSchema>,
@@ -5437,18 +5442,7 @@ pub fn eval_single_table_expr<'a>(
     params: &'a [Value],
     context: &str,
 ) -> Result<EvalValue<'a>, SqlError> {
-    let db_name = ctx
-        .dml_target_db
-        .or(ctx.config.database.as_deref())
-        .map(str::to_owned);
-    let scope = schema.map(|s| {
-        QueryScope::single_table_in_db(db_name, s.clone(), TableLayoutMode::Clustered, false)
-    });
-    let src = match row {
-        Some(r) => EvalSource::Row(r),
-        None => EvalSource::None,
-    };
-    eval_expr_inner(expr, scope.as_ref(), src, None, ctx, params, context)
+    eval_single_table_expr_with_alias(expr, schema, None, row, ctx, params, context)
 }
 
 pub fn validate_upsert_expr(
@@ -5485,12 +5479,7 @@ pub fn eval_upsert_expr<'a>(
     ctx: EvalCtx<'_>,
     params: &'a [Value],
 ) -> Result<EvalValue<'a>, SqlError> {
-    let db_name = ctx
-        .dml_target_db
-        .or(ctx.config.database.as_deref())
-        .map(str::to_owned);
-    let scope =
-        QueryScope::single_table_in_db(db_name, schema.clone(), TableLayoutMode::Clustered, false);
+    let scope = stored_exprs::row_scope(target_db(ctx), schema, None);
     let upsert = UpsertEvalCtx {
         schema,
         inserted_row,
@@ -5516,22 +5505,7 @@ pub fn eval_single_table_where(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<bool, SqlError> {
-    let db_name = ctx
-        .dml_target_db
-        .or(ctx.config.database.as_deref())
-        .map(str::to_owned);
-    let scope =
-        QueryScope::single_table_in_db(db_name, schema.clone(), TableLayoutMode::Clustered, false);
-    Ok(eval_bool_inner(
-        expr,
-        Some(&scope),
-        EvalSource::Row(row),
-        None,
-        ctx,
-        params,
-        "where clause",
-    )?
-    .is_true())
+    eval_single_table_where_with_alias(expr, schema, None, row, ctx, params)
 }
 
 /// Statement-scoped cache for uncorrelated subqueries (`ScalarSubquery`, `Exists`, and
@@ -5739,24 +5713,34 @@ pub fn eval_single_table_expr_with_alias<'a>(
     params: &'a [Value],
     context: &str,
 ) -> Result<EvalValue<'a>, SqlError> {
-    let db_name = ctx
-        .dml_target_db
-        .or(ctx.config.database.as_deref())
-        .map(str::to_owned);
-    let scope = schema.map(|s| {
-        QueryScope::single_table_in_db_with_alias(
-            db_name,
-            s.clone(),
-            alias,
-            TableLayoutMode::Clustered,
-            false,
-        )
-    });
+    let scope = schema.map(|s| stored_exprs::row_scope(target_db(ctx), s, alias));
     let src = match row {
         Some(r) => EvalSource::Row(r),
         None => EvalSource::None,
     };
-    eval_expr_inner(expr, scope.as_ref(), src, None, ctx, params, context)
+    eval_expr_inner(expr, scope.as_deref(), src, None, ctx, params, context)
+}
+
+/// The scope that expressions over the rows of one table are evaluated in.
+pub fn single_table_scope(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    ctx: EvalCtx<'_>,
+) -> std::rc::Rc<QueryScope> {
+    stored_exprs::row_scope(target_db(ctx), schema, alias)
+}
+
+/// [`eval_single_table_expr_with_alias`] for many rows with one [`single_table_scope`].
+pub fn eval_scoped_expr<'a>(
+    expr: &'a Expr<'a>,
+    scope: &QueryScope,
+    row: &'a [Value],
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+    context: &str,
+) -> Result<EvalValue<'a>, SqlError> {
+    let src = EvalSource::Row(row);
+    eval_expr_inner(expr, Some(scope), src, None, ctx, params, context)
 }
 
 pub fn eval_single_table_where_with_alias(
@@ -5767,17 +5751,7 @@ pub fn eval_single_table_where_with_alias(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<bool, SqlError> {
-    let db_name = ctx
-        .dml_target_db
-        .or(ctx.config.database.as_deref())
-        .map(str::to_owned);
-    let scope = QueryScope::single_table_in_db_with_alias(
-        db_name,
-        schema.clone(),
-        alias,
-        TableLayoutMode::Clustered,
-        false,
-    );
+    let scope = stored_exprs::row_scope(target_db(ctx), schema, alias);
     Ok(eval_bool_inner(
         expr,
         Some(&scope),
@@ -17471,6 +17445,28 @@ pub struct KeyRange {
     pub start_inc: bool,
     pub end: Option<Vec<u8>>,
     pub end_inc: bool,
+}
+
+impl KeyRange {
+    pub const ALL: Self = Self {
+        start: None,
+        start_inc: true,
+        end: None,
+        end_inc: true,
+    };
+
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.start
+            .as_deref()
+            .is_none_or(|s| key > s || (self.start_inc && key == s))
+            && !self.ends_before(key)
+    }
+
+    pub fn ends_before(&self, key: &[u8]) -> bool {
+        self.end
+            .as_deref()
+            .is_some_and(|e| key > e || (!self.end_inc && key == e))
+    }
 }
 
 /// Key ranges that contain every row a `WHERE` clause can match.
@@ -38046,15 +38042,18 @@ pub fn eval_check_constraints(
     if schema.check_constraints.is_empty() {
         return Ok(());
     }
-    let canonical_cfg = SessionConfig {
-        no_backslash_escapes: false,
-        ..ctx.config.clone()
+    let canonical_cfg;
+    let config = if ctx.config.no_backslash_escapes {
+        canonical_cfg = SessionConfig {
+            no_backslash_escapes: false,
+            ..ctx.config.clone()
+        };
+        &canonical_cfg
+    } else {
+        ctx.config
     };
-    let canonical_ctx = EvalCtx {
-        config: &canonical_cfg,
-        ..ctx
-    };
-    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+    let canonical_ctx = EvalCtx { config, ..ctx };
+    let scope = stored_exprs::row_scope(None, schema, None);
     for chk in &schema.check_constraints {
         let expr = stored_exprs::parsed(&chk.expr_sql)?;
         let res = eval_bool_inner(
