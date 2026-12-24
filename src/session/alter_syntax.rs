@@ -173,6 +173,12 @@ pub(crate) fn reshape(
             }
             Ok(Reshape::Schema(changed))
         }
+        AlterTableAction::SetColumnVisibility { name, visible } => {
+            let index = column_index(schema, name)?;
+            let mut changed = schema.clone();
+            changed.columns[index].set_invisible(!visible);
+            Ok(Reshape::Schema(changed))
+        }
         AlterTableAction::RenameIndex { old, new } => {
             let found = |name: &Ident<'_>| {
                 schema

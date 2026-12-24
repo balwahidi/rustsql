@@ -45,6 +45,7 @@ pub(crate) fn column_extra(
         float_scale: column.float_scale,
         legacy_collation: column.legacy_collation,
         unsigned: column.unsigned_number,
+        invisible: column.invisible,
     };
     Ok((extra != ColumnExtra::default()).then(|| Box::new(extra)))
 }

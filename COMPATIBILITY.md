@@ -12,7 +12,7 @@ RustSQL (`8.4.9-rustsql`) targets a measured, well-defined subset of **MySQL Com
 `rustsql import --input dump.sql` and `mysql ... < dump.sql` against the running server both load the files that MySQL 8.4 `mysqldump` writes: tables, keys, foreign keys (including cycles), views, data with or without `--hex-blob`, `LOCK TABLES`, `DISABLE KEYS` and the `/*!NNNNN ... */` settings around them.
 
 - **Accepted and without effect:** `UNIQUE_CHECKS`, `SQL_LOG_BIN`, `@@GLOBAL.GTID_PURGED` (there is no binary log and there are no GTIDs), `DEFAULT ENCRYPTION='N'`, index comments, `USING BTREE|HASH`, `ASC`/`DESC` and `INVISIBLE` on keys, the table options `ROW_FORMAT`, `STATS_*`, `PACK_KEYS`, `CHECKSUM`, `DELAY_KEY_WRITE`, `AVG_ROW_LENGTH`, `MIN_ROWS`, `MAX_ROWS`, `KEY_BLOCK_SIZE`, and the character set of the client that created a view (`cp850`, `latin1` and similar). Statement text must still be UTF-8 unless the connection character set is `latin1` or `ascii`.
-- **Rejected by name:** stored routines and events (dump without `--routines`/`--events`), invisible columns, encryption. `rustsql import` checks the whole file first and runs nothing if it finds one of these; the `mysql` client stops at the first one.
+- **Rejected by name:** stored routines and events (dump without `--routines`/`--events`), encryption. `rustsql import` checks the whole file first and runs nothing if it finds one of these; the `mysql` client stops at the first one.
 - **`sql_mode`:** the files set one that is not strict. `rustsql import` accepts it but keeps strict checking on, so a value that does not fit its column (a text that is too long, for example) stops the import instead of being shortened. Through the `mysql` client the file's mode applies as in MySQL: such a value is changed with a warning.
 - **Size:** a statement is limited by the statement size limit of the server or of `rustsql import`. `mysqldump` writes rows many at a time; `--skip-extended-insert` or a smaller `--net-buffer-length` keeps statements short.
 
@@ -160,6 +160,7 @@ Comparisons and conversions between strings, numbers, dates, times, `YEAR`, `ENU
 | `TABLE t`, `VALUES ROW(...), ...` | **Passing** | As statements, subqueries, CTEs and derived tables (with a column list `AS v(x, y)`). `VALUES ... ORDER BY` sorts, which MySQL 8.4 ignores. |
 | `SELECT ... INTO @var, ...` | **Passing** | `1172` for more than one row (after storing the first), `1222` for a column count mismatch, warning `1329` for no rows. `INTO OUTFILE`/`DUMPFILE` write a new file inside `--secure-file-priv` (`SUPER` required; `1086` if it exists). |
 | `SERIAL`, `CREATE TABLE ... LIKE`, `ALTER TABLE ... FIRST\|AFTER`, `ALTER COLUMN SET/DROP DEFAULT`, `ADD PRIMARY KEY`, `RENAME INDEX` | **Passing** | `LIKE` does not copy foreign keys. Moving a column rewrites the table. After `DROP DEFAULT` a nullable column still defaults to `NULL` (MySQL rejects the insert with `1364`). |
+| `INVISIBLE` and `VISIBLE` columns | **Passing** | In `CREATE TABLE`, `ADD`/`MODIFY`/`CHANGE COLUMN` and `ALTER COLUMN c SET {VISIBLE \| INVISIBLE}`. `*`, `NATURAL JOIN`, and `INSERT`, `REPLACE` and `LOAD DATA` without a column list leave the column out; `SHOW CREATE TABLE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS.EXTRA` show it. `4028` when no visible column is left. Unlike MySQL 8.4.10, which stores `NULL` or 0 there, an `INSERT ... VALUES` without a column list gives an invisible column its `DEFAULT (expr)` or `CURRENT_TIMESTAMP`. |
 | `ON UPDATE CURRENT_TIMESTAMP`, `DEFAULT (expr)`, column `COMMENT` | **Passing** | `DEFAULT (expr)` cannot read other columns, `ADD COLUMN` with one needs an empty table, and `LOAD DATA` cannot fill such a column. A data directory that uses any of these writes catalog version 11, which older builds refuse to open (`unsupported catalog payload version 11`); other directories stay at version 10. |
 | `ORDER BY <position>` | **Passing** | `1054` for a position out of range. |
 | Window Functions (`OVER (...)`) | **Passing** | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, and windowed `COUNT(*)`/`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`STD*`/`VAR*`/`BIT_*`/`JSON_ARRAYAGG`/`JSON_OBJECTAGG` with `PARTITION BY`, `ORDER BY`, `ROWS` frames, named windows (`WINDOW w AS (...)`, `OVER w`, `OVER (w ...)`, errors `3579`-`3583`, `3591`), and `RANGE` frames with numeric and `INTERVAL` `PRECEDING`/`FOLLOWING` bounds (including `ASC`/`DESC`, NULL peer-group rules, overflow clamping, `DATE`/`TIME` promotion, and `3586`–`3589` validation). |
@@ -367,6 +368,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `3822` | `HY000` | Duplicate `CHECK` constraint name |
 | `3940` | `HY000` | Named constraint does not exist |
 | `3959` | `HY000` | Cannot drop or rename column referenced by a `CHECK` constraint |
+| `4028` | `HY000` | A table needs at least one visible column |
 
 ---
 

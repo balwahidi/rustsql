@@ -1029,6 +1029,7 @@ pub struct ColumnDefAst<'a> {
     pub default_expr: Option<Box<DefaultExprAst<'a>>>,
     /// The precision of `ON UPDATE CURRENT_TIMESTAMP`.
     pub on_update_now: Option<u8>,
+    pub invisible: bool,
     pub comment: String,
     pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
@@ -1150,6 +1151,10 @@ pub enum AlterTableAction<'a> {
         name: Ident<'a>,
         /// `None` for `DROP DEFAULT`.
         default: Option<Expr<'a>>,
+    },
+    SetColumnVisibility {
+        name: Ident<'a>,
+        visible: bool,
     },
     AddPrimaryKey {
         columns: Vec<Ident<'a>>,
@@ -2406,6 +2411,7 @@ impl ColumnDefAst<'_> {
             float_scale: self.float_scale,
             legacy_collation: self.legacy_collation,
             unsigned_number: self.unsigned_number,
+            invisible: self.invisible,
             generated: self.generated.map(GeneratedColAst::into_owned),
         }
     }
@@ -2478,6 +2484,10 @@ impl AlterTableAction<'_> {
             Self::MoveColumn { name, after } => AlterTableAction::MoveColumn {
                 name: name.into_owned(),
                 after: after.map(Ident::into_owned),
+            },
+            Self::SetColumnVisibility { name, visible } => AlterTableAction::SetColumnVisibility {
+                name: name.into_owned(),
+                visible,
             },
             Self::AlterColumnDefault { name, default } => AlterTableAction::AlterColumnDefault {
                 name: name.into_owned(),

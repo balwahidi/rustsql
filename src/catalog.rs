@@ -110,6 +110,8 @@ pub struct ColumnExtra {
     pub legacy_collation: Option<&'static str>,
     /// `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE`: negative values are out of range.
     pub unsigned: bool,
+    /// `INVISIBLE`: neither `*` nor an `INSERT` without a column list includes the column.
+    pub invisible: bool,
 }
 
 impl ColumnDef {
@@ -120,6 +122,19 @@ impl ColumnDef {
         self.extra.get_or_insert_default().legacy_collation = legacy;
         if self.extra.as_deref() == Some(&ColumnExtra::default()) {
             self.extra = None;
+        }
+    }
+
+    pub fn is_invisible(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.invisible)
+    }
+
+    pub fn set_invisible(&mut self, invisible: bool) {
+        if self.is_invisible() != invisible {
+            self.extra.get_or_insert_default().invisible = invisible;
+            if self.extra.as_deref() == Some(&ColumnExtra::default()) {
+                self.extra = None;
+            }
         }
     }
 
@@ -1247,6 +1262,14 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    /// The columns that `*` and an `INSERT` without a column list stand for.
+    pub fn visible_columns(&self) -> impl Iterator<Item = (usize, &ColumnDef)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !column.is_invisible())
+    }
+
     pub fn comment(&self) -> &str {
         self.extra.as_ref().map_or("", |e| e.comment.as_str())
     }
@@ -1535,6 +1558,11 @@ impl TableSchema {
                 (true, 0) => " ON UPDATE CURRENT_TIMESTAMP".to_owned(),
                 (true, fsp) => format!(" ON UPDATE CURRENT_TIMESTAMP({fsp})"),
             };
+            let invisible_sql = if col.is_invisible() {
+                " /*!80023 INVISIBLE */"
+            } else {
+                ""
+            };
             let comment_sql = if col.comment().is_empty() {
                 String::new()
             } else {
@@ -1542,7 +1570,7 @@ impl TableSchema {
                 format!(" COMMENT {comment}")
             };
             lines.push(format!(
-                "  {} {type_sql}{collate_sql}{gen_sql}{null_sql}{default_sql}{on_update_sql}{auto_inc_sql}{comment_sql}",
+                "  {} {type_sql}{collate_sql}{gen_sql}{null_sql}{default_sql}{on_update_sql}{auto_inc_sql}{invisible_sql}{comment_sql}",
                 quote_ident(&col.name)
             ));
         }

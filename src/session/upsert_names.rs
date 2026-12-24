@@ -89,15 +89,49 @@ impl Session {
                 Some(alias.span),
             ));
         }
-        if stmt.row_columns.is_empty() {
-            return Ok(None);
-        }
-        let (_, _, schema) = base?;
+        let Ok((_, _, schema)) = base else {
+            return if stmt.row_columns.is_empty() {
+                Ok(None)
+            } else {
+                Err(base.expect_err("no table"))
+            };
+        };
         let targets: Vec<String> = if stmt.columns.is_empty() {
-            schema.columns.iter().map(|c| c.name.clone()).collect()
+            schema
+                .visible_columns()
+                .map(|(_, c)| c.name.clone())
+                .collect()
         } else {
             stmt.columns.iter().map(|c| c.name.to_string()).collect()
         };
+        let unknown = |table: &Ident<'_>, column: &Ident<'_>| {
+            SqlError::unknown_column(
+                &format!("{}.{}", table.name, column.name),
+                "field list",
+                Some(column.span),
+            )
+        };
+        if stmt.row_columns.is_empty() {
+            // The alias has only the columns that the statement inserts.
+            for assignment in &stmt.on_duplicate {
+                each_column(&mut assignment.value.clone(), &mut |expr| {
+                    let ExprKind::Column { table, column, .. } = &expr.kind else {
+                        return Ok(());
+                    };
+                    let is_target = |t: &String| t.eq_ignore_ascii_case(&column.name);
+                    match table {
+                        Some(table)
+                            if table.name.eq_ignore_ascii_case(&alias.name)
+                                && !targets.iter().any(is_target) =>
+                        {
+                            Err(unknown(table, column))
+                        }
+                        _ => Ok(()),
+                    }
+                })?;
+            }
+            return Ok(None);
+        }
         if targets.len() != stmt.row_columns.len() {
             return Err(SqlError::new(
                 ErrorCategory::Syntax,
@@ -137,13 +171,8 @@ impl Session {
                 };
                 match table {
                     Some(table) if table.name.eq_ignore_ascii_case(&alias.name) => {
-                        let target = target_of(&column.name).ok_or_else(|| {
-                            SqlError::unknown_column(
-                                &format!("{}.{}", table.name, column.name),
-                                "field list",
-                                Some(column.span),
-                            )
-                        })?;
+                        let target =
+                            target_of(&column.name).ok_or_else(|| unknown(table, column))?;
                         column.name = Cow::Owned(target);
                     }
                     Some(_) => {}

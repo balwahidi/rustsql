@@ -948,7 +948,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// `[COLUMN] name {SET DEFAULT value | DROP DEFAULT | SET VISIBLE}` after `ALTER`.
+    /// `[COLUMN] name {SET DEFAULT value | DROP DEFAULT | SET {VISIBLE | INVISIBLE}}` after
+    /// `ALTER`.
     pub(super) fn parse_alter_column_default(&mut self) -> Result<AlterTableAction<'a>, SqlError> {
         let _ = self.consume_kw("COLUMN")?;
         let name = self.parse_ident()?;
@@ -957,15 +958,9 @@ impl<'a> Parser<'a> {
             None
         } else {
             self.expect_kw("SET")?;
-            if self.consume_kw("VISIBLE")? {
-                // Every column is visible.
-                return Ok(AlterTableAction::Option(AlterOption::Storage));
-            }
-            if self.is_kw("INVISIBLE") {
-                return Err(SqlError::unsupported(
-                    "Invisible columns not supported",
-                    Some(self.current.span),
-                ));
+            let visible = self.consume_kw("VISIBLE")?;
+            if visible || self.consume_kw("INVISIBLE")? {
+                return Ok(AlterTableAction::SetColumnVisibility { name, visible });
             }
             self.expect_kw("DEFAULT")?;
             Some(self.parse_expr()?)

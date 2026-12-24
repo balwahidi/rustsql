@@ -132,6 +132,7 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         float_scale: None,
         legacy_collation: None,
         unsigned_number: false,
+        invisible: false,
     }
 }
 
@@ -308,6 +309,7 @@ fn derive_column(
         column.not_null = meta.not_null;
         column.primary_key = false;
         column.auto_increment = false;
+        column.set_invisible(false);
         let default = if definition.auto_increment {
             expression_default(&column)
         } else {

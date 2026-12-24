@@ -1,88 +1,10 @@
 //! `CREATE TEMPORARY TABLE`: the tables of one session. Every expected value was read from
 //! MySQL 8.4.
 
-use std::fs;
-use std::path::PathBuf;
+mod ddl_support;
 
-use rustsql::{AccountStore, Catalog, QueryOutput, Session, SessionConfig, SharedCatalog};
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("rustsql_ddl_temp_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run(s: &mut Session, sql: &str) -> QueryOutput {
-    s.execute_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
-}
-
-/// The rows of a query, as text: `1,NULL;2,b`.
-fn rows(s: &mut Session, sql: &str) -> String {
-    match run(s, sql) {
-        QueryOutput::Rows { rows, .. } => rows
-            .iter()
-            .map(|row| {
-                let row: Vec<String> = row.iter().map(ToString::to_string).collect();
-                row.join(",")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        QueryOutput::Exec { .. } => panic!("{sql}: no rows"),
-    }
-}
-
-fn affected(s: &mut Session, sql: &str) -> u64 {
-    match run(s, sql) {
-        QueryOutput::Exec { affected_rows, .. } => affected_rows,
-        QueryOutput::Rows { .. } => panic!("{sql}: rows"),
-    }
-}
-
-fn error(s: &mut Session, sql: &str) -> (u16, String) {
-    match s.execute_one(sql) {
-        Ok(_) => panic!("{sql}: no error"),
-        Err(e) => (e.errno, e.message),
-    }
-}
-
-fn warnings(s: &mut Session) -> String {
-    rows(s, "SHOW WARNINGS")
-}
-
-fn shared(dir: &TempDir) -> SharedCatalog {
-    SharedCatalog::from_catalog(Catalog::open(dir.0.to_str().unwrap()).unwrap())
-}
-
-fn session(catalog: &SharedCatalog) -> Session {
-    Session::with_shared_catalog(SessionConfig::default(), catalog.clone())
-}
-
-/// Runs a test on a server session, on a file that one session owns, and in memory.
-fn on_each_backend(name: &str, test: impl Fn(&mut Session)) {
-    let dir = TempDir::new(name);
-    test(&mut session(&shared(&dir)));
-    let dir = TempDir::new(&format!("{name}_owned"));
-    test(&mut Session::with_owned_catalog(
-        SessionConfig::default(),
-        Catalog::open(dir.0.to_str().unwrap()).unwrap(),
-    ));
-    test(&mut Session::with_owned_catalog(
-        SessionConfig::default(),
-        Catalog::new(),
-    ));
-}
+use ddl_support::*;
+use rustsql::{AccountStore, Session, SessionConfig};
 
 #[test]
 fn a_temporary_table_hides_the_table_of_its_name() {

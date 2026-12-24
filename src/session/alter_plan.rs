@@ -195,13 +195,67 @@ fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
         AlterTableAction::ModifyColumn(_) => 6,
         AlterTableAction::AddColumn(_) => 7,
         AlterTableAction::NumberRows(_) => 8,
-        AlterTableAction::AlterColumnDefault { .. } => 9,
+        AlterTableAction::AlterColumnDefault { .. }
+        | AlterTableAction::SetColumnVisibility { .. } => 9,
         AlterTableAction::RenameIndex { .. } => 10,
         AlterTableAction::AddPrimaryKey { .. } | AlterTableAction::AddIndex { .. } => 11,
         AlterTableAction::AddForeignKey(_) | AlterTableAction::AddCheck(_) => 12,
         AlterTableAction::RenameTable(_) => 14,
         _ => 13,
     }
+}
+
+/// Error 4028 for a table without a visible column.
+pub(crate) fn check_visible_column(schema: &TableSchema) -> Result<(), SqlError> {
+    if schema.visible_columns().next().is_none() {
+        return Err(no_visible_column());
+    }
+    Ok(())
+}
+
+fn no_visible_column() -> SqlError {
+    SqlError::new(
+        ErrorCategory::Constraint,
+        4028,
+        "HY000",
+        "A table must have at least one visible column.",
+        None,
+    )
+}
+
+/// The same for the table that `actions` leave. The actions report columns that do not exist.
+fn check_visible_after(
+    schema: &TableSchema,
+    actions: &[AlterTableAction<'_>],
+) -> Result<(), SqlError> {
+    let mut visible: Vec<Option<bool>> = schema
+        .columns
+        .iter()
+        .map(|column| Some(!column.is_invisible()))
+        .collect();
+    for action in actions {
+        let (name, after) = match action {
+            AlterTableAction::AddColumn(new) if new.invisible => continue,
+            AlterTableAction::AddColumn(_) => return Ok(()),
+            AlterTableAction::DropColumn(name) => (name, None),
+            AlterTableAction::ModifyColumn(new) => (&new.name, Some(!new.invisible)),
+            AlterTableAction::ChangeColumn { old_name, new_col } => {
+                (old_name, Some(!new_col.invisible))
+            }
+            AlterTableAction::SetColumnVisibility { name, visible } => (name, Some(*visible)),
+            _ => continue,
+        };
+        let Some((index, _)) = schema.find_column(name.name.as_ref()) else {
+            return Ok(());
+        };
+        visible[index] = after;
+    }
+    let adds = |action: &AlterTableAction<'_>| matches!(action, AlterTableAction::AddColumn(_));
+    let is_empty = visible.iter().all(Option::is_none) && !actions.iter().any(adds);
+    if is_empty || visible.contains(&Some(true)) {
+        return Ok(());
+    }
+    Err(no_visible_column())
 }
 
 fn wrong_auto_key(span: Span) -> SqlError {
@@ -287,6 +341,7 @@ pub(crate) fn plan_alter<'a>(
 ) -> Result<AlterPlan<'a>, SqlError> {
     let copy = copy_reason(schema, actions, foreign_key_checks);
     check_algorithm_and_lock(actions, copy)?;
+    check_visible_after(schema, actions)?;
     let mut actions = split_added_columns(schema, actions)?;
 
     // Two columns that trade names go through a temporary one.

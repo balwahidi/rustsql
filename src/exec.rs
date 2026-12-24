@@ -3133,13 +3133,16 @@ fn finalize_natural_using_scope(
         let chain_len = scope.star_layout.len() - chain_star_start;
         if join.natural {
             for rel in 0..chain_len {
+                if is_invisible_entry(&scope.star_layout[chain_star_start + rel], &scope.tables) {
+                    continue;
+                }
                 let lname = entry_name(
                     &scope.star_layout[chain_star_start + rel],
                     &scope.coalesced_cols,
                     &scope.tables,
                 );
                 let mut r_hit: Option<usize> = None;
-                for (r_li, r_col) in scope.tables[t_idx].schema.columns.iter().enumerate() {
+                for (r_li, r_col) in scope.tables[t_idx].schema.visible_columns() {
                     if r_col.name.eq_ignore_ascii_case(&lname) {
                         if r_hit.is_some() {
                             return Err(SqlError::ambiguous_column(
@@ -3154,6 +3157,10 @@ fn finalize_natural_using_scope(
                 if let Some(r_li) = r_hit {
                     let dup_left = (0..chain_len).any(|other| {
                         other != rel
+                            && !is_invisible_entry(
+                                &scope.star_layout[chain_star_start + other],
+                                &scope.tables,
+                            )
                             && entry_name(
                                 &scope.star_layout[chain_star_start + other],
                                 &scope.coalesced_cols,
@@ -3328,7 +3335,17 @@ fn finalize_natural_using_scope(
         scope.star_layout.extend(new_chain_star);
         scope.using_conds.push(Some(JoinUsingCond { pairs }));
     }
+    let tables = &scope.tables;
+    scope
+        .star_layout
+        .retain(|entry| !is_invisible_entry(entry, tables));
     Ok(())
+}
+
+/// Whether the entry is an `INVISIBLE` column, which `*` and `NATURAL JOIN` leave out.
+fn is_invisible_entry(entry: &StarColEntry, tables: &[BoundTable]) -> bool {
+    matches!(entry, StarColEntry::Physical { table_idx, local_idx, .. }
+        if tables[*table_idx].schema.columns[*local_idx].is_invisible())
 }
 
 fn eval_join_using_cond(
@@ -24110,7 +24127,7 @@ fn expand_select_projection<'a>(
                             Some(t_ident.span),
                         ));
                     };
-                    for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                    for (local_idx, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
                             col,
                             col.name.clone(),
@@ -24140,7 +24157,7 @@ fn expand_select_projection<'a>(
                         ));
                     }
                     for bt in matching {
-                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                        for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -24200,7 +24217,7 @@ fn expand_select_projection<'a>(
                     }
                 } else {
                     for bt in &sc.tables {
-                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                        for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -25579,7 +25596,7 @@ fn infer_select_columns(
                             Some(t_ident.span),
                         ));
                     };
-                    for col in &bt.schema.columns {
+                    for (_, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
                             col,
                             col.name.clone(),
@@ -25607,7 +25624,7 @@ fn infer_select_columns(
                         ));
                     }
                     for bt in matching {
-                        for col in &bt.schema.columns {
+                        for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -25661,7 +25678,7 @@ fn infer_select_columns(
                     }
                 } else {
                     for bt in &sc.tables {
-                        for col in &bt.schema.columns {
+                        for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -38705,7 +38722,7 @@ fn collect_select_wildcard_rewrites(
                         } else {
                             for bt in &scope.tables {
                                 let qtbl = format_table_qual(bt);
-                                for col in &bt.schema.columns {
+                                for (_, col) in bt.schema.visible_columns() {
                                     cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
                                 }
                             }
@@ -38725,7 +38742,7 @@ fn collect_select_wildcard_rewrites(
                         });
                         if let Some(bt) = matched {
                             let qtbl = format_table_qual(bt);
-                            for col in &bt.schema.columns {
+                            for (_, col) in bt.schema.visible_columns() {
                                 cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
                             }
                         }

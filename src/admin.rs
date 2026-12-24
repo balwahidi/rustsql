@@ -1234,6 +1234,9 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
                 h.update((text.len() as u32).to_le_bytes());
                 h.update(text.as_bytes());
             }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
+            }
         }
         match schema.column_default(idx) {
             None => h.update([0u8]),
@@ -1352,6 +1355,9 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             for text in [extra.default_expr.as_deref().unwrap_or(""), &extra.comment] {
                 h.update((text.len() as u32).to_le_bytes());
                 h.update(text.as_bytes());
+            }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
             }
         }
         match schema.column_default(idx) {
@@ -2050,6 +2056,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         let step: Result<MigrationPreview, SqlError> = match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let operation = match action {
@@ -2058,6 +2065,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                     AlterTableAction::AlterColumnDefault { name, .. } => {
                         format!("ALTER COLUMN DEFAULT {}", name.name)
+                    }
+                    AlterTableAction::SetColumnVisibility { name, .. } => {
+                        format!("ALTER COLUMN VISIBILITY {}", name.name)
                     }
                     AlterTableAction::RenameIndex { old, .. } => {
                         format!("RENAME INDEX {}", old.name)

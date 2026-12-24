@@ -1993,12 +1993,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn unsupported_column_attribute(&self) -> Option<SqlError> {
-        self.is_kw("INVISIBLE").then(|| {
-            SqlError::unsupported("Invisible columns not supported", Some(self.current.span))
-        })
-    }
-
     /// `ENCRYPTION [=] 'N'` of `CREATE DATABASE`; data at rest is never encrypted.
     /// `READ ONLY [=] {0 | DEFAULT}`: no database can be made read only.
     fn consume_read_only_option(&mut self) -> Result<bool, SqlError> {
@@ -3352,6 +3346,7 @@ impl<'a> Parser<'a> {
         let mut default_value: Option<Expr<'a>> = None;
         let mut default_expr = None;
         let mut on_update_now = None;
+        let mut invisible = false;
         let mut comment = String::new();
         let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
@@ -3428,8 +3423,9 @@ impl<'a> Parser<'a> {
             } else if self.consume_kw("COMMENT")? {
                 comment = self.parse_word_or_str("column comment")?.0.to_string();
             } else if self.consume_kw("VISIBLE")? {
-            } else if let Some(err) = self.unsupported_column_attribute() {
-                return Err(err);
+                invisible = false;
+            } else if self.consume_kw("INVISIBLE")? {
+                invisible = true;
             } else if self.consume_kw("NOT")? {
                 let null_span = self.expect_kw("NULL")?;
                 if explicit_not_null {
@@ -3690,6 +3686,7 @@ impl<'a> Parser<'a> {
             default_value,
             default_expr,
             on_update_now,
+            invisible,
             comment,
             references,
             checks,

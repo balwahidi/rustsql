@@ -5235,7 +5235,7 @@ impl Session {
                     Err(e) => return Err(e),
                 };
                 let expected_cols = if ins.columns.is_empty() {
-                    schema.columns.len()
+                    schema.visible_columns().count()
                 } else {
                     let mut seen: HashSet<usize> = HashSet::with_capacity(ins.columns.len());
                     for col_ident in &ins.columns {
@@ -14734,7 +14734,7 @@ impl Session {
         let mut target_slots: Vec<LoadDataSlot> = Vec::new();
         let mut seen_target_cols: HashSet<usize> = HashSet::new();
         if stmt.targets.is_empty() {
-            for (idx, col) in schema.columns.iter().enumerate() {
+            for (idx, col) in schema.visible_columns() {
                 if col.is_generated() {
                     continue;
                 }
@@ -17211,18 +17211,15 @@ fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
 }
 
 fn format_column_extra(col: &ColumnDef) -> String {
+    let mut extra = String::new();
     if let Some(generated) = &col.generated {
-        return match generated.storage {
+        extra.push_str(match generated.storage {
             GeneratedStorage::Virtual => "VIRTUAL GENERATED",
             GeneratedStorage::Stored => "STORED GENERATED",
-        }
-        .to_owned();
-    }
-    if col.auto_increment {
-        return "auto_increment".to_owned();
-    }
-    let mut extra = String::new();
-    if col.default_current_timestamp || col.default_expr().is_some() {
+        });
+    } else if col.auto_increment {
+        extra.push_str("auto_increment");
+    } else if col.default_current_timestamp || col.default_expr().is_some() {
         extra.push_str("DEFAULT_GENERATED");
     }
     if col.on_update_now() {
@@ -17233,6 +17230,12 @@ fn format_column_extra(col: &ColumnDef) -> String {
         if col.temporal_fsp > 0 {
             extra.push_str(&format!("({})", col.temporal_fsp));
         }
+    }
+    if col.is_invisible() {
+        if !extra.is_empty() {
+            extra.push(' ');
+        }
+        extra.push_str("INVISIBLE");
     }
     extra
 }
@@ -20652,6 +20655,7 @@ where
             .map(|a| a.name.as_ref())
             .unwrap_or(from_tbl_name);
 
+        let mut from_is_table = false;
         let (
             base_db,
             base_table_name,
@@ -20663,6 +20667,7 @@ where
             mut view_checks,
             inner_insertable,
         ) = if let Some((skey, schema)) = lookup_table(&from_canon_db, from_tbl_name) {
+            from_is_table = true;
             let cmap: Vec<(String, Option<usize>)> = schema
                 .columns
                 .iter()
@@ -20755,6 +20760,11 @@ where
                 SelectProjectionItem::Wildcard { .. } => {
                     for ((n, bidx), (_, ex)) in inner_col_map.iter().zip(inner_col_expr_map.iter())
                     {
+                        if from_is_table
+                            && bidx.is_some_and(|i| base_schema.columns[i].is_invisible())
+                        {
+                            continue;
+                        }
                         if bidx.is_some() {
                             simple_col_count += 1;
                         }
@@ -23854,6 +23864,7 @@ fn validate_create_table_local<'a>(
             column.set_legacy_collation(stmt.legacy_collation);
         }
     }
+    alter_plan::check_visible_column(&schema)?;
     if !stmt.table_pk.is_empty() {
         set_checked_index_extra(&mut schema, "PRIMARY", &stmt.primary_extra)?;
     }
@@ -25620,6 +25631,7 @@ fn exec_alter_table_action_persistent(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let rows = || {
@@ -26706,6 +26718,7 @@ fn exec_alter_table_action_in_memory(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let table = tables.get_mut(&storage_key).expect("table exists");
@@ -29649,7 +29662,7 @@ fn resolve_insert_column_indices(
         {
             return Ok(Vec::new());
         }
-        return Ok((0..schema.columns.len()).collect());
+        return Ok(schema.visible_columns().map(|(idx, _)| idx).collect());
     }
     let mut target_indices = Vec::with_capacity(stmt.columns.len());
     let mut col_present = vec![false; schema.columns.len()];
