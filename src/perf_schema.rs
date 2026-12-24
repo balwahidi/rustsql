@@ -886,16 +886,22 @@ pub fn build_performance_schema_tables(
         let mode = match l.mode {
             LockMode::Shared => "S",
             LockMode::Exclusive => "X",
+            LockMode::IntentExclusive => "IX",
+        };
+        let (lock_type, lock_data) = if l.of_table {
+            ("TABLE", Value::Null)
+        } else {
+            ("RECORD", Value::Text(l.pk_display.clone()))
         };
         lock_rows.push(vec![
             Value::Text("RustSQL".to_owned()),
             Value::BigInt(u64_to_i64_clamped(l.tx_id)),
             schema_v,
             name_v,
-            Value::Text("RECORD".to_owned()),
+            Value::Text(lock_type.to_owned()),
             Value::Text(mode.to_owned()),
             Value::Text(l.status.to_owned()),
-            Value::Text(l.pk_display.clone()),
+            lock_data,
         ]);
     }
     out.insert(

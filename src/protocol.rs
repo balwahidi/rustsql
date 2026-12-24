@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::auth::{AccountStore, CancelRegistry, ClientCertInfo};
+use crate::auth::{AccountStore, CancelRegistry, ClientCertInfo, LoginRequest};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
     COM_STMT_SEND_LONG_DATA, PreparedStmtStore, decode_stmt_execute_full,
@@ -20,6 +20,7 @@ use crate::collation::Collation;
 use crate::error::SqlError;
 use crate::exec::bind_param_types;
 use crate::log;
+use crate::memory::SessionMemory;
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
 };
@@ -27,6 +28,11 @@ use crate::row_stream::{ResultFormat, RowStream};
 use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
+
+mod login;
+mod outgoing;
+
+use outgoing::Outgoing;
 
 /// Block O: records one finished statement into the server registry + session counters.
 /// Shared by `COM_QUERY` and `COM_STMT_EXECUTE` instrumentation.
@@ -138,6 +144,7 @@ pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_PLUGIN_AUTH
     | CLIENT_CONNECT_ATTRS
     | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+    | CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS
     | CLIENT_DEPRECATE_EOF;
 
 /// Client capability flags that change wire transport framing and must be rejected explicitly
@@ -1438,25 +1445,26 @@ fn write_result_end(
 
 #[allow(clippy::too_many_arguments)]
 fn write_text_resultset_into(
-    out_buf: &mut Vec<u8>,
+    out: &mut Outgoing<'_>,
     mut seq: u8,
     columns: &[ColumnMeta],
-    rows: &[Vec<Value>],
+    rows: Vec<Vec<Value>>,
     schema: &str,
     deprecate_eof: bool,
     status_flags: u16,
     binary_results: bool,
     more_results: bool,
-) -> u8 {
+) -> io::Result<u8> {
     let col_est = columns.len().saturating_mul(64).min(64 * 1024);
     let row_est = rows
         .len()
         .saturating_mul(columns.len().saturating_mul(16).max(32))
         .min(256 * 1024);
-    out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
+    out.buf
+        .reserve(col_est.saturating_add(row_est).saturating_add(32));
 
     seq = write_result_head(
-        out_buf,
+        out.buf,
         seq,
         columns,
         schema,
@@ -1466,17 +1474,24 @@ fn write_text_resultset_into(
     );
 
     for row in rows {
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_text_row_into(buf, columns, row);
+        seq = write_packet_in_place(out.buf, seq, |buf| {
+            encode_text_row_into(buf, columns, &row);
         });
+        out.send_if_full()?;
     }
 
-    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
+    Ok(write_result_end(
+        out.buf,
+        seq,
+        deprecate_eof,
+        status_flags,
+        more_results,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn write_text_resultset_from_wire_batch_into(
-    out_buf: &mut Vec<u8>,
+    out: &mut Outgoing<'_>,
     mut seq: u8,
     columns: &[ColumnMeta],
     batch: &WireTextRowBatch,
@@ -1485,16 +1500,18 @@ fn write_text_resultset_from_wire_batch_into(
     status_flags: u16,
     binary_results: bool,
     more_results: bool,
-) -> u8 {
+) -> io::Result<u8> {
     let col_est = columns.len().saturating_mul(64).min(64 * 1024);
     let row_est = batch
         .arena
         .len()
-        .saturating_add(batch.rows.len().saturating_mul(4));
-    out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
+        .saturating_add(batch.rows.len().saturating_mul(4))
+        .min(1024 * 1024);
+    out.buf
+        .reserve(col_est.saturating_add(row_est).saturating_add(32));
 
     seq = write_result_head(
-        out_buf,
+        out.buf,
         seq,
         columns,
         schema,
@@ -1507,18 +1524,23 @@ fn write_text_resultset_from_wire_batch_into(
         let payload = &batch.arena[start..start + len];
         if payload.len() < MAX_MYSQL_PACKET_CHUNK {
             let l = payload.len() as u32;
-            out_buf.push((l & 0xFF) as u8);
-            out_buf.push(((l >> 8) & 0xFF) as u8);
-            out_buf.push(((l >> 16) & 0xFF) as u8);
-            out_buf.push(seq);
-            out_buf.extend_from_slice(payload);
+            out.buf.extend_from_slice(&l.to_le_bytes()[..3]);
+            out.buf.push(seq);
+            out.buf.extend_from_slice(payload);
             seq = seq.wrapping_add(1);
         } else {
-            seq = write_packet(out_buf, seq, payload).expect("Vec write is infallible");
+            seq = write_packet(out.buf, seq, payload)?;
         }
+        out.send_if_full()?;
     }
 
-    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
+    Ok(write_result_end(
+        out.buf,
+        seq,
+        deprecate_eof,
+        status_flags,
+        more_results,
+    ))
 }
 
 /// Fast zero-alloc check for whether a single SQL statement begins with `LOAD` (skipping leading
@@ -1843,6 +1865,8 @@ fn flush_wire_buf(
 
 /// Context passed into `serve_connection` for one accepted TCP client.
 pub struct ConnectionContext {
+    pub memory: SessionMemory,
+    pub max_spill_bytes: u64,
     pub connection_id: u32,
     pub peer_ip: IpAddr,
     pub peer_addr: String,
@@ -1867,6 +1891,15 @@ pub struct ConnectionContext {
     /// Block R3: replica lifecycle controller + optional primary listener for `SHOW REPLICAS`.
     pub replica_controller: Option<Arc<crate::replication::ReplicaController>>,
     pub replication_server: Option<Arc<crate::replication::ReplicationServer>>,
+    /// The open connections of the server, this one included.
+    pub open_connections: Arc<AtomicUsize>,
+}
+
+impl ConnectionContext {
+    /// Whether there are more connections than `max_connections`.
+    fn over_limit(&self) -> bool {
+        self.open_connections.load(Ordering::Acquire) > self.runtime_config.max_connections()
+    }
 }
 
 /// Block O: RAII guard pairing `record_connection_accepted` with exact classification of
@@ -2338,10 +2371,11 @@ fn handle_com_query(
         } else {
             // What is in `out_buf` has to arrive first.
             let socket = conn.for_rows().filter(|_| out_buf.is_empty());
-            let to_client = socket.map(|socket| {
-                RowStream::new(socket, result_format(session, deprecate_eof), next_seq)
-            });
-            let (result, stream) = session.execute_one_wire_to(stmt_sql, to_client);
+            let format = result_format(session, deprecate_eof);
+            let config = session.config();
+            let (max_bytes, max_disk_bytes) = (config.memory.limit(), config.max_spill_bytes);
+            let to_client = RowStream::new(socket, format, next_seq, max_bytes, max_disk_bytes);
+            let (result, stream) = session.execute_one_wire_to(stmt_sql, Some(to_client));
             // Before anything was sent, an error needs nothing but its own packet.
             sent_rows = stream.filter(|s| result.is_ok() || s.bytes_sent() > 0);
             result
@@ -2384,7 +2418,22 @@ fn handle_com_query(
                 keep_open = false;
                 break;
             }
-            (*out_buf, next_seq) = stream.into_rest();
+            // The rest comes after what is in `out_buf`.
+            let Ok(mut sent) = flush_wire_buf(conn, out_buf, observability) else {
+                keep_open = false;
+                break;
+            };
+            let rest = stream.finish(|bytes| {
+                sent += bytes.len() as u64;
+                observability.record_bytes_out(bytes.len() as u64);
+                conn.write_all(bytes)
+            });
+            session.record_bytes_sent(sent);
+            let Ok(rest) = rest else {
+                keep_open = false;
+                break;
+            };
+            (*out_buf, next_seq) = rest;
         }
         match exec_res {
             Ok(_) if has_sent_rows => {
@@ -2424,17 +2473,29 @@ fn handle_com_query(
                     .config()
                     .character_set_results
                     .eq_ignore_ascii_case("binary");
-                next_seq = write_text_resultset_into(
-                    out_buf,
+                let mut out = Outgoing {
+                    to: Some((&mut *conn, observability)),
+                    buf: out_buf,
+                    sent: 0,
+                };
+                let written = write_text_resultset_into(
+                    &mut out,
                     next_seq,
                     &columns,
-                    &rows,
+                    rows,
                     current_db,
                     deprecate_eof,
                     status,
                     binary_results,
                     more_results,
                 );
+                let sent = out.sent;
+                session.record_bytes_sent(sent);
+                let Ok(seq) = written else {
+                    keep_open = false;
+                    break;
+                };
+                next_seq = seq;
             }
             Ok(WireQueryOutput::WireTextRows { columns, batch }) => {
                 let status = session_status_flags(session);
@@ -2443,8 +2504,13 @@ fn handle_com_query(
                     .config()
                     .character_set_results
                     .eq_ignore_ascii_case("binary");
-                next_seq = write_text_resultset_from_wire_batch_into(
-                    out_buf,
+                let mut out = Outgoing {
+                    to: Some((&mut *conn, observability)),
+                    buf: out_buf,
+                    sent: 0,
+                };
+                let written = write_text_resultset_from_wire_batch_into(
+                    &mut out,
                     next_seq,
                     &columns,
                     &batch,
@@ -2454,6 +2520,13 @@ fn handle_com_query(
                     binary_results,
                     more_results,
                 );
+                let sent = out.sent;
+                session.record_bytes_sent(sent);
+                let Ok(seq) = written else {
+                    keep_open = false;
+                    break;
+                };
+                next_seq = seq;
             }
             Err(err) => {
                 write_packet_in_place(out_buf, next_seq, |buf| {
@@ -2462,6 +2535,7 @@ fn handle_com_query(
                 break;
             }
         }
+        session.config().memory.result_is_gone();
 
         if !more_results {
             break;
@@ -2858,114 +2932,44 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     // so TLS 1.3 post-handshake client certificate messages have completed.
     let client_cert_info = conn.peer_client_cert_info();
     let client_cert_verified = client_cert_info.is_some();
-    let Some(authed_user) = ctx.accounts.authenticate_connection(
-        &resp.username,
-        ctx.peer_ip,
-        &nonce,
-        &auth_response,
+    let mut login = login::Login {
+        ctx: &ctx,
+        seq: last_seq,
+        bytes_in: 0,
+        bytes_out: 0,
+    };
+    let request = LoginRequest {
+        username: &resp.username,
+        peer_ip: ctx.peer_ip,
+        nonce: &nonce,
+        response: &auth_response,
         tls_active,
-        client_cert_info.as_ref(),
-    ) else {
-        let err = SqlError::access_denied_for_host(
-            &resp.username,
-            &ctx.peer_ip.to_string(),
-            !auth_response.is_empty(),
-        );
-        ctx.observability.record_auth_failure();
-        log::login_failed(&resp.username, &ctx.peer_addr, "access denied");
-        conn_metrics.mark_connect_err_recorded();
-        ctx.telemetry.record_connection(ConnectionTelemetry {
-            connection_id: ctx.connection_id,
-            username: resp.username.clone(),
-            auth_plugin_sent: resp.auth_plugin_name.clone(),
-            database_requested: resp.database.clone(),
-            offered_capabilities: offered_caps,
-            client_capabilities: resp.client_capabilities,
-            negotiated_capabilities: negotiated,
-            authenticated: false,
-            tls_active,
-            rejection_reason: Some("access denied".to_owned()),
-            startup_queries: Vec::new(),
-        });
-        send_terminal_err(
-            &mut conn,
-            last_seq.wrapping_add(1),
-            err.errno,
-            &err.sqlstate,
-            &err.message,
-            &ctx.observability,
-        );
+        client_cert: client_cert_info.as_ref(),
+    };
+    let Some(authenticated) = login.authenticate(&mut conn, &mut out_buf, &request) else {
         return;
     };
-
-    // Fast-auth success marker (AuthMoreData [0x01, 0x03]).
-    let Ok(next_seq) = write_packet(&mut out_buf, last_seq.wrapping_add(1), &[0x01, 0x03]) else {
-        return;
-    };
-
-    // Validate requested initial database (if non-empty) against real catalog databases & privileges.
-    let initial_database: Option<String> = if let Some(ref db) = resp.database {
-        if crate::catalog::is_performance_schema_name(db) {
-            if !ctx
-                .accounts
-                .has_super_or_admin(&authed_user.username, &authed_user.host)
-            {
-                let _ = flush_wire_buf(&mut conn, &mut out_buf, &ctx.observability);
-                let err = SqlError::db_access_denied(
-                    &authed_user.username,
-                    &authed_user.host,
-                    "performance_schema",
-                    None,
-                );
-                ctx.observability.record_auth_failure();
-                log::login_failed(
-                    &resp.username,
-                    &ctx.peer_addr,
-                    "no access to the requested database",
-                );
-                conn_metrics.mark_connect_err_recorded();
-                ctx.telemetry.record_connection(ConnectionTelemetry {
-                    connection_id: ctx.connection_id,
-                    username: resp.username.clone(),
-                    auth_plugin_sent: resp.auth_plugin_name.clone(),
-                    database_requested: resp.database.clone(),
-                    offered_capabilities: offered_caps,
-                    client_capabilities: resp.client_capabilities,
-                    negotiated_capabilities: negotiated,
-                    authenticated: false,
-                    tls_active,
-                    rejection_reason: Some(err.message.clone()),
-                    startup_queries: Vec::new(),
-                });
-                send_terminal_err(
-                    &mut conn,
-                    next_seq,
-                    err.errno,
-                    &err.sqlstate,
-                    &err.message,
-                    &ctx.observability,
-                );
-                return;
-            }
-            Some("performance_schema".to_owned())
-        } else if crate::catalog::is_reserved_database_name(db) {
-            Some("information_schema".to_owned())
-        } else if !db.eq_ignore_ascii_case(&ctx.database)
-            && !ctx.accounts.has_any_database_privilege(
-                &authed_user.username,
-                &authed_user.host,
-                db,
-            )
-        {
+    let result = authenticated
+        .and_then(|user| login.admit(user, resp.client_capabilities, resp.database.as_deref()));
+    handshake_bytes_in = handshake_bytes_in.saturating_add(login.bytes_in);
+    handshake_bytes_out = handshake_bytes_out.saturating_add(login.bytes_out);
+    let next_seq = login.seq.wrapping_add(1);
+    let login::LoggedIn {
+        user: authed_user,
+        database: initial_database,
+        must_change_password,
+    } = match result {
+        Ok(logged_in) => logged_in,
+        Err(login::Refused { err, reason }) => {
+            // The mark of a successful authentication may still wait to be sent.
             let _ = flush_wire_buf(&mut conn, &mut out_buf, &ctx.observability);
-            let err =
-                SqlError::db_access_denied(&authed_user.username, &authed_user.host, db, None);
-            ctx.observability.record_auth_failure();
-            log::login_failed(
-                &resp.username,
-                &ctx.peer_addr,
-                "no access to the requested database",
-            );
+            if err.errno == 1040 {
+                ctx.telemetry.record_rejected_limit();
+                ctx.observability.record_connection_rejected();
+            } else {
+                ctx.observability.record_auth_failure();
+            }
+            log::login_failed(&resp.username, &ctx.peer_addr, reason);
             conn_metrics.mark_connect_err_recorded();
             ctx.telemetry.record_connection(ConnectionTelemetry {
                 connection_id: ctx.connection_id,
@@ -2977,35 +2981,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 negotiated_capabilities: negotiated,
                 authenticated: false,
                 tls_active,
-                rejection_reason: Some(err.message.clone()),
-                startup_queries: Vec::new(),
-            });
-            send_terminal_err(
-                &mut conn,
-                next_seq,
-                err.errno,
-                &err.sqlstate,
-                &err.message,
-                &ctx.observability,
-            );
-            return;
-        } else if let Some(canonical_db) = ctx.catalog.resolve_database(db) {
-            Some(canonical_db)
-        } else {
-            // Flush fast-auth success before sending terminal ERR on next_seq.
-            let _ = flush_wire_buf(&mut conn, &mut out_buf, &ctx.observability);
-            let err = SqlError::unknown_database(db, None);
-            ctx.telemetry.record_connection(ConnectionTelemetry {
-                connection_id: ctx.connection_id,
-                username: resp.username.clone(),
-                auth_plugin_sent: resp.auth_plugin_name.clone(),
-                database_requested: resp.database.clone(),
-                offered_capabilities: offered_caps,
-                client_capabilities: resp.client_capabilities,
-                negotiated_capabilities: negotiated,
-                authenticated: false,
-                tls_active,
-                rejection_reason: Some(err.message.clone()),
+                rejection_reason: Some(match err.errno {
+                    1045 => reason.to_owned(),
+                    _ => err.message.clone(),
+                }),
                 startup_queries: Vec::new(),
             });
             send_terminal_err(
@@ -3018,8 +2997,6 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             );
             return;
         }
-    } else {
-        None
     };
 
     ctx.telemetry.record_connection(ConnectionTelemetry {
@@ -3058,6 +3035,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         peer_tcp,
     );
     let rt_snap = ctx.runtime_config.snapshot();
+    let login_name = authed_user.clone();
     let session_cfg = SessionConfig {
         found_rows,
         database: initial_database,
@@ -3075,10 +3053,14 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             .unwrap_or(usize::MAX),
         max_packet_bytes: rt_snap.max_allowed_packet,
         max_sql_bytes: rt_snap.max_allowed_packet,
+        memory: ctx.memory.clone(),
+        max_spill_bytes: ctx.max_spill_bytes,
         ..SessionConfig::default()
     };
+    let accounts =
+        (ctx.accounts).for_logged_in(&login_name, &ctx.peer_ip.to_string(), must_change_password);
     let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog)
-        .with_account_store(ctx.accounts.for_logged_in())
+        .with_account_store(accounts)
         .with_cancel_flag(cancel_guard.flag())
         .with_cancel_registry(ctx.cancel_registry)
         .with_runtime_config(ctx.runtime_config.clone())
@@ -3526,8 +3508,13 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                 .config()
                                 .character_set_results
                                 .eq_ignore_ascii_case("binary");
-                            write_binary_resultset(
-                                &mut out_buf,
+                            let mut out = Outgoing {
+                                to: Some((&mut conn, &ctx.observability)),
+                                buf: &mut out_buf,
+                                sent: 0,
+                            };
+                            let written = write_binary_resultset(
+                                &mut out,
                                 reply_seq,
                                 &columns,
                                 &rows,
@@ -3535,7 +3522,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                 deprecate_eof,
                                 status,
                                 binary_results,
-                            )
+                            );
+                            let sent = out.sent;
+                            session.record_bytes_sent(sent);
+                            session.config().memory.result_is_gone();
+                            written
                         }
                         Err(err) => {
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
@@ -3642,6 +3633,14 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn in_memory(buf: &mut Vec<u8>) -> Outgoing<'_> {
+        Outgoing {
+            to: None,
+            buf,
+            sent: 0,
+        }
+    }
 
     #[test]
     fn caching_sha2_password_scramble_verifies_in_constant_time() {
@@ -3967,10 +3966,10 @@ mod tests {
 
             let mut actual = Vec::new();
             let _next = write_text_resultset_into(
-                &mut actual,
+                &mut in_memory(&mut actual),
                 1,
                 &cols,
-                &rows,
+                rows.to_vec(),
                 "app",
                 deprecate_eof,
                 SERVER_STATUS_AUTOCOMMIT,
@@ -4225,10 +4224,10 @@ mod tests {
             let mut std_buf = Vec::new();
             let mut fast_buf = Vec::new();
             let _next_std = write_text_resultset_into(
-                &mut std_buf,
+                &mut in_memory(&mut std_buf),
                 1,
                 &col_metas,
-                &proj_rows,
+                proj_rows.clone(),
                 "app",
                 deprecate_eof,
                 SERVER_STATUS_AUTOCOMMIT,
@@ -4236,7 +4235,7 @@ mod tests {
                 false,
             );
             let _next_fast = write_text_resultset_from_wire_batch_into(
-                &mut fast_buf,
+                &mut in_memory(&mut fast_buf),
                 1,
                 &col_metas,
                 &batch,

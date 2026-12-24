@@ -12,6 +12,7 @@ use crate::ast::{
 use crate::catalog::TableSchema;
 use crate::error::Span;
 use crate::error::{ErrorCategory, SqlError};
+use crate::exec::lock_clauses;
 use crate::stmt_env;
 
 /// Transaction characteristics of a session.
@@ -86,6 +87,11 @@ impl Session {
             env.tz_offset_us = 0;
         }
         let guard = stmt_env::enter(env);
+        let memory = self.config.memory.clone();
+        let _memory = crate::memory::enter(&memory, self.config.max_spill_bytes);
+        // The client has the last one, or does not want it any more.
+        memory.result_is_gone();
+        let _temporary = self.enter_temporary()?;
         stmt_env::take_warnings();
         let result = if stmt.rewrites_table {
             run(self)
@@ -93,6 +99,11 @@ impl Session {
             self.convert_buffered_rows().and_then(|()| run(self))
         };
         drop(guard);
+        let variables = crate::exec::variable_bytes(&self.user_vars.borrow());
+        if variables != memory.variable_bytes() {
+            // Big ones have been counted when they were set.
+            let _ = memory.hold_variables(variables);
+        }
         self.collect_env_warnings();
         result
     }
@@ -146,9 +157,12 @@ impl Session {
         }
         let locks_for_write = matches!(
             stmt,
-            Statement::Select(s) if s.lock.is_some_and(|l| l.mode == SelectLockMode::Update)
+            Statement::Select(s) if lock_clauses::locks_for_update(s)
         );
         let read_only = if writes_rows(stmt) || (locks_for_write && !idle) {
+            self.tx_options.read_only && !self.changes_only_temporary(stmt)
+        } else if is_temporary_ddl(stmt) {
+            // These do not commit first.
             self.tx_options.read_only
         } else if Self::is_mutating_stmt(stmt) || matches!(stmt, Statement::LockTables(_)) {
             // A data definition statement commits first, so only the session's mode counts.
@@ -207,7 +221,7 @@ impl Session {
             }
             Some(SetScope::Global) => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 if let Some((level, alias)) = isolation {
                     let name = alias.unwrap_or(level.sysvar_str());
@@ -246,6 +260,7 @@ impl Session {
             self.commit_active_tx()?;
         } else {
             self.active_tx = None;
+            self.end_temporary(false);
         }
         if chain {
             // The next transaction has the characteristics of this one.
@@ -253,13 +268,6 @@ impl Session {
         }
         self.tx_options.release |= release;
         Ok(())
-    }
-
-    /// Whether the statement's plain reads must lock, as under `SERIALIZABLE`.
-    pub(super) fn serializable_read(&self, lock: Option<SelectLockClause>) -> bool {
-        lock.is_none()
-            && self.config.is_serializable()
-            && (self.active_tx.is_some() || !self.autocommit)
     }
 
     /// The `LIMIT` that `sql_select_limit` puts on a top-level query without one.
@@ -329,6 +337,15 @@ impl Session {
     }
 }
 
+/// `CREATE TEMPORARY TABLE` and `DROP TEMPORARY TABLE`.
+fn is_temporary_ddl(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::CreateTable(create) => create.temporary,
+        Statement::DropTable { temporary, .. } => *temporary,
+        _ => false,
+    }
+}
+
 /// What [`Session::with_stmt_env`] needs to know about a statement.
 pub(super) fn flags(stmt: &Statement<'_>) -> StatementKindFlags {
     StatementKindFlags {
@@ -347,7 +364,15 @@ pub(super) fn flags(stmt: &Statement<'_>) -> StatementKindFlags {
     }
 }
 
-/// The clause a plain read gets under `SERIALIZABLE`.
+/// [`flags`] of `LOAD DATA LOCAL`.
+pub(super) fn load_flags() -> StatementKindFlags {
+    StatementKindFlags {
+        writes: true,
+        rewrites_table: false,
+    }
+}
+
+/// The clause that a table without one gets under `SERIALIZABLE`.
 pub(super) fn share_lock() -> SelectLockClause {
     SelectLockClause {
         mode: SelectLockMode::Share,

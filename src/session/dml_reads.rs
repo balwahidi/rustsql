@@ -53,7 +53,11 @@ impl<'s, 'a> Reads<'s, 'a> {
 
 impl Session {
     pub(super) fn check_stmt_privileges(&mut self, stmt: &Statement<'_>) -> Result<(), SqlError> {
+        self.check_password_is_set(stmt)?;
         self.check_object_privileges(stmt)?;
+        if self.has_column_privileges() {
+            self.check_columns(stmt)?;
+        }
         self.check_dml_reads(stmt)
     }
 
@@ -71,7 +75,8 @@ impl Session {
         let db = target.schema_name().or(self.config.database.as_deref());
         let host = self.config.current_host.as_str();
         let table = target.table_name();
-        let may_select = store.has_privilege(user, host, db, Some(table), Privilege::SELECT);
+        let may_select =
+            (self.grants(store)).has_privilege(user, host, db, Some(table), Privilege::SELECT);
         let through_view = self.check_invoker_view(db.unwrap_or_default(), table);
         if may_select && through_view.is_ok() {
             return Ok(());
@@ -79,6 +84,10 @@ impl Session {
         // The condition of the view is read too.
         if !matches!(stmt, Statement::Insert(_)) {
             through_view.clone()?;
+        }
+        if !may_select && self.has_column_privileges() {
+            // Each column has been checked.
+            return Ok(());
         }
         let Some(reads) = Reads::of(stmt) else {
             return Ok(());

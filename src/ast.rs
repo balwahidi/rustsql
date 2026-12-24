@@ -5,6 +5,12 @@ use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::types::{ColumnType, Value};
 
+mod accounts;
+pub use accounts::{
+    AccountOptions, AccountStmt, GrantTarget, PasswordExpiry, PrivilegeItem, PrivilegeKind,
+    RequireTls, UserAuth, UserSpec,
+};
+
 /// Identifier carrying its decoded name, whether it was backtick-quoted, and source span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ident<'a> {
@@ -101,6 +107,8 @@ pub enum Statement<'a> {
     CreateTable(Box<CreateTableStmt<'a>>),
     DropTable {
         if_exists: bool,
+        /// `DROP TEMPORARY TABLE`: only tables of the session.
+        temporary: bool,
         tables: Vec<QualifiedTable<'a>>,
     },
     TruncateTable {
@@ -204,38 +212,7 @@ pub enum Statement<'a> {
     UnlockTables,
     EmptyComment,
     // Stage 7: accounts, grants, metadata, and query cancellation.
-    CreateUser {
-        if_not_exists: bool,
-        user: UserSpec<'a>,
-        password: Cow<'a, str>,
-        password_span: Span,
-        require_tls: RequireTls,
-    },
-    AlterUser {
-        if_exists: bool,
-        user: UserSpec<'a>,
-        password: Option<Cow<'a, str>>,
-        password_span: Option<Span>,
-        require_tls: Option<RequireTls>,
-    },
-    DropUser {
-        if_exists: bool,
-        user: UserSpec<'a>,
-    },
-    Grant {
-        privileges: Vec<PrivilegeKind>,
-        target: GrantTarget<'a>,
-        user: UserSpec<'a>,
-        with_grant_option: bool,
-    },
-    Revoke {
-        privileges: Vec<PrivilegeKind>,
-        target: GrantTarget<'a>,
-        user: UserSpec<'a>,
-    },
-    ShowGrants {
-        for_user: Option<UserSpec<'a>>,
-    },
+    Account(Box<AccountStmt<'a>>),
     ShowTables {
         full: bool,
         database: Option<Ident<'a>>,
@@ -338,55 +315,6 @@ pub struct IntoFile<'a> {
     pub fields_escaped_by: String,
     pub lines_starting_by: String,
     pub lines_terminated_by: String,
-}
-
-// Stage 7: account specifier `'user'[@'host']`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserSpec<'a> {
-    pub username: Cow<'a, str>,
-    pub host: Option<Cow<'a, str>>,
-    pub span: Span,
-}
-
-// Stage 7: privilege target (`*.*`, `db.*`, `db.table`, or `table`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantTarget<'a> {
-    pub database: Option<Cow<'a, str>>,
-    pub table: Option<Cow<'a, str>>,
-    pub span: Span,
-}
-
-// Block N2: per-account TLS / mTLS client certificate requirement.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum RequireTls {
-    #[default]
-    None,
-    Ssl,
-    X509 {
-        issuer: Option<String>,
-        subject: Option<String>,
-    },
-}
-
-// Stage 7: parsed privilege keyword in `GRANT` / `REVOKE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrivilegeKind {
-    Select,
-    Insert,
-    Update,
-    Delete,
-    Create,
-    Alter,
-    Drop,
-    Index,
-    GrantOption,
-    Usage,
-    Super,
-    Shutdown,
-    Trigger,
-    ReplicationSlave,
-    ReplicationClient,
-    All,
 }
 
 /// What a [`Statement::ShowExtra`] lists.
@@ -783,6 +711,13 @@ pub struct SelectLockClause {
     pub span: Span,
 }
 
+/// A clause like `FOR UPDATE OF a, b`. Without tables it is for all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableLocks<'a> {
+    pub clause: SelectLockClause,
+    pub tables: Vec<QualifiedTable<'a>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectStmt<'a> {
     pub ctes: Vec<CteDef<'a>>,
@@ -805,8 +740,10 @@ pub struct SelectStmt<'a> {
     pub outfile: Option<Box<IntoFile<'a>>>,
     /// `SQL_CALC_FOUND_ROWS`.
     pub calc_found_rows: bool,
-    /// The tables of `FOR UPDATE OF`.
-    pub lock_of: Vec<Ident<'a>>,
+    /// `INTO` stands before the locking clause, which MySQL warns of.
+    pub into_before_lock: bool,
+    /// All locking clauses, if one has `OF` or there are several. `lock` is the first one.
+    pub lock_of: Vec<TableLocks<'a>>,
 }
 
 /// `JSON_TABLE(doc, path COLUMNS (..))` without the document.
@@ -966,6 +903,9 @@ pub struct CheckConstraintAst<'a> {
     pub name: Option<Ident<'a>>,
     pub expr_sql: Cow<'a, str>,
     pub expr: Expr<'a>,
+    pub enforced: bool,
+    /// The column whose definition contains the check, which may read no other one.
+    pub only_column: Option<Ident<'a>>,
     pub span: Span,
 }
 
@@ -1026,6 +966,7 @@ pub struct ColumnDefAst<'a> {
     pub default_expr: Option<Box<DefaultExprAst<'a>>>,
     /// The precision of `ON UPDATE CURRENT_TIMESTAMP`.
     pub on_update_now: Option<u8>,
+    pub invisible: bool,
     pub comment: String,
     pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
@@ -1054,6 +995,8 @@ pub struct TableIndexAst<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStmt<'a> {
     pub if_not_exists: bool,
+    /// `CREATE TEMPORARY TABLE`: a table of the session.
+    pub temporary: bool,
     pub table: QualifiedTable<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
     pub table_pk: Vec<Ident<'a>>,
@@ -1143,8 +1086,15 @@ pub enum AlterTableAction<'a> {
     },
     AlterColumnDefault {
         name: Ident<'a>,
-        /// `None` for `DROP DEFAULT`.
+        /// A literal; neither for `DROP DEFAULT`.
         default: Option<Expr<'a>>,
+        default_expr: Option<Box<DefaultExprAst<'a>>>,
+    },
+    /// Checks what the `DEFAULT (expr)` of the columns read, after the other actions.
+    CheckDefaults,
+    SetColumnVisibility {
+        name: Ident<'a>,
+        visible: bool,
     },
     AddPrimaryKey {
         columns: Vec<Ident<'a>>,
@@ -1186,6 +1136,12 @@ pub enum AlterTableAction<'a> {
     DropCheck {
         name: Ident<'a>,
         is_generic_constraint: bool,
+    },
+    /// `ALTER {CHECK | CONSTRAINT} name [NOT] ENFORCED`
+    AlterCheck {
+        name: Ident<'a>,
+        is_generic_constraint: bool,
+        enforced: bool,
     },
     DisableKeys,
     EnableKeys,
@@ -1901,26 +1857,6 @@ impl QualifiedTable<'_> {
     }
 }
 
-impl UserSpec<'_> {
-    pub fn into_owned(self) -> UserSpec<'static> {
-        UserSpec {
-            username: cow_into_owned(self.username),
-            host: opt_cow_into_owned(self.host),
-            span: self.span,
-        }
-    }
-}
-
-impl GrantTarget<'_> {
-    pub fn into_owned(self) -> GrantTarget<'static> {
-        GrantTarget {
-            database: opt_cow_into_owned(self.database),
-            table: opt_cow_into_owned(self.table),
-            span: self.span,
-        }
-    }
-}
-
 impl TableLockItem<'_> {
     pub fn into_owned(self) -> TableLockItem<'static> {
         TableLockItem {
@@ -2171,7 +2107,15 @@ impl SelectStmt<'_> {
                 })
             }),
             calc_found_rows: self.calc_found_rows,
-            lock_of: self.lock_of.into_iter().map(Ident::into_owned).collect(),
+            into_before_lock: self.into_before_lock,
+            lock_of: (self.lock_of.into_iter())
+                .map(|locks| TableLocks {
+                    clause: locks.clause,
+                    tables: (locks.tables.into_iter())
+                        .map(QualifiedTable::into_owned)
+                        .collect(),
+                })
+                .collect(),
             having: self.having.map(Expr::into_owned),
             order_by: self
                 .order_by
@@ -2309,6 +2253,8 @@ impl CheckConstraintAst<'_> {
             name: self.name.map(Ident::into_owned),
             expr_sql: cow_into_owned(self.expr_sql),
             expr: self.expr.into_owned(),
+            enforced: self.enforced,
+            only_column: self.only_column.map(Ident::into_owned),
             span: self.span,
         }
     }
@@ -2380,6 +2326,15 @@ pub struct DefaultExprAst<'a> {
     pub sql: Cow<'a, str>,
 }
 
+impl DefaultExprAst<'_> {
+    pub fn into_owned(self) -> DefaultExprAst<'static> {
+        DefaultExprAst {
+            expr: self.expr.into_owned(),
+            sql: Cow::Owned(self.sql.into_owned()),
+        }
+    }
+}
+
 impl ColumnDefAst<'_> {
     pub fn into_owned(self) -> ColumnDefAst<'static> {
         ColumnDefAst {
@@ -2394,12 +2349,7 @@ impl ColumnDefAst<'_> {
             default_current_timestamp: self.default_current_timestamp,
             default_current_timestamp_fsp: self.default_current_timestamp_fsp,
             default_value: self.default_value.map(Expr::into_owned),
-            default_expr: self.default_expr.map(|d| {
-                Box::new(DefaultExprAst {
-                    expr: d.expr.into_owned(),
-                    sql: Cow::Owned(d.sql.into_owned()),
-                })
-            }),
+            default_expr: self.default_expr.map(|d| Box::new(d.into_owned())),
             on_update_now: self.on_update_now,
             comment: self.comment,
             references: self.references.map(InlineForeignKeyAst::into_owned),
@@ -2415,6 +2365,7 @@ impl ColumnDefAst<'_> {
             float_scale: self.float_scale,
             legacy_collation: self.legacy_collation,
             unsigned_number: self.unsigned_number,
+            invisible: self.invisible,
             generated: self.generated.map(GeneratedColAst::into_owned),
         }
     }
@@ -2441,6 +2392,7 @@ impl CreateTableStmt<'_> {
     pub fn into_owned(self) -> CreateTableStmt<'static> {
         CreateTableStmt {
             if_not_exists: self.if_not_exists,
+            temporary: self.temporary,
             table: self.table.into_owned(),
             columns: self
                 .columns
@@ -2487,10 +2439,20 @@ impl AlterTableAction<'_> {
                 name: name.into_owned(),
                 after: after.map(Ident::into_owned),
             },
-            Self::AlterColumnDefault { name, default } => AlterTableAction::AlterColumnDefault {
+            Self::SetColumnVisibility { name, visible } => AlterTableAction::SetColumnVisibility {
+                name: name.into_owned(),
+                visible,
+            },
+            Self::AlterColumnDefault {
+                name,
+                default,
+                default_expr,
+            } => AlterTableAction::AlterColumnDefault {
                 name: name.into_owned(),
                 default: default.map(Expr::into_owned),
+                default_expr: default_expr.map(|default| Box::new(default.into_owned())),
             },
+            Self::CheckDefaults => AlterTableAction::CheckDefaults,
             Self::AddPrimaryKey {
                 columns,
                 span,
@@ -2547,6 +2509,15 @@ impl AlterTableAction<'_> {
             } => AlterTableAction::DropCheck {
                 name: name.into_owned(),
                 is_generic_constraint,
+            },
+            Self::AlterCheck {
+                name,
+                is_generic_constraint,
+                enforced,
+            } => AlterTableAction::AlterCheck {
+                name: name.into_owned(),
+                is_generic_constraint,
+                enforced,
             },
             Self::DisableKeys => AlterTableAction::DisableKeys,
             Self::EnableKeys => AlterTableAction::EnableKeys,
@@ -3060,8 +3031,13 @@ impl Statement<'_> {
                 name: name.into_owned(),
             },
             Self::CreateTable(s) => Statement::CreateTable(Box::new(s.into_owned())),
-            Self::DropTable { if_exists, tables } => Statement::DropTable {
+            Self::DropTable {
                 if_exists,
+                temporary,
+                tables,
+            } => Statement::DropTable {
+                if_exists,
+                temporary,
                 tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
             },
             Self::TruncateTable { table } => Statement::TruncateTable {
@@ -3167,59 +3143,7 @@ impl Statement<'_> {
             }
             Self::UnlockTables => Statement::UnlockTables,
             Self::EmptyComment => Statement::EmptyComment,
-            Self::CreateUser {
-                if_not_exists,
-                user,
-                password,
-                password_span,
-                require_tls,
-            } => Statement::CreateUser {
-                if_not_exists,
-                user: user.into_owned(),
-                password: cow_into_owned(password),
-                password_span,
-                require_tls,
-            },
-            Self::AlterUser {
-                if_exists,
-                user,
-                password,
-                password_span,
-                require_tls,
-            } => Statement::AlterUser {
-                if_exists,
-                user: user.into_owned(),
-                password: opt_cow_into_owned(password),
-                password_span,
-                require_tls,
-            },
-            Self::DropUser { if_exists, user } => Statement::DropUser {
-                if_exists,
-                user: user.into_owned(),
-            },
-            Self::Grant {
-                privileges,
-                target,
-                user,
-                with_grant_option,
-            } => Statement::Grant {
-                privileges,
-                target: target.into_owned(),
-                user: user.into_owned(),
-                with_grant_option,
-            },
-            Self::Revoke {
-                privileges,
-                target,
-                user,
-            } => Statement::Revoke {
-                privileges,
-                target: target.into_owned(),
-                user: user.into_owned(),
-            },
-            Self::ShowGrants { for_user } => Statement::ShowGrants {
-                for_user: for_user.map(UserSpec::into_owned),
-            },
+            Self::Account(stmt) => Statement::Account(Box::new(stmt.into_owned())),
             Self::ShowTables {
                 full,
                 database,

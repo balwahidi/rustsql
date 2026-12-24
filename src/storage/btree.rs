@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::storage::format::{
-    INVALID_PAGE_ID, MAX_INLINE_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
+    INVALID_PAGE_ID, MAX_INLINE_KEY_BYTES, MAX_INLINE_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
     OVERFLOW_INLINE_PREFIX, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError,
 };
 use crate::storage::pager::PageAccess;
@@ -14,6 +15,14 @@ const MAX_TREE_DEPTH: usize = 64;
 
 const CELL_FLAG_INLINE: u8 = 0;
 const CELL_FLAG_OVERFLOW: u8 = 1;
+/// The key goes on in an overflow chain. The cell has its first [`MAX_INLINE_KEY_BYTES`] bytes.
+const CELL_FLAG_KEY_TAIL: u8 = 2;
+const CELL_FLAG_KEY_TAIL_AND_OVERFLOW: u8 = CELL_FLAG_KEY_TAIL | CELL_FLAG_OVERFLOW;
+/// The same for an internal cell, in its key length.
+const INTERNAL_KEY_TAIL: u16 = 0x8000;
+/// The largest cell. A page that cannot take one more has at least two others, so that every split
+/// leaves two pages that are not too full.
+const MAX_CELL_BYTES: usize = USABLE_PAGE_BYTES / 2 - SLOT_SIZE;
 
 /// Target left-leaf fill ratio during rightmost sequential appends (90% of usable bytes).
 /// Directly applies Gate B E04/E05 findings to avoid symmetric 50/50 sequential split bloat.
@@ -29,18 +38,6 @@ pub struct ScanBounds<'a> {
     pub lower_inclusive: bool,
     pub upper: Option<&'a [u8]>,
     pub upper_inclusive: bool,
-}
-
-impl ScanBounds<'_> {
-    fn above_lower(&self, key: &[u8]) -> bool {
-        self.lower
-            .is_none_or(|b| key > b || (self.lower_inclusive && key == b))
-    }
-
-    fn below_upper(&self, key: &[u8]) -> bool {
-        self.upper
-            .is_none_or(|b| key < b || (self.upper_inclusive && key == b))
-    }
 }
 
 /// What [`BTree::scan_ordered`] does after the visitor has seen an entry.
@@ -92,16 +89,85 @@ impl BTreeStats {
     }
 }
 
+/// The key in a cell. `tail` is `(length of the whole key, first page of the chain)` for one that is
+/// longer than [`MAX_INLINE_KEY_BYTES`], of which `inline` has that many bytes.
+#[derive(Debug, Clone, Copy)]
+struct CellKey<'a> {
+    inline: &'a [u8],
+    tail: Option<(u32, u32)>,
+}
+
+/// A key to look for that is no longer than what a cell holds, so that a cell shows how its key
+/// compares without a look at an overflow chain.
+#[derive(Debug, Clone, Copy)]
+struct ShortKey<'a>(&'a [u8]);
+
+impl<'a> ShortKey<'a> {
+    #[inline]
+    fn new(key: &'a [u8]) -> Option<Self> {
+        (key.len() <= MAX_INLINE_KEY_BYTES).then_some(Self(key))
+    }
+}
+
+impl<'a> CellKey<'a> {
+    /// How this key compares with `other`.
+    #[inline]
+    fn compare(&self, other: ShortKey<'_>) -> Ordering {
+        match compare_keys(self.inline, other.0) {
+            Ordering::Equal if self.tail.is_some() => Ordering::Greater,
+            order => order,
+        }
+    }
+
+    /// The whole key.
+    fn read<P: PageAccess + ?Sized>(&self, pager: &mut P) -> Result<Cow<'a, [u8]>, StorageError> {
+        match self.tail {
+            None => Ok(Cow::Borrowed(self.inline)),
+            Some((len, head)) => read_overflow_value(pager, self.inline, len, head).map(Cow::Owned),
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.tail
+            .map_or(self.inline.len() as u64, |(len, _)| u64::from(len))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LeafCellRef<'a> {
-    key: &'a [u8],
+    key: CellKey<'a>,
     inline_val: &'a [u8],
     overflow: Option<(u32, u32)>, // (total_val_len, overflow_head)
 }
 
+impl LeafCellRef<'_> {
+    /// Whether a part of the entry is on overflow pages.
+    fn is_spilled(&self) -> bool {
+        self.overflow.is_some() || self.key.tail.is_some()
+    }
+
+    /// The first pages of its overflow chains.
+    fn chains(&self) -> impl Iterator<Item = u32> + use<> {
+        let chains = [self.overflow, self.key.tail];
+        chains.into_iter().flatten().map(|(_, head)| head)
+    }
+
+    fn read_value<P: PageAccess + ?Sized>(
+        &self,
+        pager: &mut P,
+    ) -> Result<Cow<'_, [u8]>, StorageError> {
+        match self.overflow {
+            None => Ok(Cow::Borrowed(self.inline_val)),
+            Some((len, head)) => {
+                read_overflow_value(pager, self.inline_val, len, head).map(Cow::Owned)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct InternalCellRef<'a> {
-    key: &'a [u8],
+    key: CellKey<'a>,
     right_child: u32,
 }
 
@@ -173,6 +239,35 @@ fn write_slot(page: &mut [u8; PAGE_SIZE], idx: usize, offset: u16, len: u16) {
     page[pos + 2..pos + 4].copy_from_slice(&len.to_le_bytes());
 }
 
+/// Compares the key of a leaf cell with `target`. The rest of the cell is checked by
+/// [`parse_leaf_cell`], for the one cell that a search ends at.
+#[inline]
+fn compare_leaf_cell(
+    cell: &[u8],
+    page_id: u32,
+    target: ShortKey<'_>,
+) -> Result<Ordering, StorageError> {
+    if let Some(&[a, b, CELL_FLAG_INLINE, ..]) = cell.first_chunk::<6>()
+        && let Some(key) = cell.get(6..6 + usize::from(u16::from_le_bytes([a, b])))
+    {
+        return Ok(compare_keys(key, target.0));
+    }
+    parse_leaf_cell(cell, page_id).map(|cell| cell.key.compare(target))
+}
+
+/// Compares two keys. The first eight bytes decide most comparisons.
+#[inline]
+fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
+    if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
+        let (x, y) = (u64::from_be_bytes(*x), u64::from_be_bytes(*y));
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    a.cmp(b)
+}
+
+#[inline]
 fn parse_leaf_cell(cell: &[u8], page_id: u32) -> Result<LeafCellRef<'_>, StorageError> {
     if cell.len() < 6 {
         return Err(StorageError::CorruptPage {
@@ -205,10 +300,16 @@ fn parse_leaf_cell(cell: &[u8], page_id: u32) -> Result<LeafCellRef<'_>, Storage
             let key = &cell[6..6 + key_len];
             let inline_val = &cell[6 + key_len..6 + key_len + inline_len];
             Ok(LeafCellRef {
-                key,
+                key: CellKey {
+                    inline: key,
+                    tail: None,
+                },
                 inline_val,
                 overflow: None,
             })
+        }
+        CELL_FLAG_KEY_TAIL | CELL_FLAG_KEY_TAIL_AND_OVERFLOW => {
+            parse_tailed_leaf_cell(cell, page_id, key_len, inline_len)
         }
         CELL_FLAG_OVERFLOW => {
             if cell.len() < 14 {
@@ -253,7 +354,10 @@ fn parse_leaf_cell(cell: &[u8], page_id: u32) -> Result<LeafCellRef<'_>, Storage
             let key = &cell[14..14 + key_len];
             let inline_val = &cell[14 + key_len..14 + key_len + inline_len];
             Ok(LeafCellRef {
-                key,
+                key: CellKey {
+                    inline: key,
+                    tail: None,
+                },
                 inline_val,
                 overflow: Some((total_val_len, overflow_head)),
             })
@@ -265,38 +369,115 @@ fn parse_leaf_cell(cell: &[u8], page_id: u32) -> Result<LeafCellRef<'_>, Storage
     }
 }
 
-fn parse_internal_cell(cell: &[u8], page_id: u32) -> Result<InternalCellRef<'_>, StorageError> {
-    if cell.len() < 6 {
-        return Err(StorageError::CorruptPage {
-            page_id,
-            reason: format!("internal cell too short ({} bytes)", cell.len()),
-        });
-    }
-    let key_len = u16::from_le_bytes([cell[0], cell[1]]) as usize;
-    let right_child = u32::from_le_bytes([cell[2], cell[3], cell[4], cell[5]]);
-    let expected = 6usize
-        .checked_add(key_len)
-        .ok_or_else(|| StorageError::CorruptPage {
-            page_id,
-            reason: "internal cell length overflow".to_owned(),
-        })?;
-    if expected != cell.len() {
+/// Reads the length and the first page of a key tail, which `inline_len` bytes in the cell precede.
+fn parse_key_tail(
+    bytes: &[u8; 8],
+    page_id: u32,
+    inline_len: usize,
+) -> Result<(u32, u32), StorageError> {
+    let [a, b, c, d, e, f, g, h] = *bytes;
+    let (total, head) = (
+        u32::from_le_bytes([a, b, c, d]),
+        u32::from_le_bytes([e, f, g, h]),
+    );
+    if inline_len != MAX_INLINE_KEY_BYTES
+        || total as usize <= inline_len
+        || total as usize > MAX_KEY_BYTES
+        || head == INVALID_PAGE_ID
+    {
         return Err(StorageError::CorruptPage {
             page_id,
             reason: format!(
-                "internal cell length mismatch: header implies {expected}, slot has {}",
-                cell.len()
+                "invalid key tail: {inline_len} of {total} bytes in the cell, first page {head}"
             ),
         });
     }
+    Ok((total, head))
+}
+
+/// A leaf cell with [`CELL_FLAG_KEY_TAIL`]: the header, the fields of an overflow value if it has one,
+/// those of the key tail, the start of the key and the value.
+fn parse_tailed_leaf_cell(
+    cell: &[u8],
+    page_id: u32,
+    key_len: usize,
+    inline_len: usize,
+) -> Result<LeafCellRef<'_>, StorageError> {
+    let corrupt = |reason: &str| StorageError::CorruptPage {
+        page_id,
+        reason: format!("leaf cell with a key tail: {reason}"),
+    };
+    let mut rest = cell.get(6..).unwrap_or_default();
+    let mut overflow = None;
+    if cell[2] == CELL_FLAG_KEY_TAIL_AND_OVERFLOW {
+        let Some((&[a, b, c, d, e, f, g, h], after)) = rest.split_first_chunk::<8>() else {
+            return Err(corrupt("too short"));
+        };
+        let (total, head) = (
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from_le_bytes([e, f, g, h]),
+        );
+        if head == INVALID_PAGE_ID
+            || total as usize <= inline_len
+            || total as usize > MAX_VALUE_BYTES
+        {
+            return Err(corrupt("invalid overflow value"));
+        }
+        overflow = Some((total, head));
+        rest = after;
+    }
+    let Some((tail, rest)) = rest.split_first_chunk::<8>() else {
+        return Err(corrupt("too short"));
+    };
+    let tail = parse_key_tail(tail, page_id, key_len)?;
+    if rest.len() != key_len + inline_len {
+        return Err(corrupt("length mismatch"));
+    }
+    let (inline, inline_val) = rest.split_at(key_len);
+    Ok(LeafCellRef {
+        key: CellKey {
+            inline,
+            tail: Some(tail),
+        },
+        inline_val,
+        overflow,
+    })
+}
+
+fn parse_internal_cell(cell: &[u8], page_id: u32) -> Result<InternalCellRef<'_>, StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id, reason };
+    let Some((&[a, b, c, d, e, f], mut rest)) = cell.split_first_chunk::<6>() else {
+        return Err(corrupt(format!(
+            "internal cell too short ({} bytes)",
+            cell.len()
+        )));
+    };
+    let key_field = u16::from_le_bytes([a, b]);
+    let key_len = usize::from(key_field & !INTERNAL_KEY_TAIL);
+    let right_child = u32::from_le_bytes([c, d, e, f]);
+    let mut tail = None;
+    if key_field & INTERNAL_KEY_TAIL != 0 {
+        let Some((fields, after)) = rest.split_first_chunk::<8>() else {
+            return Err(corrupt(
+                "internal cell with a key tail too short".to_owned(),
+            ));
+        };
+        tail = Some(parse_key_tail(fields, page_id, key_len)?);
+        rest = after;
+    }
+    if rest.len() != key_len {
+        return Err(corrupt(format!(
+            "internal cell length mismatch: header implies a key of {key_len}, slot has {}",
+            rest.len()
+        )));
+    }
     if right_child == INVALID_PAGE_ID {
-        return Err(StorageError::CorruptPage {
-            page_id,
-            reason: "internal cell has invalid right_child 0".to_owned(),
-        });
+        return Err(corrupt(
+            "internal cell has invalid right_child 0".to_owned(),
+        ));
     }
     Ok(InternalCellRef {
-        key: &cell[6..6 + key_len],
+        key: CellKey { inline: rest, tail },
         right_child,
     })
 }
@@ -330,12 +511,58 @@ fn encode_overflow_leaf_cell(
     cell
 }
 
-fn encode_internal_cell(key: &[u8], right_child: u32) -> Vec<u8> {
-    let mut cell = Vec::with_capacity(6 + key.len());
-    cell.extend_from_slice(&(key.len() as u16).to_le_bytes());
-    cell.extend_from_slice(&right_child.to_le_bytes());
-    cell.extend_from_slice(key);
+/// Encodes a leaf cell whose key goes on in the chain at `key_head`. `overflow` is as in
+/// [`LeafCellRef`].
+fn encode_tailed_leaf_cell(
+    key: &[u8],
+    key_head: u32,
+    inline_val: &[u8],
+    overflow: Option<(u32, u32)>,
+) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(22 + MAX_INLINE_KEY_BYTES + inline_val.len());
+    cell.extend_from_slice(&(MAX_INLINE_KEY_BYTES as u16).to_le_bytes());
+    cell.push(if overflow.is_some() {
+        CELL_FLAG_KEY_TAIL_AND_OVERFLOW
+    } else {
+        CELL_FLAG_KEY_TAIL
+    });
+    cell.push(0);
+    cell.extend_from_slice(&(inline_val.len() as u16).to_le_bytes());
+    if let Some((total, head)) = overflow {
+        cell.extend_from_slice(&total.to_le_bytes());
+        cell.extend_from_slice(&head.to_le_bytes());
+    }
+    cell.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    cell.extend_from_slice(&key_head.to_le_bytes());
+    cell.extend_from_slice(&key[..MAX_INLINE_KEY_BYTES]);
+    cell.extend_from_slice(inline_val);
     cell
+}
+
+/// Encodes an internal cell. A long key gets an overflow chain of its own, as the entry that it was
+/// read from can go before the separator does.
+fn build_internal_cell<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    key: &[u8],
+    right_child: u32,
+) -> Result<Vec<u8>, StorageError> {
+    let inline = &key[..key.len().min(MAX_INLINE_KEY_BYTES)];
+    let tail = &key[inline.len()..];
+    let mut cell = Vec::with_capacity(14 + inline.len());
+    let flag = if tail.is_empty() {
+        0
+    } else {
+        INTERNAL_KEY_TAIL
+    };
+    cell.extend_from_slice(&(inline.len() as u16 | flag).to_le_bytes());
+    cell.extend_from_slice(&right_child.to_le_bytes());
+    if !tail.is_empty() {
+        let head = write_overflow_chain(pager, tail)?;
+        cell.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        cell.extend_from_slice(&head.to_le_bytes());
+    }
+    cell.extend_from_slice(inline);
+    Ok(cell)
 }
 
 fn init_leaf_page(page_id: u32, prev_leaf: u32, next_leaf: u32) -> Box<[u8; PAGE_SIZE]> {
@@ -439,12 +666,75 @@ fn compact_slotted_page(page: &mut [u8; PAGE_SIZE], page_id: u32) -> Result<(), 
     Ok(())
 }
 
+/// Binary searches the leaf `page_id` for `key`, as [`search_leaf`].
+fn find_in_leaf<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    page_id: u32,
+    key: &[u8],
+) -> Result<Result<usize, usize>, StorageError> {
+    if let Some(key) = ShortKey::new(key) {
+        return search_leaf(pager.read_page(page_id)?, page_id, key);
+    }
+    let (count, _, _) = leaf_layout(pager.read_page(page_id)?, page_id)?;
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match compare_slot(pager, page_id, mid, key)? {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+/// Compares the key in slot `idx` of a leaf with `other`, both of any length.
+fn compare_slot<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    page_id: u32,
+    idx: usize,
+    other: &[u8],
+) -> Result<Ordering, StorageError> {
+    let page = pager.read_page(page_id)?;
+    let (count, free_end, _) = leaf_layout(page, page_id)?;
+    let key = leaf_cell_at(page, page_id, count, free_end, idx)?.key;
+    if let Some(other) = ShortKey::new(other) {
+        return Ok(key.compare(other));
+    }
+    let Some((len, head)) = key.tail else {
+        return Ok(compare_keys(key.inline, other));
+    };
+    let inline = key.inline.to_vec();
+    match inline.as_slice().cmp(&other[..inline.len()]) {
+        Ordering::Equal => {
+            let key = read_overflow_value(pager, &inline, len, head)?;
+            Ok(key.as_slice().cmp(other))
+        }
+        order => Ok(order),
+    }
+}
+
+/// The key and the value in slot `idx` of a leaf.
+fn read_entry<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    page_id: u32,
+    idx: usize,
+) -> Result<KeyValuePair, StorageError> {
+    let page = pager.read_page(page_id)?;
+    let (count, free_end, _) = leaf_layout(page, page_id)?;
+    let (off, len) = read_slot(page, page_id, count, free_end, idx)?;
+    let cell = page[off..off + len].to_vec();
+    let cell = parse_leaf_cell(&cell, page_id)?;
+    let key = cell.key.read(pager)?.into_owned();
+    Ok((key, cell.read_value(pager)?.into_owned()))
+}
+
 /// Binary searches a leaf page for `target_key`.
 /// Returns `Ok(Ok(idx))` if exact match found, or `Ok(Err(insert_idx))` if absent.
 fn search_leaf(
     page: &[u8; PAGE_SIZE],
     page_id: u32,
-    target_key: &[u8],
+    target_key: ShortKey<'_>,
 ) -> Result<Result<usize, usize>, StorageError> {
     let header = PageHeader::decode(page, page_id)?;
     let (cell_count, free_end) = unpack_aux0(header.aux0);
@@ -455,8 +745,7 @@ fn search_leaf(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let (off, len) = read_slot(page, page_id, count, fe, mid)?;
-        let cell = parse_leaf_cell(&page[off..off + len], page_id)?;
-        match cell.key.cmp(target_key) {
+        match compare_leaf_cell(&page[off..off + len], page_id, target_key)? {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return Ok(Ok(mid)),
@@ -470,7 +759,7 @@ fn search_leaf(
 fn search_leaf_if_owner(
     page: &[u8; PAGE_SIZE],
     page_id: u32,
-    target_key: &[u8],
+    target_key: ShortKey<'_>,
 ) -> Result<Option<Result<usize, usize>>, StorageError> {
     let header = PageHeader::decode(page, page_id)?;
     if header.page_type != PageType::BTreeLeaf {
@@ -519,18 +808,19 @@ fn find_cell_in_leaf_range<'a>(
     count: usize,
     free_end: usize,
     range: std::ops::Range<usize>,
-    key: &[u8],
+    key: ShortKey<'_>,
 ) -> Result<LeafCellMatch<'a>, StorageError> {
     let mut lo = range.start;
     let mut hi = range.end;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let (off, len) = read_slot(page, page_id, count, free_end, mid)?;
-        let cell = parse_leaf_cell(&page[off..off + len], page_id)?;
-        match cell.key.cmp(key) {
+        let cell = &page[off..off + len];
+        match compare_leaf_cell(cell, page_id, key)? {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => {
+                let cell = parse_leaf_cell(cell, page_id)?;
                 return Ok(match cell.overflow {
                     None => LeafCellMatch::Inline(cell.inline_val),
                     Some((total_len, head)) => LeafCellMatch::Overflow {
@@ -546,13 +836,59 @@ fn find_cell_in_leaf_range<'a>(
 }
 
 /// Finds the child branch index in an internal page (`0` = `leftmost_child`, `i + 1` = `cell[i].right_child`).
-fn search_internal_branch(
+fn find_branch<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    page_id: u32,
+    key: &[u8],
+) -> Result<(usize, u32), StorageError> {
+    if let Some(key) = ShortKey::new(key) {
+        let page = pager.read_page(page_id)?;
+        let header = PageHeader::decode(page, page_id)?;
+        return search_internal_branch_with_header(page, page_id, &header, key);
+    }
+    let page = pager.read_page_box(page_id)?;
+    let header = PageHeader::decode(&page[..], page_id)?;
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+    // As below, with the whole key where the start of it does not decide.
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (off, len) = read_slot(&page, page_id, count, fe, mid)?;
+        let cell = parse_internal_cell(&page[off..off + len], page_id)?.key;
+        let order = match cell.inline.cmp(&key[..cell.inline.len().min(key.len())]) {
+            Ordering::Equal => cell.read(pager)?.as_ref().cmp(key),
+            order => order,
+        };
+        if order.is_le() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    branch_child(&page, page_id, &header, lo).map(|child| (lo, child))
+}
+
+/// Child `idx` of an internal page (`0` = `leftmost_child`, `i + 1` = `cell[i].right_child`).
+fn branch_child(
     page: &[u8; PAGE_SIZE],
     page_id: u32,
-    target_key: &[u8],
-) -> Result<(usize, u32), StorageError> {
-    let header = PageHeader::decode(page, page_id)?;
-    search_internal_branch_with_header(page, page_id, &header, target_key)
+    header: &PageHeader,
+    idx: usize,
+) -> Result<u32, StorageError> {
+    if idx == 0 {
+        if header.aux1 == INVALID_PAGE_ID {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: "internal node has invalid leftmost_child 0".to_owned(),
+            });
+        }
+        return Ok(header.aux1);
+    }
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+    let (off, len) = read_slot(page, page_id, count, fe, idx - 1)?;
+    Ok(parse_internal_cell(&page[off..off + len], page_id)?.right_child)
 }
 
 /// Finds the child branch index in an internal page whose `PageHeader` was already decoded.
@@ -560,7 +896,7 @@ fn search_internal_branch_with_header(
     page: &[u8; PAGE_SIZE],
     page_id: u32,
     header: &PageHeader,
-    target_key: &[u8],
+    target_key: ShortKey<'_>,
 ) -> Result<(usize, u32), StorageError> {
     let (cell_count, free_end) = unpack_aux0(header.aux0);
     let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
@@ -572,27 +908,14 @@ fn search_internal_branch_with_header(
         let mid = lo + (hi - lo) / 2;
         let (off, len) = read_slot(page, page_id, count, fe, mid)?;
         let cell = parse_internal_cell(&page[off..off + len], page_id)?;
-        if cell.key <= target_key {
+        if cell.key.compare(target_key).is_le() {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
 
-    if lo == 0 {
-        let leftmost = header.aux1;
-        if leftmost == INVALID_PAGE_ID {
-            return Err(StorageError::CorruptPage {
-                page_id,
-                reason: "internal node has invalid leftmost_child 0".to_owned(),
-            });
-        }
-        Ok((0, leftmost))
-    } else {
-        let (off, len) = read_slot(page, page_id, count, fe, lo - 1)?;
-        let cell = parse_internal_cell(&page[off..off + len], page_id)?;
-        Ok((lo, cell.right_child))
-    }
+    branch_child(page, page_id, header, lo).map(|child| (lo, child))
 }
 
 /// Tries inserting a pre-encoded cell into a slotted page at `insert_idx`, compacting first if needed.
@@ -867,7 +1190,7 @@ fn free_overflow_chain<P: PageAccess + ?Sized>(
     Ok(())
 }
 
-/// Encodes a leaf cell, spilling values larger than `MAX_INLINE_VALUE_BYTES` into overflow pages.
+/// Encodes a leaf cell. What of the value or of the key is too long for it goes to overflow pages.
 fn build_leaf_cell<P: PageAccess + ?Sized>(
     pager: &mut P,
     key: &[u8],
@@ -889,19 +1212,31 @@ fn build_leaf_cell<P: PageAccess + ?Sized>(
         });
     }
 
-    if value.len() <= MAX_INLINE_VALUE_BYTES {
-        Ok(encode_inline_leaf_cell(key, value))
+    let has_tail = key.len() > MAX_INLINE_KEY_BYTES;
+    let key_bytes = if has_tail {
+        8 + MAX_INLINE_KEY_BYTES
     } else {
-        let prefix = &value[..OVERFLOW_INLINE_PREFIX];
-        let tail = &value[OVERFLOW_INLINE_PREFIX..];
-        let head = write_overflow_chain(pager, tail)?;
-        Ok(encode_overflow_leaf_cell(
-            key,
-            prefix,
-            value.len() as u32,
-            head,
-        ))
+        key.len()
+    };
+    let overflow =
+        if value.len() <= MAX_INLINE_VALUE_BYTES && 6 + key_bytes + value.len() <= MAX_CELL_BYTES {
+            None
+        } else {
+            let head = write_overflow_chain(pager, &value[OVERFLOW_INLINE_PREFIX..])?;
+            Some((value.len() as u32, head))
+        };
+    let inline_val = match overflow {
+        None => value,
+        Some(_) => &value[..OVERFLOW_INLINE_PREFIX],
+    };
+    if has_tail {
+        let key_head = write_overflow_chain(pager, &key[MAX_INLINE_KEY_BYTES..])?;
+        return Ok(encode_tailed_leaf_cell(key, key_head, inline_val, overflow));
     }
+    Ok(match overflow {
+        None => encode_inline_leaf_cell(key, inline_val),
+        Some((total, head)) => encode_overflow_leaf_cell(key, inline_val, total, head),
+    })
 }
 
 /// Chooses the split index `k` in `1..cells.len()` for splitting a leaf cell list.
@@ -1035,6 +1370,49 @@ fn leaf_layout(
     Ok((count, free_end, header))
 }
 
+/// Checks the overflow chain `(length of the whole, first page)` of a value or key of which the cell
+/// has `inline_len` bytes, and adds its pages to those that the tree owns.
+fn own_chain<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    (total, head): (u32, u32),
+    inline_len: usize,
+    seen: &mut HashSet<u32>,
+    owned_pages: &mut Vec<u32>,
+    stats: &mut BTreeStats,
+) -> Result<(), StorageError> {
+    let corrupt = |page_id: u32, reason: String| StorageError::CorruptPage { page_id, reason };
+    let mut cur = head;
+    let mut bytes = inline_len;
+    let max_hops = pager.superblock().total_pages;
+    let mut hops = 0u32;
+    while cur != INVALID_PAGE_ID {
+        if hops >= max_hops || !seen.insert(cur) {
+            let reason = "cycle or shared page in overflow chain".to_owned();
+            return Err(corrupt(cur, reason));
+        }
+        hops += 1;
+        owned_pages.push(cur);
+        stats.overflow_pages += 1;
+
+        let header = PageHeader::decode(pager.read_page(cur)?, cur)?;
+        if header.page_type != PageType::Overflow {
+            let reason = format!("expected Overflow page, got {:?}", header.page_type);
+            return Err(corrupt(cur, reason));
+        }
+        let chunk = header.aux0 as usize;
+        if chunk == 0 || chunk > OVERFLOW_PAYLOAD_CAPACITY {
+            return Err(corrupt(cur, format!("invalid overflow chunk_len {chunk}")));
+        }
+        bytes += chunk;
+        cur = header.aux1;
+    }
+    if bytes != total as usize {
+        let reason = format!("overflow chain byte count {bytes} != declared {total}");
+        return Err(corrupt(head, reason));
+    }
+    Ok(())
+}
+
 pub struct BTree;
 
 impl BTree {
@@ -1062,7 +1440,7 @@ impl BTree {
             match header.page_type {
                 PageType::BTreeLeaf => return Ok((cur, path)),
                 PageType::BTreeInternal => {
-                    let (branch_idx, child) = search_internal_branch(page, cur, key)?;
+                    let (branch_idx, child) = find_branch(pager, cur, key)?;
                     path.push((cur, branch_idx));
                     cur = child;
                 }
@@ -1095,8 +1473,10 @@ impl BTree {
             match header.page_type {
                 PageType::BTreeLeaf => return Ok(cur),
                 PageType::BTreeInternal => {
-                    let (_, child) = search_internal_branch(page, cur, key)?;
-                    cur = child;
+                    cur = match ShortKey::new(key) {
+                        Some(key) => search_internal_branch_with_header(page, cur, &header, key)?.1,
+                        None => find_branch(pager, cur, key)?.1,
+                    };
                 }
                 other => {
                     return Err(StorageError::CorruptPage {
@@ -1166,6 +1546,13 @@ impl BTree {
         P: PageAccess + ?Sized,
         F: FnOnce(&[u8]) -> Result<T, StorageError>,
     {
+        let Some(short) = ShortKey::new(key) else {
+            let leaf_id = Self::find_leaf(pager, root_page_id, key)?;
+            return match find_in_leaf(pager, leaf_id, key)? {
+                Ok(slot) => f(&read_entry(pager, leaf_id, slot)?.1).map(Some),
+                Err(_) => Ok(None),
+            };
+        };
         let mut overflow_state: Option<(Vec<u8>, u32, u32)> = None;
 
         if let Some(hint_pid) = *leaf_hint {
@@ -1187,7 +1574,7 @@ impl BTree {
                 if count > 0 {
                     let (f_off, f_len) = read_slot(page, hint_pid, count, free_end, 0)?;
                     let first_cell = parse_leaf_cell(&page[f_off..f_off + f_len], hint_pid)?;
-                    match key.cmp(first_cell.key) {
+                    match first_cell.key.compare(short).reverse() {
                         Ordering::Less => {}
                         Ordering::Equal => match first_cell.overflow {
                             None => return Ok(Some(f(first_cell.inline_val)?)),
@@ -1200,7 +1587,7 @@ impl BTree {
                             let (l_off, l_len) =
                                 read_slot(page, hint_pid, count, free_end, count - 1)?;
                             let last_cell = parse_leaf_cell(&page[l_off..l_off + l_len], hint_pid)?;
-                            match key.cmp(last_cell.key) {
+                            match last_cell.key.compare(short).reverse() {
                                 Ordering::Greater if header.aux2 == INVALID_PAGE_ID => {
                                     // Behind the last key of the last leaf.
                                     return Ok(None);
@@ -1222,7 +1609,7 @@ impl BTree {
                                         count,
                                         free_end,
                                         1..(count - 1),
-                                        key,
+                                        short,
                                     )? {
                                         LeafCellMatch::Inline(val) => return Ok(Some(f(val)?)),
                                         LeafCellMatch::Overflow {
@@ -1264,7 +1651,7 @@ impl BTree {
                     let (f_off, f_len) = read_slot(page, next_leaf_candidate, count, free_end, 0)?;
                     let first_cell =
                         parse_leaf_cell(&page[f_off..f_off + f_len], next_leaf_candidate)?;
-                    match key.cmp(first_cell.key) {
+                    match first_cell.key.compare(short).reverse() {
                         Ordering::Less => {
                             // Strictly between adjacent leaves `hint_pid` and `next_leaf_candidate`.
                             return Ok(None);
@@ -1284,7 +1671,7 @@ impl BTree {
                                 read_slot(page, next_leaf_candidate, count, free_end, count - 1)?;
                             let last_cell =
                                 parse_leaf_cell(&page[l_off..l_off + l_len], next_leaf_candidate)?;
-                            match key.cmp(last_cell.key) {
+                            match last_cell.key.compare(short).reverse() {
                                 Ordering::Greater => {}
                                 Ordering::Equal => {
                                     *leaf_hint = Some(next_leaf_candidate);
@@ -1307,7 +1694,7 @@ impl BTree {
                                         count,
                                         free_end,
                                         1..(count - 1),
-                                        key,
+                                        short,
                                     )? {
                                         LeafCellMatch::Inline(val) => return Ok(Some(f(val)?)),
                                         LeafCellMatch::Overflow {
@@ -1341,7 +1728,8 @@ impl BTree {
                         *leaf_hint = Some(cur);
                         let (cc, fe) = unpack_aux0(header.aux0);
                         let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
-                        match find_cell_in_leaf_range(page, cur, count, free_end, 0..count, key)? {
+                        match find_cell_in_leaf_range(page, cur, count, free_end, 0..count, short)?
+                        {
                             LeafCellMatch::Inline(val) => return Ok(Some(f(val)?)),
                             LeafCellMatch::Overflow {
                                 inline_prefix,
@@ -1356,7 +1744,7 @@ impl BTree {
                     }
                     PageType::BTreeInternal => {
                         let (_, child) =
-                            search_internal_branch_with_header(page, cur, &header, key)?;
+                            search_internal_branch_with_header(page, cur, &header, short)?;
                         cur = child;
                     }
                     other => {
@@ -1419,8 +1807,7 @@ impl BTree {
         key: &[u8],
     ) -> Result<bool, StorageError> {
         let leaf_id = Self::find_leaf(pager, root_page_id, key)?;
-        let page = pager.read_page(leaf_id)?;
-        Ok(search_leaf(page, leaf_id, key)?.is_ok())
+        Ok(find_in_leaf(pager, leaf_id, key)?.is_ok())
     }
 
     /// [`Self::contains_key`] that first looks at the leaf in `leaf_hint`, and leaves there the one
@@ -1432,18 +1819,18 @@ impl BTree {
         leaf_hint: &mut Option<u32>,
     ) -> Result<bool, StorageError> {
         if let Some(leaf_id) = *leaf_hint
+            && let Some(key) = ShortKey::new(key)
             && let Some(slot) = search_leaf_if_owner(pager.read_page(leaf_id)?, leaf_id, key)?
         {
             return Ok(slot.is_ok());
         }
         let leaf_id = Self::find_leaf(pager, root_page_id, key)?;
         *leaf_hint = Some(leaf_id);
-        let page = pager.read_page(leaf_id)?;
-        Ok(search_leaf(page, leaf_id, key)?.is_ok())
+        Ok(find_in_leaf(pager, leaf_id, key)?.is_ok())
     }
 
     /// O(log N) existence check returning `true` iff at least one key exists in
-    /// `[start_key..end_key]` without allocating key/value buffers or touching overflow pages.
+    /// `[start_key..end_key]` without reading values.
     #[allow(clippy::too_many_arguments)]
     pub fn has_key_in_range<P: PageAccess + ?Sized>(
         pager: &mut P,
@@ -1463,8 +1850,7 @@ impl BTree {
 
         let (mut cur, mut start_slot) = if let Some(sk) = start_key {
             let leaf_id = Self::find_leaf(pager, root_page_id, sk)?;
-            let page = pager.read_page(leaf_id)?;
-            let slot_idx = match search_leaf(page, leaf_id, sk)? {
+            let slot_idx = match find_in_leaf(pager, leaf_id, sk)? {
                 Ok(idx) => {
                     if start_inclusive {
                         idx
@@ -1540,10 +1926,10 @@ impl BTree {
             let (cc, fe) = unpack_aux0(header.aux0);
             let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
             if start_slot < count {
-                let (off, len) = read_slot(page, cur, count, free_end, start_slot)?;
-                let cell = parse_leaf_cell(&page[off..off + len], cur)?;
+                // Checks the cell also without an upper bound.
+                leaf_cell_at(page, cur, count, free_end, start_slot)?;
                 if let Some(ek) = end_key {
-                    return Ok(match cell.key.cmp(ek) {
+                    return Ok(match compare_slot(pager, cur, start_slot, ek)? {
                         Ordering::Less => true,
                         Ordering::Equal => end_inclusive,
                         Ordering::Greater => false,
@@ -1566,13 +1952,14 @@ impl BTree {
         leaf_hint: &mut Option<u32>,
     ) -> Result<(u32, Result<usize, usize>), StorageError> {
         if let Some(leaf_id) = *leaf_hint
+            && let Some(key) = ShortKey::new(key)
             && let Some(slot) = search_leaf_if_owner(pager.read_page(leaf_id)?, leaf_id, key)?
         {
             return Ok((leaf_id, slot));
         }
         let leaf_id = Self::find_leaf(pager, root_page_id, key)?;
         *leaf_hint = Some(leaf_id);
-        let slot = search_leaf(pager.read_page(leaf_id)?, leaf_id, key)?;
+        let slot = find_in_leaf(pager, leaf_id, key)?;
         Ok((leaf_id, slot))
     }
 
@@ -1613,10 +2000,10 @@ impl BTree {
                 if !overwrite {
                     return Ok((root_page_id, true));
                 }
-                let old_overflow = {
+                let old_chains = {
                     let leaf = pager.read_page(leaf_id)?;
                     let (count, free_end, _) = leaf_layout(leaf, leaf_id)?;
-                    leaf_cell_at(leaf, leaf_id, count, free_end, existing_idx)?.overflow
+                    leaf_cell_at(leaf, leaf_id, count, free_end, existing_idx)?.chains()
                 };
 
                 let new_cell = build_leaf_cell(pager, key, value)?;
@@ -1644,7 +2031,7 @@ impl BTree {
                     )?
                 };
 
-                if let Some((_, old_head)) = old_overflow {
+                for old_head in old_chains {
                     free_overflow_chain(pager, old_head)?;
                 }
                 Ok((new_root, true))
@@ -1696,7 +2083,10 @@ impl BTree {
         let right_cells = cells.split_off(split_idx);
         let left_cells = cells;
 
-        let promoted_key = parse_leaf_cell(&right_cells[0], left_leaf_id)?.key.to_vec();
+        let promoted_key = parse_leaf_cell(&right_cells[0], left_leaf_id)?
+            .key
+            .read(pager)?
+            .into_owned();
 
         let right_leaf_id = pager.alloc_page()?;
         let left_page = rebuild_leaf_page(left_leaf_id, prev_leaf, right_leaf_id, &left_cells)?;
@@ -1723,8 +2113,8 @@ impl BTree {
         }
 
         // Propagate `(promoted_key, right_child)` upward through parent internal nodes.
+        let mut new_cell = build_internal_cell(pager, &promoted_key, right_leaf_id)?;
         let mut sep_key = promoted_key;
-        let mut right_child = right_leaf_id;
         let mut child_height = 0u32;
 
         while let Some((parent_id, _)) = path.pop() {
@@ -1741,8 +2131,7 @@ impl BTree {
             }
             let leftmost_child = parent_hdr.aux1;
             let parent_height = parent_hdr.aux2;
-            let (insert_idx, _) = search_internal_branch(parent.as_ref(), parent_id, &sep_key)?;
-            let new_cell = encode_internal_cell(&sep_key, right_child);
+            let (insert_idx, _) = find_branch(pager, parent_id, &sep_key)?;
 
             if try_insert_cell_at(parent.as_mut(), parent_id, insert_idx, &new_cell)? {
                 pager.write_page(parent_id, parent)?;
@@ -1755,9 +2144,9 @@ impl BTree {
             let mid = choose_internal_split_index(&p_cells, parent_id)?;
 
             let mut tail = p_cells.split_off(mid);
-            let mid_cell = tail.remove(0);
+            let mut mid_cell = tail.remove(0);
             let mid_parsed = parse_internal_cell(&mid_cell, parent_id)?;
-            let next_sep_key = mid_parsed.key.to_vec();
+            let next_sep_key = mid_parsed.key.read(pager)?.into_owned();
             let right_leftmost = mid_parsed.right_child;
 
             let right_internal_id = pager.alloc_page()?;
@@ -1768,16 +2157,17 @@ impl BTree {
             pager.write_page(parent_id, left_internal)?;
             pager.write_page(right_internal_id, right_internal)?;
 
+            // It goes up as it is, with the chain of a long key.
+            mid_cell[2..6].copy_from_slice(&right_internal_id.to_le_bytes());
+            new_cell = mid_cell;
             sep_key = next_sep_key;
-            right_child = right_internal_id;
             child_height = parent_height;
         }
 
         // Root itself split -> allocate a new root internal node one level higher.
         let new_root_id = pager.alloc_page()?;
-        let root_cell = encode_internal_cell(&sep_key, right_child);
         let new_root =
-            rebuild_internal_page(new_root_id, root_page_id, child_height + 1, &[root_cell])?;
+            rebuild_internal_page(new_root_id, root_page_id, child_height + 1, &[new_cell])?;
         pager.write_page(new_root_id, new_root)?;
         Ok(new_root_id)
     }
@@ -1807,12 +2197,12 @@ impl BTree {
         };
         let leaf = pager.read_page(leaf_id)?;
         let (count, free_end, leaf_hdr) = leaf_layout(leaf, leaf_id)?;
-        let overflow = leaf_cell_at(leaf, leaf_id, count, free_end, slot_idx)?.overflow;
+        let chains = leaf_cell_at(leaf, leaf_id, count, free_end, slot_idx)?.chains();
 
         edit_page(pager, leaf_id, |leaf| {
             remove_slot_at(leaf, leaf_id, slot_idx)
         })?;
-        if let Some((_, head)) = overflow {
+        for head in chains {
             free_overflow_chain(pager, head)?;
         }
 
@@ -1879,14 +2269,17 @@ impl BTree {
                 continue;
             }
 
+            // The separator that goes with the child: its own, or the next one for the leftmost.
+            let slot = branch_idx.saturating_sub(1);
+            let (off, len) = read_slot(parent.as_ref(), parent_id, p_count, p_free_end, slot)?;
+            let cell = parse_internal_cell(&parent[off..off + len], parent_id)?;
+            let (tail, right_child) = (cell.key.tail, cell.right_child);
             if branch_idx == 0 {
-                let (off, len) = read_slot(parent.as_ref(), parent_id, p_count, p_free_end, 0)?;
-                let new_leftmost =
-                    parse_internal_cell(&parent[off..off + len], parent_id)?.right_child;
-                parent[24..28].copy_from_slice(&new_leftmost.to_le_bytes());
-                remove_slot_at(parent.as_mut(), parent_id, 0)?;
-            } else {
-                remove_slot_at(parent.as_mut(), parent_id, branch_idx - 1)?;
+                parent[24..28].copy_from_slice(&right_child.to_le_bytes());
+            }
+            remove_slot_at(parent.as_mut(), parent_id, slot)?;
+            if let Some((_, head)) = tail {
+                free_overflow_chain(pager, head)?;
             }
 
             let new_p_count = p_count - 1;
@@ -1977,8 +2370,7 @@ impl BTree {
         // Locate starting (leaf_id, slot_idx).
         let (mut cur, mut start_slot) = if let Some(sk) = start_key {
             let leaf_id = Self::find_leaf(pager, root_page_id, sk)?;
-            let page = pager.read_page(leaf_id)?;
-            let slot_idx = match search_leaf(page, leaf_id, sk)? {
+            let slot_idx = match find_in_leaf(pager, leaf_id, sk)? {
                 Ok(idx) => {
                     if start_inclusive {
                         idx
@@ -2036,14 +2428,10 @@ impl BTree {
         enum FastLeafOutcome {
             Done,
             NextLeaf(u32),
+            /// Overflow pages have a part of the entry in this slot.
             OverflowAt {
-                key: Vec<u8>,
-                inline_prefix: Vec<u8>,
-                total_len: u32,
-                head: u32,
-                next_slot: usize,
+                slot: usize,
                 next_leaf: u32,
-                count: usize,
             },
         }
 
@@ -2058,9 +2446,8 @@ impl BTree {
 
             // Zero-copy inline fast path: borrow the leaf page directly via `pager.read_page(cur)`
             // without any 8 KiB heap allocation or memcpy. Only if a cell spills into overflow pages
-            // (requiring `&mut pager` to walk overflow chains) do we release the borrow, materialize
-            // that overflow value, and fall back to `read_page_box` for any remaining slots on this
-            // single leaf.
+            // (requiring `&mut pager` to walk overflow chains) do we release the borrow and fall back
+            // to `read_page_box` for the remaining slots on this single leaf.
             let outcome = {
                 let page = pager.read_page(cur)?;
                 let header = PageHeader::decode(page, cur)?;
@@ -2081,8 +2468,16 @@ impl BTree {
                 for idx in start_slot..count {
                     let (off, len) = read_slot(page, cur, count, free_end, idx)?;
                     let cell = parse_leaf_cell(&page[off..off + len], cur)?;
+                    if cell.is_spilled() {
+                        step = FastLeafOutcome::OverflowAt {
+                            slot: idx,
+                            next_leaf,
+                        };
+                        break;
+                    }
+                    let key = cell.key.inline;
                     if let Some(ek) = end_key {
-                        match cell.key.cmp(ek) {
+                        match key.cmp(ek) {
                             Ordering::Greater => {
                                 step = FastLeafOutcome::Done;
                                 break;
@@ -2094,19 +2489,7 @@ impl BTree {
                             _ => {}
                         }
                     }
-                    if let Some((total_len, head)) = cell.overflow {
-                        step = FastLeafOutcome::OverflowAt {
-                            key: cell.key.to_vec(),
-                            inline_prefix: cell.inline_val.to_vec(),
-                            total_len,
-                            head,
-                            next_slot: idx + 1,
-                            next_leaf,
-                            count,
-                        };
-                        break;
-                    }
-                    results.push((cell.key.to_vec(), cell.inline_val.to_vec()));
+                    results.push((key.to_vec(), cell.inline_val.to_vec()));
                     if let Some(lim) = limit
                         && results.len() >= lim
                     {
@@ -2123,51 +2506,24 @@ impl BTree {
                     cur = next_leaf;
                     start_slot = 0;
                 }
-                FastLeafOutcome::OverflowAt {
-                    key,
-                    inline_prefix,
-                    total_len,
-                    head,
-                    next_slot,
-                    next_leaf,
-                    count,
-                } => {
-                    let value = read_overflow_value(pager, &inline_prefix, total_len, head)?;
-                    results.push((key, value));
-                    if let Some(lim) = limit
-                        && results.len() >= lim
-                    {
-                        return Ok(results);
-                    }
-                    if next_slot < count {
-                        let leaf = pager.read_page_box(cur)?;
-                        let header = PageHeader::decode(leaf.as_ref(), cur)?;
-                        let (cc, fe) = unpack_aux0(header.aux0);
-                        let (leaf_count, free_end) = validate_slotted_layout(cur, cc, fe)?;
-                        for idx in next_slot..leaf_count {
-                            let (off, len) =
-                                read_slot(leaf.as_ref(), cur, leaf_count, free_end, idx)?;
-                            let cell = parse_leaf_cell(&leaf[off..off + len], cur)?;
-                            if let Some(ek) = end_key {
-                                match cell.key.cmp(ek) {
-                                    Ordering::Greater => return Ok(results),
-                                    Ordering::Equal if !end_inclusive => return Ok(results),
-                                    _ => {}
-                                }
+                FastLeafOutcome::OverflowAt { slot, next_leaf } => {
+                    let leaf = pager.read_page_box(cur)?;
+                    let (leaf_count, free_end, _) = leaf_layout(&leaf, cur)?;
+                    for idx in slot..leaf_count {
+                        let cell = leaf_cell_at(&leaf, cur, leaf_count, free_end, idx)?;
+                        let key = cell.key.read(pager)?;
+                        if let Some(ek) = end_key {
+                            match key.as_ref().cmp(ek) {
+                                Ordering::Greater => return Ok(results),
+                                Ordering::Equal if !end_inclusive => return Ok(results),
+                                _ => {}
                             }
-                            let k = cell.key.to_vec();
-                            let v = match cell.overflow {
-                                None => cell.inline_val.to_vec(),
-                                Some((tlen, ov_head)) => {
-                                    read_overflow_value(pager, cell.inline_val, tlen, ov_head)?
-                                }
-                            };
-                            results.push((k, v));
-                            if let Some(lim) = limit
-                                && results.len() >= lim
-                            {
-                                return Ok(results);
-                            }
+                        }
+                        results.push((key.into_owned(), cell.read_value(pager)?.into_owned()));
+                        if let Some(lim) = limit
+                            && results.len() >= lim
+                        {
+                            return Ok(results);
                         }
                     }
                     cur = next_leaf;
@@ -2183,7 +2539,7 @@ impl BTree {
     /// slices in ascending key order without allocating per-entry `Vec<u8>` buffers.
     ///
     /// Returns early when `visitor` returns `Ok(false)` (stop). Falls back cleanly to overflow
-    /// materialization only on cells that spill to overflow pages.
+    /// materialization only on leaves with cells that spill to overflow pages.
     #[allow(clippy::too_many_arguments)]
     pub fn visit_range<P, F>(
         pager: &mut P,
@@ -2208,8 +2564,7 @@ impl BTree {
 
         let (mut cur, mut start_slot) = if let Some(sk) = start_key {
             let leaf_id = Self::find_leaf(pager, root_page_id, sk)?;
-            let page = pager.read_page(leaf_id)?;
-            let slot_idx = match search_leaf(page, leaf_id, sk)? {
+            let slot_idx = match find_in_leaf(pager, leaf_id, sk)? {
                 Ok(idx) => {
                     if start_inclusive {
                         idx
@@ -2266,14 +2621,10 @@ impl BTree {
         enum VisitLeafOutcome {
             Done,
             NextLeaf(u32),
+            /// Overflow pages have a part of the entry in this slot.
             OverflowAt {
-                key: Vec<u8>,
-                inline_prefix: Vec<u8>,
-                total_len: u32,
-                head: u32,
-                next_slot: usize,
+                slot: usize,
                 next_leaf: u32,
-                count: usize,
             },
         }
 
@@ -2306,8 +2657,16 @@ impl BTree {
                 for idx in start_slot..count {
                     let (off, len) = read_slot(page, cur, count, free_end, idx)?;
                     let cell = parse_leaf_cell(&page[off..off + len], cur)?;
+                    if cell.is_spilled() {
+                        step = VisitLeafOutcome::OverflowAt {
+                            slot: idx,
+                            next_leaf,
+                        };
+                        break;
+                    }
+                    let key = cell.key.inline;
                     if let Some(ek) = end_key {
-                        match cell.key.cmp(ek) {
+                        match key.cmp(ek) {
                             Ordering::Greater => {
                                 step = VisitLeafOutcome::Done;
                                 break;
@@ -2319,19 +2678,7 @@ impl BTree {
                             _ => {}
                         }
                     }
-                    if let Some((total_len, head)) = cell.overflow {
-                        step = VisitLeafOutcome::OverflowAt {
-                            key: cell.key.to_vec(),
-                            inline_prefix: cell.inline_val.to_vec(),
-                            total_len,
-                            head,
-                            next_slot: idx + 1,
-                            next_leaf,
-                            count,
-                        };
-                        break;
-                    }
-                    if !visitor(cell.key, cell.inline_val)? {
+                    if !visitor(key, cell.inline_val)? {
                         step = VisitLeafOutcome::Done;
                         break;
                     }
@@ -2345,46 +2692,21 @@ impl BTree {
                     cur = next_leaf;
                     start_slot = 0;
                 }
-                VisitLeafOutcome::OverflowAt {
-                    key,
-                    inline_prefix,
-                    total_len,
-                    head,
-                    next_slot,
-                    next_leaf,
-                    count,
-                } => {
-                    let value = read_overflow_value(pager, &inline_prefix, total_len, head)?;
-                    if !visitor(&key, &value)? {
-                        return Ok(());
-                    }
-                    if next_slot < count {
-                        let leaf = pager.read_page_box(cur)?;
-                        let header = PageHeader::decode(leaf.as_ref(), cur)?;
-                        let (cc, fe) = unpack_aux0(header.aux0);
-                        let (leaf_count, free_end) = validate_slotted_layout(cur, cc, fe)?;
-                        for idx in next_slot..leaf_count {
-                            let (off, len) =
-                                read_slot(leaf.as_ref(), cur, leaf_count, free_end, idx)?;
-                            let cell = parse_leaf_cell(&leaf[off..off + len], cur)?;
-                            if let Some(ek) = end_key {
-                                match cell.key.cmp(ek) {
-                                    Ordering::Greater => return Ok(()),
-                                    Ordering::Equal if !end_inclusive => return Ok(()),
-                                    _ => {}
-                                }
+                VisitLeafOutcome::OverflowAt { slot, next_leaf } => {
+                    let leaf = pager.read_page_box(cur)?;
+                    let (leaf_count, free_end, _) = leaf_layout(&leaf, cur)?;
+                    for idx in slot..leaf_count {
+                        let cell = leaf_cell_at(&leaf, cur, leaf_count, free_end, idx)?;
+                        let key = cell.key.read(pager)?;
+                        if let Some(ek) = end_key {
+                            match key.as_ref().cmp(ek) {
+                                Ordering::Greater => return Ok(()),
+                                Ordering::Equal if !end_inclusive => return Ok(()),
+                                _ => {}
                             }
-                            let keep_going = match cell.overflow {
-                                None => visitor(cell.key, cell.inline_val)?,
-                                Some((tlen, ov_head)) => {
-                                    let full =
-                                        read_overflow_value(pager, cell.inline_val, tlen, ov_head)?;
-                                    visitor(cell.key, &full)?
-                                }
-                            };
-                            if !keep_going {
-                                return Ok(());
-                            }
+                        }
+                        if !visitor(&key, &cell.read_value(pager)?)? {
+                            return Ok(());
                         }
                     }
                     cur = next_leaf;
@@ -2397,7 +2719,7 @@ impl BTree {
     }
 
     /// Counts matching keys in `[start_key..end_key]` directly on zero-copy leaf pages without
-    /// allocating key/value buffers or touching overflow pages.
+    /// reading values.
     #[allow(clippy::too_many_arguments)]
     pub fn count_range<P: PageAccess + ?Sized>(
         pager: &mut P,
@@ -2417,8 +2739,7 @@ impl BTree {
 
         let (mut cur, mut start_slot) = if let Some(sk) = start_key {
             let leaf_id = Self::find_leaf(pager, root_page_id, sk)?;
-            let page = pager.read_page(leaf_id)?;
-            let slot_idx = match search_leaf(page, leaf_id, sk)? {
+            let slot_idx = match find_in_leaf(pager, leaf_id, sk)? {
                 Ok(idx) => {
                     if start_inclusive {
                         idx
@@ -2504,9 +2825,12 @@ impl BTree {
             }
 
             if let Some(ek) = end_key {
-                let (last_off, last_len) = read_slot(page, cur, count, free_end, count - 1)?;
-                let last_cell = parse_leaf_cell(&page[last_off..last_off + last_len], cur)?;
-                let all_fit = match last_cell.key.cmp(ek) {
+                let last = leaf_cell_at(page, cur, count, free_end, count - 1)?.key;
+                let order = match ShortKey::new(ek) {
+                    Some(ek) => last.compare(ek),
+                    None => compare_slot(pager, cur, count - 1, ek)?,
+                };
+                let all_fit = match order {
                     Ordering::Less => true,
                     Ordering::Equal => end_inclusive,
                     Ordering::Greater => false,
@@ -2517,7 +2841,7 @@ impl BTree {
                     start_slot = 0;
                     continue;
                 }
-                let end_slot = match search_leaf(page, cur, ek)? {
+                let end_slot = match find_in_leaf(pager, cur, ek)? {
                     Ok(idx) => {
                         if end_inclusive {
                             idx + 1
@@ -2612,12 +2936,9 @@ impl BTree {
                 bound_reached: bool,
             },
             Stop,
+            /// Overflow pages have a part of the entry in this slot.
             Overflow {
                 slot: usize,
-                key: Vec<u8>,
-                prefix: Vec<u8>,
-                total_len: u32,
-                head: u32,
             },
             Seek {
                 slot: usize,
@@ -2641,8 +2962,7 @@ impl BTree {
         let (mut cur, mut cursor) = match near {
             Some(key) => {
                 let leaf = Self::find_leaf(pager, root_page_id, key)?;
-                let page = pager.read_page(leaf)?;
-                let at = match search_leaf(page, leaf, key)? {
+                let at = match find_in_leaf(pager, leaf, key)? {
                     Ok(i) if reverse => i + usize::from(bounds.upper_inclusive),
                     Ok(i) => i + usize::from(!bounds.lower_inclusive),
                     Err(i) => i,
@@ -2657,9 +2977,8 @@ impl BTree {
         let mut sibling_hops = 0u32;
 
         while cur != INVALID_PAGE_ID {
-            let (end, prev_leaf, next_leaf) = {
-                let page = pager.read_page(cur)?;
-                let (count, free_end, header) = leaf_layout(page, cur)?;
+            let (mut lo, mut hi, bound_reached) = {
+                let (count, _, _) = leaf_layout(pager.read_page(cur)?, cur)?;
                 // The window `lo..hi`: slots still to visit that are within the bounds.
                 let (mut lo, mut hi) = if reverse {
                     (0, cursor.map_or(count, |c| c.min(count)))
@@ -2667,24 +2986,21 @@ impl BTree {
                     (cursor.map_or(0, |c| c.min(count)), count)
                 };
                 let mut bound_reached = false;
-                if lo < hi {
-                    if reverse {
-                        if let Some(key) = bounds.lower
-                            && !bounds
-                                .above_lower(leaf_cell_at(page, cur, count, free_end, lo)?.key)
-                        {
-                            let at = match search_leaf(page, cur, key)? {
-                                Ok(i) => i + usize::from(!bounds.lower_inclusive),
-                                Err(i) => i,
-                            };
-                            lo = at.min(hi);
-                            bound_reached = true;
-                        }
-                    } else if let Some(key) = bounds.upper
-                        && !bounds
-                            .below_upper(leaf_cell_at(page, cur, count, free_end, hi - 1)?.key)
+                let far = if reverse { bounds.lower } else { bounds.upper };
+                if lo < hi
+                    && let Some(key) = far
+                {
+                    let edge = compare_slot(pager, cur, if reverse { lo } else { hi - 1 }, key)?;
+                    if reverse && !(edge.is_gt() || edge.is_eq() && bounds.lower_inclusive) {
+                        let at = match find_in_leaf(pager, cur, key)? {
+                            Ok(i) => i + usize::from(!bounds.lower_inclusive),
+                            Err(i) => i,
+                        };
+                        lo = at.min(hi);
+                        bound_reached = true;
+                    } else if !reverse && !(edge.is_lt() || edge.is_eq() && bounds.upper_inclusive)
                     {
-                        let at = match search_leaf(page, cur, key)? {
+                        let at = match find_in_leaf(pager, cur, key)? {
                             Ok(i) => i + usize::from(bounds.upper_inclusive),
                             Err(i) => i,
                         };
@@ -2692,6 +3008,11 @@ impl BTree {
                         bound_reached = true;
                     }
                 }
+                (lo, hi, bound_reached)
+            };
+            let (end, prev_leaf, next_leaf) = {
+                let page = pager.read_page(cur)?;
+                let (count, free_end, header) = leaf_layout(page, cur)?;
 
                 if skip > 0 {
                     let here = skip.min((hi - lo) as u64);
@@ -2709,17 +3030,11 @@ impl BTree {
                 for step in 0..hi - lo {
                     let slot = if reverse { hi - 1 - step } else { lo + step };
                     let cell = leaf_cell_at(page, cur, count, free_end, slot)?;
-                    if let Some((total_len, head)) = cell.overflow {
-                        end = LeafEnd::Overflow {
-                            slot,
-                            key: cell.key.to_vec(),
-                            prefix: cell.inline_val.to_vec(),
-                            total_len,
-                            head,
-                        };
+                    if cell.is_spilled() {
+                        end = LeafEnd::Overflow { slot };
                         break;
                     }
-                    let next = visitor(cell.key, cell.inline_val)?;
+                    let next = visitor(cell.key.inline, cell.inline_val)?;
                     if let Some(left) = limit.as_mut() {
                         *left -= 1;
                         if *left == 0 {
@@ -2744,14 +3059,8 @@ impl BTree {
 
             // An overflow entry is visited here, after the borrow of its page has ended.
             let end = match end {
-                LeafEnd::Overflow {
-                    slot,
-                    key,
-                    prefix,
-                    total_len,
-                    head,
-                } => {
-                    let value = read_overflow_value(pager, &prefix, total_len, head)?;
+                LeafEnd::Overflow { slot } => {
+                    let (key, value) = read_entry(pager, cur, slot)?;
                     let next = visitor(&key, &value)?;
                     if let Some(left) = limit.as_mut() {
                         *left -= 1;
@@ -2775,22 +3084,19 @@ impl BTree {
             match end {
                 LeafEnd::Stop => break,
                 LeafEnd::Seek { slot, target } => {
-                    let page = pager.read_page(cur)?;
-                    let (count, free_end, _) = leaf_layout(page, cur)?;
+                    let (count, _, _) = leaf_layout(pager.read_page(cur)?, cur)?;
                     // Is the target inside this leaf?
                     let here = if reverse {
-                        leaf_cell_at(page, cur, count, free_end, 0)?.key < target.as_slice()
+                        compare_slot(pager, cur, 0, &target)?.is_lt()
                     } else {
-                        leaf_cell_at(page, cur, count, free_end, count - 1)?.key
-                            >= target.as_slice()
+                        compare_slot(pager, cur, count - 1, &target)?.is_ge()
                     };
                     let leaf = if here {
                         cur
                     } else {
                         Self::find_leaf(pager, root_page_id, &target)?
                     };
-                    let page = pager.read_page(leaf)?;
-                    let at = match search_leaf(page, leaf, &target)? {
+                    let at = match find_in_leaf(pager, leaf, &target)? {
                         Ok(i) | Err(i) => i,
                     };
                     // Within one leaf the jump always moves at least one entry on.
@@ -2863,22 +3169,19 @@ impl BTree {
                         let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
                         let cell = parse_internal_cell(&page[off..off + len], pid)?;
                         stack.push(cell.right_child);
+                        if let Some((_, head)) = cell.key.tail {
+                            free_overflow_chain(pager, head)?;
+                        }
                     }
                     pager.free_page(pid)?;
                 }
                 PageType::BTreeLeaf => {
                     let (cc, fe) = unpack_aux0(header.aux0);
                     let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
-                    let mut overflow_heads = Vec::new();
                     for idx in 0..count {
-                        let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
-                        let cell = parse_leaf_cell(&page[off..off + len], pid)?;
-                        if let Some((_, head)) = cell.overflow {
-                            overflow_heads.push(head);
+                        for head in leaf_cell_at(&page, pid, count, free_end, idx)?.chains() {
+                            free_overflow_chain(pager, head)?;
                         }
-                    }
-                    for head in overflow_heads {
-                        free_overflow_chain(pager, head)?;
                     }
                     pager.free_page(pid)?;
                 }
@@ -2936,6 +3239,7 @@ impl BTree {
                                 });
                             }
                             pending.push(cell.right_child);
+                            pending.extend(cell.key.tail.map(|(_, head)| head));
                         }
                     }
                     PageType::BTreeLeaf => {
@@ -2944,7 +3248,7 @@ impl BTree {
                         for idx in 0..count {
                             let (off, len) = read_slot(page, pid, count, free_end, idx)?;
                             let cell = parse_leaf_cell(&page[off..off + len], pid)?;
-                            if let Some((_, head)) = cell.overflow {
+                            for head in cell.chains() {
                                 if head == pid {
                                     return Err(StorageError::CorruptPage {
                                         page_id: pid,
@@ -3027,6 +3331,7 @@ impl BTree {
                         let (off, len) = read_slot(page, pid, count, free_end, idx)?;
                         let cell = parse_internal_cell(&page[off..off + len], pid)?;
                         stack.push(cell.right_child);
+                        stack.extend(cell.key.tail.map(|(_, head)| head));
                     }
                 }
                 PageType::BTreeLeaf => {
@@ -3035,9 +3340,7 @@ impl BTree {
                     for idx in 0..count {
                         let (off, len) = read_slot(page, pid, count, free_end, idx)?;
                         let cell = parse_leaf_cell(&page[off..off + len], pid)?;
-                        if let Some((_, head)) = cell.overflow {
-                            stack.push(head);
-                        }
+                        stack.extend(cell.chains());
                     }
                 }
                 PageType::Overflow => {
@@ -3134,8 +3437,20 @@ impl BTree {
                     for idx in 0..count {
                         let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
                         let cell = parse_internal_cell(&page[off..off + len], pid)?;
+                        if let Some(tail) = cell.key.tail {
+                            let inline = cell.key.inline.len();
+                            own_chain(
+                                pager,
+                                tail,
+                                inline,
+                                &mut seen,
+                                &mut owned_pages,
+                                &mut stats,
+                            )?;
+                        }
+                        let key = cell.key.read(pager)?.into_owned();
                         if let Some(prev) = keys.last()
-                            && prev.as_slice() >= cell.key
+                            && *prev >= key
                         {
                             return Err(StorageError::CorruptPage {
                                 page_id: pid,
@@ -3144,7 +3459,7 @@ impl BTree {
                             });
                         }
                         if let Some(ref lo) = frame.min_bound
-                            && cell.key < lo.as_slice()
+                            && key < *lo
                         {
                             return Err(StorageError::CorruptPage {
                                 page_id: pid,
@@ -3152,14 +3467,14 @@ impl BTree {
                             });
                         }
                         if let Some(ref hi) = frame.max_bound
-                            && cell.key >= hi.as_slice()
+                            && key >= *hi
                         {
                             return Err(StorageError::CorruptPage {
                                 page_id: pid,
                                 reason: "internal separator key >= parent max bound".to_owned(),
                             });
                         }
-                        keys.push(cell.key.to_vec());
+                        keys.push(key);
                         children.push(cell.right_child);
                     }
 
@@ -3221,8 +3536,25 @@ impl BTree {
                         let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
                         live_cell_bytes += len as u64;
                         let cell = parse_leaf_cell(&page[off..off + len], pid)?;
+                        // Validates the overflow chains and accounts for their pages.
+                        for (tail, inline) in [
+                            (cell.key.tail, cell.key.inline.len()),
+                            (cell.overflow, cell.inline_val.len()),
+                        ] {
+                            if let Some(tail) = tail {
+                                own_chain(
+                                    pager,
+                                    tail,
+                                    inline,
+                                    &mut seen,
+                                    &mut owned_pages,
+                                    &mut stats,
+                                )?;
+                            }
+                        }
+                        let key = cell.key.read(pager)?;
                         if let Some(ref pk) = prev_key
-                            && pk.as_slice() >= cell.key
+                            && pk.as_slice() >= key.as_ref()
                         {
                             return Err(StorageError::CorruptPage {
                                 page_id: pid,
@@ -3230,7 +3562,7 @@ impl BTree {
                             });
                         }
                         if let Some(ref lo) = frame.min_bound
-                            && cell.key < lo.as_slice()
+                            && key.as_ref() < lo.as_slice()
                         {
                             return Err(StorageError::CorruptPage {
                                 page_id: pid,
@@ -3238,7 +3570,7 @@ impl BTree {
                             });
                         }
                         if let Some(ref hi) = frame.max_bound
-                            && cell.key >= hi.as_slice()
+                            && key.as_ref() >= hi.as_slice()
                         {
                             return Err(StorageError::CorruptPage {
                                 page_id: pid,
@@ -3247,60 +3579,11 @@ impl BTree {
                         }
 
                         stats.entry_count += 1;
-                        let val_len = match cell.overflow {
-                            None => cell.inline_val.len() as u64,
-                            Some((total_val_len, ov_head)) => {
-                                // Validate overflow chain and account for all overflow pages.
-                                let mut cur_ov = ov_head;
-                                let mut ov_bytes = cell.inline_val.len();
-                                let max_hops = pager.superblock().total_pages;
-                                let mut hops = 0u32;
-                                while cur_ov != INVALID_PAGE_ID {
-                                    if hops >= max_hops || !seen.insert(cur_ov) {
-                                        return Err(StorageError::CorruptPage {
-                                            page_id: cur_ov,
-                                            reason: "cycle or shared page in overflow chain"
-                                                .to_owned(),
-                                        });
-                                    }
-                                    hops += 1;
-                                    owned_pages.push(cur_ov);
-                                    stats.overflow_pages += 1;
-
-                                    let ov_page = pager.read_page(cur_ov)?;
-                                    let ov_hdr = PageHeader::decode(ov_page, cur_ov)?;
-                                    if ov_hdr.page_type != PageType::Overflow {
-                                        return Err(StorageError::CorruptPage {
-                                            page_id: cur_ov,
-                                            reason: format!(
-                                                "expected Overflow page, got {:?}",
-                                                ov_hdr.page_type
-                                            ),
-                                        });
-                                    }
-                                    let clen = ov_hdr.aux0 as usize;
-                                    if clen == 0 || clen > OVERFLOW_PAYLOAD_CAPACITY {
-                                        return Err(StorageError::CorruptPage {
-                                            page_id: cur_ov,
-                                            reason: format!("invalid overflow chunk_len {clen}"),
-                                        });
-                                    }
-                                    ov_bytes += clen;
-                                    cur_ov = ov_hdr.aux1;
-                                }
-                                if ov_bytes != total_val_len as usize {
-                                    return Err(StorageError::CorruptPage {
-                                        page_id: ov_head,
-                                        reason: format!(
-                                            "overflow chain byte count {ov_bytes} != declared {total_val_len}"
-                                        ),
-                                    });
-                                }
-                                u64::from(total_val_len)
-                            }
-                        };
-                        stats.logical_bytes += cell.key.len() as u64 + val_len;
-                        prev_key = Some(cell.key.to_vec());
+                        let val_len = cell
+                            .overflow
+                            .map_or(cell.inline_val.len() as u64, |(len, _)| u64::from(len));
+                        stats.logical_bytes += cell.key.len() + val_len;
+                        prev_key = Some(key.into_owned());
                     }
 
                     stats.leaf_live_bytes +=
@@ -3683,6 +3966,22 @@ mod tests {
         assert_eq!(free.len(), expected_data_pages);
     }
 }
+
+#[cfg(test)]
+impl ScanBounds<'_> {
+    fn above_lower(&self, key: &[u8]) -> bool {
+        self.lower
+            .is_none_or(|b| key > b || (self.lower_inclusive && key == b))
+    }
+
+    fn below_upper(&self, key: &[u8]) -> bool {
+        self.upper
+            .is_none_or(|b| key < b || (self.upper_inclusive && key == b))
+    }
+}
+
+#[cfg(test)]
+mod long_key_tests;
 
 #[cfg(test)]
 mod scan_ordered_tests {

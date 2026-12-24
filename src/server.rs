@@ -16,6 +16,7 @@ use crate::binary_proto::TlsServerConfig;
 use crate::catalog::{Catalog, SharedCatalog};
 use crate::error::SqlError;
 use crate::log::{self, LogLevel};
+use crate::memory::{MemoryLimits, MemoryPool, SessionMemory};
 use crate::metrics_http::MetricsHttpServer;
 use crate::observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_MAX_SLOW_LOG_BYTES, ObservabilityRegistry, SlowQueryConfig,
@@ -24,6 +25,7 @@ use crate::protocol::{
     ConnectionContext, DEFAULT_MAX_PACKET_BYTES, ServerTelemetry, encode_err_packet,
     serve_connection, write_packet,
 };
+use crate::spill::DEFAULT_MAX_SPILL_BYTES;
 use crate::storage::PersistentStoreConfig;
 
 /// Default hard cap on concurrent authenticated/handshaking connections.
@@ -78,6 +80,10 @@ pub struct ServerConfig {
     pub max_undo_bytes: Option<usize>,
     /// Bound on what one transaction may change (`None` = the catalog's own).
     pub max_transaction_bytes: Option<usize>,
+    /// What one query, and all of them together, may hold in memory.
+    pub memory_limits: MemoryLimits,
+    /// What the temporary files of one query may take on disk.
+    pub max_spill_bytes: u64,
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     /// How long a client may take from connecting to having logged in.
@@ -143,6 +149,8 @@ impl fmt::Debug for ServerConfig {
             .field("max_packet_bytes", &self.max_packet_bytes)
             .field("max_undo_bytes", &self.max_undo_bytes)
             .field("max_transaction_bytes", &self.max_transaction_bytes)
+            .field("memory_limits", &self.memory_limits)
+            .field("max_spill_bytes", &self.max_spill_bytes)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("connect_timeout", &self.connect_timeout)
@@ -196,6 +204,8 @@ impl ServerConfig {
             max_packet_bytes: DEFAULT_MAX_PACKET_BYTES,
             max_undo_bytes: None,
             max_transaction_bytes: None,
+            memory_limits: MemoryLimits::of_machine(),
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -290,6 +300,18 @@ impl ServerConfig {
 
     pub fn with_max_transaction_bytes(mut self, max_transaction_bytes: usize) -> Self {
         self.max_transaction_bytes = Some(max_transaction_bytes);
+        self
+    }
+
+    /// Limits what queries hold in memory.
+    pub fn with_memory_limits(mut self, limits: MemoryLimits) -> Self {
+        self.memory_limits = limits;
+        self
+    }
+
+    /// Limits the temporary files of one query.
+    pub fn with_max_spill_bytes(mut self, bytes: u64) -> Self {
+        self.max_spill_bytes = bytes;
         self
     }
 
@@ -812,7 +834,7 @@ impl LoopbackServer {
                         store
                             .grant(
                                 &config.user,
-                                None,
+                                Some(crate::auth::DEFAULT_ACCOUNT_HOST),
                                 None,
                                 None,
                                 crate::auth::Privilege::SUPER,
@@ -943,6 +965,9 @@ impl LoopbackServer {
         let database_for_loop = config.database.clone();
         let read_timeout = config.read_timeout;
         let write_timeout = config.write_timeout;
+        let memory_limits = config.memory_limits;
+        let max_spill_bytes = config.max_spill_bytes;
+        let query_memory = Arc::new(MemoryPool::new(memory_limits.total));
         let connect_timeout = config.connect_timeout;
 
         let accept_thread = thread::Builder::new()
@@ -966,7 +991,9 @@ impl LoopbackServer {
                         break;
                     }
 
-                    if !try_acquire_slot(&accept_active, accept_runtime_config.max_connections()) {
+                    // One more is let in, and refused after its login unless it is an administrator.
+                    let limit = accept_runtime_config.max_connections().saturating_add(1);
+                    if !try_acquire_slot(&accept_active, limit) {
                         accept_telemetry.record_rejected_limit();
                         accept_observability.record_connection_rejected();
                         let err = SqlError::too_many_connections();
@@ -1012,6 +1039,12 @@ impl LoopbackServer {
                         runtime_config: accept_runtime_config.clone(),
                         replica_controller: Some(Arc::clone(&accept_replica_ctrl)),
                         replication_server: accept_repl_server.clone(),
+                        open_connections: Arc::clone(&accept_active),
+                        max_spill_bytes,
+                        memory: SessionMemory::new(
+                            memory_limits.query,
+                            Some(Arc::clone(&query_memory)),
+                        ),
                     };
 
                     let spawn_res = thread::Builder::new()
@@ -1202,6 +1235,11 @@ impl LoopbackServer {
     /// Waits for `SHUTDOWN` or the stop file and says which asked.
     /// Meanwhile logs changes of the replication state.
     pub fn wait_for_shutdown_request(&self) -> String {
+        self.wait_for_shutdown_request_or(|| None)
+    }
+
+    /// [`Self::wait_for_shutdown_request`] that also ends when `other` names a reason to.
+    pub fn wait_for_shutdown_request_or(&self, other: impl Fn() -> Option<String>) -> String {
         let stop_file = self.catalog.data_dir().map(|dir| dir.join(STOP_FILE_NAME));
         let mut replication = String::new();
         loop {
@@ -1211,7 +1249,7 @@ impl LoopbackServer {
                 log::write(LogLevel::Info, &now);
                 replication = now;
             }
-            if let Some(requested_by) = self.cancel_registry.shutdown_requested() {
+            if let Some(requested_by) = self.cancel_registry.shutdown_requested().or_else(&other) {
                 return requested_by;
             }
             if let Some(file) = stop_file.as_ref().filter(|file| file.exists()) {

@@ -2,7 +2,16 @@
 
 A single-node relational SQL database written in safe Rust (`#![forbid(unsafe_code)]`, Rust edition 2024) for small transactional applications. RustSQL implements its own SQL parser, planner, execution engine, 8 KiB slotted-page B+ tree, binary Redo WAL, per-row lock manager with MVCC snapshots, and MySQL 8.4 classic wire protocol listener—with zero embedded database engines or upstream servers in the runtime.
 
-> **Status:** `0.1.0` Release Candidate track. RustSQL is verified on Windows desktop NVMe against MySQL Community 8.4.9 (InnoDB); Linux and constrained-host (2 vCPU / 2 GiB RAM) validation and physical power-loss testing are required before any 1.0 production claim. See [COMPATIBILITY.md](COMPATIBILITY.md) for the exact supported surface and unsupported list, and [RECOVERY.md](RECOVERY.md) for backup, crash recovery, and corruption response procedures.
+> **Status:** `0.1.0` release candidate track. The full test suite passes on Linux; macOS and Windows have not been run since the last large merges. Results are compared statement by statement with MySQL Community 8.4.10 (`tools/compare/`). Physical power-loss tests are still required before any 1.0 production claim. See [COMPATIBILITY.md](COMPATIBILITY.md) for the exact supported surface and the unsupported list, and [RECOVERY.md](RECOVERY.md) for backup, crash recovery, and corruption response.
+
+## What it does
+
+- **SQL:** joins, subqueries, common table expressions (also recursive), window functions, set operations, `ROLLUP`, views, triggers, foreign keys, `CHECK` constraints, generated and invisible columns, temporary tables, JSON with `JSON_TABLE`, full-text search, and expression, prefix and descending indexes.
+- **Transactions:** `READ COMMITTED`, `REPEATABLE READ` and `SERIALIZABLE`, row locks, savepoints, deadlock detection, and a redo log that is synced before a commit is confirmed. There are no gap locks; COMPATIBILITY.md describes what that changes.
+- **MySQL clients:** the classic protocol with text and prepared statements, TLS and client certificates, accounts with privileges down to single columns, `LOAD DATA`, and import of `mysqldump` files.
+- **Operation:** hot backup, point-in-time recovery from a log archive, asynchronous replicas, metrics for Prometheus, and a slow-query log.
+
+Stored procedures, stored functions, events, partitions, roles, a MySQL binary log and GTIDs are missing. COMPATIBILITY.md has the full list.
 
 ---
 
@@ -10,7 +19,7 @@ A single-node relational SQL database written in safe Rust (`#![forbid(unsafe_co
 
 Every major storage, durability, and concurrency choice was selected through isolated head-to-head lab experiments before engine integration:
 
-- **Safe, minimal-dependency binary (`#![forbid(unsafe_code)]`):** Compiles to a single Cargo package with audited pure-Rust dependencies (`crc32fast`, `getrandom`, `rustls`, `rustls-pemfile`, `rustls-pki-types`, `sha2`, `subtle`).
+- **Safe, minimal-dependency binary (`#![forbid(unsafe_code)]`):** Compiles to a single Cargo package with few dependencies (`crc32fast`, `getrandom`, `ring`, `rustls`, `rustls-pemfile`, `rustls-pki-types`, `sha2`, `subtle`, and `signal-hook` on Unix). All but `ring`, the cryptography below TLS, which has parts in C and assembly, are written in Rust.
 - **8 KiB Slotted-Page Mutable B+ Tree (`RSQLDB01`, `FORMAT_VERSION = 1`):**
   - IEEE CRC32 per-page checksums, overflow page chains for values above `2,000 B` (`128 B` inline prefix), bounded CLOCK page cache (`4,096` pages / `32 MiB` default, allocated lazily on touch), and on-disk free-list reclamation.
   - Rightmost-append leaf splitting (`85/15` selected in Gate B; `90/10` implemented in `src/storage/btree.rs`) achieves **`87.06%`** sequential leaf fill and **`1.272x`** space amplification factor (`-42%+` vs. symmetric `50/50` splitting) with zero regression on random inserts.
@@ -27,10 +36,10 @@ Every major storage, durability, and concurrency choice was selected through iso
   - Double-crash-safe idempotent replay distinguishes incomplete tail writes from interior corruption and fails closed on ambiguous damage.
 - **Pessimistic Per-Row Locking + In-Memory Undo MVCC + Early Lock Release (ELR):**
   - Per-row write locks `(table_id, key)` and unique-key locks use dedicated per-waiter `Condvar`s (eliminating thundering-herd wakeups) and immediate Wait-For Graph deadlock detection (aborting the youngest transaction with MySQL `1213 / 40001`).
-  - Lock-free `REPEATABLE READ` and `READ COMMITTED` snapshot reads traverse a bounded in-memory undo store (`64 MiB` default cap) without bloating on-disk B+ tree pages.
+  - Lock-free `REPEATABLE READ` and `READ COMMITTED` snapshot reads traverse a bounded in-memory undo store (`512 MiB` by default, `--max-undo-bytes`) without bloating on-disk B+ tree pages.
   - Early Lock Release hands off row locks right after FIFO WAL enqueue while keeping `visible_seq` strictly behind `synced_lsn`.
 - **Small Footprint & Fast Recovery:**
-  - **`4.08 MiB`** single release binary (`target/release/rustsql.exe`, `4,274,176 B`), **`5.93–10.36 MiB` resident RAM** (idle through 32 concurrent durable writers) vs. MySQL 8.4.9's **`440.5–522.9 MiB`** (`-98.0%` to `-98.7%`).
+  - A single binary of about 21 MB. An idle server with a new database takes 8 MiB of memory (Linux, measured 2026-12-24).
   - **`11.55 ms` abrupt-kill (`TerminateProcess`) crash recovery** to first authenticated `SELECT` vs. MySQL 8.4.9's **`1,240.19 ms`** (**`107.4x` faster**), with `0` lost acknowledged commits.
 
 ---
@@ -68,9 +77,9 @@ SQL
 
 Useful script flags: `--data-dir <PATH>`, `--continue-on-error`, `--found-rows`, `--no-backslash-escapes`.
 
-### MySQL-Compatible Loopback Server (`serve`)
+### MySQL-Compatible Server (`serve`)
 
-RustSQL binds strictly to `127.0.0.1` and **never allows a default password**. Supply the initial account password via `RUSTSQL_PASSWORD` (passing `--password` / `-p` on the command line is rejected):
+RustSQL binds to `127.0.0.1` unless `--bind-address` names another address. Other addresses need TLS (`--tls-cert`, `--tls-key`), or `--allow-insecure-non-loopback` to accept plaintext on purpose. There is **no default password**. Supply the initial account password via `RUSTSQL_PASSWORD` (passing `--password` / `-p` on the command line is rejected):
 
 ```powershell
 # PowerShell (Windows)
@@ -87,7 +96,7 @@ RUSTSQL_PASSWORD="replace-with-strong-local-secret" \
 On startup, `serve` prints a single JSON readiness line on stdout:
 
 ```json
-{"ready":true,"host":"127.0.0.1","port":3307,"database":"app_db"}
+{"ready":true,"host":"127.0.0.1","port":3307,"database":"app_db","tls":false}
 ```
 
 Connect with the Oracle MySQL 8.4 CLI, Node.js `mysql2`, or PHP `PDO_MYSQL`:
@@ -98,9 +107,9 @@ mysql --protocol=TCP --host=127.0.0.1 --port=3307 --user=app --database=app_db -
 
 `serve` logs its events (start, recovery, sign-in failures, storage errors, replication, shutdown) to stderr; `--log-level off|error|warn|info` selects how much.
 
-To stop the server cleanly, run `SHUTDOWN` (or `mysqladmin shutdown`), or create the file `rustsql.stop` in the data directory. `Ctrl+C` and `SIGTERM` end it like a crash; see [RECOVERY.md](RECOVERY.md).
+To stop the server cleanly, run `SHUTDOWN` (or `mysqladmin shutdown`), create the file `rustsql.stop` in the data directory, or, except on Windows, send it `SIGTERM` or press `Ctrl+C`; see [RECOVERY.md](RECOVERY.md).
 
-### Administration & Recovery CLI (Stage 8 Tooling)
+### Administration & Recovery CLI
 
 Run maintenance, integrity checks, offline/snapshot backups, and logical SQL migrations directly from the `rustsql` binary (see [RECOVERY.md](RECOVERY.md) for the complete operational runbook):
 
@@ -121,7 +130,36 @@ rustsql import  --data-dir ./mydb-imported --input ./mydb.sql
 
 ---
 
-## Measured Comparison vs. MySQL 8.4.9 (InnoDB)
+## Speed against MySQL 8.4
+
+`tools/compare/perf2.cjs` runs 84 kinds of statements, one at a time on one connection, on both servers in turn. Measured on 2026-12-24 with MySQL 8.4.10 on the same Linux machine (4 virtual CPUs, Intel Xeon at 2.3 GHz, 15 GB of memory), 100,000 rows in the main table; the average of two runs, in which each time is a median:
+
+| RustSQL against MySQL | Statements |
+|---|---:|
+| faster by more than 5% | 58 |
+| within 10% | 19 |
+| slower by more than 10% | 7 |
+
+The geometric mean of the times is 0.69 of MySQL's. Two of the seven are slower beyond the noise of about 20% between runs: `STR_TO_DATE` with names of months (1.4 times MySQL's time) and a join of a few rows by key (1.2 times). Some of the others:
+
+| Statement | Time relative to MySQL |
+|---|---:|
+| `COUNT(*)` of a table | 0.06 |
+| grouping by a column with many values | 0.16 |
+| `UNION` that removes duplicates | 0.24 |
+| join of three tables with `GROUP BY` | 0.33 |
+| `IN (SELECT ...)` | 0.46 |
+| `INSERT` of one row | 0.72 |
+| `INSERT` of 1,000 rows | 0.84 |
+| `DELETE` of 100 rows | 0.86 |
+| one row by primary key | 0.98 |
+| all rows of a table | 1.01 |
+
+This says nothing about many connections at once or tables larger than the memory; neither has been measured on this version.
+
+## Earlier measurements on Windows (`0.1.0-rc`)
+
+These numbers were taken at the release candidate and have not been repeated since. The server has many more features now, and its binary and its memory use have grown.
 
 All measurements below were captured live on the **same machine**, using identical Node.js `mysql2/promise` `3.27.0` workloads over loopback TCP (`127.0.0.1`), with **equal durability settings** (`innodb_flush_log_at_trx_commit=1`, `skip-log-bin`, `innodb_buffer_pool_size=64M`, `max_connections=256` on MySQL 8.4.9 vs. full WAL `sync_data()` + adaptive group commit on RustSQL):
 
@@ -160,8 +198,8 @@ All measurements below were captured live on the **same machine**, using identic
 ### Honest Caveats & Measurement Scope
 
 - **Hardware & OS:** Unconstrained Windows 11 Pro (`10.0.26300`) desktop, Intel Core i7-14700KF (28 logical CPUs), 31.8 GiB RAM, NTFS on Kingston `SNV3S2000G` NVMe, Balanced power plan, loopback TCP (`127.0.0.1`).
-- **Verification Status:** `105/105` workspace unit + integration tests passing (`0` Clippy warnings under `-D warnings`, `#![forbid(unsafe_code)]`), live verified against Oracle `mysql.exe` `8.4.9`, Node.js `mysql2` `3.27.0`, and PHP `8.2.12` `PDO_MYSQL` (`mysqlnd`), plus full offline `backup` -> `verify` -> `restore` and `dump` -> `import` 3-way canonical SHA-256 digest rehearsal.
-- **What is not yet represented:** Constrained Linux VM runs (`2 vCPU / 2 GiB`, ext4/xfs), macOS hardware benchmarks, working sets larger than RAM (`1M–10M` rows), and physical power-cut durability drills.
+- **Verification at that time:** live against Oracle `mysql.exe` `8.4.9`, Node.js `mysql2` `3.27.0`, and PHP `8.2.12` `PDO_MYSQL` (`mysqlnd`), plus full offline `backup` -> `verify` -> `restore` and `dump` -> `import` 3-way canonical SHA-256 digest rehearsal.
+- **What is not represented:** Constrained hosts (`2 vCPU / 2 GiB`), macOS hardware, working sets larger than RAM (`1M–10M` rows), and physical power-cut durability drills.
 - **Where MySQL 8.4.9 leads:** `Q2_range_500` (`0.68x–0.73x` p50, `0.89x` p99 — because InnoDB duplicates the 36-byte UUID PK inside `idx_price`, making `SELECT id, price` a covering index scan at 4.61× higher disk usage, whereas RustSQL's E05 `RowId` layout saves `-78.31%` disk space and resolves 500 primary rows) and `autocommit_durable c=32` peak throughput (`0.94x`, though RustSQL achieves lower p99 latency at `1.83 ms` vs. `1.90 ms`). RustSQL leads on `Q1`, `Q3`, `Q4`, `Q5` (`1.50x–3.08x`), explicit durable transactions (`1.12x–1.80x` across `c=1, 8, 32`), cold startup (`48.8x`), crash recovery (`107.4x`), wide-UUID storage footprint (`-78.3%`), and resident RAM (`-98.0%`).
 
 ---

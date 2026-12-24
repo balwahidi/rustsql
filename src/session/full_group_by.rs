@@ -226,7 +226,7 @@ impl Session {
                         {
                             continue;
                         }
-                        for column in &schema.columns {
+                        for (_, column) in schema.visible_columns() {
                             list.push((
                                 Expr {
                                     kind: ExprKind::Column {

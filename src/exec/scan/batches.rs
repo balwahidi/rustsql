@@ -292,7 +292,7 @@ impl<'e, 's> BatchScan<'e, 's> {
         table: &TableRead<'e, '_>,
         rows: &TableRows,
     ) -> Result<Option<Self>, SqlError> {
-        if !table.bt.is_user_table() {
+        if !table.bt.is_user_table() || key_elsewhere(&table.bt.table_name).is_some() {
             return Ok(None);
         }
         let ranges = match table.method {

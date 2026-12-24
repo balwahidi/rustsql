@@ -2281,6 +2281,7 @@ fn standby_rejects_gapped_next_gen_chunk_without_bumping_wal_generation() {
         hello.extend_from_slice(&tid);
         hello.extend_from_slice(&start_gen.to_le_bytes());
         hello.extend_from_slice(&start_lsn.to_le_bytes());
+        rustsql::replication::put_build(&mut hello);
         let mut h = [0u8; 5];
         h[0] = 1; // FRAME_SERVER_HELLO
         h[1..5].copy_from_slice(&(hello.len() as u32).to_le_bytes());

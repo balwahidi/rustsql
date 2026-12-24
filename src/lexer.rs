@@ -210,21 +210,35 @@ const RESERVED_KEYWORDS: &[&str] = &[
 
 const MAX_RESERVED_KEYWORD_LEN: usize = 17;
 
+/// Where the keywords of each letter start and end in [`RESERVED_KEYWORDS`].
+const KEYWORDS_BY_LETTER: [(u16, u16); 26] = {
+    let mut ranges = [(0u16, 0u16); 26];
+    let mut at = 0;
+    while at < RESERVED_KEYWORDS.len() {
+        let letter = (RESERVED_KEYWORDS[at].as_bytes()[0] - b'A') as usize;
+        if ranges[letter].1 == 0 {
+            ranges[letter].0 = at as u16;
+        }
+        at += 1;
+        ranges[letter].1 = at as u16;
+    }
+    ranges
+};
+
 /// Returns `true` if `word` (case-insensitively) is a reserved SQL keyword.
 pub fn is_reserved_keyword(word: &str) -> bool {
     let bytes = word.as_bytes();
     if bytes.len() < 2 || bytes.len() > MAX_RESERVED_KEYWORD_LEN || !word.is_ascii() {
         return false;
     }
-    let mut upper = [0u8; MAX_RESERVED_KEYWORD_LEN];
-    for (dst, &src) in upper.iter_mut().zip(bytes.iter()) {
-        *dst = src.to_ascii_uppercase();
-    }
-    // Valid UTF-8 because input was verified ASCII and uppercasing ASCII preserves ASCII.
-    let Ok(upper_str) = std::str::from_utf8(&upper[..bytes.len()]) else {
+    let first = bytes[0].to_ascii_uppercase();
+    if !first.is_ascii_uppercase() {
         return false;
-    };
-    RESERVED_KEYWORDS.binary_search(&upper_str).is_ok()
+    }
+    let (start, end) = KEYWORDS_BY_LETTER[usize::from(first - b'A')];
+    RESERVED_KEYWORDS[usize::from(start)..usize::from(end)]
+        .iter()
+        .any(|keyword| keyword.len() == bytes.len() && keyword.eq_ignore_ascii_case(word))
 }
 
 /// Numeric MySQL version matching `SERVER_VERSION = "8.4.9"` (`MMmmpp` = 80409) for
@@ -488,6 +502,22 @@ impl<'a> Lexer<'a> {
                 _ => return Ok(()),
             }
         }
+    }
+
+    /// The name right after the `@` of an account, which needs no quotes even where it is no
+    /// name otherwise, as in `root@127.0.0.1`.
+    pub(crate) fn next_host_name(&mut self) -> Option<Token<'a>> {
+        let (start, line, col) = (self.pos, self.line, self.col);
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+        {
+            self.bump();
+        }
+        (self.pos > start).then(|| Token {
+            kind: TokenKind::Word(&self.src[start..self.pos]),
+            span: Span::new(start, self.pos, line, col),
+        })
     }
 
     /// Reads the next token from the stream.

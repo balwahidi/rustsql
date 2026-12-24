@@ -33,6 +33,14 @@ impl TextRows {
         (self.batch.into_inner(), stream.filter(RowStream::has_begun))
     }
 
+    /// The memory of all that is here.
+    pub(crate) fn bytes(&self) -> usize {
+        let batch = self.batch.borrow().as_ref().map_or(0, |batch| {
+            batch.arena.len() + size_of_val(batch.rows.as_slice())
+        });
+        batch + self.stream.borrow().as_ref().map_or(0, RowStream::pending)
+    }
+
     /// The stream, if no result has been begun there.
     pub(super) fn stream(&self) -> Option<RefMut<'_, RowStream>> {
         let stream = self.stream.try_borrow_mut().ok()?;

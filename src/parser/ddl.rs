@@ -337,7 +337,7 @@ impl<'a> Parser<'a> {
             let key = self.parse_table_foreign_key_after_name(cname, start_span)?;
             into.foreign_keys.push(key);
         } else if self.is_kw("CHECK") {
-            let check = self.parse_check_constraint(cname, start_span)?;
+            let check = self.parse_check_constraint(cname, None, start_span)?;
             into.check_constraints.push(check);
         } else if self.is_kw("PRIMARY") {
             let span = self.advance()?.span;
@@ -600,7 +600,7 @@ impl<'a> Parser<'a> {
                 self.parse_table_foreign_key_after_name(cname, start_span)?,
             )
         } else if self.is_kw("CHECK") {
-            AlterTableAction::AddCheck(self.parse_check_constraint(cname, start_span)?)
+            AlterTableAction::AddCheck(self.parse_check_constraint(cname, None, start_span)?)
         } else if self.starts_index_definition(constraint)? {
             add_index(self.parse_index_definition(cname, start_span)?)
         } else if constraint {
@@ -948,29 +948,33 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// `[COLUMN] name {SET DEFAULT value | DROP DEFAULT | SET VISIBLE}` after `ALTER`.
+    /// `[COLUMN] name {SET DEFAULT value | DROP DEFAULT | SET {VISIBLE | INVISIBLE}}` after
+    /// `ALTER`.
     pub(super) fn parse_alter_column_default(&mut self) -> Result<AlterTableAction<'a>, SqlError> {
         let _ = self.consume_kw("COLUMN")?;
         let name = self.parse_ident()?;
-        let default = if self.consume_kw("DROP")? {
+        let mut default = None;
+        let mut default_expr = None;
+        if self.consume_kw("DROP")? {
             self.expect_kw("DEFAULT")?;
-            None
         } else {
             self.expect_kw("SET")?;
-            if self.consume_kw("VISIBLE")? {
-                // Every column is visible.
-                return Ok(AlterTableAction::Option(AlterOption::Storage));
-            }
-            if self.is_kw("INVISIBLE") {
-                return Err(SqlError::unsupported(
-                    "Invisible columns not supported",
-                    Some(self.current.span),
-                ));
+            let visible = self.consume_kw("VISIBLE")?;
+            if visible || self.consume_kw("INVISIBLE")? {
+                return Ok(AlterTableAction::SetColumnVisibility { name, visible });
             }
             self.expect_kw("DEFAULT")?;
-            Some(self.parse_expr()?)
-        };
-        Ok(AlterTableAction::AlterColumnDefault { name, default })
+            if matches!(self.current.kind, TokenKind::LParen) {
+                default_expr = Some(self.parse_default_expr()?);
+            } else {
+                default = Some(self.parse_default_literal()?);
+            }
+        }
+        Ok(AlterTableAction::AlterColumnDefault {
+            name,
+            default,
+            default_expr,
+        })
     }
 
     /// `(expr)` after `DEFAULT`.

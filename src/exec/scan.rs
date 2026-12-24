@@ -302,6 +302,29 @@ pub(super) struct Scan<'a> {
     pub(super) needed: Option<u64>,
 }
 
+/// `visit`, with the canonical key of every row noted if `noted`.
+fn noting<'f>(
+    table: &'f str,
+    noted: bool,
+    visit: &'f mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
+) -> impl FnMut(RowRef<'_>) -> Result<bool, SqlError> + 'f {
+    move |row| {
+        if noted {
+            read_log::note_key(table, row.key);
+        }
+        visit(row)
+    }
+}
+
+/// A read of an index.
+struct IndexRead<'a> {
+    idx_pos: usize,
+    /// The parts of it that are read, or `None` for all of it.
+    ranges: Option<Cow<'a, [KeyRange]>>,
+    /// Whether the index has every needed column.
+    has_all: bool,
+}
+
 /// Rows that passed a filter.
 struct FilteredRows {
     rows: Vec<Vec<Value>>,
@@ -333,6 +356,15 @@ impl Scan<'_> {
             return Ok(true);
         }
         let rows: Box<dyn Iterator<Item = &Vec<Value>>> = match &self.bt.source {
+            BoundTableSource::UserTable if key_elsewhere(&self.bt.table_name).is_some() => {
+                let mut bt = self.bt.clone();
+                let scanned = store.elsewhere(&self.bt.table_name, |s, key| {
+                    key.clone_into(&mut bt.table_name);
+                    let scan = Scan { bt: &bt, ..*self };
+                    scan.run_stored(s, width, &mut visit)
+                });
+                return scanned.unwrap_or(Ok(false));
+            }
             BoundTableSource::UserTable => {
                 return self.run_stored(store, width, &mut visit);
             }
@@ -375,32 +407,61 @@ impl Scan<'_> {
             AccessMethod::FullScan | AccessMethod::CoveringPkScan => &whole_table,
             AccessMethod::PrimaryRange { ranges, .. } => ranges,
             _ => {
-                let Some((idx_pos, ranges)) = self.covering_index() else {
+                let Some(IndexRead {
+                    idx_pos,
+                    ranges,
+                    has_all,
+                }) = self.index()
+                else {
                     return Ok(false);
                 };
                 if changes.is_none()
+                    && !read_log::recording()
                     && let QueryStore::Persistent { store, overlay, .. } = store
                 {
+                    let columns = &self.bt.schema.columns;
+                    let mut starts = Vec::with_capacity(width);
                     for range in ranges.as_deref().unwrap_or(&whole_table) {
                         let mut stopped = false;
                         let mut failure = None;
-                        store.visit_index_rows(
-                            *overlay,
-                            name,
-                            idx_pos,
-                            range.start.as_deref(),
-                            range.start_inc,
-                            range.end.as_deref(),
-                            range.end_inc,
-                            &mut |row| {
-                                let go_on = visit(RowRef::values(row)).unwrap_or_else(|err| {
-                                    failure = Some(err);
-                                    false
-                                });
-                                stopped |= !go_on;
-                                Ok(go_on)
-                            },
-                        )?;
+                        let mut go_on = |visited: Result<bool, SqlError>| {
+                            let go_on = visited.unwrap_or_else(|err| {
+                                failure = Some(err);
+                                false
+                            });
+                            stopped |= !go_on;
+                            Ok(go_on)
+                        };
+                        let (start, end) = (range.start.as_deref(), range.end.as_deref());
+                        if has_all {
+                            store.visit_index_rows(
+                                *overlay,
+                                name,
+                                idx_pos,
+                                start,
+                                range.start_inc,
+                                end,
+                                range.end_inc,
+                                self.needed,
+                                &mut |row| go_on(visit(RowRef::values(row))),
+                            )?;
+                        } else {
+                            store.visit_rows_by_index(
+                                *overlay,
+                                name,
+                                idx_pos,
+                                start,
+                                range.start_inc,
+                                end,
+                                range.end_inc,
+                                &mut |key, bytes| {
+                                    let needed = self.needed;
+                                    let row =
+                                        RowRef::encoded(bytes, columns, needed, width, &mut starts);
+                                    go_on(row.and_then(|row| visit(row.at(key))))
+                                },
+                            )?;
+                        }
                         if let Some(err) = failure {
                             return Err(err);
                         }
@@ -443,6 +504,12 @@ impl Scan<'_> {
         let schema = &self.bt.schema;
         let columns = &schema.columns;
         let key_columns = primary_key_columns(schema);
+        let mut noted = read_log::recording();
+        if noted && !read_log::has_row_keys(schema) {
+            read_log::note_whole(name);
+            noted = false;
+        }
+        let mut last_key = Vec::new();
         let mut starts = Vec::with_capacity(width);
         let mut merge = changes.map(|c| ChangeMerge::new(c, range));
         let mut stopped = false;
@@ -454,7 +521,7 @@ impl Scan<'_> {
                 let mut visit_entry = |key: &[u8], bytes: &[u8]| -> Result<bool, SqlError> {
                     if let Some(merge) = &mut merge {
                         let step = if in_key_order {
-                            merge.before(key, visit)?
+                            merge.before(key, &mut noting(name, noted, visit))?
                         } else {
                             let row = decode_row_projected(bytes, columns, key_columns, None)?;
                             merge.unordered(schema, &row.unwrap_or_default())?
@@ -463,6 +530,16 @@ impl Scan<'_> {
                             Step::Visit => {}
                             Step::Skip => return Ok(true),
                             Step::Stop => return Ok(false),
+                        }
+                    }
+                    if noted {
+                        last_key.clear();
+                        last_key.extend_from_slice(key);
+                        if in_key_order {
+                            read_log::note_key(name, key);
+                        } else {
+                            let row = decode_row_projected(bytes, columns, key_columns, None)?;
+                            read_log::note_row(name, schema, &row.unwrap_or_default())?;
                         }
                     }
                     let row = RowRef::encoded(bytes, columns, self.needed, width, &mut starts)?;
@@ -496,9 +573,15 @@ impl Scan<'_> {
                     for (key, row) in table.rows.range::<[u8], _>(bounds) {
                         let step = match merge.as_mut() {
                             None => Step::Visit,
-                            Some(merge) if in_key_order => merge.before(key, visit)?,
+                            Some(merge) if in_key_order => {
+                                merge.before(key, &mut noting(name, noted, visit))?
+                            }
                             Some(merge) => merge.unordered(schema, row)?,
                         };
+                        if noted && matches!(step, Step::Visit) {
+                            last_key.clone_from(key);
+                            read_log::note_row(name, schema, row)?;
+                        }
                         let go_on = match step {
                             Step::Visit => visit(RowRef::values(row).at(key))?,
                             Step::Skip => true,
@@ -512,24 +595,37 @@ impl Scan<'_> {
                 }
             }
         }
-        Ok(!stopped && merge.map_or(Ok(true), |m| m.rest(visit))?)
+        let went_on =
+            !stopped && merge.map_or(Ok(true), |m| m.rest(&mut noting(name, noted, visit)))?;
+        if noted && (!went_on || range.end.is_none()) {
+            let stopped_at = (!went_on).then_some(last_key.as_slice());
+            read_log::note_scan(name, range.start.as_deref(), stopped_at);
+        }
+        Ok(went_on)
     }
 
-    /// The index that has every needed column, if it is read instead of the table, and the ranges of
-    /// it that are read, or `None` for all of it.
-    fn covering_index(&self) -> Option<(usize, Option<Cow<'_, [KeyRange]>>)> {
+    /// The index that is read, instead of the table or to find rows of it.
+    fn index(&self) -> Option<IndexRead<'_>> {
         match self.method {
-            AccessMethod::CoveringIndexScan { idx_pos } => Some((*idx_pos, None)),
+            AccessMethod::CoveringIndexScan { idx_pos } => Some(IndexRead {
+                idx_pos: *idx_pos,
+                ranges: None,
+                has_all: true,
+            }),
             AccessMethod::SecondaryRange {
                 idx_pos,
                 ranges,
-                covering: true,
+                covering,
                 ..
-            } => Some((*idx_pos, Some(Cow::Borrowed(ranges)))),
+            } => Some(IndexRead {
+                idx_pos: *idx_pos,
+                ranges: Some(Cow::Borrowed(ranges)),
+                has_all: *covering,
+            }),
             AccessMethod::SecondaryRef {
                 idx_pos,
                 prefix,
-                covering: true,
+                covering,
                 ..
             } => {
                 let range = KeyRange {
@@ -538,7 +634,11 @@ impl Scan<'_> {
                     end: next_prefix_key(prefix),
                     end_inc: false,
                 };
-                Some((*idx_pos, Some(Cow::Owned(vec![range]))))
+                Some(IndexRead {
+                    idx_pos: *idx_pos,
+                    ranges: Some(Cow::Owned(vec![range])),
+                    has_all: *covering,
+                })
             }
             _ => None,
         }
@@ -554,8 +654,8 @@ impl Scan<'_> {
         limit: Option<usize>,
     ) -> Result<Option<FilteredRows>, SqlError> {
         let env = &compiler.env;
-        // An index has an order of its own, and may not have the primary key.
-        let in_key_order = self.covering_index().is_some() || self.in_key_order(store);
+        // An index has an order of its own.
+        let in_key_order = self.index().is_some() || self.in_key_order(store);
         let schema = &self.bt.schema;
         let scan = Scan {
             needed: if in_key_order {
@@ -597,7 +697,7 @@ impl Scan<'_> {
         filter: &RowFilter<'_>,
         output: Output<'e>,
     ) -> Result<Option<Scanned<'e>>, SqlError> {
-        if self.covering_index().is_none() && !self.in_key_order(store) {
+        if self.index().is_none() && !self.in_key_order(store) {
             return Ok(None);
         }
         let Some(plan) = Projection::new(compiler, output) else {
@@ -691,8 +791,16 @@ impl Scan<'_> {
     /// Whether rows are stored by their key. Otherwise the table has row ids of its own, and its
     /// primary key is an index on them.
     fn in_key_order(&self, store: &QueryStore<'_>) -> bool {
-        let name = &self.bt.table_name;
-        !self.bt.is_user_table()
+        Self::stores_by_key(store, self.bt)
+    }
+
+    fn stores_by_key(store: &QueryStore<'_>, bt: &BoundTable) -> bool {
+        let name = &bt.table_name;
+        if key_elsewhere(name).is_some() {
+            // Both kinds of store keep a table with row ids and a primary key in the same way.
+            return !bt.has_pk_map;
+        }
+        !bt.is_user_table()
             || match store {
                 QueryStore::Persistent { store, overlay, .. } => store
                     .get_entry_in_tx(*overlay, name)
@@ -1319,6 +1427,7 @@ impl<'e> Node<'e> {
                     upsert: None,
                     subq: None,
                     compiled: Some(&RowArgs { call, row, env }),
+                    memory: None,
                 },
             ),
             Self::Native(native, span) => {
@@ -3628,7 +3737,7 @@ pub(super) fn scan_base_table<'e>(
         scan.method,
         AccessMethod::FullScan | AccessMethod::CoveringPkScan | AccessMethod::PrimaryRange { .. }
     );
-    if !is_table_scan && scan.covering_index().is_none() {
+    if !is_table_scan && scan.index().is_none() {
         return Ok(None);
     }
     let compiler = Compiler::new(env);

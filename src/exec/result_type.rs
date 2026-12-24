@@ -201,6 +201,23 @@ fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
     }
 }
 
+/// Whether `chosen` is a `CASE` and all other branches are `NULL`. Its value has the common type then:
+/// that of the inner `CASE`, which has converted it. Finding the type again at every level would take
+/// the square of the depth, and read a view in the innermost one each time.
+fn has_type_of_inner_case<'e: 'x, 'x>(
+    chosen: &Expr<'_>,
+    mut branches: impl Iterator<Item = &'x Expr<'e>>,
+    digits: Digits,
+    params: &[Value],
+) -> bool {
+    digits == Digits::OfBranch
+        && matches!(chosen.kind, ExprKind::Case { .. })
+        && branches.all(|b| {
+            std::ptr::eq(&raw const b.span, &raw const chosen.span)
+                || is_untyped_null_expr(b, params)
+        })
+}
+
 /// Converts `val`, the value of `chosen`, to the result type of the whole expression, which gives one
 /// of the `branches`.
 #[allow(clippy::too_many_arguments)]
@@ -215,7 +232,7 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
     params: &[Value],
     subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<EvalValue<'a>, SqlError> {
-    if !is_converted(&val) {
+    if !is_converted(&val) || has_type_of_inner_case(chosen, branches.clone(), digits, params) {
         return Ok(val);
     }
     let result = common_type(branches, digits, scope, aliases, ctx, params, subq)?;

@@ -966,11 +966,11 @@ fn block_b6_multi_table_dml_all_backends_and_privileges() {
         query_scalar(&mut worker, "SELECT v FROM t_rw WHERE id = 1"),
         Value::Int(15)
     );
-    // Denied (1142): UPDATE t_ro (only SELECT granted)
+    // Denied (1143, as in MySQL): UPDATE t_ro (only SELECT granted)
     assert_err_code(
         &mut worker,
         "UPDATE t_rw a JOIN t_ro b ON a.id = b.id SET b.v = 0",
-        1142,
+        1143,
     );
     // Denied (1142): reading t_secret without SELECT
     assert_err_code(
@@ -2164,7 +2164,7 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         assert_eq!(rows, vec![vec![Value::BigInt(1), Value::Int(100)]]);
 
         // Prove t1 locked r_tbl(1), AND now Case 2b: t2 runs the same query while r_tbl(1) is
-        // contended -> skips row 1 and returns lock-free outer-join row (2, NULL) without hanging!
+        // contended -> as in MySQL, r_tbl(1) counts as absent and row 1 comes with NULL.
         exec_ok(&mut t2, "BEGIN");
         assert_err_code(
             &mut t2,
@@ -2177,7 +2177,7 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
              SELECT ids.id, r.v FROM ids LEFT JOIN r_tbl r ON ids.id = r.id \
              ORDER BY ids.id LIMIT 1 FOR UPDATE SKIP LOCKED",
         );
-        assert_eq!(skipped, vec![vec![Value::BigInt(2), Value::Null]]);
+        assert_eq!(skipped, vec![vec![Value::BigInt(1), Value::Null]]);
 
         exec_ok(&mut t2, "ROLLBACK");
         exec_ok(&mut t1, "ROLLBACK");

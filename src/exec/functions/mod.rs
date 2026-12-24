@@ -295,28 +295,38 @@ pub(super) struct Call<'c, 'a, 'u, 's, 'q> {
     pub subq: Option<&'c mut SubqueryExecCtx<'s, 'q>>,
     /// Gives the arguments in place of `args` and `src`.
     pub compiled: Option<&'c dyn CompiledArgs<'a>>,
+    /// The memory of the arguments that have been evaluated.
+    pub memory: Option<Charge>,
 }
+
+/// Smaller arguments are not worth the counting.
+const COUNTED_ARGUMENT_BYTES: usize = 1024;
 
 impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
     pub(super) fn value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
-        if let Some(compiled) = self.compiled {
-            return compiled.value(i);
+        let value = match self.compiled {
+            Some(compiled) => compiled.value(i)?,
+            None if choices::is_choice(&self.args[i]) && reads_numbers(self.name) => {
+                self.row().number(&self.args[i], self.subq.as_deref_mut())?
+            }
+            None => eval_expr_with_upsert(
+                &self.args[i],
+                self.scope,
+                self.src,
+                self.aliases,
+                self.ctx,
+                self.params,
+                self.context,
+                self.upsert,
+                self.subq.as_deref_mut(),
+            )?,
+        };
+        let bytes = value.owned_bytes();
+        if bytes >= COUNTED_ARGUMENT_BYTES {
+            let ctx = self.ctx;
+            (self.memory.get_or_insert_with(|| memory_charge(ctx))).add(bytes)?;
         }
-        let arg = &self.args[i];
-        if choices::is_choice(arg) && reads_numbers(self.name) {
-            return self.row().number(arg, self.subq.as_deref_mut());
-        }
-        eval_expr_with_upsert(
-            arg,
-            self.scope,
-            self.src,
-            self.aliases,
-            self.ctx,
-            self.params,
-            self.context,
-            self.upsert,
-            self.subq.as_deref_mut(),
-        )
+        Ok(value)
     }
 
     fn row(&self) -> choices::Row<'c, 'a, 'u> {

@@ -17,16 +17,16 @@ use crate::ast::{
 };
 use crate::auth::AccountStore;
 use crate::catalog::{
-    Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
-    IndexKeyPart, SharedCatalog, TABLE_KEY_SEP, TableSchema, encode_storage_table_key,
-    format_sql_literal, format_storage_key_for_stats, split_storage_table_key,
+    Catalog, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, IndexKeyPart, SharedCatalog,
+    TABLE_KEY_SEP, TableSchema, encode_storage_table_key, format_sql_literal,
+    format_storage_key_for_stats, split_storage_table_key,
 };
 use crate::error::SqlError;
-use crate::exec::EvalCtx;
+use crate::exec::{EvalCtx, change_check, resolve_constraint};
 use crate::lexer::take_next_statement;
 use crate::parser::parse_statement;
 use crate::session::sysvars::apply_session_sql_mode;
-use crate::session::{Reshape, column_extra, implicit_default, reshape};
+use crate::session::{Reshape, check_dependencies, column_extra, implicit_default, reshape};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
@@ -1234,6 +1234,9 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
                 h.update((text.len() as u32).to_le_bytes());
                 h.update(text.as_bytes());
             }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
+            }
         }
         match schema.column_default(idx) {
             None => h.update([0u8]),
@@ -1352,6 +1355,9 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             for text in [extra.default_expr.as_deref().unwrap_or(""), &extra.comment] {
                 h.update((text.len() as u32).to_le_bytes());
                 h.update(text.as_bytes());
+            }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
             }
         }
         match schema.column_default(idx) {
@@ -1492,6 +1498,9 @@ fn hash_schema_indexes_and_fks(h: &mut Sha256, schema: &TableSchema) {
             let eb = chk.expr_sql.as_bytes();
             h.update((eb.len() as u32).to_le_bytes());
             h.update(eb);
+            if !chk.enforced {
+                h.update(b"NOT ENFORCED");
+            }
         }
     }
 }
@@ -2022,10 +2031,19 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
     let mut agg_warnings = Vec::new();
     let mut agg_precheck_errors = Vec::new();
     let mut agg_safe = true;
+    if let Err(error) = check_dependencies(&sim_schema, &alter.actions) {
+        agg_precheck_errors.push(error.message);
+        agg_safe = false;
+    }
 
     for action in &alter.actions {
         let mut warnings = Vec::new();
         let mut precheck_errors = Vec::new();
+        let resolved = resolve_constraint(&sim_schema, action);
+        let action = resolved.as_ref().unwrap_or_else(|error| {
+            precheck_errors.push(error.message.clone());
+            action
+        });
         let row_count = sim_rows.len() as u64;
         let layout_mode = select_layout_mode(&sim_schema);
         let eval_ctx = EvalCtx {
@@ -2050,6 +2068,11 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         let step: Result<MigrationPreview, SqlError> = match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::CheckDefaults
+            | AlterTableAction::SetColumnVisibility { .. }
+            | AlterTableAction::AddCheck(_)
+            | AlterTableAction::DropCheck { .. }
+            | AlterTableAction::AlterCheck { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let operation = match action {
@@ -2059,8 +2082,21 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     AlterTableAction::AlterColumnDefault { name, .. } => {
                         format!("ALTER COLUMN DEFAULT {}", name.name)
                     }
+                    AlterTableAction::SetColumnVisibility { name, .. } => {
+                        format!("ALTER COLUMN VISIBILITY {}", name.name)
+                    }
                     AlterTableAction::RenameIndex { old, .. } => {
                         format!("RENAME INDEX {}", old.name)
+                    }
+                    AlterTableAction::AddCheck(check) => match &check.name {
+                        Some(name) => format!("ADD CHECK {}", name.name),
+                        None => format!("ADD CHECK {}_chk", sim_schema.name),
+                    },
+                    AlterTableAction::DropCheck { name, .. } => {
+                        format!("DROP CHECK {}", name.name)
+                    }
+                    AlterTableAction::AlterCheck { name, .. } => {
+                        format!("ALTER CHECK {}", name.name)
                     }
                     _ => "ADD PRIMARY KEY".to_owned(),
                 };
@@ -2184,6 +2220,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         Err(err) => precheck_errors.push(err.message),
                     }
                 }
+                let is_computed = col_def.is_generated() || col_def.default_expr().is_some();
                 let has_default = default_val.is_some() || col_def.default_current_timestamp;
                 // Other types get MySQL's implicit default; a zero date cannot be stored.
                 let needs_zero_date = matches!(
@@ -2194,7 +2231,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     && col_def.not_null
                     && !has_default
                     && needs_zero_date
-                    && !col_def.is_generated()
+                    && !is_computed
                 {
                     precheck_errors.push(format!(
                     "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{sim_table}' ({row_count} existing rows)"
@@ -2230,20 +2267,24 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 ));
                 }
                 let mut generated_rows = None;
-                if col_def.is_generated() && precheck_errors.is_empty() {
+                if is_computed && precheck_errors.is_empty() {
                     let mut prospective = sim_schema.clone();
                     let position = prospective.columns.len();
                     prospective.columns.push(col_def.clone());
                     let rebuilt = (|| -> Result<Vec<Vec<Value>>, SqlError> {
+                        if let Some(default) = &col_ast.default_expr {
+                            crate::exec::check_added_default(default)?;
+                        }
+                        crate::exec::check_default_exprs(&prospective, eval_ctx)?;
                         crate::session::validate_generated_col_ast(col_ast)?;
                         crate::session::validate_all_generated_columns(
                             &prospective,
                             Some(col_ast.name.span),
                         )?;
                         let mut rows = sim_rows.clone();
-                        for row in &mut rows {
+                        for (at, row) in rows.iter_mut().enumerate() {
                             row.push(Value::Null);
-                            crate::exec::compute_added_column(&prospective, row, &config)?;
+                            crate::exec::fill_added_column(&prospective, row, at + 1, eval_ctx)?;
                         }
                         if col_ast.unique {
                             let index =
@@ -2275,7 +2316,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         rows.iter()
                             .map(|row| &row[sim_schema.columns.len()])
                             .collect()
-                    } else if row_count > 0 && !col_def.is_generated() {
+                    } else if row_count > 0 && !is_computed {
                         vec![&backfill]
                     } else {
                         Vec::new()
@@ -2334,22 +2375,12 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     {
                         sim_schema.foreign_keys.push(fk_def);
                     }
-                    for chk in &col_ast.checks {
-                        let cname = chk
-                            .name
-                            .as_ref()
-                            .map(|i| i.name.as_ref().to_owned())
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "{}_chk_{}",
-                                    sim_schema.name,
-                                    sim_schema.check_constraints.len() + 1
-                                )
-                            });
-                        sim_schema.check_constraints.push(CheckConstraintDef {
-                            name: cname,
-                            expr_sql: chk.expr_sql.as_ref().to_owned(),
-                        });
+                    for check in &col_ast.checks {
+                        let action = AlterTableAction::AddCheck(check.clone());
+                        match change_check(&sim_schema, &action, || Ok(Vec::new()), eval_ctx) {
+                            Ok(changed) => sim_schema = changed.unwrap_or(sim_schema),
+                            Err(error) => precheck_errors.push(error.message),
+                        }
                     }
                     if let Some(rows) = generated_rows {
                         sim_rows = rows;
@@ -2741,6 +2772,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 key_parts,
                 unique,
                 kind,
+                span,
                 ..
             } => {
                 let (built_parts, col_indices) = match crate::session::validate_index_key_parts(
@@ -2781,7 +2813,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     format!("ADD INDEX {idx_name}")
                 };
 
-                let new_idx = IndexDef {
+                let mut new_idx = IndexDef {
                     name: idx_name.clone(),
                     columns: col_indices.clone(),
                     unique: *unique,
@@ -2789,6 +2821,12 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     kind: *kind,
                     key_parts: built_parts,
                 };
+                let config = SessionConfig::default();
+                if let Err(err) =
+                    crate::session::limit_index(&sim_schema, &mut new_idx, &config, *span)
+                {
+                    precheck_errors.push(err.message);
+                }
 
                 let mut est_bytes = 0u64;
                 if precheck_errors.is_empty() && !new_idx.is_fulltext() {
@@ -3299,88 +3337,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     } else {
                         LockRisk::MetadataOnly
                     },
-                    warnings,
-                    safe_to_execute: precheck_errors.is_empty(),
-                    precheck_errors,
-                })
-            }
-            AlterTableAction::AddCheck(chk_ast) => {
-                let name = chk_ast
-                    .name
-                    .as_ref()
-                    .map(|i| i.name.as_ref().to_owned())
-                    .unwrap_or_else(|| format!("{}_chk", sim_schema.name));
-                let operation = format!("ADD CHECK {name}");
-                let mut canonical_expr: Option<String> = None;
-                match crate::exec::validate_check_constraint_expr(
-                    &name,
-                    chk_ast.expr_sql.as_ref(),
-                    &sim_schema,
-                    eval_ctx,
-                    None,
-                ) {
-                    Ok(canonical) => canonical_expr = Some(canonical),
-                    Err(err) => precheck_errors.push(err.message),
-                }
-                if precheck_errors.is_empty() {
-                    sim_schema.check_constraints.push(CheckConstraintDef {
-                        name,
-                        expr_sql: canonical_expr
-                            .unwrap_or_else(|| chk_ast.expr_sql.as_ref().to_owned()),
-                    });
-                    sync_sim_all_tables(
-                        &mut sim_all_tables,
-                        &sim_table_key,
-                        &sim_table_key,
-                        &sim_schema,
-                    );
-                }
-                Ok(MigrationPreview {
-                    table: String::new(),
-                    operation,
-                    requires_table_rewrite: false,
-                    affected_rows: row_count,
-                    estimated_rewrite_bytes: 0,
-                    lock_risk: LockRisk::MetadataOnly,
-                    warnings,
-                    safe_to_execute: precheck_errors.is_empty(),
-                    precheck_errors,
-                })
-            }
-            AlterTableAction::DropCheck { name, .. } => {
-                let operation = format!("DROP CHECK {}", name.name);
-                let chk_pos = sim_schema
-                    .find_check_constraint(name.name.as_ref())
-                    .map(|(p, _)| p);
-                let fk_pos = sim_schema
-                    .find_foreign_key(name.name.as_ref())
-                    .map(|(p, _)| p);
-                if chk_pos.is_none() && fk_pos.is_none() {
-                    precheck_errors.push(format!(
-                        "Check constraint '{}' is not found in the table",
-                        name.name
-                    ));
-                }
-                if precheck_errors.is_empty() {
-                    if let Some(pos) = chk_pos {
-                        sim_schema.check_constraints.remove(pos);
-                    } else if let Some(pos) = fk_pos {
-                        sim_schema.foreign_keys.remove(pos);
-                    }
-                    sync_sim_all_tables(
-                        &mut sim_all_tables,
-                        &sim_table_key,
-                        &sim_table_key,
-                        &sim_schema,
-                    );
-                }
-                Ok(MigrationPreview {
-                    table: String::new(),
-                    operation,
-                    requires_table_rewrite: false,
-                    affected_rows: 0,
-                    estimated_rewrite_bytes: 0,
-                    lock_risk: LockRisk::MetadataOnly,
                     warnings,
                     safe_to_execute: precheck_errors.is_empty(),
                     precheck_errors,

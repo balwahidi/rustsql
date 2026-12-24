@@ -770,8 +770,10 @@ fn stored_expressions_refuse_constructs_with_the_codes_of_mysql() {
     run(
         &mut s,
         "CREATE TABLE u (a INT, b INT, c INT, v INT AS (a + 1), KEY k ((b + 1)), \
-         CONSTRAINT cc CHECK (c > 1))",
+         CONSTRAINT cc CHECK (c > d), d INT, e INT, CONSTRAINT ce CHECK (e > 1))",
     );
+    // MySQL 8.4: a check that reads nothing else goes with its column.
+    run(&mut s, "ALTER TABLE u DROP COLUMN e");
     refuses(
         &mut s,
         &[

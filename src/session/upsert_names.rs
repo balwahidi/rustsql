@@ -40,20 +40,6 @@ fn has_column(schema: &TableSchema, name: &str) -> bool {
         .any(|c| c.name.eq_ignore_ascii_case(name))
 }
 
-/// Calls `visit` on every column reference of `expr`, outside subqueries.
-fn each_column<'a>(
-    expr: &mut Expr<'a>,
-    visit: &mut impl FnMut(&mut Expr<'a>) -> Result<(), SqlError>,
-) -> Result<(), SqlError> {
-    match &expr.kind {
-        ExprKind::Column { .. } => return visit(expr),
-        // `VALUES(column)` names a column of the table, not of a source.
-        ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("VALUES") => return Ok(()),
-        _ => {}
-    }
-    expr.for_each_child_mut(&mut |child| each_column(child, visit))
-}
-
 impl Session {
     /// Rewrites the column aliases of a row alias to the names of the columns they stand for.
     pub(super) fn rename_row_columns<'a>(
@@ -89,15 +75,68 @@ impl Session {
                 Some(alias.span),
             ));
         }
-        if stmt.row_columns.is_empty() {
-            return Ok(None);
-        }
-        let (_, _, schema) = base?;
+        let Ok((db, _, schema)) = base else {
+            return if stmt.row_columns.is_empty() {
+                Ok(None)
+            } else {
+                Err(base.expect_err("no table"))
+            };
+        };
         let targets: Vec<String> = if stmt.columns.is_empty() {
-            schema.columns.iter().map(|c| c.name.clone()).collect()
+            schema
+                .visible_columns()
+                .map(|(_, c)| c.name.clone())
+                .collect()
         } else {
             stmt.columns.iter().map(|c| c.name.to_string()).collect()
         };
+        let unknown = |table: &Ident<'_>, column: &Ident<'_>| {
+            SqlError::unknown_column(
+                &format!("{}.{}", table.name, column.name),
+                "field list",
+                Some(column.span),
+            )
+        };
+        // The row alias has only some of the columns, but it is taken to have all of them where a
+        // subquery reads it. A column that it does not have is therefore named in full.
+        let of_table = |column: &Ident<'a>| ExprKind::Column {
+            schema: Some(Box::new(Ident {
+                name: Cow::Owned(db.clone()),
+                ..column.clone()
+            })),
+            table: Some(Ident {
+                name: Cow::Owned(schema.name.clone()),
+                ..column.clone()
+            }),
+            column: column.clone(),
+        };
+        if stmt.row_columns.is_empty() {
+            let mut renamed = stmt.clone();
+            let mut has_subquery = false;
+            for assignment in &mut renamed.on_duplicate {
+                let reads_tables = expr_has_subquery(&assignment.value);
+                has_subquery |= reads_tables;
+                self.each_outer_name(&mut assignment.value, &mut |expr, _| {
+                    let ExprKind::Column { table, column, .. } = &expr.kind else {
+                        return Ok(());
+                    };
+                    if targets.iter().any(|t| t.eq_ignore_ascii_case(&column.name)) {
+                        return Ok(());
+                    }
+                    match table {
+                        Some(table) if table.name.eq_ignore_ascii_case(&alias.name) => {
+                            return Err(unknown(table, column));
+                        }
+                        None if reads_tables && has_column(&schema, &column.name) => {
+                            expr.kind = of_table(column);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(has_subquery.then_some(renamed));
+        }
         if targets.len() != stmt.row_columns.len() {
             return Err(SqlError::new(
                 ErrorCategory::Syntax,
@@ -131,19 +170,15 @@ impl Session {
         let mut renamed = stmt.clone();
         renamed.row_columns.clear();
         for assignment in &mut renamed.on_duplicate {
-            each_column(&mut assignment.value, &mut |expr| {
+            let reads_tables = expr_has_subquery(&assignment.value);
+            self.each_outer_name(&mut assignment.value, &mut |expr, _| {
                 let ExprKind::Column { table, column, .. } = &mut expr.kind else {
                     return Ok(());
                 };
                 match table {
                     Some(table) if table.name.eq_ignore_ascii_case(&alias.name) => {
-                        let target = target_of(&column.name).ok_or_else(|| {
-                            SqlError::unknown_column(
-                                &format!("{}.{}", table.name, column.name),
-                                "field list",
-                                Some(column.span),
-                            )
-                        })?;
+                        let target =
+                            target_of(&column.name).ok_or_else(|| unknown(table, column))?;
                         column.name = Cow::Owned(target);
                     }
                     Some(_) => {}
@@ -154,6 +189,8 @@ impl Session {
                             }
                             column.name = Cow::Owned(target);
                             *table = Some(alias.clone());
+                        } else if reads_tables && has_column(&schema, &column.name) {
+                            expr.kind = of_table(column);
                         }
                     }
                 }
@@ -205,7 +242,7 @@ impl Session {
         };
         let mut rewritten = stmt.clone();
         for assignment in &mut rewritten.on_duplicate {
-            each_column(&mut assignment.value, &mut |expr| {
+            self.each_outer_name(&mut assignment.value, &mut |expr, _| {
                 let ExprKind::Column { table, column, .. } = &expr.kind else {
                     return Ok(());
                 };
@@ -289,8 +326,9 @@ impl Session {
                 raw_text: Cow::Borrowed("source"),
             }));
         let extra = wider.projection.len() - select.projection.len();
+        let wider = QueryBody::Select(Box::new(wider));
         let QueryOutput::Rows { columns, mut rows } =
-            self.exec_query_stmt(QueryRef::Select(&wider), params)?
+            self.read_and_lock(|sess| sess.exec_latest_query_body(&wider, params))?
         else {
             unreachable!("a SELECT returns rows");
         };

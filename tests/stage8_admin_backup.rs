@@ -1155,8 +1155,8 @@ fn shared_in_memory_failed_alter_add_unique_column_stays_atomic_and_cache_consis
     s1.execute_one("INSERT INTO t VALUES (1);").unwrap();
     s2.execute_one("INSERT INTO t VALUES (2);").unwrap();
 
-    // Oversized UNIQUE default exceeds the 1,536-byte secondary index key limit and must fail
-    // atomically without leaving a half-added column behind or desyncing SessionSchemaCache.
+    // A UNIQUE column of more than 3,072 bytes must fail atomically without leaving a half-added
+    // column behind or desyncing SessionSchemaCache.
     let long_default = "a".repeat(1600);
     let alter_sql =
         format!("ALTER TABLE t ADD COLUMN new_col VARCHAR(2000) UNIQUE DEFAULT '{long_default}';");

@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use crate::catalog::TableSchema;
 use crate::collation::Collation;
@@ -87,8 +88,9 @@ pub struct TableStats {
     pub row_count: u64,
     pub sample_rows: u64,
     pub analyzed_at_us: i64,
-    pub columns: Vec<ColumnStats>,
-    pub indexes: Vec<IndexStats>,
+    /// Shared, because each query takes a copy.
+    pub columns: Arc<Vec<ColumnStats>>,
+    pub indexes: Arc<Vec<IndexStats>>,
 }
 
 impl TableStats {
@@ -506,8 +508,8 @@ pub(crate) fn collect_sample_stats<E>(
         row_count,
         sample_rows,
         analyzed_at_us: now_us,
-        columns,
-        indexes,
+        columns: columns.into(),
+        indexes: indexes.into(),
     })
 }
 
@@ -1149,7 +1151,7 @@ pub fn encode_table_stats_section(
             reason: format!("table_stats '{key}' column count exceeds u16::MAX"),
         })?;
         out.extend_from_slice(&ccount.to_le_bytes());
-        for col in &stats.columns {
+        for col in stats.columns.iter() {
             out.extend_from_slice(&col.ndv.to_le_bytes());
             out.extend_from_slice(&col.null_count.to_le_bytes());
             match &col.min_val {
@@ -1184,7 +1186,7 @@ pub fn encode_table_stats_section(
             reason: format!("table_stats '{key}' index count exceeds u16::MAX"),
         })?;
         out.extend_from_slice(&icount.to_le_bytes());
-        for idx in &stats.indexes {
+        for idx in stats.indexes.iter() {
             let ib = idx.index_name.as_bytes();
             let ilen = u16::try_from(ib.len()).map_err(|_| StorageError::CorruptPage {
                 page_id: 0,
@@ -1368,8 +1370,8 @@ pub fn decode_table_stats_section(
                 row_count,
                 sample_rows,
                 analyzed_at_us,
-                columns,
-                indexes,
+                columns: columns.into(),
+                indexes: indexes.into(),
             },
         );
     }

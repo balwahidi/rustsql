@@ -575,6 +575,10 @@ impl CorrelatedQuery {
                 return None;
             }
             state.next_hash_check = check_at * 2;
+            // It would read, and lock, more than the statement needs.
+            if read_log::recording() {
+                return None;
+            }
             let max_rows = (state.runs * HASH_ROWS_PER_PROBE) as usize;
             let bt = &self.scope.tables[0];
             let seen = sq
@@ -642,6 +646,7 @@ impl CorrelatedQuery {
             json_table: None,
             outfile: None,
             calc_found_rows: false,
+            into_before_lock: false,
             lock_of: Vec::new(),
             having: None,
             order_by: Vec::new(),
