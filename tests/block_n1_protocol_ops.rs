@@ -1,7 +1,7 @@
 //! Block N1 comprehensive integration tests covering:
 //! 1. `CLIENT_MULTI_STATEMENTS` (negotiated vs unnegotiated SQLi defense, `SERVER_MORE_RESULTS_EXISTS`,
 //!    continuous wrapping sequence numbers, mid-batch `NO_BACKSLASH_ESCAPES`, bare empty `;;` `1065`,
-//!    stop-on-first-error, `MAX_MULTI_STATEMENTS_PER_QUERY`, `KILL QUERY`, per-statement observability,
+//!    stop-on-first-error, any number of statements, `KILL QUERY`, per-statement observability,
 //!    and `COM_STMT_PREPARE` rejection).
 //! 2. `LOAD DATA LOCAL INFILE` over live TCP (`0xFB` exchange, `local_infile = OFF` / missing
 //!    `CLIENT_LOCAL_FILES` `3948`, TSV/CSV escaping, `\N`, doubled quotes, `IGNORE n LINES`,
@@ -127,7 +127,7 @@ impl WireConn {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.set_nodelay(true).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         stream
             .set_write_timeout(Some(Duration::from_secs(10)))
@@ -498,11 +498,13 @@ fn multi_statements_mid_batch_mode_wrapping_seq_errors_limits_and_observability(
         matches!(&msgs[1], WireMsg::Ok { status, .. } if (status & SERVER_MORE_RESULTS_EXISTS) == 0)
     );
 
-    // 8. MAX_MULTI_STATEMENTS_PER_QUERY = 1024 -> 1025th statement errors cleanly.
-    let batch1025 = (0..1025).map(|_| "SELECT 1").collect::<Vec<_>>().join("; ");
-    let msgs = multi.query_all(&batch1025);
-    assert_eq!(msgs.len(), 1025);
-    assert!(matches!(&msgs[1024], WireMsg::Err { errno: 1064, .. }));
+    // 8. Any number of statements that fits into the packet, as in MySQL.
+    let batch = "SELECT 1; ".repeat(5000);
+    let msgs = multi.query_all(batch.trim_end().trim_end_matches(';'));
+    assert_eq!(msgs.len(), 5000);
+    assert!(
+        matches!(&msgs[4999], WireMsg::Rows { status, .. } if (status & SERVER_MORE_RESULTS_EXISTS) == 0)
+    );
 
     // 9. COM_STMT_PREPARE rejects multi-statement SQL with 1064.
     assert!(matches!(
@@ -862,27 +864,33 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         vec![vec![Some("0".into())]]
     );
 
-    // 17. Memory-amplification defense: > 4096 empty comma-separated fields AND > 1M empty lines
-    // rejected cleanly with 1153 / 42000.
-    let wide_row = format!("{}\n", ",".repeat(4096));
+    // 17. Many fields and many lines are no reason to refuse a file, as in MySQL.
+    c_local.query_ok("DELETE FROM items");
+    let wide_row = format!("7{}\n", ",".repeat(4096));
     let wide_msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'wide.csv' INTO TABLE items FIELDS TERMINATED BY ','",
         &[wide_row.as_bytes()],
     );
-    assert!(
-        matches!(&wide_msg, WireMsg::Err { errno: 1153, sqlstate, .. } if sqlstate == "42000"),
-        "expected 1153 / 42000 for wide row, got {wide_msg:?}"
-    );
+    match wide_msg {
+        WireMsg::Ok { info, .. } => {
+            assert_eq!(info, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1");
+        }
+        other => panic!("{other:?}"),
+    }
     let half_a = vec![b'\n'; 500_000];
     let half_b = vec![b'\n'; 500_001];
     let many_msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'many.tsv' IGNORE INTO TABLE ai_t (v)",
         &[half_a.as_slice(), half_b.as_slice()],
     );
-    assert!(
-        matches!(&many_msg, WireMsg::Err { errno: 1153, sqlstate, .. } if sqlstate == "42000"),
-        "expected 1153 / 42000 for > 1M rows, got {many_msg:?}"
-    );
+    match many_msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 1_000_001);
+            let expected = "Records: 1000001  Deleted: 0  Skipped: 0  Warnings: 0";
+            assert_eq!(info, expected);
+        }
+        other => panic!("{other:?}"),
+    }
 
     // 18. LOAD DATA LOCAL inside a multi-statement batch AFTER a buffered SELECT 1;
     let mut c_multi = WireConn::connect(

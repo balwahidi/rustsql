@@ -1157,7 +1157,7 @@ fn m1_load_data_update_indexes_and_indirect_1442() {
     let dir = TempDirGuard::new("load_data_idx_1442");
     let priv_dir = dir.path().join("secure_files");
     fs::create_dir_all(&priv_dir).unwrap();
-    fs::write(priv_dir.join("rows.csv"), "1,alpha\n2,beta\n").unwrap();
+    fs::write(priv_dir.join("rows.csv"), "1,alpha,x,y\n2,beta,0,0\n").unwrap();
 
     let mut server_cfg = ServerConfig::new(0, "root", "Root#1234", "default");
     server_cfg.secure_file_priv = Some(priv_dir.clone());
