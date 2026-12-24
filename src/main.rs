@@ -1123,7 +1123,12 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
             ..
         } => true,
         Statement::TableMaintenance { .. } => false,
-        Statement::CreateDatabase { .. }
+        Statement::Prepare { .. }
+        | Statement::Execute { .. }
+        | Statement::Deallocate { .. }
+        | Statement::Do(_)
+        | Statement::MissingRoutine { .. }
+        | Statement::CreateDatabase { .. }
         | Statement::AlterDatabase { .. }
         | Statement::DropDatabase { .. }
         | Statement::CreateTable(_)

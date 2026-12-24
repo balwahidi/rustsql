@@ -124,12 +124,14 @@ fn explain_rows(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
             "id",
             "select_type",
             "table",
+            "partitions",
             "type",
             "possible_keys",
             "key",
             "key_len",
             "ref",
             "rows",
+            "filtered",
             "Extra"
         ]
     );
@@ -288,10 +290,13 @@ fn e05_hybrid_rowid_wide_uuid_indexes_and_disk_size() {
 
         // Covering secondary lookup (`SELECT c1 FROM events WHERE c1 = 'grp-007'`).
         let exp_cov = explain_rows(&mut session, "SELECT c1 FROM events WHERE c1 = 'grp-007';");
-        assert_eq!(exp_cov[0][3], Value::Text("ref".into()));
-        assert_eq!(exp_cov[0][5], Value::Text("idx_c1".into()));
+        assert_eq!(exp_cov[0][4], Value::Text("ref".into()));
+        assert_eq!(exp_cov[0][6], Value::Text("idx_c1".into()));
         assert!(
-            exp_cov[0][9].as_str().unwrap_or("").contains("Using index"),
+            exp_cov[0][11]
+                .as_str()
+                .unwrap_or("")
+                .contains("Using index"),
             "expected covering index scan: {:?}",
             exp_cov[0]
         );
@@ -303,10 +308,10 @@ fn e05_hybrid_rowid_wide_uuid_indexes_and_disk_size() {
             &mut session,
             "SELECT id, payload FROM events WHERE c1 = 'grp-007' ORDER BY id;",
         );
-        assert_eq!(exp_noncov[0][3], Value::Text("ref".into()));
-        assert_eq!(exp_noncov[0][5], Value::Text("idx_c1".into()));
+        assert_eq!(exp_noncov[0][4], Value::Text("ref".into()));
+        assert_eq!(exp_noncov[0][6], Value::Text("idx_c1".into()));
         assert!(
-            !exp_noncov[0][9]
+            !exp_noncov[0][11]
                 .as_str()
                 .unwrap_or("")
                 .contains("Using index"),
@@ -838,31 +843,31 @@ fn explain_reports_const_ref_range_covering_join_and_all() {
 
     // 1. `const` on PRIMARY
     let r = explain_rows(&mut s, "SELECT * FROM items WHERE id = 1;");
-    assert_eq!(r[0][3], Value::Text("const".into()));
-    assert_eq!(r[0][5], Value::Text("PRIMARY".into()));
-    assert_eq!(r[0][7], Value::Text("const".into()));
+    assert_eq!(r[0][4], Value::Text("const".into()));
+    assert_eq!(r[0][6], Value::Text("PRIMARY".into()));
+    assert_eq!(r[0][8], Value::Text("const".into()));
 
     // 2. `const` on UNIQUE secondary index
     let r = explain_rows(&mut s, "SELECT * FROM items WHERE code = 'C2';");
-    assert_eq!(r[0][3], Value::Text("const".into()));
-    assert_eq!(r[0][5], Value::Text("code".into()));
-    assert_eq!(r[0][7], Value::Text("const".into()));
+    assert_eq!(r[0][4], Value::Text("const".into()));
+    assert_eq!(r[0][6], Value::Text("code".into()));
+    assert_eq!(r[0][8], Value::Text("const".into()));
 
     // 3. `ref` on secondary index (non-covering because `note` is selected)
     let r = explain_rows(&mut s, "SELECT id, note FROM items WHERE dept = 'books';");
-    assert_eq!(r[0][3], Value::Text("ref".into()));
-    assert_eq!(r[0][5], Value::Text("idx_dept_price".into()));
-    assert!(!r[0][9].as_str().unwrap_or("").contains("Using index"));
+    assert_eq!(r[0][4], Value::Text("ref".into()));
+    assert_eq!(r[0][6], Value::Text("idx_dept_price".into()));
+    assert!(!r[0][11].as_str().unwrap_or("").contains("Using index"));
 
     // 4. `Using index` (covering index scan: `id` is clustered PK + `dept`, `price` are in idx_dept_price!)
     let r = explain_rows(
         &mut s,
         "SELECT id, dept, price FROM items WHERE dept = 'books';",
     );
-    assert_eq!(r[0][3], Value::Text("ref".into()));
-    assert_eq!(r[0][5], Value::Text("idx_dept_price".into()));
+    assert_eq!(r[0][4], Value::Text("ref".into()));
+    assert_eq!(r[0][6], Value::Text("idx_dept_price".into()));
     assert!(
-        r[0][9].as_str().unwrap_or("").contains("Using index"),
+        r[0][11].as_str().unwrap_or("").contains("Using index"),
         "expected Using index, got {:?}",
         r[0]
     );
@@ -872,13 +877,13 @@ fn explain_reports_const_ref_range_covering_join_and_all() {
         &mut s,
         "SELECT id, note FROM items WHERE dept = 'books' AND price BETWEEN 10 AND 25;",
     );
-    assert_eq!(r[0][3], Value::Text("range".into()));
-    assert_eq!(r[0][5], Value::Text("idx_dept_price".into()));
+    assert_eq!(r[0][4], Value::Text("range".into()));
+    assert_eq!(r[0][6], Value::Text("idx_dept_price".into()));
 
     // 6. `range` on PRIMARY
     let r = explain_rows(&mut s, "SELECT * FROM items WHERE id >= 2 AND id <= 3;");
-    assert_eq!(r[0][3], Value::Text("range".into()));
-    assert_eq!(r[0][5], Value::Text("PRIMARY".into()));
+    assert_eq!(r[0][4], Value::Text("range".into()));
+    assert_eq!(r[0][6], Value::Text("PRIMARY".into()));
 
     // 7. `eq_ref` indexed nested-loop JOIN on PK!
     let r = explain_rows(
@@ -887,9 +892,9 @@ fn explain_reports_const_ref_range_covering_join_and_all() {
     );
     assert_eq!(r.len(), 2);
     assert_eq!(r[1][2], Value::Text("i".into()));
-    assert_eq!(r[1][3], Value::Text("eq_ref".into()));
-    assert_eq!(r[1][5], Value::Text("PRIMARY".into()));
-    assert_eq!(r[1][7], Value::Text("s.item_id".into()));
+    assert_eq!(r[1][4], Value::Text("eq_ref".into()));
+    assert_eq!(r[1][6], Value::Text("PRIMARY".into()));
+    assert_eq!(r[1][8], Value::Text("s.item_id".into()));
 
     // 8. `ref` indexed nested-loop JOIN on secondary index!
     let r = explain_rows(
@@ -898,18 +903,18 @@ fn explain_reports_const_ref_range_covering_join_and_all() {
     );
     assert_eq!(r.len(), 2);
     assert_eq!(r[1][2], Value::Text("s".into()));
-    assert_eq!(r[1][3], Value::Text("ref".into()));
-    assert_eq!(r[1][5], Value::Text("idx_item".into()));
-    assert_eq!(r[1][7], Value::Text("i.id".into()));
+    assert_eq!(r[1][4], Value::Text("ref".into()));
+    assert_eq!(r[1][6], Value::Text("idx_item".into()));
+    assert_eq!(r[1][8], Value::Text("i.id".into()));
 
     // 9. `ALL` full table scan on unindexed column AND under `force_full_scan = true`
     let r = explain_rows(&mut s, "SELECT * FROM items WHERE note = 'n1';");
-    assert_eq!(r[0][3], Value::Text("ALL".into()));
-    assert_eq!(r[0][5], Value::Null);
+    assert_eq!(r[0][4], Value::Text("ALL".into()));
+    assert_eq!(r[0][6], Value::Null);
 
     s.config_mut().force_full_scan = true;
     let r_forced = explain_rows(&mut s, "SELECT * FROM items WHERE id = 1;");
-    assert_eq!(r_forced[0][3], Value::Text("ALL".into()));
+    assert_eq!(r_forced[0][4], Value::Text("ALL".into()));
     assert_eq!(r_forced[0][5], Value::Null);
 }
 
@@ -1381,12 +1386,12 @@ fn stage5_queries_over_live_mysql_wire_protocol() {
         ) else {
             panic!("expected explain rows");
         };
-        assert_eq!(columns.len(), 10);
+        assert_eq!(columns.len(), 12);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0][3].as_deref(), Some("ref"));
-        assert_eq!(rows[0][5].as_deref(), Some("idx_cat"));
-        assert_eq!(rows[1][3].as_deref(), Some("ref"));
-        assert_eq!(rows[1][5].as_deref(), Some("idx_prod"));
+        assert_eq!(rows[0][4].as_deref(), Some("ref"));
+        assert_eq!(rows[0][6].as_deref(), Some("idx_cat"));
+        assert_eq!(rows[1][4].as_deref(), Some("ref"));
+        assert_eq!(rows[1][6].as_deref(), Some("idx_prod"));
 
         // 4. Error packet for NOT NULL violation over wire protocol (`1048 / 23000`).
         let WireReply::Err {

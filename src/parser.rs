@@ -7,7 +7,7 @@ use crate::ast::{
     BinaryOp, CastType, CheckConstraintAst, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
     CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt, DropIndexStmt, ExplainFormat,
     ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InlineForeignKeyAst,
-    InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause, JoinType, JsonTable,
+    InsertMode, InsertSource, InsertStmt, IntervalUnit, IntoFile, JoinClause, JoinType, JsonTable,
     JsonTableColumn, JsonTableOn, JsonTableValue, LimitClause, LimitParam, LoadDataDuplicateMode,
     LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
     PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
@@ -31,8 +31,10 @@ use ddl::{
     ASCII_DEPRECATED, BINARY_DEPRECATED, NATIONAL_DEPRECATED, NumberModifiers, TableElements,
     TableOptions,
 };
+mod dml;
 mod operators;
 mod queries;
+pub(crate) use queries::bare_select;
 
 /// Tallest syntax tree (and deepest parser recursion) a statement may have. Binding, evaluation,
 /// `Clone` and `Drop` all recurse along the tree, so `server::CONNECTION_THREAD_STACK_BYTES` is
@@ -208,6 +210,8 @@ struct Parser<'a> {
     joined_literal: Option<(usize, Cow<'a, str>)>,
     /// The next `SELECT` is the statement itself, which may say `INTO`.
     into_allowed: bool,
+    /// A `WITH` list read before it was known what it introduces.
+    pending_ctes: Option<Vec<CteDef<'a>>>,
     /// The `WINDOW` clause of the `SELECT` parsed last, for its `ORDER BY`.
     windows: Vec<(Ident<'a>, WindowSpec<'a>)>,
     /// An `OVER` in what is being parsed names a window.
@@ -236,6 +240,7 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             into_allowed: false,
+            pending_ctes: None,
             windows: Vec::new(),
             window_names_used: false,
             ddl_warnings: Vec::new(),
@@ -445,7 +450,19 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Result<Statement<'a>, SqlError> {
         match self.current.kind {
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("WITH") => self.parse_with_statement(),
             TokenKind::Word(w) if self.word_starts_query(w) => self.parse_query_statement(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("PREPARE") => self.parse_prepare(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("EXECUTE") => self.parse_execute(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("DEALLOCATE") => {
+                self.advance()?;
+                self.parse_deallocate()
+            }
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("DO") => self.parse_do(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("CALL") => self.parse_call(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("HANDLER") => {
+                Err(self.unsupported_statement("HANDLER", self.current.span))
+            }
             TokenKind::LParen => match self.parse_query_body()? {
                 QueryBody::Select(s) => Ok(Statement::Select(s)),
                 QueryBody::Union(u) => Ok(Statement::Union(u)),
@@ -594,22 +611,46 @@ impl<'a> Parser<'a> {
         } else {
             explicit_format.map_or(ExplainFormat::Traditional, |(f, _)| f)
         };
-        if analyze
+        if let Some(explained) = self.parse_explain_dml(ExplainOptions {
+            analyze,
+            format,
+            dml: None,
+        })? {
+            Ok(explained)
+        } else if analyze
             || explicit_format.is_some()
             || self.at_query_start()
             || matches!(self.current.kind, TokenKind::LParen)
         {
             let q = self.parse_query_body()?;
             Ok(Statement::Explain {
-                options: ExplainOptions { analyze, format },
+                options: ExplainOptions {
+                    analyze,
+                    format,
+                    dml: None,
+                },
                 body: Box::new(q),
             })
+        } else if self.consume_kw("FOR")? {
+            self.expect_kw("CONNECTION")?;
+            Err(self.unsupported_statement("EXPLAIN FOR CONNECTION", self.current.span))
         } else {
             let table = self.parse_qualified_table()?;
+            // A column name or a pattern may follow.
+            let like = match &self.current.kind {
+                TokenKind::StrLit(_) => {
+                    let TokenKind::StrLit(pattern) = self.advance()?.kind else {
+                        unreachable!();
+                    };
+                    Some(pattern)
+                }
+                TokenKind::Eof | TokenKind::Semicolon => None,
+                _ => Some(self.parse_ident()?.name),
+            };
             Ok(Statement::DescribeTable {
                 table,
                 full: false,
-                like: None,
+                like,
             })
         }
     }
@@ -844,6 +885,12 @@ impl<'a> Parser<'a> {
 
     fn parse_drop(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("DROP")?;
+        if self.is_kw("PREPARE") {
+            return self.parse_deallocate();
+        }
+        if let Some(statement) = self.parse_drop_routine()? {
+            return Ok(statement);
+        }
         if let Some(err) = self.stored_program_error() {
             return Err(err);
         }
@@ -1621,7 +1668,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_select_lock_clause(&mut self) -> Result<Option<SelectLockClause>, SqlError> {
+    fn parse_select_lock_clause(
+        &mut self,
+        of: &mut Vec<Ident<'a>>,
+    ) -> Result<Option<SelectLockClause>, SqlError> {
         if self.is_kw("FOR") {
             let start = self.advance()?.span;
             let (mode, mut end) = if self.is_kw("UPDATE") {
@@ -1633,6 +1683,17 @@ impl<'a> Parser<'a> {
             } else {
                 return Err(self.unexpected_token("UPDATE or SHARE"));
             };
+            if self.consume_kw("OF")? {
+                loop {
+                    let table = self.parse_qualified_table()?;
+                    end = table.table.span.end;
+                    of.push(table.table);
+                    if !matches!(self.current.kind, TokenKind::Comma) {
+                        break;
+                    }
+                    self.advance()?;
+                }
+            }
             let wait = if self.is_kw("NOWAIT") {
                 let s = self.advance()?.span;
                 end = s.end;
@@ -1667,6 +1728,9 @@ impl<'a> Parser<'a> {
 
     fn parse_with_clause(&mut self) -> Result<Vec<CteDef<'a>>, SqlError> {
         let mut ctes: Vec<CteDef<'a>> = Vec::new();
+        if let Some(parsed) = self.pending_ctes.take() {
+            return Ok(parsed);
+        }
         if !self.consume_kw("WITH")? {
             return Ok(ctes);
         }
@@ -1804,9 +1868,11 @@ impl<'a> Parser<'a> {
             let tail_limit = self.parse_limit_clause()?;
             let mut first_body = first_body;
             if let QueryBody::Select(first) = &mut first_body {
-                let lock = self.parse_select_lock_clause()?;
+                let mut lock_of = Vec::new();
+                let lock = self.parse_select_lock_clause(&mut lock_of)?;
                 if lock.is_some() || !first_parenthesized {
                     first.lock = lock;
+                    first.lock_of = lock_of;
                 }
             }
             return Ok(Self::attach_query_tail(
@@ -1879,8 +1945,20 @@ impl<'a> Parser<'a> {
         let mut distinct = false;
         let mut saw_quantifier = false;
         let mut saw_sql_no_cache = false;
+        let mut calc_found_rows = false;
         loop {
-            if !saw_quantifier && self.consume_kw("DISTINCT")? {
+            if self.consume_kw("STRAIGHT_JOIN")?
+                || self.consume_kw("HIGH_PRIORITY")?
+                || self.consume_kw("SQL_SMALL_RESULT")?
+                || self.consume_kw("SQL_BIG_RESULT")?
+                || self.consume_kw("SQL_BUFFER_RESULT")?
+            {
+                // These only advise MySQL's optimizer.
+            } else if self.consume_kw("SQL_CALC_FOUND_ROWS")? {
+                calc_found_rows = true;
+            } else if !saw_quantifier
+                && (self.consume_kw("DISTINCT")? || self.consume_kw("DISTINCTROW")?)
+            {
                 distinct = true;
                 saw_quantifier = true;
             } else if !saw_quantifier && self.consume_kw("ALL")? {
@@ -2028,8 +2106,13 @@ impl<'a> Parser<'a> {
         }
 
         let mut into = Vec::new();
+        let mut outfile = None;
         if into_allowed && self.is_kw("INTO") {
-            into = self.parse_into_variables()?;
+            if self.at_into_file()? {
+                outfile = Some(Box::new(self.parse_into_file()?));
+            } else {
+                into = self.parse_into_variables()?;
+            }
         }
 
         // `FROM DUAL` reads no table.
@@ -2094,8 +2177,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let mut lock_of = Vec::new();
         let lock = if parse_tail {
-            self.parse_select_lock_clause()?
+            self.parse_select_lock_clause(&mut lock_of)?
         } else {
             None
         };
@@ -2118,6 +2202,9 @@ impl<'a> Parser<'a> {
             rollup,
             into,
             json_table: None,
+            outfile,
+            calc_found_rows,
+            lock_of,
         })
     }
 
@@ -2159,6 +2246,9 @@ impl<'a> Parser<'a> {
                 self.expect_kw("JOIN")?;
                 (JoinType::Cross, false, false)
             } else if self.consume_kw("JOIN")? {
+                (JoinType::Inner, false, false)
+            } else if self.consume_kw("STRAIGHT_JOIN")? {
+                // Without `ON` it is a cross join, as `JOIN` is.
                 (JoinType::Inner, false, false)
             } else {
                 break;
@@ -2506,6 +2596,7 @@ impl<'a> Parser<'a> {
             return Ok(TableRef {
                 source: TableSource::Derived(Box::new(query)),
                 alias,
+                index_hints: Vec::new(),
                 lateral: lateral_span.is_some(),
                 span: Span::new(start_span.start, end, start_span.line, start_span.column),
             });
@@ -2537,13 +2628,16 @@ impl<'a> Parser<'a> {
                 e,
             )
         };
+        self.reject_partition_clause()?;
         let alias = self.try_parse_optional_alias()?;
         if let Some(ref a) = alias {
             end = a.span.end;
         }
+        let index_hints = self.parse_index_hints()?;
         Ok(TableRef {
             source,
             alias,
+            index_hints,
             lateral: false,
             span: Span::new(first.span.start, end, first.span.line, first.span.column),
         })
@@ -2574,6 +2668,7 @@ impl<'a> Parser<'a> {
             source: TableSource::Derived(Box::new(QueryBody::Select(Box::new(select)))),
             alias,
             lateral: true,
+            index_hints: Vec::new(),
             span,
         })
     }
@@ -3619,24 +3714,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_insert(&mut self, initial_mode: InsertMode) -> Result<InsertStmt<'a>, SqlError> {
-        let mode = match initial_mode {
-            InsertMode::Replace => {
-                self.expect_kw("REPLACE")?;
-                let _ = self.consume_kw("INTO")?;
-                InsertMode::Replace
-            }
-            InsertMode::Normal | InsertMode::Ignore => {
-                self.expect_kw("INSERT")?;
-                let ignore = self.consume_kw("IGNORE")?;
-                let _ = self.consume_kw("INTO")?;
-                if ignore {
-                    InsertMode::Ignore
-                } else {
-                    InsertMode::Normal
-                }
-            }
+        let replace = initial_mode == InsertMode::Replace;
+        self.expect_kw(if replace { "REPLACE" } else { "INSERT" })?;
+        let delayed = self.consume_kw("DELAYED")?;
+        if !delayed && !self.consume_kw("LOW_PRIORITY")? && !replace {
+            let _ = self.consume_kw("HIGH_PRIORITY")?;
+        }
+        let mode = if replace {
+            InsertMode::Replace
+        } else if self.consume_kw("IGNORE")? {
+            InsertMode::Ignore
+        } else {
+            InsertMode::Normal
         };
+        let _ = self.consume_kw("INTO")?;
         let table = self.parse_qualified_table()?;
+        self.reject_partition_clause()?;
 
         let is_paren_query = if matches!(self.current.kind, TokenKind::LParen) {
             match self.peek()?.kind {
@@ -3659,10 +3752,12 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         if columns.is_empty() && self.is_kw("SET") {
-            return self.parse_insert_set(mode, table);
+            return self.parse_insert_set(mode, table, delayed);
         }
 
-        let (source, row_alias) = if self.consume_kw("VALUES")? {
+        let mut row_columns = Vec::new();
+        // `VALUES` may also start `VALUES ROW(...)`, which reads the same here.
+        let (source, row_alias) = if self.consume_kw("VALUES")? || self.consume_kw("VALUE")? {
             let mut rows = Vec::with_capacity(1);
             loop {
                 // `VALUES ROW(...)` means the same as `VALUES (...)`.
@@ -3700,11 +3795,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let row_alias = if mode != InsertMode::Replace && self.consume_kw("AS")? {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
+            let row_alias = self.parse_row_alias(mode, &mut row_columns)?;
             (InsertSource::Values(rows), row_alias)
         } else if self.at_query_start() || matches!(self.current.kind, TokenKind::LParen) {
             let query = self.parse_query_body()?;
@@ -3721,6 +3812,8 @@ impl<'a> Parser<'a> {
             columns,
             source,
             row_alias,
+            row_columns,
+            delayed,
             on_duplicate,
         })
     }
@@ -3730,6 +3823,7 @@ impl<'a> Parser<'a> {
         &mut self,
         mode: InsertMode,
         table: QualifiedTable<'a>,
+        delayed: bool,
     ) -> Result<InsertStmt<'a>, SqlError> {
         self.expect_kw("SET")?;
         let mut columns = Vec::new();
@@ -3748,11 +3842,8 @@ impl<'a> Parser<'a> {
             }
             self.advance()?;
         }
-        let row_alias = if mode != InsertMode::Replace && self.consume_kw("AS")? {
-            Some(self.parse_ident()?)
-        } else {
-            None
-        };
+        let mut row_columns = Vec::new();
+        let row_alias = self.parse_row_alias(mode, &mut row_columns)?;
         let on_duplicate = self.parse_on_duplicate(mode)?;
         Ok(InsertStmt {
             mode,
@@ -3760,8 +3851,40 @@ impl<'a> Parser<'a> {
             columns,
             source: InsertSource::Values(vec![values]),
             row_alias,
+            row_columns,
+            delayed,
             on_duplicate,
         })
+    }
+
+    /// `AS alias [(column, ...)]` after the rows of an `INSERT`.
+    fn parse_row_alias(
+        &mut self,
+        mode: InsertMode,
+        columns: &mut Vec<Ident<'a>>,
+    ) -> Result<Option<Ident<'a>>, SqlError> {
+        if mode == InsertMode::Replace || !self.consume_kw("AS")? {
+            return Ok(None);
+        }
+        let alias = self.parse_ident()?;
+        if matches!(self.current.kind, TokenKind::LParen) {
+            *columns = self.parse_ident_list_parens()?;
+        }
+        Ok(Some(alias))
+    }
+
+    /// No table is partitioned, so naming partitions of one is MySQL's error 1747.
+    fn reject_partition_clause(&mut self) -> Result<(), SqlError> {
+        if self.is_kw("PARTITION") && matches!(self.peek()?.kind, TokenKind::LParen) {
+            return Err(SqlError::new(
+                crate::error::ErrorCategory::Unsupported,
+                1747,
+                "HY000",
+                "PARTITION () clause on non partitioned table",
+                Some(self.current.span),
+            ));
+        }
+        Ok(())
     }
 
     fn parse_value_or_default(&mut self) -> Result<Expr<'a>, SqlError> {
@@ -3783,7 +3906,13 @@ impl<'a> Parser<'a> {
             self.expect_kw("KEY")?;
             self.expect_kw("UPDATE")?;
             loop {
-                let column = self.parse_ident()?;
+                let mut table = None;
+                let mut column = self.parse_ident()?;
+                while matches!(self.current.kind, TokenKind::Dot) {
+                    self.advance()?;
+                    table = Some(column);
+                    column = self.parse_ident()?;
+                }
                 self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
                 let value =
                     if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen) {
@@ -3796,7 +3925,7 @@ impl<'a> Parser<'a> {
                         self.parse_expr()?
                     };
                 on_duplicate.push(Assignment {
-                    table: None,
+                    table,
                     column,
                     value,
                 });
@@ -3813,6 +3942,8 @@ impl<'a> Parser<'a> {
 
     fn parse_update(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("UPDATE")?;
+        let _ = self.consume_kw("LOW_PRIORITY")?;
+        let ignore = self.consume_kw("IGNORE")?;
         let from = self.parse_table_ref()?;
         let joins = self.parse_joins()?;
         self.expect_kw("SET")?;
@@ -3880,6 +4011,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             return Ok(Statement::MultiUpdate(Box::new(MultiUpdateStmt {
+                ignore,
                 from,
                 joins,
                 assignments,
@@ -3891,6 +4023,7 @@ impl<'a> Parser<'a> {
             unreachable!();
         };
         Ok(Statement::Update(Box::new(UpdateStmt {
+            ignore,
             table: QualifiedTable {
                 schema,
                 table: name,
@@ -3929,6 +4062,14 @@ impl<'a> Parser<'a> {
 
     fn parse_delete(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("DELETE")?;
+        let mut ignore = false;
+        loop {
+            if self.consume_kw("IGNORE")? {
+                ignore = true;
+            } else if !self.consume_kw("LOW_PRIORITY")? && !self.consume_kw("QUICK")? {
+                break;
+            }
+        }
         if self.consume_kw("FROM")? {
             let (first, had_star) = self.parse_delete_target_ident()?;
             if had_star || matches!(self.current.kind, TokenKind::Comma) || self.is_kw("USING") {
@@ -3947,6 +4088,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 return Ok(Statement::MultiDelete(Box::new(MultiDeleteStmt {
+                    ignore,
                     targets,
                     from,
                     joins,
@@ -3954,6 +4096,8 @@ impl<'a> Parser<'a> {
                 })));
             }
 
+            self.reject_partition_clause()?;
+            let alias = self.try_parse_optional_alias()?;
             let where_clause = if self.consume_kw("WHERE")? {
                 Some(self.parse_expr()?)
             } else {
@@ -3965,7 +4109,18 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if let Some(alias) = alias {
+                return Ok(dml::aliased_delete(
+                    ignore,
+                    first,
+                    alias,
+                    where_clause,
+                    order_by,
+                    limit,
+                ));
+            }
             Ok(Statement::Delete(Box::new(DeleteStmt {
+                ignore,
                 table: QualifiedTable {
                     schema: first.schema,
                     table: first.name,
@@ -3995,6 +4150,7 @@ impl<'a> Parser<'a> {
                 None
             };
             Ok(Statement::MultiDelete(Box::new(MultiDeleteStmt {
+                ignore,
                 targets,
                 from,
                 joins,
@@ -4850,6 +5006,103 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let IntoFile {
+            fields_terminated_by,
+            fields_enclosed_by,
+            fields_optionally_enclosed,
+            fields_escaped_by,
+            lines_starting_by,
+            lines_terminated_by,
+            ..
+        } = self.parse_file_layout()?;
+
+        let mut ignore_lines = 0u64;
+        if self.consume_kw("IGNORE")? {
+            let tok = self.expect_kind("non-negative integer line count", |k| {
+                matches!(k, TokenKind::IntLit(_))
+            })?;
+            let TokenKind::IntLit(n) = tok.kind else {
+                unreachable!();
+            };
+            ignore_lines = u64::try_from(n).map_err(|_| {
+                SqlError::scalar_out_of_range("IGNORE line count out of range", Some(tok.span))
+            })?;
+            if !(self.consume_kw("LINES")? || self.consume_kw("ROWS")?) {
+                return Err(self.unexpected_token("LINES or ROWS"));
+            }
+        }
+
+        let mut targets = Vec::new();
+        if matches!(self.current.kind, TokenKind::LParen) {
+            self.advance()?;
+            if matches!(self.current.kind, TokenKind::RParen) {
+                return Err(self.unexpected_token("column name or @user_variable"));
+            }
+            loop {
+                if matches!(self.current.kind, TokenKind::At) {
+                    let (name, span) = self.parse_user_var_name()?;
+                    targets.push(LoadDataTarget::UserVar(name, span));
+                } else {
+                    targets.push(LoadDataTarget::Column(self.parse_ident()?));
+                }
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
+                }
+            }
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        }
+
+        let mut set_assignments = Vec::new();
+        if self.consume_kw("SET")? {
+            loop {
+                let col = self.parse_ident()?;
+                self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                let value =
+                    if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen) {
+                        let tok = self.advance()?;
+                        Expr {
+                            kind: ExprKind::DefaultVal,
+                            span: tok.span,
+                        }
+                    } else {
+                        self.parse_expr()?
+                    };
+                set_assignments.push(Assignment {
+                    table: None,
+                    column: col,
+                    value,
+                });
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Ok(Statement::LoadData(Box::new(LoadDataStmt {
+            local,
+            file_name: file_name.into_owned(),
+            file_name_span,
+            duplicate_mode,
+            table,
+            charset,
+            fields_terminated_by,
+            fields_enclosed_by,
+            fields_optionally_enclosed,
+            fields_escaped_by,
+            lines_starting_by,
+            lines_terminated_by,
+            ignore_lines,
+            targets,
+            set_assignments,
+        })))
+    }
+
+    /// `FIELDS ...` and `LINES ...` of `LOAD DATA` and `SELECT ... INTO OUTFILE`.
+    fn parse_file_layout(&mut self) -> Result<IntoFile<'a>, SqlError> {
         let mut fields_terminated_by = "\t".to_owned();
         let mut fields_enclosed_by = String::new();
         let mut fields_optionally_enclosed = false;
@@ -4944,90 +5197,58 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected_token("STARTING BY or TERMINATED BY"));
             }
         }
-
-        let mut ignore_lines = 0u64;
-        if self.consume_kw("IGNORE")? {
-            let tok = self.expect_kind("non-negative integer line count", |k| {
-                matches!(k, TokenKind::IntLit(_))
-            })?;
-            let TokenKind::IntLit(n) = tok.kind else {
-                unreachable!();
-            };
-            ignore_lines = u64::try_from(n).map_err(|_| {
-                SqlError::scalar_out_of_range("IGNORE line count out of range", Some(tok.span))
-            })?;
-            if !(self.consume_kw("LINES")? || self.consume_kw("ROWS")?) {
-                return Err(self.unexpected_token("LINES or ROWS"));
-            }
-        }
-
-        let mut targets = Vec::new();
-        if matches!(self.current.kind, TokenKind::LParen) {
-            self.advance()?;
-            if matches!(self.current.kind, TokenKind::RParen) {
-                return Err(self.unexpected_token("column name or @user_variable"));
-            }
-            loop {
-                if matches!(self.current.kind, TokenKind::At) {
-                    let (name, span) = self.parse_user_var_name()?;
-                    targets.push(LoadDataTarget::UserVar(name, span));
-                } else {
-                    targets.push(LoadDataTarget::Column(self.parse_ident()?));
-                }
-                if matches!(self.current.kind, TokenKind::Comma) {
-                    self.advance()?;
-                } else {
-                    break;
-                }
-            }
-            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-        }
-
-        let mut set_assignments = Vec::new();
-        if self.consume_kw("SET")? {
-            loop {
-                let col = self.parse_ident()?;
-                self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
-                let value =
-                    if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen) {
-                        let tok = self.advance()?;
-                        Expr {
-                            kind: ExprKind::DefaultVal,
-                            span: tok.span,
-                        }
-                    } else {
-                        self.parse_expr()?
-                    };
-                set_assignments.push(Assignment {
-                    table: None,
-                    column: col,
-                    value,
-                });
-                if matches!(self.current.kind, TokenKind::Comma) {
-                    self.advance()?;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        Ok(Statement::LoadData(Box::new(LoadDataStmt {
-            local,
-            file_name: file_name.into_owned(),
-            file_name_span,
-            duplicate_mode,
-            table,
-            charset,
+        Ok(IntoFile {
+            dump: false,
+            path: Cow::Borrowed(""),
             fields_terminated_by,
             fields_enclosed_by,
             fields_optionally_enclosed,
             fields_escaped_by,
             lines_starting_by,
             lines_terminated_by,
-            ignore_lines,
-            targets,
-            set_assignments,
-        })))
+        })
+    }
+
+    /// Whether `INTO` continues with `OUTFILE` or `DUMPFILE`.
+    fn at_into_file(&mut self) -> Result<bool, SqlError> {
+        Ok(self.is_kw("INTO")
+            && matches!(self.peek()?.kind, TokenKind::Word(w)
+                if w.eq_ignore_ascii_case("OUTFILE") || w.eq_ignore_ascii_case("DUMPFILE")))
+    }
+
+    fn parse_into_file(&mut self) -> Result<IntoFile<'a>, SqlError> {
+        self.expect_kw("INTO")?;
+        let dump = self.is_kw("DUMPFILE");
+        self.advance()?;
+        let tok = self.expect_kind("file name string", |k| matches!(k, TokenKind::StrLit(_)))?;
+        let TokenKind::StrLit(path) = tok.kind else {
+            unreachable!();
+        };
+        let mut layout = if dump {
+            self.parse_file_layout_none()
+        } else {
+            if self.consume_kw("CHARACTER")? {
+                self.expect_kw("SET")?;
+                self.parse_word_or_str("character set name")?;
+            }
+            self.parse_file_layout()?
+        };
+        layout.dump = dump;
+        layout.path = path;
+        Ok(layout)
+    }
+
+    fn parse_file_layout_none(&self) -> IntoFile<'a> {
+        IntoFile {
+            dump: false,
+            path: Cow::Borrowed(""),
+            fields_terminated_by: String::new(),
+            fields_enclosed_by: String::new(),
+            fields_optionally_enclosed: false,
+            fields_escaped_by: String::new(),
+            lines_starting_by: String::new(),
+            lines_terminated_by: String::new(),
+        }
     }
 
     fn parse_analyze_table(&mut self) -> Result<Statement<'a>, SqlError> {

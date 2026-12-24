@@ -3,6 +3,8 @@ mod column_rules;
 mod correlated;
 mod first_rows;
 mod functions;
+mod hints;
+mod ignore;
 mod json_table;
 mod operators;
 mod ordered;
@@ -13,6 +15,7 @@ mod sort;
 mod text_rows;
 mod unique_rows;
 
+pub(crate) use self::ignore::{coerce_dml, ignored_default};
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
@@ -32,10 +35,11 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use crate::ast::{
-    AggFunc, BinaryOp, CastType, CteDef, ExplainFormat, ExplainOptions, Expr, ExprKind, Ident,
-    IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt,
-    SetOpKind, SetOpQuery, SortDirection, StatFunc, SubqueryQuantifier, SysVarScope, TableRef,
-    TableSource, WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
+    AggFunc, BinaryOp, CastType, CteDef, ExplainDml, ExplainFormat, ExplainOptions, Expr, ExprKind,
+    Ident, IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody, SelectProjectionItem,
+    SelectStmt, SetOpKind, SetOpQuery, SortDirection, StatFunc, SubqueryQuantifier, SysVarScope,
+    TableRef, TableSource, WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit,
+    WindowFunc,
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, Table, TableSchema, ViewDef, encode_storage_table_key,
@@ -1815,6 +1819,10 @@ pub struct BoundTable {
     pub nullable_from_join: bool,
     pub source: BoundTableSource,
     pub table_stats: Option<Arc<TableStats>>,
+    /// The keys index hints keep from finding rows: positions, or [`hints::PRIMARY`].
+    pub banned_access: Vec<usize>,
+    /// The same for reading in key order.
+    pub banned_order: Vec<usize>,
 }
 
 impl BoundTable {
@@ -1955,6 +1963,8 @@ impl QueryScope {
                 nullable_from_join: false,
                 source: BoundTableSource::UserTable,
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             }],
             total_cols,
             visible_tables: None,
@@ -6953,6 +6963,26 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
     }
 }
 
+fn group_function_misuse(span: Span) -> SqlError {
+    SqlError::new(
+        crate::error::ErrorCategory::Syntax,
+        1111,
+        "HY000",
+        "Invalid use of group function",
+        Some(span),
+    )
+}
+
+fn no_tables_used(span: Span) -> SqlError {
+    SqlError::new(
+        crate::error::ErrorCategory::Syntax,
+        1096,
+        "HY000",
+        "No tables used",
+        Some(span),
+    )
+}
+
 fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
     match &expr.kind {
         ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => true,
@@ -9001,10 +9031,7 @@ fn validate_expr_full(
         }
         ExprKind::Aggregate { args, .. } => {
             if !allow_aggregates {
-                return Err(SqlError::syntax(
-                    format!("Invalid use of group function in {context}"),
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             }
             for a in args {
                 if expr_has_window(a) {
@@ -9210,10 +9237,7 @@ fn validate_expr_full(
             exprs, order_by, ..
         } => {
             if !allow_aggregates {
-                return Err(SqlError::syntax(
-                    format!("Invalid use of group function in {context}"),
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             }
             for e in exprs {
                 if expr_has_window(e) {
@@ -15789,10 +15813,7 @@ fn eval_expr_with_upsert<'a>(
                 });
             }
             let Some(group_rows) = src.group_rows() else {
-                return Err(SqlError::syntax(
-                    "Invalid use of group function",
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             };
             eval_aggregate(
                 *func, *distinct, args, group_rows, scope, ctx, params, subq, expr.span,
@@ -15811,10 +15832,7 @@ fn eval_expr_with_upsert<'a>(
             separator,
         } => {
             let Some(group_rows) = src.group_rows() else {
-                return Err(SqlError::syntax(
-                    "Invalid use of group function",
-                    Some(expr.span),
-                ));
+                return Err(group_function_misuse(expr.span));
             };
             eval_group_concat(
                 *distinct,
@@ -18655,7 +18673,10 @@ fn plan_base_table_at(
         };
 
     // 1. Evaluate PRIMARY key access paths.
-    if let Some(pk_col) = bt.schema.pk_index {
+    let pk_banned = bt.banned_access.contains(&hints::PRIMARY);
+    if let Some(pk_col) = bt.schema.pk_index
+        && !pk_banned
+    {
         let pk_col_def = &bt.schema.columns[pk_col];
         let pk_cov = is_pk_map_covering(bt, needed_cols);
         if let Some(c) = col_summaries.get(&pk_col) {
@@ -18778,7 +18799,7 @@ fn plan_base_table_at(
                 AccessMethod::CoveringPkScan,
             );
         }
-    } else if bt.schema.pk_cols().len() > 1 {
+    } else if bt.schema.pk_cols().len() > 1 && !pk_banned {
         let pk_cols = bt.schema.pk_cols();
         // Every column of a composite PRIMARY KEY is NOT NULL -> IS NULL is impossible.
         if pk_cols
@@ -18973,6 +18994,9 @@ fn plan_base_table_at(
 
     // 2. Evaluate all secondary & unique indexes.
     for (idx_pos, idx) in bt.schema.indexes.iter().enumerate() {
+        if bt.banned_access.contains(&idx_pos) {
+            continue;
+        }
         let covering = is_secondary_covering(bt, idx, needed_cols);
         let mut eq_prefix = Vec::new();
         let mut eq_cols = 0usize;
@@ -19542,6 +19566,7 @@ fn plan_join_step<'a>(
     if can_index_probe {
         // 1. Primary key eq_ref probe!
         if let Some(pk_col) = bt.schema.pk_index
+            && !bt.banned_access.contains(&hints::PRIMARY)
             && let Some((JoinKeySource::OuterExpr(outer_expr), ref_label, from_on)) =
                 eq_sources.get(&pk_col)
         {
@@ -19591,6 +19616,9 @@ fn plan_join_step<'a>(
         // 2. Secondary / Unique index eq_ref / ref probes!
         for (idx_pos, idx) in bt.schema.indexes.iter().enumerate() {
             let mut key_sources = Vec::new();
+            if bt.banned_access.contains(&idx_pos) {
+                continue;
+            }
             let mut ref_labels = Vec::new();
             let mut all_from_on = true;
             for &col_idx in &idx.columns {
@@ -20910,6 +20938,8 @@ fn resolve_named_table(
             nullable_from_join,
             source: BoundTableSource::VirtualTable,
             table_stats: None,
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         })
     };
     if let Some(s) = schema {
@@ -20947,6 +20977,8 @@ fn resolve_named_table(
             nullable_from_join,
             source: BoundTableSource::UserTable,
             table_stats: info.table_stats,
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         });
     }
 
@@ -20971,6 +21003,8 @@ fn resolve_named_table(
                 rows: Arc::clone(&entry.rows),
             },
             table_stats: None,
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         });
     }
 
@@ -21011,6 +21045,8 @@ fn resolve_named_table(
         nullable_from_join,
         source: BoundTableSource::UserTable,
         table_stats: info.table_stats,
+        banned_access: Vec::new(),
+        banned_order: Vec::new(),
     })
 }
 
@@ -21139,6 +21175,33 @@ fn bind_table_ref_readonly(
     params: &[Value],
     depth: usize,
 ) -> Result<BoundTable, SqlError> {
+    let mut bt = bind_table_ref_readonly_unhinted(
+        store,
+        ctes,
+        tref,
+        col_offset,
+        nullable_from_join,
+        outer,
+        ctx,
+        params,
+        depth,
+    )?;
+    hints::apply(&mut bt, tref)?;
+    Ok(bt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_table_ref_readonly_unhinted(
+    store: &QueryStore<'_>,
+    ctes: Option<&CteScope>,
+    tref: &TableRef<'_>,
+    col_offset: usize,
+    nullable_from_join: bool,
+    outer: Option<&OuterScope<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<BoundTable, SqlError> {
     match &tref.source {
         TableSource::Named { schema, name } => {
             if let Some((view_db, view)) =
@@ -21189,6 +21252,8 @@ fn bind_table_ref_readonly(
                         rows: Arc::default(),
                     },
                     table_stats: None,
+                    banned_access: Vec::new(),
+                    banned_order: Vec::new(),
                 });
             }
             resolve_named_table(
@@ -21229,6 +21294,8 @@ fn bind_table_ref_readonly(
                     rows: Arc::default(),
                 },
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             })
         }
     }
@@ -21236,6 +21303,33 @@ fn bind_table_ref_readonly(
 
 #[allow(clippy::too_many_arguments)]
 fn bind_table_ref_infer(
+    store: &QueryStore<'_>,
+    ctes: Option<&CteScope>,
+    tref: &TableRef<'_>,
+    col_offset: usize,
+    nullable_from_join: bool,
+    outer: Option<&OuterScope<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<BoundTable, SqlError> {
+    let mut bt = bind_table_ref_infer_unhinted(
+        store,
+        ctes,
+        tref,
+        col_offset,
+        nullable_from_join,
+        outer,
+        ctx,
+        params,
+        depth,
+    )?;
+    hints::apply(&mut bt, tref)?;
+    Ok(bt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_table_ref_infer_unhinted(
     store: &QueryStore<'_>,
     ctes: Option<&CteScope>,
     tref: &TableRef<'_>,
@@ -21296,6 +21390,8 @@ fn bind_table_ref_infer(
                         rows: Arc::default(),
                     },
                     table_stats: None,
+                    banned_access: Vec::new(),
+                    banned_order: Vec::new(),
                 });
             }
             resolve_named_table(
@@ -21336,6 +21432,8 @@ fn bind_table_ref_infer(
                     rows: Arc::default(),
                 },
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             })
         }
     }
@@ -21343,6 +21441,33 @@ fn bind_table_ref_infer(
 
 #[allow(clippy::too_many_arguments)]
 fn bind_table_ref_exec(
+    store: &mut QueryStore<'_>,
+    ctes: Option<&CteScope>,
+    tref: &TableRef<'_>,
+    col_offset: usize,
+    nullable_from_join: bool,
+    outer_ctx: Option<&OuterCtx<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    depth: usize,
+) -> Result<BoundTable, SqlError> {
+    let mut bt = bind_table_ref_exec_unhinted(
+        store,
+        ctes,
+        tref,
+        col_offset,
+        nullable_from_join,
+        outer_ctx,
+        ctx,
+        params,
+        depth,
+    )?;
+    hints::apply(&mut bt, tref)?;
+    Ok(bt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_table_ref_exec_unhinted(
     store: &mut QueryStore<'_>,
     ctes: Option<&CteScope>,
     tref: &TableRef<'_>,
@@ -21410,6 +21535,8 @@ fn bind_table_ref_exec(
                         rows: Arc::new(HeldRows::new(rows, ctx)?),
                     },
                     table_stats: None,
+                    banned_access: Vec::new(),
+                    banned_order: Vec::new(),
                 });
             }
             resolve_named_table(
@@ -21461,6 +21588,8 @@ fn bind_table_ref_exec(
                     rows: Arc::new(HeldRows::new(rows, ctx)?),
                 },
                 table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
             })
         }
     }
@@ -21490,6 +21619,8 @@ fn strip_derived_rows(tables: &[BoundTable]) -> Vec<BoundTable> {
                 },
             },
             table_stats: bt.table_stats.clone(),
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         })
         .collect()
 }
@@ -21542,6 +21673,8 @@ fn single_table_eval_scope(bt: &BoundTable) -> QueryScope {
                 },
             },
             table_stats: bt.table_stats.clone(),
+            banned_access: Vec::new(),
+            banned_order: Vec::new(),
         }],
         total_cols,
         visible_tables: None,
@@ -22188,10 +22321,7 @@ fn expand_select_projection<'a>(
                 span,
             } => {
                 let Some(sc) = scope else {
-                    return Err(SqlError::syntax(
-                        "No tables used for '*' projection",
-                        Some(*span),
-                    ));
+                    return Err(no_tables_used(*span));
                 };
                 if let (Some(s_ident), Some(t_ident)) = (schema, table) {
                     let Some((_, bt)) = sc.find_table_by_schema_and_name(
@@ -23621,10 +23751,7 @@ fn infer_select_columns(
                 span,
             } => {
                 let Some(sc) = scope_ref else {
-                    return Err(SqlError::syntax(
-                        "No tables used for '*' projection",
-                        Some(*span),
-                    ));
+                    return Err(no_tables_used(*span));
                 };
                 if let (Some(s_ident), Some(t_ident)) = (schema, table) {
                     let Some((_, bt)) = sc.find_table_by_schema_and_name(
@@ -33379,34 +33506,67 @@ pub fn execute_explain_with_options(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
+    if options.dml.is_some() && (options.analyze || options.format == ExplainFormat::Tree) {
+        // What MySQL says for a change of one table; there is no tree of one to show.
+        return Ok(QueryOutput::Rows {
+            columns: vec![ColumnMeta::new(
+                "EXPLAIN",
+                "",
+                ColumnType::Text,
+                true,
+                false,
+            )],
+            rows: vec![vec![Value::Text(
+                "-> <not executable by iterator executor>\n".to_owned(),
+            )]],
+        });
+    }
+
     if !options.analyze && options.format == ExplainFormat::Traditional {
         let columns = vec![
             ColumnMeta::new("id", "", ColumnType::BigInt, true, false),
             ColumnMeta::new("select_type", "", ColumnType::Varchar(32), true, false),
             ColumnMeta::new("table", "", ColumnType::Varchar(64), false, false),
+            ColumnMeta::new("partitions", "", ColumnType::Varchar(256), false, false),
             ColumnMeta::new("type", "", ColumnType::Varchar(16), false, false),
             ColumnMeta::new("possible_keys", "", ColumnType::Varchar(256), false, false),
             ColumnMeta::new("key", "", ColumnType::Varchar(64), false, false),
             ColumnMeta::new("key_len", "", ColumnType::Varchar(32), false, false),
             ColumnMeta::new("ref", "", ColumnType::Varchar(128), false, false),
             ColumnMeta::new("rows", "", ColumnType::BigInt, false, false),
+            ColumnMeta::new("filtered", "", ColumnType::Double, false, false),
             ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
         ];
 
+        // The table an `INSERT ... SELECT` writes and the rows it reads are not one union.
+        let parts: Vec<&QueryBody<'_>> = match (options.dml, body) {
+            (Some(ExplainDml::Insert | ExplainDml::Replace), QueryBody::Union(union)) => {
+                std::iter::once(&*union.first)
+                    .chain(union.branches.iter().map(|branch| &branch.body))
+                    .collect()
+            }
+            _ => vec![body],
+        };
         let mut next_id = 1i64;
-        let rows = explain_query_body_rows(
-            store,
-            body,
-            &mut next_id,
-            "SIMPLE",
-            None,
-            None,
-            ctx,
-            params,
-            0,
-        )?;
+        let mut rows = Vec::new();
+        for part in parts {
+            rows.extend(explain_query_body_rows(
+                store,
+                part,
+                &mut next_id,
+                "SIMPLE",
+                None,
+                None,
+                ctx,
+                params,
+                0,
+            )?);
+        }
 
-        return Ok(QueryOutput::Rows { columns, rows });
+        return Ok(QueryOutput::Rows {
+            columns,
+            rows: finish_explain_rows(rows, options.dml),
+        });
     }
 
     let root = if options.analyze {
@@ -33499,7 +33659,47 @@ pub fn execute_explain_with_options(
     })
 }
 
-/// Executes `EXPLAIN <SELECT ... | UNION ...>` returning standard 10-column MySQL EXPLAIN metadata.
+/// Adds MySQL's `partitions` and `filtered` columns, and names the rows of a data change.
+fn finish_explain_rows(mut rows: Vec<Vec<Value>>, dml: Option<ExplainDml>) -> Vec<Vec<Value>> {
+    for row in &mut rows {
+        row.insert(3, Value::Null);
+        // Only a row that is not filtered has a share that is known without estimating.
+        let filtered = match (&row[2], &row[10]) {
+            (Value::Null, _) => Value::Null,
+            (_, Value::Text(extra)) if extra.contains("Using where") => Value::Null,
+            _ => Value::Float(100.0),
+        };
+        row.insert(10, filtered);
+    }
+    let Some(dml) = dml else {
+        return rows;
+    };
+    let name = match dml {
+        ExplainDml::Insert => "INSERT",
+        ExplainDml::Replace => "REPLACE",
+        ExplainDml::Update => "UPDATE",
+        ExplainDml::Delete => "DELETE",
+    };
+    let insert = matches!(dml, ExplainDml::Insert | ExplainDml::Replace);
+    for (i, row) in rows.iter_mut().enumerate() {
+        if i == 0 {
+            row[1] = Value::Text(name.to_owned());
+            if insert {
+                // Writing a row reads none.
+                for cell in &mut row[5..] {
+                    *cell = Value::Null;
+                }
+                row[4] = Value::Text("ALL".to_owned());
+            }
+        } else if insert {
+            row[0] = Value::BigInt(1);
+            row[1] = Value::Text("SIMPLE".to_owned());
+        }
+    }
+    rows
+}
+
+/// Executes `EXPLAIN <SELECT ... | UNION ...>` returning standard MySQL EXPLAIN metadata.
 pub fn execute_explain(
     store: &mut QueryStore<'_>,
     body: &QueryBody<'_>,

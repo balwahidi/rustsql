@@ -97,13 +97,13 @@ fn assert_indexed_range_matches_oracle(
     let explain_rows = query_rows(session, &explain_sql);
     assert_eq!(explain_rows.len(), 1, "expected single EXPLAIN row: {sql}");
     assert_eq!(
-        explain_rows[0][3],
+        explain_rows[0][4],
         Value::Text("range".to_owned()),
         "expected range scan plan for: {sql}, got EXPLAIN row: {:?}",
         explain_rows[0]
     );
     assert_eq!(
-        explain_rows[0][5],
+        explain_rows[0][6],
         Value::Text(expected_index.to_owned()),
         "expected index '{expected_index}' for: {sql}, got EXPLAIN row: {:?}",
         explain_rows[0]
@@ -2308,7 +2308,7 @@ fn block_a_pr4_review_regressions() {
     let temp_sql = "SELECT l.id, r.id FROM day_l l JOIN ts_r r ON r.dt = l.d";
     let temp_plan = query_rows(&mut s, &format!("EXPLAIN {temp_sql}"));
     assert_eq!(
-        temp_plan[1][5],
+        temp_plan[1][6],
         Value::Text("idx_dt".to_owned()),
         "DATE -> indexed DATETIME join must keep index probe: {temp_plan:?}"
     );
