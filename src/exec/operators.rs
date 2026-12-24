@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use super::{EvalValue, TriBool, eval_value_to_string, number_truth};
+use super::{EvalCtx, EvalValue, TriBool, convert, eval_truth, eval_value_to_string, number_truth};
 use crate::ast::Expr;
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
@@ -127,6 +127,7 @@ impl Operator {
         self,
         args: &[EvalValue<'_>],
         collations: &[Collation],
+        ctx: EvalCtx<'_>,
         span: Span,
     ) -> Result<EvalValue<'static>, SqlError> {
         match self {
@@ -136,13 +137,18 @@ impl Operator {
                 } else {
                     TriBool::False
                 };
-                return Ok(EvalValue::Int(i128::from(truth(&args[0], span)? == want)));
+                return Ok(EvalValue::Int(i128::from(
+                    truth(&args[0], ctx, span)? == want,
+                )));
             }
             Self::Xor => {
-                let (a, b) = (truth(&args[0], span)?, truth(&args[1], span)?);
-                return Ok(match (a, b) {
-                    (TriBool::Unknown, _) | (_, TriBool::Unknown) => EvalValue::Null,
-                    _ => EvalValue::Int(i128::from(a != b)),
+                let left = truth(&args[0], ctx, span)?;
+                if left == TriBool::Unknown {
+                    return Ok(EvalValue::Null);
+                }
+                return Ok(match truth(&args[1], ctx, span)? {
+                    TriBool::Unknown => EvalValue::Null,
+                    right => EvalValue::Int(i128::from(left != right)),
                 });
             }
             _ => {}
@@ -151,15 +157,19 @@ impl Operator {
             return Ok(EvalValue::Null);
         }
         let out = match self {
-            Self::BitAnd => bits(&args[0], span)? & bits(&args[1], span)?,
-            Self::BitOr => bits(&args[0], span)? | bits(&args[1], span)?,
-            Self::BitXor => bits(&args[0], span)? ^ bits(&args[1], span)?,
-            Self::BitNot => !bits(&args[0], span)?,
-            Self::ShiftLeft => shift(bits(&args[0], span)?, bits(&args[1], span)?, true),
-            Self::ShiftRight => shift(bits(&args[0], span)?, bits(&args[1], span)?, false),
+            Self::BitAnd => bits(&args[0], ctx, span)? & bits(&args[1], ctx, span)?,
+            Self::BitOr => bits(&args[0], ctx, span)? | bits(&args[1], ctx, span)?,
+            Self::BitXor => bits(&args[0], ctx, span)? ^ bits(&args[1], ctx, span)?,
+            Self::BitNot => !bits(&args[0], ctx, span)?,
+            Self::ShiftLeft => shift(bits(&args[0], ctx, span)?, bits(&args[1], ctx, span)?, true),
+            Self::ShiftRight => shift(
+                bits(&args[0], ctx, span)?,
+                bits(&args[1], ctx, span)?,
+                false,
+            ),
             Self::IntDivide => {
                 let operands = !args.iter().any(|a| matches!(a, EvalValue::Null));
-                let quotient = int_divide(&args[0], &args[1], span)?;
+                let quotient = int_divide(&args[0], &args[1], ctx, span)?;
                 if operands && matches!(quotient, EvalValue::Null) {
                     crate::stmt_env::division_by_zero()?;
                 }
@@ -205,55 +215,11 @@ impl Operator {
     }
 }
 
-/// `CAST(x AS YEAR)`: a two-digit year is completed, and what is no year is `NULL`.
-pub(super) fn cast_year(value: &EvalValue<'_>) -> EvalValue<'static> {
-    let (number, two_digits) = match value {
-        EvalValue::Date(_) | EvalValue::DateTime(_) => {
-            let text = eval_value_to_string(value);
-            let year = text.split('-').next().and_then(|y| y.parse::<i128>().ok());
-            (year, false)
-        }
-        // The string `'0'` is the year 2000; the number 0 is the zero year.
-        EvalValue::Text(s) => {
-            let s = s.trim();
-            (s.parse::<i128>().ok(), s.len() < 4)
-        }
-        EvalValue::Float(f) => (Some(f.round_ties_even() as i128), *f < 100.0),
-        EvalValue::Decimal(d) => {
-            let n = round_decimal(*d);
-            (Some(n), n < 100)
-        }
-        other => (
-            bits(other, Span::new(0, 0, 1, 1)).ok().map(i128::from),
-            true,
-        ),
-    };
-    let year = match number {
-        Some(0) if !matches!(value, EvalValue::Text(_)) => Some(0),
-        Some(n @ 0..=69) if two_digits => Some(n + 2000),
-        Some(n @ 70..=99) if two_digits => Some(n + 1900),
-        Some(n @ 1901..=2155) => Some(n),
-        _ => None,
-    };
-    year.and_then(|y| u16::try_from(y).ok())
-        .map_or(EvalValue::Null, |y| match y {
-            // The zero year of a `CAST` prints as `0`, unlike that of a column.
-            0 => EvalValue::Int(0),
-            y => EvalValue::Year(y),
-        })
-}
-
 /// The truth of a value. Unlike `AND` and `OR` here, a string counts as its number.
-fn truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> {
+fn truth(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<TriBool, SqlError> {
     match value {
-        EvalValue::Text(s) => Ok(TriBool::from_bool(number_prefix(s) != 0.0)),
-        EvalValue::Json(s) => Ok(TriBool::from_bool(
-            s.as_ref() != "0" && s.as_ref() != "false",
-        )),
-        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
-            Ok(TriBool::from_bool(temporal_number(value) != 0))
-        }
-        other => number_truth(other, span),
+        EvalValue::RawStringBytes(_) => number_truth(value, span),
+        value => eval_truth(value, ctx, span),
     }
 }
 
@@ -289,7 +255,7 @@ fn temporal_number(value: &EvalValue<'_>) -> i128 {
 }
 
 /// The 64 bits of an operand of a bit operator.
-fn bits(value: &EvalValue<'_>, span: Span) -> Result<u64, SqlError> {
+fn bits(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<u64, SqlError> {
     let signed = |n: i128| n.clamp(i128::from(i64::MIN), i128::from(u64::MAX)) as u64;
     Ok(match value {
         EvalValue::Null => 0,
@@ -306,8 +272,8 @@ fn bits(value: &EvalValue<'_>, span: Span) -> Result<u64, SqlError> {
             signed(temporal_number(value))
         }
         EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
-            let text = eval_value_to_string(value);
-            let text = text.trim_start();
+            let whole = convert::string_of(value).unwrap_or_default();
+            let text = whole.trim_start();
             let (negative, digits) = match text.strip_prefix('-') {
                 Some(rest) => (true, rest),
                 None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -318,7 +284,16 @@ fn bits(value: &EvalValue<'_>, span: Span) -> Result<u64, SqlError> {
                 .fold(0i128, |n, b| {
                     n.saturating_mul(10).saturating_add(i128::from(b - b'0'))
                 });
-            signed(if negative { -n } else { n })
+            let n = if negative { -n } else { n };
+            let rest = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+            let fits = (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&n);
+            if matches!(value, EvalValue::Text(_))
+                && (rest.len() == digits.len() || !rest.trim_end().is_empty() || !fits)
+            {
+                let message = format!("Truncated incorrect INTEGER value: '{whole}'");
+                convert::truncated(ctx, message, span)?;
+            }
+            signed(n)
         }
         EvalValue::Bytes(b) => super::bytes_to_u64_be(b).ok_or_else(|| {
             SqlError::unsupported(
@@ -355,6 +330,7 @@ fn shift(value: u64, by: u64, left: bool) -> u64 {
 fn int_divide(
     left: &EvalValue<'_>,
     right: &EvalValue<'_>,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
     let unsigned = matches!(left, EvalValue::UInt(_)) || matches!(right, EvalValue::UInt(_));
@@ -378,7 +354,7 @@ fn int_divide(
         }
         q as i128
     } else {
-        let (a, b) = (as_decimal(left, span)?, as_decimal(right, span)?);
+        let (a, b) = (as_decimal(left, ctx, span)?, as_decimal(right, ctx, span)?);
         if b.unscaled() == 0 {
             return Ok(EvalValue::Null);
         }
@@ -409,8 +385,13 @@ fn as_f64(value: &EvalValue<'_>) -> f64 {
     }
 }
 
-fn as_decimal(value: &EvalValue<'_>, span: Span) -> Result<DecimalVal, SqlError> {
-    if let EvalValue::Text(s) = value {
+fn as_decimal(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<DecimalVal, SqlError> {
+    if let Some(s) = convert::string_of(value) {
+        let prefix = convert::number_prefix(&s);
+        if prefix.rest || prefix.digits.is_empty() {
+            let message = format!("Truncated incorrect DECIMAL value: '{s}'");
+            convert::truncated(ctx, message, span)?;
+        }
         let text = s.trim();
         return Ok(DecimalVal::parse_str(text).unwrap_or_else(|_| {
             DecimalVal::parse_str(&number_prefix(text).to_string())
@@ -420,7 +401,7 @@ fn as_decimal(value: &EvalValue<'_>, span: Span) -> Result<DecimalVal, SqlError>
     if let Some(d) = super::eval_as_decimal(value) {
         return Ok(d);
     }
-    Ok(DecimalVal::new(i128::from(bits(value, span)?), 0))
+    Ok(DecimalVal::new(i128::from(bits(value, ctx, span)?), 0))
 }
 
 /// Equal exactly when the rows are equal under their collations.

@@ -2079,11 +2079,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         let mut rows = sim_rows.clone();
                         for row in &mut rows {
                             row.push(Value::Null);
-                            crate::exec::compute_generated_columns(
-                                &prospective,
-                                row,
-                                config.strict_mode,
-                            )?;
+                            crate::exec::compute_added_column(&prospective, row, &config)?;
                         }
                         if col_ast.unique {
                             let index =

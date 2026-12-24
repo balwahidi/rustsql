@@ -1038,6 +1038,8 @@ enum Pred<'e> {
         expr: &'e Expr<'e>,
     },
     Truth(Node<'e>, Span),
+    /// The condition of a `CASE`.
+    BranchTruth(Node<'e>, Span),
     /// A subquery condition.
     Member(Box<Membership<'e>>),
     Interpreted(&'e Expr<'e>),
@@ -1124,8 +1126,8 @@ impl<'e> Node<'e> {
                 Err(NotInt) => general.eval(row, env),
             },
             Self::Operator { op, args, span } => match args.as_slice() {
-                [a] => op.apply(&[a.eval(row, env)?], &[], *span),
-                [a, b] => op.apply(&[a.eval(row, env)?, b.eval(row, env)?], &[], *span),
+                [a] => op.apply(&[a.eval(row, env)?], &[], env.ctx, *span),
+                [a, b] => op.apply(&[a.eval(row, env)?, b.eval(row, env)?], &[], env.ctx, *span),
                 _ => unreachable!("compiled operators take one or two operands"),
             },
             Self::Call(call) => eval_scalar_func(
@@ -1291,6 +1293,7 @@ impl Pred<'_> {
                 _ => interpret_condition(expr, row, env)?,
             },
             Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, env.ctx, *span)?,
+            Self::BranchTruth(node, span) => branch_truth(&node.eval(row, env)?, env.ctx, *span)?,
             Self::Member(membership) => membership.eval(row, env)?,
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
@@ -1761,7 +1764,14 @@ impl<'c> Compiler<'c> {
             } => Some(Node::Case {
                 whens: when_clauses
                     .iter()
-                    .map(|(when, then)| Some((self.pred(when)?, self.node(then)?)))
+                    .map(|(when, then)| {
+                        let when = if can_be_json(when) {
+                            Pred::BranchTruth(self.node(when)?, when.span)
+                        } else {
+                            self.pred(when)?
+                        };
+                        Some((when, self.node(then)?))
+                    })
                     .collect::<Option<_>>()?,
                 otherwise: match else_expr {
                     Some(e) => Some(Box::new(self.node(e)?)),

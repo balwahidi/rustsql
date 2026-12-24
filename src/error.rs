@@ -1241,6 +1241,16 @@ impl SqlError {
         )
     }
 
+    pub fn functional_index_truncated(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3751,
+            "01000",
+            format!("Data truncated for functional index '{name}' at row 1"),
+            None,
+        )
+    }
+
     pub fn check_constraint_violated(name: &str) -> Self {
         Self::new(
             ErrorCategory::Constraint,

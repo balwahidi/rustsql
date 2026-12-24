@@ -1152,6 +1152,10 @@ fn from_days<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, S
     let Some(n) = int_value(call, 0)? else {
         return Ok(EvalValue::Null);
     };
+    if n >= 3_652_500 {
+        // The zero date in MySQL.
+        return Ok(EvalValue::Null);
+    }
     if n > 3_652_424 {
         call.warn(1441, "Datetime function: from_days field overflow".into());
         return Ok(EvalValue::Null);

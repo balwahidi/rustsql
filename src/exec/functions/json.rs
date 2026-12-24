@@ -543,18 +543,19 @@ fn returned<'a>(
             Ok(text(s))
         }
         CastType::Signed | CastType::Unsigned | CastType::Decimal { .. } | CastType::Double => {
-            if let EvalValue::Text(s) = &scalar
-                && s.trim().parse::<f64>().is_err()
-            {
-                return Err(());
+            let (number, problems) = cast_number::read(&scalar, to);
+            if problems.is_empty() {
+                Ok(number)
+            } else {
+                Err(())
             }
-            eval_cast_value(scalar, to, ctx, span).map_err(|_| ())
         }
         CastType::Date | CastType::DateTime(_) | CastType::Time(_) => {
-            let before = ctx.config.functions.warning_count();
+            let functions = &ctx.config.functions;
+            let before = functions.warning_count();
             let out = eval_cast_value(scalar, to, ctx, span).map_err(|_| ())?;
-            let bad = ctx.config.functions.warning_count() != before;
-            ctx.config.functions.truncate_warnings(before);
+            let bad = functions.check_failure(span).is_err() || functions.warning_count() != before;
+            functions.truncate_warnings(before);
             if bad || matches!(out, EvalValue::Null) {
                 return Err(());
             }

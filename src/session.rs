@@ -62,8 +62,9 @@ use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
     EvalValue, KeyRange, QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, TextRows,
     TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
-    check_constraint_references_column, classify_param_shapes, client_rows, coerce_dml,
-    coerce_for_column, compute_generated_columns, eval_check_constraints,
+    check_constraint_references_column, check_index_parts, classify_param_shapes, client_rows,
+    coerce_dml, coerce_for_column, compute_added_column, compute_altered_columns,
+    compute_generated_columns, compute_inserted_columns, eval_check_constraints,
     eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
     eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
     eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
@@ -71,15 +72,16 @@ use crate::exec::{
     execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
-    materialize_virtual_columns_storage, plan_dml_row_ranges, project_locked_rows,
-    retain_matching_rows, rewrite_check_constraint_column, rewrite_check_constraint_table,
-    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
-    try_extract_dml_point_pk, validate_check_constraint_expr, validate_deterministic_expr,
-    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
-    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
-    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
-    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
-    validate_stored_check_constraint_expr, validate_upsert_expr,
+    materialize_virtual_columns_storage, plan_dml_row_ranges, preview_generated_columns,
+    project_locked_rows, retain_matching_rows, rewrite_check_constraint_column,
+    rewrite_check_constraint_table, sort_keyed_join_rows_for_select, sql_like_match,
+    try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
+    validate_deterministic_expr, validate_multi_table_expr_with_store,
+    validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
+    validate_single_table_expr, validate_single_table_expr_with_alias,
+    validate_single_table_where_collecting_outer_spans, validate_single_table_where_with_store,
+    validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr,
+    validate_upsert_expr,
 };
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -6258,16 +6260,17 @@ impl Session {
             return Err(err);
         }
 
-        if self.config.strict_mode
-            && matches!(
-                stmt,
-                Statement::Insert(_)
-                    | Statement::Update(_)
-                    | Statement::Delete(_)
-                    | Statement::MultiUpdate(_)
-                    | Statement::MultiDelete(_)
-            )
-        {
+        let writes_rows = match stmt {
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::MultiUpdate(_)
+            | Statement::MultiDelete(_)
+            | Statement::LoadData(_) => true,
+            Statement::CreateTable(c) => c.source.is_some(),
+            _ => false,
+        };
+        if self.config.strict_mode && writes_rows {
             self.config.functions.set_strict_writes(true);
         }
         let null_rule = dml_syntax::null_rule(stmt, self.config.strict_mode);
@@ -14356,6 +14359,10 @@ impl Session {
         self.last_info = None;
         // `IGNORE` and the warnings of coercion are kept per statement.
         self.config.functions.begin_statement(self.last_insert_id);
+        // Without `REPLACE`, a bad argument of a function is a warning, as in MySQL.
+        if self.config.strict_mode && stmt.duplicate_mode == LoadDataDuplicateMode::Replace {
+            self.config.functions.set_strict_writes(true);
+        }
         let res = (|| {
             // Block R3: re-check read_only/super_read_only after upload completes.
             if let Some(opt) = self.read_only_block_option() {
@@ -17578,12 +17585,8 @@ fn apply_load_assignments(
     for slot in &plan.target_slots {
         if let LoadDataSlot::ColSlot(pos) = slot {
             let idx = plan.insert_col_indices[*pos];
-            row[idx] = load_expression_value(
-                &row_vals[*pos],
-                &plan.schema.columns[idx],
-                row_num,
-                ctx.config.strict_mode,
-            )?;
+            row[idx] =
+                load_expression_value(&row_vals[*pos], &plan.schema.columns[idx], row_num, ctx)?;
         }
     }
     for (assign, &(col_idx, col_slot)) in stmt.set_assignments.iter().zip(&plan.set_slots) {
@@ -17610,7 +17613,7 @@ fn apply_load_assignments(
                 value
             }
         };
-        row[col_idx] = load_expression_value(&value, col, row_num, ctx.config.strict_mode)?;
+        row[col_idx] = load_expression_value(&value, col, row_num, ctx)?;
         row_vals[col_slot] = value;
     }
     Ok(())
@@ -17650,12 +17653,18 @@ fn load_expression_value(
     value: &Value,
     col: &ColumnDef,
     row: usize,
-    strict: bool,
+    ctx: EvalCtx<'_>,
 ) -> Result<Value, SqlError> {
     if matches!(value, Value::Null) {
         return Ok(Value::Null);
     }
-    coerce_for_column(sql_value_to_eval_value(value.clone()), col, row, strict)
+    let functions = &ctx.config.functions;
+    let seen = functions.warning_count();
+    let value = sql_value_to_eval_value(value.clone());
+    let value = coerce_dml(value, col, row, ctx.config.strict_mode, ctx);
+    // Storing the row gives the warnings.
+    functions.truncate_warnings(seen);
+    value
 }
 
 fn resolve_load_insert_default_value(
@@ -24891,7 +24900,7 @@ pub(crate) fn plan_modify_or_change_column(
             })?;
         }
         if new_schema.has_generated_column() {
-            compute_generated_columns(&new_schema, &mut row, ctx.config.strict_mode)?;
+            compute_altered_columns(&new_schema, &mut row, ctx.config)?;
         }
         eval_check_constraints(&new_schema, &row, ctx, None)?;
         if new_col_def.auto_increment
@@ -25576,7 +25585,7 @@ fn exec_alter_table_action_persistent(
                     let mut rebuilt_rows = Vec::with_capacity(existing.len());
                     for (_, mut row) in existing {
                         row.push(Value::Null);
-                        compute_generated_columns(&new_schema, &mut row, ctx.config.strict_mode)?;
+                        compute_added_column(&new_schema, &mut row, ctx.config)?;
                         eval_check_constraints(&new_schema, &row, ctx, None)?;
                         rebuilt_rows.push(row);
                     }
@@ -26624,7 +26633,7 @@ fn exec_alter_table_action_in_memory(
                         for row in tbl.rows.values() {
                             let mut r = row.clone();
                             r.push(Value::Null);
-                            compute_generated_columns(&new_schema, &mut r, ctx.config.strict_mode)?;
+                            compute_added_column(&new_schema, &mut r, ctx.config)?;
                             eval_check_constraints(&new_schema, &r, ctx, None)?;
                             rows.push(r);
                         }
@@ -27741,11 +27750,7 @@ fn plan_update_with_fks_in_memory(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(
-                                    child_schema,
-                                    &mut next_row,
-                                    ctx.config.strict_mode,
-                                )?;
+                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid = (child_table.layout_mode == TableLayoutMode::RowId)
                                     .then_some(1u64);
@@ -28135,11 +28140,7 @@ fn plan_update_with_fks_persistent(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(
-                                    child_schema,
-                                    &mut next_row,
-                                    ctx.config.strict_mode,
-                                )?;
+                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid =
                                     (*child_layout == TableLayoutMode::RowId).then_some(1u64);
@@ -28555,7 +28556,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, nrow, ctx.config.strict_mode)?;
+                compute_generated_columns(&tbl.schema, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -28731,7 +28732,7 @@ fn plan_multi_delete_with_fks_in_memory(
                                     compute_generated_columns(
                                         gc_schema,
                                         &mut next_row,
-                                        ctx.config.strict_mode,
+                                        ctx.config,
                                     )?;
                                 }
                                 matched_updates.push((ck, orig_crow, cur_row, next_row));
@@ -28773,7 +28774,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, &mut new_row, ctx.config.strict_mode)?;
+                compute_generated_columns(&tbl.schema, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(&tbl.schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(&tbl.schema, &old_row).map_err(SqlError::from)?;
@@ -29031,7 +29032,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -29223,7 +29224,7 @@ fn plan_multi_delete_with_fks_persistent(
                                     compute_generated_columns(
                                         gc_schema,
                                         &mut next_row,
-                                        ctx.config.strict_mode,
+                                        ctx.config,
                                     )?;
                                 }
                                 matched_updates.push((ck, orig_crow, cur_row, next_row));
@@ -29271,7 +29272,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
@@ -29777,8 +29778,9 @@ fn compute_upsert_updated_row(
         ctx,
     );
     if schema.has_generated_column() {
-        compute_generated_columns(schema, &mut updated_row, strict_mode)?;
+        compute_generated_columns(schema, &mut updated_row, ctx.config)?;
     }
+    check_index_parts(schema, &updated_row, ctx.config)?;
     // Validate secondary index key sizes on updated_row upfront before mutating anything.
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for idx in &schema.indexes {
@@ -29935,8 +29937,9 @@ fn stage_one_insert_row<'a>(
     }
 
     if schema.has_generated_column() {
-        compute_generated_columns(schema, &mut row, strict_mode)?;
+        compute_inserted_columns(schema, &mut row, ctx.config)?;
     }
+    check_index_parts(schema, &row, ctx.config)?;
 
     let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
     let maybe_pk = if pending_auto_inc && ai_in_pk {
@@ -33321,8 +33324,9 @@ fn apply_set_assignments(
         stamp_on_update(schema, &before, row, |c| target_cols.contains(&c), ctx);
     }
     if schema.has_generated_column() {
-        compute_generated_columns(schema, row, ctx.config.strict_mode)?;
+        compute_generated_columns(schema, row, ctx.config)?;
     }
+    check_index_parts(schema, row, ctx.config)?;
     Ok(())
 }
 
@@ -38640,7 +38644,7 @@ fn plan_and_lock_update_fks_concurrent(
                                         compute_generated_columns(
                                             child_schema,
                                             &mut next_row,
-                                            ctx.config.strict_mode,
+                                            ctx.config,
                                         )?;
                                         eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                         let dummy_rid = (*child_layout == TableLayoutMode::RowId)
@@ -39228,7 +39232,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -39433,7 +39437,7 @@ fn plan_multi_delete_with_fks_concurrent(
                                     compute_generated_columns(
                                         gc_schema,
                                         &mut next_row,
-                                        ctx.config.strict_mode,
+                                        ctx.config,
                                     )?;
                                 }
                                 matched_updates.push((ck, orig_crow, cur_row, next_row));
@@ -39477,7 +39481,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             if tbl_schema.has_pk() {
@@ -41327,7 +41331,7 @@ fn evaluate_multi_update_rows(
                 ctx,
             );
             if bt.schema.has_generated_column() {
-                compute_generated_columns(&bt.schema, &mut slot_new, strict_mode)?;
+                compute_generated_columns(&bt.schema, &mut slot_new, ctx.config)?;
                 for (other_idx, other_bt) in scope.tables.iter().enumerate() {
                     if other_bt.table_name == bt.table_name
                         && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
@@ -41337,6 +41341,7 @@ fn evaluate_multi_update_rows(
                     }
                 }
             }
+            check_index_parts(&bt.schema, &slot_new, ctx.config)?;
             matched_rows += 1;
             if slot_new != before_slot {
                 changed_rows += 1;
@@ -41489,7 +41494,7 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(&child_schema, &mut new_row, ctx.config.strict_mode)?;
+                    compute_generated_columns(&child_schema, &mut new_row, ctx.config)?;
                     eval_check_constraints(&child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(&child_schema, &old_row).map_err(SqlError::from)?;
@@ -41813,7 +41818,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(child_schema, &mut new_row, ctx.config.strict_mode)?;
+                    compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
                     eval_check_constraints(child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(child_schema, &old_row).map_err(SqlError::from)?;
@@ -42214,11 +42219,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                 if new_row == old_row {
                                     continue;
                                 }
-                                compute_generated_columns(
-                                    child_schema,
-                                    &mut new_row,
-                                    ctx.config.strict_mode,
-                                )?;
+                                compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
                                 eval_check_constraints(child_schema, &new_row, ctx, None)?;
                                 let new_ck = if child_schema.has_pk() {
                                     encode_raw_pk(child_schema, &new_row)
@@ -45517,9 +45518,7 @@ impl Session {
                         && let Some(row) = new_row.as_mut()
                     {
                         let mut computed = row.clone();
-                        if compute_generated_columns(schema, &mut computed, self.config.strict_mode)
-                            .is_ok()
-                        {
+                        if preview_generated_columns(schema, &mut computed, &self.config).is_ok() {
                             *row = computed;
                         }
                     }
@@ -46353,10 +46352,10 @@ impl Session {
         mut new_row: Vec<Value>,
         view_checks: &[(String, String, Expr<'static>)],
     ) -> Result<(bool, Vec<Value>), SqlError> {
-        let strict_mode = self.config.strict_mode;
         if schema.has_generated_column() {
-            compute_generated_columns(schema, &mut new_row, strict_mode)?;
+            compute_generated_columns(schema, &mut new_row, &self.config)?;
         }
+        check_index_parts(schema, &new_row, &self.config)?;
         for (cidx, col) in schema.columns.iter().enumerate() {
             if col.not_null && !col.is_generated() && matches!(new_row[cidx], Value::Null) {
                 return Err(SqlError::cannot_be_null(&col.name));
@@ -46937,7 +46936,7 @@ impl Session {
             }
         }
         if schema.has_generated_column() {
-            compute_generated_columns(schema, &mut new_row, self.config.strict_mode)?;
+            preview_generated_columns(schema, &mut new_row, &self.config)?;
         }
         if let Some(sp) = row_sp
             && let Err(e) =
@@ -47147,11 +47146,8 @@ impl Session {
                     })?;
                     let mut probe_row = new_row.clone();
                     if schema.has_generated_column()
-                        && let Err(e) = compute_generated_columns(
-                            &schema,
-                            &mut probe_row,
-                            sess.config.strict_mode,
-                        )
+                        && let Err(e) =
+                            preview_generated_columns(&schema, &mut probe_row, &sess.config)
                     {
                         if eff_stmt.mode == InsertMode::Ignore && is_ignorable_dml_constraint(&e) {
                             warnings.push(warning_from_error(e));

@@ -1,4 +1,5 @@
 mod aggregates;
+mod cast_number;
 mod column_rules;
 mod convert;
 mod correlated;
@@ -113,8 +114,9 @@ use crate::types::{
 use self::result_type::{CommonType, Digits, as_result_type, common_type, is_not_text};
 mod join_pipeline;
 pub(crate) use self::stored_exprs::{
-    compute_generated_columns, eval_index_expr_value, index_row,
-    materialize_virtual_columns_storage, row_to_storage, session_row,
+    check_index_parts, compute_added_column, compute_altered_columns, compute_generated_columns,
+    compute_inserted_columns, eval_index_expr_value, index_row,
+    materialize_virtual_columns_storage, preview_generated_columns, row_to_storage, session_row,
 };
 use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};
 
@@ -12299,34 +12301,6 @@ pub fn sql_like_match_bytes(haystack: &[u8], pattern: &[u8], escape: u8) -> bool
     sql_like_match_bytes_inner(haystack, pattern, Some(escape))
 }
 
-fn parse_leading_int_nonstrict(s: &str) -> i128 {
-    let trimmed = s.trim_start();
-    let bytes = trimmed.as_bytes();
-    let mut pos = 0usize;
-    let neg = match bytes.first() {
-        Some(b'-') => {
-            pos = 1;
-            true
-        }
-        Some(b'+') => {
-            pos = 1;
-            false
-        }
-        _ => false,
-    };
-    let start = pos;
-    let mut acc: i128 = 0;
-    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-        let d = i128::from(bytes[pos] - b'0');
-        acc = acc.saturating_mul(10).saturating_add(d);
-        pos += 1;
-    }
-    if pos == start {
-        return 0;
-    }
-    if neg { acc.saturating_neg() } else { acc }
-}
-
 /// Parses a leading MySQL-compatible finite decimal/scientific numeric prefix from `s`,
 /// returning `0.0` if no digits are present (never accepting `"inf"` / `"nan"` words).
 fn parse_leading_f64_mysql(s: &str) -> f64 {
@@ -12372,181 +12346,21 @@ fn parse_leading_f64_mysql(s: &str) -> f64 {
     }
 }
 
-fn eval_cast_to_i128(
-    val: &EvalValue<'_>,
-    target_label: &str,
-    strict_mode: bool,
-    span: Span,
-) -> Result<i128, SqlError> {
-    match val {
-        EvalValue::Null => unreachable!("NULL handled by eval_cast_value"),
-        EvalValue::Int(n) => Ok(*n),
-        EvalValue::UInt(u) => Ok(i128::from(*u)),
-        EvalValue::Year(y) => Ok(i128::from(*y)),
-        EvalValue::Bit { value, .. } => Ok(i128::from(*value)),
-        EvalValue::Enum { idx, .. } => Ok(i128::from(*idx)),
-        EvalValue::Set { bits, .. } => Ok(i128::from(*bits)),
-        EvalValue::Bool(b) => Ok(i128::from(*b)),
-        EvalValue::Decimal(d) => Ok(d.to_i128_rounded()),
-        EvalValue::Float32(f) => {
-            if !f.is_finite() {
-                return Err(SqlError::scalar_out_of_range(
-                    format!("{target_label} value is out of range"),
-                    Some(span),
-                ));
-            }
-            let r = f64::from(*f).round_ties_even();
-            const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-            if (-TWO_POW_63..TWO_POW_63).contains(&r) {
-                Ok(i128::from(r as i64))
-            } else {
-                Err(SqlError::scalar_out_of_range(
-                    format!("{target_label} value is out of range"),
-                    Some(span),
-                ))
-            }
-        }
-        EvalValue::Float(f) => {
-            if !f.is_finite() {
-                return Err(SqlError::scalar_out_of_range(
-                    format!("{target_label} value is out of range"),
-                    Some(span),
-                ));
-            }
-            let r = f.round_ties_even();
-            const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-            if (-TWO_POW_63..TWO_POW_63).contains(&r) {
-                Ok(i128::from(r as i64))
-            } else {
-                Err(SqlError::scalar_out_of_range(
-                    format!("{target_label} value is out of range"),
-                    Some(span),
-                ))
-            }
-        }
-        EvalValue::Date(days) => {
-            let (y, m, d) = days_to_ymd(*days);
-            Ok(i128::from(y) * 10_000 + i128::from(m) * 100 + i128::from(d))
-        }
-        EvalValue::Time(us) => {
-            let (neg, hh, mm, ss, _) = time_to_parts(*us);
-            let mag = i128::from(hh) * 10_000 + i128::from(mm) * 100 + i128::from(ss);
-            Ok(if neg { -mag } else { mag })
-        }
-        EvalValue::DateTime(us) => {
-            let micros = us.rem_euclid(1_000_000);
-            let rounded_us = if micros >= 500_000 {
-                us.saturating_add(1_000_000 - micros)
-            } else {
-                *us
-            };
-            let (y, m, d, hh, mm, ss, _) = datetime_to_ymdhms_us(rounded_us);
-            Ok(i128::from(y) * 10_000_000_000
-                + i128::from(m) * 100_000_000
-                + i128::from(d) * 1_000_000
-                + i128::from(hh) * 10_000
-                + i128::from(mm) * 100
-                + i128::from(ss))
-        }
-        EvalValue::Json(s) => match parse_json(s, Some(span)) {
-            Ok(JsonValue::Int(n)) => Ok(i128::from(n)),
-            Ok(JsonValue::Double(f)) if f.is_finite() => Ok(f.round_ties_even() as i128),
-            Ok(JsonValue::Bool(b)) => Ok(i128::from(b)),
-            Ok(JsonValue::String(inner)) => eval_cast_to_i128(
-                &EvalValue::Text(Cow::Owned(inner)),
-                target_label,
-                strict_mode,
-                span,
-            ),
-            _ if !strict_mode => Ok(0),
-            _ => Err(SqlError::invalid_cast_value(target_label, s, Some(span))),
-        },
-        EvalValue::RawStringBytes(_) => Err(SqlError::invalid_cast_value(
-            target_label,
-            "<binary>",
-            Some(span),
-        )),
-        EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
-            Some(u) => Ok(i128::from(u)),
-            None => {
-                if let Ok(s) = std::str::from_utf8(b) {
-                    eval_cast_to_i128(
-                        &EvalValue::Text(Cow::Borrowed(s)),
-                        target_label,
-                        strict_mode,
-                        span,
-                    )
-                } else {
-                    Err(SqlError::scalar_out_of_range(
-                        format!("{target_label} value is out of range"),
-                        Some(span),
-                    ))
-                }
-            }
-        },
-        EvalValue::Text(s) => {
-            let trimmed = s.trim();
-            if let Ok(n) = trimmed.parse::<i128>() {
-                Ok(n)
-            } else if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
-                // Like MySQL, a cast reads only the integer digits of '12.5' or '1e3'.
-                Ok(parse_leading_int_nonstrict(trimmed))
-            } else if !strict_mode {
-                Ok(parse_leading_int_nonstrict(s))
-            } else {
-                let body = trimmed
-                    .strip_prefix('-')
-                    .or_else(|| trimmed.strip_prefix('+'))
-                    .unwrap_or(trimmed);
-                if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
-                    Err(SqlError::scalar_out_of_range(
-                        format!("{target_label} value is out of range: '{s}'"),
-                        Some(span),
-                    ))
-                } else {
-                    Err(SqlError::invalid_cast_value(target_label, s, Some(span)))
-                }
-            }
-        }
-    }
-}
-
 fn eval_cast_value(
     val: EvalValue<'_>,
     target: CastType,
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
-    let strict_mode = ctx.config.strict_mode;
     if matches!(val, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
     match target {
-        CastType::Signed => {
-            let n = eval_cast_to_i128(&val, "SIGNED", strict_mode, span)?;
-            let v = i64::try_from(n).map_err(|_| {
-                SqlError::scalar_out_of_range(
-                    format!("BIGINT value is out of range: {n}"),
-                    Some(span),
-                )
-            })?;
-            Ok(EvalValue::Int(i128::from(v)))
-        }
-        CastType::Unsigned => {
-            let n = eval_cast_to_i128(&val, "UNSIGNED", strict_mode, span)?;
-            // A negative integer is read as its two's complement.
-            let n = match i64::try_from(n) {
-                Ok(v) if v < 0 => i128::from(v as u64),
-                _ => n,
-            };
-            let u = u64::try_from(n).map_err(|_| {
-                SqlError::scalar_out_of_range(
-                    format!("UNSIGNED value is out of range: {n}"),
-                    Some(span),
-                )
-            })?;
-            Ok(EvalValue::UInt(u))
-        }
+        CastType::Signed
+        | CastType::Unsigned
+        | CastType::Decimal { .. }
+        | CastType::Double
+        | CastType::Year => Ok(cast_number::read(&val, target).0),
         CastType::Time(fsp) => Ok(functions::datetime::cast_time(&val, fsp, ctx)),
         CastType::Binary(max_len) => {
             let mut bytes = eval_value_to_bytes(&val).into_owned();
@@ -12560,240 +12374,27 @@ fn eval_cast_value(
                         Some(span),
                     ));
                 }
+                if bytes.len() > n as usize {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let message = format!("Truncated incorrect BINARY({n}) value: '{text}'");
+                    ctx.config.functions.warn(1292, message);
+                }
                 bytes.resize(n as usize, 0u8);
             }
             Ok(EvalValue::Bytes(Cow::Owned(bytes)))
         }
-        CastType::Decimal { precision, scale } => {
-            let dec = match &val {
-                EvalValue::Null => unreachable!(),
-                EvalValue::Decimal(d) => *d,
-                EvalValue::Int(n) => DecimalVal::from_i128(*n),
-                EvalValue::UInt(u) => DecimalVal::from_i128(i128::from(*u)),
-                EvalValue::Year(y) => DecimalVal::from_i128(i128::from(*y)),
-                EvalValue::Bit { value, .. } => DecimalVal::from_i128(i128::from(*value)),
-                EvalValue::Enum { idx, .. } => DecimalVal::from_i128(i128::from(*idx)),
-                EvalValue::Set { bits, .. } => DecimalVal::from_i128(i128::from(*bits)),
-                EvalValue::Bool(b) => DecimalVal::from_i128(i128::from(*b)),
-                EvalValue::Float32(f) => {
-                    if !f.is_finite() || f.abs() >= 1e38 {
-                        return Err(SqlError::scalar_out_of_range(
-                            format!("DECIMAL({precision},{scale}) value is out of range"),
-                            Some(span),
-                        ));
-                    }
-                    let norm = normalize_f64(f64::from(*f));
-                    let fmt_prec = (usize::from(scale)
-                        + usize::from(crate::stmt_env::get().div_increment))
-                    .min(usize::from(MAX_DECIMAL_SCALE));
-                    DecimalVal::parse_str(&format_f64(norm))
-                        .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
-                        .map_err(|msg| {
-                            SqlError::scalar_out_of_range(
-                                format!(
-                                    "DECIMAL({precision},{scale}) value is out of range: {msg}"
-                                ),
-                                Some(span),
-                            )
-                        })?
-                }
-                EvalValue::Float(f) => {
-                    if !f.is_finite() || f.abs() >= 1e38 {
-                        return Err(SqlError::scalar_out_of_range(
-                            format!("DECIMAL({precision},{scale}) value is out of range"),
-                            Some(span),
-                        ));
-                    }
-                    let norm = normalize_f64(*f);
-                    let fmt_prec = (usize::from(scale)
-                        + usize::from(crate::stmt_env::get().div_increment))
-                    .min(usize::from(MAX_DECIMAL_SCALE));
-                    DecimalVal::parse_str(&format_f64(norm))
-                        .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
-                        .map_err(|msg| {
-                            SqlError::scalar_out_of_range(
-                                format!(
-                                    "DECIMAL({precision},{scale}) value is out of range: {msg}"
-                                ),
-                                Some(span),
-                            )
-                        })?
-                }
-                EvalValue::Date(days) => {
-                    let (y, m, d) = days_to_ymd(*days);
-                    DecimalVal::from_i128(
-                        i128::from(y) * 10_000 + i128::from(m) * 100 + i128::from(d),
-                    )
-                }
-                EvalValue::DateTime(us) => {
-                    let (y, m, d, hh, mm, ss, micros) = datetime_to_ymdhms_us(*us);
-                    let whole = i128::from(y) * 10_000_000_000
-                        + i128::from(m) * 100_000_000
-                        + i128::from(d) * 1_000_000
-                        + i128::from(hh) * 10_000
-                        + i128::from(mm) * 100
-                        + i128::from(ss);
-                    if micros == 0 {
-                        DecimalVal::from_i128(whole)
-                    } else {
-                        DecimalVal::new(whole * 1_000_000 + i128::from(micros), 6)
-                    }
-                }
-                EvalValue::Time(us) => {
-                    let (neg, hh, mm, ss, micros) = time_to_parts(*us);
-                    let mag = i128::from(hh) * 10_000 + i128::from(mm) * 100 + i128::from(ss);
-                    let signed = if neg { -mag } else { mag };
-                    if micros == 0 {
-                        DecimalVal::from_i128(signed)
-                    } else {
-                        let signed_micros = if neg {
-                            -i128::from(micros)
-                        } else {
-                            i128::from(micros)
-                        };
-                        DecimalVal::new(signed * 1_000_000 + signed_micros, 6)
-                    }
-                }
-                EvalValue::Json(s) => match parse_json(s, Some(span)) {
-                    Ok(JsonValue::Int(n)) => DecimalVal::from_i128(i128::from(n)),
-                    Ok(JsonValue::Bool(b)) => DecimalVal::from_i128(i128::from(b)),
-                    Ok(JsonValue::Double(f)) if f.is_finite() => {
-                        let norm = normalize_f64(f);
-                        DecimalVal::parse_str(&format_f64(norm)).map_err(|_| {
-                            SqlError::scalar_out_of_range(
-                                format!("DECIMAL({precision},{scale}) value is out of range"),
-                                Some(span),
-                            )
-                        })?
-                    }
-                    Ok(JsonValue::String(inner)) => DecimalVal::parse_str(&inner)
-                        .map_err(|_| SqlError::invalid_cast_value("DECIMAL", &inner, Some(span)))?,
-                    _ => return Err(SqlError::invalid_cast_value("DECIMAL", s, Some(span))),
-                },
-                EvalValue::RawStringBytes(_) => {
-                    return Err(SqlError::invalid_cast_value(
-                        "DECIMAL",
-                        "<binary>",
-                        Some(span),
-                    ));
-                }
-                EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
-                    Some(u) => DecimalVal::from_i128(i128::from(u)),
-                    None => {
-                        return Err(SqlError::scalar_out_of_range(
-                            format!("DECIMAL({precision},{scale}) value is out of range"),
-                            Some(span),
-                        ));
-                    }
-                },
-                EvalValue::Text(s) => {
-                    if let Ok(d) = DecimalVal::parse_str(s) {
-                        d
-                    } else if let Ok(f) = s.trim().parse::<f64>()
-                        && f.is_finite()
-                    {
-                        if f.abs() >= 1e38 {
-                            return Err(SqlError::scalar_out_of_range(
-                                format!(
-                                    "DECIMAL({precision},{scale}) value is out of range: '{s}'"
-                                ),
-                                Some(span),
-                            ));
-                        }
-                        let norm = normalize_f64(f);
-                        let fmt_prec = (usize::from(scale)
-                            + usize::from(crate::stmt_env::get().div_increment))
-                        .min(usize::from(MAX_DECIMAL_SCALE));
-                        DecimalVal::parse_str(&format_f64(norm))
-                            .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
-                            .map_err(|_| {
-                                SqlError::scalar_out_of_range(
-                                    format!(
-                                        "DECIMAL({precision},{scale}) value is out of range: '{s}'"
-                                    ),
-                                    Some(span),
-                                )
-                            })?
-                    } else {
-                        return Err(SqlError::invalid_cast_value("DECIMAL", s, Some(span)));
-                    }
-                }
-            };
-            dec.rescale(precision, scale)
-                .map(EvalValue::Decimal)
-                .map_err(|msg| {
-                    SqlError::scalar_out_of_range(
-                        format!("DECIMAL({precision},{scale}) value is out of range: {msg}"),
-                        Some(span),
-                    )
-                })
-        }
         CastType::Char(max_len) => {
             let s = eval_value_to_string(&val);
-            let out = match max_len {
-                Some(n) => s.chars().take(n as usize).collect(),
+            let out = match max_len.and_then(|n| Some((n, s.char_indices().nth(n as usize)?.0))) {
+                Some((n, end)) => {
+                    let message = format!("Truncated incorrect CHAR({n}) value: '{s}'");
+                    ctx.config.functions.warn(1292, message);
+                    s[..end].to_owned()
+                }
                 None => s,
             };
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
-        CastType::Year => Ok(operators::cast_year(&val)),
-        CastType::Double => match &val {
-            EvalValue::Null => unreachable!(),
-            EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(*f))),
-            EvalValue::Float32(f) => Ok(EvalValue::Float(normalize_f64(f64::from(*f)))),
-            EvalValue::Int(n) => Ok(EvalValue::Float(normalize_f64(*n as f64))),
-            EvalValue::UInt(u) => Ok(EvalValue::Float(normalize_f64(*u as f64))),
-            EvalValue::Year(y) => Ok(EvalValue::Float(f64::from(*y))),
-            EvalValue::Bit { value, .. } => Ok(EvalValue::Float(normalize_f64(*value as f64))),
-            EvalValue::Enum { idx, .. } => Ok(EvalValue::Float(f64::from(*idx))),
-            EvalValue::Set { bits, .. } => Ok(EvalValue::Float(normalize_f64(*bits as f64))),
-            EvalValue::Time(us) => Ok(EvalValue::Float(normalize_f64(*us as f64 / 1_000_000.0))),
-            EvalValue::Bool(b) => Ok(EvalValue::Float(f64::from(u8::from(*b)))),
-            EvalValue::Decimal(d) => Ok(EvalValue::Float(normalize_f64(d.to_f64()))),
-            EvalValue::Date(days) => {
-                let (y, m, d) = days_to_ymd(*days);
-                let num = i64::from(y) * 10_000 + i64::from(m) * 100 + i64::from(d);
-                Ok(EvalValue::Float(normalize_f64(num as f64)))
-            }
-            EvalValue::DateTime(us) => {
-                let (y, m, d, hh, mm, ss, micros) = datetime_to_ymdhms_us(*us);
-                let whole = (i64::from(y) * 10_000_000_000
-                    + i64::from(m) * 100_000_000
-                    + i64::from(d) * 1_000_000
-                    + i64::from(hh) * 10_000
-                    + i64::from(mm) * 100
-                    + i64::from(ss)) as f64;
-                Ok(EvalValue::Float(normalize_f64(
-                    whole + f64::from(micros) / 1_000_000.0,
-                )))
-            }
-            EvalValue::Json(s) => match parse_json(s, Some(span)) {
-                Ok(JsonValue::Int(n)) => Ok(EvalValue::Float(normalize_f64(n as f64))),
-                Ok(JsonValue::Double(f)) if f.is_finite() => Ok(EvalValue::Float(normalize_f64(f))),
-                Ok(JsonValue::Bool(b)) => Ok(EvalValue::Float(f64::from(u8::from(b)))),
-                Ok(JsonValue::String(inner)) => match inner.trim().parse::<f64>() {
-                    Ok(f) if f.is_finite() => Ok(EvalValue::Float(normalize_f64(f))),
-                    _ => Err(SqlError::invalid_cast_value("DOUBLE", &inner, Some(span))),
-                },
-                _ => Err(SqlError::invalid_cast_value("DOUBLE", s, Some(span))),
-            },
-            EvalValue::RawStringBytes(_) => Err(SqlError::invalid_cast_value(
-                "DOUBLE",
-                "<binary>",
-                Some(span),
-            )),
-            EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
-                Some(u) => Ok(EvalValue::Float(normalize_f64(u as f64))),
-                None => Err(SqlError::scalar_out_of_range(
-                    "DOUBLE value is out of range",
-                    Some(span),
-                )),
-            },
-            EvalValue::Text(s) => match s.trim().parse::<f64>() {
-                Ok(f) if f.is_finite() => Ok(EvalValue::Float(normalize_f64(f))),
-                _ => Err(SqlError::invalid_cast_value("DOUBLE", s, Some(span))),
-            },
-        },
         CastType::Date => Ok(functions::datetime::cast_date(&val, ctx)),
         CastType::DateTime(fsp) => Ok(functions::datetime::cast_datetime(&val, fsp, ctx)),
         CastType::Json => match &val {
@@ -14251,12 +13852,33 @@ fn reject_invalid_temporal(
 
 /// Whether a value counts as true in a condition.
 fn eval_truth(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<TriBool, SqlError> {
+    // MySQL compares a JSON value with the JSON number 0.
+    if let EvalValue::Json(json) = value {
+        return Ok(TriBool::from_bool(json.parse() != Ok(0.0)));
+    }
+    branch_truth(value, ctx, span)
+}
+
+/// [`eval_truth`] for the condition of `IF` and `CASE`, where a JSON value counts as its number.
+fn branch_truth(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<TriBool, SqlError> {
     if let Some(text) = convert::string_of(value) {
         return Ok(TriBool::from_bool(
             convert::double_of_text(&text, ctx, span)? != 0.0,
         ));
     }
     number_truth(value, span)
+}
+
+/// Whether the value of a condition can be JSON.
+fn can_be_json(condition: &Expr<'_>) -> bool {
+    matches!(
+        condition.kind,
+        ExprKind::Column { .. }
+            | ExprKind::FuncCall { .. }
+            | ExprKind::Cast { .. }
+            | ExprKind::Case { .. }
+            | ExprKind::ScalarSubquery(_)
+    )
 }
 
 /// [`eval_truth`] of a value that is not a string.
@@ -14274,7 +13896,8 @@ fn number_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> 
         EvalValue::Float(f) => *f != 0.0,
         EvalValue::Decimal(d) => !d.is_zero(),
         EvalValue::Bytes(b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
-        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => true,
+        EvalValue::Date(_) | EvalValue::DateTime(_) => true,
+        EvalValue::Time(us) => *us != 0,
         EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
             return Err(SqlError::type_error(
                 "Boolean expression expected",
@@ -14523,6 +14146,16 @@ fn eval_scalar_func<'a>(
     func: ScalarFunc,
     call: &mut functions::Call<'_, 'a, '_, '_, '_>,
 ) -> Result<EvalValue<'a>, SqlError> {
+    let value = eval_scalar_func_loosely(func, call)?;
+    call.ctx.config.functions.check_failure(call.span)?;
+    Ok(value)
+}
+
+/// Does not fail where a strict mode has to.
+fn eval_scalar_func_loosely<'a>(
+    func: ScalarFunc,
+    call: &mut functions::Call<'_, 'a, '_, '_, '_>,
+) -> Result<EvalValue<'a>, SqlError> {
     let functions::Call {
         args, span, ctx, ..
     } = *call;
@@ -14542,7 +14175,7 @@ fn eval_scalar_func<'a>(
                 }
                 values.push(call.value(i)?);
             }
-            op.apply(&values, &collations, span)
+            op.apply(&values, &collations, ctx, span)
         }
         ScalarFunc::Coalesce => {
             for i in 0..args.len() {
@@ -14581,30 +14214,7 @@ fn eval_scalar_func<'a>(
         }
         ScalarFunc::If => {
             let cond = call.value(0)?;
-            let is_true = match cond {
-                EvalValue::Null => false,
-                EvalValue::Bool(b) => b,
-                EvalValue::Int(n) => n != 0,
-                EvalValue::UInt(u) => u != 0,
-                EvalValue::Year(y) => y != 0,
-                EvalValue::Bit { value, .. } => value != 0,
-                EvalValue::Enum { idx, .. } => idx != 0,
-                EvalValue::Set { bits, .. } => bits != 0,
-                EvalValue::Float32(f) => f != 0.0,
-                EvalValue::Float(f) => f != 0.0,
-                EvalValue::Decimal(d) => !d.is_zero(),
-                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => true,
-                EvalValue::Text(ref s) => parse_leading_f64_mysql(s) != 0.0,
-                EvalValue::Json(ref s) => match parse_json(s, None) {
-                    Ok(JsonValue::Bool(b)) => b,
-                    Ok(JsonValue::Int(n)) => n != 0,
-                    Ok(JsonValue::Double(f)) => f != 0.0,
-                    Ok(JsonValue::Null) => false,
-                    _ => true,
-                },
-                EvalValue::Bytes(ref b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
-                EvalValue::RawStringBytes(_) => false,
-            };
+            let is_true = branch_truth(&cond, ctx, args[0].span)?.is_true();
             let val = call.value(if is_true { 1 } else { 2 })?;
             call.result(val, 1, Digits::OfBranch)
         }
@@ -14712,11 +14322,8 @@ fn eval_scalar_func<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let pos = eval_to_int_arg(&pos_val, args[1].span)?;
-            let len_opt = match len_val {
-                Some(ref lv) => Some(eval_to_int_arg(lv, args[2].span)?),
-                None => None,
-            };
+            let pos = call.integer(1, &pos_val);
+            let len_opt = len_val.as_ref().map(|len| call.integer(2, len));
             if pos == 0 {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
@@ -14759,7 +14366,7 @@ fn eval_scalar_func<'a>(
             if matches!(s_val, EvalValue::Null) || matches!(n_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let n = eval_to_int_arg(&n_val, args[1].span)?;
+            let n = call.integer(1, &n_val);
             if n <= 0 {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
@@ -14814,7 +14421,7 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Null);
             }
             const MAX_PAD_LEN: i128 = 16_777_216;
-            let target_i128 = eval_to_int_arg(&len_val, args[1].span)?;
+            let target_i128 = call.integer(1, &len_val);
             if !(0..=MAX_PAD_LEN).contains(&target_i128) {
                 return Ok(EvalValue::Null);
             }
@@ -14870,7 +14477,7 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Null);
             }
             let pos = match pos_val {
-                Some(ref pv) => eval_to_int_arg(pv, args[2].span)?,
+                Some(ref pv) => call.integer(2, pv),
                 None => 1,
             };
             if pos < 1 {
@@ -14958,7 +14565,7 @@ fn eval_scalar_func<'a>(
             }
             let s = eval_value_to_string(&s_val);
             let delim = eval_value_to_string(&d_val);
-            let count = eval_to_int_arg(&c_val, args[2].span)?;
+            let count = call.integer(2, &c_val);
             if delim.is_empty() || count == 0 {
                 return Ok(EvalValue::Text(Cow::Owned(String::new())));
             }
@@ -15048,7 +14655,8 @@ fn eval_scalar_func<'a>(
             }
             let d: i32 = match d_val {
                 None => 0,
-                Some(ref dv) => eval_to_int_arg(dv, args[1].span)?
+                Some(ref dv) => call
+                    .integer(1, dv)
                     .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
                     as i32,
             };
@@ -15284,7 +14892,13 @@ fn eval_scalar_func<'a>(
             };
             match crate::lexer::decode_hex_digits(s.as_bytes(), true) {
                 Some(bytes) => Ok(EvalValue::Bytes(Cow::Owned(bytes))),
-                None => Ok(EvalValue::Null),
+                None => {
+                    call.warn(
+                        1411,
+                        format!("Incorrect string value: ''{s}'' for function unhex"),
+                    );
+                    Ok(EvalValue::Null)
+                }
             }
         }
         ScalarFunc::JsonValid => {
@@ -15987,19 +15601,33 @@ fn eval_expr_with_upsert<'a>(
                 }
             } else {
                 for (cond_expr, then_expr) in when_clauses {
-                    if eval_bool_with_upsert(
-                        cond_expr,
-                        scope,
-                        src,
-                        aliases,
-                        ctx,
-                        params,
-                        context,
-                        upsert,
-                        subq.as_deref_mut(),
-                    )?
-                    .is_true()
-                    {
+                    let truth = if can_be_json(cond_expr) {
+                        let value = eval_expr_with_upsert(
+                            cond_expr,
+                            scope,
+                            src,
+                            aliases,
+                            ctx,
+                            params,
+                            context,
+                            upsert,
+                            subq.as_deref_mut(),
+                        )?;
+                        branch_truth(&value, ctx, cond_expr.span)?
+                    } else {
+                        eval_bool_with_upsert(
+                            cond_expr,
+                            scope,
+                            src,
+                            aliases,
+                            ctx,
+                            params,
+                            context,
+                            upsert,
+                            subq.as_deref_mut(),
+                        )?
+                    };
+                    if truth.is_true() {
                         chosen = Some(then_expr);
                         break;
                     }
@@ -16238,9 +15866,9 @@ fn eval_expr_with_upsert<'a>(
             let amt_val = eval_expr_with_upsert(
                 amount, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            Ok(functions::datetime::date_add(
-                &base_val, &amt_val, *unit, *add, ctx,
-            ))
+            let sum = functions::datetime::date_add(&base_val, &amt_val, *unit, *add, ctx);
+            ctx.config.functions.check_failure(expr.span)?;
+            Ok(sum)
         }
     }
 }
@@ -16352,6 +15980,15 @@ fn apply_to_operand<'a>(
                 eval_value_to_string(&other).into_bytes(),
             ))),
         },
+        ExprKind::Cast {
+            target:
+                target @ (CastType::Signed
+                | CastType::Unsigned
+                | CastType::Decimal { .. }
+                | CastType::Double
+                | CastType::Year),
+            ..
+        } => cast_number::cast(operand, &value, *target, ctx, expr.span),
         ExprKind::Cast { target, .. } => {
             let value =
                 if matches!(target, CastType::Char(_)) && matches!(value, EvalValue::Float(_)) {
@@ -16359,7 +15996,9 @@ fn apply_to_operand<'a>(
                 } else {
                     value
                 };
-            eval_cast_value(value, *target, ctx, expr.span)
+            let cast = eval_cast_value(value, *target, ctx, expr.span)?;
+            ctx.config.functions.check_failure(expr.span)?;
+            Ok(cast)
         }
         // `COLLATE` changes how the value is compared, not the value.
         _ => Ok(value),

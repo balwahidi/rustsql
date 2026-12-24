@@ -419,7 +419,29 @@ fn load_data_ignore_clips_bad_values() {
     run(&mut s, "LOAD DATA INFILE 't.tsv' IGNORE INTO TABLE t");
     let warnings = run(&mut s, "SHOW WARNINGS");
     let rows = run(&mut s, "SELECT * FROM t ORDER BY id");
+    // A value from `SET`, which fails in strict mode without `IGNORE`.
+    std::fs::write(root.join("u.tsv"), "1\t5\n2\t6x\n3\t300\n").unwrap();
+    run(
+        &mut s,
+        "CREATE TABLE u (id INT PRIMARY KEY, v TINYINT, g INT AS (v + 1) STORED)",
+    );
+    let load = |mode: &str| {
+        format!("LOAD DATA INFILE 'u.tsv' {mode} INTO TABLE u (id, @a) SET v = CAST(@a AS SIGNED)")
+    };
+    let failed = [load(""), load("REPLACE")].map(|sql| run(&mut s, &sql));
+    run(&mut s, &load("IGNORE"));
+    let ignored = messages(&s);
+    let assigned = run(&mut s, "SELECT * FROM u ORDER BY id");
     std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(failed, ["E1292", "E1292"]);
+    assert_eq!(
+        ignored,
+        [
+            "1292 Truncated incorrect INTEGER value: '6x'",
+            "1264 Out of range value for column 'v' at row 3"
+        ]
+    );
+    assert_eq!(assigned, "1,5,6;2,6,7;3,127,128");
     assert_eq!(rows, "1,127,abc;3,0,y");
     for code in ["1264", "1265", "1062", "1366"] {
         assert!(warnings.contains(code), "{code}: {warnings}");

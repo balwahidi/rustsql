@@ -854,7 +854,8 @@ fn show_prints_triggers_views_and_defaults_like_mysql() {
             "CREATE DEFINER=`app`@`10.0.%` TRIGGER `tr 2` BEFORE UPDATE ON `t` \
              FOR EACH ROW SET NEW.a = 'it''s'"
         );
-        assert_eq!(shown[6], first[5]);
+        let second = triggers.iter().find(|row| row.starts_with("tr 2|"));
+        assert_eq!(second.unwrap().split('|').nth(5), Some(shown[6]));
 
         let view = |s: &mut Session, name: &str| {
             let shown = rows(s, &format!("SHOW CREATE VIEW {name}"));

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::locks::{Owner, UserLocks};
 use crate::auth::CancelRegistry;
+use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::ParamType;
 
 /// Most warnings kept for one statement.
@@ -73,6 +74,8 @@ struct Data {
     records: u64,
     /// The statement writes rows in strict mode: a value read only in part is an error.
     strict_writes: bool,
+    /// The first warning of such a statement that is an error there.
+    failure: Option<(u16, String)>,
     null_rule: NullRule,
     /// The types of the parameters of the statement that was prepared last.
     param_types: Vec<Option<ParamType>>,
@@ -91,6 +94,8 @@ struct Inner {
     volatile_calls: AtomicU64,
     /// Whether a statement is being prepared, so that its parameters get types.
     preparing: AtomicBool,
+    /// Whether `failure` is set, for a look without the lock.
+    failed: AtomicBool,
     links: Mutex<Links>,
 }
 
@@ -117,6 +122,20 @@ impl Drop for Inner {
 
 #[derive(Clone, Default)]
 pub struct SessionFunctions(Arc<Inner>);
+
+/// The SQLSTATE of a warning about a value that is an error for a statement that writes rows in
+/// strict mode.
+fn strict_state(code: u16) -> Option<&'static str> {
+    match code {
+        1264 | 3155 => Some("22003"),
+        1292 => Some("22007"),
+        1301 | 1411 => Some("HY000"),
+        1441 => Some("22008"),
+        3020 => Some("2201E"),
+        3156 => Some("22018"),
+        _ => None,
+    }
+}
 
 /// What a `NULL` for a `NOT NULL` column does in the statement that runs. By default it fails.
 #[derive(Clone, Copy, Default)]
@@ -213,6 +232,8 @@ impl SessionFunctions {
             data.records = 0;
             data.row_params.clear();
             data.strict_writes = false;
+            data.failure = None;
+            self.0.failed.store(false, Ordering::Relaxed);
             data.null_rule = NullRule::default();
             data.seeded.clear();
             data.keep_found_rows = false;
@@ -369,15 +390,39 @@ impl SessionFunctions {
         }
     }
 
+    /// In a statement that writes rows in strict mode, [`Self::check_failure`] fails on some codes.
     pub(crate) fn warn(&self, code: u16, message: String) {
         let mut data = self.data();
+        if data.strict_writes && !data.ignores_errors && strict_state(code).is_some() {
+            data.failure.get_or_insert((code, message));
+            self.0.failed.store(true, Ordering::Relaxed);
+            return;
+        }
         if data.warnings.len() < MAX_WARNINGS {
             data.warnings.push((code, message));
         }
     }
 
+    /// After the evaluation of something that can [`Self::warn`].
+    pub(crate) fn check_failure(&self, span: Span) -> Result<(), SqlError> {
+        if !self.0.failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.0.failed.store(false, Ordering::Relaxed);
+        let Some((code, message)) = self.data().failure.take() else {
+            return Ok(());
+        };
+        let state = strict_state(code).unwrap_or("HY000");
+        let category = ErrorCategory::TypeError;
+        Err(SqlError::new(category, code, state, message, Some(span)))
+    }
+
     pub(crate) fn warning_count(&self) -> usize {
         self.data().warnings.len()
+    }
+
+    pub(crate) fn take_warnings(&self) -> Vec<(u16, String)> {
+        std::mem::take(&mut self.data().warnings)
     }
 
     /// Drops the warnings after the first `count`.

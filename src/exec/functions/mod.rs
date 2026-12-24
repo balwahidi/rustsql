@@ -388,7 +388,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
     }
 
     fn leading_integer(&self, i: usize, v: &EvalValue<'_>) -> i128 {
-        let text = self.text_of(i, v);
+        let text = number_text(&self.args[i], v);
         let trimmed = text.trim();
         if let Ok(n) = trimmed.parse::<i128>() {
             return n;
@@ -434,8 +434,16 @@ pub(super) fn is_volatile(name: &str, argc: usize) -> bool {
     lookup(name).is_some_and(|f| (f.volatile)(argc))
 }
 
-fn is_number_literal(expr: &Expr<'_>) -> bool {
+pub(in crate::exec) fn is_number_literal(expr: &Expr<'_>) -> bool {
     matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..))
+}
+
+/// The text of `v` where it is read as a number.
+fn number_text<'v>(arg: &Expr<'_>, v: &'v EvalValue<'_>) -> Cow<'v, str> {
+    match v {
+        EvalValue::Json(_) => convert::string_of(v).unwrap_or_default(),
+        v => argument_text(arg, v),
+    }
 }
 
 pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> f64 {
@@ -457,7 +465,7 @@ pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx
         }
         v => return eval_as_f64(v).unwrap_or(0.0),
     }
-    let text = argument_text(arg, v);
+    let text = number_text(arg, v);
     match text.trim().parse::<f64>() {
         Ok(f) if f.is_finite() => f,
         _ => {
