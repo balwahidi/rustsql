@@ -550,3 +550,49 @@ fn subqueries_follow_user_variables() {
         ("SELECT id FROM t WHERE a >= (SELECT @x) ORDER BY id", "2;3"),
     ]);
 }
+
+#[test]
+fn nested_set_operations_use_the_types_of_the_whole_chain() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT, g DECIMAL(6,2), s VARCHAR(10), f DOUBLE)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 1, 1, '1', 1), (2, 2, 2.5, '2.50', 2.5), (3, 1, 1, 'a', 0), (4, 10, 9, '9.00', 10)",
+            "OK 4",
+        ),
+        (
+            "(SELECT n FROM t UNION SELECT g FROM t) UNION ALL SELECT 'x'",
+            "1;2;10;1.00;2.50;9.00;x",
+        ),
+        (
+            "SELECT n FROM t INTERSECT SELECT g FROM t UNION SELECT 'x'",
+            "x",
+        ),
+        (
+            "SELECT 'x' UNION SELECT n FROM t INTERSECT SELECT g FROM t",
+            "x",
+        ),
+        (
+            "SELECT 'x' UNION (SELECT n FROM t INTERSECT SELECT g FROM t)",
+            "x",
+        ),
+        (
+            "SELECT 'x' UNION ALL (SELECT n FROM t UNION SELECT g FROM t ORDER BY 1 LIMIT 3)",
+            "x;1;1.00;10",
+        ),
+        (
+            "SELECT s FROM t EXCEPT (SELECT n FROM t UNION SELECT g FROM t)",
+            "a",
+        ),
+        (
+            "SELECT id FROM t WHERE s IN (SELECT 'x' UNION (SELECT n FROM t INTERSECT SELECT g FROM t)) ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE EXISTS (SELECT n FROM t x WHERE x.id = t.id INTERSECT SELECT g FROM t x WHERE x.id = t.id UNION SELECT 'x' FROM t x WHERE x.id > 9) ORDER BY id",
+            "",
+        ),
+    ]);
+}

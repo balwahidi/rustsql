@@ -26375,7 +26375,7 @@ pub fn execute_union(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let qr = execute_union_inner(store, stmt, ctx, params, None, None, 0, false, None)?;
+    let qr = execute_union_inner(store, stmt, ctx, params, None, None, 0, false, None, None)?;
     Ok(client_rows(qr.columns, qr.rows))
 }
 
@@ -26424,6 +26424,7 @@ fn execute_query_body_inner(
             ctes,
             depth,
             exists_early_stop,
+            None,
             None,
         ),
     }
@@ -26725,6 +26726,7 @@ fn execute_set_op_operand(
     ctes: Option<&CteScope>,
     depth: usize,
     exists_early_stop: bool,
+    whole: Option<&[ColumnMeta]>,
     telemetry: Option<&mut QueryExecTelemetry>,
 ) -> Result<QueryRows, SqlError> {
     match body {
@@ -26748,11 +26750,15 @@ fn execute_set_op_operand(
             ctes,
             depth,
             exists_early_stop,
+            whole,
             None,
         ),
     }
 }
 
+/// Runs a set operation. `whole` has the column types of the set operation that this one is an
+/// operand of: MySQL converts the rows of every operand to the types of the whole chain first, and
+/// only then compares them.
 #[allow(clippy::too_many_arguments)]
 fn execute_union_inner(
     store: &mut QueryStore<'_>,
@@ -26763,6 +26769,7 @@ fn execute_union_inner(
     ctes: Option<&CteScope>,
     depth: usize,
     exists_early_stop: bool,
+    whole: Option<&[ColumnMeta]>,
     mut telemetry: Option<&mut UnionExecTelemetry>,
 ) -> Result<QueryRows, SqlError> {
     ctx.check_cancelled()?;
@@ -26856,6 +26863,17 @@ fn execute_union_inner(
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
+    let has_nested = std::iter::once(stmt.first.as_ref())
+        .chain(stmt.branches.iter().map(|b| &b.body))
+        .any(|body| matches!(body, QueryBody::Union(_)));
+    let inferred: Option<Vec<ColumnMeta>> = if whole.is_none() && has_nested {
+        let outer = outer_scope.as_ref();
+        let columns = infer_union_columns(store, stmt, ctx, params, outer, ctes, depth)?;
+        Some(columns.into_iter().map(|c| c.meta).collect())
+    } else {
+        None
+    };
+    let whole = whole.or(inferred.as_deref());
 
     let mut first_tel = collect_timing.then(QueryExecTelemetry::default);
     let first_res = execute_set_op_operand(
@@ -26867,6 +26885,7 @@ fn execute_union_inner(
         active_ctes,
         depth,
         false,
+        whole,
         first_tel.as_mut(),
     )?;
     if let (Some(tel), Some(ft)) = (telemetry.as_deref_mut(), first_tel) {
@@ -26905,6 +26924,7 @@ fn execute_union_inner(
             active_ctes,
             depth,
             false,
+            whole,
             br_tel.as_mut(),
         )?;
         if let (Some(tel), Some(bt)) = (telemetry.as_deref_mut(), br_tel) {
@@ -26952,16 +26972,25 @@ fn execute_union_inner(
         depth,
     )?;
 
+    let row_cols: Vec<ColumnMeta> = match whole {
+        Some(whole) => (whole.iter().zip(&output_cols))
+            .map(|(whole, own)| ColumnMeta {
+                name: own.name.clone(),
+                ..whole.clone()
+            })
+            .collect(),
+        None => output_cols.clone(),
+    };
     let t_union = collect_timing.then(Instant::now);
     let mut rows = first_res.rows;
-    if !stmt.branches.is_empty() {
-        coerce_union_rows(&mut rows, &output_cols);
+    if !stmt.branches.is_empty() || whole.is_some() {
+        coerce_union_rows(&mut rows, &row_cols);
     }
 
     for (op, all, mut br_rows) in branch_results {
         ctx.check_cancelled()?;
-        coerce_union_rows(&mut br_rows, &output_cols);
-        rows = apply_set_op_step(op, all, rows, br_rows, &output_cols, ctx)?;
+        coerce_union_rows(&mut br_rows, &row_cols);
+        rows = apply_set_op_step(op, all, rows, br_rows, &row_cols, ctx)?;
     }
     if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_union) {
         tel.union_op = OpTiming::from_elapsed(start.elapsed(), rows.len() as u64, 1);
@@ -26971,7 +27000,7 @@ fn execute_union_inner(
         let t_sort = collect_timing.then(Instant::now);
         let mut used_top_k = false;
         if rows.len() > 1 {
-            let union_schema = schema_from_column_metas("", &output_cols, None, false)?;
+            let union_schema = schema_from_column_metas("", &row_cols, None, false)?;
             let union_scope = QueryScope::single_table(union_schema, TableLayoutMode::RowId, false);
             let mut uncorrelated = HashSet::new();
             for ob in &stmt.order_by {
@@ -27026,7 +27055,7 @@ fn execute_union_inner(
                 .iter()
                 .map(|o| {
                     let c = if let Some(n) = o.expr.positional_literal()
-                        && let Some(meta) = output_cols.get((n as usize).wrapping_sub(1))
+                        && let Some(meta) = row_cols.get((n as usize).wrapping_sub(1))
                     {
                         if meta.col_type.is_text_like() {
                             Collation::from_wire_id(meta.collation_id)
@@ -35169,6 +35198,7 @@ pub fn execute_explain_with_options(
                     None,
                     0,
                     false,
+                    None,
                     Some(&mut telemetry),
                 )?;
                 if let Some(arena) = ctx.spill_arena {
