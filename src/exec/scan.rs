@@ -30,7 +30,7 @@ use self::native::Native;
 use self::projection::{Added, Output, Projected, ProjectedRows, Projection};
 use super::functions::datetime::DatePart;
 use super::operators::Operator;
-use super::text_rows::{append_digits, append_str, append_value};
+use super::text_rows::{append_decimal, append_digits, append_str, append_value};
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
@@ -166,6 +166,7 @@ impl<'a> RowRef<'a> {
                 ValueRef::Null => out.push(0xFB),
                 ValueRef::Int(n) => append_digits(out, n < 0, n.unsigned_abs(), 0, 1),
                 ValueRef::Text(s) | ValueRef::Json(s) => append_str(out, s.as_bytes()),
+                ValueRef::Decimal(number) => append_decimal(out, number),
                 other => append_value(out, Some(meta), &stored_value(other, &columns[idx])),
             }
         } else {

@@ -2,9 +2,10 @@
 //! in this form while its rows are read, without values in between.
 
 use super::*;
-use crate::protocol::write_lenenc_str;
+use crate::protocol::{write_lenenc_int, write_lenenc_str};
 use crate::types::{
-    MICROS_PER_DAY, datetime_to_ymdhms_us, format_date, format_datetime, format_time_fsp,
+    DecimalVal, MICROS_PER_DAY, datetime_to_ymdhms_us, format_date, format_datetime,
+    format_time_fsp,
 };
 
 /// Where a query may leave its rows as text.
@@ -44,17 +45,7 @@ pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: 
             append_digits(out, false, *n, 0, width.map_or(1, usize::from));
         }
         EvalValue::Bool(b) => append_digits(out, false, u64::from(*b), 0, 1),
-        EvalValue::Decimal(d) => {
-            let shown = d.printed();
-            let unscaled = shown.unscaled();
-            match u64::try_from(unscaled.unsigned_abs()) {
-                Ok(digits) => {
-                    let scale = usize::from(shown.scale());
-                    append_digits(out, unscaled < 0, digits, scale, scale + 1);
-                }
-                Err(_) => write_lenenc_str(out, shown.to_string().as_bytes()),
-            }
-        }
+        EvalValue::Decimal(d) => append_decimal(out, *d),
         EvalValue::Float(v) => {
             // A function result with a fixed number of decimals, such as `PI()`.
             let decimals = meta
@@ -99,19 +90,71 @@ pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: 
 }
 
 /// Appends a number with `scale` digits after the point and at least `min_digits` in all.
-#[inline]
 pub(super) fn append_digits(
     out: &mut Vec<u8>,
     negative: bool,
-    number: u64,
+    mut number: u64,
     scale: usize,
     min_digits: usize,
 ) {
-    // With a sign, a point and the length; a `ZEROFILL` column can be wider than any number.
-    if min_digits <= 30 {
-        append_digits_in::<33>(out, negative, number, scale, min_digits);
+    /// Room for all numbers but those of a very wide `ZEROFILL` column.
+    const USUAL: usize = 39;
+    let digits = number.checked_ilog10().map_or(1, |log| log as usize + 1);
+    let len = digits.max(min_digits) + usize::from(scale > 0) + usize::from(negative);
+    let mut start = out.len();
+    if len <= USUAL {
+        // Zeros whose number is known here are written much faster than others.
+        out.extend_from_slice(&[b'0'; USUAL + 1]);
+        out[start] = len as u8;
+        start += 1;
+        out.truncate(start + len);
     } else {
-        append_digits_in::<272>(out, negative, number, scale, min_digits);
+        write_lenenc_int(out, len as u64);
+        start = out.len();
+        out.resize(start + len, b'0');
+    }
+    let text = &mut out[start..];
+    let mut at = len;
+    let mut left = scale;
+    while left >= 2 {
+        at -= 2;
+        text[at..at + 2].copy_from_slice(&PAIRS[(number % 100) as usize]);
+        number /= 100;
+        left -= 2;
+    }
+    if left > 0 {
+        at -= 1;
+        text[at] = b'0' + (number % 10) as u8;
+        number /= 10;
+    }
+    if scale > 0 {
+        at -= 1;
+        text[at] = b'.';
+    }
+    while number >= 10 {
+        at -= 2;
+        text[at..at + 2].copy_from_slice(&PAIRS[(number % 100) as usize]);
+        number /= 100;
+    }
+    if number > 0 {
+        text[at - 1] = b'0' + number as u8;
+    }
+    if negative {
+        text[0] = b'-';
+    }
+}
+
+/// Appends a `DECIMAL` with the digits that are printed.
+#[inline]
+pub(super) fn append_decimal(out: &mut Vec<u8>, number: DecimalVal) {
+    let shown = number.printed();
+    let unscaled = shown.unscaled();
+    match u64::try_from(unscaled.unsigned_abs()) {
+        Ok(digits) => {
+            let scale = usize::from(shown.scale());
+            append_digits(out, unscaled < 0, digits, scale, scale + 1);
+        }
+        Err(_) => write_lenenc_str(out, shown.to_string().as_bytes()),
     }
 }
 
@@ -152,59 +195,6 @@ fn append_moment(out: &mut Vec<u8>, micros: i64, len: usize, other: impl FnOnce(
         text[at..at + 2].copy_from_slice(&PAIRS[pair]);
     }
     out.extend_from_slice(&text[..=len]);
-}
-
-fn append_digits_in<const ROOM: usize>(
-    out: &mut Vec<u8>,
-    negative: bool,
-    mut number: u64,
-    scale: usize,
-    min_digits: usize,
-) {
-    let mut text = [0u8; ROOM];
-    let mut at = ROOM;
-    let mut digits = 0;
-    while digits + 2 <= scale {
-        at -= 2;
-        text[at..at + 2].copy_from_slice(&PAIRS[(number % 100) as usize]);
-        number /= 100;
-        digits += 2;
-    }
-    if digits < scale {
-        at -= 1;
-        text[at] = b'0' + (number % 10) as u8;
-        number /= 10;
-        digits += 1;
-    }
-    if scale > 0 {
-        at -= 1;
-        text[at] = b'.';
-    }
-    while number >= 100 {
-        at -= 2;
-        text[at..at + 2].copy_from_slice(&PAIRS[(number % 100) as usize]);
-        number /= 100;
-        digits += 2;
-    }
-    while number > 0 || digits < min_digits {
-        at -= 1;
-        text[at] = b'0' + (number % 10) as u8;
-        number /= 10;
-        digits += 1;
-    }
-    if negative {
-        at -= 1;
-        text[at] = b'-';
-    }
-    let len = ROOM - at;
-    if ROOM < 251 {
-        // One byte holds the length.
-        at -= 1;
-        text[at] = len as u8;
-        out.extend_from_slice(&text[at..]);
-    } else {
-        write_lenenc_str(out, &text[at..]);
-    }
 }
 
 /// Appends a string with its length.
@@ -467,6 +457,33 @@ mod tests {
         }
         for value in values {
             assert_eq!(text(&value), value.to_string(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_of_every_length_have_all_their_digits() {
+        let powers = (0..20).map(|n| 10u64.pow(n));
+        let numbers = powers.flat_map(|n| [n - 1, n, n + 1, n.saturating_mul(9)]);
+        for number in numbers.chain([u64::MAX]) {
+            for (negative, sign) in [(false, ""), (true, "-")] {
+                for scale in 0..=30 {
+                    let mut out = b"before".to_vec();
+                    append_digits(&mut out, negative, number, scale, scale + 1);
+                    let digits = format!("{number:0width$}", width = scale + 1);
+                    let (whole, fraction) = digits.split_at(digits.len() - scale);
+                    let point = if scale > 0 { "." } else { "" };
+                    let wanted = format!("{sign}{whole}{point}{fraction}");
+                    assert_eq!(out[..6], *b"before");
+                    assert_eq!(usize::from(out[6]), wanted.len(), "length of {wanted}");
+                    assert_eq!(out[7..], *wanted.as_bytes(), "{wanted}");
+                }
+            }
+            for width in [1, 2, 19, 20, 38, 39, 40, 41, 250, 251, 255] {
+                let (mut out, mut wanted) = (Vec::new(), Vec::new());
+                append_digits(&mut out, false, number, 0, width);
+                write_lenenc_str(&mut wanted, format!("{number:0width$}").as_bytes());
+                assert_eq!(out, wanted, "{number} with {width} digits");
+            }
         }
     }
 }
