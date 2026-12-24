@@ -71,14 +71,23 @@ impl Session {
         let db = target.schema_name().or(self.config.database.as_deref());
         let host = self.config.current_host.as_str();
         let table = target.table_name();
-        if store.has_privilege(user, host, db, Some(table), Privilege::SELECT) {
+        let may_select = store.has_privilege(user, host, db, Some(table), Privilege::SELECT);
+        let through_view = self.check_invoker_view(db.unwrap_or_default(), table);
+        if may_select && through_view.is_ok() {
             return Ok(());
+        }
+        // The condition of the view is read too.
+        if !matches!(stmt, Statement::Insert(_)) {
+            through_view.clone()?;
         }
         let Some(reads) = Reads::of(stmt) else {
             return Ok(());
         };
         for expr in &reads.exprs {
             if let Some(column) = self.column_read(expr, &reads)? {
+                if may_select {
+                    through_view?;
+                }
                 return Err(SqlError::column_denied(
                     "SELECT",
                     self.config.current_user.as_deref().unwrap_or_default(),

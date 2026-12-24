@@ -12,6 +12,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - `STORED` generated columns keep the values that the older version computed until the row is updated.
 - Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
 - Upgrade a primary and its replicas together.
+- `CREATE SQL SECURITY INVOKER VIEW` was accepted but had no effect: such views read their tables with the rights of the administrator. They are now checked against the caller's rights. **Views created before the upgrade have lost the clause; create them again.**
 
 ## `[0.1.0-rc]` — Stages 1–10 Milestone Summary
 

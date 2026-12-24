@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 988 tests in 64 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 990 tests in 64 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -50,6 +50,10 @@ report and notes on how the code works are in `docs/audit/`.
 - **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
   An account that can write to one table could stop all backups of the server before. `rustsql check`
   still fails for them.
+- **Views** read their tables with the rights of the administrator, whoever created them, except
+  `SQL SECURITY INVOKER` views (`src/session/view_access.rs`). To create a view, an account needs the
+  rights on what it reads, also through invoker views. Tag 8 in the catalog's view section marks them;
+  older builds refuse it.
 - **Computed index keys** (decided by the owner): when a fix gives an expression another result, raise
   `INDEX_KEY_REVISION` in `src/storage/index_rebuild.rs`. The indexes on expressions and `VIRTUAL`
   columns of older databases are then built again once, when the database is first opened for writing or
@@ -58,9 +62,6 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Known problems
 
-- **Security:** `CREATE SQL SECURITY INVOKER VIEW` is accepted, but the view reads its tables with the
-  rights of the administrator, as if it said `DEFINER` (`parse_create_view_body` in `src/parser.rs`).
-  Keeping the clause needs a new field in the catalog.
 - `SELECT` on a view is enough for `SHOW CREATE VIEW` and `EXPLAIN`; MySQL refuses with 1142 and 1345.
 - A command that starts with a wrong sequence id is accepted (MySQL: 1156).
 - `rustsql backup` makes its directory with mode 0755 and its manifest with 0644, and

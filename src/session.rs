@@ -56,6 +56,7 @@ pub(crate) use alter_plan::{check_algorithm_and_lock, implicit_default, number_r
 mod lock_alias;
 mod trigger_access;
 mod upsert_names;
+mod view_access;
 pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::{
@@ -1945,6 +1946,8 @@ pub struct Session {
     last_ok_insert_id: u64,
     // Stage 7: optional account store, cancellation flag, and cancel registry.
     account_store: Option<AccountStore>,
+    /// See `has_invoker_views`: a version of the schema and the answer for it.
+    invoker_views: std::cell::Cell<Option<(u64, bool)>>,
     cancel_flag: Option<Arc<AtomicBool>>,
     load_deadline: Option<Instant>,
     cancel_registry: Option<CancelRegistry>,
@@ -2087,6 +2090,7 @@ impl Session {
             last_insert_id: 0,
             last_ok_insert_id: 0,
             account_store: None,
+            invoker_views: Default::default(),
             cancel_flag: None,
             load_deadline: None,
             cancel_registry: None,
@@ -2139,6 +2143,7 @@ impl Session {
             last_insert_id: 0,
             last_ok_insert_id: 0,
             account_store: None,
+            invoker_views: Default::default(),
             cancel_flag: None,
             load_deadline: None,
             cancel_registry: None,
@@ -2221,6 +2226,7 @@ impl Session {
             last_insert_id: 0,
             last_ok_insert_id: 0,
             account_store: None,
+            invoker_views: Default::default(),
             cancel_flag: None,
             load_deadline: None,
             cancel_registry: None,
@@ -3643,6 +3649,7 @@ impl Session {
                     Privilege::SELECT,
                     "SELECT",
                 )?;
+                self.check_invoker_view(eff_db.unwrap_or_default(), tbl)?;
             }
             Ok(())
         };
@@ -13006,6 +13013,7 @@ impl Session {
                 definition_sql: frozen_sql,
                 check_option: stmt.check_option,
                 temptable: stmt.temptable,
+                invoker: stmt.invoker,
             };
             if stmt.check_option != ViewCheckOption::None
                 && resolve_view_chain_from_catalog(cat, &target.db, &view_def, &self.config)
@@ -22188,7 +22196,7 @@ fn build_information_schema_tables(
             Value::Text(check_opt_str.to_owned()),
             Value::Text(if is_updatable { "YES" } else { "NO" }.to_owned()),
             Value::Text("root@localhost".to_owned()),
-            Value::Text("DEFINER".to_owned()),
+            Value::Text(view.security_type().to_owned()),
             Value::Text("utf8mb4".to_owned()),
             Value::Text("utf8mb4_bin".to_owned()),
         ]);
@@ -45686,6 +45694,7 @@ impl Session {
                 Privilege::SELECT,
                 "SELECT",
             )?;
+            self.check_invoker_view(eff_db.unwrap_or_default(), table)?;
         }
         Ok(())
     }
