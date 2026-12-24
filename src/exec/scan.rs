@@ -1463,6 +1463,22 @@ pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Exp
     }
 }
 
+fn is_temporal_type(col: ColumnType) -> bool {
+    matches!(
+        col,
+        ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+    )
+}
+
+/// Whether a column holds strings or the labels of an `ENUM` or `SET`.
+fn is_string_type(col: ColumnType) -> bool {
+    col.is_text_like()
+        || matches!(
+            col,
+            ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+        )
+}
+
 /// Whether `test` holds for `expr` or anything in it, not counting subqueries.
 pub(super) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
     let mut found = test(&expr.kind);
@@ -1908,6 +1924,8 @@ impl<'c> Compiler<'c> {
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
                 if self.is_column_pair_to_interpret(&l, &r)
+                    || self.is_result_to_interpret(left, &l, &r)
+                    || self.is_result_to_interpret(right, &r, &l)
                     || self.is_invalid_date(&l, &r)
                     || self.is_invalid_date(&r, &l)
                     || self.is_no_date_parameter(left, &l, &r)
@@ -2157,13 +2175,16 @@ impl<'c> Compiler<'c> {
     /// convert it. What cannot be converted as a whole is left as it is, for the comparison to
     /// report.
     fn convert_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+        let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
+            return;
+        };
+        if is_string_type(col_type) {
+            convert::time_as_text(value);
+        }
         // Only what is written in the statement is a constant to the comparison.
         if matches!(expr.kind, ExprKind::ScalarSubquery(_)) {
             return;
         }
-        let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
-            return;
-        };
         if col_type.is_number() || matches!(col_type, ColumnType::Year | ColumnType::Bit(_)) {
             let literal = std::mem::replace(value, EvalValue::Null);
             *value = convert::literal_number(expr, literal);
@@ -2178,16 +2199,28 @@ impl<'c> Compiler<'c> {
     /// Whether two columns compare otherwise than a column and a constant would: a `TIME` with a
     /// string, or a date with a number.
     fn is_column_pair_to_interpret(&self, left: &Node<'_>, right: &Node<'_>) -> bool {
-        let temporal = |col: ColumnType| {
-            matches!(
-                col,
-                ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
-            )
-        };
         matches!(
             (self.column_type(left), self.column_type(right)),
-            (Some(a), Some(b)) if temporal(a) != temporal(b)
+            (Some(a), Some(b)) if is_temporal_type(a) != is_temporal_type(b)
         )
+    }
+
+    /// Whether the result of a subquery compares with a column as another column would and only one
+    /// of them is a date or time. A `TIME` next to a string is converted instead.
+    fn is_result_to_interpret(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
+        let temporal = |v: &EvalValue<'_>| {
+            matches!(
+                v,
+                EvalValue::Time(_) | EvalValue::Date(_) | EvalValue::DateTime(_)
+            )
+        };
+        matches!(expr.kind, ExprKind::ScalarSubquery(_))
+            && matches!(
+                (value, self.column_type(other)),
+                (Node::Const(v), Some(col)) if !matches!(v, EvalValue::Null)
+                    && temporal(v) != is_temporal_type(col)
+                    && !(matches!(v, EvalValue::Time(_)) && is_string_type(col))
+            )
     }
 
     /// Whether the columns and constants among `operands` are of different kinds, as a string and

@@ -13848,6 +13848,9 @@ fn eval_bool_with_upsert(
                             std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind)
                         });
                     convert::beside(item, year, &mut iv, &v);
+                    if convert::is_string(&v) && expr_has_any_column(target) {
+                        convert::time_as_text(&mut iv);
+                    }
                 }
                 let eq = compare_eval_values_collated(&v, &iv, BinaryOp::Eq, coll, ctx, expr.span)?;
                 acc = acc.or(eq);

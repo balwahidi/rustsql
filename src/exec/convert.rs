@@ -157,6 +157,18 @@ pub(super) fn hex_literal_of<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Exp
     }
 }
 
+/// Whether a value is a string or the label of an `ENUM` or `SET`.
+pub(super) fn is_string(value: &EvalValue<'_>) -> bool {
+    matches!(
+        value,
+        EvalValue::Text(_)
+            | EvalValue::Enum { .. }
+            | EvalValue::Set { .. }
+            | EvalValue::Bytes(_)
+            | EvalValue::RawStringBytes(_)
+    )
+}
+
 /// Whether a value is an integer, a `DECIMAL`, a `DOUBLE` or the like.
 pub(super) fn is_plain_number(value: &EvalValue<'_>) -> bool {
     let mut kinds = Kinds::default();
@@ -1032,20 +1044,18 @@ pub(super) fn stored_moment(value: &EvalValue<'_>) -> Option<i64> {
     moment_of_number(number, fraction.min(999_999))
 }
 
+/// A `TIME` next to a string column is its text.
+pub(super) fn time_as_text(value: &mut EvalValue<'_>) {
+    if let EvalValue::Time(time) = value {
+        *value = EvalValue::Text(Cow::Owned(format_time(*time)));
+    }
+}
+
 /// Two columns that do not convert like a column and a constant: a `TIME` next to a string
 /// column is its text, and a date next to a number column is the number that its digits spell.
 pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_>) {
     match (&*value, column) {
-        (
-            EvalValue::Time(time),
-            EvalValue::Text(_)
-            | EvalValue::Enum { .. }
-            | EvalValue::Set { .. }
-            | EvalValue::Bytes(_)
-            | EvalValue::RawStringBytes(_),
-        ) => {
-            *value = EvalValue::Text(Cow::Owned(format_time(*time)));
-        }
+        (EvalValue::Time(_), column) if is_string(column) => time_as_text(value),
         (EvalValue::Date(_) | EvalValue::DateTime(_), column)
             if is_number(column)
                 && !matches!(column, EvalValue::Date(_) | EvalValue::DateTime(_)) =>

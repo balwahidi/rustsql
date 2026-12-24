@@ -1561,3 +1561,108 @@ fn lag_and_lead_give_the_type_of_the_value_and_the_default() {
         ),
     ]);
 }
+
+#[test]
+fn a_time_next_to_a_string_column_is_its_text() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), k VARCHAR(20), vb VARBINARY(20), e ENUM('x','9:00','10:00:00'), st SET('9:00','10:00:00'), tm TIME, d DATE, i INT, KEY (k))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'10:00:00','10:00:00','10:00:00','10:00:00','10:00:00','10:00:00','2024-01-01',20240101),(2,'9:00','9:00','9:00','9:00','9:00','09:00:00','2024-01-02',5),(3,'5','5','5','x','','00:00:05',NULL,NULL),(4,NULL,NULL,NULL,NULL,NULL,NULL,'1999-01-01',19990101),(5,'','','','x','9:00,10:00:00','-01:00:00','2024-01-01',0)",
+            "OK 5",
+        ),
+        (
+            "SELECT id FROM t WHERE s < TIME('10:00:00') ORDER BY id",
+            "5",
+        ),
+        (
+            "SELECT id FROM t WHERE k < TIME('10:00:00') ORDER BY id",
+            "5",
+        ),
+        (
+            "SELECT id FROM t WHERE vb < TIME('10:00:00') ORDER BY id",
+            "5",
+        ),
+        (
+            "SELECT id FROM t WHERE e < TIME('10:00:00') ORDER BY id",
+            "",
+        ),
+        ("SELECT id FROM t WHERE st < TIME('9:00') ORDER BY id", "3"),
+        (
+            "SELECT id FROM t WHERE s = TIME('9:00') OR vb = TIME('9:00') ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE TIME('10:00:00') = s ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE s <> TIME('9:00') ORDER BY id",
+            "1;2;3;5",
+        ),
+        ("SELECT id FROM t WHERE s IN (TIME('9:00')) ORDER BY id", ""),
+        (
+            "SELECT id FROM t WHERE s IN (TIME('9:00'), TIME('10:00:00')) ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id, s IN (TIME('9:00'), TIME('10:00:00')), s IN (TIME('9:00'), NULL) FROM t ORDER BY id",
+            "1|1|NULL;2|0|NULL;3|0|NULL;4|NULL|NULL;5|0|NULL",
+        ),
+        (
+            "SELECT id, s < TIME('10:00:00'), s = TIME('9:00') FROM t ORDER BY id",
+            "1|0|0;2|0|0;3|0|0;4|NULL|NULL;5|1|0",
+        ),
+        (
+            "SELECT COUNT(*), MIN(id) FROM t WHERE s < TIME('10:00:00')",
+            "1|5",
+        ),
+        (
+            "SELECT id FROM t WHERE s < (SELECT TIME('10:00:00')) ORDER BY id",
+            "5",
+        ),
+        (
+            "SELECT id FROM t WHERE s < (SELECT MAX(tm) FROM t) ORDER BY id",
+            "5",
+        ),
+        (
+            "SELECT id FROM t WHERE tm = (SELECT MIN(s) FROM t WHERE id = 2) ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE tm = (SELECT s FROM t WHERE id = 1) ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE i = (SELECT MAX(d) FROM t WHERE id < 2) ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE i >= (SELECT MIN(d) FROM t) ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM t WHERE d = (SELECT i FROM t WHERE id = 1) ORDER BY id",
+            "1;5",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t y WHERE y.s < x.tm) FROM t x ORDER BY id",
+            "1|1;2|1;3|1;4|0;5|1",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON x.s < y.tm AND y.s < TIME('10:00:00') ORDER BY 1, 2",
+            "5|5",
+        ),
+        (
+            "UPDATE t SET i = 7 WHERE s < TIME('10:00:00') AND id > 1",
+            "OK 1",
+        ),
+        ("DELETE FROM t WHERE s = TIME('9:00')", "OK 0"),
+        (
+            "SELECT id, i FROM t ORDER BY id",
+            "1|20240101;2|5;3|NULL;4|19990101;5|7",
+        ),
+    ]);
+}
