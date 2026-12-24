@@ -342,6 +342,15 @@ impl Scan<'_> {
             return Ok(true);
         }
         let rows: Box<dyn Iterator<Item = &Vec<Value>>> = match &self.bt.source {
+            BoundTableSource::UserTable if key_elsewhere(&self.bt.table_name).is_some() => {
+                let mut bt = self.bt.clone();
+                let scanned = store.elsewhere(&self.bt.table_name, |s, key| {
+                    key.clone_into(&mut bt.table_name);
+                    let scan = Scan { bt: &bt, ..*self };
+                    scan.run_stored(s, width, &mut visit)
+                });
+                return scanned.unwrap_or(Ok(false));
+            }
             BoundTableSource::UserTable => {
                 return self.run_stored(store, width, &mut visit);
             }
@@ -739,8 +748,16 @@ impl Scan<'_> {
     /// Whether rows are stored by their key. Otherwise the table has row ids of its own, and its
     /// primary key is an index on them.
     fn in_key_order(&self, store: &QueryStore<'_>) -> bool {
-        let name = &self.bt.table_name;
-        !self.bt.is_user_table()
+        Self::stores_by_key(store, self.bt)
+    }
+
+    fn stores_by_key(store: &QueryStore<'_>, bt: &BoundTable) -> bool {
+        let name = &bt.table_name;
+        if key_elsewhere(name).is_some() {
+            // Both kinds of store keep a table with row ids and a primary key in the same way.
+            return !bt.has_pk_map;
+        }
+        !bt.is_user_table()
             || match store {
                 QueryStore::Persistent { store, overlay, .. } => store
                     .get_entry_in_tx(*overlay, name)

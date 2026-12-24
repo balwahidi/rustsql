@@ -1896,6 +1896,7 @@ pub(super) fn run_join<'q>(
                     let reads_entries = *covering
                         && unchanged
                         && matches!(env.store, QueryStore::Persistent { .. })
+                        && key_elsewhere(&bt.table_name).is_none()
                         && !bt.schema.has_virtual_column();
                     Op::Sec(Box::new(SecOp {
                         bt,

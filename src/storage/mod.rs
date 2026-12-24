@@ -1,6 +1,7 @@
 pub mod btree;
 mod check_table;
 mod column_extras;
+mod ddl_extras;
 pub mod format;
 mod index_rebuild;
 pub mod lock_mgr;
@@ -101,6 +102,8 @@ const CATALOG_EXT_TRIGGERS: u16 = 0x0010;
 const CATALOG_EXT_TABLE_ATTRS: u16 = 0x0020;
 /// Only with indexes whose keys are computed: the `INDEX_KEY_REVISION` that they were built with.
 const CATALOG_EXT_INDEX_KEYS: u16 = 0x0040;
+/// `INVISIBLE` columns and `NOT ENFORCED` checks.
+const CATALOG_EXT_DDL_ATTRS: u16 = 0x0080;
 /// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
 /// tables of the view for everybody.
 const VIEW_TAG_INVOKER: u8 = 8;
@@ -7754,6 +7757,13 @@ fn encode_catalog_ext_tlvs(
         sections.push((CATALOG_EXT_INDEX_KEYS, revision));
     }
 
+    // 0x0080: column flags (sparse)
+    if ddl_extras::any(entries) {
+        let mut buf = Vec::new();
+        ddl_extras::encode(&mut buf, entries);
+        sections.push((CATALOG_EXT_DDL_ATTRS, buf));
+    }
+
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
     for (tag, payload) in sections {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -8150,6 +8160,9 @@ fn decode_catalog_ext_tlvs(
             }
             CATALOG_EXT_TABLE_ATTRS => {
                 table_extras::decode(payload, &mut tp, entries, catalog_root)?;
+            }
+            CATALOG_EXT_DDL_ATTRS => {
+                ddl_extras::decode(payload, &mut tp, entries, catalog_root)?;
             }
             CATALOG_EXT_INDEX_KEYS => {
                 let b = read_from!(payload, &mut tp, 4)?;

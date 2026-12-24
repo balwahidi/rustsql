@@ -807,7 +807,7 @@ impl<'a> Parser<'a> {
                 name,
                 collation: final_collation,
             })
-        } else if self.is_kw("TABLE") {
+        } else if self.is_kw("TABLE") || self.is_kw("TEMPORARY") {
             self.parse_create_table_body()
                 .map(|s| Statement::CreateTable(Box::new(s)))
         } else if self.is_kw("TRIGGER") {
@@ -1344,6 +1344,10 @@ impl<'a> Parser<'a> {
             let name = self.parse_ident()?;
             return Ok(Statement::DropDatabase { if_exists, name });
         }
+        let temporary = self.consume_kw("TEMPORARY")?;
+        if temporary && !self.is_kw("TABLE") && !self.is_kw("TABLES") {
+            return Err(self.unexpected_token("TABLE"));
+        }
         if self.consume_kw("TABLE")? || self.consume_kw("TABLES")? {
             let if_exists = if self.consume_kw("IF")? {
                 self.expect_kw("EXISTS")?;
@@ -1360,7 +1364,11 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            return Ok(Statement::DropTable { if_exists, tables });
+            return Ok(Statement::DropTable {
+                if_exists,
+                temporary,
+                tables,
+            });
         }
         if self.consume_kw("VIEW")? {
             let if_exists = if self.consume_kw("IF")? {
@@ -1982,12 +1990,6 @@ impl<'a> Parser<'a> {
             } else {
                 IndexKind::BTree
             },
-        })
-    }
-
-    fn unsupported_column_attribute(&self) -> Option<SqlError> {
-        self.is_kw("INVISIBLE").then(|| {
-            SqlError::unsupported("Invisible columns not supported", Some(self.current.span))
         })
     }
 
@@ -3235,6 +3237,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create_table_body(&mut self) -> Result<CreateTableStmt<'a>, SqlError> {
+        let temporary = self.consume_kw("TEMPORARY")?;
         self.expect_kw("TABLE")?;
         let if_not_exists = if self.consume_kw("IF")? {
             self.expect_kw("NOT")?;
@@ -3247,6 +3250,7 @@ impl<'a> Parser<'a> {
         if let Some(like) = self.parse_create_table_like()? {
             return Ok(CreateTableStmt {
                 if_not_exists,
+                temporary,
                 table,
                 columns: Vec::new(),
                 table_pk: Vec::new(),
@@ -3301,6 +3305,7 @@ impl<'a> Parser<'a> {
         let (default_collation, legacy_collation) = options.collation()?;
         Ok(CreateTableStmt {
             if_not_exists,
+            temporary,
             table,
             columns: elements.columns,
             table_pk: elements.table_pk,
@@ -3341,6 +3346,7 @@ impl<'a> Parser<'a> {
         let mut default_value: Option<Expr<'a>> = None;
         let mut default_expr = None;
         let mut on_update_now = None;
+        let mut invisible = false;
         let mut comment = String::new();
         let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
@@ -3417,8 +3423,9 @@ impl<'a> Parser<'a> {
             } else if self.consume_kw("COMMENT")? {
                 comment = self.parse_word_or_str("column comment")?.0.to_string();
             } else if self.consume_kw("VISIBLE")? {
-            } else if let Some(err) = self.unsupported_column_attribute() {
-                return Err(err);
+                invisible = false;
+            } else if self.consume_kw("INVISIBLE")? {
+                invisible = true;
             } else if self.consume_kw("NOT")? {
                 let null_span = self.expect_kw("NULL")?;
                 if explicit_not_null {
@@ -3679,6 +3686,7 @@ impl<'a> Parser<'a> {
             default_value,
             default_expr,
             on_update_now,
+            invisible,
             comment,
             references,
             checks,
@@ -5538,7 +5546,12 @@ impl<'a> Parser<'a> {
             } else if self.consume_kw("DELETE")? {
                 PrivilegeKind::Delete
             } else if self.consume_kw("CREATE")? {
-                PrivilegeKind::Create
+                if self.consume_kw("TEMPORARY")? {
+                    self.expect_kw("TABLES")?;
+                    PrivilegeKind::CreateTemporaryTables
+                } else {
+                    PrivilegeKind::Create
+                }
             } else if self.consume_kw("ALTER")? {
                 PrivilegeKind::Alter
             } else if self.consume_kw("DROP")? {

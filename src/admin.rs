@@ -26,7 +26,7 @@ use crate::exec::EvalCtx;
 use crate::lexer::take_next_statement;
 use crate::parser::parse_statement;
 use crate::session::sysvars::apply_session_sql_mode;
-use crate::session::{Reshape, column_extra, implicit_default, reshape};
+use crate::session::{Reshape, check_dependencies, column_extra, implicit_default, reshape};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
@@ -1234,6 +1234,9 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
                 h.update((text.len() as u32).to_le_bytes());
                 h.update(text.as_bytes());
             }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
+            }
         }
         match schema.column_default(idx) {
             None => h.update([0u8]),
@@ -1352,6 +1355,9 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             for text in [extra.default_expr.as_deref().unwrap_or(""), &extra.comment] {
                 h.update((text.len() as u32).to_le_bytes());
                 h.update(text.as_bytes());
+            }
+            if extra.invisible {
+                h.update(b"INVISIBLE");
             }
         }
         match schema.column_default(idx) {
@@ -2022,6 +2028,10 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
     let mut agg_warnings = Vec::new();
     let mut agg_precheck_errors = Vec::new();
     let mut agg_safe = true;
+    if let Err(error) = check_dependencies(&sim_schema, &alter.actions) {
+        agg_precheck_errors.push(error.message);
+        agg_safe = false;
+    }
 
     for action in &alter.actions {
         let mut warnings = Vec::new();
@@ -2050,6 +2060,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         let step: Result<MigrationPreview, SqlError> = match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::CheckDefaults
+            | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let operation = match action {
@@ -2058,6 +2070,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                     AlterTableAction::AlterColumnDefault { name, .. } => {
                         format!("ALTER COLUMN DEFAULT {}", name.name)
+                    }
+                    AlterTableAction::SetColumnVisibility { name, .. } => {
+                        format!("ALTER COLUMN VISIBILITY {}", name.name)
                     }
                     AlterTableAction::RenameIndex { old, .. } => {
                         format!("RENAME INDEX {}", old.name)
@@ -2184,6 +2199,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         Err(err) => precheck_errors.push(err.message),
                     }
                 }
+                let is_computed = col_def.is_generated() || col_def.default_expr().is_some();
                 let has_default = default_val.is_some() || col_def.default_current_timestamp;
                 // Other types get MySQL's implicit default; a zero date cannot be stored.
                 let needs_zero_date = matches!(
@@ -2194,7 +2210,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     && col_def.not_null
                     && !has_default
                     && needs_zero_date
-                    && !col_def.is_generated()
+                    && !is_computed
                 {
                     precheck_errors.push(format!(
                     "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{sim_table}' ({row_count} existing rows)"
@@ -2230,20 +2246,24 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 ));
                 }
                 let mut generated_rows = None;
-                if col_def.is_generated() && precheck_errors.is_empty() {
+                if is_computed && precheck_errors.is_empty() {
                     let mut prospective = sim_schema.clone();
                     let position = prospective.columns.len();
                     prospective.columns.push(col_def.clone());
                     let rebuilt = (|| -> Result<Vec<Vec<Value>>, SqlError> {
+                        if let Some(default) = &col_ast.default_expr {
+                            crate::exec::check_added_default(default)?;
+                        }
+                        crate::exec::check_default_exprs(&prospective, eval_ctx)?;
                         crate::session::validate_generated_col_ast(col_ast)?;
                         crate::session::validate_all_generated_columns(
                             &prospective,
                             Some(col_ast.name.span),
                         )?;
                         let mut rows = sim_rows.clone();
-                        for row in &mut rows {
+                        for (at, row) in rows.iter_mut().enumerate() {
                             row.push(Value::Null);
-                            crate::exec::compute_added_column(&prospective, row, &config)?;
+                            crate::exec::fill_added_column(&prospective, row, at + 1, eval_ctx)?;
                         }
                         if col_ast.unique {
                             let index =
@@ -2275,7 +2295,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         rows.iter()
                             .map(|row| &row[sim_schema.columns.len()])
                             .collect()
-                    } else if row_count > 0 && !col_def.is_generated() {
+                    } else if row_count > 0 && !is_computed {
                         vec![&backfill]
                     } else {
                         Vec::new()

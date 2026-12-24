@@ -3,6 +3,7 @@ mod cast_number;
 mod column_rules;
 mod convert;
 mod correlated;
+mod default_exprs;
 mod first_rows;
 mod functions;
 mod hints;
@@ -11,6 +12,7 @@ mod json_table;
 mod non_strict;
 mod operators;
 mod ordered;
+pub(crate) mod other_tables;
 mod outer_aggregates;
 mod param_types;
 mod result_type;
@@ -114,8 +116,13 @@ use crate::types::{
     truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
+use self::other_tables::{FoundTable, key_elsewhere};
 use self::result_type::{CommonType, Digits, as_result_type, common_type, is_converted};
 mod join_pipeline;
+pub(crate) use self::default_exprs::{
+    check_added_default, check_default_expr, check_default_exprs, check_not_read_by_default,
+    default_expr_value, default_reads_columns, fill_added_column, fill_default_exprs,
+};
 pub(crate) use self::stored_exprs::{
     RowSettings, check_index_parts, compute_added_column, compute_altered_columns,
     compute_generated_columns, compute_inserted_columns, eval_index_expr_value, index_row,
@@ -753,6 +760,10 @@ impl<'a> QueryStore<'a> {
         &self,
         name: &str,
     ) -> Result<Option<(u32, bool, bool, SnapshotReadCtx<'a>)>, SqlError> {
+        // The caller asks `has_changes` where that matters.
+        if key_elsewhere(name).is_some() {
+            return Ok(None);
+        }
         let (table_id, snap) = match self {
             Self::Persistent {
                 store,
@@ -817,6 +828,9 @@ impl<'a> QueryStore<'a> {
     /// Resolves a fast zero-clone persistent PK lookup handle when the table has no active MVCC
     /// delta or local uncommitted writes. Returns `None` when the general `pk_get` path is needed.
     fn resolve_fast_pk_lookup(&self, name: &str) -> Result<Option<ResolvedPkLookup>, SqlError> {
+        if key_elsewhere(name).is_some() {
+            return Ok(None);
+        }
         let Self::Persistent {
             store,
             overlay,
@@ -866,6 +880,9 @@ impl<'a> QueryStore<'a> {
         name: &str,
         idx_pos: usize,
     ) -> Result<Option<ResolvedSecLookup>, SqlError> {
+        if key_elsewhere(name).is_some() {
+            return Ok(None);
+        }
         let Self::Persistent {
             store,
             overlay,
@@ -964,6 +981,9 @@ impl<'a> QueryStore<'a> {
     }
 
     pub fn get_table_info(&self, name: &str) -> Option<TablePlanInfo> {
+        if let Some(info) = self.elsewhere(name, |s, key| Ok(s.get_table_info(key))) {
+            return info.ok()?;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => {
                 let entry = store.get_entry_in_tx(*overlay, name)?;
@@ -996,6 +1016,9 @@ impl<'a> QueryStore<'a> {
     }
 
     pub fn table_row_count(&mut self, name: &str) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| s.table_row_count(key)) {
+            return count;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => store
                 .table_entry_count_in_tx(*overlay, name)
@@ -1008,6 +1031,9 @@ impl<'a> QueryStore<'a> {
 
     /// About how many rows a table has.
     fn estimated_row_count(&mut self, name: &str) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| s.estimated_row_count(key)) {
+            return count;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => store
                 .estimated_row_count_in_tx(*overlay, name)
@@ -1026,6 +1052,11 @@ impl<'a> QueryStore<'a> {
         raw_pk: &[u8],
         needed_mask: Option<u64>,
     ) -> Result<Option<Vec<Value>>, SqlError> {
+        if let Some(row) =
+            self.elsewhere(name, |s, key| s.pk_get_projected(key, raw_pk, needed_mask))
+        {
+            return row;
+        }
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)? {
             if has_local
                 && let Some(wb) = snap.write_buf
@@ -1183,6 +1214,21 @@ impl<'a> QueryStore<'a> {
         filter: Option<RowColFilter>,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some(rows) = self.elsewhere(name, |s, key| {
+            s.pk_range_projected(
+                key,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                covering_only,
+                needed_mask,
+                filter,
+                limit,
+            )
+        }) {
+            return rows;
+        }
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
         {
@@ -1422,6 +1468,23 @@ impl<'a> QueryStore<'a> {
         limit: Option<usize>,
         prefix_group_limit: bool,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some(rows) = self.elsewhere(name, |s, key| {
+            s.sec_range_projected(
+                key,
+                idx_pos,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                covering_only,
+                needed_mask,
+                filter,
+                limit,
+                prefix_group_limit,
+            )
+        }) {
+            return rows;
+        }
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1501,6 +1564,11 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| {
+            s.sec_count(key, idx_pos, start, start_inc, end, end_inc)
+        }) {
+            return count;
+        }
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1547,6 +1615,11 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| {
+            s.pk_count(key, start, start_inc, end, end_inc)
+        }) {
+            return count;
+        }
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
         {
@@ -1583,6 +1656,11 @@ impl<'a> QueryStore<'a> {
         mode: FulltextMode,
         ctx: EvalCtx<'_>,
     ) -> Result<Vec<fulltext::FulltextHit>, SqlError> {
+        if let Some(hits) = self.elsewhere(name, |s, key| {
+            s.eval_fulltext_for_table(key, idx_pos, query, mode, ctx)
+        }) {
+            return hits;
+        }
         let mut cancel_check = || {
             ctx.check_cancelled()
                 .map_err(|_| StorageError::QueryCancelled)
@@ -1734,6 +1812,11 @@ impl<'a> QueryStore<'a> {
         filter: Option<RowColFilter>,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some(rows) = self.elsewhere(name, |s, key| {
+            s.full_scan_projected(key, needed_mask, filter, limit)
+        }) {
+            return rows;
+        }
         let zoned = self.zoned_schema(name)?;
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
@@ -3059,13 +3142,16 @@ fn finalize_natural_using_scope(
         let chain_len = scope.star_layout.len() - chain_star_start;
         if join.natural {
             for rel in 0..chain_len {
+                if is_invisible_entry(&scope.star_layout[chain_star_start + rel], &scope.tables) {
+                    continue;
+                }
                 let lname = entry_name(
                     &scope.star_layout[chain_star_start + rel],
                     &scope.coalesced_cols,
                     &scope.tables,
                 );
                 let mut r_hit: Option<usize> = None;
-                for (r_li, r_col) in scope.tables[t_idx].schema.columns.iter().enumerate() {
+                for (r_li, r_col) in scope.tables[t_idx].schema.visible_columns() {
                     if r_col.name.eq_ignore_ascii_case(&lname) {
                         if r_hit.is_some() {
                             return Err(SqlError::ambiguous_column(
@@ -3080,6 +3166,10 @@ fn finalize_natural_using_scope(
                 if let Some(r_li) = r_hit {
                     let dup_left = (0..chain_len).any(|other| {
                         other != rel
+                            && !is_invisible_entry(
+                                &scope.star_layout[chain_star_start + other],
+                                &scope.tables,
+                            )
                             && entry_name(
                                 &scope.star_layout[chain_star_start + other],
                                 &scope.coalesced_cols,
@@ -3254,7 +3344,17 @@ fn finalize_natural_using_scope(
         scope.star_layout.extend(new_chain_star);
         scope.using_conds.push(Some(JoinUsingCond { pairs }));
     }
+    let tables = &scope.tables;
+    scope
+        .star_layout
+        .retain(|entry| !is_invisible_entry(entry, tables));
     Ok(())
+}
+
+/// Whether the entry is an `INVISIBLE` column, which `*` and `NATURAL JOIN` leave out.
+fn is_invisible_entry(entry: &StarColEntry, tables: &[BoundTable]) -> bool {
+    matches!(entry, StarColEntry::Physical { table_idx, local_idx, .. }
+        if tables[*table_idx].schema.columns[*local_idx].is_invisible())
 }
 
 fn eval_join_using_cond(
@@ -6789,7 +6889,9 @@ pub fn eval_keyed_join_with_store(
                           bt: &BoundTable,
                           store_ref: &QueryStore<'_>|
      -> Vec<(Option<Vec<u8>>, Vec<Value>)> {
-        if let Some(Some(keyed)) = table_rows_by_slot.get(slot) {
+        if let Some(Some(keyed)) = table_rows_by_slot.get(slot)
+            && key_elsewhere(&bt.table_name).is_none()
+        {
             keyed
                 .iter()
                 .map(|(k, r)| (Some(k.clone()), r.clone()))
@@ -6804,7 +6906,12 @@ pub fn eval_keyed_join_with_store(
                     .get_bound_virtual_table(bt)
                     .map(|t| t.rows.values().map(|r| (None, r.clone())).collect())
                     .unwrap_or_default(),
-                BoundTableSource::UserTable => Vec::new(),
+                BoundTableSource::UserTable => store_ref
+                    .temporary_rows(&bt.table_name)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(k, r)| (Some(k), r))
+                    .collect(),
             }
         }
     };
@@ -22578,6 +22685,7 @@ fn resolve_named_table(
     ctx: EvalCtx<'_>,
 ) -> Result<BoundTable, SqlError> {
     let has_explicit_alias = alias.is_some();
+    let in_view = !ctx.active_views.is_empty();
     let bind_virtual = |eff_schema: &str| -> Result<BoundTable, SqlError> {
         let user = ctx.config.current_user.as_deref().unwrap_or("");
         let tbl = store
@@ -22615,21 +22723,17 @@ fn resolve_named_table(
         if is_reserved_database_name(s.name.as_ref()) {
             return bind_virtual(s.name.as_ref());
         }
-        let Some(canonical_db) = store.resolve_database_name(s.name.as_ref()) else {
+        let Some(FoundTable {
+            db: canonical_db,
+            key: storage_key,
+            info,
+        }) = store.find_table(s.name.as_ref(), name.name.as_ref(), in_view)
+        else {
             return Err(SqlError::unknown_table(
                 &format!("{}.{}", s.name, name.name),
                 Some(name.span),
             ));
         };
-        let Some(storage_key) = store.resolve_table_key(&canonical_db, name.name.as_ref()) else {
-            return Err(SqlError::unknown_table(
-                &format!("{}.{}", s.name, name.name),
-                Some(name.span),
-            ));
-        };
-        let info = store.get_table_info(&storage_key).ok_or_else(|| {
-            SqlError::unknown_table(&format!("{}.{}", s.name, name.name), Some(name.span))
-        })?;
         let bound_alias = alias.map_or_else(
             || name.name.as_ref().to_owned(),
             |a| a.name.as_ref().to_owned(),
@@ -22683,21 +22787,17 @@ fn resolve_named_table(
     if is_reserved_database_name(cur_db) {
         return bind_virtual(cur_db);
     }
-    let Some(canonical_db) = store.resolve_database_name(cur_db) else {
+    let Some(FoundTable {
+        db: canonical_db,
+        key: storage_key,
+        info,
+    }) = store.find_table(cur_db, name.name.as_ref(), in_view)
+    else {
         return Err(SqlError::unknown_table(
             &format!("{cur_db}.{}", name.name),
             Some(name.span),
         ));
     };
-    let Some(storage_key) = store.resolve_table_key(&canonical_db, name.name.as_ref()) else {
-        return Err(SqlError::unknown_table(
-            &format!("{cur_db}.{}", name.name),
-            Some(name.span),
-        ));
-    };
-    let info = store.get_table_info(&storage_key).ok_or_else(|| {
-        SqlError::unknown_table(&format!("{cur_db}.{}", name.name), Some(name.span))
-    })?;
     let bound_alias = alias.map_or_else(
         || name.name.as_ref().to_owned(),
         |a| a.name.as_ref().to_owned(),
@@ -22747,15 +22847,14 @@ fn lookup_named_view(
         }
         cur_db
     };
-    let canonical_db = store.resolve_database_name(target_db)?;
+    let in_view = !ctx.active_views.is_empty();
     if store
-        .resolve_table_key(&canonical_db, name.name.as_ref())
+        .find_table(target_db, name.name.as_ref(), in_view)
         .is_some()
     {
         return None;
     }
-    let view = store.get_view_in_db(&canonical_db, name.name.as_ref())?;
-    Some((canonical_db, view))
+    store.find_view(target_db, name.name.as_ref())
 }
 
 fn apply_view_column_names(
@@ -24041,7 +24140,7 @@ fn expand_select_projection<'a>(
                             Some(t_ident.span),
                         ));
                     };
-                    for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                    for (local_idx, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
                             col,
                             col.name.clone(),
@@ -24071,7 +24170,7 @@ fn expand_select_projection<'a>(
                         ));
                     }
                     for bt in matching {
-                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                        for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -24131,7 +24230,7 @@ fn expand_select_projection<'a>(
                     }
                 } else {
                     for bt in &sc.tables {
-                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                        for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -25515,7 +25614,7 @@ fn infer_select_columns(
                             Some(t_ident.span),
                         ));
                     };
-                    for col in &bt.schema.columns {
+                    for (_, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
                             col,
                             col.name.clone(),
@@ -25543,7 +25642,7 @@ fn infer_select_columns(
                         ));
                     }
                     for bt in matching {
-                        for col in &bt.schema.columns {
+                        for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -25597,7 +25696,7 @@ fn infer_select_columns(
                     }
                 } else {
                     for bt in &sc.tables {
-                        for col in &bt.schema.columns {
+                        for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -36577,7 +36676,11 @@ pub(crate) fn validate_deterministic_expr(
                 let Some(schema) = schema else {
                     return Ok(());
                 };
-                if let Some(s) = q_schema {
+                // MySQL does not look at the table that a `DEFAULT` names.
+                let checks_table = !matches!(ctx_kind, DeterministicExprContext::Default(_));
+                if let Some(s) = q_schema
+                    && checks_table
+                {
                     let tname = table.as_ref().map_or("", |t| t.name.as_ref());
                     return Err(ctx_kind.unknown_column(
                         &format!("{}.{}.{}", s.name, tname, column.name),
@@ -36585,6 +36688,7 @@ pub(crate) fn validate_deterministic_expr(
                     ));
                 }
                 if let Some(t) = table
+                    && checks_table
                     && !t.name.eq_ignore_ascii_case(&schema.name)
                 {
                     return Err(ctx_kind
@@ -36698,12 +36802,6 @@ pub(crate) fn validate_deterministic_expr(
     let mut refs = Vec::new();
     walk(expr, schema, ctx_kind, &mut refs)?;
     Ok(refs)
-}
-
-/// Refuses what a `DEFAULT (expr)` of `column` may not contain.
-pub(crate) fn check_default_expr(expr: &Expr<'_>, column: &str) -> Result<(), SqlError> {
-    validate_deterministic_expr(expr, None, &DeterministicExprContext::Default(column))?;
-    Ok(())
 }
 
 /// Returns deduplicated column indices referenced by `expr_sql` in `schema`.
@@ -37863,7 +37961,16 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
     // expression. The last token is the end of the text, so the comments before it go too.
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut previous_end = 0;
-    for tok in &tokens {
+    // The table that a column is qualified with is left out, as the table may be renamed.
+    let mut unqualified = 0;
+    let is_name = |i: usize| {
+        let kind = tokens.get(i).map(|token| &token.kind);
+        matches!(kind, Some(TokenKind::Word(_) | TokenKind::QuotedIdent(_)))
+    };
+    for (i, tok) in tokens.iter().enumerate() {
+        if i < unqualified {
+            continue;
+        }
         if expr_sql
             .get(previous_end..tok.span.start)
             .is_some_and(|gap| !gap.trim().is_empty())
@@ -37871,6 +37978,25 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
             replacements.push((previous_end, tok.span.start, " ".to_owned()));
         }
         previous_end = tok.span.end;
+        let mut last = i;
+        while is_name(last)
+            && matches!(tokens.get(last + 1), Some(dot) if matches!(dot.kind, TokenKind::Dot))
+            && is_name(last + 2)
+        {
+            last += 2;
+        }
+        if last > i {
+            let column = tokens[last].span;
+            // A name after a dot may be a reserved word.
+            let name = match &tokens[last].kind {
+                TokenKind::Word(name) => format!("`{name}`"),
+                _ => expr_sql[column.start..column.end].to_owned(),
+            };
+            replacements.push((tok.span.start, column.end, name));
+            previous_end = column.end;
+            unqualified = last + 1;
+            continue;
+        }
         if let TokenKind::StrLit(decoded) = &tok.kind {
             replacements.push((
                 tok.span.start,
@@ -38757,7 +38883,7 @@ fn collect_select_wildcard_rewrites(
                         } else {
                             for bt in &scope.tables {
                                 let qtbl = format_table_qual(bt);
-                                for col in &bt.schema.columns {
+                                for (_, col) in bt.schema.visible_columns() {
                                     cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
                                 }
                             }
@@ -38777,7 +38903,7 @@ fn collect_select_wildcard_rewrites(
                         });
                         if let Some(bt) = matched {
                             let qtbl = format_table_qual(bt);
-                            for col in &bt.schema.columns {
+                            for (_, col) in bt.schema.visible_columns() {
                                 cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
                             }
                         }
@@ -39054,7 +39180,7 @@ pub fn eval_view_check_options_with_store(
     Ok(())
 }
 
-fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
+pub(crate) fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
     match &expr.kind {
         ExprKind::Column { column, .. } => column.name.eq_ignore_ascii_case(col_name),
         ExprKind::NullLit

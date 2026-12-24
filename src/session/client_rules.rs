@@ -86,6 +86,7 @@ impl Session {
             env.tz_offset_us = 0;
         }
         let guard = stmt_env::enter(env);
+        let _temporary = self.enter_temporary()?;
         stmt_env::take_warnings();
         let result = if stmt.rewrites_table {
             run(self)
@@ -149,6 +150,9 @@ impl Session {
             Statement::Select(s) if s.lock.is_some_and(|l| l.mode == SelectLockMode::Update)
         );
         let read_only = if writes_rows(stmt) || (locks_for_write && !idle) {
+            self.tx_options.read_only && !self.changes_only_temporary(stmt)
+        } else if is_temporary_ddl(stmt) {
+            // These do not commit first.
             self.tx_options.read_only
         } else if Self::is_mutating_stmt(stmt) || matches!(stmt, Statement::LockTables(_)) {
             // A data definition statement commits first, so only the session's mode counts.
@@ -246,6 +250,7 @@ impl Session {
             self.commit_active_tx()?;
         } else {
             self.active_tx = None;
+            self.end_temporary(false);
         }
         if chain {
             // The next transaction has the characteristics of this one.
@@ -329,6 +334,15 @@ impl Session {
     }
 }
 
+/// `CREATE TEMPORARY TABLE` and `DROP TEMPORARY TABLE`.
+fn is_temporary_ddl(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::CreateTable(create) => create.temporary,
+        Statement::DropTable { temporary, .. } => *temporary,
+        _ => false,
+    }
+}
+
 /// What [`Session::with_stmt_env`] needs to know about a statement.
 pub(super) fn flags(stmt: &Statement<'_>) -> StatementKindFlags {
     StatementKindFlags {
@@ -344,6 +358,14 @@ pub(super) fn flags(stmt: &Statement<'_>) -> StatementKindFlags {
                 | Statement::AnalyzeTable { .. }
                 | Statement::BackupDatabase { .. }
         ),
+    }
+}
+
+/// [`flags`] of `LOAD DATA LOCAL`.
+pub(super) fn load_flags() -> StatementKindFlags {
+    StatementKindFlags {
+        writes: true,
+        rewrites_table: false,
     }
 }
 

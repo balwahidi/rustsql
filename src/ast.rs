@@ -101,6 +101,8 @@ pub enum Statement<'a> {
     CreateTable(Box<CreateTableStmt<'a>>),
     DropTable {
         if_exists: bool,
+        /// `DROP TEMPORARY TABLE`: only tables of the session.
+        temporary: bool,
         tables: Vec<QualifiedTable<'a>>,
     },
     TruncateTable {
@@ -376,6 +378,7 @@ pub enum PrivilegeKind {
     Update,
     Delete,
     Create,
+    CreateTemporaryTables,
     Alter,
     Drop,
     Index,
@@ -1026,6 +1029,7 @@ pub struct ColumnDefAst<'a> {
     pub default_expr: Option<Box<DefaultExprAst<'a>>>,
     /// The precision of `ON UPDATE CURRENT_TIMESTAMP`.
     pub on_update_now: Option<u8>,
+    pub invisible: bool,
     pub comment: String,
     pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
@@ -1054,6 +1058,8 @@ pub struct TableIndexAst<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStmt<'a> {
     pub if_not_exists: bool,
+    /// `CREATE TEMPORARY TABLE`: a table of the session.
+    pub temporary: bool,
     pub table: QualifiedTable<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
     pub table_pk: Vec<Ident<'a>>,
@@ -1143,8 +1149,15 @@ pub enum AlterTableAction<'a> {
     },
     AlterColumnDefault {
         name: Ident<'a>,
-        /// `None` for `DROP DEFAULT`.
+        /// A literal; neither for `DROP DEFAULT`.
         default: Option<Expr<'a>>,
+        default_expr: Option<Box<DefaultExprAst<'a>>>,
+    },
+    /// Checks what the `DEFAULT (expr)` of the columns read, after the other actions.
+    CheckDefaults,
+    SetColumnVisibility {
+        name: Ident<'a>,
+        visible: bool,
     },
     AddPrimaryKey {
         columns: Vec<Ident<'a>>,
@@ -2366,6 +2379,15 @@ pub struct DefaultExprAst<'a> {
     pub sql: Cow<'a, str>,
 }
 
+impl DefaultExprAst<'_> {
+    pub fn into_owned(self) -> DefaultExprAst<'static> {
+        DefaultExprAst {
+            expr: self.expr.into_owned(),
+            sql: Cow::Owned(self.sql.into_owned()),
+        }
+    }
+}
+
 impl ColumnDefAst<'_> {
     pub fn into_owned(self) -> ColumnDefAst<'static> {
         ColumnDefAst {
@@ -2380,12 +2402,7 @@ impl ColumnDefAst<'_> {
             default_current_timestamp: self.default_current_timestamp,
             default_current_timestamp_fsp: self.default_current_timestamp_fsp,
             default_value: self.default_value.map(Expr::into_owned),
-            default_expr: self.default_expr.map(|d| {
-                Box::new(DefaultExprAst {
-                    expr: d.expr.into_owned(),
-                    sql: Cow::Owned(d.sql.into_owned()),
-                })
-            }),
+            default_expr: self.default_expr.map(|d| Box::new(d.into_owned())),
             on_update_now: self.on_update_now,
             comment: self.comment,
             references: self.references.map(InlineForeignKeyAst::into_owned),
@@ -2401,6 +2418,7 @@ impl ColumnDefAst<'_> {
             float_scale: self.float_scale,
             legacy_collation: self.legacy_collation,
             unsigned_number: self.unsigned_number,
+            invisible: self.invisible,
             generated: self.generated.map(GeneratedColAst::into_owned),
         }
     }
@@ -2427,6 +2445,7 @@ impl CreateTableStmt<'_> {
     pub fn into_owned(self) -> CreateTableStmt<'static> {
         CreateTableStmt {
             if_not_exists: self.if_not_exists,
+            temporary: self.temporary,
             table: self.table.into_owned(),
             columns: self
                 .columns
@@ -2473,10 +2492,20 @@ impl AlterTableAction<'_> {
                 name: name.into_owned(),
                 after: after.map(Ident::into_owned),
             },
-            Self::AlterColumnDefault { name, default } => AlterTableAction::AlterColumnDefault {
+            Self::SetColumnVisibility { name, visible } => AlterTableAction::SetColumnVisibility {
+                name: name.into_owned(),
+                visible,
+            },
+            Self::AlterColumnDefault {
+                name,
+                default,
+                default_expr,
+            } => AlterTableAction::AlterColumnDefault {
                 name: name.into_owned(),
                 default: default.map(Expr::into_owned),
+                default_expr: default_expr.map(|default| Box::new(default.into_owned())),
             },
+            Self::CheckDefaults => AlterTableAction::CheckDefaults,
             Self::AddPrimaryKey {
                 columns,
                 span,
@@ -3035,8 +3064,13 @@ impl Statement<'_> {
                 name: name.into_owned(),
             },
             Self::CreateTable(s) => Statement::CreateTable(Box::new(s.into_owned())),
-            Self::DropTable { if_exists, tables } => Statement::DropTable {
+            Self::DropTable {
                 if_exists,
+                temporary,
+                tables,
+            } => Statement::DropTable {
+                if_exists,
+                temporary,
                 tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
             },
             Self::TruncateTable { table } => Statement::TruncateTable {

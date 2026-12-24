@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::catalog::IndexExtra;
+use crate::exec::check_default_expr;
 
 /// What one of these actions does to a table.
 pub(crate) enum Reshape {
@@ -152,11 +153,25 @@ pub(crate) fn reshape(
             let (moved, rows) = move_column(schema, rows()?, from, to);
             Ok(Reshape::Rows(moved, rows))
         }
-        AlterTableAction::AlterColumnDefault { name, default } => {
+        AlterTableAction::AlterColumnDefault {
+            name,
+            default,
+            default_expr,
+        } => {
             let index = column_index(schema, name)?;
             let column = &schema.columns[index];
-            if column.auto_increment && default.is_some() {
+            if column.is_generated() && (default.is_some() || default_expr.is_some()) {
+                return Err(SqlError::incorrect_usage(
+                    "DEFAULT",
+                    "generated column",
+                    Some(name.span),
+                ));
+            }
+            if column.auto_increment && (default.is_some() || default_expr.is_some()) {
                 return Err(SqlError::invalid_default(&column.name, Some(name.span)));
+            }
+            if let Some(default) = default_expr {
+                check_default_expr(&default.expr, &column.name)?;
             }
             let value = match default {
                 Some(expr) => Some(evaluate_column_default(expr, column, ctx)?),
@@ -168,9 +183,20 @@ pub(crate) fn reshape(
             changed.column_defaults[index] = value;
             changed.columns[index].default_current_timestamp = false;
             changed.columns[index].default_current_timestamp_fsp = 0;
-            if let Some(extra) = &mut changed.columns[index].extra {
-                extra.default_expr = None;
-            }
+            let expr = default_expr.as_ref().map(|default| {
+                canonicalize_check_constraint_sql(&default.sql, ctx.config.no_backslash_escapes)
+            });
+            changed.columns[index].set_default_expr(expr);
+            Ok(Reshape::Schema(changed))
+        }
+        AlterTableAction::CheckDefaults => {
+            check_default_exprs(schema, ctx)?;
+            Ok(Reshape::Nothing)
+        }
+        AlterTableAction::SetColumnVisibility { name, visible } => {
+            let index = column_index(schema, name)?;
+            let mut changed = schema.clone();
+            changed.columns[index].set_invisible(!visible);
             Ok(Reshape::Schema(changed))
         }
         AlterTableAction::RenameIndex { old, new } => {
