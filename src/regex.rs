@@ -5,7 +5,12 @@
 //! length, nesting depth, repetition counts, and total NFA states — completely immune to
 //! catastrophic backtracking (ReDoS).
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
 use crate::error::{Span, SqlError};
+use crate::fast_hash::FastMap;
 
 /// Maximum allowed regex pattern length in bytes.
 pub const MAX_REGEX_PATTERN_BYTES: usize = 8_192;
@@ -685,22 +690,15 @@ enum Inst {
 pub struct CompiledRegex {
     insts: Vec<Inst>,
     flags: RegexFlags,
-    /// Capturing groups, counted only by `compile_captures`.
+    /// What [`Self::is_match`] has learned so far.
+    known: RefCell<KnownSets>,
+    /// Capturing groups, counted only if their positions are wanted.
     groups: usize,
 }
 
 impl CompiledRegex {
     pub fn compile(pattern: &str, flags: RegexFlags, span: Option<Span>) -> Result<Self, SqlError> {
         Self::build(pattern, flags, span, false)
-    }
-
-    /// Like `compile`, for [`Self::find`] with the positions of the groups.
-    pub(crate) fn compile_captures(
-        pattern: &str,
-        flags: RegexFlags,
-        span: Option<Span>,
-    ) -> Result<Self, SqlError> {
-        Self::build(pattern, flags, span, true)
     }
 
     fn build(
@@ -719,9 +717,21 @@ impl CompiledRegex {
         };
         compiler.emit_ast(&ast)?;
         compiler.push(Inst::Match)?;
+        let has = |test: fn(&AssertKind) -> bool| {
+            let is = |inst: &Inst| matches!(inst, Inst::Assert(kind) if test(kind));
+            compiler.insts.iter().any(is)
+        };
+        let known = KnownSets {
+            line_asserts: has(|k| matches!(k, AssertKind::StartLine)),
+            word_asserts: has(|k| {
+                matches!(k, AssertKind::WordBoundary | AssertKind::NotWordBoundary)
+            }),
+            ..KnownSets::default()
+        };
         Ok(Self {
             insts: compiler.insts,
             flags,
+            known: RefCell::new(known),
             groups: if captures {
                 parser.groups.min(MAX_CAPTURE_GROUPS)
             } else {
@@ -834,104 +844,242 @@ impl CompiledRegex {
 
     /// Evaluates an unanchored match (MySQL `REGEXP` / `REGEXP_LIKE` semantics) in guaranteed
     /// `O(text.chars().count() * self.insts.len())` linear time.
+    ///
+    /// The instructions reached at a position depend only on those at the position before and the
+    /// character between, so each such step is worked out once and then looked up.
     pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let n_states = self.insts.len();
-        let mut curr: Vec<usize> = Vec::with_capacity(n_states.min(64));
-        let mut next: Vec<usize> = Vec::with_capacity(n_states.min(64));
-        let mut visited: Vec<u32> = vec![0; n_states];
-        let mut generation: u32 = 0;
-
-        let mut stack: Vec<usize> = Vec::with_capacity(n_states.min(64));
-
-        // Helper to add a state with epsilon closure at char index `pos`.
-        let add_state = |start_pc: usize,
-                         pos: usize,
-                         dst: &mut Vec<usize>,
-                         visited: &mut [u32],
-                         generation: u32,
-                         stack: &mut Vec<usize>| {
-            stack.clear();
-            stack.push(start_pc);
-            while let Some(pc) = stack.pop() {
-                if visited[pc] == generation {
-                    continue;
-                }
-                visited[pc] = generation;
-                match self.insts[pc] {
-                    Inst::Jump(target) => {
-                        stack.push(target);
-                    }
-                    Inst::Split(a, b) => {
-                        stack.push(b);
-                        stack.push(a);
-                    }
-                    Inst::Save(_) => stack.push(pc + 1),
-                    Inst::Assert(kind) => {
-                        if eval_assert(kind, &chars, pos) {
-                            stack.push(pc + 1);
-                        }
-                    }
-                    Inst::Char(_) | Inst::AnyChar | Inst::Class(_) | Inst::Match => {
-                        dst.push(pc);
-                    }
-                }
+        let known = &mut *self.known.borrow_mut();
+        let mut set = match known.start {
+            Some(start) => start,
+            None => {
+                let start = self.reached(known, vec![0], Before::Start);
+                known.start = Some(start);
+                start
             }
         };
-
-        for pos in 0..=chars.len() {
-            // Unanchored search: allow a fresh match starting at every position `pos`.
-            // `curr` already holds states reached from `pos - 1` stamped with `generation`,
-            // so adding start state 0 with the same `generation` merges without duplicates.
-            if pos == 0 {
-                generation = generation.wrapping_add(1);
-                if generation == 0 {
-                    visited.fill(0);
-                    generation = 1;
+        let mut rest = text.as_bytes();
+        while let [byte, after @ ..] = rest {
+            if set <= DEAD {
+                return set == MATCHED;
+            }
+            let next = if byte.is_ascii() {
+                let next = known.sets[set as usize].next[usize::from(*byte)];
+                rest = after;
+                if next == UNKNOWN {
+                    self.step(known, set, char::from(*byte))
+                } else {
+                    next
                 }
-            }
-            add_state(0, pos, &mut curr, &mut visited, generation, &mut stack);
-
-            if curr.iter().any(|&pc| matches!(self.insts[pc], Inst::Match)) {
-                return true;
-            }
-            if pos == chars.len() {
-                break;
-            }
-
-            let ch = chars[pos];
-            generation = generation.wrapping_add(1);
-            if generation == 0 {
-                visited.fill(0);
-                generation = 1;
-            }
-            next.clear();
-            for &pc in &curr {
-                let matched = match &self.insts[pc] {
-                    Inst::Char(expected) => chars_eq(*expected, ch, self.flags.case_insensitive),
-                    Inst::AnyChar => self.flags.dot_matches_newline || ch != '\n',
-                    Inst::Class(cls) => cls.matches(ch, self.flags.case_insensitive),
-                    Inst::Match
-                    | Inst::Jump(_)
-                    | Inst::Split(_, _)
-                    | Inst::Save(_)
-                    | Inst::Assert(_) => false,
-                };
-                if matched {
-                    add_state(
-                        pc + 1,
-                        pos + 1,
-                        &mut next,
-                        &mut visited,
-                        generation,
-                        &mut stack,
-                    );
+            } else {
+                let at = text.len() - rest.len();
+                let ch = text[at..].chars().next().expect("a character starts here");
+                rest = &rest[ch.len_utf8()..];
+                match known.next_other.get(&(set, ch)) {
+                    Some(&next) => next,
+                    None => self.step(known, set, ch),
                 }
-            }
-            std::mem::swap(&mut curr, &mut next);
-            next.clear();
+            };
+            set = next;
         }
-        false
+        if set <= DEAD {
+            return set == MATCHED;
+        }
+        let reached = &mut known.sets[set as usize];
+        *reached
+            .at_end
+            .get_or_insert_with(|| self.resolve(&reached.pcs, reached.before, None).is_none())
+    }
+
+    /// Works out the set that follows `set` after the character `ch`, and keeps the answer.
+    fn step(&self, known: &mut KnownSets, set: u32, ch: char) -> u32 {
+        let from = &known.sets[set as usize];
+        let next = match self.resolve(&from.pcs, from.before, Some(ch)) {
+            None => MATCHED,
+            Some(pcs) => {
+                let ci = self.flags.case_insensitive;
+                let mut seeds: Vec<u32> = pcs
+                    .into_iter()
+                    .filter(|&pc| match &self.insts[pc as usize] {
+                        Inst::Char(expected) => chars_eq(*expected, ch, ci),
+                        Inst::AnyChar => self.flags.dot_matches_newline || ch != '\n',
+                        Inst::Class(class) => class.matches(ch, ci),
+                        _ => false,
+                    })
+                    .map(|pc| pc + 1)
+                    .collect();
+                // A match can start at every position.
+                seeds.push(0);
+                let before = if known.line_asserts && ch == '\n' {
+                    Before::Newline
+                } else if known.word_asserts && is_word_char(ch) {
+                    Before::Word
+                } else {
+                    Before::Other
+                };
+                if known.sets.len() + known.next_other.len() / 32 >= MAX_KNOWN_SETS {
+                    // Start over, with an answer that nothing refers to.
+                    known.forget();
+                    return self.reached(known, seeds, before);
+                }
+                self.reached(known, seeds, before)
+            }
+        };
+        if ch.is_ascii() {
+            known.sets[set as usize].next[ch as usize] = next;
+        } else {
+            known.next_other.insert((set, ch), next);
+        }
+        next
+    }
+
+    /// The set of everything that is reached from `seeds` without reading. Assertions about the
+    /// next character stay in it.
+    fn reached(&self, known: &mut KnownSets, seeds: Vec<u32>, before: Before) -> u32 {
+        let Some(pcs) = self.follow_all(seeds, before, None) else {
+            return MATCHED;
+        };
+        if pcs.is_empty() && !known.line_asserts {
+            return DEAD;
+        }
+        if known.sets.is_empty() {
+            // The places of `MATCHED` and `DEAD`.
+            known
+                .sets
+                .extend([KnownSet::default(), KnownSet::default()]);
+        }
+        let key = (pcs, before);
+        if let Some(&set) = known.by_content.get(&key) {
+            return set;
+        }
+        let set = known.sets.len() as u32;
+        known.sets.push(KnownSet {
+            pcs: key.0.clone(),
+            before,
+            ..KnownSet::default()
+        });
+        known.by_content.insert(key, set);
+        set
+    }
+
+    /// Decides the assertions of a set, now that the next character is known; `None` stands for
+    /// the end of the text. Returns `None` if that completes a match.
+    fn resolve(&self, pcs: &[u32], before: Before, next: Option<char>) -> Option<Vec<u32>> {
+        let asserts = |&pc: &u32| matches!(self.insts[pc as usize], Inst::Assert(_));
+        if !pcs.iter().any(asserts) {
+            return Some(pcs.to_vec());
+        }
+        self.follow_all(pcs.to_vec(), before, Some(next))
+    }
+
+    /// Follows all branches from `seeds`. Returns the instructions that read a character and the
+    /// assertions that need to know the next one, or `None` if there is a match.
+    fn follow_all(
+        &self,
+        seeds: Vec<u32>,
+        before: Before,
+        next: Option<Option<char>>,
+    ) -> Option<Vec<u32>> {
+        let mut seen = vec![false; self.insts.len()];
+        let mut stack = seeds;
+        let mut reached = Vec::new();
+        while let Some(pc) = stack.pop() {
+            if std::mem::replace(&mut seen[pc as usize], true) {
+                continue;
+            }
+            match self.insts[pc as usize] {
+                Inst::Match => return None,
+                Inst::Jump(target) => stack.push(target as u32),
+                Inst::Split(a, b) => stack.extend([a as u32, b as u32]),
+                Inst::Save(_) => stack.push(pc + 1),
+                Inst::Assert(kind) => {
+                    let holds = match (kind, next) {
+                        (AssertKind::StartText, _) => Some(before == Before::Start),
+                        (AssertKind::StartLine, _) => {
+                            Some(matches!(before, Before::Start | Before::Newline))
+                        }
+                        (_, None) => None,
+                        (AssertKind::EndText, Some(next)) => Some(next.is_none()),
+                        (AssertKind::EndLine, Some(next)) => {
+                            Some(matches!(next, None | Some('\n')))
+                        }
+                        (AssertKind::WordBoundary, Some(next)) => {
+                            Some((before == Before::Word) != next.is_some_and(is_word_char))
+                        }
+                        (AssertKind::NotWordBoundary, Some(next)) => {
+                            Some((before == Before::Word) == next.is_some_and(is_word_char))
+                        }
+                    };
+                    match holds {
+                        Some(true) => stack.push(pc + 1),
+                        Some(false) => {}
+                        None => reached.push(pc),
+                    }
+                }
+                Inst::Char(_) | Inst::AnyChar | Inst::Class(_) => reached.push(pc),
+            }
+        }
+        reached.sort_unstable();
+        Some(reached)
+    }
+}
+
+/// Answers of [`KnownSets`] that are not sets: the text matches, or nothing after this can.
+const MATCHED: u32 = 0;
+const DEAD: u32 = 1;
+/// A step that has not been taken yet.
+const UNKNOWN: u32 = u32::MAX;
+/// Sets that one pattern may keep; each takes about half a kilobyte.
+const MAX_KNOWN_SETS: usize = 256;
+
+/// What stands before a position, as far as the pattern asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum Before {
+    Start,
+    Newline,
+    Word,
+    #[default]
+    Other,
+}
+
+/// The sets of instructions that texts have led to so far.
+#[derive(Debug, Clone, Default)]
+struct KnownSets {
+    line_asserts: bool,
+    word_asserts: bool,
+    start: Option<u32>,
+    sets: Vec<KnownSet>,
+    by_content: FastMap<(Vec<u32>, Before), u32>,
+    /// Steps for characters that are not ASCII.
+    next_other: FastMap<(u32, char), u32>,
+}
+
+impl KnownSets {
+    fn forget(&mut self) {
+        self.start = None;
+        self.sets.clear();
+        self.by_content.clear();
+        self.next_other.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KnownSet {
+    pcs: Vec<u32>,
+    before: Before,
+    /// The set after each ASCII character.
+    next: [u32; 128],
+    /// Whether the text matches if it ends here.
+    at_end: Option<bool>,
+}
+
+impl Default for KnownSet {
+    fn default() -> Self {
+        Self {
+            pcs: Vec::new(),
+            before: Before::Other,
+            next: [UNKNOWN; 128],
+            at_end: None,
+        }
     }
 }
 
@@ -1096,15 +1244,53 @@ impl NfaCompiler {
     }
 }
 
-/// Compiles `pattern` with `flags` and tests whether `text` matches.
+/// Patterns that a thread keeps compiled.
+const RECENT_PATTERNS: usize = 4;
+
+struct Recent {
+    pattern: String,
+    flags: RegexFlags,
+    captures: bool,
+    regex: Rc<CompiledRegex>,
+}
+
+/// Compiles `pattern`, unless this thread did that a moment ago: a query uses the same pattern for
+/// every row.
+pub(crate) fn compiled(
+    pattern: &str,
+    flags: RegexFlags,
+    captures: bool,
+    span: Option<Span>,
+) -> Result<Rc<CompiledRegex>, SqlError> {
+    thread_local! {
+        static RECENT: RefCell<VecDeque<Recent>> = const { RefCell::new(VecDeque::new()) };
+    }
+    RECENT.with_borrow_mut(|recent| {
+        let is_wanted =
+            |r: &Recent| r.flags == flags && r.captures == captures && r.pattern == pattern;
+        if let Some(at) = recent.iter().position(is_wanted) {
+            return Ok(Rc::clone(&recent[at].regex));
+        }
+        let regex = Rc::new(CompiledRegex::build(pattern, flags, span, captures)?);
+        recent.truncate(RECENT_PATTERNS - 1);
+        recent.push_front(Recent {
+            pattern: pattern.to_owned(),
+            flags,
+            captures,
+            regex: Rc::clone(&regex),
+        });
+        Ok(regex)
+    })
+}
+
+/// Tests whether `text` matches `pattern`.
 pub fn regex_is_match(
     text: &str,
     pattern: &str,
     flags: RegexFlags,
     span: Option<Span>,
 ) -> Result<bool, SqlError> {
-    let re = CompiledRegex::compile(pattern, flags, span)?;
-    Ok(re.is_match(text))
+    Ok(compiled(pattern, flags, false, span)?.is_match(text))
 }
 
 #[cfg(test)]
@@ -1163,6 +1349,86 @@ mod tests {
         assert!(regex_is_match("foo\nbar\nbaz", "^bar$", flags(false, true, false), None).unwrap());
         assert!(!regex_is_match("a\nb", "a.b", flags(false, false, false), None).unwrap());
         assert!(regex_is_match("a\nb", "a.b", flags(false, false, true), None).unwrap());
+    }
+
+    /// A small generator, so that a failure can be repeated.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) as usize % n
+        }
+
+        fn pick<'t>(&mut self, items: &[&'t str]) -> &'t str {
+            items[self.below(items.len())]
+        }
+
+        fn pattern(&mut self, depth: usize) -> String {
+            let mut out = String::new();
+            for _ in 0..=self.below(4) {
+                let atom = match self.below(if depth > 0 { 10 } else { 7 }) {
+                    0..=3 => self.pick(&["a", "b", "B", "é", " ", "."]).to_owned(),
+                    4 => self
+                        .pick(&["[ab]", "[^a]", "[[:alpha:]]", r"\w", r"\s", "[é-ü]"])
+                        .to_owned(),
+                    5 | 6 => self.pick(&["^", "$", r"\b", r"\B"]).to_owned(),
+                    7 | 8 => format!("({})", self.pattern(depth - 1)),
+                    _ => format!("({}|{})", self.pattern(depth - 1), self.pattern(depth - 1)),
+                };
+                let is_assert = ["^", "$", r"\b", r"\B"].contains(&atom.as_str());
+                out.push_str(&atom);
+                if !is_assert {
+                    out.push_str(self.pick(&["", "", "", "*", "+", "?", "{1,2}"]));
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn is_match_agrees_with_find() {
+        let mut random = Random(20_261_224);
+        let mut matches = 0;
+        for _ in 0..3000 {
+            let pattern = random.pattern(2);
+            let flags = flags(
+                random.below(2) == 0,
+                random.below(2) == 0,
+                random.below(2) == 0,
+            );
+            let regex = CompiledRegex::compile(&pattern, flags, None).unwrap();
+            for _ in 0..12 {
+                let text: String = (0..random.below(9))
+                    .map(|_| random.pick(&["a", "b", "A", "B", "é", " ", "\n", "_", "a"]))
+                    .collect();
+                let chars: Vec<char> = text.chars().collect();
+                let found = regex.find(&chars, 0, &mut u64::MAX.clone()).unwrap();
+                assert_eq!(
+                    regex.is_match(&text),
+                    found.is_some(),
+                    "{pattern:?} {flags:?} {text:?}"
+                );
+                matches += u32::from(found.is_some());
+            }
+        }
+        assert!((5_000..31_000).contains(&matches), "{matches} matches");
+    }
+
+    #[test]
+    fn a_pattern_with_many_states_forgets_and_goes_on() {
+        // Remembering which of the last 14 characters were an `a` takes 2^14 sets.
+        let regex = CompiledRegex::compile("a.{13}$", flags(false, false, false), None).unwrap();
+        let mut random = Random(7);
+        for _ in 0..40 {
+            let text: String = (0..500).map(|_| random.pick(&["a", "b", "é"])).collect();
+            let chars: Vec<char> = text.chars().collect();
+            assert_eq!(regex.is_match(&text), chars[500 - 14] == 'a', "{text}");
+            assert!(regex.known.borrow().sets.len() <= MAX_KNOWN_SETS + 2);
+        }
     }
 
     #[test]

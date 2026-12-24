@@ -7,10 +7,10 @@
 //! being folded, used as an index bound or cached, and `eval` computes one row. Arguments are
 //! evaluated only when `eval` asks for them.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use super::*;
+use crate::fast_hash::FastMap;
 
 mod compare;
 mod hash;
@@ -220,12 +220,21 @@ const FAMILIES: &[&[Function]] = &[
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {
-    static BY_NAME: OnceLock<HashMap<&'static str, &'static Function>> = OnceLock::new();
+    match by_name(name)? {
+        ScalarFunc::Registry(f) => Some(f),
+        _ => None,
+    }
+}
+
+/// Finds a function that has a name, unlike an operator.
+pub(super) fn by_name(name: &str) -> Option<ScalarFunc> {
+    static BY_NAME: OnceLock<FastMap<&'static str, ScalarFunc>> = OnceLock::new();
     let by_name = BY_NAME.get_or_init(|| {
         FAMILIES
             .iter()
             .flat_map(|family| family.iter())
-            .flat_map(|f| f.names.iter().map(move |n| (*n, f)))
+            .flat_map(|f| f.names.iter().map(move |n| (*n, ScalarFunc::Registry(f))))
+            .chain(SCALAR_FUNCS.iter().copied())
             .collect()
     });
     let mut upper = [0u8; 40];
@@ -233,6 +242,15 @@ pub(super) fn lookup(name: &str) -> Option<&'static Function> {
     upper.copy_from_slice(name.as_bytes());
     upper.make_ascii_uppercase();
     by_name.get(std::str::from_utf8(upper).ok()?).copied()
+}
+
+/// Arguments that a scan has compiled, for one row.
+pub(super) trait CompiledArgs<'a> {
+    fn value(&self, i: usize) -> Result<EvalValue<'a>, SqlError>;
+    fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError>;
+    /// The collation of a result that is one of the arguments from `first` on, if those are all
+    /// strings.
+    fn result_collation(&self, first: usize) -> Result<Option<Collation>, SqlError>;
 }
 
 /// One evaluation of a function call, for one row.
@@ -248,10 +266,15 @@ pub(super) struct Call<'c, 'a, 'u, 's, 'q> {
     pub context: &'c str,
     pub upsert: Option<UpsertEvalCtx<'a, 'u>>,
     pub subq: Option<&'c mut SubqueryExecCtx<'s, 'q>>,
+    /// Gives the arguments in place of `args` and `src`.
+    pub compiled: Option<&'c dyn CompiledArgs<'a>>,
 }
 
 impl<'a> Call<'_, 'a, '_, '_, '_> {
     pub(super) fn value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
+        if let Some(compiled) = self.compiled {
+            return compiled.value(i);
+        }
         eval_expr_with_upsert(
             &self.args[i],
             self.scope,
@@ -262,6 +285,39 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
             self.context,
             self.upsert,
             self.subq.as_deref_mut(),
+        )
+    }
+
+    pub(super) fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
+        match self.compiled {
+            Some(compiled) => compiled.collation(i),
+            None => infer_expr_collation(&self.args[i], self.scope, self.aliases, self.ctx),
+        }
+    }
+
+    /// `value` as the result of a function that gives one of its arguments from `first` on.
+    pub(super) fn result(
+        &mut self,
+        value: EvalValue<'a>,
+        first: usize,
+    ) -> Result<EvalValue<'a>, SqlError> {
+        if let Some(compiled) = self.compiled {
+            if !is_not_text(&value) {
+                return Ok(value);
+            }
+            return Ok(match compiled.result_collation(first)? {
+                Some(collation) => as_text_result(value, collation),
+                None => value,
+            });
+        }
+        as_result_type(
+            value,
+            self.args[first..].iter(),
+            self.scope,
+            self.aliases,
+            self.ctx,
+            self.params,
+            &mut self.subq,
         )
     }
 
@@ -288,7 +344,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 
     /// The string form of the value of argument `i`.
     pub(super) fn text_of(&self, i: usize, v: &EvalValue<'_>) -> String {
-        argument_text(&self.args[i], v)
+        argument_text(&self.args[i], v).into_owned()
     }
 
     pub(super) fn bytes_of(&self, i: usize, v: &EvalValue<'_>) -> Vec<u8> {

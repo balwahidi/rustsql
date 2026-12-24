@@ -1,14 +1,16 @@
 //! `REGEXP_INSTR`, `REGEXP_SUBSTR` and `REGEXP_REPLACE`.
 
+use std::rc::Rc;
+
 use super::string::{Str, string_value, text_result};
 use super::*;
-use crate::regex::{CompiledRegex, RegexFlags};
+use crate::regex::{self, CompiledRegex, RegexFlags};
 
 /// Work one call may do, standing in for MySQL's `regexp_time_limit`.
 const BUDGET: u64 = 50_000_000;
 
 struct Search {
-    regex: CompiledRegex,
+    regex: Rc<CompiledRegex>,
     text: Vec<char>,
     binary: bool,
     budget: u64,
@@ -84,7 +86,7 @@ impl Search {
             .map_err(|_| incorrect_arguments(call, ""))?;
         let pattern: String = chars_of(pattern).into_iter().collect();
         Ok(Some(Self {
-            regex: CompiledRegex::compile_captures(&pattern, flags, Some(call.span))?,
+            regex: regex::compiled(&pattern, flags, true, Some(call.span))?,
             text: chars_of(subject),
             binary: subject.binary,
             budget: BUDGET,

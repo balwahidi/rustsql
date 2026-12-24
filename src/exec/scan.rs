@@ -822,7 +822,69 @@ enum Node<'e> {
         args: Vec<Node<'e>>,
         span: Span,
     },
+    Call(Box<FuncCall<'e>>),
     Interpreted(&'e Expr<'e>),
+}
+
+/// A function call with what is the same for every row.
+struct FuncCall<'e> {
+    func: ScalarFunc,
+    name: &'e str,
+    exprs: &'e [Expr<'e>],
+    span: Span,
+    args: Vec<Node<'e>>,
+    /// The collations of the arguments and of the result, once a row has asked for them.
+    collations: Vec<OnceCell<DerivedCollation>>,
+    result: OnceCell<Option<Collation>>,
+}
+
+/// The arguments of a call for one row.
+struct RowArgs<'r, 'e, 'x, 'y> {
+    call: &'r FuncCall<'e>,
+    row: &'r RowRef<'x>,
+    env: &'r Env<'y>,
+}
+
+/// The value of a cell, which `init` gives the first time.
+fn once<T: Copy>(
+    cell: &OnceCell<T>,
+    init: impl FnOnce() -> Result<T, SqlError>,
+) -> Result<T, SqlError> {
+    match cell.get() {
+        Some(value) => Ok(*value),
+        None => {
+            let value = init()?;
+            Ok(*cell.get_or_init(|| value))
+        }
+    }
+}
+
+impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
+    fn value(&self, i: usize) -> Result<EvalValue<'r>, SqlError> {
+        self.call.args[i].eval(self.row, self.env)
+    }
+
+    fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
+        once(&self.call.collations[i], || {
+            infer_expr_collation(
+                &self.call.exprs[i],
+                Some(self.env.scope),
+                None,
+                self.env.ctx,
+            )
+        })
+    }
+
+    fn result_collation(&self, first: usize) -> Result<Option<Collation>, SqlError> {
+        once(&self.call.result, || {
+            text_result_collation(self.call.exprs[first..].iter(), &mut |e| {
+                let Env {
+                    scope, ctx, params, ..
+                } = *self.env;
+                operand_collation(e, Some(scope), None, ctx, params, &mut None)
+            })
+        })
+    }
 }
 
 /// A calculation with integer columns that stays within `i64`.
@@ -983,6 +1045,24 @@ impl<'e> Node<'e> {
                 [a, b] => op.apply(&[a.eval(row, env)?, b.eval(row, env)?], &[], *span),
                 _ => unreachable!("compiled operators take one or two operands"),
             },
+            Self::Call(call) => eval_scalar_func(
+                call.func,
+                &mut functions::Call {
+                    name: call.name,
+                    args: call.exprs,
+                    span: call.span,
+                    scope: Some(env.scope),
+                    // There is a row, but it is only read through `compiled`.
+                    src: EvalSource::Row(&[]),
+                    aliases: None,
+                    ctx: env.ctx,
+                    params: env.params,
+                    context: "field list",
+                    upsert: None,
+                    subq: None,
+                    compiled: Some(&RowArgs { call, row, env }),
+                },
+            ),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
@@ -1492,6 +1572,11 @@ impl<'c> Compiler<'c> {
                     span: expr.span,
                 })
             }
+            ExprKind::FuncCall { name, args } => {
+                let call = self.func_call(expr.span, name, args);
+                self.needs_only_the_row(expr)
+                    .then(|| call.unwrap_or(Node::Interpreted(expr)))
+            }
             ExprKind::Case {
                 operand: None,
                 when_clauses,
@@ -1536,6 +1621,21 @@ impl<'c> Compiler<'c> {
                 .needs_only_the_row(expr)
                 .then_some(Node::Interpreted(expr)),
         }
+    }
+
+    fn func_call<'e>(&self, span: Span, name: &'e str, exprs: &'e [Expr<'e>]) -> Option<Node<'e>> {
+        let func = resolve_scalar_func(name)?;
+        func.validate_arity(name, exprs.len(), span).ok()?;
+        let args = exprs.iter().map(|e| self.node(e)).collect::<Option<_>>()?;
+        Some(Node::Call(Box::new(FuncCall {
+            func,
+            name,
+            exprs,
+            span,
+            args,
+            collations: vec![OnceCell::new(); exprs.len()],
+            result: OnceCell::new(),
+        })))
     }
 
     fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
@@ -2103,9 +2203,10 @@ struct SeenValues {
 impl SeenValues {
     /// Whether the value is new, or `None` if it cannot be compared here.
     fn insert(&mut self, group: u32, value: &EvalValue<'_>, collation: Collation) -> Option<bool> {
-        if let EvalValue::Int(n) = value
+        // An integer that fits is always kept as `i64`, whatever its type.
+        if let Some(n) = int_constant(value)
             && *self.kind.get_or_insert(KeyKind::Int) == KeyKind::Int
-            && let Ok(n) = i64::try_from(*n)
+            && let Ok(n) = i64::try_from(n)
         {
             return Some(self.ints.insert((group, n)));
         }

@@ -535,6 +535,152 @@ fn tables_in_memory_give_the_same_results() {
 }
 
 /// Conditions with subqueries on every column type, that depend on the row through `=` or not at all.
+/// Function calls, with `$` for a column.
+const CALLS: &[&str] = &[
+    "IF($, vc, vb)",
+    "IF(i > 5, $, i)",
+    "IF(vc > 'b', $, 'none')",
+    "IFNULL($, 'none')",
+    "IFNULL($, i)",
+    "IFNULL(NULLIF(i, 5), $)",
+    "COALESCE(i, $)",
+    "COALESCE(IF(i > 7, NULL, i), $, 0)",
+    "NULLIF($, vc)",
+    "NULLIF($, 5)",
+    "UPPER($)",
+    "LOWER($)",
+    "LENGTH($)",
+    "CHAR_LENGTH($)",
+    "BIT_LENGTH($)",
+    "CONCAT($, '-', vc)",
+    "CONCAT(vb, $)",
+    "CONCAT_WS($, vc, i, vb)",
+    "CONCAT_WS(',', vc, $, NULL, vb)",
+    "SUBSTRING($, 2)",
+    "SUBSTRING($, 1, 2)",
+    "SUBSTRING($, -2, 1)",
+    "SUBSTRING(vc, i % 4, $)",
+    "SUBSTRING(CONCAT('é', vc, 'ß'), -3, 2)",
+    "SUBSTRING($, 0, 2)",
+    "SUBSTRING($, 40)",
+    "SUBSTRING($, 2, -1)",
+    "SUBSTRING($, -9)",
+    "LEFT($, 2)",
+    "LEFT(CONCAT('é', $), 1)",
+    "LEFT(vc, $)",
+    "RIGHT($, 2)",
+    "RIGHT(CONCAT(vc, 'é'), i % 5)",
+    "RIGHT($, 0)",
+    "TRIM(CONCAT('  ', $, ' '))",
+    "LTRIM(CONCAT('  ', $, ' '))",
+    "RTRIM(CONCAT('  ', $, ' '))",
+    "TRIM(REPEAT(' ', i % 3))",
+    "REPLACE($, '1', 'one')",
+    "REPLACE(vc, 'a', $)",
+    "REVERSE($)",
+    "LPAD($, 12, 'xy')",
+    "RPAD($, 3, 'xy')",
+    "INSTR($, '1')",
+    "INSTR(vc, $)",
+    "LOCATE('B', $, 2)",
+    "SUBSTRING_INDEX($, '-', 2)",
+    "HEX($)",
+    "UNHEX($)",
+    "STRCMP($, vc)",
+    "FIND_IN_SET($, 'abc,10,a')",
+    "FIELD($, 5, i, '10')",
+    "FIELD($, vc, 'abc', vb)",
+    "ABS($)",
+    "ROUND($)",
+    "ROUND($, 1)",
+    "ROUND(de, i % 4)",
+    "FLOOR($)",
+    "CEIL($)",
+    "MOD($, 7)",
+    "MOD(i, $)",
+    "SQRT(ABS($))",
+    "GREATEST($, i, 3)",
+    "LEAST($, vc)",
+    "YEAR($)",
+    "MONTH($)",
+    "DAYOFMONTH($)",
+    "HOUR($)",
+    "SECOND($)",
+    "MICROSECOND($)",
+    "DATEDIFF($, dt)",
+    "TIME_TO_SEC($)",
+    "SEC_TO_TIME($)",
+    "ADDTIME($, '01:00:00')",
+    "TIMEDIFF($, tm)",
+    "REGEXP_LIKE($, '^[a-e].*c$')",
+    "REGEXP_LIKE($, 'A', 'c')",
+    "REGEXP_REPLACE($, '[0-9]+', '#')",
+    "REGEXP_SUBSTR(vc, 'b.')",
+    "$ REGEXP '1'",
+    "vc REGEXP 'B|z.*t'",
+    "vb NOT REGEXP 'B|z.*t'",
+    "JSON_VALID($)",
+    "JSON_TYPE($)",
+    "JSON_EXTRACT($, '$.a')",
+    "JSON_EXTRACT(js, '$.a', '$[0]')",
+    "JSON_UNQUOTE(JSON_EXTRACT(js, '$.a'))",
+    "JSON_LENGTH($)",
+    "JSON_KEYS($)",
+    "JSON_OBJECT('k', $)",
+    "JSON_ARRAY($, vc)",
+    "JSON_SET(js, '$.b', $)",
+    "JSON_CONTAINS(js, '1')",
+    "JSON_CONTAINS_PATH(js, 'one', '$.a')",
+    "MD5($)",
+    "CRC32($)",
+    "SIGN($)",
+    "ISNULL($)",
+];
+
+fn call_queries() -> Vec<(String, String)> {
+    let columns: Vec<&str> = NAMES.split(", ").collect();
+    let mut out = Vec::new();
+    for call in CALLS {
+        for column in &columns[..if call.contains('$') { columns.len() } else { 1 }] {
+            // `$.a` is a path.
+            let of = |c: &str| {
+                call.replace("$,", &format!("{c},"))
+                    .replace("$)", &format!("{c})"))
+            };
+            let e = of(column).replace("$ ", &format!("{column} "));
+            let table = ["t", "wide"][out.len() % 2];
+            out.push(match out.len() % 3 {
+                0 => (
+                    format!("COUNT({e}), CONCAT(MIN({e})), CONCAT(MAX({e})), COUNT(DISTINCT {e})"),
+                    table.to_owned(),
+                ),
+                1 => (
+                    format!("{e}, COUNT(*), SUM(i)"),
+                    format!("{table} GROUP BY {e}"),
+                ),
+                _ => (
+                    "id".to_owned(),
+                    format!("{table} WHERE HEX({e}) >= '4' ORDER BY id"),
+                ),
+            });
+            out.push((
+                format!("GROUP_CONCAT({e} ORDER BY id)"),
+                format!("{table} GROUP BY ti"),
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn functions_give_the_same_results() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    let mut s = session(&sc);
+    load(&mut s);
+    check_all(&mut s, "functions", &call_queries());
+}
+
 fn set_queries() -> Vec<(String, String)> {
     let mut conditions = Vec::new();
     let columns = NAMES.split(", ").filter(|c| *c != "js");

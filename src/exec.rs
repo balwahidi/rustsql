@@ -1610,12 +1610,45 @@ fn bytes_to_u64_be(bytes: &[u8]) -> Option<u64> {
 
 /// The text of a `CONCAT`, `CAST` or `LENGTH` operand. MySQL shortens a computed `DOUBLE` more
 /// than the value of a column.
-fn argument_text(expr: &Expr<'_>, v: &EvalValue<'_>) -> String {
+fn argument_text<'v>(expr: &Expr<'_>, v: &'v EvalValue<'_>) -> Cow<'v, str> {
     match v {
         EvalValue::Float(f) if !matches!(expr.kind, ExprKind::Column { .. }) => {
-            format_f64_width(*f, F64_TEXT_WIDTH).unwrap_or_else(|| format_f64(*f))
+            Cow::Owned(format_f64_width(*f, F64_TEXT_WIDTH).unwrap_or_else(|| format_f64(*f)))
         }
-        _ => eval_value_to_string(v),
+        _ => eval_value_text(v),
+    }
+}
+
+/// A value as a string, without copying one that is a string already.
+fn eval_value_text<'v>(v: &'v EvalValue<'_>) -> Cow<'v, str> {
+    match v {
+        EvalValue::Text(s) | EvalValue::Json(s) => Cow::Borrowed(s),
+        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => Cow::Borrowed(label),
+        _ => Cow::Owned(eval_value_to_string(v)),
+    }
+}
+
+/// A part of the string form of a value; `part` gives its place in bytes.
+fn part_of_text<'a>(
+    v: EvalValue<'a>,
+    part: impl FnOnce(&str) -> std::ops::Range<usize>,
+) -> EvalValue<'a> {
+    EvalValue::Text(match v {
+        EvalValue::Text(Cow::Borrowed(s)) => Cow::Borrowed(&s[part(s)]),
+        v => {
+            let s = eval_value_text(&v);
+            Cow::Owned(s[part(&s)].to_owned())
+        }
+    })
+}
+
+/// Where character `n` of `s` starts, counted from 0. The end of `s` if it is shorter.
+fn char_offset(s: &str, n: usize) -> usize {
+    match s.as_bytes().get(..n) {
+        Some(head) if head.is_ascii() => n,
+        Some(_) => s.char_indices().nth(n).map_or(s.len(), |(at, _)| at),
+        // A character takes at least one byte.
+        None => s.len(),
     }
 }
 
@@ -8251,152 +8284,92 @@ enum ScalarFunc {
     Operator(operators::Operator),
 }
 
+/// Upper case.
+const SCALAR_FUNCS: &[(&str, ScalarFunc)] = &[
+    ("COALESCE", ScalarFunc::Coalesce),
+    ("IFNULL", ScalarFunc::IfNull),
+    ("NULLIF", ScalarFunc::NullIf),
+    ("IF", ScalarFunc::If),
+    ("LOWER", ScalarFunc::Lower),
+    ("LCASE", ScalarFunc::Lower),
+    ("UPPER", ScalarFunc::Upper),
+    ("UCASE", ScalarFunc::Upper),
+    ("LENGTH", ScalarFunc::Length),
+    ("OCTET_LENGTH", ScalarFunc::Length),
+    ("CHAR_LENGTH", ScalarFunc::CharLength),
+    ("CHARACTER_LENGTH", ScalarFunc::CharLength),
+    ("CONCAT", ScalarFunc::Concat),
+    ("CONCAT_WS", ScalarFunc::ConcatWs),
+    ("SUBSTRING", ScalarFunc::Substring),
+    ("SUBSTR", ScalarFunc::Substring),
+    ("MID", ScalarFunc::Substring),
+    ("TRIM", ScalarFunc::Trim),
+    ("LTRIM", ScalarFunc::Ltrim),
+    ("RTRIM", ScalarFunc::Rtrim),
+    ("LEFT", ScalarFunc::Left),
+    ("RIGHT", ScalarFunc::Right),
+    ("REPLACE", ScalarFunc::Replace),
+    ("REVERSE", ScalarFunc::Reverse),
+    ("LPAD", ScalarFunc::Lpad),
+    ("RPAD", ScalarFunc::Rpad),
+    ("INSTR", ScalarFunc::Instr),
+    ("LOCATE", ScalarFunc::Locate),
+    ("ABS", ScalarFunc::Abs),
+    ("ROUND", ScalarFunc::Round),
+    ("FLOOR", ScalarFunc::Floor),
+    ("CEIL", ScalarFunc::Ceil),
+    ("CEILING", ScalarFunc::Ceil),
+    ("MOD", ScalarFunc::Mod),
+    ("NOW", ScalarFunc::Now),
+    ("CURRENT_TIMESTAMP", ScalarFunc::Now),
+    ("CURRENT_DATE", ScalarFunc::CurrentDate),
+    ("YEAR", ScalarFunc::Year),
+    ("MONTH", ScalarFunc::Month),
+    ("DAY", ScalarFunc::Day),
+    ("DAYOFMONTH", ScalarFunc::Day),
+    ("HOUR", ScalarFunc::Hour),
+    ("MINUTE", ScalarFunc::Minute),
+    ("SECOND", ScalarFunc::Second),
+    ("DATEDIFF", ScalarFunc::DateDiff),
+    ("REGEXP_LIKE", ScalarFunc::RegexpLike),
+    ("DATABASE", ScalarFunc::Database),
+    ("SCHEMA", ScalarFunc::Database),
+    ("VERSION", ScalarFunc::Version),
+    ("BIT_LENGTH", ScalarFunc::BitLength),
+    ("HEX", ScalarFunc::Hex),
+    ("UNHEX", ScalarFunc::Unhex),
+    ("JSON_VALID", ScalarFunc::JsonValid),
+    ("JSON_TYPE", ScalarFunc::JsonType),
+    ("JSON_EXTRACT", ScalarFunc::JsonExtract),
+    ("JSON_UNQUOTE", ScalarFunc::JsonUnquote),
+    ("JSON_LENGTH", ScalarFunc::JsonLength),
+    ("JSON_KEYS", ScalarFunc::JsonKeys),
+    ("JSON_OBJECT", ScalarFunc::JsonObject),
+    ("JSON_ARRAY", ScalarFunc::JsonArray),
+    ("JSON_SET", ScalarFunc::JsonSet),
+    ("JSON_INSERT", ScalarFunc::JsonInsert),
+    ("JSON_REPLACE", ScalarFunc::JsonReplace),
+    ("JSON_REMOVE", ScalarFunc::JsonRemove),
+    ("JSON_CONTAINS", ScalarFunc::JsonContains),
+    ("JSON_CONTAINS_PATH", ScalarFunc::JsonContainsPath),
+    ("STRCMP", ScalarFunc::Strcmp),
+    ("FIND_IN_SET", ScalarFunc::FindInSet),
+    ("FIELD", ScalarFunc::Field),
+    ("SUBSTRING_INDEX", ScalarFunc::SubstringIndex),
+    ("MICROSECOND", ScalarFunc::Microsecond),
+    ("TIME_TO_SEC", ScalarFunc::TimeToSec),
+    ("SEC_TO_TIME", ScalarFunc::SecToTime),
+    ("TIMEDIFF", ScalarFunc::TimeDiff),
+    ("ADDTIME", ScalarFunc::AddTime),
+    ("SUBTIME", ScalarFunc::SubTime),
+    ("TIME", ScalarFunc::Time),
+    ("CURTIME", ScalarFunc::CurTime),
+    ("CURRENT_TIME", ScalarFunc::CurTime),
+];
+
 fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
-    if name.eq_ignore_ascii_case("COALESCE") {
-        Some(ScalarFunc::Coalesce)
-    } else if name.eq_ignore_ascii_case("IFNULL") {
-        Some(ScalarFunc::IfNull)
-    } else if name.eq_ignore_ascii_case("NULLIF") {
-        Some(ScalarFunc::NullIf)
-    } else if name.eq_ignore_ascii_case("IF") {
-        Some(ScalarFunc::If)
-    } else if name.eq_ignore_ascii_case("LOWER") || name.eq_ignore_ascii_case("LCASE") {
-        Some(ScalarFunc::Lower)
-    } else if name.eq_ignore_ascii_case("UPPER") || name.eq_ignore_ascii_case("UCASE") {
-        Some(ScalarFunc::Upper)
-    } else if name.eq_ignore_ascii_case("LENGTH") || name.eq_ignore_ascii_case("OCTET_LENGTH") {
-        Some(ScalarFunc::Length)
-    } else if name.eq_ignore_ascii_case("CHAR_LENGTH")
-        || name.eq_ignore_ascii_case("CHARACTER_LENGTH")
-    {
-        Some(ScalarFunc::CharLength)
-    } else if name.eq_ignore_ascii_case("CONCAT") {
-        Some(ScalarFunc::Concat)
-    } else if name.eq_ignore_ascii_case("CONCAT_WS") {
-        Some(ScalarFunc::ConcatWs)
-    } else if name.eq_ignore_ascii_case("SUBSTRING") || name.eq_ignore_ascii_case("SUBSTR") {
-        Some(ScalarFunc::Substring)
-    } else if name.eq_ignore_ascii_case("TRIM") {
-        Some(ScalarFunc::Trim)
-    } else if name.eq_ignore_ascii_case("LTRIM") {
-        Some(ScalarFunc::Ltrim)
-    } else if name.eq_ignore_ascii_case("RTRIM") {
-        Some(ScalarFunc::Rtrim)
-    } else if name.eq_ignore_ascii_case("LEFT") {
-        Some(ScalarFunc::Left)
-    } else if name.eq_ignore_ascii_case("RIGHT") {
-        Some(ScalarFunc::Right)
-    } else if name.eq_ignore_ascii_case("REPLACE") {
-        Some(ScalarFunc::Replace)
-    } else if name.eq_ignore_ascii_case("REVERSE") {
-        Some(ScalarFunc::Reverse)
-    } else if name.eq_ignore_ascii_case("LPAD") {
-        Some(ScalarFunc::Lpad)
-    } else if name.eq_ignore_ascii_case("RPAD") {
-        Some(ScalarFunc::Rpad)
-    } else if name.eq_ignore_ascii_case("INSTR") {
-        Some(ScalarFunc::Instr)
-    } else if name.eq_ignore_ascii_case("LOCATE") {
-        Some(ScalarFunc::Locate)
-    } else if name.eq_ignore_ascii_case("ABS") {
-        Some(ScalarFunc::Abs)
-    } else if name.eq_ignore_ascii_case("ROUND") {
-        Some(ScalarFunc::Round)
-    } else if name.eq_ignore_ascii_case("FLOOR") {
-        Some(ScalarFunc::Floor)
-    } else if name.eq_ignore_ascii_case("CEIL") || name.eq_ignore_ascii_case("CEILING") {
-        Some(ScalarFunc::Ceil)
-    } else if name.eq_ignore_ascii_case("MOD") {
-        Some(ScalarFunc::Mod)
-    } else if name.eq_ignore_ascii_case("NOW") || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
-        Some(ScalarFunc::Now)
-    } else if name.eq_ignore_ascii_case("CURRENT_DATE") {
-        Some(ScalarFunc::CurrentDate)
-    } else if name.eq_ignore_ascii_case("YEAR") {
-        Some(ScalarFunc::Year)
-    } else if name.eq_ignore_ascii_case("MONTH") {
-        Some(ScalarFunc::Month)
-    } else if name.eq_ignore_ascii_case("DAY") || name.eq_ignore_ascii_case("DAYOFMONTH") {
-        Some(ScalarFunc::Day)
-    } else if name.eq_ignore_ascii_case("HOUR") {
-        Some(ScalarFunc::Hour)
-    } else if name.eq_ignore_ascii_case("MINUTE") {
-        Some(ScalarFunc::Minute)
-    } else if name.eq_ignore_ascii_case("SECOND") {
-        Some(ScalarFunc::Second)
-    } else if name.eq_ignore_ascii_case("DATEDIFF") {
-        Some(ScalarFunc::DateDiff)
-    } else if name.eq_ignore_ascii_case("REGEXP_LIKE") {
-        Some(ScalarFunc::RegexpLike)
-    } else if name.eq_ignore_ascii_case("DATABASE") || name.eq_ignore_ascii_case("SCHEMA") {
-        Some(ScalarFunc::Database)
-    } else if name.eq_ignore_ascii_case("VERSION") {
-        Some(ScalarFunc::Version)
-    } else if name.eq_ignore_ascii_case("BIT_LENGTH") {
-        Some(ScalarFunc::BitLength)
-    } else if name.eq_ignore_ascii_case("HEX") {
-        Some(ScalarFunc::Hex)
-    } else if name.eq_ignore_ascii_case("UNHEX") {
-        Some(ScalarFunc::Unhex)
-    } else if name.eq_ignore_ascii_case("JSON_VALID") {
-        Some(ScalarFunc::JsonValid)
-    } else if name.eq_ignore_ascii_case("JSON_TYPE") {
-        Some(ScalarFunc::JsonType)
-    } else if name.eq_ignore_ascii_case("JSON_EXTRACT") {
-        Some(ScalarFunc::JsonExtract)
-    } else if name.eq_ignore_ascii_case("JSON_UNQUOTE") {
-        Some(ScalarFunc::JsonUnquote)
-    } else if name.eq_ignore_ascii_case("JSON_LENGTH") {
-        Some(ScalarFunc::JsonLength)
-    } else if name.eq_ignore_ascii_case("JSON_KEYS") {
-        Some(ScalarFunc::JsonKeys)
-    } else if name.eq_ignore_ascii_case("JSON_OBJECT") {
-        Some(ScalarFunc::JsonObject)
-    } else if name.eq_ignore_ascii_case("JSON_ARRAY") {
-        Some(ScalarFunc::JsonArray)
-    } else if name.eq_ignore_ascii_case("JSON_SET") {
-        Some(ScalarFunc::JsonSet)
-    } else if name.eq_ignore_ascii_case("JSON_INSERT") {
-        Some(ScalarFunc::JsonInsert)
-    } else if name.eq_ignore_ascii_case("JSON_REPLACE") {
-        Some(ScalarFunc::JsonReplace)
-    } else if name.eq_ignore_ascii_case("JSON_REMOVE") {
-        Some(ScalarFunc::JsonRemove)
-    } else if name.eq_ignore_ascii_case("JSON_CONTAINS") {
-        Some(ScalarFunc::JsonContains)
-    } else if name.eq_ignore_ascii_case("JSON_CONTAINS_PATH") {
-        Some(ScalarFunc::JsonContainsPath)
-    } else if name.eq_ignore_ascii_case("STRCMP") {
-        Some(ScalarFunc::Strcmp)
-    } else if name.eq_ignore_ascii_case("FIND_IN_SET") {
-        Some(ScalarFunc::FindInSet)
-    } else if name.eq_ignore_ascii_case("FIELD") {
-        Some(ScalarFunc::Field)
-    } else if name.eq_ignore_ascii_case("SUBSTRING_INDEX") {
-        Some(ScalarFunc::SubstringIndex)
-    } else if name.eq_ignore_ascii_case("MICROSECOND") {
-        Some(ScalarFunc::Microsecond)
-    } else if name.eq_ignore_ascii_case("TIME_TO_SEC") {
-        Some(ScalarFunc::TimeToSec)
-    } else if name.eq_ignore_ascii_case("SEC_TO_TIME") {
-        Some(ScalarFunc::SecToTime)
-    } else if name.eq_ignore_ascii_case("MID") {
-        Some(ScalarFunc::Substring)
-    } else if name.eq_ignore_ascii_case("TIMEDIFF") {
-        Some(ScalarFunc::TimeDiff)
-    } else if name.eq_ignore_ascii_case("ADDTIME") {
-        Some(ScalarFunc::AddTime)
-    } else if name.eq_ignore_ascii_case("SUBTIME") {
-        Some(ScalarFunc::SubTime)
-    } else if name.eq_ignore_ascii_case("TIME") {
-        Some(ScalarFunc::Time)
-    } else if name.eq_ignore_ascii_case("CURTIME") || name.eq_ignore_ascii_case("CURRENT_TIME") {
-        Some(ScalarFunc::CurTime)
-    } else {
-        operators::Operator::from_name(name)
-            .map(ScalarFunc::Operator)
-            .or_else(|| functions::lookup(name).map(ScalarFunc::Registry))
-    }
+    functions::by_name(name)
+        .or_else(|| operators::Operator::from_name(name).map(ScalarFunc::Operator))
 }
 
 impl ScalarFunc {
@@ -14709,130 +14682,62 @@ fn eval_mod_values<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_scalar_func<'a>(
     func: ScalarFunc,
-    name: &str,
-    args: &'a [Expr<'a>],
-    scope: Option<&QueryScope>,
-    src: EvalSource<'a>,
-    aliases: Option<&AliasMap<'a>>,
-    ctx: EvalCtx<'_>,
-    params: &'a [Value],
-    context: &str,
-    upsert: Option<UpsertEvalCtx<'a, '_>>,
-    mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
-    span: Span,
+    call: &mut functions::Call<'_, 'a, '_, '_, '_>,
 ) -> Result<EvalValue<'a>, SqlError> {
+    let functions::Call {
+        name,
+        args,
+        span,
+        ctx,
+        ..
+    } = *call;
     match func {
         ScalarFunc::Registry(f) => {
             if (f.volatile)(args.len()) {
                 ctx.config.functions.count_volatile_call();
             }
-            (f.eval)(&mut functions::Call {
-                name,
-                args,
-                span,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq,
-            })
+            (f.eval)(call)
         }
         ScalarFunc::Operator(op) => {
             let mut values = Vec::with_capacity(args.len());
             let mut collations = Vec::new();
-            for a in args {
+            for i in 0..args.len() {
                 if op == operators::Operator::RowKey {
-                    collations.push(infer_expr_collation(a, scope, aliases, ctx)?.collation);
+                    collations.push(call.collation(i)?.collation);
                 }
-                values.push(eval_expr_with_upsert(
-                    a,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?);
+                values.push(call.value(i)?);
             }
             op.apply(&values, &collations, span)
         }
         ScalarFunc::Coalesce => {
-            for a in args {
-                let v = eval_expr_with_upsert(
-                    a,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for i in 0..args.len() {
+                let v = call.value(i)?;
                 if !matches!(v, EvalValue::Null) {
-                    return as_result_type(v, args.iter(), scope, aliases, ctx, params, &mut subq);
+                    return call.result(v, 0);
                 }
             }
             Ok(EvalValue::Null)
         }
         ScalarFunc::IfNull => {
-            let a = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let a = call.value(0)?;
             let val = if matches!(a, EvalValue::Null) {
-                eval_expr_with_upsert(
-                    &args[1],
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?
+                call.value(1)?
             } else {
                 a
             };
-            as_result_type(val, args.iter(), scope, aliases, ctx, params, &mut subq)
+            call.result(val, 0)
         }
         ScalarFunc::NullIf => {
-            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
-            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let c0 = call.collation(0)?;
+            let c1 = call.collation(1)?;
             let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
-            let a = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let a = call.value(0)?;
             if matches!(a, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let b = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let b = call.value(1)?;
             if compare_eval_values_collated(&a, &b, BinaryOp::Eq, coll, span)?.is_true() {
                 Ok(EvalValue::Null)
             } else {
@@ -14840,17 +14745,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::If => {
-            let cond = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let cond = call.value(0)?;
             let is_true = match cond {
                 EvalValue::Null => false,
                 EvalValue::Bool(b) => b,
@@ -14875,35 +14770,15 @@ fn eval_scalar_func<'a>(
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
                 EvalValue::RawStringBytes(_) => false,
             };
-            let val = eval_expr_with_upsert(
-                &args[if is_true { 1 } else { 2 }],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            as_result_type(
-                val,
-                args[1..].iter(),
-                scope,
-                aliases,
-                ctx,
-                params,
-                &mut subq,
-            )
+            let val = call.value(if is_true { 1 } else { 2 })?;
+            call.result(val, 1)
         }
         ScalarFunc::Lower | ScalarFunc::Upper => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&v);
+            let s = eval_value_text(&v);
             let out = if matches!(func, ScalarFunc::Lower) {
                 s.to_lowercase()
             } else {
@@ -14912,9 +14787,7 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Length | ScalarFunc::CharLength | ScalarFunc::BitLength => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -14938,18 +14811,8 @@ fn eval_scalar_func<'a>(
         }
         ScalarFunc::Concat => {
             let mut out = String::new();
-            for a in args {
-                let v = eval_expr_with_upsert(
-                    a,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (i, a) in args.iter().enumerate() {
+                let v = call.value(i)?;
                 if matches!(v, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -14961,35 +14824,15 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::ConcatWs => {
-            let sep = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let sep = call.value(0)?;
             if matches!(sep, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
             let sep_str = eval_value_to_string(&sep);
             let mut out = String::new();
             let mut first = true;
-            for a in &args[1..] {
-                let v = eval_expr_with_upsert(
-                    a,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (i, a) in args.iter().enumerate().skip(1) {
+                let v = call.value(i)?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
@@ -15005,32 +14848,10 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Substring => {
-            let s_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let pos_val = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let s_val = call.value(0)?;
+            let pos_val = call.value(1)?;
             let len_val = match args.get(2) {
-                Some(e) => Some(eval_expr_with_upsert(
-                    e, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?),
+                Some(_) => Some(call.value(2)?),
                 None => None,
             };
             if matches!(s_val, EvalValue::Null)
@@ -15039,7 +14860,6 @@ fn eval_scalar_func<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&s_val);
             let pos = eval_to_int_arg(&pos_val, args[1].span)?;
             let len_opt = match len_val {
                 Some(ref lv) => Some(eval_to_int_arg(lv, args[2].span)?),
@@ -15048,98 +14868,59 @@ fn eval_scalar_func<'a>(
             if pos == 0 {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
-            let chars: Vec<char> = s.chars().collect();
-            let total = chars.len() as i128;
-            let start_i128 = if pos > 0 { pos - 1 } else { total + pos };
-            if start_i128 < 0 || start_i128 >= total {
-                return Ok(EvalValue::Text(Cow::Borrowed("")));
-            }
-            let start = start_i128 as usize;
-            let out: String = match len_opt {
-                None => chars[start..].iter().collect(),
-                Some(l) if l <= 0 => String::new(),
-                Some(l) => {
-                    let take_n = usize::try_from(l).unwrap_or(usize::MAX);
-                    chars[start..].iter().take(take_n).collect()
-                }
-            };
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(part_of_text(s_val, |s| {
+                let start = if pos > 0 {
+                    pos - 1
+                } else {
+                    s.chars().count() as i128 + pos
+                };
+                let Ok(start) = usize::try_from(start) else {
+                    return 0..0;
+                };
+                let start = char_offset(s, start);
+                let len = len_opt.map_or(usize::MAX, |l| {
+                    usize::try_from(l.max(0)).unwrap_or(usize::MAX)
+                });
+                start..start + char_offset(&s[start..], len)
+            }))
         }
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&v);
-            let trimmed = match func {
-                ScalarFunc::Trim => s.trim_matches(' '),
-                ScalarFunc::Ltrim => s.trim_start_matches(' '),
-                ScalarFunc::Rtrim => s.trim_end_matches(' '),
-                _ => unreachable!(),
-            };
-            Ok(EvalValue::Text(Cow::Owned(trimmed.to_owned())))
+            Ok(part_of_text(v, |s| {
+                let start = match func {
+                    ScalarFunc::Rtrim => 0,
+                    _ => s.len() - s.trim_start_matches(' ').len(),
+                };
+                let end = match func {
+                    ScalarFunc::Ltrim => s.len(),
+                    _ => s.trim_end_matches(' ').len().max(start),
+                };
+                start..end
+            }))
         }
         ScalarFunc::Left | ScalarFunc::Right => {
-            let s_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let n_val = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let s_val = call.value(0)?;
+            let n_val = call.value(1)?;
             if matches!(s_val, EvalValue::Null) || matches!(n_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&s_val);
             let n = eval_to_int_arg(&n_val, args[1].span)?;
             if n <= 0 {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
             let count = usize::try_from(n).unwrap_or(usize::MAX);
-            let out: String = if matches!(func, ScalarFunc::Left) {
-                s.chars().take(count).collect()
-            } else {
-                let chars: Vec<char> = s.chars().collect();
-                let start = chars.len().saturating_sub(count);
-                chars[start..].iter().collect()
-            };
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(part_of_text(s_val, |s| match func {
+                ScalarFunc::Left => 0..char_offset(s, count),
+                _ => char_offset(s, s.chars().count().saturating_sub(count))..s.len(),
+            }))
         }
         ScalarFunc::Replace => {
-            let s_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let from_val = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let to_val = eval_expr_with_upsert(
-                &args[2], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let s_val = call.value(0)?;
+            let from_val = call.value(1)?;
+            let to_val = call.value(2)?;
             if matches!(s_val, EvalValue::Null)
                 || matches!(from_val, EvalValue::Null)
                 || matches!(to_val, EvalValue::Null)
@@ -15162,42 +14943,18 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
         }
         ScalarFunc::Reverse => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&v);
+            let s = eval_value_text(&v);
             let out: String = s.chars().rev().collect();
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Lpad | ScalarFunc::Rpad => {
-            let s_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let len_val = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let pad_val = eval_expr_with_upsert(
-                &args[2], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let s_val = call.value(0)?;
+            let len_val = call.value(1)?;
+            let pad_val = call.value(2)?;
             if matches!(s_val, EvalValue::Null)
                 || matches!(len_val, EvalValue::Null)
                 || matches!(pad_val, EvalValue::Null)
@@ -15236,23 +14993,11 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Instr => {
-            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
-            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let c0 = call.collation(0)?;
+            let c1 = call.collation(1)?;
             let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
-            let str_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let sub_val = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let str_val = call.value(0)?;
+            let sub_val = call.value(1)?;
             if matches!(str_val, EvalValue::Null) || matches!(sub_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15263,35 +15008,13 @@ fn eval_scalar_func<'a>(
             ))
         }
         ScalarFunc::Locate => {
-            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
-            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let c0 = call.collation(0)?;
+            let c1 = call.collation(1)?;
             let coll = resolve_binary_collation(c1, c0, Some(span))?.collation;
-            let sub_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let str_val = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let sub_val = call.value(0)?;
+            let str_val = call.value(1)?;
             let pos_val = match args.get(2) {
-                Some(e) => Some(eval_expr_with_upsert(
-                    e, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?),
+                Some(_) => Some(call.value(2)?),
                 None => None,
             };
             if matches!(sub_val, EvalValue::Null)
@@ -15314,23 +15037,11 @@ fn eval_scalar_func<'a>(
             ))
         }
         ScalarFunc::Strcmp => {
-            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
-            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let c0 = call.collation(0)?;
+            let c1 = call.collation(1)?;
             let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
-            let v0 = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let v1 = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v0 = call.value(0)?;
+            let v1 = call.value(1)?;
             if matches!(v0, EvalValue::Null) || matches!(v1, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15344,23 +15055,11 @@ fn eval_scalar_func<'a>(
             }))
         }
         ScalarFunc::FindInSet => {
-            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
-            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let c0 = call.collation(0)?;
+            let c1 = call.collation(1)?;
             let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
-            let v0 = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let v1 = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v0 = call.value(0)?;
+            let v1 = call.value(1)?;
             if matches!(v0, EvalValue::Null) || matches!(v1, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15376,38 +15075,18 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(idx))
         }
         ScalarFunc::Field => {
-            let mut acc_coll = infer_expr_collation(&args[0], scope, aliases, ctx)?;
-            for a in &args[1..] {
-                let ca = infer_expr_collation(a, scope, aliases, ctx)?;
+            let mut acc_coll = call.collation(0)?;
+            for i in 1..args.len() {
+                let ca = call.collation(i)?;
                 acc_coll = resolve_binary_collation(acc_coll, ca, Some(span))?;
             }
             let coll = acc_coll.collation;
-            let needle = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let needle = call.value(0)?;
             if matches!(needle, EvalValue::Null) {
                 return Ok(EvalValue::Int(0));
             }
-            for (i, a) in args[1..].iter().enumerate() {
-                let cand = eval_expr_with_upsert(
-                    a,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for i in 0..args.len() - 1 {
+                let cand = call.value(i + 1)?;
                 if !matches!(cand, EvalValue::Null)
                     && compare_eval_values_collated(&needle, &cand, BinaryOp::Eq, coll, span)?
                         .is_true()
@@ -15418,31 +15097,9 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(0))
         }
         ScalarFunc::SubstringIndex => {
-            let s_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let d_val = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let c_val = eval_expr_with_upsert(
-                &args[2], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let s_val = call.value(0)?;
+            let d_val = call.value(1)?;
+            let c_val = call.value(2)?;
             if matches!(s_val, EvalValue::Null)
                 || matches!(d_val, EvalValue::Null)
                 || matches!(c_val, EvalValue::Null)
@@ -15490,9 +15147,7 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Time(truncate_time_us_to_fsp(total, fsp)))
         }
         ScalarFunc::Time => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15502,9 +15157,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::Microsecond => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15525,9 +15178,7 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(i128::from(micro)))
         }
         ScalarFunc::TimeToSec => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15537,9 +15188,7 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(i128::from(us / MICROS_PER_SEC)))
         }
         ScalarFunc::SecToTime => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15560,20 +15209,8 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Time(clamped as i64))
         }
         ScalarFunc::TimeDiff => {
-            let v1 = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let v2 = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v1 = call.value(0)?;
+            let v2 = call.value(1)?;
             if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15609,20 +15246,8 @@ fn eval_scalar_func<'a>(
             ))
         }
         ScalarFunc::AddTime | ScalarFunc::SubTime => {
-            let v1 = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let v2 = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v1 = call.value(0)?;
+            let v2 = call.value(1)?;
             if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15651,9 +15276,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::Abs => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             match functions::numeric_argument(&args[0], v, ctx) {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => i64::try_from(n)
@@ -15702,21 +15325,9 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::Round => {
-            let x_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let x_val = call.value(0)?;
             let d_val = match args.get(1) {
-                Some(e) => Some(eval_expr_with_upsert(
-                    e, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?),
+                Some(_) => Some(call.value(1)?),
                 None => None,
             };
             if matches!(x_val, EvalValue::Null) || matches!(d_val, Some(EvalValue::Null)) {
@@ -15809,9 +15420,7 @@ fn eval_scalar_func<'a>(
         }
         ScalarFunc::Floor | ScalarFunc::Ceil => {
             let is_floor = matches!(func, ScalarFunc::Floor);
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             match functions::numeric_argument(&args[0], v, ctx) {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Int(n)),
@@ -15860,20 +15469,8 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::Mod => {
-            let l = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let r = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let l = call.value(0)?;
+            let r = call.value(1)?;
             eval_mod_values(l, r, span)
         }
         ScalarFunc::Now => {
@@ -15887,9 +15484,7 @@ fn eval_scalar_func<'a>(
             ctx.now_utc_us.div_euclid(MICROS_PER_DAY) as i32
         )),
         ScalarFunc::Year | ScalarFunc::Month | ScalarFunc::Day => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15902,9 +15497,7 @@ fn eval_scalar_func<'a>(
             }))
         }
         ScalarFunc::Hour | ScalarFunc::Minute | ScalarFunc::Second => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15932,20 +15525,8 @@ fn eval_scalar_func<'a>(
             }))
         }
         ScalarFunc::DateDiff => {
-            let v1 = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let v2 = eval_expr_with_upsert(
-                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v1 = call.value(0)?;
+            let v2 = call.value(1)?;
             if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -15955,32 +15536,10 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(i128::from(d1) - i128::from(d2)))
         }
         ScalarFunc::RegexpLike => {
-            let v_text = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let v_pat = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let v_mt = if let Some(arg2) = args.get(2) {
-                Some(eval_expr_with_upsert(
-                    arg2, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?)
+            let v_text = call.value(0)?;
+            let v_pat = call.value(1)?;
+            let v_mt = if args.len() > 2 {
+                Some(call.value(2)?)
             } else {
                 None
             };
@@ -15990,14 +15549,14 @@ fn eval_scalar_func<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let text_str = eval_value_to_string(&v_text);
-            let pat_str = eval_value_to_string(&v_pat);
+            let text_str = eval_value_text(&v_text);
+            let pat_str = eval_value_text(&v_pat);
             let mt_str = v_mt.as_ref().map(eval_value_to_string);
             let is_binary_operand =
                 matches!(v_text, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
                     || matches!(v_pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
-            let c_t = infer_expr_collation(&args[0], scope, aliases, ctx)?;
-            let c_p = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let c_t = call.collation(0)?;
+            let c_p = call.collation(1)?;
             let coll = resolve_binary_collation(c_t, c_p, Some(span))?.collation;
             let default_ci = coll.is_ci() && !is_binary_operand;
             let flags = RegexFlags::from_collation_and_match_type(
@@ -16017,9 +15576,7 @@ fn eval_scalar_func<'a>(
         }
         ScalarFunc::Version => Ok(EvalValue::Text(Cow::Borrowed(SERVER_VERSION))),
         ScalarFunc::Hex => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Text(Cow::Owned(format!("{:X}", n as u64)))),
@@ -16061,9 +15618,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::Unhex => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -16082,9 +15637,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::JsonValid => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Json(_) => Ok(EvalValue::Int(1)),
@@ -16097,9 +15650,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::JsonType => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -16107,34 +15658,14 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Borrowed(doc.type_name())))
         }
         ScalarFunc::JsonExtract => {
-            let doc_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let doc_val = call.value(0)?;
             if matches!(doc_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
             let doc = eval_to_json_doc(&doc_val, "json_extract", 1, args[0].span)?;
             let mut paths = Vec::with_capacity(args.len() - 1);
-            for path_expr in &args[1..] {
-                let pv = eval_expr_with_upsert(
-                    path_expr,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (i, path_expr) in args.iter().enumerate().skip(1) {
+                let pv = call.value(i)?;
                 if matches!(pv, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16148,9 +15679,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::JsonUnquote => {
-            let v = eval_expr_with_upsert(
-                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
+            let v = call.value(0)?;
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Json(s) => match parse_json(&s, Some(args[0].span)) {
@@ -16175,25 +15704,13 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::JsonLength => {
-            let doc_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let doc_val = call.value(0)?;
             if matches!(doc_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
             let doc = eval_to_json_doc(&doc_val, "json_length", 1, args[0].span)?;
             if let Some(path_expr) = args.get(1) {
-                let pv = eval_expr_with_upsert(
-                    path_expr, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
+                let pv = call.value(1)?;
                 if matches!(pv, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16209,25 +15726,13 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::JsonKeys => {
-            let doc_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let doc_val = call.value(0)?;
             if matches!(doc_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
             let doc = eval_to_json_doc(&doc_val, "json_keys", 1, args[0].span)?;
             let target = if let Some(path_expr) = args.get(1) {
-                let pv = eval_expr_with_upsert(
-                    path_expr, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
+                let pv = call.value(1)?;
                 if matches!(pv, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16248,18 +15753,8 @@ fn eval_scalar_func<'a>(
         }
         ScalarFunc::JsonObject => {
             let mut map = BTreeMap::new();
-            for pair in args.as_chunks::<2>().0 {
-                let kv = eval_expr_with_upsert(
-                    &pair[0],
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (n, pair) in args.as_chunks::<2>().0.iter().enumerate() {
+                let kv = call.value(2 * n)?;
                 if matches!(kv, EvalValue::Null) {
                     return Err(SqlError::new(
                         ErrorCategory::TypeError,
@@ -16270,17 +15765,7 @@ fn eval_scalar_func<'a>(
                     ));
                 }
                 let key_str = eval_value_to_string(&kv);
-                let vv = eval_expr_with_upsert(
-                    &pair[1],
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+                let vv = call.value(2 * n + 1)?;
                 let jval = eval_to_json_value(&vv, pair[1].span)?;
                 map.insert(JsonKey(key_str), jval);
             }
@@ -16289,18 +15774,8 @@ fn eval_scalar_func<'a>(
         }
         ScalarFunc::JsonArray => {
             let mut items = Vec::with_capacity(args.len());
-            for a in args {
-                let vv = eval_expr_with_upsert(
-                    a,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (i, a) in args.iter().enumerate() {
+                let vv = call.value(i)?;
                 items.push(eval_to_json_value(&vv, a.span)?);
             }
             let arr = JsonValue::Array(items);
@@ -16313,44 +15788,14 @@ fn eval_scalar_func<'a>(
                 ScalarFunc::JsonReplace => ("json_replace", JsonModifyMode::Replace),
                 _ => unreachable!(),
             };
-            let doc_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let doc_val = call.value(0)?;
             if matches!(doc_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
             let mut doc = eval_to_json_doc(&doc_val, func_name, 1, args[0].span)?;
-            for pair in args[1..].as_chunks::<2>().0 {
-                let pv = eval_expr_with_upsert(
-                    &pair[0],
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let vv = eval_expr_with_upsert(
-                    &pair[1],
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (n, pair) in args[1..].as_chunks::<2>().0.iter().enumerate() {
+                let pv = call.value(2 * n + 1)?;
+                let vv = call.value(2 * n + 2)?;
                 if matches!(pv, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16363,33 +15808,13 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Json(Cow::Owned(doc.to_canonical_string())))
         }
         ScalarFunc::JsonRemove => {
-            let doc_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let doc_val = call.value(0)?;
             if matches!(doc_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
             let mut doc = eval_to_json_doc(&doc_val, "json_remove", 1, args[0].span)?;
-            for path_expr in &args[1..] {
-                let pv = eval_expr_with_upsert(
-                    path_expr,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (i, path_expr) in args.iter().enumerate().skip(1) {
+                let pv = call.value(i)?;
                 if matches!(pv, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16401,32 +15826,10 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Json(Cow::Owned(doc.to_canonical_string())))
         }
         ScalarFunc::JsonContains => {
-            let target_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let cand_val = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let target_val = call.value(0)?;
+            let cand_val = call.value(1)?;
             let path_val = match args.get(2) {
-                Some(pe) => Some(eval_expr_with_upsert(
-                    pe, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?),
+                Some(_) => Some(call.value(2)?),
                 None => None,
             };
             if matches!(target_val, EvalValue::Null)
@@ -16451,28 +15854,8 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(i128::from(json_contains(&node, &cand_doc))))
         }
         ScalarFunc::JsonContainsPath => {
-            let doc_val = eval_expr_with_upsert(
-                &args[0],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let mode_val = eval_expr_with_upsert(
-                &args[1],
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let doc_val = call.value(0)?;
+            let mode_val = call.value(1)?;
             if matches!(doc_val, EvalValue::Null) || matches!(mode_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
@@ -16493,18 +15876,8 @@ fn eval_scalar_func<'a>(
             };
             let mut any_match = false;
             let mut all_match = true;
-            for path_expr in &args[2..] {
-                let pv = eval_expr_with_upsert(
-                    path_expr,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
+            for (i, path_expr) in args.iter().enumerate().skip(2) {
+                let pv = call.value(i)?;
                 if matches!(pv, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
@@ -16859,7 +16232,7 @@ fn eval_expr_with_upsert<'a>(
                 inner, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
             if matches!(target, CastType::Char(_)) && matches!(val, EvalValue::Float(_)) {
-                val = EvalValue::Text(Cow::Owned(argument_text(inner, &val)));
+                val = EvalValue::Text(Cow::Owned(argument_text(inner, &val).into_owned()));
             }
             eval_cast_value(val, *target, ctx.config.strict_mode, expr.span)
         }
@@ -17019,8 +16392,21 @@ fn eval_expr_with_upsert<'a>(
                 resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
             func.validate_arity(name, args.len(), expr.span)?;
             eval_scalar_func(
-                func, name, args, scope, src, aliases, ctx, params, context, upsert, subq,
-                expr.span,
+                func,
+                &mut functions::Call {
+                    name,
+                    args,
+                    span: expr.span,
+                    scope,
+                    src,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    upsert,
+                    subq,
+                    compiled: None,
+                },
             )
         }
         ExprKind::Binary { op, left, right } => match op {
