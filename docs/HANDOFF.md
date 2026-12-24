@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 944 tests in 63 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 959 tests in 64 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
