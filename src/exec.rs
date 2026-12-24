@@ -19946,6 +19946,13 @@ fn extract_table_predicates_with_exprs(
     let mut like_prefixes: BTreeMap<usize, String> = BTreeMap::new();
     let schema = &scope.tables[target_table_idx].schema;
     let has_expr_index = schema.indexes.iter().any(IndexDef::has_expr_part);
+    // Inside a trigger, `NEW.x` and `OLD.x` are constants of the statement.
+    let varies = |e: &Expr<'_>| {
+        expr_has_any_column(e)
+            && !(ctx.trigger_rows.is_some()
+                && matches!(&e.kind, ExprKind::Column { schema: None, table: Some(t), .. }
+                    if TriggerRowCtx::classify_pseudo_row(t).is_some()))
+    };
 
     for term in &terms {
         match &term.kind {
@@ -19981,8 +19988,8 @@ fn extract_table_predicates_with_exprs(
                     table,
                     column,
                 } = &expr.kind
-                    && !expr_has_any_column(low)
-                    && !expr_has_any_column(high)
+                    && !varies(low)
+                    && !varies(high)
                     && let Ok((t_idx, local_idx, _)) = scope.resolve_column(
                         col_schema.as_deref(),
                         table.as_ref(),
@@ -20051,7 +20058,7 @@ fn extract_table_predicates_with_exprs(
                     table,
                     column,
                 } = &expr.kind
-                    && list.iter().all(|e| !expr_has_any_column(e))
+                    && list.iter().all(|e| !varies(e))
                     && let Ok((t_idx, local_idx, _)) = scope.resolve_column(
                         col_schema.as_deref(),
                         table.as_ref(),
@@ -20131,7 +20138,7 @@ fn extract_table_predicates_with_exprs(
                     table,
                     column,
                 } = &left.kind
-                    && !expr_has_any_column(right)
+                    && !varies(right)
                 {
                     scope
                         .resolve_column(
@@ -20148,7 +20155,7 @@ fn extract_table_predicates_with_exprs(
                     table,
                     column,
                 } = &right.kind
-                    && !expr_has_any_column(left)
+                    && !varies(left)
                 {
                     scope
                         .resolve_column(
@@ -20194,12 +20201,12 @@ fn extract_table_predicates_with_exprs(
                 } else if has_expr_index {
                     let expr_match = if !matches!(&left.kind, ExprKind::Column { .. })
                         && expr_references_only_table(left, scope, target_table_idx)
-                        && !expr_has_any_column(right)
+                        && !varies(right)
                     {
                         Some((left.as_ref(), *op, right.as_ref()))
                     } else if !matches!(&right.kind, ExprKind::Column { .. })
                         && expr_references_only_table(right, scope, target_table_idx)
-                        && !expr_has_any_column(left)
+                        && !varies(left)
                     {
                         Some((right.as_ref(), flip_cmp(*op), left.as_ref()))
                     } else {
@@ -20295,8 +20302,8 @@ fn extract_table_predicates_with_exprs(
                     negated: false,
                 } if !matches!(&expr.kind, ExprKind::Column { .. })
                     && expr_references_only_table(expr, scope, target_table_idx)
-                    && !expr_has_any_column(low)
-                    && !expr_has_any_column(high) =>
+                    && !varies(low)
+                    && !varies(high) =>
                 {
                     if let Some(key) = canonical_expr_key(expr, &schema.name)
                         && let Some((idx_type, idx_coll)) =
@@ -20342,7 +20349,7 @@ fn extract_table_predicates_with_exprs(
                     negated: false,
                 } if !matches!(&expr.kind, ExprKind::Column { .. })
                     && expr_references_only_table(expr, scope, target_table_idx)
-                    && list.iter().all(|e| !expr_has_any_column(e)) =>
+                    && list.iter().all(|e| !varies(e)) =>
                 {
                     if let Some(key) = canonical_expr_key(expr, &schema.name)
                         && let Some((idx_type, idx_coll)) =
