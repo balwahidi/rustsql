@@ -3384,7 +3384,10 @@ impl Session {
                 ));
             }
             self.check_stmt_privileges(&stmt)?;
-            self.validate_prepared_stmt(&stmt, num_params)
+            let functions = self.config.functions.clone();
+            functions.collect_param_types(num_params, || {
+                self.validate_prepared_stmt(&stmt, num_params)
+            })
         })();
 
         match res {

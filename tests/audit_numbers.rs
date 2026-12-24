@@ -423,3 +423,158 @@ fn integers_above_i64_are_unsigned() {
         assert_eq!(errno(&mut s, sql), 1690, "{sql}");
     }
 }
+
+/// Prepares `sql` and executes it with `values`, which are SQL literals.
+fn execute(session: &mut Session, sql: &str, values: &[&str]) -> Vec<String> {
+    exec_ok(
+        session,
+        &format!("PREPARE p FROM '{}'", sql.replace('\'', "''")),
+    );
+    execute_again(session, values)
+}
+
+fn execute_again(session: &mut Session, values: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    for (i, value) in values.iter().enumerate() {
+        exec_ok(session, &format!("SET @p{i} = {value}"));
+        names.push(format!("@p{i}"));
+    }
+    let sql = format!("EXECUTE p USING {}", names.join(", "));
+    match session.execute_one(&sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect(),
+        Ok(QueryOutput::Exec { .. }) => Vec::new(),
+        Err(err) => panic!("{sql}: {err}"),
+    }
+}
+
+/// MySQL gives a parameter a type when it prepares the statement and reads a bound string as
+/// that type, so the arithmetic is exact. It prints such results with 30 fraction digits; here
+/// they keep the digits of the operands, and the values are the same.
+#[test]
+fn a_string_bound_to_a_parameter_is_read_as_the_type_of_its_place() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, d DECIMAL(10,2), \
+         big DECIMAL(30,2), f DOUBLE, s VARCHAR(20))",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO t VALUES (1, 5, 7, 2.50, 12345678901234567890.12, 1.5, '3.5')",
+    );
+    for (sql, values, expected) in [
+        // Half-way cases are rounded as decimals, not as doubles.
+        (
+            "SELECT (? + ?) - ROUND(?, ?)",
+            &["'1.00'", "10", "'5.25'", "1"][..],
+            "5.70",
+        ),
+        (
+            "SELECT COALESCE(ROUND(?, ?), d) FROM t",
+            &["'2.50'", "0"],
+            "3.00",
+        ),
+        (
+            "SELECT TRUNCATE(?, ?), ROUND(?)",
+            &["'1.29'", "1", "'2.5'"],
+            "1.2|3",
+        ),
+        // More digits than a double has.
+        (
+            "SELECT big + ?, ? + big FROM t",
+            &["'0.01'", "'1'"],
+            "12345678901234567890.13|12345678901234567891.12",
+        ),
+        (
+            "SELECT b + ?, u + ? FROM t",
+            &["'9007199254740993'", "'18446744073709551600'"],
+            "9007199254740998|18446744073709551607",
+        ),
+        (
+            "SELECT b * ?, b - ? FROM t",
+            &["'1.5'", "'0.25'"],
+            "7.5|4.75",
+        ),
+        (
+            "SELECT ? / 3, ? / id FROM t",
+            &["'1.10'", "'1.10'"],
+            "0.366666666|1.100000000",
+        ),
+        (
+            "SELECT ? MOD 3, MOD(?, 2), ? DIV 2 FROM t",
+            &["'2.50'", "'2.50'", "'5'"],
+            "2.50|0.50|2",
+        ),
+        (
+            "SELECT SUM(d) + COUNT(*) * ?, SUM(d * ?) FROM t",
+            &["'1.10'", "'1.10'"],
+            "3.60|2.7500",
+        ),
+        (
+            "SELECT GREATEST(d, ?), CASE WHEN id THEN ? ELSE d END FROM t",
+            &["'2.75'", "'1.5'"],
+            "2.75|1.5",
+        ),
+        (
+            "SELECT id FROM t WHERE d = ? + 0 AND ? + 0 < big",
+            &["'2.5'", "'0.01'"],
+            "1",
+        ),
+        // A number that is bound keeps its own type.
+        ("SELECT b + ?, d + ? FROM t", &["1.5e0", "1.5e0"], "6.5|4"),
+        ("SELECT b + ?, d + ? FROM t", &["2", "2"], "7|4.50"),
+        // These places give no exact type: MySQL computes with doubles or takes the text.
+        (
+            "SELECT ? + ?, ABS(?), ? + s, ? + f FROM t",
+            &["'1.10'", "'1.10'", "'1.10'", "'1.10'", "'1.10'"],
+            "2.2|1.1|4.6|2.6",
+        ),
+        (
+            "SELECT CONCAT(?), ?, IFNULL(s, ?) FROM t",
+            &["'1.10'", "'1.10'", "'1.10'"],
+            "1.10|1.10|3.5",
+        ),
+    ] {
+        assert_eq!(execute(&mut s, sql, values), [expected], "{sql} {values:?}");
+    }
+    // The type belongs to the statement: every execution uses it.
+    execute(
+        &mut s,
+        "SELECT COALESCE(ROUND(?, ?), d) FROM t",
+        &["1.50", "0"],
+    );
+    assert_eq!(execute_again(&mut s, &["'2.50'", "0"]), ["3.00"]);
+    assert_eq!(execute_again(&mut s, &["'5.25'", "1"]), ["5.30"]);
+    // Statements that write.
+    execute(
+        &mut s,
+        "UPDATE t SET big = big - ?, d = d + ?, s = CONCAT(s, ?) WHERE id = ?",
+        &["'0.01'", "'0.01'", "'1.00'", "'1'"],
+    );
+    execute(
+        &mut s,
+        "INSERT INTO t (id, b, d) VALUES (? + 1, ? * 2, ? - 1)",
+        &["1", "'9007199254740993'", "'1.10'"],
+    );
+    execute(
+        &mut s,
+        "INSERT INTO t (id, big) VALUES (?, 1) ON DUPLICATE KEY UPDATE big = big + ?",
+        &["1", "'0.02'"],
+    );
+    execute(&mut s, "DELETE FROM t WHERE big = ? + 1", &["'1'"]);
+    assert_eq!(
+        rows(&mut s, "SELECT id, b, d, big, s FROM t"),
+        [
+            "1|5|2.51|12345678901234567890.13|3.51.00",
+            "2|18014398509481986|0.10|NULL|NULL"
+        ]
+    );
+}

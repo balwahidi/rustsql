@@ -3,11 +3,12 @@
 
 use crate::types::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::locks::{Owner, UserLocks};
 use crate::auth::CancelRegistry;
+use crate::exec::ParamType;
 
 /// Most warnings kept for one statement.
 const MAX_WARNINGS: usize = 1024;
@@ -73,6 +74,8 @@ struct Data {
     /// The statement writes rows in strict mode: a value read only in part is an error.
     strict_writes: bool,
     null_rule: NullRule,
+    /// The types of the parameters of the statement that was prepared last.
+    param_types: Vec<Option<ParamType>>,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
     /// The host the client connected from, for `USER()`.
@@ -86,6 +89,8 @@ struct Inner {
     data: Mutex<Data>,
     /// Counts evaluations of volatile functions, so that a result that used one is not cached.
     volatile_calls: AtomicU64,
+    /// Whether a statement is being prepared, so that its parameters get types.
+    preparing: AtomicBool,
     links: Mutex<Links>,
 }
 
@@ -313,6 +318,29 @@ impl SessionFunctions {
     /// Returns the rule of the statement around this one.
     pub(crate) fn set_null_rule(&self, rule: NullRule) -> NullRule {
         std::mem::replace(&mut self.data().null_rule, rule)
+    }
+
+    /// Gives types to the parameters that `validate` comes across.
+    pub(crate) fn collect_param_types<R>(&self, count: usize, validate: impl FnOnce() -> R) -> R {
+        self.data().param_types = vec![None; count];
+        self.0.preparing.store(true, Ordering::Relaxed);
+        let result = validate();
+        self.0.preparing.store(false, Ordering::Relaxed);
+        result
+    }
+
+    pub(in crate::exec) fn collects_param_types(&self) -> bool {
+        self.0.preparing.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::exec) fn set_param_type(&self, index: usize, param_type: ParamType) {
+        if let Some(slot) = self.data().param_types.get_mut(index) {
+            slot.get_or_insert(param_type);
+        }
+    }
+
+    pub(crate) fn take_param_types(&self) -> Vec<Option<ParamType>> {
+        std::mem::take(&mut self.data().param_types)
     }
 
     pub(crate) fn null_rule(&self) -> NullRule {

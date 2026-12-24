@@ -10,6 +10,7 @@ mod json_table;
 mod non_strict;
 mod operators;
 mod ordered;
+mod param_types;
 mod result_type;
 mod rollup;
 mod row_subquery;
@@ -20,6 +21,8 @@ mod text_rows;
 mod unique_rows;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
+pub use self::param_types::ParamType;
+pub(crate) use self::param_types::bind_param_types;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
@@ -8985,6 +8988,18 @@ fn validate_expr_full(
     upsert_ctx: Option<(&TableSchema, Option<&str>)>,
     depth: usize,
 ) -> Result<(), SqlError> {
+    if ctx.config.functions.collects_param_types() {
+        param_types::Context {
+            scope,
+            store,
+            outer,
+            ctes,
+            ctx,
+            params,
+            depth,
+        }
+        .note(expr);
+    }
     match &expr.kind {
         ExprKind::SelectRef(idx) => match aliases.map(|am| &am.items[*idx].kind) {
             Some(&ExpandedSelectKind::Expr(e)) if !allow_windows && expr_has_window(e) => {
