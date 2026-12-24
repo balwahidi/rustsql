@@ -247,6 +247,12 @@ fn limit_memory(s: &mut Session) {
     exec(s, "SET tmp_table_size = 1024, max_heap_table_size = 16384");
 }
 
+/// How often sorted rows on disk have been merged.
+fn spilled(s: &mut Session) -> u64 {
+    let rows = texts(s, "SHOW SESSION STATUS LIKE 'Sort_merge_passes'");
+    rows[0].rsplit('|').next().unwrap().parse().unwrap()
+}
+
 /// Changes that only some transactions see.
 fn change(s: &mut Session, r: &mut Random, first: u64) {
     exec(s, "DELETE FROM t WHERE id % 7 = 1");
@@ -793,10 +799,6 @@ fn windows_and_sorts_go_to_disk() {
     let mut s = session(&sc);
     load(&mut s, 3000);
     limit_memory(&mut s);
-    let spilled = |s: &mut Session| -> u64 {
-        let rows = texts(s, "SHOW SESSION STATUS LIKE 'Sort_merge_passes'");
-        rows[0].rsplit('|').next().unwrap().parse().unwrap()
-    };
     for (items, rest) in [
         (
             "id, vb, ROW_NUMBER() OVER (PARTITION BY g ORDER BY vb, id) AS n",
@@ -982,4 +984,97 @@ fn having_keeps_the_same_groups_in_the_same_order() {
         }
         assert_eq!(found[0], found[1], "{sql}");
     }
+}
+
+/// Conditions of the outer query are checked while the rows of a derived table are computed.
+#[test]
+fn conditions_on_a_derived_table_find_the_same_rows() {
+    let mut s = session(&SharedCatalog::new());
+    load(&mut s, 200);
+    check_derived(&mut s);
+
+    let dir = TempDir::new();
+    let mut s = session(&SharedCatalog::open(&dir.0).unwrap());
+    load(&mut s, 1000);
+    limit_memory(&mut s);
+    let before = spilled(&mut s);
+    check_derived(&mut s);
+    assert!(spilled(&mut s) > before, "nothing went to disk");
+}
+
+fn check_derived(s: &mut Session) {
+    let mut tables = Vec::new();
+    for (n, column) in EACH.iter().enumerate() {
+        let other = EACH[(n + 5) % EACH.len()];
+        tables.push(format!(
+            "{column} AS a, {other} AS b, \
+             ROW_NUMBER() OVER (PARTITION BY {column} ORDER BY id) AS r FROM t"
+        ));
+        tables.push(format!("{column} AS a, {other} AS b, id % 5 AS r FROM t"));
+    }
+    for table in [
+        "CONCAT(vc, 'x') AS a, de / 3 AS b, RANK() OVER (ORDER BY g) AS r FROM t",
+        "1 / i AS a, vc + 0 AS b, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS r FROM t",
+        "1 / i AS a, vc + 0 AS b, id AS r FROM t WHERE i % 2 = 0",
+        "IF(i % 2, i, de) AS a, vc AS b, SUM(i) OVER (PARTITION BY g ORDER BY id) AS r FROM t",
+        "x.g AS a, y.vc AS b, DENSE_RANK() OVER (PARTITION BY x.g ORDER BY y.i) AS r \
+         FROM t AS x JOIN u AS y ON y.k = x.k",
+        "g AS a, MAX(vc) AS b, COUNT(*) AS r FROM t GROUP BY g, k",
+        "DISTINCT g AS a, vc AS b, i % 4 AS r FROM t",
+        "g AS a, vc AS b, i AS r FROM t ORDER BY id LIMIT 50",
+        "g AS a, vc AS b, i AS r FROM t HAVING i > 3",
+        "g AS a, vc AS b, i AS r FROM t UNION ALL SELECT g, vb, k FROM t",
+    ] {
+        tables.push(table.to_owned());
+    }
+    let conditions = [
+        "r <= 1",
+        "r > 2 AND a IS NOT NULL",
+        "NOT (r = 1) AND r IN (1, 2, 3, NULL)",
+        "r BETWEEN 2 AND 4 OR a IS NULL",
+        "a = b OR r = 1",
+        "a = 'abc'",
+        "a LIKE 'a%' AND r <= 5",
+        "b > a",
+        // A condition that gives warnings or fails sees the same rows as before.
+        "r <= 3 AND 1 / (r - 2) IS NULL",
+        "1 / (r - 2) IS NULL AND r <= 3",
+        "r = 1 AND CONCAT(r, 'x') + 0 = 1",
+        "a = 'x' AND r <= 2",
+        "r <= 2 AND EXISTS (SELECT 1 FROM u WHERE u.k = d.r)",
+        "r < 3 AND no_such_column = 1",
+        "d.r < 3 AND 18446744073709551615 + r > 0",
+    ];
+    let mut with_rows = 0;
+    let mut with_warnings = 0;
+    for table in &tables {
+        for condition in conditions {
+            let mut found = Vec::new();
+            // An assignment in the derived table makes the server compute all of its rows first.
+            for first in ["", "@groups_test := 1 AS z, "] {
+                let sql = match table.strip_prefix("DISTINCT ") {
+                    Some(items) => format!("DISTINCT {first}{items}"),
+                    None if table.contains("UNION") => table.clone(),
+                    None => format!("{first}{table}"),
+                };
+                let sql = format!("SELECT a, b, r FROM (SELECT {sql}) AS d WHERE {condition}");
+                let result = outcome(s, &sql, false).map(|mut rows| {
+                    rows.sort();
+                    rows
+                });
+                let mut warnings = texts(s, "SHOW WARNINGS");
+                warnings.sort();
+                found.push((sql, result, warnings));
+            }
+            let (sql, result, warnings) = &found[0];
+            assert_eq!((result, warnings), (&found[1].1, &found[1].2), "{sql}");
+            with_rows += usize::from(result.as_ref().is_ok_and(|rows| !rows.is_empty()));
+            with_warnings += usize::from(!warnings.is_empty());
+        }
+    }
+    assert!(
+        with_rows * 2 > tables.len() * conditions.len(),
+        "{with_rows}"
+    );
+    assert!(with_warnings > 20, "{with_warnings}");
 }

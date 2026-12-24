@@ -27,6 +27,81 @@ pub(in crate::exec) struct Output<'e> {
     pub(in crate::exec) max_distinct_bytes: Option<usize>,
     /// Where to leave the rows as text.
     pub(in crate::exec) text: Option<&'e TextRows>,
+    /// Conditions on the finished rows, in the scope of a table of them. A row for which one is
+    /// not true may be left out.
+    pub(in crate::exec) wanted: Option<(&'e QueryScope, &'e [&'e Expr<'e>])>,
+}
+
+/// The compiled conditions of [`Output::wanted`].
+struct Wanted<'e> {
+    env: Env<'e>,
+    filter: RowFilter<'e>,
+    /// Those that need nothing but results of window functions, if the other items can be left out.
+    early: Option<EarlyFilter<'e>>,
+}
+
+struct EarlyFilter<'e> {
+    filter: RowFilter<'e>,
+    /// Positions in the select list and in the row with the results.
+    columns: Vec<(usize, usize)>,
+}
+
+impl<'e> Wanted<'e> {
+    /// `first_result` is where a row begins to have results of window functions.
+    fn new(
+        compiler: &Compiler<'e>,
+        output: &Output<'e>,
+        items: &[Item<'e>],
+        first_result: Option<usize>,
+    ) -> Option<Self> {
+        let (scope, terms) = output.wanted?;
+        let env = Env {
+            scope,
+            outer: None,
+            ..compiler.env
+        };
+        let early = first_result.and_then(|first| {
+            // Computing any other item could fail or give a warning.
+            let columns: Vec<usize> = items
+                .iter()
+                .map(|item| match item {
+                    Item::Column(column) => Some(*column),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            let mut used = BTreeSet::new();
+            let terms: Vec<&Expr<'_>> = terms
+                .iter()
+                .copied()
+                .filter(|&term| {
+                    let compiler = Compiler::new(env);
+                    let is_early = compiler.pred(term).is_some()
+                        && !compiler.interprets.get()
+                        && compiler
+                            .columns
+                            .borrow()
+                            .iter()
+                            .all(|&c| columns[c] >= first);
+                    if is_early {
+                        used.append(&mut compiler.columns.borrow_mut());
+                    }
+                    is_early
+                })
+                .collect();
+            if terms.is_empty() {
+                return None;
+            }
+            Some(EarlyFilter {
+                filter: Compiler::new(env).filter(None, &terms)?,
+                columns: used.into_iter().map(|item| (item, columns[item])).collect(),
+            })
+        });
+        Some(Self {
+            env,
+            filter: Compiler::new(env).filter(None, terms)?,
+            early,
+        })
+    }
 }
 
 /// An item of the select list.
@@ -52,6 +127,7 @@ pub(in crate::exec) struct Projection<'e> {
     /// The keys do not need the items of the select list that have to be calculated.
     keys_first: bool,
     windows: Option<WindowPlan<'e>>,
+    wanted: Option<Wanted<'e>>,
 }
 
 impl Item<'_> {
@@ -91,7 +167,11 @@ impl<'e> Projection<'e> {
     /// window functions that can be computed here.
     pub(in crate::exec) fn new(compiler: &Compiler<'e>, output: Output<'e>) -> Option<Self> {
         if !output.has_window {
-            return Self::of_rows(compiler, output);
+            let plan = Self::of_rows(compiler, output)?;
+            return Some(Self {
+                wanted: Wanted::new(compiler, &output, &plan.items, None),
+                ..plan
+            });
         }
         if output.stmt.having.is_some() {
             return None;
@@ -106,7 +186,9 @@ impl<'e> Projection<'e> {
         };
         columns.iter().for_each(|&c| drop(compiler.column(c)));
         windows.keep_columns(columns);
+        let first_result = Some(windows.first_result());
         Some(Self {
+            wanted: Wanted::new(compiler, &output, &plan.items, first_result),
             windows: Some(windows),
             ..plan
         })
@@ -164,6 +246,7 @@ impl<'e> Projection<'e> {
             keys,
             keys_first,
             windows: None,
+            wanted: None,
         })
     }
 
@@ -406,6 +489,11 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
                         column => column.store(&EvalValue::Null, row)?,
                     });
                 }
+                if let Some(wanted) = &self.plan.wanted
+                    && !wanted.filter.matches(&RowRef::values(&out), &wanted.env)?
+                {
+                    return Ok(());
+                }
                 rows.push(out);
             }
             Rows::Text(batch) => {
@@ -627,7 +715,19 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
     pub(in crate::exec) fn finish(mut self, env: &Env<'_>) -> Result<Option<Projected>, SqlError> {
         if let Some(windows) = self.windows.take() {
             let mut added = Added::More;
-            windows.finish(|row| {
+            let wanted = self.plan.wanted.as_ref();
+            let early = wanted.and_then(|wanted| Some((wanted.early.as_ref()?, &wanted.env)));
+            let mut out = vec![Value::Null; self.plan.items.len()];
+            let is_wanted = |row: &[Value]| {
+                let Some((early, env)) = early else {
+                    return Ok(true);
+                };
+                for &(item, column) in &early.columns {
+                    out[item] = row[column].clone();
+                }
+                early.filter.matches(&RowRef::values(&out), env)
+            };
+            windows.finish(is_wanted, |row| {
                 added = self.add(row, env)?;
                 Ok(added == Added::More)
             })?;

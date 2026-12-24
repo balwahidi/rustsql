@@ -241,11 +241,15 @@ impl<'e> WindowPlan<'e> {
 
     /// Where a row has the result of each function, by the address of its expression.
     pub(super) fn results(&self) -> HashMap<usize, usize> {
-        let first = self.width + self.args.len();
-        let windows = self.windows.iter().zip(first..);
+        let windows = self.windows.iter().zip(self.first_result()..);
         windows
             .map(|(window, column)| (expr_ptr_key(window.expr), column))
             .collect()
+    }
+
+    /// Where a row begins to have results.
+    pub(super) fn first_result(&self) -> usize {
+        self.width + self.args.len()
     }
 
     /// Sets what is to be kept of a row.
@@ -325,9 +329,11 @@ impl<'p, 'e> WindowRows<'p, 'e> {
     }
 
     /// Computes the functions and passes every row to `emit` with their results, until that
-    /// returns `false`.
+    /// returns `false`. Rows are left out if `is_wanted` returns `false`; it is given a row that
+    /// has nothing but the results.
     pub(super) fn finish(
         self,
+        mut is_wanted: impl FnMut(&[Value]) -> Result<bool, SqlError>,
         mut emit: impl FnMut(&RowRef<'_>) -> Result<bool, SqlError>,
     ) -> Result<(), SqlError> {
         let Self {
@@ -361,17 +367,20 @@ impl<'p, 'e> WindowRows<'p, 'e> {
                 final_order = Some(sorted.order);
             }
         }
-        let first_result = plan.width + plan.args.len();
+        let first_result = plan.first_result();
         let mut row = vec![Value::Null; first_result + plan.windows.len()];
         for i in 0..rows.len() {
             if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
                 ctx.check_cancelled()?;
             }
             let number = final_order.as_ref().map_or(i, |order| order[i] as usize);
-            rows.take(number, &mut row);
             for (value, result) in row[first_result..].iter_mut().zip(&mut results) {
                 *value = result.take(number);
             }
+            if !is_wanted(&row)? {
+                continue;
+            }
+            rows.take(number, &mut row);
             if !emit(&RowRef::values(&row))? {
                 break;
             }
