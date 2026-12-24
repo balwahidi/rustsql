@@ -26,6 +26,7 @@ pub mod perf_schema;
 pub mod protocol;
 pub mod regex;
 pub mod replication;
+mod row_stream;
 pub mod runtime_config;
 pub mod server;
 pub mod session;

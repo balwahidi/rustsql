@@ -126,11 +126,7 @@ impl Compiler<'_> {
                 };
                 match position {
                     Some(position) => Native::Substring {
-                        value: self.string_operand(
-                            &call.exprs[0],
-                            call.args.swap_remove(0),
-                            false,
-                        ),
+                        value: self.string_operand(&call.exprs[0], call.args.swap_remove(0), false),
                         position,
                         length,
                     },

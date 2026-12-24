@@ -17719,7 +17719,8 @@ struct QueryPlan<'a> {
 
 const CBO_MIN_TABLE_ROWS: u64 = 64;
 const SEQ_ROW_COST: f64 = 1.0;
-const RANDOM_LOOKUP_COST: f64 = 3.0;
+/// Measured: reading a row through an index costs about as much as scanning nine rows.
+const RANDOM_LOOKUP_COST: f64 = 9.0;
 const INDEX_SCAN_OVERHEAD: f64 = 2.0;
 const COVERING_SCAN_ROW_COST: f64 = 0.7;
 

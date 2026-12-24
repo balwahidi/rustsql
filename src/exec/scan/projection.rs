@@ -9,6 +9,8 @@ use crate::ast::ResolvedLimit;
 use crate::exec::sort::{KeySorter, SortTerm, sort_rows, take_rows};
 use crate::exec::text_rows::{append_row, append_value};
 use crate::exec::unique_rows::{UniqueRows, column_collations};
+use crate::row_stream::RowStream;
+use std::cell::RefMut;
 
 /// What a query makes of its rows.
 #[derive(Clone, Copy)]
@@ -382,6 +384,8 @@ pub(in crate::exec) struct ProjectedRows<'p, 'e> {
     unique: Option<UniqueRows>,
     /// `ORDER BY`, unless `unique` is in use.
     sorter: Option<KeySorter<'p>>,
+    /// Where rows go at once instead of to `rows`.
+    client: Option<RefMut<'e, RowStream>>,
     /// Rows that passed `HAVING`.
     arrived: usize,
     /// Bytes that the values take.
@@ -418,10 +422,41 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
                 .then(|| KeySorter::new(plan.output.order, plan.keep(), ctx)),
             seen,
             unique,
+            client: None,
             arrived: 0,
             bytes: 0,
             charge: memory_charge(ctx),
         }
+    }
+
+    /// Sends rows to the client as they come, if that is possible. Only for a caller that will not
+    /// give up once it has added a row.
+    pub(super) fn send_at_once(&mut self) {
+        let is_final = self.windows.is_none()
+            && self.seen.is_none()
+            && self.unique.is_none()
+            && self.sorter.is_none();
+        if is_final {
+            self.client = self.plan.output.text.and_then(TextRows::stream);
+        }
+    }
+
+    /// Writes the select list of `row` to the client.
+    fn send(&mut self, row: &RowRef<'_>, env: &Env<'_>) -> Result<(), SqlError> {
+        let Some(client) = &mut self.client else {
+            return Ok(());
+        };
+        let columns = self.plan.output.columns;
+        client.row(columns, |out| {
+            for (item, meta) in self.plan.items.iter().zip(columns) {
+                append_value(out, Some(meta), &item.eval(row, env)?);
+            }
+            Ok::<(), SqlError>(())
+        })?;
+        if client.is_broken() {
+            return Err(SqlError::query_interrupted());
+        }
+        self.charge.grow_to(client.pending())
     }
 
     pub(in crate::exec) fn add(
@@ -469,7 +504,11 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         }
         let offset = plan.output.limit.map_or(0, |limit| limit.offset);
         if self.arrived > offset {
-            self.compute(row, env)?;
+            if self.client.is_some() {
+                self.send(row, env)?;
+            } else {
+                self.compute(row, env)?;
+            }
         }
         Ok(match plan.keep() {
             Some(keep) if self.arrived >= keep => Added::Enough,

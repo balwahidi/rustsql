@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 959 tests in 64 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 961 tests in 64 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -53,6 +53,9 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Known problems
 
+- **Security:** `CREATE SQL SECURITY INVOKER VIEW` is accepted, but the view reads its tables with the
+  rights of the administrator, as if it said `DEFINER` (`parse_create_view_body` in `src/parser.rs`).
+  Keeping the clause needs a new field in the catalog.
 - `LAG` and `LEAD` with a default print the digits of the value, not of the common type of both
   (`LAG(int_column, 1, 1.5)` gives `1`, MySQL gives `1.0`).
 - `SHOW TRIGGERS` quotes the definer and prints six fraction digits in `Created`, `SHOW CREATE VIEW`
@@ -92,6 +95,9 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Not a problem
 
+- `perf2.cjs` can print `RESULTS DIFFER` for `g by month` and `g rollup`: MySQL describes some integer
+  columns as `INT` or `BIGINT` depending on whether it uses a temporary table. The values are equal.
+  For `g group_concat` it cuts the text at 1,024 bytes, and `j limit no sort` asks for no order.
 - `SELECT id AS b ... FROM v GROUP BY b`, where the view or derived table `v` also has a column `b`:
   RustSQL groups by the column, as for a table and as MySQL documents. MySQL 8.4.10 gives the same
   warning (1052) for both but groups by the alias when `v` is a view.
@@ -112,24 +118,24 @@ Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,0
 
 | Query | Time |
 |---|---|
-| `GROUP_CONCAT` (MySQL cuts it at 1,024 bytes) | 3.0-3.5x |
-| update of 1,000 rows | 1.2-1.4x on new tables, 1.5x on larger ones |
-| top row of each group | 1.5-2.0x |
-| `ROW_NUMBER` | 1.3-1.9x |
-| `SELECT *` of all rows | 1.0-1.5x |
-| running sum | 1.2-1.3x |
-| `DISTINCT` on text | 1.1-1.4x |
-| `LEFT JOIN` + `GROUP BY` | 1.1-1.4x |
-| `STR_TO_DATE` with month names | 1.2x |
-| two-column read of all rows | 1.0-1.35x |
+| `STR_TO_DATE` with month names | 1.2-1.5x |
+| a CTE that is read once (`q cte`) | 1.2-1.3x |
+| `UNION` that removes duplicates | 1.1-1.3x |
+| update of 1,000 rows | 1.0-1.4x on new tables, 1.5x on larger ones |
+| range of an index with another filter | 1.2x |
+| join of a few rows by key (`j point`) | 1.1-1.2x |
+| last or first rows by key, `MIN`/`MAX` from an index | 1.0-1.2x |
+| comparison with an average (`q > avg`) | 1.0-1.15x |
 | `DELETE` of 100 rows, multi-row `INSERT` | 0.9-1.1x on new tables, 1.3-1.8x on larger ones |
-| `INSERT` of one row | 1.1-1.25x |
+| `INSERT` of one row | 0.75x on new tables, 1.1-1.25x on larger ones |
 
-Faster than MySQL or equal by now: date parts, `JSON_EXTRACT`, `JSON_TABLE`, other `STR_TO_DATE`,
-`COALESCE`, `ROUND`, `IF`, `LENGTH`, `UPPER` and `CONCAT`.
+All other queries of `perf2.cjs` are as fast as MySQL or faster, also those that led this table before:
+`GROUP_CONCAT` (0.6x), the top row of each group (0.8-0.9x), `ROW_NUMBER` (0.75x), running sums
+(0.7-0.9x), `SELECT *` of all rows (1.0x), `DISTINCT` on text (0.7x), `LEFT JOIN` + `GROUP BY` (0.95x).
+The rows of a simple `SELECT` now leave while the scan runs (`src/row_stream.rs`), but not over TLS and
+not for prepared statements.
 
-Ideas not tried: sending rows while they are computed (the first bytes of a `SELECT *` come after
-about 21 ms, those of MySQL after 0.6 ms; `src/session.rs`, `src/protocol.rs`), the faster hash in
+Ideas not tried: the faster hash in
 `src/hash_join.rs`, link-time optimization (about 2.5% overall, 5-15% on scans, 2.5 times the build
 time), parallel scans. For writes: one holder without a `HashMap` in `src/storage/lock_mgr.rs` (about
 5% of a large update), `encode_page_delta` in `src/storage/wal.rs` (12% of a large insert), and
