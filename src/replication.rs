@@ -28,11 +28,14 @@ use rustls::{
 use rustls_pemfile::Item;
 use rustls_pki_types::{CertificateDer, ServerName};
 
-use crate::auth::{AccountStore, ClientCertInfo, ReplicationAuthError, normalize_ip};
+use crate::auth::{
+    AccountStore, ClientCertInfo, LoginRequest, LoginStep, ReplicationAuthError, normalize_ip,
+};
 use crate::catalog::SharedCatalog;
 use crate::error::{ErrorCategory, SqlError};
 use crate::protocol::{ClientSocket, compute_caching_sha2_scramble};
 use crate::runtime_config::RuntimeConfig;
+use crate::storage::BuildFormat;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, verify_page,
 };
@@ -53,8 +56,9 @@ use crate::types::current_utc_datetime_us_precise;
 
 /// Wire magic prefix for the Block R3 binary replication protocol.
 pub const REPL_MAGIC: [u8; 8] = *b"RSQLREP1";
-/// Wire protocol version for Block R3 replication.
-pub const REPL_PROTO_VERSION: u16 = 1;
+/// Wire protocol version for Block R3 replication. Since version 2, `ServerHello` says which build
+/// the primary is, and the primary may ask for the password itself.
+pub const REPL_PROTO_VERSION: u16 = 2;
 /// Hard cap on any single replication protocol frame payload (`1 MiB`).
 pub const MAX_REPL_FRAME_BYTES: usize = 1024 * 1024;
 /// Tight cap on pre-auth `FRAME_CLIENT_AUTH` payloads (`4 KiB`).
@@ -101,6 +105,10 @@ const FRAME_ERROR: u8 = 4;
 const FRAME_WAL_CHUNK: u8 = 5;
 const FRAME_HEARTBEAT: u8 = 6;
 const FRAME_ACK: u8 = 7;
+/// The primary knows only a salted hash and asks for the password. Only over TLS.
+const FRAME_SEND_PASSWORD: u8 = 8;
+/// The password of the replica.
+const FRAME_PASSWORD: u8 = 9;
 
 /// Replication error codes carried inside `FRAME_ERROR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -971,6 +979,48 @@ impl Drop for ReplicationServer {
     }
 }
 
+/// Which build this is; see [`check_primary_build`]. Public for tests that play a primary.
+#[doc(hidden)]
+pub fn put_build(out: &mut Vec<u8>) {
+    let own = BuildFormat::OWN;
+    out.extend_from_slice(&own.catalog_version.to_le_bytes());
+    out.extend_from_slice(&own.catalog_sections.to_le_bytes());
+    out.extend_from_slice(&own.index_key_revision.to_le_bytes());
+    let _ = put_str(out, env!("CARGO_PKG_VERSION"));
+}
+
+/// Refuses a primary whose pages this build would not understand, or whose indexes it would read
+/// with other keys.
+fn check_primary_build(hello: &[u8], pos: &mut usize) -> Result<(), StandbySessionError> {
+    let mut read = || -> io::Result<(BuildFormat, String)> {
+        let format = BuildFormat {
+            catalog_version: u32::from_le_bytes(take_fixed::<4>(hello, pos)?),
+            catalog_sections: take_u16(hello, pos)?,
+            index_key_revision: u32::from_le_bytes(take_fixed::<4>(hello, pos)?),
+        };
+        Ok((format, take_str(hello, pos)?))
+    };
+    let (primary, version) = read().map_err(|e| StandbySessionError::Transient(e.to_string()))?;
+    match BuildFormat::OWN.refuses(&primary) {
+        None => Ok(()),
+        Some(why) => Err(StandbySessionError::Fatal(format!(
+            "the primary (RustSQL {version}) and this replica (RustSQL {}) are different builds: {why}",
+            env!("CARGO_PKG_VERSION")
+        ))),
+    }
+}
+
+/// Asks a replica for its password, of which only a salted hash is known.
+fn ask_password(stream: &mut ReplStream, metrics: &ReplicationMetrics) -> io::Result<String> {
+    metrics.add_bytes_sent(write_frame(stream, FRAME_SEND_PASSWORD, &[])?);
+    let (kind, payload) = read_frame_capped(stream, MAX_CLIENT_AUTH_FRAME_BYTES, REPL_IO_TIMEOUT)?;
+    metrics.add_bytes_received((5 + payload.len()) as u64);
+    if kind != FRAME_PASSWORD {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    String::from_utf8(payload).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_primary_replica(
     tcp: TcpStream,
@@ -1038,6 +1088,7 @@ fn serve_primary_replica(
     hello.extend_from_slice(&primary_tid);
     hello.extend_from_slice(&primary_gen.to_le_bytes());
     hello.extend_from_slice(&primary_lsn.to_le_bytes());
+    put_build(&mut hello);
     match write_frame(&mut stream, FRAME_SERVER_HELLO, &hello) {
         Ok(n) => metrics.add_bytes_sent(n),
         Err(_) => {
@@ -1138,14 +1189,32 @@ fn serve_primary_replica(
     // so TLS 1.3 post-handshake client Certificate messages have completed.
     let client_cert_info = stream.peer_client_cert_info();
     let peer_ip = normalize_ip(peer_addr.ip());
-    let (authed, auth_stage2) = match accounts.authenticate_replication_connection(
-        &username,
+    let request = LoginRequest {
+        username: &username,
         peer_ip,
-        &nonce,
-        &scramble,
-        is_tls,
-        client_cert_info.as_ref(),
-    ) {
+        nonce: &nonce,
+        response: &scramble,
+        tls_active: is_tls,
+        client_cert: client_cert_info.as_ref(),
+    };
+    let user = match accounts.check_login(&request) {
+        LoginStep::Accepted(user) => Some(user),
+        LoginStep::SendPassword(pending) => match ask_password(&mut stream, &metrics) {
+            Ok(password) => accounts.check_password(&pending, &password),
+            Err(_) => {
+                stream.shutdown();
+                return;
+            }
+        },
+        LoginStep::Denied => None,
+    };
+    let authorized = match user {
+        Some(user) => (accounts.authorize_replica(&user, is_tls, client_cert_info.as_ref()))
+            .map(|password_id| (user, password_id)),
+        None if accounts.lacks_tls(&request) => Err(ReplicationAuthError::TlsRequired),
+        None => Err(ReplicationAuthError::BadCredentials),
+    };
+    let (authed, auth_stage2) = match authorized {
         Ok(pair) => pair,
         Err(ReplicationAuthError::BadCredentials) => {
             send_error(
@@ -2458,8 +2527,13 @@ impl ReplicaController {
         let ver = take_u16(&payload, &mut pos)
             .map_err(|e| StandbySessionError::Transient(e.to_string()))?;
         if ver != REPL_PROTO_VERSION {
+            let older = match ver < REPL_PROTO_VERSION {
+                true => "primary",
+                false => "replica",
+            };
             return Err(StandbySessionError::Fatal(format!(
-                "unsupported primary replication protocol version {ver}"
+                "the primary and this replica are different builds of RustSQL: replication \
+                 protocol {ver} on the primary, {REPL_PROTO_VERSION} here; upgrade the {older}"
             )));
         }
         let nonce = take_fixed::<20>(&payload, &mut pos)
@@ -2470,6 +2544,7 @@ impl ReplicaController {
             .map_err(|e| StandbySessionError::Transient(e.to_string()))?;
         let mut primary_lsn = take_u64(&payload, &mut pos)
             .map_err(|e| StandbySessionError::Transient(e.to_string()))?;
+        check_primary_build(&payload, &mut pos)?;
         if pos != payload.len() {
             return Err(StandbySessionError::Fatal(
                 "ServerHello frame contains trailing bytes".into(),
@@ -2508,10 +2583,25 @@ impl ReplicaController {
         self.metrics.add_bytes_sent(sent);
 
         // Read AuthOk / Error.
-        let (kind, payload) =
-            read_frame_capped(&mut stream, MAX_HANDSHAKE_REPLY_BYTES, REPL_IO_TIMEOUT)
+        let read_reply = |stream: &mut ReplStream| {
+            let reply = read_frame_capped(stream, MAX_HANDSHAKE_REPLY_BYTES, REPL_IO_TIMEOUT)
                 .map_err(|e| StandbySessionError::Transient(format!("auth reply failed: {e}")))?;
-        self.metrics.add_bytes_received((5 + payload.len()) as u64);
+            self.metrics.add_bytes_received((5 + reply.1.len()) as u64);
+            Ok(reply)
+        };
+        let (mut kind, mut payload) = read_reply(&mut stream)?;
+        if kind == FRAME_SEND_PASSWORD {
+            // The certificate of the primary was checked against `--replica-tls-ca`.
+            if !stream.is_tls() {
+                return Err(StandbySessionError::Fatal(
+                    "the primary asked for the password over a connection without TLS".into(),
+                ));
+            }
+            let sent = write_frame(&mut stream, FRAME_PASSWORD, cfg.password.as_bytes())
+                .map_err(|e| StandbySessionError::Transient(format!("auth write failed: {e}")))?;
+            self.metrics.add_bytes_sent(sent);
+            (kind, payload) = read_reply(&mut stream)?;
+        }
         if kind == FRAME_ERROR {
             return Err(match decode_repl_error_frame(&payload) {
                 StandbySessionError::Transient(msg) if msg.contains("trailing bytes") => {

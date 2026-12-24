@@ -1314,6 +1314,15 @@ fn explain_error_codes_disambiguation_and_security_isolation() {
     )
     .with_account_store(accounts);
 
+    // As in MySQL, that is not enough to see what the view is made of.
+    for denied_sql in [
+        "EXPLAIN SELECT * FROM v_pub",
+        "EXPLAIN FORMAT=TREE SELECT * FROM v_pub",
+        "EXPLAIN FORMAT=JSON SELECT * FROM v_pub",
+        "EXPLAIN ANALYZE SELECT * FROM v_pub",
+    ] {
+        assert_err_code(&mut reader, denied_sql, 1345);
+    }
     assert_err_code(
         &mut reader,
         "EXPLAIN SELECT * FROM app.secret_base_tbl",
@@ -1325,6 +1334,14 @@ fn explain_error_codes_disambiguation_and_security_isolation() {
         1142,
     );
 
+    exec_ok(
+        &mut root,
+        "GRANT SHOW VIEW ON app.v_pub TO 'view_reader'@'%'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT ON app.secret_base_tbl TO 'view_reader'@'%'",
+    );
     let trad_rows = query_rows(&mut reader, "EXPLAIN SELECT * FROM v_pub");
     let trad_serialized = format!("{trad_rows:?}");
     let tree_out =

@@ -2487,10 +2487,10 @@ fn block_b4_pr9_case_variant_fk_cascades_wildcards_and_security_privs() {
     ] {
         assert_err_code(&mut lim, fk_sql, 1142, "42000");
     }
-    // Grant SELECT on secret_db.vault -> now attaching FK succeeds!
+    // As in MySQL, REFERENCES on secret_db.vault is what an FK to it needs.
     exec_ok(
         &mut root,
-        "GRANT SELECT ON secret_db.vault TO 'limited'@'127.0.0.1'",
+        "GRANT REFERENCES ON secret_db.vault TO 'limited'@'127.0.0.1'",
     );
     exec_ok(
         &mut lim,

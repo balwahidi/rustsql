@@ -5,6 +5,12 @@ use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::types::{ColumnType, Value};
 
+mod accounts;
+pub use accounts::{
+    AccountOptions, AccountStmt, GrantTarget, PasswordExpiry, PrivilegeItem, PrivilegeKind,
+    RequireTls, UserAuth, UserSpec,
+};
+
 /// Identifier carrying its decoded name, whether it was backtick-quoted, and source span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ident<'a> {
@@ -206,38 +212,7 @@ pub enum Statement<'a> {
     UnlockTables,
     EmptyComment,
     // Stage 7: accounts, grants, metadata, and query cancellation.
-    CreateUser {
-        if_not_exists: bool,
-        user: UserSpec<'a>,
-        password: Cow<'a, str>,
-        password_span: Span,
-        require_tls: RequireTls,
-    },
-    AlterUser {
-        if_exists: bool,
-        user: UserSpec<'a>,
-        password: Option<Cow<'a, str>>,
-        password_span: Option<Span>,
-        require_tls: Option<RequireTls>,
-    },
-    DropUser {
-        if_exists: bool,
-        user: UserSpec<'a>,
-    },
-    Grant {
-        privileges: Vec<PrivilegeKind>,
-        target: GrantTarget<'a>,
-        user: UserSpec<'a>,
-        with_grant_option: bool,
-    },
-    Revoke {
-        privileges: Vec<PrivilegeKind>,
-        target: GrantTarget<'a>,
-        user: UserSpec<'a>,
-    },
-    ShowGrants {
-        for_user: Option<UserSpec<'a>>,
-    },
+    Account(Box<AccountStmt<'a>>),
     ShowTables {
         full: bool,
         database: Option<Ident<'a>>,
@@ -340,56 +315,6 @@ pub struct IntoFile<'a> {
     pub fields_escaped_by: String,
     pub lines_starting_by: String,
     pub lines_terminated_by: String,
-}
-
-// Stage 7: account specifier `'user'[@'host']`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserSpec<'a> {
-    pub username: Cow<'a, str>,
-    pub host: Option<Cow<'a, str>>,
-    pub span: Span,
-}
-
-// Stage 7: privilege target (`*.*`, `db.*`, `db.table`, or `table`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantTarget<'a> {
-    pub database: Option<Cow<'a, str>>,
-    pub table: Option<Cow<'a, str>>,
-    pub span: Span,
-}
-
-// Block N2: per-account TLS / mTLS client certificate requirement.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum RequireTls {
-    #[default]
-    None,
-    Ssl,
-    X509 {
-        issuer: Option<String>,
-        subject: Option<String>,
-    },
-}
-
-// Stage 7: parsed privilege keyword in `GRANT` / `REVOKE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrivilegeKind {
-    Select,
-    Insert,
-    Update,
-    Delete,
-    Create,
-    CreateTemporaryTables,
-    Alter,
-    Drop,
-    Index,
-    GrantOption,
-    Usage,
-    Super,
-    Shutdown,
-    Trigger,
-    ReplicationSlave,
-    ReplicationClient,
-    All,
 }
 
 /// What a [`Statement::ShowExtra`] lists.
@@ -1900,26 +1825,6 @@ impl QualifiedTable<'_> {
     }
 }
 
-impl UserSpec<'_> {
-    pub fn into_owned(self) -> UserSpec<'static> {
-        UserSpec {
-            username: cow_into_owned(self.username),
-            host: opt_cow_into_owned(self.host),
-            span: self.span,
-        }
-    }
-}
-
-impl GrantTarget<'_> {
-    pub fn into_owned(self) -> GrantTarget<'static> {
-        GrantTarget {
-            database: opt_cow_into_owned(self.database),
-            table: opt_cow_into_owned(self.table),
-            span: self.span,
-        }
-    }
-}
-
 impl TableLockItem<'_> {
     pub fn into_owned(self) -> TableLockItem<'static> {
         TableLockItem {
@@ -3176,59 +3081,7 @@ impl Statement<'_> {
             }
             Self::UnlockTables => Statement::UnlockTables,
             Self::EmptyComment => Statement::EmptyComment,
-            Self::CreateUser {
-                if_not_exists,
-                user,
-                password,
-                password_span,
-                require_tls,
-            } => Statement::CreateUser {
-                if_not_exists,
-                user: user.into_owned(),
-                password: cow_into_owned(password),
-                password_span,
-                require_tls,
-            },
-            Self::AlterUser {
-                if_exists,
-                user,
-                password,
-                password_span,
-                require_tls,
-            } => Statement::AlterUser {
-                if_exists,
-                user: user.into_owned(),
-                password: opt_cow_into_owned(password),
-                password_span,
-                require_tls,
-            },
-            Self::DropUser { if_exists, user } => Statement::DropUser {
-                if_exists,
-                user: user.into_owned(),
-            },
-            Self::Grant {
-                privileges,
-                target,
-                user,
-                with_grant_option,
-            } => Statement::Grant {
-                privileges,
-                target: target.into_owned(),
-                user: user.into_owned(),
-                with_grant_option,
-            },
-            Self::Revoke {
-                privileges,
-                target,
-                user,
-            } => Statement::Revoke {
-                privileges,
-                target: target.into_owned(),
-                user: user.into_owned(),
-            },
-            Self::ShowGrants { for_user } => Statement::ShowGrants {
-                for_user: for_user.map(UserSpec::into_owned),
-            },
+            Self::Account(stmt) => Statement::Account(Box::new(stmt.into_owned())),
             Self::ShowTables {
                 full,
                 database,

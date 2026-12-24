@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::auth::{AccountStore, CancelRegistry, ClientCertInfo};
+use crate::auth::{AccountStore, CancelRegistry, ClientCertInfo, LoginRequest};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
     COM_STMT_SEND_LONG_DATA, PreparedStmtStore, decode_stmt_execute_full,
@@ -27,6 +27,8 @@ use crate::row_stream::{ResultFormat, RowStream};
 use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
+
+mod login;
 
 /// Block O: records one finished statement into the server registry + session counters.
 /// Shared by `COM_QUERY` and `COM_STMT_EXECUTE` instrumentation.
@@ -138,6 +140,7 @@ pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_PLUGIN_AUTH
     | CLIENT_CONNECT_ATTRS
     | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+    | CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS
     | CLIENT_DEPRECATE_EOF;
 
 /// Client capability flags that change wire transport framing and must be rejected explicitly
@@ -1867,6 +1870,15 @@ pub struct ConnectionContext {
     /// Block R3: replica lifecycle controller + optional primary listener for `SHOW REPLICAS`.
     pub replica_controller: Option<Arc<crate::replication::ReplicaController>>,
     pub replication_server: Option<Arc<crate::replication::ReplicationServer>>,
+    /// The open connections of the server, this one included.
+    pub open_connections: Arc<AtomicUsize>,
+}
+
+impl ConnectionContext {
+    /// Whether there are more connections than `max_connections`.
+    fn over_limit(&self) -> bool {
+        self.open_connections.load(Ordering::Acquire) > self.runtime_config.max_connections()
+    }
 }
 
 /// Block O: RAII guard pairing `record_connection_accepted` with exact classification of
@@ -2858,114 +2870,44 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     // so TLS 1.3 post-handshake client certificate messages have completed.
     let client_cert_info = conn.peer_client_cert_info();
     let client_cert_verified = client_cert_info.is_some();
-    let Some(authed_user) = ctx.accounts.authenticate_connection(
-        &resp.username,
-        ctx.peer_ip,
-        &nonce,
-        &auth_response,
+    let mut login = login::Login {
+        ctx: &ctx,
+        seq: last_seq,
+        bytes_in: 0,
+        bytes_out: 0,
+    };
+    let request = LoginRequest {
+        username: &resp.username,
+        peer_ip: ctx.peer_ip,
+        nonce: &nonce,
+        response: &auth_response,
         tls_active,
-        client_cert_info.as_ref(),
-    ) else {
-        let err = SqlError::access_denied_for_host(
-            &resp.username,
-            &ctx.peer_ip.to_string(),
-            !auth_response.is_empty(),
-        );
-        ctx.observability.record_auth_failure();
-        log::login_failed(&resp.username, &ctx.peer_addr, "access denied");
-        conn_metrics.mark_connect_err_recorded();
-        ctx.telemetry.record_connection(ConnectionTelemetry {
-            connection_id: ctx.connection_id,
-            username: resp.username.clone(),
-            auth_plugin_sent: resp.auth_plugin_name.clone(),
-            database_requested: resp.database.clone(),
-            offered_capabilities: offered_caps,
-            client_capabilities: resp.client_capabilities,
-            negotiated_capabilities: negotiated,
-            authenticated: false,
-            tls_active,
-            rejection_reason: Some("access denied".to_owned()),
-            startup_queries: Vec::new(),
-        });
-        send_terminal_err(
-            &mut conn,
-            last_seq.wrapping_add(1),
-            err.errno,
-            &err.sqlstate,
-            &err.message,
-            &ctx.observability,
-        );
+        client_cert: client_cert_info.as_ref(),
+    };
+    let Some(authenticated) = login.authenticate(&mut conn, &mut out_buf, &request) else {
         return;
     };
-
-    // Fast-auth success marker (AuthMoreData [0x01, 0x03]).
-    let Ok(next_seq) = write_packet(&mut out_buf, last_seq.wrapping_add(1), &[0x01, 0x03]) else {
-        return;
-    };
-
-    // Validate requested initial database (if non-empty) against real catalog databases & privileges.
-    let initial_database: Option<String> = if let Some(ref db) = resp.database {
-        if crate::catalog::is_performance_schema_name(db) {
-            if !ctx
-                .accounts
-                .has_super_or_admin(&authed_user.username, &authed_user.host)
-            {
-                let _ = flush_wire_buf(&mut conn, &mut out_buf, &ctx.observability);
-                let err = SqlError::db_access_denied(
-                    &authed_user.username,
-                    &authed_user.host,
-                    "performance_schema",
-                    None,
-                );
-                ctx.observability.record_auth_failure();
-                log::login_failed(
-                    &resp.username,
-                    &ctx.peer_addr,
-                    "no access to the requested database",
-                );
-                conn_metrics.mark_connect_err_recorded();
-                ctx.telemetry.record_connection(ConnectionTelemetry {
-                    connection_id: ctx.connection_id,
-                    username: resp.username.clone(),
-                    auth_plugin_sent: resp.auth_plugin_name.clone(),
-                    database_requested: resp.database.clone(),
-                    offered_capabilities: offered_caps,
-                    client_capabilities: resp.client_capabilities,
-                    negotiated_capabilities: negotiated,
-                    authenticated: false,
-                    tls_active,
-                    rejection_reason: Some(err.message.clone()),
-                    startup_queries: Vec::new(),
-                });
-                send_terminal_err(
-                    &mut conn,
-                    next_seq,
-                    err.errno,
-                    &err.sqlstate,
-                    &err.message,
-                    &ctx.observability,
-                );
-                return;
-            }
-            Some("performance_schema".to_owned())
-        } else if crate::catalog::is_reserved_database_name(db) {
-            Some("information_schema".to_owned())
-        } else if !db.eq_ignore_ascii_case(&ctx.database)
-            && !ctx.accounts.has_any_database_privilege(
-                &authed_user.username,
-                &authed_user.host,
-                db,
-            )
-        {
+    let result = authenticated
+        .and_then(|user| login.admit(user, resp.client_capabilities, resp.database.as_deref()));
+    handshake_bytes_in = handshake_bytes_in.saturating_add(login.bytes_in);
+    handshake_bytes_out = handshake_bytes_out.saturating_add(login.bytes_out);
+    let next_seq = login.seq.wrapping_add(1);
+    let login::LoggedIn {
+        user: authed_user,
+        database: initial_database,
+        must_change_password,
+    } = match result {
+        Ok(logged_in) => logged_in,
+        Err(login::Refused { err, reason }) => {
+            // The mark of a successful authentication may still wait to be sent.
             let _ = flush_wire_buf(&mut conn, &mut out_buf, &ctx.observability);
-            let err =
-                SqlError::db_access_denied(&authed_user.username, &authed_user.host, db, None);
-            ctx.observability.record_auth_failure();
-            log::login_failed(
-                &resp.username,
-                &ctx.peer_addr,
-                "no access to the requested database",
-            );
+            if err.errno == 1040 {
+                ctx.telemetry.record_rejected_limit();
+                ctx.observability.record_connection_rejected();
+            } else {
+                ctx.observability.record_auth_failure();
+            }
+            log::login_failed(&resp.username, &ctx.peer_addr, reason);
             conn_metrics.mark_connect_err_recorded();
             ctx.telemetry.record_connection(ConnectionTelemetry {
                 connection_id: ctx.connection_id,
@@ -2977,35 +2919,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 negotiated_capabilities: negotiated,
                 authenticated: false,
                 tls_active,
-                rejection_reason: Some(err.message.clone()),
-                startup_queries: Vec::new(),
-            });
-            send_terminal_err(
-                &mut conn,
-                next_seq,
-                err.errno,
-                &err.sqlstate,
-                &err.message,
-                &ctx.observability,
-            );
-            return;
-        } else if let Some(canonical_db) = ctx.catalog.resolve_database(db) {
-            Some(canonical_db)
-        } else {
-            // Flush fast-auth success before sending terminal ERR on next_seq.
-            let _ = flush_wire_buf(&mut conn, &mut out_buf, &ctx.observability);
-            let err = SqlError::unknown_database(db, None);
-            ctx.telemetry.record_connection(ConnectionTelemetry {
-                connection_id: ctx.connection_id,
-                username: resp.username.clone(),
-                auth_plugin_sent: resp.auth_plugin_name.clone(),
-                database_requested: resp.database.clone(),
-                offered_capabilities: offered_caps,
-                client_capabilities: resp.client_capabilities,
-                negotiated_capabilities: negotiated,
-                authenticated: false,
-                tls_active,
-                rejection_reason: Some(err.message.clone()),
+                rejection_reason: Some(match err.errno {
+                    1045 => reason.to_owned(),
+                    _ => err.message.clone(),
+                }),
                 startup_queries: Vec::new(),
             });
             send_terminal_err(
@@ -3018,8 +2935,6 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             );
             return;
         }
-    } else {
-        None
     };
 
     ctx.telemetry.record_connection(ConnectionTelemetry {
@@ -3058,6 +2973,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         peer_tcp,
     );
     let rt_snap = ctx.runtime_config.snapshot();
+    let login_name = authed_user.clone();
     let session_cfg = SessionConfig {
         found_rows,
         database: initial_database,
@@ -3077,8 +2993,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         max_sql_bytes: rt_snap.max_allowed_packet,
         ..SessionConfig::default()
     };
+    let accounts =
+        (ctx.accounts).for_logged_in(&login_name, &ctx.peer_ip.to_string(), must_change_password);
     let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog)
-        .with_account_store(ctx.accounts.for_logged_in())
+        .with_account_store(accounts)
         .with_cancel_flag(cancel_guard.flag())
         .with_cancel_registry(ctx.cancel_registry)
         .with_runtime_config(ctx.runtime_config.clone())

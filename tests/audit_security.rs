@@ -217,8 +217,8 @@ fn grant_gives_no_more_than_the_grantor_has() {
     );
     assert_eq!(
         server.grants("gro@'127.0.0.1'"),
-        "GRANT USAGE ON *.* TO 'gro'@'127.0.0.1'; \
-         GRANT SELECT ON `sec`.* TO 'gro'@'127.0.0.1' WITH GRANT OPTION"
+        "GRANT USAGE ON *.* TO `gro`@`127.0.0.1`; \
+         GRANT SELECT ON `sec`.* TO `gro`@`127.0.0.1` WITH GRANT OPTION"
     );
     for sql in [
         "GRANT SELECT ON sec.* TO vic@'127.0.0.1'",
@@ -338,7 +338,7 @@ fn a_dropped_account_does_not_become_the_next_match() {
     for (sql, errno) in [
         ("INSERT INTO sec.t VALUES (1)", 1142_u16),
         ("CREATE DATABASE d2", 1044),
-        ("CREATE USER eve IDENTIFIED BY 'Pass#1234'", 1142),
+        ("CREATE USER eve IDENTIFIED BY 'Pass#1234'", 1227),
     ] {
         let reply = dual.query(sql);
         assert_eq!(reply[0], 0xff, "{sql}");

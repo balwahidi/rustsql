@@ -2148,10 +2148,10 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
     root.execute_one("ALTER TABLE sec_t ADD COLUMN private_col VARCHAR(16) DEFAULT 'secret';")
         .unwrap();
 
-    // Creator user has CREATE + SELECT, but NO DROP!
+    // Creator user has CREATE VIEW + SELECT, but NO DROP!
     root.execute_one("CREATE USER 'creator'@'%' IDENTIFIED BY 'cpw';")
         .unwrap();
-    root.execute_one("GRANT CREATE, SELECT ON app.* TO 'creator'@'%';")
+    root.execute_one("GRANT CREATE VIEW, SELECT ON app.* TO 'creator'@'%';")
         .unwrap();
     let mut creator = Session::with_shared_catalog(
         SessionConfig {
@@ -2163,7 +2163,7 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
         shared.clone(),
     )
     .with_account_store(accounts.clone());
-    // Creating a new view succeeds with CREATE + SELECT
+    // Creating a new view succeeds with CREATE VIEW + SELECT, as in MySQL
     creator
         .execute_one("CREATE VIEW v_new_c AS SELECT id FROM sec_t;")
         .unwrap();
@@ -2887,7 +2887,7 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         .unwrap();
     root.execute_one("CREATE USER 'u1'@'%' IDENTIFIED BY 'pw1';")
         .unwrap();
-    root.execute_one("GRANT CREATE, SELECT ON db1.* TO 'u1'@'%';")
+    root.execute_one("GRANT CREATE VIEW, SELECT ON db1.* TO 'u1'@'%';")
         .unwrap();
     root.execute_one("GRANT SELECT ON db2.src TO 'u1'@'%';")
         .unwrap();
@@ -2910,7 +2910,7 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         select_rows(&mut u1, "SELECT id, v FROM db1.v;"),
         vec![vec![Value::Int(1), Value::Text("ok".into())]]
     );
-    // u1 CANNOT create db2.v (no CREATE on db2)
+    // u1 CANNOT create db2.v (no CREATE VIEW on db2)
     assert_eq!(
         u1.execute_one("CREATE VIEW db2.v AS SELECT id FROM db2.src;")
             .unwrap_err()
@@ -3451,7 +3451,7 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             .unwrap();
         root.execute_one("GRANT SELECT ON app.secret TO 'reader'@'%';")
             .unwrap();
-        root.execute_one("GRANT SELECT, DROP ON app.secretview TO 'reader'@'%';")
+        root.execute_one("GRANT SELECT, DROP, CREATE ON app.secretview TO 'reader'@'%';")
             .unwrap();
 
         let mut reader = make_session("reader", "%");
@@ -3657,7 +3657,7 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             .unwrap();
         s.execute_one("GRANT SELECT ON app.caseitems TO 'reader'@'%';")
             .unwrap();
-        s.execute_one("GRANT SELECT, DROP ON app.secretview TO 'reader'@'%';")
+        s.execute_one("GRANT SELECT, DROP, CREATE ON app.secretview TO 'reader'@'%';")
             .unwrap();
 
         s.config_mut().current_user = Some("reader".to_owned());
@@ -3764,8 +3764,9 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
             .unwrap();
         s.execute_one("GRANT CREATE, ALTER ON app.* TO 'attacker'@'%';")
             .unwrap();
-        // Attacker only has SELECT on lowercase `secretparent`, NOT `SecretParent`!
-        s.execute_one("GRANT SELECT ON app.secretparent TO 'attacker'@'%';")
+        // Attacker only has rights on lowercase `secretparent`, NOT `SecretParent`! As in MySQL, a
+        // grant on a table that does not exist needs CREATE in it.
+        s.execute_one("GRANT SELECT, REFERENCES, CREATE ON app.secretparent TO 'attacker'@'%';")
             .unwrap();
 
         s.config_mut().current_user = Some("attacker".to_owned());
@@ -3825,10 +3826,10 @@ fn case_variant_fk_references_privilege_bypass_is_blocked() {
             1142
         );
 
-        // 4. Granting SELECT on the exact parent `app.SecretParent` allows attaching the FK cleanly.
+        // 4. Granting REFERENCES on the exact parent `app.SecretParent` allows attaching the FK cleanly.
         s.config_mut().current_user = Some("root".to_owned());
         s.config_mut().current_host = "127.0.0.1".to_owned();
-        s.execute_one("GRANT SELECT ON app.SecretParent TO 'attacker'@'%';")
+        s.execute_one("GRANT REFERENCES ON app.SecretParent TO 'attacker'@'%';")
             .unwrap();
         s.config_mut().current_user = Some("attacker".to_owned());
         s.config_mut().current_host = "%".to_owned();
@@ -3980,13 +3981,13 @@ fn bug_0001_fk_case_variant_single_grant_on_actual_parent_and_no_existence_oracl
         s.execute_one("INSERT INTO SecretParent VALUES (1);")
             .unwrap();
 
-        // Migration user has CREATE/ALTER on app.* and ONLY SELECT on the actual parent `app.SecretParent`
+        // Migration user has CREATE/ALTER on app.* and ONLY REFERENCES on the actual parent `app.SecretParent`
         // (NO duplicate grant on lowercase `app.secretparent`!).
         s.execute_one("CREATE USER 'migrator'@'%' IDENTIFIED BY 'mpw';")
             .unwrap();
         s.execute_one("GRANT CREATE, ALTER ON app.* TO 'migrator'@'%';")
             .unwrap();
-        s.execute_one("GRANT SELECT ON app.SecretParent TO 'migrator'@'%';")
+        s.execute_one("GRANT REFERENCES ON app.SecretParent TO 'migrator'@'%';")
             .unwrap();
 
         // Unprivileged user has CREATE/ALTER on app.* and ZERO SELECT grants on any parent.
@@ -4684,12 +4685,12 @@ fn round4_denied_fk_preserves_open_tx_for_rollback_and_hides_canonical_parent_na
         s.execute_one("GRANT CREATE, ALTER, SELECT, INSERT ON app.* TO 'appuser'@'%';")
             .unwrap();
 
-        // Separate user with NO SELECT on app.SecretParent (only SELECT on lowercase `app.secretparent`).
+        // Separate user with NO REFERENCES on app.SecretParent (only on lowercase `app.secretparent`).
         s.execute_one("CREATE USER 'probe'@'%' IDENTIFIED BY 'ppw';")
             .unwrap();
         s.execute_one("GRANT CREATE, ALTER ON app.* TO 'probe'@'%';")
             .unwrap();
-        s.execute_one("GRANT SELECT ON app.secretparent TO 'probe'@'%';")
+        s.execute_one("GRANT SELECT, REFERENCES, CREATE ON app.secretparent TO 'probe'@'%';")
             .unwrap();
 
         // 1. BUG_0001: Denied FK in CREATE TABLE and ALTER TABLE must NOT implicitly commit an open tx!
