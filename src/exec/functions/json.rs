@@ -306,9 +306,7 @@ fn resolve(index: &ArrayIndex, len: usize) -> Option<usize> {
 fn target<'d>(mut at: &'d mut JsonValue, legs: &[PathLeg]) -> Option<&'d mut JsonValue> {
     for leg in legs {
         at = match (leg, at) {
-            (PathLeg::Member(name), JsonValue::Object(map)) => {
-                map.get_mut(&JsonKey(name.clone()))?
-            }
+            (PathLeg::Member(name), JsonValue::Object(map)) => map.get_mut(name)?,
             (PathLeg::ArrayIndex(i), JsonValue::Array(items)) => {
                 let i = resolve(i, items.len())?;
                 items.get_mut(i)?

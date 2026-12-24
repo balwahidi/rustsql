@@ -3123,7 +3123,11 @@ impl<'a> Parser<'a> {
             alias: None,
             raw_text: Cow::Borrowed("json_table"),
         }]);
-        select.json_table = Some(Box::new(JsonTable { path, columns }));
+        select.json_table = Some(Box::new(JsonTable {
+            path,
+            columns,
+            plan: Default::default(),
+        }));
         Ok(TableRef {
             source: TableSource::Derived(Box::new(QueryBody::Select(Box::new(select)))),
             alias,

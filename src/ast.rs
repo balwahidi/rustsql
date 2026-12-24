@@ -814,6 +814,7 @@ pub struct SelectStmt<'a> {
 pub struct JsonTable {
     pub path: String,
     pub columns: Vec<JsonTableColumn>,
+    pub plan: crate::exec::JsonTablePlan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

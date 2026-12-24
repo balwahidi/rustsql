@@ -20,6 +20,7 @@ mod text_rows;
 mod unique_rows;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
+pub use self::json_table::JsonTablePlan;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
@@ -1988,6 +1989,30 @@ fn eval_value_text<'v>(v: &'v EvalValue<'_>) -> Cow<'v, str> {
     }
 }
 
+/// Appends `s` in upper or lower case. One character gives one, as MySQL maps them: `ß` has no
+/// single upper case.
+fn push_in_case(out: &mut String, s: &str, upper: bool) {
+    if s.is_ascii() {
+        let start = out.len();
+        out.push_str(s);
+        if upper {
+            out[start..].make_ascii_uppercase();
+        } else {
+            out[start..].make_ascii_lowercase();
+        }
+    } else if upper {
+        out.extend(s.chars().map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        }));
+    } else {
+        out.extend(s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)));
+    }
+}
+
 /// A part of the string form of a value; `part` gives its place in bytes.
 fn part_of_text<'a>(
     v: EvalValue<'a>,
@@ -1999,6 +2024,28 @@ fn part_of_text<'a>(
             let s = eval_value_text(&v);
             Cow::Owned(s[part(&s)].to_owned())
         }
+    })
+}
+
+/// `SUBSTRING` of a value that is not `NULL`.
+fn substring(value: EvalValue<'_>, pos: i128, len: Option<i128>) -> EvalValue<'_> {
+    if pos == 0 {
+        return EvalValue::Text(Cow::Borrowed(""));
+    }
+    part_of_text(value, |s| {
+        let start = if pos > 0 {
+            pos - 1
+        } else {
+            s.chars().count() as i128 + pos
+        };
+        let Ok(start) = usize::try_from(start) else {
+            return 0..0;
+        };
+        let start = char_offset(s, start);
+        let len = len.map_or(usize::MAX, |l| {
+            usize::try_from(l.max(0)).unwrap_or(usize::MAX)
+        });
+        start..start + char_offset(&s[start..], len)
     })
 }
 
@@ -13647,13 +13694,8 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let (mut v, mut lo, mut hi) = (v, lo, hi);
-            conform((target, &mut v), (low, &mut lo));
-            conform((target, &mut v), (high, &mut hi));
-            convert::between_operands(&mut v, &mut lo, &mut hi, ctx, expr.span)?;
-            let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, coll, ctx, expr.span)?;
-            let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, coll, ctx, expr.span)?;
-            let res = ge.and(le);
+            let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
+            let res = is_between(operands, coll, ctx, expr.span)?;
             Ok(if *negated { res.not() } else { res })
         }
         ExprKind::InList {
@@ -13702,22 +13744,12 @@ fn eval_bool_with_upsert(
                     upsert,
                     subq.as_deref_mut(),
                 )?;
-                let (mut v, mut iv) = (v.clone(), iv);
-                if list.len() == 1 {
-                    conform((target, &mut v), (item, &mut iv));
-                    reject_invalid_temporal((target, &v), (item, &iv), ctx)?;
-                } else {
-                    convert::beside(target, false, &mut v, &iv);
-                    // In a list a `YEAR` reads decimals, and strings if all are strings, as
-                    // years; integers stay as they are.
-                    let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_))
-                        && list.iter().all(|e| {
-                            std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind)
-                        });
-                    convert::beside(item, year, &mut iv, &v);
-                }
-                let eq = compare_eval_values_collated(&v, &iv, BinaryOp::Eq, coll, ctx, expr.span)?;
+                let eq = equals_item((target, v.clone()), (item, iv), list, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
+                if acc == TriBool::True {
+                    // As in MySQL, the items after it are not evaluated.
+                    break;
+                }
             }
             Ok(if *negated { acc.not() } else { acc })
         }
@@ -14062,10 +14094,7 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let (mut l, mut r) = (l, r);
-            conform((left, &mut l), (right, &mut r));
-            reject_invalid_temporal((left, &l), (right, &r), ctx)?;
-            compare_eval_values_collated(&l, &r, *op, coll, ctx, expr.span)
+            compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
         }
         _ => eval_truth(
             &eval_expr_with_upsert(
@@ -14075,6 +14104,58 @@ fn eval_bool_with_upsert(
             expr.span,
         ),
     }
+}
+
+/// Compares the values of two operands. What the operands are decides how some values compare.
+fn compare_operands<'a>(
+    (left, mut l): (&Expr<'_>, EvalValue<'a>),
+    (right, mut r): (&Expr<'_>, EvalValue<'a>),
+    op: BinaryOp,
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<TriBool, SqlError> {
+    conform((left, &mut l), (right, &mut r));
+    reject_invalid_temporal((left, &l), (right, &r), ctx)?;
+    compare_eval_values_collated(&l, &r, op, collation, ctx, span)
+}
+
+/// `BETWEEN` for the values of a target, a low and a high bound.
+fn is_between<'a>(
+    [(target, mut v), (low, mut lo), (high, mut hi)]: [(&Expr<'_>, EvalValue<'a>); 3],
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<TriBool, SqlError> {
+    conform((target, &mut v), (low, &mut lo));
+    conform((target, &mut v), (high, &mut hi));
+    convert::between_operands(&mut v, &mut lo, &mut hi, ctx, span)?;
+    let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, collation, ctx, span)?;
+    let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, collation, ctx, span)?;
+    Ok(ge.and(le))
+}
+
+/// Whether the target of an `IN` equals an item of its `list`.
+fn equals_item<'a>(
+    (target, mut v): (&Expr<'_>, EvalValue<'a>),
+    (item, mut iv): (&Expr<'_>, EvalValue<'a>),
+    list: &[Expr<'_>],
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<TriBool, SqlError> {
+    if list.len() == 1 {
+        return compare_operands((target, v), (item, iv), BinaryOp::Eq, collation, ctx, span);
+    }
+    convert::beside(target, false, &mut v, &iv);
+    // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
+    // as they are.
+    let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_))
+        && list
+            .iter()
+            .all(|e| std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind));
+    convert::beside(item, year, &mut iv, &v);
+    compare_eval_values_collated(&v, &iv, BinaryOp::Eq, collation, ctx, span)
 }
 
 /// [`convert::beside`] for both operands of a comparison.
@@ -14499,28 +14580,8 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Null);
             }
             let s = eval_value_text(&v);
-            // One character for one, as MySQL maps them: `ß` has no single upper case.
-            let out = if s.is_ascii() {
-                if matches!(func, ScalarFunc::Lower) {
-                    s.to_ascii_lowercase()
-                } else {
-                    s.to_ascii_uppercase()
-                }
-            } else if matches!(func, ScalarFunc::Lower) {
-                s.chars()
-                    .map(|c| c.to_lowercase().next().unwrap_or(c))
-                    .collect()
-            } else {
-                s.chars()
-                    .map(|c| {
-                        let mut upper = c.to_uppercase();
-                        match (upper.next(), upper.next()) {
-                            (Some(u), None) => u,
-                            _ => c,
-                        }
-                    })
-                    .collect()
-            };
+            let mut out = String::with_capacity(s.len());
+            push_in_case(&mut out, &s, matches!(func, ScalarFunc::Upper));
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Length | ScalarFunc::CharLength | ScalarFunc::BitLength => {
@@ -14602,24 +14663,7 @@ fn eval_scalar_func<'a>(
                 Some(ref lv) => Some(eval_to_int_arg(lv, args[2].span)?),
                 None => None,
             };
-            if pos == 0 {
-                return Ok(EvalValue::Text(Cow::Borrowed("")));
-            }
-            Ok(part_of_text(s_val, |s| {
-                let start = if pos > 0 {
-                    pos - 1
-                } else {
-                    s.chars().count() as i128 + pos
-                };
-                let Ok(start) = usize::try_from(start) else {
-                    return 0..0;
-                };
-                let start = char_offset(s, start);
-                let len = len_opt.map_or(usize::MAX, |l| {
-                    usize::try_from(l.max(0)).unwrap_or(usize::MAX)
-                });
-                start..start + char_offset(&s[start..], len)
-            }))
+            Ok(substring(s_val, pos, len_opt))
         }
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
             let v = call.value(0)?;
@@ -16443,6 +16487,22 @@ impl SumAcc {
         ctx: EvalCtx<'_>,
         span: Span,
     ) -> Result<bool, SqlError> {
+        // Most rows add a number to a sum of its type.
+        match (&mut *self, val) {
+            (Self::Int(cur), EvalValue::Int(n)) => {
+                if let Some(sum) = cur.checked_add(*n) {
+                    *cur = sum;
+                    return Ok(true);
+                }
+            }
+            (Self::Decimal(cur), EvalValue::Decimal(d)) => {
+                if let Some(sum) = cur.checked_add(*d) {
+                    *cur = sum;
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
         if let Some(text) = convert::string_of(val) {
             let f = convert::double_of_text(&text, ctx, span)?;
             return self.add_eval(&EvalValue::Float(f), func_name, ctx, span);
@@ -26984,17 +27044,8 @@ fn execute_select_inner(
     mut telemetry: Option<&mut QueryExecTelemetry>,
 ) -> Result<QueryRows, SqlError> {
     if let Some(table) = &stmt.json_table {
-        let document = json_table_document(stmt);
-        let found = execute_select_inner(
-            store, &document, ctx, params, outer_ctx, ctes, depth, false, None,
-        )?;
-        let span = stmt.projection.first().and_then(|p| match p {
-            SelectProjectionItem::Expr { expr, .. } => Some(expr.span),
-            _ => None,
-        });
         let columns = json_table::columns(table);
-        let value = found.rows.first().and_then(|row| row.first());
-        let rows = json_table::rows(table, value, span.unwrap_or(Span::new(0, 0, 1, 1)), ctx)?;
+        let rows = json_table_rows(store, table, stmt, ctx, params, outer_ctx, ctes, depth)?;
         return Ok(QueryRows {
             untyped_nulls: vec![false; columns.len()],
             derived_collations: columns.iter().map(|c| c.derived_collation).collect(),
@@ -27024,6 +27075,85 @@ fn execute_select_inner(
             *telemetry = QueryExecTelemetry::default();
         }
     }
+}
+
+/// The rows of a `LATERAL` table for one row of the tables before it, `outer`.
+fn lateral_rows(
+    store: &mut QueryStore<'_>,
+    query: &QueryBody<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: &OuterCtx<'_>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    if let QueryBody::Select(stmt) = query
+        && let Some(table) = &stmt.json_table
+    {
+        return json_table_rows(store, table, stmt, ctx, params, Some(outer), ctes, depth);
+    }
+    let found =
+        execute_query_body_inner(store, query, ctx, params, Some(outer), ctes, depth, false)?;
+    Ok(found.rows)
+}
+
+/// The rows of a `JSON_TABLE`, for the document that the select list of `stmt` gives.
+#[allow(clippy::too_many_arguments)]
+fn json_table_rows(
+    store: &mut QueryStore<'_>,
+    table: &crate::ast::JsonTable,
+    stmt: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer_ctx: Option<&OuterCtx<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    let expr = stmt.projection.first().and_then(|item| match item {
+        SelectProjectionItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    });
+    let span = expr.map_or(Span::new(0, 0, 1, 1), |expr| expr.span);
+    // Most documents are a column of a table before this one, or are made from one.
+    if let (Some(expr), Some(outer)) = (expr, outer_ctx) {
+        if let ExprKind::Column {
+            schema,
+            table: qualifier,
+            column,
+        } = &expr.kind
+            && let Ok(OuterValLookup::Found(document)) =
+                outer.resolve_value(schema.as_deref(), qualifier.as_ref(), column, "field list")
+        {
+            return json_table::rows(table, Some(document), span, ctx);
+        }
+        if json_table::is_per_row(expr) {
+            let mut subqueries = SubqueryExecCtx {
+                store: &mut *store,
+                outer: outer_ctx,
+                ctes,
+                depth,
+                cache: &mut HashMap::new(),
+                uncorrelated: &HashSet::new(),
+            };
+            let document = eval_projected_with_subq(
+                expr,
+                None,
+                EvalSource::None,
+                None,
+                ctx,
+                params,
+                "field list",
+                Some(&mut subqueries),
+            )?;
+            return json_table::rows(table, Some(&document), span, ctx);
+        }
+    }
+    let document = json_table_document(stmt);
+    let found = execute_select_inner(
+        store, &document, ctx, params, outer_ctx, ctes, depth, false, None,
+    )?;
+    let value = found.rows.first().and_then(|row| row.first());
+    json_table::rows(table, value, span, ctx)
 }
 
 /// The `SELECT` of the document of a `JSON_TABLE`.

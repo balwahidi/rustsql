@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::protocol::write_lenenc_str;
-use crate::types::{format_date, format_datetime, format_time_fsp};
+use crate::types::{
+    MICROS_PER_DAY, datetime_to_ymdhms_us, format_date, format_datetime, format_time_fsp,
+};
 
 /// Where a query may leave its rows as text.
 #[derive(Debug, Default)]
@@ -65,19 +67,20 @@ pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: 
             write_lenenc_str(out, text.as_bytes());
         }
         EvalValue::Float32(v) => write_lenenc_str(out, Value::Float32(*v).to_string().as_bytes()),
-        EvalValue::Date(days) => write_lenenc_str(out, format_date(*days).as_bytes()),
+        EvalValue::Date(days) => {
+            append_moment(out, i64::from(*days) * MICROS_PER_DAY, 10, || {
+                format_date(*days)
+            });
+        }
         EvalValue::DateTime(us) => {
-            let mut text = format_datetime(*us);
+            let has_fraction = us.rem_euclid(1_000_000) != 0;
             // A column or result of a known precision shows that many digits.
-            if let Some(fsp) = meta.map(|meta| usize::from(meta.decimals))
-                && (1..=6).contains(&fsp)
-            {
-                if text.len() == 19 {
-                    text.push_str(".000000");
-                }
-                text.truncate(20 + fsp);
-            }
-            write_lenenc_str(out, text.as_bytes());
+            let len = match meta.map(|meta| usize::from(meta.decimals)) {
+                Some(fsp @ 1..=6) => 20 + fsp,
+                _ if has_fraction => 26,
+                _ => 19,
+            };
+            append_moment(out, *us, len, || format_datetime(*us));
         }
         EvalValue::Time(us) => {
             let fsp = meta.map_or(0, |meta| meta.decimals.min(6));
@@ -88,32 +91,102 @@ pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: 
             write_lenenc_str(out, &bit_to_be_bytes(*value, *width));
         }
         EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
-            write_lenenc_str(out, label.as_bytes());
+            append_str(out, label.as_bytes());
         }
-        EvalValue::Text(s) => write_lenenc_str(out, s.as_bytes()),
-        EvalValue::Json(s) => write_lenenc_str(out, s.as_bytes()),
-        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => write_lenenc_str(out, b),
+        EvalValue::Text(s) | EvalValue::Json(s) => append_str(out, s.as_bytes()),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => append_str(out, b),
     }
 }
 
 /// Appends a number with `scale` digits after the point and at least `min_digits` in all.
-fn append_digits(
+#[inline]
+pub(super) fn append_digits(
+    out: &mut Vec<u8>,
+    negative: bool,
+    number: u64,
+    scale: usize,
+    min_digits: usize,
+) {
+    // With a sign, a point and the length; a `ZEROFILL` column can be wider than any number.
+    if min_digits <= 30 {
+        append_digits_in::<33>(out, negative, number, scale, min_digits);
+    } else {
+        append_digits_in::<272>(out, negative, number, scale, min_digits);
+    }
+}
+
+/// `00` to `99`.
+const PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[0; 2]; 100];
+    let mut n = 0;
+    while n < 100 {
+        pairs[n] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+        n += 1;
+    }
+    pairs
+};
+
+/// Appends the first `len` characters of a date and time with 6 fraction digits. `other` gives the
+/// text of a year that does not have 4 digits.
+fn append_moment(out: &mut Vec<u8>, micros: i64, len: usize, other: impl FnOnce() -> String) {
+    let (year, month, day, hour, minute, second, fraction) = datetime_to_ymdhms_us(micros);
+    let Some(year) = usize::try_from(year).ok().filter(|year| *year <= 9999) else {
+        return write_lenenc_str(out, other().as_bytes());
+    };
+    let fraction = fraction as usize;
+    // The first byte is for the length.
+    let mut text = *b" 0000-00-00 00:00:00.000000";
+    text[0] = len as u8;
+    for (at, pair) in [
+        (1, year / 100),
+        (3, year % 100),
+        (6, month.into()),
+        (9, day.into()),
+        (12, hour.into()),
+        (15, minute.into()),
+        (18, second.into()),
+        (21, fraction / 10_000),
+        (23, fraction / 100 % 100),
+        (25, fraction % 100),
+    ] {
+        text[at..at + 2].copy_from_slice(&PAIRS[pair]);
+    }
+    out.extend_from_slice(&text[..=len]);
+}
+
+fn append_digits_in<const ROOM: usize>(
     out: &mut Vec<u8>,
     negative: bool,
     mut number: u64,
     scale: usize,
     min_digits: usize,
 ) {
-    /// More than the sign, the point and the digits of any width that a column can have.
-    const ROOM: usize = 272;
     let mut text = [0u8; ROOM];
     let mut at = ROOM;
     let mut digits = 0;
+    while digits + 2 <= scale {
+        at -= 2;
+        text[at..at + 2].copy_from_slice(&PAIRS[(number % 100) as usize]);
+        number /= 100;
+        digits += 2;
+    }
+    if digits < scale {
+        at -= 1;
+        text[at] = b'0' + (number % 10) as u8;
+        number /= 10;
+        digits += 1;
+    }
+    if scale > 0 {
+        at -= 1;
+        text[at] = b'.';
+    }
+    while number >= 100 {
+        at -= 2;
+        text[at..at + 2].copy_from_slice(&PAIRS[(number % 100) as usize]);
+        number /= 100;
+        digits += 2;
+    }
     while number > 0 || digits < min_digits {
-        if digits == scale && scale > 0 {
-            at -= 1;
-            text[at] = b'.';
-        }
         at -= 1;
         text[at] = b'0' + (number % 10) as u8;
         number /= 10;
@@ -123,7 +196,27 @@ fn append_digits(
         at -= 1;
         text[at] = b'-';
     }
-    write_lenenc_str(out, &text[at..]);
+    let len = ROOM - at;
+    if ROOM < 251 {
+        // One byte holds the length.
+        at -= 1;
+        text[at] = len as u8;
+        out.extend_from_slice(&text[at..]);
+    } else {
+        write_lenenc_str(out, &text[at..]);
+    }
+}
+
+/// Appends a string with its length.
+#[inline]
+pub(super) fn append_str(out: &mut Vec<u8>, s: &[u8]) {
+    if s.len() < 251 {
+        out.reserve(s.len() + 1);
+        out.push(s.len() as u8);
+        out.extend_from_slice(s);
+    } else {
+        write_lenenc_str(out, s);
+    }
 }
 
 #[cfg(test)]
@@ -365,6 +458,13 @@ mod tests {
             Value::Float(-0.5),
             Value::Float32(1.5e20),
         ]);
+        for days in [-719_162, -141_428, -1, 0, 19_782, 2_932_896] {
+            values.push(Value::Date(days));
+            let midnight = i64::from(days) * MICROS_PER_DAY;
+            for time in [0, 1, 999_999, 1_000_000, 86_399_120_000, 86_399_999_999] {
+                values.push(Value::DateTime(midnight + time));
+            }
+        }
         for value in values {
             assert_eq!(text(&value), value.to_string(), "{value:?}");
         }

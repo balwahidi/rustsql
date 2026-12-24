@@ -620,17 +620,15 @@ fn feed(
                     src: EvalSource::Row(&row[..cols.start]),
                     parent: env.outer_ctx,
                 };
-                execute_query_body_inner(
+                super::lateral_rows(
                     env.store,
                     query,
                     env.ctx,
                     env.params,
-                    Some(&outer),
+                    &outer,
                     env.active_ctes,
                     env.depth + 1,
-                    false,
                 )?
-                .rows
             };
             let mut memory = memory_charge(env.ctx);
             memory.rows(&lateral_rows)?;
