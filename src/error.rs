@@ -1090,6 +1090,17 @@ impl SqlError {
         )
     }
 
+    /// MySQL error 1144.
+    pub fn illegal_grant(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1144,
+            "42000",
+            "Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used",
+            span,
+        )
+    }
+
     pub fn incorrect_usage(lhs: &str, rhs: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Syntax,

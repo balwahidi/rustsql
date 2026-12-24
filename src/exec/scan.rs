@@ -302,6 +302,15 @@ pub(super) struct Scan<'a> {
     pub(super) needed: Option<u64>,
 }
 
+/// A read of an index.
+struct IndexRead<'a> {
+    idx_pos: usize,
+    /// The parts of it that are read, or `None` for all of it.
+    ranges: Option<Cow<'a, [KeyRange]>>,
+    /// Whether the index has every needed column.
+    has_all: bool,
+}
+
 /// Rows that passed a filter.
 struct FilteredRows {
     rows: Vec<Vec<Value>>,
@@ -333,6 +342,15 @@ impl Scan<'_> {
             return Ok(true);
         }
         let rows: Box<dyn Iterator<Item = &Vec<Value>>> = match &self.bt.source {
+            BoundTableSource::UserTable if key_elsewhere(&self.bt.table_name).is_some() => {
+                let mut bt = self.bt.clone();
+                let scanned = store.elsewhere(&self.bt.table_name, |s, key| {
+                    key.clone_into(&mut bt.table_name);
+                    let scan = Scan { bt: &bt, ..*self };
+                    scan.run_stored(s, width, &mut visit)
+                });
+                return scanned.unwrap_or(Ok(false));
+            }
             BoundTableSource::UserTable => {
                 return self.run_stored(store, width, &mut visit);
             }
@@ -375,32 +393,60 @@ impl Scan<'_> {
             AccessMethod::FullScan | AccessMethod::CoveringPkScan => &whole_table,
             AccessMethod::PrimaryRange { ranges, .. } => ranges,
             _ => {
-                let Some((idx_pos, ranges)) = self.covering_index() else {
+                let Some(IndexRead {
+                    idx_pos,
+                    ranges,
+                    has_all,
+                }) = self.index()
+                else {
                     return Ok(false);
                 };
                 if changes.is_none()
                     && let QueryStore::Persistent { store, overlay, .. } = store
                 {
+                    let columns = &self.bt.schema.columns;
+                    let mut starts = Vec::with_capacity(width);
                     for range in ranges.as_deref().unwrap_or(&whole_table) {
                         let mut stopped = false;
                         let mut failure = None;
-                        store.visit_index_rows(
-                            *overlay,
-                            name,
-                            idx_pos,
-                            range.start.as_deref(),
-                            range.start_inc,
-                            range.end.as_deref(),
-                            range.end_inc,
-                            &mut |row| {
-                                let go_on = visit(RowRef::values(row)).unwrap_or_else(|err| {
-                                    failure = Some(err);
-                                    false
-                                });
-                                stopped |= !go_on;
-                                Ok(go_on)
-                            },
-                        )?;
+                        let mut go_on = |visited: Result<bool, SqlError>| {
+                            let go_on = visited.unwrap_or_else(|err| {
+                                failure = Some(err);
+                                false
+                            });
+                            stopped |= !go_on;
+                            Ok(go_on)
+                        };
+                        let (start, end) = (range.start.as_deref(), range.end.as_deref());
+                        if has_all {
+                            store.visit_index_rows(
+                                *overlay,
+                                name,
+                                idx_pos,
+                                start,
+                                range.start_inc,
+                                end,
+                                range.end_inc,
+                                self.needed,
+                                &mut |row| go_on(visit(RowRef::values(row))),
+                            )?;
+                        } else {
+                            store.visit_rows_by_index(
+                                *overlay,
+                                name,
+                                idx_pos,
+                                start,
+                                range.start_inc,
+                                end,
+                                range.end_inc,
+                                &mut |key, bytes| {
+                                    let needed = self.needed;
+                                    let row =
+                                        RowRef::encoded(bytes, columns, needed, width, &mut starts);
+                                    go_on(row.and_then(|row| visit(row.at(key))))
+                                },
+                            )?;
+                        }
                         if let Some(err) = failure {
                             return Err(err);
                         }
@@ -515,21 +561,28 @@ impl Scan<'_> {
         Ok(!stopped && merge.map_or(Ok(true), |m| m.rest(visit))?)
     }
 
-    /// The index that has every needed column, if it is read instead of the table, and the ranges of
-    /// it that are read, or `None` for all of it.
-    fn covering_index(&self) -> Option<(usize, Option<Cow<'_, [KeyRange]>>)> {
+    /// The index that is read, instead of the table or to find rows of it.
+    fn index(&self) -> Option<IndexRead<'_>> {
         match self.method {
-            AccessMethod::CoveringIndexScan { idx_pos } => Some((*idx_pos, None)),
+            AccessMethod::CoveringIndexScan { idx_pos } => Some(IndexRead {
+                idx_pos: *idx_pos,
+                ranges: None,
+                has_all: true,
+            }),
             AccessMethod::SecondaryRange {
                 idx_pos,
                 ranges,
-                covering: true,
+                covering,
                 ..
-            } => Some((*idx_pos, Some(Cow::Borrowed(ranges)))),
+            } => Some(IndexRead {
+                idx_pos: *idx_pos,
+                ranges: Some(Cow::Borrowed(ranges)),
+                has_all: *covering,
+            }),
             AccessMethod::SecondaryRef {
                 idx_pos,
                 prefix,
-                covering: true,
+                covering,
                 ..
             } => {
                 let range = KeyRange {
@@ -538,7 +591,11 @@ impl Scan<'_> {
                     end: next_prefix_key(prefix),
                     end_inc: false,
                 };
-                Some((*idx_pos, Some(Cow::Owned(vec![range]))))
+                Some(IndexRead {
+                    idx_pos: *idx_pos,
+                    ranges: Some(Cow::Owned(vec![range])),
+                    has_all: *covering,
+                })
             }
             _ => None,
         }
@@ -554,8 +611,8 @@ impl Scan<'_> {
         limit: Option<usize>,
     ) -> Result<Option<FilteredRows>, SqlError> {
         let env = &compiler.env;
-        // An index has an order of its own, and may not have the primary key.
-        let in_key_order = self.covering_index().is_some() || self.in_key_order(store);
+        // An index has an order of its own.
+        let in_key_order = self.index().is_some() || self.in_key_order(store);
         let schema = &self.bt.schema;
         let scan = Scan {
             needed: if in_key_order {
@@ -597,7 +654,7 @@ impl Scan<'_> {
         filter: &RowFilter<'_>,
         output: Output<'e>,
     ) -> Result<Option<Scanned<'e>>, SqlError> {
-        if self.covering_index().is_none() && !self.in_key_order(store) {
+        if self.index().is_none() && !self.in_key_order(store) {
             return Ok(None);
         }
         let Some(plan) = Projection::new(compiler, output) else {
@@ -691,8 +748,16 @@ impl Scan<'_> {
     /// Whether rows are stored by their key. Otherwise the table has row ids of its own, and its
     /// primary key is an index on them.
     fn in_key_order(&self, store: &QueryStore<'_>) -> bool {
-        let name = &self.bt.table_name;
-        !self.bt.is_user_table()
+        Self::stores_by_key(store, self.bt)
+    }
+
+    fn stores_by_key(store: &QueryStore<'_>, bt: &BoundTable) -> bool {
+        let name = &bt.table_name;
+        if key_elsewhere(name).is_some() {
+            // Both kinds of store keep a table with row ids and a primary key in the same way.
+            return !bt.has_pk_map;
+        }
+        !bt.is_user_table()
             || match store {
                 QueryStore::Persistent { store, overlay, .. } => store
                     .get_entry_in_tx(*overlay, name)
@@ -869,6 +934,35 @@ pub(super) struct Env<'c> {
     pub(super) params: &'c [Value],
 }
 
+impl Env<'_> {
+    fn collation(&self, expr: &Expr<'_>) -> Result<DerivedCollation, SqlError> {
+        let outer = self.outer.map(OuterScope::Ctx);
+        correlated_collation(expr, Some(self.scope), None, outer.as_ref(), self.ctx)
+    }
+
+    /// [`operand_collation`] with `subquery` for the collation of the column a subquery selects.
+    fn operand_collation(
+        &self,
+        expr: &Expr<'_>,
+        subquery: impl Fn(&QueryBody<'_>) -> Option<DerivedCollation>,
+    ) -> Result<DerivedCollation, SqlError> {
+        let outer = self.outer.map(OuterScope::Ctx);
+        derive_collation(
+            expr,
+            Some(self.scope),
+            None,
+            self.ctx,
+            &mut |operand| match operand {
+                RuntimeOperand::Param(idx) => numeric_param_collation(self.params, idx),
+                RuntimeOperand::Subquery(query) => subquery(query),
+                RuntimeOperand::OuterColumn(column) => {
+                    outer_column_collation(column, outer.as_ref(), self.ctx)
+                }
+            },
+        )
+    }
+}
+
 /// A value computed from a row. Columns are positions in the row of all joined tables.
 enum Node<'e> {
     Const(EvalValue<'static>),
@@ -956,12 +1050,7 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
 
     fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
         once(&self.call.collations[i], || {
-            infer_expr_collation(
-                &self.call.exprs[i],
-                Some(self.env.scope),
-                None,
-                self.env.ctx,
-            )
+            self.env.collation(&self.call.exprs[i])
         })
     }
 
@@ -985,7 +1074,7 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
                 outer,
                 ctx,
                 params,
-                &mut |e| operand_collation(e, Some(scope), None, ctx, params, &mut None),
+                &mut |e| self.env.operand_collation(e, |_| None),
             )
         })
     }
@@ -2407,23 +2496,11 @@ impl<'c> Compiler<'c> {
     }
 
     fn operand_collation(&self, expr: &Expr<'_>) -> Result<DerivedCollation, SqlError> {
-        let Env {
-            scope,
-            outer,
-            ctx,
-            params,
-        } = self.env;
-        if let Some(collation) = outer_column_collation(expr, Some(scope), outer, ctx)? {
-            return Ok(collation);
-        }
-        derive_collation(expr, Some(scope), None, ctx, &mut |operand| match operand {
-            RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
-            RuntimeOperand::Subquery(query) => {
-                let known = self.subqueries.borrow();
-                known
-                    .get(&known_values::address(query))
-                    .map(|&(_, collation)| collation)
-            }
+        self.env.operand_collation(expr, |query| {
+            let known = self.subqueries.borrow();
+            known
+                .get(&known_values::address(query))
+                .map(|&(_, collation)| collation)
         })
     }
 
@@ -2708,8 +2785,14 @@ impl<'e> GroupPlan<'e> {
             };
             let aliases = AliasMap::new(expanded);
             let env = compiler.env;
-            let collation =
-                infer_expr_collation(expr, Some(env.scope), Some(&aliases), env.ctx).ok()?;
+            let collation = correlated_collation(
+                expr,
+                Some(env.scope),
+                Some(&aliases),
+                env.outer.map(OuterScope::Ctx).as_ref(),
+                env.ctx,
+            )
+            .ok()?;
             let node = match item.map(|it| it.kind) {
                 None => compiler.node(expr)?,
                 Some(ExpandedSelectKind::ColumnGlobal(idx)) => compiler.column(idx),
@@ -3393,7 +3476,7 @@ pub(super) fn scan_base_table<'e>(
         scan.method,
         AccessMethod::FullScan | AccessMethod::CoveringPkScan | AccessMethod::PrimaryRange { .. }
     );
-    if !is_table_scan && scan.covering_index().is_none() {
+    if !is_table_scan && scan.index().is_none() {
         return Ok(None);
     }
     let compiler = Compiler::new(env);

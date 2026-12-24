@@ -727,9 +727,21 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         vec![vec![Some("0".into())]]
     );
 
-    // 8. Post-EOF parse/constraint error returns normal ERR AND keeps connection alive.
+    // 8. Bad values are warnings with LOCAL, as in MySQL. With REPLACE they are an error, which
+    // keeps the connection alive.
     let bad = b"bad_int\tName\tn\tt\n";
     let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[bad]);
+    match msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 1);
+            assert_eq!(info, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1");
+        }
+        other => panic!("expected OK, got {other:?}"),
+    }
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'bad.tsv' REPLACE INTO TABLE items",
+        &[bad],
+    );
     assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
     assert_eq!(
         c_local.query_rows("SELECT 42"),
@@ -748,7 +760,7 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
     // 10. Verify @user_var is restored on post-EOF error.
     c_local.query_ok("SET @nm = 'KEEP_ME'");
     let msg = c_local.load_data_local(
-        "LOAD DATA LOCAL INFILE 'err.tsv' INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note, full_tag)",
+        "LOAD DATA LOCAL INFILE 'err.tsv' REPLACE INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note, full_tag)",
         &[b"not_an_int,OVERWRITTEN,x,y\n"],
     );
     assert!(matches!(msg, WireMsg::Err { .. }));

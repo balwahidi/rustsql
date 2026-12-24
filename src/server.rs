@@ -1235,6 +1235,11 @@ impl LoopbackServer {
     /// Waits for `SHUTDOWN` or the stop file and says which asked.
     /// Meanwhile logs changes of the replication state.
     pub fn wait_for_shutdown_request(&self) -> String {
+        self.wait_for_shutdown_request_or(|| None)
+    }
+
+    /// [`Self::wait_for_shutdown_request`] that also ends when `other` names a reason to.
+    pub fn wait_for_shutdown_request_or(&self, other: impl Fn() -> Option<String>) -> String {
         let stop_file = self.catalog.data_dir().map(|dir| dir.join(STOP_FILE_NAME));
         let mut replication = String::new();
         loop {
@@ -1244,7 +1249,7 @@ impl LoopbackServer {
                 log::write(LogLevel::Info, &now);
                 replication = now;
             }
-            if let Some(requested_by) = self.cancel_registry.shutdown_requested() {
+            if let Some(requested_by) = self.cancel_registry.shutdown_requested().or_else(&other) {
                 return requested_by;
             }
             if let Some(file) = stop_file.as_ref().filter(|file| file.exists()) {

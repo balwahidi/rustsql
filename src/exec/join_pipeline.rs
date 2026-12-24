@@ -306,6 +306,7 @@ impl SecOp<'_> {
             true,
             end.as_deref(),
             false,
+            None,
             &mut |row| {
                 let read = entries.push(&RowRef::values(row)).and_then(|()| {
                     if entries.len().is_multiple_of(256) {
@@ -1895,6 +1896,7 @@ pub(super) fn run_join<'q>(
                     let reads_entries = *covering
                         && unchanged
                         && matches!(env.store, QueryStore::Persistent { .. })
+                        && key_elsewhere(&bt.table_name).is_none()
                         && !bt.schema.has_virtual_column();
                     Op::Sec(Box::new(SecOp {
                         bt,

@@ -12,7 +12,7 @@ use crate::storage::format::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::{PageStore, open_private_file};
+use crate::storage::pager::{PageStore, PageWriter, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -117,55 +117,45 @@ impl WalFrameKind {
 /// Adjacent differing runs separated by `<= 4` unchanged bytes are coalesced into a single run to
 /// avoid paying an extra 4-byte run header.
 pub fn encode_page_delta(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<u8> {
+    const WORD: usize = 8;
+    const BLOCK: usize = 64;
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(&0u16.to_le_bytes()); // placeholder for run_count
     let mut run_count: u16 = 0;
+    let mut run: Option<(usize, usize)> = None;
+    let mut close = |(start, end): (usize, usize)| {
+        out.extend_from_slice(&(start as u16).to_le_bytes());
+        out.extend_from_slice(&((end - start) as u16).to_le_bytes());
+        out.extend_from_slice(&next[start..end]);
+        run_count += 1;
+    };
 
-    let mut i = 0usize;
-    while i < PAGE_SIZE {
-        // Fast-skip identical 64-byte and 8-byte blocks across unchanged page regions.
-        while i + 64 <= PAGE_SIZE && prev[i..i + 64] == next[i..i + 64] {
-            i += 64;
+    for block in (0..PAGE_SIZE).step_by(BLOCK) {
+        if prev[block..block + BLOCK] == next[block..block + BLOCK] {
+            continue;
         }
-        while i + 8 <= PAGE_SIZE && prev[i..i + 8] == next[i..i + 8] {
-            i += 8;
-        }
-        while i < PAGE_SIZE && prev[i] == next[i] {
-            i += 1;
-        }
-        if i >= PAGE_SIZE {
-            break;
-        }
-
-        let run_start = i;
-        let mut run_end = i + 1;
-        i += 1;
-
-        // Extend run, coalescing unchanged gaps of <= DELTA_COALESCE_GAP (4) bytes.
-        while i < PAGE_SIZE {
-            if prev[i] != next[i] {
-                run_end = i + 1;
-                i += 1;
-            } else {
-                let gap_start = i;
-                while i < PAGE_SIZE && prev[i] == next[i] && (i - gap_start) <= DELTA_COALESCE_GAP {
-                    i += 1;
-                }
-                if i < PAGE_SIZE && prev[i] != next[i] && (i - gap_start) <= DELTA_COALESCE_GAP {
-                    run_end = i + 1;
-                    i += 1;
-                } else {
-                    break;
-                }
+        for at in (block..block + BLOCK).step_by(WORD) {
+            let word = |page: &[u8; PAGE_SIZE]| {
+                u64::from_le_bytes(page[at..at + WORD].try_into().expect("eight bytes"))
+            };
+            let mut changed = word(prev) ^ word(next);
+            while changed != 0 {
+                let byte = changed.trailing_zeros() as usize / 8;
+                changed &= !(0xFF << (byte * 8));
+                let byte = at + byte;
+                run = match run {
+                    Some((start, end)) if byte - end <= DELTA_COALESCE_GAP => {
+                        Some((start, byte + 1))
+                    }
+                    open => {
+                        open.into_iter().for_each(&mut close);
+                        Some((byte, byte + 1))
+                    }
+                };
             }
         }
-
-        let run_len = run_end - run_start;
-        out.extend_from_slice(&(run_start as u16).to_le_bytes());
-        out.extend_from_slice(&(run_len as u16).to_le_bytes());
-        out.extend_from_slice(&next[run_start..run_end]);
-        run_count += 1;
     }
+    run.into_iter().for_each(&mut close);
 
     out[0..2].copy_from_slice(&run_count.to_le_bytes());
     out
@@ -2252,6 +2242,20 @@ impl PageStore for FaultPageStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.db_pending.truncate((page_count as usize) * PAGE_SIZE);
         Ok(())
+    }
+
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        Ok(Some(Box::new(self.clone())))
+    }
+}
+
+impl PageWriter for FaultPageStore {
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        PageStore::write_page(self, page_id, buf)
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.sync_all()
     }
 }
 
@@ -4998,6 +5002,54 @@ mod tests {
         let mut ps2 = MemPageStore::new();
         let err = recover(&mut ps2, &mut corrupt_wal).unwrap_err();
         assert!(matches!(err, StorageError::CorruptChecksum { .. }));
+    }
+
+    /// The runs that the rule in the comment of `encode_page_delta` gives, byte by byte.
+    fn delta_byte_by_byte(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<u8> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for at in (0..PAGE_SIZE).filter(|&at| prev[at] != next[at]) {
+            match runs.last_mut() {
+                Some((_, end)) if at - *end <= DELTA_COALESCE_GAP => *end = at + 1,
+                _ => runs.push((at, at + 1)),
+            }
+        }
+        let mut out = (runs.len() as u16).to_le_bytes().to_vec();
+        for (start, end) in runs {
+            out.extend_from_slice(&(start as u16).to_le_bytes());
+            out.extend_from_slice(&((end - start) as u16).to_le_bytes());
+            out.extend_from_slice(&next[start..end]);
+        }
+        out
+    }
+
+    #[test]
+    fn page_delta_has_the_runs_that_a_comparison_of_each_byte_gives() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % below
+        };
+        for round in 0..400 {
+            let mut prev = [0u8; PAGE_SIZE];
+            prev.iter_mut().for_each(|b| *b = random(256) as u8);
+            let mut next = prev;
+            for _ in 0..random(1 + round) {
+                let (at, len) = (random(PAGE_SIZE), 1 + random(24));
+                let end = (at + len).min(PAGE_SIZE);
+                next[at..end].iter_mut().for_each(|b| *b = random(4) as u8);
+            }
+            for edge in [0, PAGE_SIZE - 1] {
+                next[edge] ^= random(2) as u8;
+            }
+            assert!(
+                encode_page_delta(&prev, &next) == delta_byte_by_byte(&prev, &next),
+                "round {round}"
+            );
+        }
+        let (prev, next) = ([0u8; PAGE_SIZE], [1u8; PAGE_SIZE]);
+        assert!(encode_page_delta(&prev, &next) == delta_byte_by_byte(&prev, &next));
     }
 
     #[test]

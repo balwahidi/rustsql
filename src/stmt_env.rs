@@ -122,17 +122,22 @@ pub(crate) fn has_timestamp(columns: &[ColumnDef]) -> bool {
     columns.iter().any(|c| c.col_type == ColumnType::Timestamp)
 }
 
+/// Moves the `TIMESTAMP` values of a row by `by_us` microseconds.
+pub(crate) fn shift_timestamps(columns: &[ColumnDef], row: &mut [Value], by_us: i64) {
+    for (col, v) in columns.iter().zip(row) {
+        if col.col_type == ColumnType::Timestamp
+            && let Some(new) = shifted(v, by_us)
+        {
+            *v = new;
+        }
+    }
+}
+
 /// Converts a whole row of session values to stored values, in place.
 pub fn row_to_storage(columns: &[ColumnDef], row: &mut [Value]) {
     let off = tz_offset_us();
     if off != 0 {
-        for (col, v) in columns.iter().zip(row) {
-            if col.col_type == ColumnType::Timestamp
-                && let Some(new) = shifted(v, -off)
-            {
-                *v = new;
-            }
-        }
+        shift_timestamps(columns, row, -off);
     }
 }
 
@@ -140,13 +145,7 @@ pub fn row_to_storage(columns: &[ColumnDef], row: &mut [Value]) {
 pub fn row_to_session(columns: &[ColumnDef], row: &mut [Value]) {
     let off = tz_offset_us();
     if off != 0 {
-        for (col, v) in columns.iter().zip(row) {
-            if col.col_type == ColumnType::Timestamp
-                && let Some(new) = shifted(v, off)
-            {
-                *v = new;
-            }
-        }
+        shift_timestamps(columns, row, off);
     }
 }
 

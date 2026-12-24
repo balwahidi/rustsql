@@ -518,6 +518,9 @@ impl Check<'_> {
     /// The columns for which the account has `privilege`, or `None` for the whole table.
     fn allowed(&self, source: &Source, privilege: Privilege) -> Option<Vec<String>> {
         let db = source.db.as_deref()?;
+        if self.session.is_temporary_name(Some(db), &source.table) {
+            return None;
+        }
         let on_table =
             (self.store).privileges_on(&self.user, &self.host, Some(db), Some(&source.table));
         if on_table.contains(privilege) {

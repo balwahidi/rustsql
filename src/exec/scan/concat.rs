@@ -33,7 +33,7 @@ impl<'e> Concat<'e> {
         };
         let env = &compiler.env;
         let collation = |e: &Expr<'_>| {
-            let derived = infer_expr_collation(e, Some(env.scope), None, env.ctx).ok()?;
+            let derived = env.collation(e).ok()?;
             Some(derived.collation)
         };
         let parts = exprs

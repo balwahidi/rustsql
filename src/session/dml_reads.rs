@@ -75,7 +75,8 @@ impl Session {
         let db = target.schema_name().or(self.config.database.as_deref());
         let host = self.config.current_host.as_str();
         let table = target.table_name();
-        let may_select = store.has_privilege(user, host, db, Some(table), Privilege::SELECT);
+        let may_select =
+            (self.grants(store)).has_privilege(user, host, db, Some(table), Privilege::SELECT);
         let through_view = self.check_invoker_view(db.unwrap_or_default(), table);
         if may_select && through_view.is_ok() {
             return Ok(());
