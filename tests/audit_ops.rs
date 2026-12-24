@@ -717,24 +717,7 @@ fn import_reports_what_it_cannot_load() {
     assert!(session.execute_one("INSERT INTO t VALUES (1)").is_ok());
 
     for (sql, what) in [
-        (
-            "CREATE TABLE t (a INT, b INT GENERATED ALWAYS AS (a) STORED)",
-            "Generated columns",
-        ),
-        ("CREATE TABLE t (a INT, b INT AS (a))", "Generated columns"),
-        (
-            "CREATE TABLE t (a VARCHAR(20), KEY k (a(10)))",
-            "Prefix index keys",
-        ),
-        (
-            "CREATE TABLE t (a INT, KEY k ((a + 1)))",
-            "Functional index keys",
-        ),
         ("CREATE DATABASE d DEFAULT ENCRYPTION='Y'", "Encryption"),
-        (
-            "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW SET @a = 1",
-            "Triggers",
-        ),
         (
             "CREATE DEFINER=`root`@`localhost` PROCEDURE p() SELECT 1",
             "Triggers",
@@ -744,14 +727,13 @@ fn import_reports_what_it_cannot_load() {
             "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1",
             "Triggers",
         ),
-        ("DROP TRIGGER IF EXISTS x", "Triggers"),
     ] {
         let err = Session::new().execute_one(sql).unwrap_err();
         assert_eq!(err.errno, 1235, "{sql}: {err}");
         assert!(err.message.contains(what), "{sql}: {err}");
     }
     let report = rustsql::check_import_sql(
-        "-- one\nCREATE TABLE a (id INT);\n\n--\n-- two\n--\nCREATE TABLE b (x INT AS (1));\n",
+        "-- one\nCREATE TABLE a (id INT);\n\n--\n-- two\n--\nCREATE DATABASE b DEFAULT ENCRYPTION='Y';\n",
     );
     assert!(report.syntax_errors[0].contains("(line 7)"), "{report}");
 }

@@ -9,14 +9,14 @@ use crate::ast::{
     ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode, GeneratedColAst, GrantTarget,
     Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt,
     IntervalUnit, JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode,
-    LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt,
-    OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
-    SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget,
-    SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection,
-    Statement, SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef,
-    TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
-    TriggerTiming, UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound,
-    WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
+    LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
+    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
+    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
+    SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
+    TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt, TriggerTiming,
+    UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
+    WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{GeneratedStorage, IndexKind, OnDeleteAction};
 use crate::collation::Collation;
@@ -716,6 +716,8 @@ impl<'a> Parser<'a> {
             } else if self.is_kw("SQL") || self.is_kw("VIEW") {
                 self.parse_create_view_body(false, start_span)
                     .map(|v| Statement::CreateView(Box::new(v)))
+            } else if let Some(err) = self.stored_program_error() {
+                Err(err)
             } else {
                 Err(self.unexpected_token("TRIGGER or VIEW"))
             }
@@ -2025,10 +2027,7 @@ impl<'a> Parser<'a> {
 
     fn unsupported_column_attribute(&self) -> Option<SqlError> {
         self.is_kw("INVISIBLE").then(|| {
-            SqlError::unsupported(
-                "Invisible columns not supported",
-                Some(self.current.span),
-            )
+            SqlError::unsupported("Invisible columns not supported", Some(self.current.span))
         })
     }
 

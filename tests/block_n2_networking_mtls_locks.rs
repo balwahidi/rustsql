@@ -1649,6 +1649,7 @@ fn round1_audit_lock_tables_privs_readonly_fk_views_and_ddl_deadlocks() {
     a.exec_ok("INSERT INTO parent VALUES (1)");
     a.exec_ok("INSERT INTO child VALUES (10, 1)");
     b.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
+    b.exec_ok("SET SESSION lock_wait_timeout = 1");
     c.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
 
     // 1. LOCK TABLES v1 WRITE enforces base-table SELECT + UPDATE privileges (1142).
@@ -1719,18 +1720,20 @@ fn round1_audit_lock_tables_privs_readonly_fk_views_and_ddl_deadlocks() {
 
     // 8. DDL against open BEGIN; SELECT * FROM unrelated times out cleanly with 1205 (no hang).
     a.exec_ok("BEGIN");
-    let _ = a.query_rows("SELECT * FROM t2");
-    b.expect_err("CREATE TABLE t3 (id INT PRIMARY KEY)", 1205);
+    let _ = a.query_rows("SELECT * FROM t1");
+    // As in MySQL, only DDL on a table the transaction has used waits for it.
+    b.exec_ok("CREATE TABLE t3 (id INT PRIMARY KEY)");
+    b.exec_ok("DROP TABLE t3");
     b.expect_err("ALTER TABLE t1 ADD COLUMN extra INT", 1205);
     b.expect_err("DROP TABLE t1", 1205);
     a.exec_ok("ROLLBACK");
 
-    // 9. AB-BA deadlock: B holds LOCK TABLES t1 WRITE and runs ALTER TABLE t1, while C holds
-    //    L0::read (BEGIN; SELECT * FROM t2) and requests SELECT * FROM t1 -> breaks with 1205.
+    // 9. B holds LOCK TABLES t1 WRITE and runs ALTER TABLE t1 while C has a transaction on t2
+    //    only. As in MySQL the ALTER does not wait for C, and C cannot read t1.
     b.exec_ok("LOCK TABLES t1 WRITE");
     c.exec_ok("BEGIN");
     let _ = c.query_rows("SELECT * FROM t2");
-    b.expect_err("ALTER TABLE t1 ADD COLUMN extra INT", 1205);
+    b.exec_ok("ALTER TABLE t1 ADD COLUMN extra INT");
     c.expect_err("SELECT * FROM t1", 1205);
     c.exec_ok("ROLLBACK");
     b.exec_ok("UNLOCK TABLES");
