@@ -1,7 +1,9 @@
+mod aggregates;
 mod column_rules;
 mod correlated;
 mod first_rows;
 mod functions;
+mod json_table;
 mod operators;
 mod ordered;
 mod rollup;
@@ -16,6 +18,7 @@ pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
 use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows, matched_rows};
 pub(crate) use functions::StatementOutcome;
+pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
 
@@ -31,8 +34,8 @@ use std::time::{Duration, Instant};
 use crate::ast::{
     AggFunc, BinaryOp, CastType, CteDef, ExplainFormat, ExplainOptions, Expr, ExprKind, Ident,
     IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt,
-    SetOpKind, SetOpQuery, SortDirection, SubqueryQuantifier, SysVarScope, TableRef, TableSource,
-    WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
+    SetOpKind, SetOpQuery, SortDirection, StatFunc, SubqueryQuantifier, SysVarScope, TableRef,
+    TableSource, WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, Table, TableSchema, ViewDef, encode_storage_table_key,
@@ -1631,6 +1634,14 @@ fn bytes_to_u64_be(bytes: &[u8]) -> Option<u64> {
 /// The text of a `CONCAT`, `CAST` or `LENGTH` operand. MySQL shortens a computed `DOUBLE` more
 /// than the value of a column.
 fn argument_text<'v>(expr: &Expr<'_>, v: &'v EvalValue<'_>) -> Cow<'v, str> {
+    if matches!(v, EvalValue::DateTime(_) | EvalValue::Time(_))
+        && let Some(fsp) = functions::datetime::written_precision(expr)
+    {
+        return Cow::Owned(functions::datetime::with_precision(
+            eval_value_to_string(v),
+            fsp,
+        ));
+    }
     match v {
         EvalValue::Float(f) if !matches!(expr.kind, ExprKind::Column { .. }) => {
             Cow::Owned(format_f64_width(*f, F64_TEXT_WIDTH).unwrap_or_else(|| format_f64(*f)))
@@ -7534,6 +7545,7 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
                 AggFunc::Max => "max",
                 AggFunc::JsonArrayAgg => "json_arrayagg",
                 AggFunc::JsonObjectAgg => "json_objectagg",
+                AggFunc::Stat(stat) => stat.name(),
             };
             let dist = if *distinct { "distinct " } else { "" };
             let arg_s: Vec<String> = args.iter().map(|a| format_expr_brief(a, scope)).collect();
@@ -8241,15 +8253,6 @@ enum ScalarFunc {
     Floor,
     Ceil,
     Mod,
-    Now,
-    CurrentDate,
-    Year,
-    Month,
-    Day,
-    Hour,
-    Minute,
-    Second,
-    DateDiff,
     RegexpLike,
     Database,
     Version,
@@ -8276,14 +8279,6 @@ enum ScalarFunc {
     FindInSet,
     Field,
     SubstringIndex,
-    Microsecond,
-    TimeToSec,
-    SecToTime,
-    TimeDiff,
-    AddTime,
-    SubTime,
-    Time,
-    CurTime,
     /// A function of the registry in `exec/functions/`.
     Registry(&'static functions::Function),
     /// An operator that the parser writes as a call, or a temporal literal.
@@ -8326,17 +8321,6 @@ const SCALAR_FUNCS: &[(&str, ScalarFunc)] = &[
     ("CEIL", ScalarFunc::Ceil),
     ("CEILING", ScalarFunc::Ceil),
     ("MOD", ScalarFunc::Mod),
-    ("NOW", ScalarFunc::Now),
-    ("CURRENT_TIMESTAMP", ScalarFunc::Now),
-    ("CURRENT_DATE", ScalarFunc::CurrentDate),
-    ("YEAR", ScalarFunc::Year),
-    ("MONTH", ScalarFunc::Month),
-    ("DAY", ScalarFunc::Day),
-    ("DAYOFMONTH", ScalarFunc::Day),
-    ("HOUR", ScalarFunc::Hour),
-    ("MINUTE", ScalarFunc::Minute),
-    ("SECOND", ScalarFunc::Second),
-    ("DATEDIFF", ScalarFunc::DateDiff),
     ("REGEXP_LIKE", ScalarFunc::RegexpLike),
     ("DATABASE", ScalarFunc::Database),
     ("SCHEMA", ScalarFunc::Database),
@@ -8362,15 +8346,6 @@ const SCALAR_FUNCS: &[(&str, ScalarFunc)] = &[
     ("FIND_IN_SET", ScalarFunc::FindInSet),
     ("FIELD", ScalarFunc::Field),
     ("SUBSTRING_INDEX", ScalarFunc::SubstringIndex),
-    ("MICROSECOND", ScalarFunc::Microsecond),
-    ("TIME_TO_SEC", ScalarFunc::TimeToSec),
-    ("SEC_TO_TIME", ScalarFunc::SecToTime),
-    ("TIMEDIFF", ScalarFunc::TimeDiff),
-    ("ADDTIME", ScalarFunc::AddTime),
-    ("SUBTIME", ScalarFunc::SubTime),
-    ("TIME", ScalarFunc::Time),
-    ("CURTIME", ScalarFunc::CurTime),
-    ("CURRENT_TIME", ScalarFunc::CurTime),
 ];
 
 fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
@@ -8382,8 +8357,7 @@ impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
             Self::Operator(op) => return op.check_arity(argc, span),
-            Self::CurrentDate | Self::Database | Self::Version => argc == 0,
-            Self::Now | Self::CurTime => matches!(argc, 0 | 1),
+            Self::Database | Self::Version => argc == 0,
             Self::Lower
             | Self::Upper
             | Self::Length
@@ -8400,29 +8374,15 @@ impl ScalarFunc {
             | Self::Reverse
             | Self::Abs
             | Self::Floor
-            | Self::Ceil
-            | Self::Year
-            | Self::Month
-            | Self::Day
-            | Self::Hour
-            | Self::Minute
-            | Self::Second
-            | Self::Microsecond
-            | Self::TimeToSec
-            | Self::SecToTime
-            | Self::Time => argc == 1,
+            | Self::Ceil => argc == 1,
             Self::IfNull
             | Self::NullIf
             | Self::Left
             | Self::Right
             | Self::Instr
             | Self::Mod
-            | Self::DateDiff
             | Self::Strcmp
-            | Self::FindInSet
-            | Self::TimeDiff
-            | Self::AddTime
-            | Self::SubTime => argc == 2,
+            | Self::FindInSet => argc == 2,
             Self::If | Self::Replace | Self::Lpad | Self::Rpad | Self::SubstringIndex => argc == 3,
             Self::Field => argc >= 2,
             Self::Round | Self::JsonLength | Self::JsonKeys => matches!(argc, 1 | 2),
@@ -8444,29 +8404,6 @@ impl ScalarFunc {
         } else {
             Err(SqlError::incorrect_param_count(name, Some(span)))
         }
-    }
-}
-
-fn parse_now_fsp_arg(name: &str, args: &[Expr<'_>], span: Span) -> Result<u8, SqlError> {
-    if args.is_empty() {
-        return Ok(0);
-    }
-    if args.len() != 1 {
-        return Err(SqlError::incorrect_param_count(name, Some(span)));
-    }
-    match &args[0].kind {
-        ExprKind::IntLit(v) if (0..=6).contains(v) => Ok(*v as u8),
-        ExprKind::IntLit(v) if *v > 6 => Err(SqlError::new(
-            ErrorCategory::Syntax,
-            1426,
-            "42000",
-            format!("Too-big precision {v} specified for '{name}'. Maximum is 6."),
-            Some(args[0].span),
-        )),
-        _ => Err(SqlError::syntax(
-            format!("Invalid {name} fractional seconds precision; expected integer literal 0..=6"),
-            Some(args[0].span),
-        )),
     }
 }
 
@@ -9043,9 +8980,6 @@ fn validate_expr_full(
             let func =
                 resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
             func.validate_arity(name, args.len(), expr.span)?;
-            if func == ScalarFunc::Now {
-                parse_now_fsp_arg(name, args, expr.span)?;
-            }
             for a in args {
                 validate_expr_full(
                     a,
@@ -9496,6 +9430,31 @@ fn arithmetic_type(op: BinaryOp, lt: ColumnType, rt: ColumnType) -> ColumnType {
     }
 }
 
+/// The number `SUM` and `AVG` read from a string or a temporal value.
+fn summand(val: &EvalValue<'_>) -> EvalValue<'static> {
+    match val {
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
+            // `2024-01-02 03:04:05.5` is the number 20240102030405.5.
+            let mut unscaled: i128 = 0;
+            let mut scale = 0u8;
+            let mut dot = false;
+            let text = eval_value_to_string(val);
+            for c in text.chars() {
+                if let Some(d) = c.to_digit(10) {
+                    unscaled = unscaled * 10 + i128::from(d);
+                    scale += u8::from(dot);
+                }
+                dot |= c == '.';
+            }
+            if text.starts_with('-') {
+                unscaled = -unscaled;
+            }
+            EvalValue::Decimal(DecimalVal::new(unscaled, scale))
+        }
+        v => EvalValue::Float(parse_leading_f64_mysql(&eval_value_to_string(v))),
+    }
+}
+
 /// `SUM` and `AVG` are exact for exact arguments (22 more digits for `SUM`, 4 more digits of
 /// precision and scale for `AVG`) and `DOUBLE` for everything else.
 fn sum_or_avg_type(arg: ColumnType, avg: bool) -> ColumnType {
@@ -9509,6 +9468,9 @@ fn sum_or_avg_type(arg: ColumnType, avg: bool) -> ColumnType {
         ColumnType::MediumInt | ColumnType::MediumIntUnsigned => (8, 0),
         ColumnType::Int | ColumnType::IntUnsigned => (10, 0),
         ColumnType::BigIntUnsigned => (20, 0),
+        ColumnType::Date => (8, 0),
+        ColumnType::DateTime | ColumnType::Timestamp => (14, 0),
+        ColumnType::Time => (7, 0),
         _ => (19, 0),
     };
     let (more_digits, more_scale) = if avg { (4, 4) } else { (22, 0) };
@@ -9877,6 +9839,17 @@ fn arg_types<'e, 'a>(
             col,
             not_null,
             collation: infer_expr_collation(expr, scope, None, ctx)?,
+            fsp: infer_expr_temporal_fsp(
+                expr,
+                scope,
+                None,
+                store,
+                outer,
+                ctes,
+                Some(ctx),
+                params,
+                depth,
+            ),
         });
     }
     Ok(types)
@@ -10150,7 +10123,7 @@ fn infer_expr_type(
                 CastType::Binary(n) => ColumnType::VarBinary(n.unwrap_or(64)),
                 CastType::Double => ColumnType::Double,
                 CastType::Date => ColumnType::Date,
-                CastType::DateTime => ColumnType::DateTime,
+                CastType::DateTime(_) => ColumnType::DateTime,
                 CastType::Time(_) => ColumnType::Time,
                 CastType::Json => ColumnType::Json,
                 CastType::Year => ColumnType::Year,
@@ -10447,43 +10420,10 @@ fn infer_expr_type(
                     let out_ct = arithmetic_type(BinaryOp::Mod, lt, rt);
                     Ok((out_ct, false))
                 }
-                ScalarFunc::Now => {
-                    parse_now_fsp_arg(name, args, expr.span)?;
-                    Ok((ColumnType::DateTime, true))
-                }
-                ScalarFunc::CurTime => {
-                    parse_now_fsp_arg(name, args, expr.span)?;
-                    Ok((ColumnType::Time, true))
-                }
-                ScalarFunc::SecToTime | ScalarFunc::TimeDiff | ScalarFunc::Time => {
-                    Ok((ColumnType::Time, false))
-                }
-                ScalarFunc::AddTime | ScalarFunc::SubTime => {
-                    let (ct0, _) =
-                        infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
-                    if matches!(
-                        ct0,
-                        ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Date
-                    ) {
-                        Ok((ColumnType::DateTime, false))
-                    } else {
-                        Ok((ColumnType::Time, false))
-                    }
-                }
                 ScalarFunc::SubstringIndex => Ok((ColumnType::Varchar(255), false)),
-                ScalarFunc::CurrentDate => Ok((ColumnType::Date, true)),
-                ScalarFunc::Year
-                | ScalarFunc::Month
-                | ScalarFunc::Day
-                | ScalarFunc::Hour
-                | ScalarFunc::Minute
-                | ScalarFunc::Second
-                | ScalarFunc::Microsecond
-                | ScalarFunc::TimeToSec
-                | ScalarFunc::Strcmp
+                ScalarFunc::Strcmp
                 | ScalarFunc::FindInSet
                 | ScalarFunc::Field
-                | ScalarFunc::DateDiff
                 | ScalarFunc::RegexpLike => Ok((ColumnType::BigInt, false)),
                 ScalarFunc::Database => Ok((ColumnType::Varchar(64), false)),
                 ScalarFunc::Version => Ok((
@@ -10562,14 +10502,31 @@ fn infer_expr_type(
                 Ok((ct, false))
             }
             AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => Ok((ColumnType::Json, false)),
+            AggFunc::Stat(stat) => {
+                let arg = match args.first() {
+                    Some(a) => infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0,
+                    None => ColumnType::BigInt,
+                };
+                Ok(stat_type(*stat, arg))
+            }
         },
         ExprKind::Window { func, args, .. } => match func {
+            WindowFunc::PercentRank | WindowFunc::CumeDist => Ok((ColumnType::Double, true)),
+            WindowFunc::Ntile => Ok((ColumnType::BigIntUnsigned, false)),
+            WindowFunc::Agg(AggFunc::Stat(stat)) => {
+                let arg = match args.first() {
+                    Some(a) => infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0,
+                    None => ColumnType::BigInt,
+                };
+                Ok(stat_type(*stat, arg))
+            }
+            WindowFunc::Agg(_) => Ok((ColumnType::Json, false)),
             WindowFunc::RowNumber
             | WindowFunc::Rank
             | WindowFunc::DenseRank
             | WindowFunc::CountStar
             | WindowFunc::Count => Ok((ColumnType::BigInt, true)),
-            WindowFunc::FirstValue | WindowFunc::LastValue => {
+            WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
                 let (ct, _) = if let Some(a) = args.first() {
                     infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?
                 } else {
@@ -10617,20 +10574,14 @@ fn infer_expr_type(
             let (base_ct, _) =
                 infer_expr_type(base, scope, store, outer, ctes, ctx, params, depth)?;
             let _ = infer_expr_type(amount, scope, store, outer, ctes, ctx, params, depth)?;
-            let is_date_unit = matches!(
-                unit,
-                IntervalUnit::Day
-                    | IntervalUnit::Week
-                    | IntervalUnit::Month
-                    | IntervalUnit::Quarter
-                    | IntervalUnit::Year
-            );
             let out_ct = match base_ct {
-                ColumnType::Date if is_date_unit => ColumnType::Date,
+                ColumnType::Date if !unit.has_time_field() => ColumnType::Date,
                 ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
                     ColumnType::DateTime
                 }
-                _ => ColumnType::Varchar(26),
+                ColumnType::Time if !unit.has_date_field() => ColumnType::Time,
+                ColumnType::Time => ColumnType::DateTime,
+                _ => ColumnType::Char(29),
             };
             Ok((out_ct, false))
         }
@@ -10802,7 +10753,11 @@ fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlE
         EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
             Ok(JsonValue::String(label.as_ref().to_owned()))
         }
-        EvalValue::Time(us) => Ok(JsonValue::String(format_time(*us))),
+        // Temporal values carry six fractional digits into a document.
+        EvalValue::Time(us) => Ok(JsonValue::String(functions::datetime::with_precision(
+            format_time(*us),
+            6,
+        ))),
         EvalValue::Float32(f) => {
             if !f.is_finite() {
                 return Err(SqlError::invalid_json_text(
@@ -10827,14 +10782,22 @@ fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlE
             {
                 Ok(JsonValue::Int(i))
             } else {
-                Ok(JsonValue::Double(normalize_f64(d.to_f64())))
+                Ok(JsonValue::Decimal(*d))
             }
         }
         EvalValue::Date(days) => Ok(JsonValue::String(format_date(*days))),
-        EvalValue::DateTime(us) => Ok(JsonValue::String(format_datetime(*us))),
+        EvalValue::DateTime(us) => Ok(JsonValue::String(functions::datetime::with_precision(
+            format_datetime(*us),
+            6,
+        ))),
         EvalValue::Text(s) => Ok(JsonValue::String(s.as_ref().to_owned())),
         EvalValue::Json(s) => parse_json(s, Some(span)),
-        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+        // Bytes are not text: MySQL keeps them as an opaque value.
+        EvalValue::Bytes(b) => Ok(JsonValue::String(format!(
+            "base64:type15:{}",
+            functions::encode_base64(b).replace('\n', "")
+        ))),
+        EvalValue::RawStringBytes(b) => {
             Ok(JsonValue::String(String::from_utf8_lossy(b).into_owned()))
         }
     }
@@ -11162,7 +11125,6 @@ fn derive_collation(
                 | ScalarFunc::JsonInsert
                 | ScalarFunc::JsonReplace
                 | ScalarFunc::JsonRemove => Ok(json),
-                ScalarFunc::AddTime | ScalarFunc::SubTime => Ok(temporal(derive!(first))),
                 ScalarFunc::Database | ScalarFunc::Version => Ok(conn_coercible()),
                 ScalarFunc::Length
                 | ScalarFunc::CharLength
@@ -11174,21 +11136,6 @@ fn derive_collation(
                 | ScalarFunc::Floor
                 | ScalarFunc::Ceil
                 | ScalarFunc::Mod
-                | ScalarFunc::Now
-                | ScalarFunc::CurrentDate
-                | ScalarFunc::CurTime
-                | ScalarFunc::Time
-                | ScalarFunc::SecToTime
-                | ScalarFunc::TimeDiff
-                | ScalarFunc::TimeToSec
-                | ScalarFunc::Year
-                | ScalarFunc::Month
-                | ScalarFunc::Day
-                | ScalarFunc::Hour
-                | ScalarFunc::Minute
-                | ScalarFunc::Second
-                | ScalarFunc::Microsecond
-                | ScalarFunc::DateDiff
                 | ScalarFunc::RegexpLike
                 | ScalarFunc::JsonValid
                 | ScalarFunc::JsonLength
@@ -11213,14 +11160,17 @@ fn derive_collation(
             },
             AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => Ok(json),
             AggFunc::CountStar | AggFunc::Count | AggFunc::Sum | AggFunc::Avg => Ok(numeric),
+            AggFunc::Stat(_) => Ok(numeric),
         },
         ExprKind::Window { func, args, .. } => match func {
-            WindowFunc::Min | WindowFunc::Max | WindowFunc::FirstValue | WindowFunc::LastValue => {
-                match args.first() {
-                    Some(a0) => Ok(derive!(a0)),
-                    None => Ok(numeric),
-                }
-            }
+            WindowFunc::Min
+            | WindowFunc::Max
+            | WindowFunc::FirstValue
+            | WindowFunc::LastValue
+            | WindowFunc::NthValue => match args.first() {
+                Some(a0) => Ok(derive!(a0)),
+                None => Ok(numeric),
+            },
             // The value and the default, not the offset between them.
             WindowFunc::Lag | WindowFunc::Lead => Ok(aggregate!(args.iter().step_by(2))),
             WindowFunc::RowNumber
@@ -11229,7 +11179,12 @@ fn derive_collation(
             | WindowFunc::CountStar
             | WindowFunc::Count
             | WindowFunc::Sum
-            | WindowFunc::Avg => Ok(numeric),
+            | WindowFunc::Avg
+            | WindowFunc::PercentRank
+            | WindowFunc::CumeDist
+            | WindowFunc::Ntile => Ok(numeric),
+            WindowFunc::Agg(AggFunc::Stat(_)) => Ok(numeric),
+            WindowFunc::Agg(_) => Ok(json),
         },
         ExprKind::GroupConcat { exprs, .. } => Ok(text(aggregate!(exprs))),
         _ => Ok(numeric),
@@ -11260,7 +11215,7 @@ fn infer_expr_temporal_fsp(
 ) -> u8 {
     match &expr.kind {
         ExprKind::Cast {
-            target: CastType::Time(fsp),
+            target: CastType::Time(fsp) | CastType::DateTime(fsp),
             ..
         } => (*fsp).min(6),
         ExprKind::StrLit(s) => {
@@ -11383,21 +11338,29 @@ fn infer_expr_temporal_fsp(
             }
             0
         }
+        ExprKind::DateAddSub {
+            base, amount, unit, ..
+        } => {
+            let fsp = |e| {
+                infer_expr_temporal_fsp(e, scope, aliases, store, outer, ctes, ctx, params, depth)
+            };
+            let of_unit = match unit {
+                IntervalUnit::Microsecond => 6,
+                unit if unit.ends_in_microseconds() => 6,
+                IntervalUnit::Second => fsp(amount),
+                _ => 0,
+            };
+            of_unit.max(fsp(base))
+        }
         ExprKind::FuncCall { name, args } => {
             let upper = name.to_ascii_uppercase();
             match upper.as_str() {
-                "CURTIME" | "CURRENT_TIME" => match args.first().map(|a| &a.kind) {
-                    Some(ExprKind::IntLit(n)) => (*n).clamp(0, 6) as u8,
-                    _ => 0,
-                },
-                "TIME" | "SEC_TO_TIME" | "TIME LITERAL" | "TIMESTAMP LITERAL" => {
-                    args.first().map_or(0, |a| {
-                        infer_expr_temporal_fsp(
-                            a, scope, aliases, store, outer, ctes, ctx, params, depth,
-                        )
-                    })
-                }
-                "TIMEDIFF" | "ADDTIME" | "SUBTIME" | "COALESCE" | "IFNULL" | "NULLIF" => args
+                "TIME LITERAL" | "TIMESTAMP LITERAL" => args.first().map_or(0, |a| {
+                    infer_expr_temporal_fsp(
+                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                    )
+                }),
+                "COALESCE" | "IFNULL" | "NULLIF" => args
                     .iter()
                     .map(|a| {
                         infer_expr_temporal_fsp(
@@ -11412,7 +11375,22 @@ fn infer_expr_temporal_fsp(
                 .max(infer_expr_temporal_fsp(
                     &args[2], scope, aliases, store, outer, ctes, ctx, params, depth,
                 )),
-                _ => 0,
+                // A function of the registry says how many digits its result has.
+                _ => match (resolve_scalar_func(name), ctx) {
+                    (Some(ScalarFunc::Registry(f)), Some(ctx)) => {
+                        registry_result_type(f, args, scope, store, outer, ctes, ctx, params, depth)
+                            .ok()
+                            .filter(|t| {
+                                matches!(
+                                    t.col,
+                                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                                )
+                            })
+                            .and_then(|t| t.decimals)
+                            .unwrap_or(0)
+                    }
+                    _ => 0,
+                },
             }
         }
         ExprKind::Case {
@@ -12303,9 +12281,10 @@ fn eval_cast_to_i128(
 fn eval_cast_value(
     val: EvalValue<'_>,
     target: CastType,
-    strict_mode: bool,
+    ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
+    let strict_mode = ctx.config.strict_mode;
     if matches!(val, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
@@ -12322,12 +12301,11 @@ fn eval_cast_value(
         }
         CastType::Unsigned => {
             let n = eval_cast_to_i128(&val, "UNSIGNED", strict_mode, span)?;
-            if n < 0 {
-                return Err(SqlError::scalar_out_of_range(
-                    format!("UNSIGNED value is out of range: {n}"),
-                    Some(span),
-                ));
-            }
+            // A negative integer is read as its two's complement.
+            let n = match i64::try_from(n) {
+                Ok(v) if v < 0 => i128::from(v as u64),
+                _ => n,
+            };
             let u = u64::try_from(n).map_err(|_| {
                 SqlError::scalar_out_of_range(
                     format!("UNSIGNED value is out of range: {n}"),
@@ -12336,32 +12314,7 @@ fn eval_cast_value(
             })?;
             Ok(EvalValue::UInt(u))
         }
-        CastType::Time(fsp) => {
-            let us = match &val {
-                EvalValue::Null => unreachable!(),
-                EvalValue::Time(us) => truncate_time_us_to_fsp(*us, fsp),
-                EvalValue::DateTime(dt_us) => {
-                    let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(*dt_us);
-                    let total = ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss))
-                        * MICROS_PER_SEC)
-                        + i64::from(micro);
-                    truncate_time_us_to_fsp(total, fsp)
-                }
-                EvalValue::Text(s) => {
-                    let raw = parse_time_str(s)
-                        .map_err(|_| SqlError::invalid_cast_value("TIME", s, Some(span)))?;
-                    truncate_time_us_to_fsp(raw, fsp)
-                }
-                _ => {
-                    return Err(SqlError::invalid_cast_value(
-                        "TIME",
-                        &eval_value_to_string(&val),
-                        Some(span),
-                    ));
-                }
-            };
-            Ok(EvalValue::Time(us))
-        }
+        CastType::Time(fsp) => Ok(functions::datetime::cast_time(&val, fsp, ctx)),
         CastType::Binary(max_len) => {
             let mut bytes = eval_value_to_bytes(&val).into_owned();
             if let Some(n) = max_len {
@@ -12602,52 +12555,8 @@ fn eval_cast_value(
                 _ => Err(SqlError::invalid_cast_value("DOUBLE", s, Some(span))),
             },
         },
-        CastType::Date => match &val {
-            EvalValue::Null => unreachable!(),
-            EvalValue::Date(d) => Ok(EvalValue::Date(*d)),
-            EvalValue::DateTime(us) => Ok(EvalValue::Date(us.div_euclid(MICROS_PER_DAY) as i32)),
-            EvalValue::Text(s) => {
-                let parsed = parse_date_str(s).or_else(|_| {
-                    parse_datetime_str(s).map(|us| us.div_euclid(MICROS_PER_DAY) as i32)
-                });
-                parsed
-                    .map(EvalValue::Date)
-                    .map_err(|_| SqlError::invalid_cast_value("DATE", s, Some(span)))
-            }
-            EvalValue::Int(n) => {
-                if (10_000_101..=99_991_231).contains(n) {
-                    let y = (*n / 10_000) as i32;
-                    let m = ((*n / 100) % 100) as u8;
-                    let d = (*n % 100) as u8;
-                    if let Some(days) = ymd_to_days(y, m, d) {
-                        return Ok(EvalValue::Date(days));
-                    }
-                }
-                Err(SqlError::invalid_cast_value(
-                    "DATE",
-                    &n.to_string(),
-                    Some(span),
-                ))
-            }
-            _ => Err(SqlError::invalid_cast_value(
-                "DATE",
-                &eval_value_to_string(&val),
-                Some(span),
-            )),
-        },
-        CastType::DateTime => match &val {
-            EvalValue::Null => unreachable!(),
-            EvalValue::DateTime(us) => Ok(EvalValue::DateTime(*us)),
-            EvalValue::Date(d) => Ok(EvalValue::DateTime(i64::from(*d) * MICROS_PER_DAY)),
-            EvalValue::Text(s) => parse_datetime_str(s)
-                .map(EvalValue::DateTime)
-                .map_err(|_| SqlError::invalid_cast_value("DATETIME", s, Some(span))),
-            _ => Err(SqlError::invalid_cast_value(
-                "DATETIME",
-                &eval_value_to_string(&val),
-                Some(span),
-            )),
-        },
+        CastType::Date => Ok(functions::datetime::cast_date(&val, ctx)),
+        CastType::DateTime(fsp) => Ok(functions::datetime::cast_datetime(&val, fsp, ctx)),
         CastType::Json => match &val {
             EvalValue::Null => unreachable!(),
             EvalValue::Json(s) => Ok(EvalValue::Json(Cow::Owned(s.as_ref().to_owned()))),
@@ -14251,334 +14160,6 @@ fn eval_to_int_arg(val: &EvalValue<'_>, span: Span) -> Result<i128, SqlError> {
     }
 }
 
-fn parse_time_hms_opt(raw: &str) -> Option<(i64, u8, u8)> {
-    let s = raw.trim();
-    let s = s
-        .strip_prefix('-')
-        .or_else(|| s.strip_prefix('+'))
-        .unwrap_or(s);
-    let mut parts = s.split(':');
-    let h_str = parts.next()?;
-    let m_str = parts.next()?;
-    let s_str = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if h_str.is_empty()
-        || h_str.len() > 3
-        || !h_str.bytes().all(|b| b.is_ascii_digit())
-        || m_str.is_empty()
-        || m_str.len() > 2
-        || !m_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let (sec_int, frac_opt) = match s_str.split_once('.') {
-        Some((a, b)) => (a, Some(b)),
-        None => (s_str, None),
-    };
-    if sec_int.is_empty() || sec_int.len() > 2 || !sec_int.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if let Some(frac) = frac_opt
-        && (frac.is_empty() || frac.len() > 6 || !frac.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    let hh: u32 = h_str.parse().ok()?;
-    let mm: u8 = m_str.parse().ok()?;
-    let ss: u8 = sec_int.parse().ok()?;
-    if hh > 838 || mm > 59 || ss > 59 {
-        return None;
-    }
-    Some((i64::from(hh), mm, ss))
-}
-
-fn eval_to_hms_opt(val: &EvalValue<'_>) -> Option<(i64, u8, u8)> {
-    match val {
-        EvalValue::Date(_) => Some((0, 0, 0)),
-        EvalValue::DateTime(us) => {
-            let (_, _, _, hh, mm, ss, _) = datetime_to_ymdhms_us(*us);
-            Some((i64::from(hh), mm, ss))
-        }
-        EvalValue::Text(s) => {
-            if let Ok(us) = parse_datetime_str(s) {
-                let (_, _, _, hh, mm, ss, _) = datetime_to_ymdhms_us(us);
-                Some((i64::from(hh), mm, ss))
-            } else {
-                parse_time_hms_opt(s)
-            }
-        }
-        EvalValue::Time(us) => {
-            let (_, hh, mm, ss, _) = time_to_parts(*us);
-            Some((i64::from(hh), mm, ss))
-        }
-        _ => None,
-    }
-}
-
-fn eval_to_time_us_opt(val: &EvalValue<'_>) -> Option<i64> {
-    match val {
-        EvalValue::Time(us) => Some(*us),
-        EvalValue::DateTime(dt_us) => {
-            let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(*dt_us);
-            Some(
-                ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss)) * MICROS_PER_SEC)
-                    + i64::from(micro),
-            )
-        }
-        EvalValue::Text(s) => parse_time_str(s).ok().or_else(|| {
-            parse_datetime_str(s).ok().map(|dt_us| {
-                let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(dt_us);
-                ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss)) * MICROS_PER_SEC)
-                    + i64::from(micro)
-            })
-        }),
-        _ => None,
-    }
-}
-
-fn eval_to_days_opt(val: &EvalValue<'_>) -> Option<i32> {
-    match val {
-        EvalValue::Date(days) => Some(*days),
-        EvalValue::DateTime(us) => Some(us.div_euclid(MICROS_PER_DAY) as i32),
-        EvalValue::Text(s) => {
-            if let Ok(days) = parse_date_str(s) {
-                Some(days)
-            } else if let Ok(us) = parse_datetime_str(s) {
-                Some(us.div_euclid(MICROS_PER_DAY) as i32)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn eval_date_add_sub(
-    base_val: &EvalValue<'_>,
-    amt_val: &EvalValue<'_>,
-    unit: IntervalUnit,
-    add: bool,
-    amount_span: Span,
-) -> Result<EvalValue<'static>, SqlError> {
-    if matches!(base_val, EvalValue::Null) || matches!(amt_val, EvalValue::Null) {
-        return Ok(EvalValue::Null);
-    }
-    let raw_amt = eval_to_int_arg(amt_val, amount_span)?;
-    let Ok(amt_i64) = i64::try_from(raw_amt) else {
-        return Ok(EvalValue::Null);
-    };
-    let Some(signed_amt) = (if add {
-        Some(amt_i64)
-    } else {
-        amt_i64.checked_neg()
-    }) else {
-        return Ok(EvalValue::Null);
-    };
-
-    if matches!(base_val, EvalValue::Time(_)) {
-        let EvalValue::Time(base_us) = base_val else {
-            unreachable!();
-        };
-        let delta_us: i128 = match unit {
-            IntervalUnit::Microsecond => i128::from(signed_amt),
-            IntervalUnit::Second => {
-                let Some(v) = i128::from(signed_amt).checked_mul(i128::from(MICROS_PER_SEC)) else {
-                    return Ok(EvalValue::Null);
-                };
-                v
-            }
-            IntervalUnit::Minute => {
-                let Some(v) = i128::from(signed_amt).checked_mul(60 * i128::from(MICROS_PER_SEC))
-                else {
-                    return Ok(EvalValue::Null);
-                };
-                v
-            }
-            IntervalUnit::Hour => {
-                let Some(v) = i128::from(signed_amt).checked_mul(3600 * i128::from(MICROS_PER_SEC))
-                else {
-                    return Ok(EvalValue::Null);
-                };
-                v
-            }
-            IntervalUnit::Day => {
-                let Some(v) = i128::from(signed_amt).checked_mul(i128::from(MICROS_PER_DAY)) else {
-                    return Ok(EvalValue::Null);
-                };
-                v
-            }
-            IntervalUnit::Week => {
-                let Some(v) = i128::from(signed_amt).checked_mul(7 * i128::from(MICROS_PER_DAY))
-                else {
-                    return Ok(EvalValue::Null);
-                };
-                v
-            }
-            IntervalUnit::Month | IntervalUnit::Quarter | IntervalUnit::Year => {
-                return Ok(EvalValue::Null);
-            }
-        };
-        let Some(new_us) = i128::from(*base_us).checked_add(delta_us) else {
-            return Ok(EvalValue::Null);
-        };
-        let max_time_us = i128::from((838 * 3600 + 59 * 60 + 59) * MICROS_PER_SEC + 999_999);
-        if new_us < -max_time_us || new_us > max_time_us {
-            return Ok(EvalValue::Null);
-        }
-        return Ok(EvalValue::Time(new_us as i64));
-    }
-
-    let (is_pure_date, y, m, d, hh, mm, ss, us) = match base_val {
-        EvalValue::Date(days) => {
-            let (y, m, d) = days_to_ymd(*days);
-            (true, y, m, d, 0u8, 0u8, 0u8, 0u32)
-        }
-        EvalValue::DateTime(dt_us) => {
-            let (y, m, d, hh, mm, ss, us) = datetime_to_ymdhms_us(*dt_us);
-            (false, y, m, d, hh, mm, ss, us)
-        }
-        EvalValue::Text(s) => {
-            if let Ok(days) = parse_date_str(s) {
-                let (y, m, d) = days_to_ymd(days);
-                (true, y, m, d, 0u8, 0u8, 0u8, 0u32)
-            } else if let Ok(dt_us) = parse_datetime_str(s) {
-                let (y, m, d, hh, mm, ss, us) = datetime_to_ymdhms_us(dt_us);
-                (false, y, m, d, hh, mm, ss, us)
-            } else {
-                return Ok(EvalValue::Null);
-            }
-        }
-        _ => return Ok(EvalValue::Null),
-    };
-
-    let is_date_unit = matches!(
-        unit,
-        IntervalUnit::Day
-            | IntervalUnit::Week
-            | IntervalUnit::Month
-            | IntervalUnit::Quarter
-            | IntervalUnit::Year
-    );
-    let return_date = is_pure_date && is_date_unit;
-
-    match unit {
-        IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month => {
-            let delta_months: i128 = match unit {
-                IntervalUnit::Year => i128::from(signed_amt) * 12,
-                IntervalUnit::Quarter => i128::from(signed_amt) * 3,
-                IntervalUnit::Month => i128::from(signed_amt),
-                _ => unreachable!(),
-            };
-            let total_months: i128 = i128::from(y) * 12 + i128::from(m - 1) + delta_months;
-            let new_y_128 = total_months.div_euclid(12);
-            let new_m = (total_months.rem_euclid(12) + 1) as u8;
-            if !(1..=9999).contains(&new_y_128) {
-                return Ok(EvalValue::Null);
-            }
-            let new_y = new_y_128 as i32;
-            let new_d = d.min(days_in_month(new_y, new_m));
-            if return_date {
-                let Some(new_days) = ymd_to_days(new_y, new_m, new_d) else {
-                    return Ok(EvalValue::Null);
-                };
-                Ok(EvalValue::Date(new_days))
-            } else {
-                let Some(new_us) = ymdhms_us_to_datetime(new_y, new_m, new_d, hh, mm, ss, us)
-                else {
-                    return Ok(EvalValue::Null);
-                };
-                Ok(EvalValue::DateTime(new_us))
-            }
-        }
-        IntervalUnit::Day | IntervalUnit::Week => {
-            let delta_days: i128 = match unit {
-                IntervalUnit::Day => i128::from(signed_amt),
-                IntervalUnit::Week => i128::from(signed_amt) * 7,
-                _ => unreachable!(),
-            };
-            let Some(base_days) = ymd_to_days(y, m, d) else {
-                return Ok(EvalValue::Null);
-            };
-            let min_days = ymd_to_days(1, 1, 1).expect("0001-01-01 valid");
-            let max_days = ymd_to_days(9999, 12, 31).expect("9999-12-31 valid");
-            let new_days_128 = i128::from(base_days) + delta_days;
-            if new_days_128 < i128::from(min_days) || new_days_128 > i128::from(max_days) {
-                return Ok(EvalValue::Null);
-            }
-            let new_days = new_days_128 as i32;
-            if return_date {
-                Ok(EvalValue::Date(new_days))
-            } else {
-                let sod_us = (i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss))
-                    * MICROS_PER_SEC
-                    + i64::from(us);
-                Ok(EvalValue::DateTime(
-                    i64::from(new_days) * MICROS_PER_DAY + sod_us,
-                ))
-            }
-        }
-        IntervalUnit::Hour
-        | IntervalUnit::Minute
-        | IntervalUnit::Second
-        | IntervalUnit::Microsecond => {
-            let delta_us: i128 = match unit {
-                IntervalUnit::Microsecond => i128::from(signed_amt),
-                IntervalUnit::Second => i128::from(signed_amt) * i128::from(MICROS_PER_SEC),
-                IntervalUnit::Minute => i128::from(signed_amt) * 60 * i128::from(MICROS_PER_SEC),
-                IntervalUnit::Hour => i128::from(signed_amt) * 3600 * i128::from(MICROS_PER_SEC),
-                _ => unreachable!(),
-            };
-            let Some(base_us) = ymdhms_us_to_datetime(y, m, d, hh, mm, ss, us) else {
-                return Ok(EvalValue::Null);
-            };
-            let min_us =
-                ymdhms_us_to_datetime(1, 1, 1, 0, 0, 0, 0).expect("0001-01-01 00:00:00 valid");
-            let max_us = ymdhms_us_to_datetime(9999, 12, 31, 23, 59, 59, 999_999)
-                .expect("9999-12-31 23:59:59.999999 valid");
-            let new_us_128 = i128::from(base_us) + delta_us;
-            if new_us_128 < i128::from(min_us) || new_us_128 > i128::from(max_us) {
-                return Ok(EvalValue::Null);
-            }
-            Ok(EvalValue::DateTime(new_us_128 as i64))
-        }
-    }
-}
-
-fn eval_to_ymd(val: &EvalValue<'_>, span: Span) -> Result<(i32, u8, u8), SqlError> {
-    match val {
-        EvalValue::Date(days) => Ok(days_to_ymd(*days)),
-        EvalValue::DateTime(us) => {
-            let (y, m, d, _, _, _, _) = datetime_to_ymdhms_us(*us);
-            Ok((y, m, d))
-        }
-        EvalValue::Text(s) => {
-            if let Ok(days) = parse_date_str(s) {
-                Ok(days_to_ymd(days))
-            } else if let Ok(us) = parse_datetime_str(s) {
-                let (y, m, d, _, _, _, _) = datetime_to_ymdhms_us(us);
-                Ok((y, m, d))
-            } else {
-                Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1292,
-                    "22007",
-                    format!("Incorrect datetime value: '{s}'"),
-                    Some(span),
-                ))
-            }
-        }
-        _ => Err(SqlError::new(
-            ErrorCategory::TypeError,
-            1292,
-            "22007",
-            "Incorrect datetime value",
-            Some(span),
-        )),
-    }
-}
-
 fn round_f64(f: f64, d: i32) -> f64 {
     if !f.is_finite() {
         return f;
@@ -14693,11 +14274,7 @@ fn eval_scalar_func<'a>(
     call: &mut functions::Call<'_, 'a, '_, '_, '_>,
 ) -> Result<EvalValue<'a>, SqlError> {
     let functions::Call {
-        name,
-        args,
-        span,
-        ctx,
-        ..
+        args, span, ctx, ..
     } = *call;
     match func {
         ScalarFunc::Registry(f) => {
@@ -14785,10 +14362,27 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Null);
             }
             let s = eval_value_text(&v);
-            let out = if matches!(func, ScalarFunc::Lower) {
-                s.to_lowercase()
+            // One character for one, as MySQL maps them: `ß` has no single upper case.
+            let out = if s.is_ascii() {
+                if matches!(func, ScalarFunc::Lower) {
+                    s.to_ascii_lowercase()
+                } else {
+                    s.to_ascii_uppercase()
+                }
+            } else if matches!(func, ScalarFunc::Lower) {
+                s.chars()
+                    .map(|c| c.to_lowercase().next().unwrap_or(c))
+                    .collect()
             } else {
-                s.to_uppercase()
+                s.chars()
+                    .map(|c| {
+                        let mut upper = c.to_uppercase();
+                        match (upper.next(), upper.next()) {
+                            (Some(u), None) => u,
+                            _ => c,
+                        }
+                    })
+                    .collect()
             };
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
@@ -15144,143 +14738,6 @@ fn eval_scalar_func<'a>(
             };
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
-        ScalarFunc::CurTime => {
-            let fsp = parse_now_fsp_arg(name, args, span)?;
-            let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(ctx.now_utc_us);
-            let total = ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss))
-                * MICROS_PER_SEC)
-                + i64::from(micro);
-            Ok(EvalValue::Time(truncate_time_us_to_fsp(total, fsp)))
-        }
-        ScalarFunc::Time => {
-            let v = call.value(0)?;
-            if matches!(v, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            match eval_to_time_us_opt(&v) {
-                Some(us) => Ok(EvalValue::Time(us)),
-                None => Ok(EvalValue::Null),
-            }
-        }
-        ScalarFunc::Microsecond => {
-            let v = call.value(0)?;
-            if matches!(v, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let micro = match v {
-                EvalValue::Time(us) => us.unsigned_abs() % (MICROS_PER_SEC as u64),
-                EvalValue::DateTime(us) => us.rem_euclid(MICROS_PER_SEC) as u64,
-                EvalValue::Text(ref s) => {
-                    if let Ok(t) = parse_time_str(s) {
-                        t.unsigned_abs() % (MICROS_PER_SEC as u64)
-                    } else if let Ok(dt) = parse_datetime_str(s) {
-                        dt.rem_euclid(MICROS_PER_SEC) as u64
-                    } else {
-                        return Ok(EvalValue::Null);
-                    }
-                }
-                _ => return Ok(EvalValue::Null),
-            };
-            Ok(EvalValue::Int(i128::from(micro)))
-        }
-        ScalarFunc::TimeToSec => {
-            let v = call.value(0)?;
-            if matches!(v, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let Some(us) = eval_to_time_us_opt(&v) else {
-                return Ok(EvalValue::Null);
-            };
-            Ok(EvalValue::Int(i128::from(us / MICROS_PER_SEC)))
-        }
-        ScalarFunc::SecToTime => {
-            let v = call.value(0)?;
-            if matches!(v, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let secs = match v {
-                EvalValue::Int(n) => n as f64,
-                EvalValue::UInt(u) => u as f64,
-                EvalValue::Float(f) => f,
-                EvalValue::Float32(f) => f64::from(f),
-                EvalValue::Decimal(d) => d.to_f64(),
-                EvalValue::Text(ref s) => match s.trim().parse::<f64>() {
-                    Ok(f) if f.is_finite() => f,
-                    _ => return Ok(EvalValue::Null),
-                },
-                _ => return Ok(EvalValue::Null),
-            };
-            let raw_us = (secs * (MICROS_PER_SEC as f64)).round() as i128;
-            let clamped = raw_us.clamp(-i128::from(MAX_TIME_MICROS), i128::from(MAX_TIME_MICROS));
-            Ok(EvalValue::Time(clamped as i64))
-        }
-        ScalarFunc::TimeDiff => {
-            let v1 = call.value(0)?;
-            let v2 = call.value(1)?;
-            if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let diff = match (&v1, &v2) {
-                (EvalValue::DateTime(a), EvalValue::DateTime(b)) => a.saturating_sub(*b),
-                (EvalValue::Time(a), EvalValue::Time(b)) => a.saturating_sub(*b),
-                (EvalValue::Text(a), EvalValue::Text(b)) => {
-                    match (parse_datetime_str(a), parse_datetime_str(b)) {
-                        (Ok(da), Ok(db)) => da.saturating_sub(db),
-                        (Ok(_), Err(_)) | (Err(_), Ok(_)) => return Ok(EvalValue::Null),
-                        (Err(_), Err(_)) => {
-                            if let (Some(ta), Some(tb)) =
-                                (eval_to_time_us_opt(&v1), eval_to_time_us_opt(&v2))
-                            {
-                                ta.saturating_sub(tb)
-                            } else {
-                                return Ok(EvalValue::Null);
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let (Some(a), Some(b)) = (eval_to_time_us_opt(&v1), eval_to_time_us_opt(&v2))
-                    {
-                        a.saturating_sub(b)
-                    } else {
-                        return Ok(EvalValue::Null);
-                    }
-                }
-            };
-            Ok(EvalValue::Time(
-                diff.clamp(-MAX_TIME_MICROS, MAX_TIME_MICROS),
-            ))
-        }
-        ScalarFunc::AddTime | ScalarFunc::SubTime => {
-            let v1 = call.value(0)?;
-            let v2 = call.value(1)?;
-            if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let Some(delta) = eval_to_time_us_opt(&v2) else {
-                return Ok(EvalValue::Null);
-            };
-            let signed_delta = if func == ScalarFunc::AddTime {
-                delta
-            } else {
-                -delta
-            };
-            match v1 {
-                EvalValue::DateTime(dt) => Ok(EvalValue::DateTime(dt.saturating_add(signed_delta))),
-                EvalValue::Date(d) => Ok(EvalValue::DateTime(
-                    (i64::from(d) * MICROS_PER_DAY).saturating_add(signed_delta),
-                )),
-                _ => {
-                    let Some(base) = eval_to_time_us_opt(&v1) else {
-                        return Ok(EvalValue::Null);
-                    };
-                    let sum = base.saturating_add(signed_delta);
-                    Ok(EvalValue::Time(
-                        sum.clamp(-MAX_TIME_MICROS, MAX_TIME_MICROS),
-                    ))
-                }
-            }
-        }
         ScalarFunc::Abs => {
             let v = call.value(0)?;
             match functions::numeric_argument(&args[0], v, ctx) {
@@ -15479,68 +14936,6 @@ fn eval_scalar_func<'a>(
             let r = call.value(1)?;
             eval_mod_values(l, r, span)
         }
-        ScalarFunc::Now => {
-            let fsp = parse_now_fsp_arg(name, args, span)?;
-            Ok(EvalValue::DateTime(truncate_datetime_us_to_fsp(
-                ctx.now_utc_us,
-                fsp,
-            )))
-        }
-        ScalarFunc::CurrentDate => Ok(EvalValue::Date(
-            ctx.now_utc_us.div_euclid(MICROS_PER_DAY) as i32
-        )),
-        ScalarFunc::Year | ScalarFunc::Month | ScalarFunc::Day => {
-            let v = call.value(0)?;
-            if matches!(v, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let (y, m, d) = eval_to_ymd(&v, span)?;
-            Ok(EvalValue::Int(match func {
-                ScalarFunc::Year => i128::from(y),
-                ScalarFunc::Month => i128::from(m),
-                ScalarFunc::Day => i128::from(d),
-                _ => unreachable!(),
-            }))
-        }
-        ScalarFunc::Hour | ScalarFunc::Minute | ScalarFunc::Second => {
-            let v = call.value(0)?;
-            if matches!(v, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let Some((hh, mm, ss)) = (match &v {
-                EvalValue::Time(us) => {
-                    let (_, h, m, s, _) = time_to_parts(*us);
-                    Some((i64::from(h), m, s))
-                }
-                EvalValue::Text(s) => parse_time_str(s)
-                    .ok()
-                    .map(|us| {
-                        let (_, h, m, s, _) = time_to_parts(us);
-                        (i64::from(h), m, s)
-                    })
-                    .or_else(|| eval_to_hms_opt(&v)),
-                _ => eval_to_hms_opt(&v),
-            }) else {
-                return Ok(EvalValue::Null);
-            };
-            Ok(EvalValue::Int(match func {
-                ScalarFunc::Hour => i128::from(hh),
-                ScalarFunc::Minute => i128::from(mm),
-                ScalarFunc::Second => i128::from(ss),
-                _ => unreachable!(),
-            }))
-        }
-        ScalarFunc::DateDiff => {
-            let v1 = call.value(0)?;
-            let v2 = call.value(1)?;
-            if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            let (Some(d1), Some(d2)) = (eval_to_days_opt(&v1), eval_to_days_opt(&v2)) else {
-                return Ok(EvalValue::Null);
-            };
-            Ok(EvalValue::Int(i128::from(d1) - i128::from(d2)))
-        }
         ScalarFunc::RegexpLike => {
             let v_text = call.value(0)?;
             let v_pat = call.value(1)?;
@@ -15722,7 +15117,7 @@ fn eval_scalar_func<'a>(
                 }
                 let pstr = eval_value_to_string(&pv);
                 let path = parse_json_path(&pstr, Some(path_expr.span))?;
-                require_single_target_path(&path, Some(path_expr.span))?;
+                // With a wildcard or a range this is the number of matches.
                 match json_extract(&doc, &[path], Some(path_expr.span))? {
                     Some(node) => Ok(EvalValue::Int(json_node_length(&node) as i128)),
                     None => Ok(EvalValue::Null),
@@ -16453,7 +15848,9 @@ fn eval_expr_with_upsert<'a>(
             let amt_val = eval_expr_with_upsert(
                 amount, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            eval_date_add_sub(&base_val, &amt_val, *unit, *add, amount.span)
+            Ok(functions::datetime::date_add(
+                &base_val, &amt_val, *unit, *add, ctx,
+            ))
         }
     }
 }
@@ -16574,7 +15971,7 @@ fn apply_to_operand<'a>(
                 } else {
                     value
                 };
-            eval_cast_value(value, *target, ctx.config.strict_mode, expr.span)
+            eval_cast_value(value, *target, ctx, expr.span)
         }
         // `COLLATE` changes how the value is compared, not the value.
         _ => Ok(value),
@@ -16719,16 +16116,18 @@ impl SumAcc {
             EvalValue::Decimal(d) => Ok((Self::Decimal(*d), 1)),
             EvalValue::Float32(f) => Ok((Self::Float(f64::from(*f)), 1)),
             EvalValue::Float(f) => Ok((Self::Float(*f), 1)),
+            // Strings and temporal values are added as the numbers they read as.
             EvalValue::Text(_)
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
             | EvalValue::Time(_)
             | EvalValue::Json(_)
             | EvalValue::Bytes(_)
-            | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
-                format!("{func_name} requires numeric argument"),
-                Some(span),
-            )),
+            | EvalValue::RawStringBytes(_) => {
+                let mut acc = Self::Empty;
+                acc.add_eval(&summand(val), func_name, span)?;
+                Ok((acc, 1))
+            }
         }
     }
 
@@ -16839,10 +16238,7 @@ impl SumAcc {
             | EvalValue::Time(_)
             | EvalValue::Json(_)
             | EvalValue::Bytes(_)
-            | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
-                format!("{func_name} requires numeric argument"),
-                Some(span),
-            )),
+            | EvalValue::RawStringBytes(_) => self.add_eval(&summand(val), func_name, span),
         }
     }
 
@@ -16877,6 +16273,95 @@ impl SumAcc {
     }
 }
 
+/// The column type and nullability of `STD`, `VARIANCE` or a bit aggregate of `arg`.
+fn stat_type(stat: StatFunc, arg: ColumnType) -> (ColumnType, bool) {
+    match stat {
+        StatFunc::BitAnd | StatFunc::BitOr | StatFunc::BitXor => match arg {
+            ColumnType::Binary(n) | ColumnType::VarBinary(n) => (ColumnType::VarBinary(n), true),
+            _ => (ColumnType::BigIntUnsigned, true),
+        },
+        _ => (ColumnType::Double, false),
+    }
+}
+
+/// The length of an argument that is a binary column.
+fn binary_width(arg: &Expr<'_>, scope: Option<&QueryScope>) -> Option<u32> {
+    let column = window_column(arg, scope)?;
+    let col = scope?
+        .tables
+        .iter()
+        .flat_map(|t| &t.schema.columns)
+        .nth(column)?;
+    match col.col_type {
+        ColumnType::Binary(n) | ColumnType::VarBinary(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// A `?` in a place that takes a whole number. Drivers also send one as a double or a string.
+fn whole_parameter<'v>(expr: &Expr<'_>, v: EvalValue<'v>) -> Result<EvalValue<'v>, SqlError> {
+    if !matches!(expr.kind, ExprKind::Placeholder(..)) {
+        return Ok(v);
+    }
+    let n = match &v {
+        EvalValue::Float(f) if f.fract() == 0.0 && f.abs() < 9e18 => Some(*f as i128),
+        EvalValue::Float(_) => None,
+        EvalValue::Text(s) => s.parse::<i128>().ok(),
+        _ => return Ok(v),
+    };
+    n.map(EvalValue::Int).ok_or_else(|| {
+        SqlError::new(
+            ErrorCategory::TypeError,
+            1210,
+            "HY000",
+            "Incorrect arguments to mysqld_stmt_execute".to_owned(),
+            Some(expr.span),
+        )
+    })
+}
+
+/// The argument of `NTILE` or `NTH_VALUE`: a positive integer known before the rows are read,
+/// or `NULL`.
+fn positive_argument(
+    name: &str,
+    arg: &Expr<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Option<usize>, SqlError> {
+    let wrong = || {
+        SqlError::new(
+            ErrorCategory::TypeError,
+            1210,
+            "HY000",
+            format!("Incorrect arguments to {name}"),
+            Some(arg.span),
+        )
+    };
+    if !matches!(
+        arg.kind,
+        ExprKind::IntLit(_) | ExprKind::Placeholder(..) | ExprKind::NullLit
+    ) {
+        return Err(wrong());
+    }
+    let value = eval_expr_with_upsert(
+        arg,
+        None,
+        EvalSource::Row(&[]),
+        None,
+        ctx,
+        params,
+        "field list",
+        None,
+        None,
+    )?;
+    match whole_parameter(arg, value)? {
+        EvalValue::Null => Ok(None),
+        EvalValue::Int(n) if n > 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        EvalValue::UInt(n) if n > 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        _ => Err(wrong()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_aggregate(
     func: AggFunc,
@@ -16890,6 +16375,30 @@ fn eval_aggregate(
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
     match func {
+        AggFunc::Stat(stat) => {
+            let arg_expr = args.first().expect("the aggregate has an argument");
+            let mut total = None;
+            for (row_idx, r) in group_rows.iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let v = eval_expr_with_upsert(
+                    arg_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                    None,
+                    subq.as_deref_mut(),
+                )?;
+                let row = aggregates::state(stat, arg_expr, &v, ctx);
+                aggregates::add(stat, &mut total, row, span)?;
+            }
+            let width = binary_width(arg_expr, scope);
+            Ok(aggregates::finish(stat, total.as_ref(), width))
+        }
         AggFunc::CountStar => Ok(EvalValue::Int(group_rows.len() as i128)),
         AggFunc::Count => {
             let arg_expr = args.first().expect("COUNT(expr) has argument");
@@ -24067,6 +23576,11 @@ fn infer_select_columns(
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
     }
+    if let Some(table) = &stmt.json_table {
+        let document = json_table_document(stmt);
+        infer_select_columns(store, &document, ctx, params, outer, ctes, depth)?;
+        return Ok(json_table::columns(table));
+    }
     if stmt.rollup {
         let detail = rollup::detail_level(stmt)?;
         let mut columns = infer_select_columns(store, &detail, ctx, params, outer, ctes, depth)?;
@@ -24591,6 +24105,11 @@ fn validate_select_inner(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if let Some(table) = &stmt.json_table {
+        let document = json_table_document(stmt);
+        validate_select_inner(store, &document, ctx, params, outer, ctes, depth)?;
+        return Ok(json_table::columns(table));
     }
     if stmt.rollup {
         let detail = rollup::detail_level(stmt)?;
@@ -26230,6 +25749,25 @@ fn execute_select_inner(
     exists_early_stop: bool,
     mut telemetry: Option<&mut QueryExecTelemetry>,
 ) -> Result<QueryRows, SqlError> {
+    if let Some(table) = &stmt.json_table {
+        let document = json_table_document(stmt);
+        let found = execute_select_inner(
+            store, &document, ctx, params, outer_ctx, ctes, depth, false, None,
+        )?;
+        let span = stmt.projection.first().and_then(|p| match p {
+            SelectProjectionItem::Expr { expr, .. } => Some(expr.span),
+            _ => None,
+        });
+        let columns = json_table::columns(table);
+        let value = found.rows.first().and_then(|row| row.first());
+        let rows = json_table::rows(table, value, span.unwrap_or(Span::new(0, 0, 1, 1)), ctx)?;
+        return Ok(QueryRows {
+            untyped_nulls: vec![false; columns.len()],
+            derived_collations: columns.iter().map(|c| c.derived_collation).collect(),
+            columns: columns.into_iter().map(|c| c.meta).collect(),
+            rows,
+        });
+    }
     let mut joined_rows = JoinedRows::MayReduce;
     loop {
         let found = execute_select_once(
@@ -26251,6 +25789,14 @@ fn execute_select_inner(
         if let Some(telemetry) = telemetry.as_deref_mut() {
             *telemetry = QueryExecTelemetry::default();
         }
+    }
+}
+
+/// The `SELECT` of the document of a `JSON_TABLE`.
+fn json_table_document<'a>(stmt: &SelectStmt<'a>) -> SelectStmt<'a> {
+    SelectStmt {
+        json_table: None,
+        ..stmt.clone()
     }
 }
 
@@ -28431,7 +27977,7 @@ fn eval_rows_offset(
         params,
         "window frame",
     )?;
-    let n = match ev {
+    let n = match whole_parameter(expr, ev)? {
         EvalValue::Null => {
             return Err(SqlError::window_frame_error(
                 "Window frame offset cannot be NULL",
@@ -28479,59 +28025,20 @@ fn eval_range_offset(
                     Some(amount.span),
                 ));
             }
-            if *unit == IntervalUnit::Second {
-                let micros = i128::from(MICROS_PER_SEC);
-                let amount_us = match &ev {
-                    EvalValue::Decimal(d) if d.unscaled() >= 0 => {
-                        let scale = u32::from(d.scale());
-                        let value = d.unscaled();
-                        if scale > 6 {
-                            value / 10_i128.pow(scale - 6)
-                        } else {
-                            value.saturating_mul(10_i128.pow(6 - scale))
-                        }
-                    }
-                    EvalValue::Float(f) if f.is_finite() && *f >= 0.0 => {
-                        (*f * micros as f64).round() as i128
-                    }
-                    EvalValue::Float32(f) if f.is_finite() && *f >= 0.0 => {
-                        (f64::from(*f) * micros as f64).round() as i128
-                    }
-                    EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
-                        return Err(SqlError::window_frame_error(
-                            "Window frame INTERVAL offset must be finite and non-negative",
-                            Some(amount.span),
-                        ));
-                    }
-                    _ => eval_to_int_arg(&ev, amount.span)?.saturating_mul(micros),
-                };
-                if amount_us < 0 {
-                    return Err(SqlError::window_frame_error(
-                        "Window frame INTERVAL offset must be non-negative",
-                        Some(amount.span),
-                    ));
+            // A compound unit becomes months or microseconds, as in `DATE_ADD`.
+            match functions::datetime::interval_amount(&ev, *unit, ctx) {
+                Some((amount, unit)) if amount >= 0 => {
+                    Ok(ResolvedRangeOffset::Interval { amount, unit })
                 }
-                return Ok(ResolvedRangeOffset::Interval {
-                    amount: amount_us,
-                    unit: IntervalUnit::Microsecond,
-                });
-            }
-            let n = eval_to_int_arg(&ev, amount.span).map_err(|_| {
-                SqlError::window_frame_error(
-                    "Window frame INTERVAL offset must be a non-negative integer",
-                    Some(amount.span),
-                )
-            })?;
-            if n < 0 {
-                return Err(SqlError::window_frame_error(
+                Some(_) => Err(SqlError::window_frame_error(
                     "Window frame INTERVAL offset must be non-negative",
                     Some(amount.span),
-                ));
+                )),
+                None => Err(SqlError::window_frame_error(
+                    "Window frame INTERVAL offset must be a non-negative integer",
+                    Some(amount.span),
+                )),
             }
-            Ok(ResolvedRangeOffset::Interval {
-                amount: n,
-                unit: *unit,
-            })
         }
         WindowFrameOffset::Expr(expr) => {
             let ev = eval_expr_inner(
@@ -28732,6 +28239,7 @@ fn range_key_add_sub(
                                 .checked_add(delta_us)
                                 .map_or(clamped_inf, RangeBoundVal::DateTimeUs))
                         }
+                        _ => Ok(clamped_inf),
                     }
                 }
                 Value::DateTime(us) => {
@@ -28791,6 +28299,7 @@ fn range_key_add_sub(
                                 .checked_add(delta_us)
                                 .map_or(clamped_inf, RangeBoundVal::DateTimeUs))
                         }
+                        _ => Ok(clamped_inf),
                     }
                 }
                 Value::Time(us) => {
@@ -28801,7 +28310,7 @@ fn range_key_add_sub(
                         IntervalUnit::Hour => 3600 * i128::from(MICROS_PER_SEC),
                         IntervalUnit::Day => i128::from(MICROS_PER_DAY),
                         IntervalUnit::Week => 7 * i128::from(MICROS_PER_DAY),
-                        IntervalUnit::Month | IntervalUnit::Quarter | IntervalUnit::Year => {
+                        _ => {
                             return Err(SqlError::window_frame_error(
                                 "RANGE frame on TIME does not support YEAR, QUARTER, or MONTH intervals",
                                 Some(span),
@@ -29765,6 +29274,54 @@ fn evaluate_windows<'a>(
                         out_vals[items[i].0] = Value::BigInt(cur_rank);
                     }
                 }
+                WindowFunc::PercentRank => {
+                    let mut rank = 0usize;
+                    for i in 0..len {
+                        if i > 0
+                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                                != Ordering::Equal
+                        {
+                            rank = i;
+                        }
+                        let share = if len > 1 {
+                            rank as f64 / (len - 1) as f64
+                        } else {
+                            0.0
+                        };
+                        out_vals[items[i].0] = Value::Float(share);
+                    }
+                }
+                WindowFunc::CumeDist => {
+                    let mut start = 0usize;
+                    while start < len {
+                        let mut end = start + 1;
+                        while end < len
+                            && compare_order_keys(&items[start].1, &items[end].1, &dir_colls)
+                                == Ordering::Equal
+                        {
+                            end += 1;
+                        }
+                        for item in &items[start..end] {
+                            out_vals[item.0] = Value::Float(end as f64 / len as f64);
+                        }
+                        start = end;
+                    }
+                }
+                WindowFunc::Ntile => {
+                    let count = positive_argument("ntile", &args[0], ctx, params)?;
+                    if let Some(count) = count {
+                        // The first `len % count` groups have one row more than the others.
+                        let (size, longer) = (len / count, len % count);
+                        for (i, item) in items.iter().enumerate() {
+                            let group = if i < longer * (size + 1) {
+                                i / (size + 1)
+                            } else {
+                                longer + (i - longer * (size + 1)) / size.max(1)
+                            };
+                            out_vals[item.0] = Value::UInt(group as u64 + 1);
+                        }
+                    }
+                }
                 WindowFunc::Lag | WindowFunc::Lead => {
                     for i in 0..len {
                         if (i & 0xFF) == 0 {
@@ -29860,6 +29417,8 @@ fn evaluate_windows<'a>(
                 }
                 WindowFunc::FirstValue
                 | WindowFunc::LastValue
+                | WindowFunc::NthValue
+                | WindowFunc::Agg(_)
                 | WindowFunc::CountStar
                 | WindowFunc::Count
                 | WindowFunc::Sum
@@ -29927,8 +29486,65 @@ fn evaluate_windows<'a>(
                                 out_vals[items[i].0] = Value::BigInt(cnt);
                             }
                         }
+                        WindowFunc::Agg(agg) => {
+                            let mut inputs = Vec::with_capacity(len);
+                            for (j, &(row_idx, _)) in items.iter().enumerate() {
+                                if (j & 0xFF) == 0 {
+                                    ctx.check_cancelled()?;
+                                }
+                                let mut row = Vec::with_capacity(args.len());
+                                for arg in args {
+                                    let mut sq = SubqueryExecCtx {
+                                        store,
+                                        outer: outer_ctx,
+                                        ctes: active_ctes,
+                                        depth,
+                                        cache: subq_cache,
+                                        uncorrelated,
+                                    };
+                                    row.push(
+                                        eval_expr_with_upsert(
+                                            arg,
+                                            scope,
+                                            sources[row_idx].into_eval_source(),
+                                            win_aliases,
+                                            ctx,
+                                            params,
+                                            eval_ctx_name,
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .into_owned(),
+                                    );
+                                }
+                                inputs.push(row);
+                            }
+                            let mut bounds = Vec::with_capacity(len);
+                            for i in 0..len {
+                                if (i & 0xFF) == 0 {
+                                    ctx.check_cancelled()?;
+                                }
+                                bounds.push(window_frame_bounds(
+                                    effective_frame,
+                                    i,
+                                    &items,
+                                    order_dir,
+                                    nn_start,
+                                    nn_end,
+                                    &peer_lo,
+                                    &peer_hi,
+                                )?);
+                            }
+                            let width = args.first().and_then(|a| binary_width(a, scope));
+                            let results =
+                                aggregates::over_frames(*agg, args, &inputs, &bounds, width, ctx)?;
+                            for (item, value) in items.iter().zip(results) {
+                                out_vals[item.0] = value;
+                            }
+                        }
                         WindowFunc::FirstValue
                         | WindowFunc::LastValue
+                        | WindowFunc::NthValue
                         | WindowFunc::Count
                         | WindowFunc::Min
                         | WindowFunc::Max => {
@@ -29957,6 +29573,31 @@ fn evaluate_windows<'a>(
                                 )?));
                             }
                             match func {
+                                WindowFunc::NthValue => {
+                                    let nth =
+                                        positive_argument("nth_value", &args[1], ctx, params)?;
+                                    for i in 0..len {
+                                        if (i & 0xFF) == 0 {
+                                            ctx.check_cancelled()?;
+                                        }
+                                        let at = window_frame_bounds(
+                                            effective_frame,
+                                            i,
+                                            &items,
+                                            order_dir,
+                                            nn_start,
+                                            nn_end,
+                                            &peer_lo,
+                                            &peer_hi,
+                                        )?
+                                        .zip(nth)
+                                        .and_then(|((lo, hi), n)| {
+                                            lo.checked_add(n - 1).filter(|&at| at <= hi)
+                                        });
+                                        out_vals[items[i].0] =
+                                            at.map_or(Value::Null, |at| part_vals[at].clone());
+                                    }
+                                }
                                 WindowFunc::FirstValue => {
                                     for i in 0..len {
                                         if (i & 0xFF) == 0 {

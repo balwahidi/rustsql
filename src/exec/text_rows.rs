@@ -66,7 +66,19 @@ pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: 
         }
         EvalValue::Float32(v) => write_lenenc_str(out, Value::Float32(*v).to_string().as_bytes()),
         EvalValue::Date(days) => write_lenenc_str(out, format_date(*days).as_bytes()),
-        EvalValue::DateTime(us) => write_lenenc_str(out, format_datetime(*us).as_bytes()),
+        EvalValue::DateTime(us) => {
+            let mut text = format_datetime(*us);
+            // A column or result of a known precision shows that many digits.
+            if let Some(fsp) = meta.map(|meta| usize::from(meta.decimals))
+                && (1..=6).contains(&fsp)
+            {
+                if text.len() == 19 {
+                    text.push_str(".000000");
+                }
+                text.truncate(20 + fsp);
+            }
+            write_lenenc_str(out, text.as_bytes());
+        }
         EvalValue::Time(us) => {
             let fsp = meta.map_or(0, |meta| meta.decimals.min(6));
             write_lenenc_str(out, format_time_fsp(*us, fsp).as_bytes());

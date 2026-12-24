@@ -26,7 +26,7 @@ fn window_error(errno: u16, message: String, span: Span) -> SqlError {
 }
 
 /// A `SELECT` of nothing but its projection.
-fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> SelectStmt<'a> {
+pub(super) fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> SelectStmt<'a> {
     SelectStmt {
         ctes: Vec::new(),
         distinct: false,
@@ -41,6 +41,7 @@ fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> SelectStmt<'a> 
         lock: None,
         rollup: false,
         into: Vec::new(),
+        json_table: None,
     }
 }
 

@@ -369,9 +369,14 @@ fn to_base64(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, 
     if call.too_large(u128::from(len)) {
         return Ok(EvalValue::Null);
     }
-    let mut out = String::with_capacity(len as usize);
+    Ok(string_value(false, encode_base64(&s.bytes).into_bytes()))
+}
+
+/// `bytes` in base64, with a newline every 76 characters.
+pub(in crate::exec) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(base64_len(bytes.len() as u64) as usize);
     let mut column = 0;
-    for chunk in s.bytes.chunks(3) {
+    for chunk in bytes.chunks(3) {
         let mut group = [0u8; 4];
         group[1..1 + chunk.len()].copy_from_slice(chunk);
         let bits = u32::from_be_bytes(group);
@@ -388,7 +393,7 @@ fn to_base64(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, 
             });
         }
     }
-    Ok(string_value(false, out.into_bytes()))
+    out
 }
 
 fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
@@ -520,7 +525,28 @@ fn format(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, Sql
 }
 
 fn weight_string(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {
-    let v = call.value(0)?;
+    let mut v = call.value(0)?;
+    // `AS CHAR(n)` and `AS BINARY(n)` cut or pad the value before it is weighed.
+    if call.args.len() > 1 && !matches!(v, EvalValue::Null) {
+        let n = call.value(1)?;
+        let n = usize::try_from(call.integer(1, &n)).unwrap_or(0);
+        if call.too_large(n as u128 * 3) {
+            return Ok(EvalValue::Null);
+        }
+        if call.name.eq_ignore_ascii_case("WEIGHT_STRING BINARY") {
+            let mut bytes = call.bytes_of(0, &v);
+            bytes.resize(n, 0);
+            return Ok(EvalValue::Bytes(Cow::Owned(bytes)));
+        }
+        let text = call.text_of(0, &v);
+        let padding = n.saturating_sub(text.chars().count());
+        let text = text
+            .chars()
+            .take(n)
+            .chain(std::iter::repeat_n(' ', padding))
+            .collect();
+        v = EvalValue::Text(Cow::Owned(text));
+    }
     let unsupported =
         |span| SqlError::unsupported("WEIGHT_STRING is not supported for this value", Some(span));
     let text = match v {
@@ -767,6 +793,20 @@ pub(super) const FUNCTIONS: &[Function] = &[
             Ok(text_result(false, chars + chars / 3 + 32, false))
         },
         eval: format,
+        ..STRING
+    },
+    Function {
+        names: &["WEIGHT_STRING CHAR", "WEIGHT_STRING BINARY"],
+        min_args: 2,
+        max_args: 2,
+        result: |args| {
+            let n = match args[1].expr.kind {
+                ExprKind::IntLit(n) => u64::try_from(n).unwrap_or(0),
+                _ => 0,
+            };
+            Ok(text_result(true, n.saturating_mul(3), args[0].not_null))
+        },
+        eval: weight_string,
         ..STRING
     },
     Function {

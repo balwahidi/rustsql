@@ -16,7 +16,7 @@ use rustsql::protocol::{
     CLIENT_TRANSACTIONS, COM_QUERY, COM_QUIT, compute_caching_sha2_scramble, read_lenenc_int,
     read_packet, write_lenenc_int, write_lenenc_str, write_packet,
 };
-use rustsql::types::{parse_date_str, parse_datetime_str};
+use rustsql::types::parse_datetime_str;
 use rustsql::{
     LoopbackServer, MYSQL_TYPE_LONGLONG, QueryOutput, ServerConfig, Session, SessionConfig,
     SharedCatalog, Value,
@@ -841,19 +841,19 @@ fn block_b2_group_concat_and_scalar_temporal_functions() {
     // DATE_ADD / DATE_SUB / ADDDATE / SUBDATE / +/- INTERVAL (including leap-year clamping & MICROSECOND)
     assert_eq!(
         query_scalar(&mut s, "SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH)"),
-        Value::Date(parse_date_str("2024-02-29").unwrap())
+        Value::Text("2024-02-29".into())
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT DATE_ADD('2023-01-31', INTERVAL 1 MONTH)"),
-        Value::Date(parse_date_str("2023-02-28").unwrap())
+        Value::Text("2023-02-28".into())
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT DATE_ADD('2024-02-29', INTERVAL 1 YEAR)"),
-        Value::Date(parse_date_str("2025-02-28").unwrap())
+        Value::Text("2025-02-28".into())
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT DATE_SUB('2024-03-31', INTERVAL 1 MONTH)"),
-        Value::Date(parse_date_str("2024-02-29").unwrap())
+        Value::Text("2024-02-29".into())
     );
     assert_eq!(
         query_scalar(
@@ -864,18 +864,18 @@ fn block_b2_group_concat_and_scalar_temporal_functions() {
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT ADDDATE('2024-01-15', 10)"),
-        Value::Date(parse_date_str("2024-01-25").unwrap())
+        Value::Text("2024-01-25".into())
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT SUBDATE('2024-01-15', 20)"),
-        Value::Date(parse_date_str("2023-12-26").unwrap())
+        Value::Text("2023-12-26".into())
     );
     assert_eq!(
         query_scalar(
             &mut s,
             "SELECT DATE_ADD('2024-01-01 00:00:00', INTERVAL 1500000 MICROSECOND)"
         ),
-        Value::DateTime(parse_datetime_str("2024-01-01 00:00:01.500000").unwrap())
+        Value::Text("2024-01-01 00:00:01.500000".into())
     );
     // Out-of-range year returns NULL cleanly
     assert_eq!(
@@ -1227,7 +1227,7 @@ fn block_b2_adversarial_edge_case_regressions() {
         );
     }
 
-    // 3. DATE_ADD on VARCHAR/string expression infers Varchar(26) (consistent across text & binary).
+    // 3. DATE_ADD on a string gives a string, CHAR(29) as in MySQL 8.4.
     exec_ok(&mut ps, "CREATE TABLE ds (s VARCHAR(32))");
     exec_ok(&mut ps, "INSERT INTO ds VALUES ('2025-01-15')");
     match ps
@@ -1235,11 +1235,8 @@ fn block_b2_adversarial_edge_case_regressions() {
         .expect("date_add varchar")
     {
         QueryOutput::Rows { columns, rows } => {
-            assert_eq!(columns[0].col_type, rustsql::ColumnType::Varchar(26));
-            assert_eq!(
-                rows,
-                vec![vec![Value::Date(parse_date_str("2025-01-16").unwrap())]]
-            );
+            assert_eq!(columns[0].col_type, rustsql::ColumnType::Char(29));
+            assert_eq!(rows, vec![vec![Value::Text("2025-01-16".into())]]);
         }
         _ => panic!("expected rows"),
     }

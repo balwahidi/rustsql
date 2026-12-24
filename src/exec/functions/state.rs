@@ -238,6 +238,15 @@ impl SessionFunctions {
         }
     }
 
+    pub(crate) fn warning_count(&self) -> usize {
+        self.data().warnings.len()
+    }
+
+    /// Drops the warnings after the first `count`.
+    pub(crate) fn truncate_warnings(&self, count: usize) {
+        self.data().warnings.truncate(count);
+    }
+
     pub(super) fn row_count(&self) -> i64 {
         self.data().row_count
     }

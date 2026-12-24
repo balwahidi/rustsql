@@ -12,9 +12,12 @@ use std::sync::OnceLock;
 use super::*;
 use crate::fast_hash::FastMap;
 
+mod codec;
 mod compare;
+pub(in crate::exec) mod datetime;
 mod hash;
 mod info;
+pub(crate) mod json;
 mod locks;
 mod misc;
 mod numeric;
@@ -25,7 +28,7 @@ mod string;
 pub use locks::UserLocks;
 pub use state::SessionFunctions;
 pub(crate) use state::StatementOutcome;
-pub(super) use string::over_max_packet;
+pub(super) use string::{encode_base64, over_max_packet};
 
 /// What type inference knows about one argument.
 pub(super) struct ArgType<'e, 'a> {
@@ -33,6 +36,8 @@ pub(super) struct ArgType<'e, 'a> {
     pub col: ColumnType,
     pub not_null: bool,
     pub collation: DerivedCollation,
+    /// Fractional digits of a temporal argument.
+    pub fsp: u8,
 }
 
 impl ArgType<'_, '_> {
@@ -217,6 +222,9 @@ const FAMILIES: &[&[Function]] = &[
     info::FUNCTIONS,
     misc::FUNCTIONS,
     locks::FUNCTIONS,
+    datetime::FUNCTIONS,
+    json::FUNCTIONS,
+    codec::FUNCTIONS,
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {
@@ -432,7 +440,7 @@ fn is_number_literal(expr: &Expr<'_>) -> bool {
     matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..))
 }
 
-fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> f64 {
+pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> f64 {
     let warn = |text: &str| {
         let message = format!("Truncated incorrect DOUBLE value: '{text}'");
         ctx.config.functions.warn(1292, message);
