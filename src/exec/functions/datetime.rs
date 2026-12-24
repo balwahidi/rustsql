@@ -656,17 +656,45 @@ impl Rest<'_> {
         (len > 0).then_some((n, len))
     }
 
-    /// Reads one of `names`, in full or, if `len` is not 0, its first `len` letters.
-    fn word(&mut self, names: &[&str], len: usize) -> Option<u32> {
+    /// Reads a word that is one of `names`, or the start of only one of them. Of the names, only the
+    /// first `len` letters count.
+    fn name(&mut self, names: &[&str], len: usize) -> Option<u32> {
         let text = self.0.as_bytes();
-        let found = names.iter().position(|name| {
-            let len = if len == 0 { name.len() } else { len };
-            text.get(..len)
-                .is_some_and(|start| start.eq_ignore_ascii_case(&name.as_bytes()[..len]))
-        })?;
-        let len = if len == 0 { names[found].len() } else { len };
-        self.0 = &self.0[len..];
+        // MySQL takes the bytes of the word for Latin 1, where these are letters.
+        let is_letter = |&b: &u8| b.is_ascii_alphabetic() || (b >= 0xC0 && b != 0xD7 && b != 0xF7);
+        let word = &text[..text.iter().take_while(|b| is_letter(b)).count()];
+        let first = word.first()?.to_ascii_uppercase();
+        let mut found = None;
+        for (i, name) in names.iter().enumerate() {
+            let name = &name.as_bytes()[..name.len().min(len)];
+            if name[0] != first || name.len() < word.len() {
+                continue;
+            }
+            if name[..word.len()].eq_ignore_ascii_case(word) {
+                if name.len() == word.len() {
+                    found = Some(i);
+                    break;
+                }
+                if found.is_some() {
+                    return None; // only an equal name could still decide, and none starts another
+                }
+                found = Some(i);
+            }
+        }
+        let found = found?;
+        self.0 = &self.0[word.len()..];
         Some(found as u32)
+    }
+
+    /// Reads `AM` or `PM`. Gives whether it is `PM`.
+    fn half_of_day(&mut self) -> Option<bool> {
+        let word = self.0.as_bytes().get(..2)?;
+        let is_pm = word.eq_ignore_ascii_case(b"PM");
+        if !is_pm && !word.eq_ignore_ascii_case(b"AM") {
+            return None;
+        }
+        self.0 = &self.0[2..];
+        Some(is_pm)
     }
 
     fn starts_with(&mut self, c: char) -> bool {
@@ -798,8 +826,8 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
                 r.p.year = n + if n < 70 { 2000 } else { 1900 };
             }
             'm' | 'c' => r.p.month = rest.number(2)?.0,
-            'M' => r.p.month = rest.word(&MONTHS, 0)? + 1,
-            'b' => r.p.month = rest.word(&MONTHS, 3)? + 1,
+            'M' => r.p.month = rest.name(&MONTHS, usize::MAX)? + 1,
+            'b' => r.p.month = rest.name(&MONTHS, 3)? + 1,
             'd' | 'e' => r.p.day = rest.number(2)?.0,
             'D' => {
                 r.p.day = rest.number(2)?.0;
@@ -818,7 +846,7 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
                 let (n, len) = rest.number(6)?;
                 r.p.micro = n * 10u32.pow(6 - len as u32);
             }
-            'p' => pm = Some(rest.word(&["AM", "PM"], 2)? == 1),
+            'p' => pm = Some(rest.half_of_day()?),
             spec @ ('r' | 'T') => {
                 r.p.hour = rest.number(2)?.0;
                 for slot in [&mut r.p.minute, &mut r.p.second] {
@@ -829,11 +857,11 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
                 if spec == 'r' {
                     twelve = true;
                     rest.skip_spaces();
-                    pm = rest.word(&["AM", "PM"], 2).map(|i| i == 1);
+                    pm = rest.half_of_day();
                 }
             }
-            'a' => weekday = Some(rest.word(&DAYS, 3)?),
-            'W' => weekday = Some(rest.word(&DAYS, 0)?),
+            'a' => weekday = Some(rest.name(&DAYS, 3)?),
+            'W' => weekday = Some(rest.name(&DAYS, usize::MAX)?),
             'w' => {
                 let n = rest.number(1)?.0;
                 if n > 6 {

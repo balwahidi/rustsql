@@ -1279,42 +1279,82 @@ fn accounts_grants_privilege_enforcement_and_persistence_across_restart() {
             TextReply::Ok { .. }
         ));
 
-        // Alice connects with zero privileges: CURRENT_USER() works, DML/DDL/USER fail with 1142/42000!
+        // Alice connects with zero privileges: as in MySQL she cannot open the database, and every
+        // statement on it, on accounts or on grants is refused.
+        assert!(matches!(
+            Stage7Client::connect_plain(port, "alice", alice_pw1, "shopdb", true),
+            Err((1044, ref s, _)) if s == "42000"
+        ));
         let mut alice =
-            Stage7Client::connect_plain(port, "alice", alice_pw1, "shopdb", true).unwrap();
+            Stage7Client::connect_plain(port, "alice", alice_pw1, "information_schema", true)
+                .unwrap();
         let TextReply::Rows { rows, .. } = alice.query("SELECT CURRENT_USER()") else {
             panic!("alice CURRENT_USER failed");
         };
         assert_eq!(rows, vec![vec![Some("alice@127.0.0.1".to_owned())]]);
 
-        for denied_sql in [
-            "SELECT * FROM orders",
-            "INSERT INTO orders (id, item) VALUES (2, 'Nope')",
-            "UPDATE orders SET item = 'Hack' WHERE id = 1",
-            "DELETE FROM orders WHERE id = 1",
-            "CREATE TABLE sneaky (id INT PRIMARY KEY)",
-            "CREATE USER 'bob' IDENTIFIED BY 'bob-pw'",
-            "GRANT SELECT ON *.* TO 'alice'@'127.0.0.1'",
+        let command_denied = "command denied to user 'alice'@'127.0.0.1'";
+        let access_denied = "Access denied for user 'alice'@'127.0.0.1'";
+        for (denied_sql, expected, state, text) in [
+            ("SELECT * FROM shopdb.orders", 1142, "42000", command_denied),
+            (
+                "INSERT INTO shopdb.orders (id, item) VALUES (2, 'Nope')",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "UPDATE shopdb.orders SET item = 'Hack' WHERE id = 1",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "DELETE FROM shopdb.orders WHERE id = 1",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "CREATE TABLE shopdb.sneaky (id INT PRIMARY KEY)",
+                1142,
+                "42000",
+                command_denied,
+            ),
+            (
+                "CREATE USER 'bob' IDENTIFIED BY 'bob-pw'",
+                1227,
+                "42000",
+                "CREATE USER",
+            ),
+            (
+                "GRANT SELECT ON *.* TO 'alice'@'127.0.0.1'",
+                1045,
+                "28000",
+                access_denied,
+            ),
+            (
+                "GRANT SELECT ON shopdb.* TO 'alice'@'127.0.0.1'",
+                1044,
+                "42000",
+                access_denied,
+            ),
+            ("USE shopdb", 1044, "42000", access_denied),
+            ("SHOW TABLES FROM shopdb", 1044, "42000", access_denied),
         ] {
             let reply = alice.query(denied_sql);
             assert!(
                 matches!(
                     reply,
                     TextReply::Err {
-                        errno: 1142,
+                        errno,
                         ref sqlstate,
                         ref message,
-                    } if sqlstate == "42000" && message.contains("command denied to user 'alice'@'127.0.0.1'")
+                    } if errno == expected && sqlstate == state && message.contains(text)
                 ),
-                "expected 1142/42000 for `{denied_sql}`, got {reply:?}"
+                "expected {expected}/{state} for `{denied_sql}`, got {reply:?}"
             );
         }
-
-        // SHOW TABLES hides tables when alice has no privileges yet.
-        let TextReply::Rows { rows, .. } = alice.query("SHOW TABLES") else {
-            panic!("alice SHOW TABLES failed");
-        };
-        assert!(rows.is_empty());
 
         // Admin grants SELECT on shopdb.* to alice.
         assert!(matches!(
@@ -1323,6 +1363,7 @@ fn accounts_grants_privilege_enforcement_and_persistence_across_restart() {
         ));
 
         // Alice can now SELECT and see orders in SHOW TABLES and SHOW GRANTS, but INSERT/DELETE/CREATE still fail 1142!
+        assert!(matches!(alice.query("USE shopdb"), TextReply::Ok { .. }));
         let TextReply::Rows { rows, .. } = alice.query("SELECT id, item FROM orders") else {
             panic!("alice SELECT after GRANT failed");
         };
@@ -1342,7 +1383,7 @@ fn accounts_grants_privilege_enforcement_and_persistence_across_restart() {
         assert!(
             rows.iter().any(|r| {
                 r[0].as_deref().is_some_and(|s| {
-                    s.contains("GRANT SELECT ON `shopdb`.* TO 'alice'@'127.0.0.1'")
+                    s.contains("GRANT SELECT ON `shopdb`.* TO `alice`@`127.0.0.1`")
                 })
             }),
             "unexpected SHOW GRANTS rows: {rows:?}"

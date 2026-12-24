@@ -17,9 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::{CertificateDer, ServerName};
 use rustsql::auth::{
-    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, AccountStore, Privilege,
-    RequireTls, host_match_precedence, normalize_ip, parse_x509_cert_dn_info,
-    sanitize_sql_for_processlist, validate_host_pattern,
+    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, AUTH_FILE_VERSION_V3,
+    AccountStore, Privilege, RequireTls, host_match_precedence, normalize_ip,
+    parse_x509_cert_dn_info, sanitize_sql_for_processlist, validate_host_pattern,
 };
 use rustsql::binary_proto::{COM_RESET_CONNECTION, COM_STMT_EXECUTE, COM_STMT_PREPARE};
 use rustsql::protocol::{
@@ -735,7 +735,8 @@ fn host_acls_cidr_precedence_no_fallback_and_auth_v1_v2_v3() {
 
     // 4. Trigger and replication privileges keep their assigned bits.
     assert_eq!(Privilege::TRIGGER.bits(), 1 << 10);
-    assert_eq!(Privilege::from_bits(1 << 14).bits(), 0);
+    assert_eq!(Privilege::from_bits(1 << 31).bits(), 0);
+    assert!(Privilege::SHUTDOWN.bits() == (1 << 13));
     assert!(Privilege::REPLICATION_SLAVE.bits() == (1 << 11));
     assert!(Privilege::REPLICATION_CLIENT.bits() == (1 << 12));
 
@@ -773,42 +774,27 @@ fn host_acls_cidr_precedence_no_fallback_and_auth_v1_v2_v3() {
     v2_store
         .grant(
             "root",
-            None,
+            Some("127.0.0.1"),
             Some("appdb"),
             Some("items"),
             Privilege::SELECT,
             None,
         )
         .unwrap();
-    // Raw V3 -> V2 version rewrite MUST fail closed (trailing RequireTls bytes rejected in V2).
-    let mut downgraded_v2 = fs::read(&v2_path).unwrap();
-    downgraded_v2[8..12].copy_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
-    let bad_v2_path = v2_dir.path().join("bad_v2.auth");
-    fs::write(&bad_v2_path, &downgraded_v2).unwrap();
-    assert!(AccountStore::open_existing(&bad_v2_path).is_err());
-
-    // Build a genuine V2 file by stripping the trailing V3 RequireTls section (u32 count=1 + 1 byte None).
-    let full_v3 = fs::read(&v2_path).unwrap();
-    let body_v2 = &full_v3[20..full_v3.len() - 5];
-    let mut real_v2 = Vec::with_capacity(20 + body_v2.len());
-    real_v2.extend_from_slice(b"RSQLAUTH");
-    real_v2.extend_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in body_v2 {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
+    // Raw V4 -> V2 and V3 -> V2 version rewrites MUST fail closed (trailing bytes rejected in V2).
+    for newer in [
+        fs::read(&v2_path).unwrap(),
+        v2_store.encode_as_version(AUTH_FILE_VERSION_V3),
+    ] {
+        let mut downgraded_v2 = newer;
+        downgraded_v2[8..12].copy_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
+        let bad_v2_path = v2_dir.path().join("bad_v2.auth");
+        fs::write(&bad_v2_path, &downgraded_v2).unwrap();
+        assert!(AccountStore::open_existing(&bad_v2_path).is_err());
     }
-    crc = !crc;
-    real_v2.extend_from_slice(&crc.to_le_bytes());
-    real_v2.extend_from_slice(&(body_v2.len() as u32).to_le_bytes());
-    real_v2.extend_from_slice(body_v2);
-    fs::write(&v2_path, &real_v2).unwrap();
+
+    // The genuine V2 file ends after the accounts.
+    fs::write(&v2_path, v2_store.encode_as_version(AUTH_FILE_VERSION_V2)).unwrap();
     let opened_v2 = AccountStore::open_existing(&v2_path).unwrap();
     assert_eq!(opened_v2.format_version(), AUTH_FILE_VERSION_V2);
     assert!(
@@ -1048,7 +1034,7 @@ fn sql_mtls_require_ssl_x509_issuer_subject_coexist_and_strict_mode() {
     let tls_untrusted_srv = make_client_tls_cfg(TEST_ROGUE_CA_CERT_PEM, None);
 
     // REQUIRE NONE works over plaintext; untrusted server CA fails handshake.
-    WireClient::connect(port, "u_none", "pw1", "appdb", None, false)
+    WireClient::connect(port, "u_none", "pw1", "information_schema", None, false)
         .unwrap()
         .quit();
     assert!(
@@ -1056,19 +1042,19 @@ fn sql_mtls_require_ssl_x509_issuer_subject_coexist_and_strict_mode() {
             port,
             "u_none",
             "pw1",
-            "appdb",
+            "information_schema",
             Some(tls_untrusted_srv),
             false
         )
         .is_err()
     );
     // REQUIRE SSL rejects plaintext, allows TLS without client cert.
-    assert!(WireClient::connect(port, "u_ssl", "pw2", "appdb", None, false).is_err());
+    assert!(WireClient::connect(port, "u_ssl", "pw2", "information_schema", None, false).is_err());
     WireClient::connect(
         port,
         "u_ssl",
         "pw2",
-        "appdb",
+        "information_schema",
         Some(tls_no_cert.clone()),
         false,
     )
@@ -1080,25 +1066,59 @@ fn sql_mtls_require_ssl_x509_issuer_subject_coexist_and_strict_mode() {
             port,
             "u_x509",
             "pw3",
-            "appdb",
+            "information_schema",
             Some(tls_no_cert.clone()),
             false
         )
         .is_err()
     );
-    WireClient::connect(port, "u_x509", "pw3", "appdb", Some(tls_c1.clone()), false)
-        .unwrap()
-        .quit();
+    WireClient::connect(
+        port,
+        "u_x509",
+        "pw3",
+        "information_schema",
+        Some(tls_c1.clone()),
+        false,
+    )
+    .unwrap()
+    .quit();
     // REQUIRE ISSUER AND SUBJECT allows client1, rejects client2, rejects rogue CA (even with same CN!).
-    let mut dn_client =
-        WireClient::connect(port, "u_dn", "pw4", "appdb", Some(tls_c1.clone()), false).unwrap();
+    let mut dn_client = WireClient::connect(
+        port,
+        "u_dn",
+        "pw4",
+        "information_schema",
+        Some(tls_c1.clone()),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         dn_client.query_rows("SELECT 1"),
         vec![vec![Some("1".to_owned())]]
     );
     dn_client.quit();
-    assert!(WireClient::connect(port, "u_dn", "pw4", "appdb", Some(tls_c2), false).is_err());
-    assert!(WireClient::connect(port, "u_dn", "pw4", "appdb", Some(tls_rogue), false).is_err());
+    assert!(
+        WireClient::connect(
+            port,
+            "u_dn",
+            "pw4",
+            "information_schema",
+            Some(tls_c2),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        WireClient::connect(
+            port,
+            "u_dn",
+            "pw4",
+            "information_schema",
+            Some(tls_rogue),
+            false
+        )
+        .is_err()
+    );
     srv.shutdown();
 
     // 2. Strict mode (`tls_require_client_cert = true`) rejects BOTH plaintext clients (3159)
@@ -1180,7 +1200,7 @@ fn replication_privileges_mtls_and_live_require_tightening() {
         obj_grants
             .iter()
             .any(|r| r[0].as_deref()
-                == Some("GRANT ALL PRIVILEGES ON `appdb`.* TO 'obj'@'127.0.0.1'")),
+                == Some("GRANT ALL PRIVILEGES ON `appdb`.* TO `obj`@`127.0.0.1`")),
         "unexpected obj grants: {obj_grants:?}"
     );
     assert!(!srv.accounts().has_privilege(
@@ -1198,7 +1218,7 @@ fn replication_privileges_mtls_and_live_require_tightening() {
         sql_port,
         "mon",
         "monpw",
-        "appdb",
+        "information_schema",
         Some(tls_c1.clone()),
         false,
     )
@@ -1227,7 +1247,7 @@ fn replication_privileges_mtls_and_live_require_tightening() {
         sql_port,
         "repl",
         "replpw",
-        "appdb",
+        "information_schema",
         Some(tls_c1.clone()),
         false,
     )
@@ -1652,22 +1672,33 @@ fn round1_audit_lock_tables_privs_readonly_fk_views_and_ddl_deadlocks() {
     b.exec_ok("SET SESSION lock_wait_timeout = 1");
     c.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
 
-    // 1. LOCK TABLES v1 WRITE enforces base-table SELECT + UPDATE privileges (1142).
+    // 1. As in MySQL, LOCK TABLES needs LOCK TABLES on the database (1044) and SELECT on what the
+    // statement names (1142). A view's tables are locked with the rights of its definer, or of the
+    // caller if it is `SQL SECURITY INVOKER` (1356).
+    a.exec_ok("CREATE SQL SECURITY INVOKER VIEW v1i AS SELECT id, v FROM t1");
     a.exec_ok("CREATE USER 'vuser'@'127.0.0.1' IDENTIFIED BY 'vpw'");
     a.exec_ok("GRANT SELECT, UPDATE ON appdb.v1 TO 'vuser'@'127.0.0.1'");
+    a.exec_ok("GRANT SELECT, UPDATE ON appdb.v1i TO 'vuser'@'127.0.0.1'");
     let mut vu = WireClient::connect(port, "vuser", "vpw", "appdb", None, false).unwrap();
-    vu.expect_err("LOCK TABLES v1 READ", 1142);
-    vu.expect_err("LOCK TABLES v1 WRITE", 1142);
-    a.exec_ok("GRANT SELECT ON appdb.t1 TO 'vuser'@'127.0.0.1'");
+    vu.expect_err("LOCK TABLES v1 READ", 1044);
+    vu.expect_err("LOCK TABLES v1 WRITE", 1044);
+    a.exec_ok("GRANT LOCK TABLES ON appdb.* TO 'vuser'@'127.0.0.1'");
     vu.exec_ok("LOCK TABLES v1 READ");
     vu.exec_ok("UNLOCK TABLES");
-    vu.expect_err("LOCK TABLES v1 WRITE", 1142);
+    vu.exec_ok("LOCK TABLES v1 WRITE");
+    vu.exec_ok("UNLOCK TABLES");
+    vu.expect_err("LOCK TABLES t1 READ", 1142);
+    vu.expect_err("LOCK TABLES v1i READ", 1356);
+    vu.expect_err("LOCK TABLES v1i WRITE", 1356);
+    a.exec_ok("GRANT SELECT ON appdb.t1 TO 'vuser'@'127.0.0.1'");
+    vu.exec_ok("LOCK TABLES v1i READ");
+    vu.exec_ok("UNLOCK TABLES");
     vu.quit();
 
     // 2. read_only / super_read_only blocks LOCK TABLES ... WRITE (1290), allows READ.
     a.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
     a.exec_ok("CREATE USER 'ro_u'@'127.0.0.1' IDENTIFIED BY 'ropw'");
-    a.exec_ok("GRANT SELECT, UPDATE ON appdb.* TO 'ro_u'@'127.0.0.1'");
+    a.exec_ok("GRANT SELECT, UPDATE, LOCK TABLES ON appdb.* TO 'ro_u'@'127.0.0.1'");
     a.exec_ok("SET GLOBAL read_only = ON");
     let mut ro_u = WireClient::connect(port, "ro_u", "ropw", "appdb", None, false).unwrap();
     ro_u.exec_ok("LOCK TABLES t1 READ");

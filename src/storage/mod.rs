@@ -1,6 +1,8 @@
 pub mod btree;
+mod build_format;
 mod check_table;
 mod column_extras;
+mod ddl_extras;
 pub mod format;
 mod index_rebuild;
 pub mod lock_mgr;
@@ -13,6 +15,7 @@ mod table_extras;
 pub mod tx;
 pub mod wal;
 
+pub(crate) use build_format::BuildFormat;
 use index_rebuild::INDEX_KEY_REVISION;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -101,6 +104,8 @@ const CATALOG_EXT_TRIGGERS: u16 = 0x0010;
 const CATALOG_EXT_TABLE_ATTRS: u16 = 0x0020;
 /// Only with indexes whose keys are computed: the `INDEX_KEY_REVISION` that they were built with.
 const CATALOG_EXT_INDEX_KEYS: u16 = 0x0040;
+/// `INVISIBLE` columns and `NOT ENFORCED` checks.
+const CATALOG_EXT_DDL_ATTRS: u16 = 0x0080;
 /// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
 /// tables of the view for everybody.
 const VIEW_TAG_INVOKER: u8 = 8;
@@ -2818,6 +2823,37 @@ impl PersistentStore {
         }
     }
 
+    /// Calls `visit` with the key and the encoded row that each entry of an index in the given key
+    /// range stands for, in the order of the index, until it returns `false`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn visit_rows_by_index(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        let entries = overlay.map_or(&self.entries, |ov| &ov.staged_entries);
+        let entry = entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        let range = (start, start_inc, end, end_inc);
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                rows_by_index(&mut reader, entry, idx_pos, range, visit)
+            }
+            None => rows_by_index(&mut self.pager, entry, idx_pos, range, visit),
+        }
+    }
+
     /// Calls `visit` with a row for each entry of an index in the given key range, in key order,
     /// until it returns `false`. The row holds the columns that the index has; the others are
     /// `NULL`.
@@ -2831,6 +2867,7 @@ impl PersistentStore {
         start_inc: bool,
         end: Option<&[u8]>,
         end_inc: bool,
+        needed: Option<u64>,
         visit: &mut dyn FnMut(&[Value]) -> Result<bool, StorageError>,
     ) -> Result<(), StorageError> {
         let entries = overlay.map_or(&self.entries, |ov| &ov.staged_entries);
@@ -2846,9 +2883,22 @@ impl PersistentStore {
             .then_some(entry.schema.pk_index)
             .flatten();
         let root = index.root_page_id;
+        // Nothing behind the last column that is needed has to be read.
+        let is_needed =
+            |&col: &usize| needed.is_none_or(|mask| col >= 64 || mask & (1 << col) != 0);
+        let clustered_pk = clustered_pk.filter(is_needed);
+        let read = match clustered_pk {
+            Some(_) => index.columns.len(),
+            None => index
+                .columns
+                .iter()
+                .rposition(is_needed)
+                .map_or(0, |last| last + 1),
+        };
+        let index_columns = &index.columns[..read];
         let mut row = vec![Value::Null; columns.len()];
         let mut visit_entry = |key: &[u8], _: &[u8]| {
-            decode_index_row(key, columns, &index.columns, clustered_pk, &mut row)?;
+            decode_index_row(key, columns, index_columns, clustered_pk, &mut row)?;
             visit(&row)
         };
         match overlay {
@@ -5794,7 +5844,7 @@ impl PersistentStore {
 
     fn persist_catalog_in_tx(&mut self, overlay: &mut TxOverlay) -> Result<(), StorageError> {
         let old_head = overlay.staged_superblock.catalog_root_page;
-        let old_pages = if old_head == INVALID_PAGE_ID {
+        let mut old_pages = if old_head == INVALID_PAGE_ID {
             Vec::new()
         } else {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
@@ -5802,6 +5852,7 @@ impl PersistentStore {
             pids
         };
 
+        let surplus;
         let new_head = if is_empty_default_catalog_state(
             overlay.staged_entries.is_empty(),
             overlay.staged_views.is_empty(),
@@ -5812,6 +5863,7 @@ impl PersistentStore {
             overlay.staged_database_collations.is_empty(),
             overlay.staged_table_stats.is_empty(),
         ) {
+            surplus = old_pages;
             INVALID_PAGE_ID
         } else {
             let payload = encode_catalog_with_revision(
@@ -5827,16 +5879,23 @@ impl PersistentStore {
                 self.index_key_revision,
             )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            write_catalog_pages(&mut op, &payload)?
+            // Pages that stay as they are cost neither log nor a new place in the file.
+            let kept = old_pages
+                .len()
+                .min(payload.len().div_ceil(CATALOG_PAGE_CAPACITY));
+            surplus = old_pages.split_off(kept);
+            write_catalog_pages(&mut op, &payload, old_pages)?
         };
 
-        overlay.staged_superblock.catalog_root_page = new_head;
-        overlay.superblock_dirty = true;
+        if new_head != old_head {
+            overlay.staged_superblock.catalog_root_page = new_head;
+            overlay.superblock_dirty = true;
+        }
         overlay.has_writes = true;
 
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            for old_pid in old_pages {
+            for old_pid in surplus {
                 op.free_page(old_pid)?;
             }
         }
@@ -7106,60 +7165,8 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                 Ok(true)
             },
         )?;
-        let out = if rids.len() >= 16 && filter.is_none() {
-            let mut order: Vec<([u8; 8], usize)> =
-                rids.iter().enumerate().map(|(i, &r)| (r, i)).collect();
-            order.sort_unstable_by_key(|&(rid, _)| rid);
-            let mut out: Vec<Vec<Value>> = vec![Vec::new(); rids.len()];
-            let mut leaf_hint: Option<u32> = None;
-            for (rid, orig_idx) in order {
-                let row_opt = BTree::get_with_leaf_hint(
-                    pager,
-                    entry.root_page_id,
-                    &rid,
-                    &mut leaf_hint,
-                    |val_bytes| {
-                        decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, None)
-                    },
-                )?
-                .ok_or_else(|| StorageError::CorruptPage {
-                    page_id: entry.root_page_id,
-                    reason: format!(
-                        "secondary index '{}.{}' points to missing primary row",
-                        entry.schema.name, idx_def.name
-                    ),
-                })?;
-                if let Some(row) = row_opt {
-                    out[orig_idx] = row;
-                }
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(rids.len());
-            for rid in &rids {
-                let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
-                    decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
-                })?
-                .ok_or_else(|| StorageError::CorruptPage {
-                    page_id: entry.root_page_id,
-                    reason: format!(
-                        "secondary index '{}.{}' points to missing primary row",
-                        entry.schema.name, idx_def.name
-                    ),
-                })?;
-                if let Some(row) = row_opt {
-                    out.push(row);
-                    if !prefix_group_limit
-                        && let Some(lim) = limit
-                        && out.len() >= lim
-                    {
-                        break;
-                    }
-                }
-            }
-            out
-        };
-        return Ok(out);
+        let limit = limit.filter(|_| !prefix_group_limit);
+        return rows_of_index_entries(pager, entry, idx_def, &rids, needed_mask, filter, limit);
     }
 
     // Clustered secondary index path.
@@ -7208,27 +7215,201 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
             Ok(true)
         },
     )?;
-    let mut out = Vec::with_capacity(pk_keys.len());
-    for primary_key in &pk_keys {
-        let row_opt = BTree::get_with(pager, entry.root_page_id, primary_key, |val_bytes| {
-            decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
-        })?
-        .ok_or_else(|| StorageError::CorruptPage {
-            page_id: entry.root_page_id,
-            reason: format!(
-                "secondary index '{}.{}' points to missing primary row",
-                entry.schema.name, idx_def.name
-            ),
-        })?;
-        if let Some(row) = row_opt {
-            out.push(row);
-            if !prefix_group_limit
-                && let Some(lim) = limit
-                && out.len() >= lim
-            {
-                break;
+    let limit = limit.filter(|_| !prefix_group_limit);
+    rows_of_index_entries(pager, entry, idx_def, &pk_keys, needed_mask, filter, limit)
+}
+
+/// The length of the primary key at the end of each index entry, if it is the same for all.
+fn fixed_locator_len(entry: &CatalogEntry) -> Option<usize> {
+    if entry.layout_mode == TableLayoutMode::RowId {
+        return Some(8);
+    }
+    match entry.schema.columns[entry.schema.pk_index?].col_type {
+        ColumnType::TinyInt => Some(1),
+        ColumnType::SmallInt => Some(2),
+        ColumnType::MediumInt | ColumnType::Int => Some(4),
+        ColumnType::BigInt
+        | ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => Some(8),
+        _ => None,
+    }
+}
+
+/// [`PersistentStore::visit_rows_by_index`] on the pages of `pager`.
+///
+/// A part of the entries is read at a time, more in each part. The rows of a part are copied in the
+/// order of the table, where neighbours need one search, and then visited in that of the index.
+#[allow(clippy::type_complexity)]
+fn rows_by_index<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    idx_pos: usize,
+    (start, start_inc, end, end_inc): (Option<&[u8]>, bool, Option<&[u8]>, bool),
+    visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, StorageError>,
+) -> Result<(), StorageError> {
+    const FIRST_PART: usize = 32;
+    const MAX_PART: usize = 8 * 1024;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    let index = &entry.schema.indexes[idx_pos];
+    let columns = &entry.schema.columns;
+    let clustered_pk = (entry.layout_mode == TableLayoutMode::Clustered)
+        .then_some(entry.schema.pk_index)
+        .flatten()
+        .map(|pk| &columns[pk]);
+    let locator_len = fixed_locator_len(entry);
+    let root = entry.root_page_id;
+
+    let mut last_entry: Option<Vec<u8>> = None;
+    let mut part_len = FIRST_PART;
+    let (mut keys, mut key_ends) = (Vec::<u8>::new(), Vec::<usize>::new());
+    let (mut bytes, mut spans) = (Vec::<u8>::new(), Vec::<(usize, usize)>::new());
+    let mut order = Vec::<u32>::new();
+    loop {
+        keys.clear();
+        key_ends.clear();
+        let mut has_more = false;
+        let (from, from_inc) = match &last_entry {
+            Some(last) => (Some(last.as_slice()), false),
+            None => (start, start_inc),
+        };
+        let mut last = Vec::new();
+        BTree::visit_range(
+            pager,
+            index.root_page_id,
+            from,
+            from_inc,
+            end,
+            end_inc,
+            |index_key, _| {
+                match locator_len {
+                    Some(len) if index_key.len() >= len => {
+                        keys.extend_from_slice(&index_key[index_key.len() - len..]);
+                    }
+                    _ => {
+                        let (_, locator) = decode_secondary_index_key_for_def(
+                            index_key,
+                            columns,
+                            index,
+                            clustered_pk,
+                        )?;
+                        match locator {
+                            DecodedLocator::Clustered { raw_pk, .. } => keys.extend(raw_pk),
+                            DecodedLocator::RowId { raw_key, .. } => keys.extend(raw_key),
+                        }
+                    }
+                }
+                key_ends.push(keys.len());
+                has_more = key_ends.len() == part_len;
+                if has_more {
+                    last = index_key.to_vec();
+                }
+                Ok(!has_more)
+            },
+        )?;
+        let key_of = |at: usize| {
+            let from = if at == 0 { 0 } else { key_ends[at - 1] };
+            &keys[from..key_ends[at]]
+        };
+
+        let mut done = 0;
+        let mut step = key_ends.len();
+        while done < key_ends.len() {
+            step = step.min(key_ends.len() - done);
+            order.clear();
+            order.extend(done as u32..(done + step) as u32);
+            order.sort_unstable_by(|&a, &b| key_of(a as usize).cmp(key_of(b as usize)));
+            bytes.clear();
+            spans.clear();
+            spans.resize(step, (0, 0));
+            let mut leaf_hint = None;
+            for &at in &order {
+                let from = bytes.len();
+                let key = key_of(at as usize);
+                BTree::get_with_leaf_hint(pager, root, key, &mut leaf_hint, |row| {
+                    bytes.extend_from_slice(row);
+                    Ok(())
+                })?
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: root,
+                    reason: format!(
+                        "secondary index '{}.{}' points to missing primary row",
+                        entry.schema.name, index.name
+                    ),
+                })?;
+                spans[at as usize - done] = (from, bytes.len());
+                if bytes.len() > MAX_BYTES {
+                    break;
+                }
             }
+            if bytes.len() > MAX_BYTES && step > 1 {
+                // Large rows are read a few at a time.
+                step = (step / 8).max(1);
+                continue;
+            }
+            for (at, &(from, to)) in spans.iter().enumerate() {
+                if !visit(key_of(done + at), &bytes[from..to])? {
+                    return Ok(());
+                }
+            }
+            done += step;
         }
+        if !has_more {
+            return Ok(());
+        }
+        last_entry = Some(last);
+        part_len = (part_len * 4).min(MAX_PART);
+    }
+}
+
+/// The rows with the primary keys `keys`, in that order, without those that `filter` drops, and at
+/// most `limit` of them. The table is read in the order of its own keys, a part of `keys` at a
+/// time, so that rows on the same page need one search from the root and not one each.
+fn rows_of_index_entries<P: PageAccess + ?Sized, K: AsRef<[u8]>>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    index: &IndexDef,
+    keys: &[K],
+    needed_mask: Option<u64>,
+    filter: Option<RowColFilter>,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, StorageError> {
+    const MAX_PART: usize = 16 * 1024;
+    let limit = limit.unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity(if filter.is_none() { keys.len() } else { 0 });
+    let mut rest = keys;
+    // With a filter it is not known how many entries the limit takes.
+    let mut part_len = if limit == usize::MAX {
+        MAX_PART
+    } else {
+        limit.clamp(64, MAX_PART)
+    };
+    let mut order: Vec<u32> = Vec::new();
+    while !rest.is_empty() && out.len() < limit {
+        let (part, after) = rest.split_at(part_len.min(rest.len()));
+        (rest, part_len) = (after, (part_len * 2).min(MAX_PART));
+        order.clear();
+        order.extend(0..part.len() as u32);
+        order.sort_unstable_by(|&a, &b| part[a as usize].as_ref().cmp(part[b as usize].as_ref()));
+        let mut rows: Vec<Option<Vec<Value>>> = vec![None; part.len()];
+        let mut leaf_hint = None;
+        for &at in &order {
+            let key = part[at as usize].as_ref();
+            let root = entry.root_page_id;
+            let row = BTree::get_with_leaf_hint(pager, root, key, &mut leaf_hint, |bytes| {
+                decode_row_projected_for_schema(bytes, &entry.schema, needed_mask, filter)
+            })?;
+            rows[at as usize] = row.ok_or_else(|| StorageError::CorruptPage {
+                page_id: root,
+                reason: format!(
+                    "secondary index '{}.{}' points to missing primary row",
+                    entry.schema.name, index.name
+                ),
+            })?;
+        }
+        out.extend(rows.into_iter().flatten().take(limit - out.len()));
     }
     Ok(out)
 }
@@ -7639,6 +7820,13 @@ fn encode_catalog_ext_tlvs(
         sections.push((CATALOG_EXT_INDEX_KEYS, revision));
     }
 
+    // 0x0080: column flags (sparse)
+    if ddl_extras::any(entries) {
+        let mut buf = Vec::new();
+        ddl_extras::encode(&mut buf, entries);
+        sections.push((CATALOG_EXT_DDL_ATTRS, buf));
+    }
+
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
     for (tag, payload) in sections {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -7719,6 +7907,11 @@ fn decode_catalog_ext_tlvs(
         let plen = u32::from_le_bytes([plen_b[0], plen_b[1], plen_b[2], plen_b[3]]) as usize;
         let payload = read_from!(bytes, pos, plen)?;
         let mut tp = 0usize;
+        if tag & !build_format::CATALOG_SECTIONS != 0 {
+            return Err(corrupt(format!(
+                "unknown catalog TLV section tag 0x{tag:04x}"
+            )));
+        }
         match tag {
             CATALOG_EXT_GENERATED_COLUMNS => {
                 let cnt_b = read_from!(payload, &mut tp, 4)?;
@@ -8035,6 +8228,9 @@ fn decode_catalog_ext_tlvs(
             }
             CATALOG_EXT_TABLE_ATTRS => {
                 table_extras::decode(payload, &mut tp, entries, catalog_root)?;
+            }
+            CATALOG_EXT_DDL_ATTRS => {
+                ddl_extras::decode(payload, &mut tp, entries, catalog_root)?;
             }
             CATALOG_EXT_INDEX_KEYS => {
                 let b = read_from!(payload, &mut tp, 4)?;
@@ -9583,14 +9779,18 @@ fn decode_catalog(
     })
 }
 
+/// Writes the catalog into the pages `pids`, and into new ones if it needs more. Of the given
+/// pages, only those whose content changes are written.
 fn write_catalog_pages<P: PageAccess + ?Sized>(
     pager: &mut P,
     payload: &[u8],
+    mut pids: Vec<u32>,
 ) -> Result<u32, StorageError> {
     debug_assert!(!payload.is_empty());
     let num_pages = payload.len().div_ceil(CATALOG_PAGE_CAPACITY);
-    let mut pids = Vec::with_capacity(num_pages);
-    for _ in 0..num_pages {
+    let existing = pids.len();
+    debug_assert!(existing <= num_pages);
+    while pids.len() < num_pages {
         pids.push(pager.alloc_page()?);
     }
 
@@ -9601,14 +9801,23 @@ fn write_catalog_pages<P: PageAccess + ?Sized>(
 
     for (i, chunk) in payload.chunks(CATALOG_PAGE_CAPACITY).enumerate() {
         let pid = pids[i];
-        let next_pid = pids.get(i + 1).copied().unwrap_or(INVALID_PAGE_ID);
-        let mut page = Box::new([0u8; PAGE_SIZE]);
         let mut header = PageHeader::new(PageType::CatalogPage, pid);
         header.aux0 = chunk.len() as u32;
-        header.aux1 = next_pid;
+        header.aux1 = pids.get(i + 1).copied().unwrap_or(INVALID_PAGE_ID);
         header.aux2 = if i == 0 { total_len } else { 0 };
+        let content = PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len();
+        if i < existing {
+            let page = pager.read_page(pid)?;
+            let old = PageHeader::decode(page, pid)?;
+            if (old.aux0, old.aux1, old.aux2) == (header.aux0, header.aux1, header.aux2)
+                && page[content.clone()] == *chunk
+            {
+                continue;
+            }
+        }
+        let mut page = Box::new([0u8; PAGE_SIZE]);
         header.encode(page.as_mut());
-        page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+        page[content].copy_from_slice(chunk);
         pager.write_page(pid, page)?;
     }
 
@@ -11198,6 +11407,46 @@ mod tests {
         assert_eq!(final_stats.catalog_pages, 0);
         assert!(final_stats.tables.is_empty());
         assert_eq!(final_stats.free_pages, final_stats.total_pages - 1);
+    }
+
+    #[test]
+    fn catalog_pages_are_kept_and_only_changed_ones_are_written() {
+        let mut pager = Pager::open(Box::new(pager::MemPageStore::new()), 64).unwrap();
+        let bytes = |len: usize| (0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let mut payload = bytes(3 * CATALOG_PAGE_CAPACITY + 100);
+        let head = write_catalog_pages(&mut pager, &payload, Vec::new()).unwrap();
+        let (read, pids) = read_catalog_pages(&mut pager, head).unwrap();
+        assert_eq!((read, pids.len()), (payload.clone(), 4));
+
+        pager.flush_dirty_pages().unwrap();
+        write_catalog_pages(&mut pager, &payload, pids.clone()).unwrap();
+        assert_eq!(pager.dirty_page_count(), 0);
+
+        payload[CATALOG_PAGE_CAPACITY + 7] ^= 0xFF;
+        let head = write_catalog_pages(&mut pager, &payload, pids.clone()).unwrap();
+        assert_eq!(pager.dirty_page_count(), 1);
+        let expected = (payload.clone(), pids.clone());
+        assert_eq!(read_catalog_pages(&mut pager, head).unwrap(), expected);
+
+        // It grows within its last page, onto a new page, and shrinks to exactly two pages.
+        for len in [
+            3 * CATALOG_PAGE_CAPACITY + 101,
+            4 * CATALOG_PAGE_CAPACITY + 1,
+        ] {
+            payload.resize(len, 9);
+            let (_, old) = read_catalog_pages(&mut pager, head).unwrap();
+            assert_eq!(
+                write_catalog_pages(&mut pager, &payload, old).unwrap(),
+                head
+            );
+            let (read, now) = read_catalog_pages(&mut pager, head).unwrap();
+            assert_eq!(read, payload);
+            assert_eq!(now[..4], pids[..]);
+        }
+        payload.truncate(2 * CATALOG_PAGE_CAPACITY);
+        write_catalog_pages(&mut pager, &payload, pids[..2].to_vec()).unwrap();
+        let expected = (payload, pids[..2].to_vec());
+        assert_eq!(read_catalog_pages(&mut pager, head).unwrap(), expected);
     }
 
     #[test]

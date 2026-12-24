@@ -1974,3 +1974,258 @@ fn rollup_orders_enum_and_set_keys_by_label() {
         ),
     ]);
 }
+
+#[test]
+fn expressions_over_outer_columns_keep_their_collation() {
+    check(&[
+        ("SET collation_connection = 'utf8mb4_0900_ai_ci'", "OK 0"),
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, c VARCHAR(9) COLLATE utf8mb4_bin, d VARCHAR(9) COLLATE utf8mb4_0900_ai_ci)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'a','a'),(2,'A','A'),(3,'b','B')",
+            "OK 3",
+        ),
+        (
+            "CREATE TABLE r (x VARCHAR(9) COLLATE utf8mb4_bin, y INT)",
+            "OK 0",
+        ),
+        ("INSERT INTO r VALUES ('A',1),('b',2)", "OK 2"),
+        (
+            "SELECT id, (SELECT GREATEST(m.c, 'a') = 'A') x FROM t m ORDER BY id",
+            "1|0;2|0;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE GREATEST(m.c, 'a') = 'A') n FROM t m ORDER BY id",
+            "1|0;2|0;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE CONCAT(m.c, 'a') = 'AA') n FROM t m ORDER BY id",
+            "1|0;2|0;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE UPPER(m.c) = 'a') n FROM t m ORDER BY id",
+            "1|0;2|0;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE COALESCE(m.c, 'a') = 'A') n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE LEFT(m.c, 1) = 'A') n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE IF(s.id, m.c, m.c) = 'A') n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE TRIM(m.c) IN ('A', 'B')) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE TRIM(m.c) BETWEEN 'A' AND 'B') n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE TRIM(m.c) LIKE 'A%') n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE UPPER(m.c) = s.id OR CONCAT(m.c, '') > 'a') n FROM t m ORDER BY id",
+            "1|0;2|0;3|3",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE CASE TRIM(m.c) WHEN 'A' THEN 1 END) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE CASE m.c WHEN 'A' THEN 1 END) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE (m.c, 1) IN (SELECT 'A', 1)) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE (TRIM(m.c), 1) = ('A', 1)) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE LOCATE('A', CONCAT(m.c, 'x'))) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE STRCMP(TRIM(m.c), 'A') = 0) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM t s WHERE TRIM(m.c) = ANY (SELECT 'A')) n FROM t m ORDER BY id",
+            "1|0;2|3;3|0",
+        ),
+        (
+            "SELECT id, (SELECT NULLIF(TRIM(m.c), 'A')) n FROM t m ORDER BY id",
+            "1|a;2|NULL;3|b",
+        ),
+        (
+            "SELECT id, (SELECT TRIM(m.c)) = 'A' n FROM t m ORDER BY id",
+            "1|0;2|1;3|0",
+        ),
+        (
+            "SELECT id, (SELECT (SELECT TRIM(m.c)) = 'A') n FROM t m ORDER BY id",
+            "1|0;2|1;3|0",
+        ),
+        (
+            "SELECT id, (SELECT (SELECT UPPER(m.c) = 'a')) n FROM t m ORDER BY id",
+            "1|0;2|0;3|0",
+        ),
+        (
+            "SELECT id FROM t m WHERE EXISTS (SELECT 1 FROM r WHERE LOWER(m.d) = CONCAT(r.x, '') COLLATE utf8mb4_0900_ai_ci) ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT id FROM t m WHERE 'A' IN (SELECT TRIM(m.c) FROM r) ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM t m WHERE NOT EXISTS (SELECT 1 FROM r WHERE TRIM(m.c) <> 'A') ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id FROM t m WHERE (SELECT MAX(CONCAT(m.c, r.y)) FROM r) = 'A2' ORDER BY id",
+            "2",
+        ),
+        (
+            "SELECT id, (SELECT COLLATION(m.d)) a, (SELECT COLLATION(CONCAT(m.c, 'x'))) b, (SELECT COLLATION(m.c)) c FROM t m ORDER BY id",
+            "1|utf8mb4_0900_ai_ci|utf8mb4_bin|utf8mb4_bin;2|utf8mb4_0900_ai_ci|utf8mb4_bin|utf8mb4_bin;3|utf8mb4_0900_ai_ci|utf8mb4_bin|utf8mb4_bin",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(DISTINCT CONCAT(m.c, IF(r.y = 1, 'x', 'X'))) FROM r) n FROM t m ORDER BY id",
+            "1|2;2|2;3|2",
+        ),
+        (
+            "SELECT id, dt.n FROM t m, LATERAL (SELECT TRIM(m.c) = 'A' AS n) dt ORDER BY id",
+            "1|0;2|1;3|0",
+        ),
+        (
+            "SELECT id, dt.x = 'A' n FROM t m, LATERAL (SELECT TRIM(m.c) AS x) dt ORDER BY id",
+            "1|0;2|1;3|0",
+        ),
+    ]);
+}
+
+#[test]
+fn keys_and_indexes_follow_the_collation_of_an_outer_column() {
+    check(&[
+        ("SET collation_connection = 'utf8mb4_0900_ai_ci'", "OK 0"),
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, c VARCHAR(9) COLLATE utf8mb4_bin, d VARCHAR(9) COLLATE utf8mb4_0900_ai_ci)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'a','a'),(2,'A','A'),(3,'b','B')",
+            "OK 3",
+        ),
+        (
+            "CREATE TABLE k (id INT PRIMARY KEY, c VARCHAR(9) COLLATE utf8mb4_bin, d VARCHAR(9) COLLATE utf8mb4_0900_ai_ci, KEY kc (c), KEY kd (d))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO k VALUES (1,'a','a'),(2,'A','A'),(3,'b','B'),(4,'B','b'),(5,'x','x'),(6,'y','y'),(7,'z','z'),(8,'w','w')",
+            "OK 8",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE k.d = m.c) n FROM t m ORDER BY id",
+            "1|1;2|1;3|1",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE k.c = m.d) n FROM t m ORDER BY id",
+            "1|1;2|1;3|1",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE k.d = TRIM(m.c)) n FROM t m ORDER BY id",
+            "1|1;2|1;3|1",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE k.c = TRIM(m.d)) n FROM t m ORDER BY id",
+            "1|1;2|1;3|1",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE k.d IN (TRIM(m.c), 'q')) n FROM t m ORDER BY id",
+            "1|1;2|1;3|1",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE k.d BETWEEN TRIM(m.c) AND TRIM(m.c)) n FROM t m ORDER BY id",
+            "1|1;2|1;3|1",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE k.d <= TRIM(m.c)) n FROM t m ORDER BY id",
+            "1|3;2|1;3|4",
+        ),
+        (
+            "SELECT id, (SELECT MIN(k.id) FROM k JOIN k j ON k.d = TRIM(m.c) AND j.d = k.d) n FROM t m ORDER BY id",
+            "1|1;2|2;3|4",
+        ),
+        (
+            "SELECT id FROM t m WHERE EXISTS (SELECT 1 FROM k WHERE k.d = TRIM(m.c) AND k.c <> m.c) ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM t m WHERE 2 = (SELECT COUNT(*) FROM k WHERE k.d = TRIM(m.c)) ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id, (SELECT GROUP_CONCAT(DISTINCT CONCAT(TRIM(m.c), k.d) ORDER BY CONCAT(TRIM(m.c), k.d)) FROM k WHERE k.id < 4) n FROM t m ORDER BY id",
+            "1|aA,aB,aa;2|AA,AB,Aa;3|bA,bB,ba",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM (SELECT CONCAT(m.c, k.d) x FROM k GROUP BY CONCAT(m.c, k.d)) q) n FROM t m ORDER BY id",
+            "1|8;2|8;3|8",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM (SELECT CONCAT(m.c, k.d) x FROM k GROUP BY x) q) n FROM t m ORDER BY id",
+            "1|8;2|8;3|8",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(m.c, k.d) x FROM k) q) n FROM t m ORDER BY id",
+            "1|8;2|8;3|8",
+        ),
+        (
+            "SELECT id, (SELECT CONCAT(m.c, k.d) x FROM k WHERE k.id < 5 ORDER BY x DESC, k.id LIMIT 1) n FROM t m ORDER BY id",
+            "1|ab;2|Ab;3|bb",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM k WHERE TRIM(m.c) = k.d COLLATE utf8mb4_0900_ai_ci) n FROM t m ORDER BY id",
+            "1|2;2|2;3|2",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(*) FROM (SELECT TRIM(m.c) x UNION SELECT 'A') q) n FROM t m ORDER BY id",
+            "1|2;2|1;3|2",
+        ),
+        (
+            "SELECT id, (SELECT MAX(q.x) FROM (SELECT MAX(CONCAT(m.c, k.d)) OVER () x FROM k WHERE k.id < 3) q) n FROM t m ORDER BY id",
+            "1|aa;2|Aa;3|ba",
+        ),
+        (
+            "SELECT id, (SELECT k.id FROM k WHERE k.id < 5 AND k.c <> m.id ORDER BY CONCAT(TRIM(m.c), k.d) DESC, k.id LIMIT 1) n FROM t m ORDER BY id",
+            "1|4;2|4;3|4",
+        ),
+        (
+            "SELECT id, (SELECT k.id FROM k WHERE k.id < 5 ORDER BY CONCAT(TRIM(m.c), k.d), k.id DESC LIMIT 1) n FROM t m ORDER BY id",
+            "1|2;2|2;3|2",
+        ),
+        (
+            "SELECT id, (SELECT k.id FROM k WHERE k.id <> m.id AND k.id < 5 ORDER BY CONCAT(m.c, k.d), k.id DESC LIMIT 1) n FROM t m ORDER BY id",
+            "1|2;2|3;3|2",
+        ),
+        (
+            "SELECT id, (SELECT SUM(q.r * q.i) FROM (SELECT k.id i, RANK() OVER (ORDER BY CONCAT(m.c, k.d)) r FROM k WHERE k.id < 5) q) n FROM t m ORDER BY id",
+            "1|27;2|27;3|27",
+        ),
+        (
+            "SELECT id, (SELECT SUM(q.r * q.i) FROM (SELECT k.id i, COUNT(*) OVER (PARTITION BY CONCAT(m.c, k.d)) r FROM k WHERE k.id < 5) q) n FROM t m ORDER BY id",
+            "1|10;2|10;3|10",
+        ),
+    ]);
+}

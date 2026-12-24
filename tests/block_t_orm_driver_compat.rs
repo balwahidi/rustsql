@@ -2015,8 +2015,15 @@ fn block_t_live_tcp_wire_protocol_and_privileges() {
     root.exec_ok("CREATE USER 'reader'@'%' IDENTIFIED BY 'reader-pw'");
     root.exec_ok("GRANT SELECT ON appdb.pub_t TO 'reader'@'%'");
 
-    // 3a. User without SELECT / UPDATE / ALTER is denied (1142) on LOCK TABLES & ALTER TABLE DISABLE KEYS.
+    // 3a. User without SELECT / ALTER is denied (1142) on LOCK TABLES & ALTER TABLE DISABLE KEYS.
+    // As in MySQL, LOCK TABLES also needs that right on the database (1044).
     let mut no_sel = WireClient::connect(port, "no_sel", "no-sel-pw", "appdb");
+    assert!(matches!(
+        no_sel.query("LOCK TABLES pub_t READ"),
+        WireReply::Err { errno: 1044, .. }
+    ));
+    root.exec_ok("GRANT LOCK TABLES ON appdb.* TO 'no_sel'@'%'");
+    root.exec_ok("GRANT LOCK TABLES ON appdb.* TO 'reader'@'%'");
     for denied_sql in [
         "LOCK TABLES pub_t READ",
         "LOCK TABLES pub_t WRITE",
@@ -2039,16 +2046,17 @@ fn block_t_live_tcp_wire_protocol_and_privileges() {
 
     // 3b. User with only SELECT on pub_t:
     // - LOCK TABLES pub_t READ succeeds
-    // - LOCK TABLES pub_t WRITE denied (1142 - lacks UPDATE)
+    // - LOCK TABLES pub_t WRITE succeeds too, as in MySQL
     // - LOCK TABLES secret_t READ denied (1142 - lacks SELECT)
     // - ALTER TABLE pub_t DISABLE/ENABLE KEYS denied (1142 - lacks ALTER)
     // - SHOW TABLE STATUS hides unauthorized tables & views!
     let mut reader = WireClient::connect(port, "reader", "reader-pw", "appdb");
     reader.exec_ok("LOCK TABLES pub_t READ");
     reader.exec_ok("UNLOCK TABLES");
+    reader.exec_ok("LOCK TABLES pub_t WRITE");
+    reader.exec_ok("UNLOCK TABLES");
 
     for denied_sql in [
-        "LOCK TABLES pub_t WRITE",
         "LOCK TABLES secret_t READ",
         "ALTER TABLE pub_t DISABLE KEYS",
         "ALTER TABLE pub_t ENABLE KEYS",
@@ -2326,7 +2334,7 @@ fn block_t_adversarial_review_regressions() {
         );
     }
     // Grant ALTER on db2.t2 -> now chained rename succeeds!
-    root.exec_ok("GRANT ALTER ON db2.t2 TO 'renamer'@'%'");
+    root.exec_ok("GRANT ALTER, CREATE ON db2.t2 TO 'renamer'@'%'");
     renamer.exec_ok("ALTER TABLE db1.t1 RENAME TO db2.t2, RENAME TO db3.t3");
     renamer.quit();
 

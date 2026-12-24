@@ -812,7 +812,7 @@ impl LoopbackServer {
                         store
                             .grant(
                                 &config.user,
-                                None,
+                                Some(crate::auth::DEFAULT_ACCOUNT_HOST),
                                 None,
                                 None,
                                 crate::auth::Privilege::SUPER,
@@ -966,7 +966,9 @@ impl LoopbackServer {
                         break;
                     }
 
-                    if !try_acquire_slot(&accept_active, accept_runtime_config.max_connections()) {
+                    // One more is let in, and refused after its login unless it is an administrator.
+                    let limit = accept_runtime_config.max_connections().saturating_add(1);
+                    if !try_acquire_slot(&accept_active, limit) {
                         accept_telemetry.record_rejected_limit();
                         accept_observability.record_connection_rejected();
                         let err = SqlError::too_many_connections();
@@ -1012,6 +1014,7 @@ impl LoopbackServer {
                         runtime_config: accept_runtime_config.clone(),
                         replica_controller: Some(Arc::clone(&accept_replica_ctrl)),
                         replication_server: accept_repl_server.clone(),
+                        open_connections: Arc::clone(&accept_active),
                     };
 
                     let spawn_res = thread::Builder::new()

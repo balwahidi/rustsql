@@ -342,24 +342,7 @@ fn default_of(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>,
     };
     let (table, col, _) =
         scope.resolve_column(schema.as_deref(), table.as_ref(), column, "field list")?;
-    let schema = &scope.tables[table].schema;
-    let def = &schema.columns[col];
-    if let Some(v) = schema.column_default(col) {
-        return Ok(value_to_eval(v).into_owned());
-    }
-    if def.auto_increment {
-        return Ok(EvalValue::Int(0));
-    }
-    if def.not_null && !def.default_current_timestamp {
-        return Err(SqlError::new(
-            ErrorCategory::Constraint,
-            1364,
-            "HY000",
-            format!("Field '{}' doesn't have a default value", def.name),
-            Some(call.span),
-        ));
-    }
-    Ok(EvalValue::Null)
+    default_exprs::literal_default(&scope.tables[table].schema, col, Some(call.span))
 }
 
 /// `%.2f`, or `%.2e` once the number is too long to read.

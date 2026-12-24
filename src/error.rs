@@ -667,12 +667,64 @@ impl SqlError {
 
     /// MySQL 8.4 `1227 / 42000` — SET GLOBAL without the SUPER privilege.
     pub fn super_privilege_required(span: Option<Span>) -> Self {
+        Self::privilege_required("SUPER", span)
+    }
+
+    /// `SET GLOBAL` and `SET PERSIST`
+    pub fn system_variables_admin_required(span: Option<Span>) -> Self {
+        Self::privilege_required("SUPER or SYSTEM_VARIABLES_ADMIN", span)
+    }
+
+    pub fn privilege_required(privileges: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::InvalidSetting,
             1227,
             "42000",
-            "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
+            format!(
+                "Access denied; you need (at least one of) the {privileges} privilege(s) for this operation"
+            ),
             span,
+        )
+    }
+
+    pub fn plugin_not_loaded(plugin: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1524,
+            "HY000",
+            format!("Plugin '{plugin}' is not loaded"),
+            span,
+        )
+    }
+
+    pub fn wrong_value(kind: &str, value: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1525,
+            "HY000",
+            format!("Incorrect {kind} value: '{value}'"),
+            span,
+        )
+    }
+
+    /// `EXPLAIN` or `SHOW` of a view whose definition or tables the account may not see.
+    pub fn view_not_explainable() -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1345,
+            "HY000",
+            "EXPLAIN/SHOW can not be issued; lacking privileges for underlying table",
+            None,
+        )
+    }
+
+    pub fn must_change_password() -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1820,
+            "HY000",
+            "You must reset your password using ALTER USER statement before executing this statement.",
+            None,
         )
     }
 
@@ -1034,6 +1086,17 @@ impl SqlError {
             1288,
             "HY000",
             format!("The target table {table} of the {op} is not updatable"),
+            span,
+        )
+    }
+
+    /// MySQL error 1144.
+    pub fn illegal_grant(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1144,
+            "42000",
+            "Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used",
             span,
         )
     }

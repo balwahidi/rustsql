@@ -14,6 +14,7 @@ pub(super) fn check_locked_names(
     stmt: &Statement<'_>,
     locked: &LockedNames,
     session_db: &str,
+    is_temporary: &dyn Fn(Option<&str>, &str) -> bool,
 ) -> Result<(), SqlError> {
     let mut refs: Vec<(Option<&str>, &str, &str, bool)> = Vec::new();
     let mut ctes = HashSet::new();
@@ -66,7 +67,7 @@ pub(super) fn check_locked_names(
         _ => {}
     }
     for (schema, table, alias, write) in refs {
-        if schema.is_none() && ctes.contains(table) {
+        if (schema.is_none() && ctes.contains(table)) || is_temporary(schema, table) {
             continue;
         }
         let key = (

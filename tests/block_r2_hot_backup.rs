@@ -911,8 +911,8 @@ fn hot_backup_validation_privileges_cancel_digest_and_edge_cases() {
     for sql in [
         "GRANT SUPER ON *.* TO 'grant_admin'@'127.0.0.1'",
         "GRANT SUPER ON *.* TO 'reader'@'127.0.0.1'",
-        "ALTER USER 'admin' IDENTIFIED BY 'changed'",
-        "DROP USER 'admin'",
+        "ALTER USER 'admin'@'127.0.0.1' IDENTIFIED BY 'changed'",
+        "DROP USER 'admin'@'127.0.0.1'",
     ] {
         assert_eq!(
             grant_admin_s.execute_one(sql).unwrap_err().errno,

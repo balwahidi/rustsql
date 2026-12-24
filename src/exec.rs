@@ -3,6 +3,7 @@ mod cast_number;
 mod column_rules;
 mod convert;
 mod correlated;
+mod default_exprs;
 mod first_rows;
 mod functions;
 mod hints;
@@ -11,6 +12,7 @@ mod json_table;
 mod non_strict;
 mod operators;
 mod ordered;
+pub(crate) mod other_tables;
 mod outer_aggregates;
 mod param_types;
 pub(crate) mod read_log;
@@ -22,6 +24,7 @@ mod sort;
 mod stored_exprs;
 mod text_rows;
 mod unique_rows;
+mod unused_columns;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
 pub use self::json_table::JsonTablePlan;
@@ -115,8 +118,13 @@ use crate::types::{
     truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
+use self::other_tables::{FoundTable, key_elsewhere};
 use self::result_type::{CommonType, Digits, as_result_type, common_type, is_converted};
 mod join_pipeline;
+pub(crate) use self::default_exprs::{
+    check_added_default, check_default_expr, check_default_exprs, check_not_read_by_default,
+    default_expr_value, default_reads_columns, fill_added_column, fill_default_exprs,
+};
 pub(crate) use self::stored_exprs::{
     RowSettings, check_index_parts, compute_added_column, compute_altered_columns,
     compute_generated_columns, compute_inserted_columns, eval_index_expr_value, index_row,
@@ -754,6 +762,10 @@ impl<'a> QueryStore<'a> {
         &self,
         name: &str,
     ) -> Result<Option<(u32, bool, bool, SnapshotReadCtx<'a>)>, SqlError> {
+        // The caller asks `has_changes` where that matters.
+        if key_elsewhere(name).is_some() {
+            return Ok(None);
+        }
         let (table_id, snap) = match self {
             Self::Persistent {
                 store,
@@ -818,6 +830,9 @@ impl<'a> QueryStore<'a> {
     /// Resolves a fast zero-clone persistent PK lookup handle when the table has no active MVCC
     /// delta or local uncommitted writes. Returns `None` when the general `pk_get` path is needed.
     fn resolve_fast_pk_lookup(&self, name: &str) -> Result<Option<ResolvedPkLookup>, SqlError> {
+        if key_elsewhere(name).is_some() {
+            return Ok(None);
+        }
         let Self::Persistent {
             store,
             overlay,
@@ -870,6 +885,9 @@ impl<'a> QueryStore<'a> {
         name: &str,
         idx_pos: usize,
     ) -> Result<Option<ResolvedSecLookup>, SqlError> {
+        if key_elsewhere(name).is_some() {
+            return Ok(None);
+        }
         let Self::Persistent {
             store,
             overlay,
@@ -971,6 +989,9 @@ impl<'a> QueryStore<'a> {
     }
 
     pub fn get_table_info(&self, name: &str) -> Option<TablePlanInfo> {
+        if let Some(info) = self.elsewhere(name, |s, key| Ok(s.get_table_info(key))) {
+            return info.ok()?;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => {
                 let entry = store.get_entry_in_tx(*overlay, name)?;
@@ -1003,6 +1024,9 @@ impl<'a> QueryStore<'a> {
     }
 
     pub fn table_row_count(&mut self, name: &str) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| s.table_row_count(key)) {
+            return count;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => store
                 .table_entry_count_in_tx(*overlay, name)
@@ -1015,6 +1039,9 @@ impl<'a> QueryStore<'a> {
 
     /// About how many rows a table has.
     fn estimated_row_count(&mut self, name: &str) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| s.estimated_row_count(key)) {
+            return count;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => store
                 .estimated_row_count_in_tx(*overlay, name)
@@ -1033,6 +1060,11 @@ impl<'a> QueryStore<'a> {
         raw_pk: &[u8],
         needed_mask: Option<u64>,
     ) -> Result<Option<Vec<Value>>, SqlError> {
+        if let Some(row) =
+            self.elsewhere(name, |s, key| s.pk_get_projected(key, raw_pk, needed_mask))
+        {
+            return row;
+        }
         read_log::note_key(name, raw_pk);
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)? {
             if has_local
@@ -1191,6 +1223,21 @@ impl<'a> QueryStore<'a> {
         filter: Option<RowColFilter>,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some(rows) = self.elsewhere(name, |s, key| {
+            s.pk_range_projected(
+                key,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                covering_only,
+                needed_mask,
+                filter,
+                limit,
+            )
+        }) {
+            return rows;
+        }
         if let Some(log) = read_log::pause() {
             let limits = RowLimits {
                 needed: needed_mask,
@@ -1443,6 +1490,23 @@ impl<'a> QueryStore<'a> {
         limit: Option<usize>,
         prefix_group_limit: bool,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some(rows) = self.elsewhere(name, |s, key| {
+            s.sec_range_projected(
+                key,
+                idx_pos,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                covering_only,
+                needed_mask,
+                filter,
+                limit,
+                prefix_group_limit,
+            )
+        }) {
+            return rows;
+        }
         if let Some(log) = read_log::pause() {
             let limits = RowLimits {
                 needed: needed_mask,
@@ -1551,6 +1615,11 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| {
+            s.sec_count(key, idx_pos, start, start_inc, end, end_inc)
+        }) {
+            return count;
+        }
         if read_log::recording() {
             let rows = self.sec_range_projected(
                 name,
@@ -1613,6 +1682,11 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(name, |s, key| {
+            s.pk_count(key, start, start_inc, end, end_inc)
+        }) {
+            return count;
+        }
         if read_log::recording() {
             let rows = self.pk_range_projected(
                 name,
@@ -1663,6 +1737,11 @@ impl<'a> QueryStore<'a> {
         mode: FulltextMode,
         ctx: EvalCtx<'_>,
     ) -> Result<Vec<fulltext::FulltextHit>, SqlError> {
+        if let Some(hits) = self.elsewhere(name, |s, key| {
+            s.eval_fulltext_for_table(key, idx_pos, query, mode, ctx)
+        }) {
+            return hits;
+        }
         let hits = self.fulltext_hits(name, idx_pos, query, mode, ctx)?;
         if read_log::recording()
             && let Some(schema) = self.table_schema(name)
@@ -1837,6 +1916,11 @@ impl<'a> QueryStore<'a> {
         filter: Option<RowColFilter>,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some(rows) = self.elsewhere(name, |s, key| {
+            s.full_scan_projected(key, needed_mask, filter, limit)
+        }) {
+            return rows;
+        }
         if let Some(log) = read_log::pause() {
             let limits = RowLimits {
                 needed: needed_mask,
@@ -2423,21 +2507,24 @@ fn substring(value: EvalValue<'_>, pos: i128, len: Option<i128>) -> EvalValue<'_
     if pos == 0 {
         return EvalValue::Text(Cow::Borrowed(""));
     }
-    part_of_text(value, |s| {
-        let start = if pos > 0 {
-            pos - 1
-        } else {
-            s.chars().count() as i128 + pos
-        };
-        let Ok(start) = usize::try_from(start) else {
-            return 0..0;
-        };
-        let start = char_offset(s, start);
-        let len = len.map_or(usize::MAX, |l| {
-            usize::try_from(l.max(0)).unwrap_or(usize::MAX)
-        });
-        start..start + char_offset(&s[start..], len)
-    })
+    part_of_text(value, |s| range_of_substring(s, pos, len))
+}
+
+/// The part of `s` that `SUBSTRING` gives for a position that is not 0.
+fn range_of_substring(s: &str, pos: i128, len: Option<i128>) -> std::ops::Range<usize> {
+    let start = if pos > 0 {
+        pos - 1
+    } else {
+        s.chars().count() as i128 + pos
+    };
+    let Ok(start) = usize::try_from(start) else {
+        return 0..0;
+    };
+    let start = char_offset(s, start);
+    let len = len.map_or(usize::MAX, |l| {
+        usize::try_from(l.max(0)).unwrap_or(usize::MAX)
+    });
+    start..start + char_offset(&s[start..], len)
 }
 
 /// Where character `n` of `s` starts, counted from 0. The end of `s` if it is shorter.
@@ -3169,13 +3256,16 @@ fn finalize_natural_using_scope(
         let chain_len = scope.star_layout.len() - chain_star_start;
         if join.natural {
             for rel in 0..chain_len {
+                if is_invisible_entry(&scope.star_layout[chain_star_start + rel], &scope.tables) {
+                    continue;
+                }
                 let lname = entry_name(
                     &scope.star_layout[chain_star_start + rel],
                     &scope.coalesced_cols,
                     &scope.tables,
                 );
                 let mut r_hit: Option<usize> = None;
-                for (r_li, r_col) in scope.tables[t_idx].schema.columns.iter().enumerate() {
+                for (r_li, r_col) in scope.tables[t_idx].schema.visible_columns() {
                     if r_col.name.eq_ignore_ascii_case(&lname) {
                         if r_hit.is_some() {
                             return Err(SqlError::ambiguous_column(
@@ -3190,6 +3280,10 @@ fn finalize_natural_using_scope(
                 if let Some(r_li) = r_hit {
                     let dup_left = (0..chain_len).any(|other| {
                         other != rel
+                            && !is_invisible_entry(
+                                &scope.star_layout[chain_star_start + other],
+                                &scope.tables,
+                            )
                             && entry_name(
                                 &scope.star_layout[chain_star_start + other],
                                 &scope.coalesced_cols,
@@ -3364,7 +3458,17 @@ fn finalize_natural_using_scope(
         scope.star_layout.extend(new_chain_star);
         scope.using_conds.push(Some(JoinUsingCond { pairs }));
     }
+    let tables = &scope.tables;
+    scope
+        .star_layout
+        .retain(|entry| !is_invisible_entry(entry, tables));
     Ok(())
+}
+
+/// Whether the entry is an `INVISIBLE` column, which `*` and `NATURAL JOIN` leave out.
+fn is_invisible_entry(entry: &StarColEntry, tables: &[BoundTable]) -> bool {
+    matches!(entry, StarColEntry::Physical { table_idx, local_idx, .. }
+        if tables[*table_idx].schema.columns[*local_idx].is_invisible())
 }
 
 fn eval_join_using_cond(
@@ -3656,32 +3760,31 @@ impl<'q> SubqueryExecCtx<'_, 'q> {
     }
 }
 
-/// The collation of a column of an enclosing query, or `None` if `expr` is something else.
+/// The collation of `expr`, a column that a query does not have itself, from the enclosing queries.
 fn outer_column_collation(
     expr: &Expr<'_>,
-    scope: Option<&QueryScope>,
-    outer: Option<&OuterCtx<'_>>,
+    outer: Option<&OuterScope<'_>>,
     ctx: EvalCtx<'_>,
-) -> Result<Option<DerivedCollation>, SqlError> {
-    let ExprKind::Column {
-        schema,
-        table,
-        column,
-    } = &expr.kind
-    else {
-        return Ok(None);
+) -> Option<DerivedCollation> {
+    let (scope, parent) = match *outer? {
+        OuterScope::Scope { scope, parent } => (scope, parent.copied()),
+        OuterScope::Ctx(outer) => (outer.scope, outer.parent.map(OuterScope::Ctx)),
     };
-    let is_in = |sc: &QueryScope| {
-        sc.resolve_column_or_coalesced(schema.as_deref(), table.as_ref(), column, "expression")
-            .is_ok()
-    };
-    if outer.is_none() || scope.is_some_and(is_in) {
-        return Ok(None);
-    }
-    std::iter::successors(outer, |outer| outer.parent)
-        .find(|outer| is_in(outer.scope))
-        .map(|outer| infer_expr_collation(expr, Some(outer.scope), None, ctx))
-        .transpose()
+    correlated_collation(expr, Some(scope), None, parent.as_ref(), ctx).ok()
+}
+
+/// [`infer_expr_collation`] for an expression that may name columns of the enclosing queries.
+fn correlated_collation(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctx: EvalCtx<'_>,
+) -> Result<DerivedCollation, SqlError> {
+    derive_collation(expr, scope, aliases, ctx, &mut |operand| match operand {
+        RuntimeOperand::OuterColumn(column) => outer_column_collation(column, outer, ctx),
+        RuntimeOperand::Subquery(_) | RuntimeOperand::Param(_) => None,
+    })
 }
 
 /// The collation of a comparison operand, including what only the running statement knows: the
@@ -3694,11 +3797,11 @@ fn operand_collation(
     params: &[Value],
     subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<DerivedCollation, SqlError> {
-    let outer = subq.as_deref().and_then(|sq| sq.outer);
-    if let Some(collation) = outer_column_collation(expr, scope, outer, ctx)? {
-        return Ok(collation);
-    }
     derive_collation(expr, scope, aliases, ctx, &mut |operand| match operand {
+        RuntimeOperand::OuterColumn(column) => {
+            let outer = subq.as_deref().and_then(|sq| sq.outer);
+            outer_column_collation(column, outer.map(OuterScope::Ctx).as_ref(), ctx)
+        }
         RuntimeOperand::Subquery(query) => subquery_collation(query, scope, ctx, params, subq),
         RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
     })
@@ -6900,7 +7003,9 @@ pub fn eval_keyed_join_with_store(
                           bt: &BoundTable,
                           store_ref: &QueryStore<'_>|
      -> Vec<(Option<Vec<u8>>, Vec<Value>)> {
-        if let Some(Some(keyed)) = table_rows_by_slot.get(slot) {
+        if let Some(Some(keyed)) = table_rows_by_slot.get(slot)
+            && key_elsewhere(&bt.table_name).is_none()
+        {
             keyed
                 .iter()
                 .map(|(k, r)| (Some(k.clone()), r.clone()))
@@ -6915,7 +7020,12 @@ pub fn eval_keyed_join_with_store(
                     .get_bound_virtual_table(bt)
                     .map(|t| t.rows.values().map(|r| (None, r.clone())).collect())
                     .unwrap_or_default(),
-                BoundTableSource::UserTable => Vec::new(),
+                BoundTableSource::UserTable => store_ref
+                    .temporary_rows(&bt.table_name)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(k, r)| (Some(k), r))
+                    .collect(),
             }
         }
     };
@@ -11088,7 +11198,7 @@ fn arg_types<'e, 'a>(
             expr,
             col,
             not_null,
-            collation: infer_expr_collation(expr, scope, None, ctx)?,
+            collation: correlated_collation(expr, scope, None, outer, ctx)?,
             fsp: infer_expr_temporal_fsp(
                 expr,
                 scope,
@@ -12010,6 +12120,8 @@ enum RuntimeOperand<'q, 'a> {
     Subquery(&'q QueryBody<'a>),
     /// A bound parameter, which may be a number.
     Param(usize),
+    /// A column that the query does not have itself.
+    OuterColumn(&'q Expr<'a>),
 }
 
 type RuntimeCollation<'f> = dyn FnMut(RuntimeOperand<'_, '_>) -> Option<DerivedCollation> + 'f;
@@ -12190,7 +12302,7 @@ fn derive_collation(
             {
                 Ok(col_def_derived_collation(col))
             } else {
-                Ok(conn_coercible())
+                Ok(runtime(RuntimeOperand::OuterColumn(expr)).unwrap_or(conn_coercible()))
             }
         }
         ExprKind::ScalarSubquery(query) => {
@@ -14187,7 +14299,9 @@ fn eval_bool_with_upsert(
                         upsert,
                         subq.as_deref_mut(),
                     )?;
-                    lhs.push((value, infer_expr_collation(item, scope, aliases, ctx)?));
+                    let collation =
+                        operand_collation(item, scope, aliases, ctx, params, &mut subq)?;
+                    lhs.push((value, collation));
                 }
                 let found = row_subquery::eval_row_in_subquery(
                     &lhs, query, expr.span, scope, src, ctx, params, subq,
@@ -16466,8 +16580,8 @@ fn eval_expr_with_upsert<'a>(
                             subq.as_deref_mut(),
                         )?;
                         let coll = resolve_binary_collation(
-                            infer_expr_collation(op_expr, scope, aliases, ctx)?,
-                            infer_expr_collation(when_expr, scope, aliases, ctx)?,
+                            operand_collation(op_expr, scope, aliases, ctx, params, &mut subq)?,
+                            operand_collation(when_expr, scope, aliases, ctx, params, &mut subq)?,
                             Some(when_expr.span),
                         )?
                         .collation;
@@ -17643,7 +17757,8 @@ fn eval_group_concat(
     let mut distinct_colls = Vec::new();
     if distinct {
         for expr in exprs {
-            distinct_colls.push(infer_expr_collation(expr, scope, None, ctx)?.collation);
+            let derived = operand_collation(expr, scope, None, ctx, params, &mut subq)?;
+            distinct_colls.push(derived.collation);
         }
     }
     let mut order_exprs = Vec::with_capacity(order_by.len());
@@ -17656,7 +17771,7 @@ fn eval_group_concat(
         order_exprs.push(key);
         dirs.push((
             ob.direction,
-            infer_expr_collation(key, scope, None, ctx)?.collation,
+            operand_collation(key, scope, None, ctx, params, &mut subq)?.collation,
         ));
     }
     for (row_idx, r) in group_rows.iter().enumerate() {
@@ -22684,6 +22799,7 @@ fn resolve_named_table(
     ctx: EvalCtx<'_>,
 ) -> Result<BoundTable, SqlError> {
     let has_explicit_alias = alias.is_some();
+    let in_view = !ctx.active_views.is_empty();
     let bind_virtual = |eff_schema: &str| -> Result<BoundTable, SqlError> {
         let user = ctx.config.current_user.as_deref().unwrap_or("");
         let tbl = store
@@ -22721,21 +22837,17 @@ fn resolve_named_table(
         if is_reserved_database_name(s.name.as_ref()) {
             return bind_virtual(s.name.as_ref());
         }
-        let Some(canonical_db) = store.resolve_database_name(s.name.as_ref()) else {
+        let Some(FoundTable {
+            db: canonical_db,
+            key: storage_key,
+            info,
+        }) = store.find_table(s.name.as_ref(), name.name.as_ref(), in_view)
+        else {
             return Err(SqlError::unknown_table(
                 &format!("{}.{}", s.name, name.name),
                 Some(name.span),
             ));
         };
-        let Some(storage_key) = store.resolve_table_key(&canonical_db, name.name.as_ref()) else {
-            return Err(SqlError::unknown_table(
-                &format!("{}.{}", s.name, name.name),
-                Some(name.span),
-            ));
-        };
-        let info = store.get_table_info(&storage_key).ok_or_else(|| {
-            SqlError::unknown_table(&format!("{}.{}", s.name, name.name), Some(name.span))
-        })?;
         let bound_alias = alias.map_or_else(
             || name.name.as_ref().to_owned(),
             |a| a.name.as_ref().to_owned(),
@@ -22789,21 +22901,17 @@ fn resolve_named_table(
     if is_reserved_database_name(cur_db) {
         return bind_virtual(cur_db);
     }
-    let Some(canonical_db) = store.resolve_database_name(cur_db) else {
+    let Some(FoundTable {
+        db: canonical_db,
+        key: storage_key,
+        info,
+    }) = store.find_table(cur_db, name.name.as_ref(), in_view)
+    else {
         return Err(SqlError::unknown_table(
             &format!("{cur_db}.{}", name.name),
             Some(name.span),
         ));
     };
-    let Some(storage_key) = store.resolve_table_key(&canonical_db, name.name.as_ref()) else {
-        return Err(SqlError::unknown_table(
-            &format!("{cur_db}.{}", name.name),
-            Some(name.span),
-        ));
-    };
-    let info = store.get_table_info(&storage_key).ok_or_else(|| {
-        SqlError::unknown_table(&format!("{cur_db}.{}", name.name), Some(name.span))
-    })?;
     let bound_alias = alias.map_or_else(
         || name.name.as_ref().to_owned(),
         |a| a.name.as_ref().to_owned(),
@@ -22853,15 +22961,14 @@ fn lookup_named_view(
         }
         cur_db
     };
-    let canonical_db = store.resolve_database_name(target_db)?;
+    let in_view = !ctx.active_views.is_empty();
     if store
-        .resolve_table_key(&canonical_db, name.name.as_ref())
+        .find_table(target_db, name.name.as_ref(), in_view)
         .is_some()
     {
         return None;
     }
-    let view = store.get_view_in_db(&canonical_db, name.name.as_ref())?;
-    Some((canonical_db, view))
+    store.find_view(target_db, name.name.as_ref())
 }
 
 fn apply_view_column_names(
@@ -24147,7 +24254,7 @@ fn expand_select_projection<'a>(
                             Some(t_ident.span),
                         ));
                     };
-                    for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                    for (local_idx, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
                             col,
                             col.name.clone(),
@@ -24177,7 +24284,7 @@ fn expand_select_projection<'a>(
                         ));
                     }
                     for bt in matching {
-                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                        for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -24237,7 +24344,7 @@ fn expand_select_projection<'a>(
                     }
                 } else {
                     for bt in &sc.tables {
-                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                        for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -24477,6 +24584,11 @@ fn expand_select_projection<'a>(
                                                 RuntimeOperand::Subquery(query) => query,
                                                 RuntimeOperand::Param(idx) => {
                                                     return numeric_param_collation(params, idx);
+                                                }
+                                                RuntimeOperand::OuterColumn(column) => {
+                                                    return outer_column_collation(
+                                                        column, outer, ctx,
+                                                    );
                                                 }
                                             };
                                             let child_outer = scope.map(|sc| OuterScope::Scope {
@@ -25616,7 +25728,7 @@ fn infer_select_columns(
                             Some(t_ident.span),
                         ));
                     };
-                    for col in &bt.schema.columns {
+                    for (_, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
                             col,
                             col.name.clone(),
@@ -25644,7 +25756,7 @@ fn infer_select_columns(
                         ));
                     }
                     for bt in matching {
-                        for col in &bt.schema.columns {
+                        for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -25698,7 +25810,7 @@ fn infer_select_columns(
                     }
                 } else {
                     for bt in &sc.tables {
-                        for col in &bt.schema.columns {
+                        for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
                                 col,
                                 col.name.clone(),
@@ -25897,6 +26009,9 @@ fn infer_select_columns(
                                     RuntimeOperand::Subquery(query) => query,
                                     RuntimeOperand::Param(idx) => {
                                         return numeric_param_collation(params, idx);
+                                    }
+                                    RuntimeOperand::OuterColumn(column) => {
+                                        return outer_column_collation(column, outer, ctx);
                                     }
                                 };
                                 let child_outer = scope_ref.map(|sc| OuterScope::Scope {
@@ -26844,12 +26959,14 @@ fn order_by_directions(
     stmt: &SelectStmt<'_>,
     scope: &QueryScope,
     aliases: &AliasMap<'_>,
+    outer: Option<&OuterCtx<'_>>,
     ctx: EvalCtx<'_>,
 ) -> Vec<(SortDirection, Collation)> {
+    let outer = outer.map(OuterScope::Ctx);
     stmt.order_by
         .iter()
         .map(|o| {
-            let c = infer_expr_collation(&o.expr, Some(scope), Some(aliases), ctx)
+            let c = correlated_collation(&o.expr, Some(scope), Some(aliases), outer.as_ref(), ctx)
                 .map_or(Collation::Utf8mb4Bin, |d| d.collation);
             (o.direction, c)
         })
@@ -27446,6 +27563,67 @@ fn execute_set_op_operand(
     }
 }
 
+/// `body` as a `SELECT DISTINCT`, for a set operation that keeps one of each row, if that leaves out
+/// only rows that are the same in every way: equal strings or decimals can differ.
+#[allow(clippy::too_many_arguments)]
+fn operand_without_repeats<'a>(
+    store: &QueryStore<'_>,
+    body: &QueryBody<'a>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Option<QueryBody<'a>>, SqlError> {
+    let QueryBody::Select(select) = body else {
+        return Ok(None);
+    };
+    let has_effects = |item: &SelectProjectionItem<'_>| match item {
+        SelectProjectionItem::Expr { expr, .. } => {
+            expr_has_user_var_assign(expr) || expr_has_aggregate(expr) || expr_has_window(expr)
+        }
+        _ => false,
+    };
+    if select.distinct
+        || select.from.is_none()
+        || select.limit.is_some()
+        || !select.order_by.is_empty()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.lock.is_some()
+        || select.calc_found_rows
+        || select.json_table.is_some()
+        || !select.ctes.is_empty()
+        || select.projection.iter().any(has_effects)
+    {
+        return Ok(None);
+    }
+    let columns = infer_select_columns(store, select, ctx, params, outer, ctes, depth)?;
+    let exact = columns.iter().all(|c| {
+        use ColumnType::*;
+        matches!(
+            c.meta.column_type(),
+            TinyInt
+                | TinyIntUnsigned
+                | SmallInt
+                | SmallIntUnsigned
+                | MediumInt
+                | MediumIntUnsigned
+                | Int
+                | IntUnsigned
+                | BigInt
+                | BigIntUnsigned
+                | Date
+                | Year
+        )
+    });
+    Ok(exact.then(|| {
+        let mut select = select.clone();
+        select.distinct = true;
+        QueryBody::Select(select)
+    }))
+}
+
 /// Runs a set operation. `whole` has the column types of the set operation that this one is an
 /// operand of: MySQL converts the rows of every operand to the types of the whole chain first, and
 /// only then compares them.
@@ -27565,10 +27743,23 @@ fn execute_union_inner(
     };
     let whole = whole.or(inferred.as_deref());
 
+    // Each row that an operand gives twice would go away in the end.
+    let drops_repeats = stmt.branches.last().is_some_and(|b| !b.all)
+        && (stmt.branches.iter()).all(|b| b.op == SetOpKind::Union);
+    let outer = outer_scope.as_ref();
+    let without_repeats =
+        |store: &QueryStore<'_>, body| -> Result<Option<QueryBody<'_>>, SqlError> {
+            if !drops_repeats {
+                return Ok(None);
+            }
+            operand_without_repeats(store, body, ctx, params, outer, active_ctes, depth)
+        };
+
     let mut first_tel = collect_timing.then(QueryExecTelemetry::default);
+    let first = without_repeats(store, &stmt.first)?;
     let first_res = execute_set_op_operand(
         store,
-        &stmt.first,
+        first.as_ref().unwrap_or(&stmt.first),
         ctx,
         params,
         outer_ctx,
@@ -27605,9 +27796,10 @@ fn execute_union_inner(
     for branch in &stmt.branches {
         ctx.check_cancelled()?;
         let mut br_tel = collect_timing.then(QueryExecTelemetry::default);
+        let body = without_repeats(store, &branch.body)?;
         let br_res = execute_set_op_operand(
             store,
-            &branch.body,
+            body.as_ref().unwrap_or(&branch.body),
             ctx,
             params,
             outer_ctx,
@@ -27672,7 +27864,9 @@ fn execute_union_inner(
     let t_union = collect_timing.then(Instant::now);
     let mut rows = first_res.rows;
     if !stmt.branches.is_empty() || whole.is_some() {
-        let from = all_branch_cols[0].iter().map(|c| &c.meta);
+        // Without other operands the first one's columns are the merged ones.
+        let first = all_branch_cols.first().unwrap_or(&merged_cols);
+        let from = first.iter().map(|c| &c.meta);
         coerce_union_rows(&mut rows, from, &row_cols);
     }
 
@@ -27844,6 +28038,8 @@ fn execute_select_for(
             rows,
         });
     }
+    let reduced = unused_columns::without_unused_columns(store, stmt, ctx, params, ctes, depth);
+    let stmt = reduced.as_ref().unwrap_or(stmt);
     let mut joined_rows = JoinedRows::MayReduce;
     let warnings = Warnings::so_far(ctx);
     loop {
@@ -28713,8 +28909,14 @@ fn execute_select_once(
         .order_by
         .iter()
         .map(|ob| {
-            let c = infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
-                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+            let c = correlated_collation(
+                &ob.expr,
+                Some(&plan.scope),
+                Some(&aliases),
+                outer_ctx.map(OuterScope::Ctx).as_ref(),
+                ctx,
+            )
+            .map_or(Collation::Utf8mb4Bin, |d| d.collation);
             (ob.direction, c)
         })
         .collect();
@@ -29112,7 +29314,14 @@ fn execute_select_once(
             let mut gcolls = Vec::with_capacity(stmt.group_by.len());
             for gexpr in &stmt.group_by {
                 gcolls.push(
-                    infer_expr_collation(gexpr, Some(&plan.scope), Some(&aliases), ctx)?.collation,
+                    correlated_collation(
+                        gexpr,
+                        Some(&plan.scope),
+                        Some(&aliases),
+                        outer_ctx.map(OuterScope::Ctx).as_ref(),
+                        ctx,
+                    )?
+                    .collation,
                 );
             }
             let mut pairs = Vec::with_capacity(combined_rows.len());
@@ -29192,9 +29401,14 @@ fn execute_select_once(
                         "group statement",
                         Some(&mut sq),
                     )?;
-                    let gcoll =
-                        infer_expr_collation(gexpr, Some(&plan.scope), Some(&aliases), ctx)?
-                            .collation;
+                    let gcoll = correlated_collation(
+                        gexpr,
+                        Some(&plan.scope),
+                        Some(&aliases),
+                        outer_ctx.map(OuterScope::Ctx).as_ref(),
+                        ctx,
+                    )?
+                    .collation;
                     gkey.push(GroupKey::with_collation(gv, gcoll));
                 }
                 map.entry(gkey).or_default().push(row);
@@ -29562,7 +29776,7 @@ fn execute_select_once(
             }
             let (offset, count) = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
             if sorts {
-                let dirs = order_by_directions(stmt, &plan.scope, &aliases, ctx);
+                let dirs = order_by_directions(stmt, &plan.scope, &aliases, outer_ctx, ctx);
                 let keep = resolved_limit.map(|_| offset.saturating_add(count));
                 sort_query_pairs(&mut keyed, keep, ctx, &dirs)?;
             }
@@ -29704,7 +29918,7 @@ fn execute_select_once(
     // exact `ORDER BY` order and restores the requested order afterward.
     let order_dirs: Vec<(SortDirection, Collation)> =
         if !stmt.order_by.is_empty() && (!already_ordered || stmt.distinct) {
-            order_by_directions(stmt, &plan.scope, &aliases, ctx)
+            order_by_directions(stmt, &plan.scope, &aliases, outer_ctx, ctx)
         } else if has_win_order_key {
             vec![(SortDirection::Asc, Collation::Binary)]
         } else {
@@ -29998,14 +30212,16 @@ fn order_specs(
     order_by: &[OrderByItem<'_>],
     scope: Option<&QueryScope>,
     aliases: Option<&AliasMap<'_>>,
+    outer: Option<&OuterCtx<'_>>,
     ctx: EvalCtx<'_>,
 ) -> Result<Vec<(SortDirection, Collation)>, SqlError> {
+    let outer = outer.map(OuterScope::Ctx);
     order_by
         .iter()
         .map(|ob| {
             Ok((
                 ob.direction,
-                infer_expr_collation(&ob.expr, scope, aliases, ctx)?.collation,
+                correlated_collation(&ob.expr, scope, aliases, outer.as_ref(), ctx)?.collation,
             ))
         })
         .collect()
@@ -30018,7 +30234,7 @@ pub(crate) fn sort_dml_rows(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(), SqlError> {
-    let specs = order_specs(order_by, Some(scope), None, ctx)?;
+    let specs = order_specs(order_by, Some(scope), None, None, ctx)?;
     let mut keyed = Vec::with_capacity(rows.len());
     for row in rows.drain(..) {
         let mut keys = Vec::with_capacity(order_by.len());
@@ -31474,10 +31690,17 @@ fn evaluate_windows<'a>(
         //    Rows that are equal keep their order.
         let mut terms = Vec::with_capacity(width);
         for pexpr in &over.partition_by {
-            let collation = infer_expr_collation(pexpr, scope, win_aliases, ctx)?.collation;
+            let collation = correlated_collation(
+                pexpr,
+                scope,
+                win_aliases,
+                outer_ctx.map(OuterScope::Ctx).as_ref(),
+                ctx,
+            )?
+            .collation;
             terms.push((SortDirection::Asc, collation));
         }
-        let dir_colls = order_specs(&over.order_by, scope, win_aliases, ctx)?;
+        let dir_colls = order_specs(&over.order_by, scope, win_aliases, outer_ctx, ctx)?;
         terms.extend_from_slice(&dir_colls);
         let has_win_order = width > 0;
         let order: Vec<usize> = if has_win_order {
@@ -31972,9 +32195,14 @@ fn evaluate_windows<'a>(
                                 }
                                 WindowFunc::Min | WindowFunc::Max => {
                                     let is_max = matches!(func, WindowFunc::Max);
-                                    let coll =
-                                        infer_expr_collation(&args[0], scope, win_aliases, ctx)?
-                                            .collation;
+                                    let coll = correlated_collation(
+                                        &args[0],
+                                        scope,
+                                        win_aliases,
+                                        outer_ctx.map(OuterScope::Ctx).as_ref(),
+                                        ctx,
+                                    )?
+                                    .collation;
                                     if is_full_partition && len > 0 {
                                         let mut best: Option<usize> = None;
                                         for (k, v) in part_vals.iter().enumerate() {
@@ -36562,7 +36790,11 @@ pub(crate) fn validate_deterministic_expr(
                 let Some(schema) = schema else {
                     return Ok(());
                 };
-                if let Some(s) = q_schema {
+                // MySQL does not look at the table that a `DEFAULT` names.
+                let checks_table = !matches!(ctx_kind, DeterministicExprContext::Default(_));
+                if let Some(s) = q_schema
+                    && checks_table
+                {
                     let tname = table.as_ref().map_or("", |t| t.name.as_ref());
                     return Err(ctx_kind.unknown_column(
                         &format!("{}.{}.{}", s.name, tname, column.name),
@@ -36570,6 +36802,7 @@ pub(crate) fn validate_deterministic_expr(
                     ));
                 }
                 if let Some(t) = table
+                    && checks_table
                     && !t.name.eq_ignore_ascii_case(&schema.name)
                 {
                     return Err(ctx_kind
@@ -36683,12 +36916,6 @@ pub(crate) fn validate_deterministic_expr(
     let mut refs = Vec::new();
     walk(expr, schema, ctx_kind, &mut refs)?;
     Ok(refs)
-}
-
-/// Refuses what a `DEFAULT (expr)` of `column` may not contain.
-pub(crate) fn check_default_expr(expr: &Expr<'_>, column: &str) -> Result<(), SqlError> {
-    validate_deterministic_expr(expr, None, &DeterministicExprContext::Default(column))?;
-    Ok(())
 }
 
 /// Returns deduplicated column indices referenced by `expr_sql` in `schema`.
@@ -37848,7 +38075,16 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
     // expression. The last token is the end of the text, so the comments before it go too.
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut previous_end = 0;
-    for tok in &tokens {
+    // The table that a column is qualified with is left out, as the table may be renamed.
+    let mut unqualified = 0;
+    let is_name = |i: usize| {
+        let kind = tokens.get(i).map(|token| &token.kind);
+        matches!(kind, Some(TokenKind::Word(_) | TokenKind::QuotedIdent(_)))
+    };
+    for (i, tok) in tokens.iter().enumerate() {
+        if i < unqualified {
+            continue;
+        }
         if expr_sql
             .get(previous_end..tok.span.start)
             .is_some_and(|gap| !gap.trim().is_empty())
@@ -37856,6 +38092,25 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
             replacements.push((previous_end, tok.span.start, " ".to_owned()));
         }
         previous_end = tok.span.end;
+        let mut last = i;
+        while is_name(last)
+            && matches!(tokens.get(last + 1), Some(dot) if matches!(dot.kind, TokenKind::Dot))
+            && is_name(last + 2)
+        {
+            last += 2;
+        }
+        if last > i {
+            let column = tokens[last].span;
+            // A name after a dot may be a reserved word.
+            let name = match &tokens[last].kind {
+                TokenKind::Word(name) => format!("`{name}`"),
+                _ => expr_sql[column.start..column.end].to_owned(),
+            };
+            replacements.push((tok.span.start, column.end, name));
+            previous_end = column.end;
+            unqualified = last + 1;
+            continue;
+        }
         if let TokenKind::StrLit(decoded) = &tok.kind {
             replacements.push((
                 tok.span.start,
@@ -38742,7 +38997,7 @@ fn collect_select_wildcard_rewrites(
                         } else {
                             for bt in &scope.tables {
                                 let qtbl = format_table_qual(bt);
-                                for col in &bt.schema.columns {
+                                for (_, col) in bt.schema.visible_columns() {
                                     cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
                                 }
                             }
@@ -38762,7 +39017,7 @@ fn collect_select_wildcard_rewrites(
                         });
                         if let Some(bt) = matched {
                             let qtbl = format_table_qual(bt);
-                            for col in &bt.schema.columns {
+                            for (_, col) in bt.schema.visible_columns() {
                                 cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
                             }
                         }
@@ -39039,7 +39294,7 @@ pub fn eval_view_check_options_with_store(
     Ok(())
 }
 
-fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
+pub(crate) fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
     match &expr.kind {
         ExprKind::Column { column, .. } => column.name.eq_ignore_ascii_case(col_name),
         ExprKind::NullLit

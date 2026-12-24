@@ -337,6 +337,44 @@ fn a_trigger_locks_the_rows_it_reads() {
     });
 }
 
+/// Rows that go to a temporary table are read from others all the same.
+#[test]
+fn filling_a_temporary_table_locks_its_source() {
+    on_both_catalogs("temporary", |sc| {
+        let mut a = session(sc);
+        for sql in TABLES {
+            run(&mut a, sql);
+        }
+        run(
+            &mut a,
+            "CREATE TEMPORARY TABLE d (id INT PRIMARY KEY, x INT)",
+        );
+        let other = |id: i32| format!("UPDATE s SET y = y + 1 WHERE id = {id}");
+        for statement in [
+            "INSERT INTO d SELECT id, x FROM s WHERE id = 2",
+            "INSERT INTO d VALUES (6, (SELECT x FROM s WHERE id = 2))",
+            "CREATE TEMPORARY TABLE e SELECT id, x FROM s WHERE id = 2",
+        ] {
+            run(&mut a, "BEGIN");
+            run(&mut a, statement);
+            passes(sc, &other(1));
+            let waiting = waits(sc, &other(2));
+            run(&mut a, "ROLLBACK");
+            waiting.join().unwrap().unwrap();
+        }
+        // The temporary table hides one of the server, whose rows are not read.
+        run(
+            &mut a,
+            "CREATE TEMPORARY TABLE s (id INT PRIMARY KEY, x INT)",
+        );
+        run(&mut a, "INSERT INTO s VALUES (2, 2)");
+        run(&mut a, "BEGIN");
+        run(&mut a, "INSERT INTO d SELECT * FROM s");
+        passes(sc, &other(2));
+        run(&mut a, "ROLLBACK");
+    });
+}
+
 /// A write reads the rows as they are now, not as the snapshot of its transaction has them.
 #[test]
 fn a_write_waits_for_the_rows_it_reads() {

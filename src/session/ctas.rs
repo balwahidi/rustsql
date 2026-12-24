@@ -7,6 +7,7 @@ use super::*;
 use crate::ast::{CreateSource, SelectProjectionItem, TableSource};
 use crate::types::ColumnMeta;
 
+#[derive(Debug)]
 pub(crate) struct DerivedColumn {
     pub column: ColumnDef,
     pub default: Option<Value>,
@@ -131,6 +132,7 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         float_scale: None,
         legacy_collation: None,
         unsigned_number: false,
+        invisible: false,
     }
 }
 
@@ -209,6 +211,17 @@ impl Session {
         let QueryOutput::Rows { columns, rows } = output? else {
             return Err(SqlError::unsupported("CREATE TABLE needs a query", None));
         };
+        Ok(self.derive_columns(source, table_collation, columns, rows))
+    }
+
+    /// The columns that the result `rows` of the query gives the new table, and `rows`.
+    pub(crate) fn derive_columns(
+        &self,
+        source: &CreateSource<'_>,
+        table_collation: Collation,
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<Value>>,
+    ) -> (Vec<DerivedColumn>, Vec<Vec<Value>>) {
         let tables = self.ctas_source_tables(&source.query);
         let mut derived = columns
             .iter()
@@ -227,7 +240,7 @@ impl Session {
         for (position, found) in derived.iter_mut().enumerate() {
             fit_values(&mut found.column, rows.iter().map(|row| &row[position]));
         }
-        Ok((derived, rows))
+        (derived, rows)
     }
 }
 
@@ -325,6 +338,7 @@ fn derive_column(
         column.not_null = meta.not_null;
         column.primary_key = false;
         column.auto_increment = false;
+        column.set_invisible(false);
         let default = if definition.auto_increment {
             expression_default(&column)
         } else {

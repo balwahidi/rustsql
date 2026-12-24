@@ -1378,18 +1378,23 @@ fn set_persist_reset_persist_auto_cnf_live_propagation_and_backup_exclusion() {
         let pvars = c1.query_rows("SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.persisted_variables ORDER BY VARIABLE_NAME");
         assert_eq!(pvars.len(), 7, "{pvars:?}");
 
-        // Live max_connections enforcement: lower to 2 -> 3rd connection rejected with 1040.
+        // Live max_connections enforcement: lower to 2 -> as in MySQL the 3rd connection may still
+        // be an administrator's, and the 4th is rejected with 1040.
         c1.query_ok("SET GLOBAL max_connections = 2");
+        let mut spare = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_, greeting) = read_packet(&mut spare, 1024).unwrap().unwrap();
+        assert_eq!(greeting[0], 10);
         let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (_, rej) = read_packet(&mut s3, 1024).unwrap().unwrap();
         assert_eq!(rej[0], 0xFF);
         assert_eq!(u16::from_le_bytes([rej[1], rej[2]]), 1040);
         drop(s3);
+        drop(spare);
         c2.quit();
 
         // Non-SUPER cannot read persisted_variables or run SET GLOBAL/RESET PERSIST.
         c1.query_ok("CREATE USER 'u'@'127.0.0.1' IDENTIFIED BY 'U#1'");
-        let mut u = WireConn::connect(port, "u", "U#1", "app", 0);
+        let mut u = WireConn::connect(port, "u", "U#1", "information_schema", 0);
         assert_eq!(u.query_err("SET GLOBAL local_infile = OFF").0, 1227);
         assert_eq!(u.query_err("RESET PERSIST").0, 1227);
         assert_eq!(
