@@ -107,6 +107,7 @@ const RESERVED_KEYWORDS: &[&str] = &[
     "FOREIGN",
     "FROM",
     "FULLTEXT",
+    "GENERATED",
     "GRANT",
     "GROUP",
     "HAVING",
@@ -304,6 +305,10 @@ impl<'a> Lexer<'a> {
 
     pub fn in_exec_comment(&self) -> bool {
         self.exec_comment_start.is_some()
+    }
+
+    pub(crate) fn exec_comment_offset(&self) -> Option<usize> {
+        self.exec_comment_start.map(|span| span.start)
     }
 
     pub fn no_backslash_escapes(&self) -> bool {
@@ -1192,11 +1197,140 @@ fn take_next_statement_inner(
     no_backslash_escapes: bool,
     preserve_comment_only: bool,
 ) -> Option<(&str, &str)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HeaderState {
+        Start,
+        AfterCreate,
+        AfterDefiner,
+        AfterDefinerUser,
+        AfterDefinerAt,
+        InTriggerHeader,
+        AfterFor,
+        AfterForEach,
+        AfterForEachRow,
+        NotTrigger,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockKind {
+        Begin,
+        If,
+        Case,
+    }
+    fn active_exec_comment_prefix_len(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) == Some(&b'/')
+            && bytes.get(start + 1) == Some(&b'*')
+            && bytes.get(start + 2) == Some(&b'!')
+        {
+            match parse_exec_comment_version(bytes, start + 3) {
+                Some((ver, digits)) if ver <= MYSQL_EXEC_COMMENT_VERSION => Some(3 + digits),
+                Some(_) => None,
+                None => Some(3),
+            }
+        } else {
+            None
+        }
+    }
+    fn next_word_is_eq_ci(bytes: &[u8], start: usize, kw: &[u8]) -> bool {
+        let mut j = start;
+        let len = bytes.len();
+        while j < len {
+            let b = bytes[j];
+            if b.is_ascii_whitespace() {
+                j += 1;
+            } else if b == b'#' {
+                j += 1;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+            } else if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
+                if bytes.get(j + 2).is_none_or(|&n| n <= 0x20) {
+                    j += 2;
+                    while j < len && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                } else {
+                    break;
+                }
+            } else if b == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                if let Some(skip) = active_exec_comment_prefix_len(bytes, j) {
+                    j += skip;
+                    continue;
+                }
+                j += 2;
+                while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    j += 1;
+                }
+                j = (j + 2).min(len);
+            } else if b == b'*' && j + 1 < len && bytes[j + 1] == b'/' {
+                j += 2;
+            } else {
+                break;
+            }
+        }
+        let end = j + kw.len();
+        if end > len {
+            return false;
+        }
+        if !bytes[j..end].eq_ignore_ascii_case(kw) {
+            return false;
+        }
+        bytes
+            .get(end)
+            .is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$'))
+    }
+    fn next_sig_byte(bytes: &[u8], start: usize) -> Option<u8> {
+        let mut j = start;
+        let len = bytes.len();
+        while j < len {
+            let b = bytes[j];
+            if b.is_ascii_whitespace() {
+                j += 1;
+            } else if b == b'#' {
+                j += 1;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+            } else if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
+                if bytes.get(j + 2).is_none_or(|&n| n <= 0x20) {
+                    j += 2;
+                    while j < len && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                } else {
+                    return Some(b);
+                }
+            } else if b == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                if let Some(skip) = active_exec_comment_prefix_len(bytes, j) {
+                    j += skip;
+                    continue;
+                }
+                j += 2;
+                while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    j += 1;
+                }
+                j = (j + 2).min(len);
+            } else if b == b'*' && j + 1 < len && bytes[j + 1] == b'/' {
+                j += 2;
+            } else {
+                return Some(b);
+            }
+        }
+        None
+    }
+
     let bytes = remaining.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut has_content = false;
     let mut saw_comment = false;
+    let mut header_state = HeaderState::Start;
+    let mut saw_trigger_kw = false;
+    let mut blocks: Vec<BlockKind> = Vec::new();
+    let mut at_stmt_start = false;
+    let mut skip_next_if_after_end = false;
+    let mut after_order_kw = false;
+    let mut after_dot = false;
+    let mut in_exec_comment = false;
 
     while i < len {
         let b = bytes[i];
@@ -1205,6 +1339,12 @@ fn take_next_statement_inner(
                 i += 1;
             }
             b';' => {
+                after_dot = false;
+                if !blocks.is_empty() || in_exec_comment {
+                    at_stmt_start = true;
+                    i += 1;
+                    continue;
+                }
                 let stmt = if has_content || (preserve_comment_only && saw_comment) {
                     remaining[..i].trim()
                 } else {
@@ -1214,6 +1354,16 @@ fn take_next_statement_inner(
             }
             b'\'' => {
                 has_content = true;
+                after_dot = false;
+                if blocks.is_empty() {
+                    if header_state == HeaderState::AfterDefiner {
+                        header_state = HeaderState::AfterDefinerUser;
+                    } else if header_state == HeaderState::AfterDefinerAt {
+                        header_state = HeaderState::InTriggerHeader;
+                    }
+                } else {
+                    at_stmt_start = false;
+                }
                 i += 1;
                 while i < len {
                     let c = bytes[i];
@@ -1238,6 +1388,18 @@ fn take_next_statement_inner(
             }
             b'`' => {
                 has_content = true;
+                after_dot = false;
+                if blocks.is_empty() {
+                    if header_state == HeaderState::AfterDefiner {
+                        header_state = HeaderState::AfterDefinerUser;
+                    } else if header_state == HeaderState::AfterDefinerAt {
+                        header_state = HeaderState::InTriggerHeader;
+                    } else if header_state == HeaderState::AfterForEachRow && after_order_kw {
+                        after_order_kw = false;
+                    }
+                } else {
+                    at_stmt_start = false;
+                }
                 i += 1;
                 while i < len {
                     if bytes[i] == b'`' {
@@ -1275,64 +1437,26 @@ fn take_next_statement_inner(
                     i += 1;
                 }
             }
+            b'*' if in_exec_comment && i + 1 < len && bytes[i + 1] == b'/' => {
+                in_exec_comment = false;
+                i += 2;
+            }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
                 saw_comment = true;
+                if let Some(skip) = active_exec_comment_prefix_len(bytes, i) {
+                    has_content = true;
+                    in_exec_comment = true;
+                    i += skip;
+                    continue;
+                }
                 let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
                     && bytes.get(i + 3) == Some(&b'!');
-                let is_active_mysql_exec = if bytes.get(i + 2) == Some(&b'!') {
-                    match parse_exec_comment_version(bytes, i + 3) {
-                        Some((ver, _)) => ver <= MYSQL_EXEC_COMMENT_VERSION,
-                        None => true,
-                    }
-                } else {
-                    false
-                };
-                if is_maria_exec || is_active_mysql_exec {
+                if is_maria_exec {
                     has_content = true;
                 }
                 i += 2;
                 let mut closed = false;
                 while i < len {
-                    if is_active_mysql_exec && bytes[i] == b'\'' {
-                        i += 1;
-                        while i < len {
-                            let c = bytes[i];
-                            if c == b'\'' {
-                                if i + 1 < len && bytes[i + 1] == b'\'' {
-                                    i += 2;
-                                } else {
-                                    i += 1;
-                                    break;
-                                }
-                            } else if c == b'\\' && !no_backslash_escapes {
-                                i += 1;
-                                if i < len {
-                                    let ch_len =
-                                        remaining[i..].chars().next().map_or(1, char::len_utf8);
-                                    i += ch_len;
-                                }
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        continue;
-                    }
-                    if is_active_mysql_exec && bytes[i] == b'`' {
-                        i += 1;
-                        while i < len {
-                            if bytes[i] == b'`' {
-                                if i + 1 < len && bytes[i + 1] == b'`' {
-                                    i += 2;
-                                } else {
-                                    i += 1;
-                                    break;
-                                }
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        continue;
-                    }
                     if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                         i += 2;
                         closed = true;
@@ -1347,7 +1471,198 @@ fn take_next_statement_inner(
             }
             _ => {
                 has_content = true;
-                i += 1;
+                if header_state == HeaderState::AfterDefinerAt
+                    && blocks.is_empty()
+                    && (b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b':' | b'.'))
+                {
+                    after_dot = false;
+                    while i < len
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || matches!(bytes[i], b'_' | b'$' | b'%' | b'-' | b':' | b'.'))
+                    {
+                        i += 1;
+                    }
+                    header_state = HeaderState::InTriggerHeader;
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let word_start = i;
+                    i += 1;
+                    while i < len
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || bytes[i] == b'_'
+                            || bytes[i] == b'$')
+                    {
+                        i += 1;
+                    }
+                    let word = &bytes[word_start..i];
+                    let was_after_dot = after_dot;
+                    after_dot = false;
+                    if !blocks.is_empty() {
+                        if skip_next_if_after_end {
+                            skip_next_if_after_end = false;
+                            if word.eq_ignore_ascii_case(b"IF") {
+                                continue;
+                            }
+                        }
+                        if word.eq_ignore_ascii_case(b"END") {
+                            if !was_after_dot && next_word_is_eq_ci(bytes, i, b"IF") {
+                                skip_next_if_after_end = true;
+                                if let Some(pos) = blocks.iter().rposition(|&k| k == BlockKind::If)
+                                {
+                                    blocks.truncate(pos);
+                                }
+                                at_stmt_start = false;
+                            } else if !was_after_dot && let Some(top) = blocks.last().copied() {
+                                if top == BlockKind::Case {
+                                    blocks.pop();
+                                } else if at_stmt_start
+                                    || next_sig_byte(bytes, i).is_none()
+                                    || next_word_is_eq_ci(bytes, i, b"END")
+                                    || next_word_is_eq_ci(bytes, i, b"IF")
+                                {
+                                    if top == BlockKind::Begin {
+                                        blocks.pop();
+                                    } else if let Some(pos) = blocks.iter().rposition(|&k| {
+                                        k == BlockKind::Case || k == BlockKind::Begin
+                                    }) {
+                                        blocks.truncate(pos);
+                                    }
+                                }
+                                at_stmt_start = false;
+                            } else {
+                                at_stmt_start = false;
+                            }
+                        } else if word.eq_ignore_ascii_case(b"CASE") {
+                            if !was_after_dot {
+                                blocks.push(BlockKind::Case);
+                            }
+                            at_stmt_start = false;
+                        } else if word.eq_ignore_ascii_case(b"BEGIN") {
+                            if !was_after_dot
+                                && at_stmt_start
+                                && next_sig_byte(bytes, i) != Some(b';')
+                                && !next_word_is_eq_ci(bytes, i, b"WORK")
+                                && !next_word_is_eq_ci(bytes, i, b"TRANSACTION")
+                            {
+                                blocks.push(BlockKind::Begin);
+                                at_stmt_start = true;
+                            } else {
+                                at_stmt_start = false;
+                            }
+                        } else if word.eq_ignore_ascii_case(b"IF")
+                            && !was_after_dot
+                            && at_stmt_start
+                        {
+                            blocks.push(BlockKind::If);
+                            at_stmt_start = false;
+                        } else if (word.eq_ignore_ascii_case(b"THEN")
+                            || word.eq_ignore_ascii_case(b"ELSE"))
+                            && !was_after_dot
+                        {
+                            if blocks.last() == Some(&BlockKind::If) {
+                                at_stmt_start = true;
+                            }
+                        } else {
+                            at_stmt_start = false;
+                        }
+                    } else {
+                        if header_state == HeaderState::AfterDefinerUser {
+                            header_state = HeaderState::InTriggerHeader;
+                        }
+                        match header_state {
+                            HeaderState::Start => {
+                                if word.eq_ignore_ascii_case(b"CREATE") {
+                                    header_state = HeaderState::AfterCreate;
+                                } else {
+                                    header_state = HeaderState::NotTrigger;
+                                }
+                            }
+                            HeaderState::AfterCreate => {
+                                if word.eq_ignore_ascii_case(b"TRIGGER") {
+                                    saw_trigger_kw = true;
+                                    header_state = HeaderState::InTriggerHeader;
+                                } else if word.eq_ignore_ascii_case(b"DEFINER") {
+                                    header_state = HeaderState::AfterDefiner;
+                                } else {
+                                    header_state = HeaderState::NotTrigger;
+                                }
+                            }
+                            HeaderState::AfterDefiner => {
+                                if word.eq_ignore_ascii_case(b"CURRENT_USER") {
+                                    header_state = HeaderState::InTriggerHeader;
+                                } else {
+                                    header_state = HeaderState::AfterDefinerUser;
+                                }
+                            }
+                            HeaderState::AfterDefinerUser => unreachable!(),
+                            HeaderState::AfterDefinerAt => {
+                                header_state = HeaderState::InTriggerHeader;
+                            }
+                            HeaderState::InTriggerHeader => {
+                                if word.eq_ignore_ascii_case(b"TRIGGER") {
+                                    saw_trigger_kw = true;
+                                } else if !saw_trigger_kw
+                                    && (word.eq_ignore_ascii_case(b"VIEW")
+                                        || word.eq_ignore_ascii_case(b"TABLE")
+                                        || word.eq_ignore_ascii_case(b"INDEX")
+                                        || word.eq_ignore_ascii_case(b"DATABASE")
+                                        || word.eq_ignore_ascii_case(b"SCHEMA")
+                                        || word.eq_ignore_ascii_case(b"USER"))
+                                {
+                                    header_state = HeaderState::NotTrigger;
+                                } else if saw_trigger_kw && word.eq_ignore_ascii_case(b"FOR") {
+                                    header_state = HeaderState::AfterFor;
+                                }
+                            }
+                            HeaderState::AfterFor => {
+                                if word.eq_ignore_ascii_case(b"EACH") {
+                                    header_state = HeaderState::AfterForEach;
+                                } else {
+                                    header_state = HeaderState::InTriggerHeader;
+                                }
+                            }
+                            HeaderState::AfterForEach => {
+                                if word.eq_ignore_ascii_case(b"ROW") {
+                                    header_state = HeaderState::AfterForEachRow;
+                                } else {
+                                    header_state = HeaderState::InTriggerHeader;
+                                }
+                            }
+                            HeaderState::AfterForEachRow => {
+                                if after_order_kw {
+                                    after_order_kw = false;
+                                } else if word.eq_ignore_ascii_case(b"BEGIN") {
+                                    blocks.push(BlockKind::Begin);
+                                    at_stmt_start = true;
+                                } else if word.eq_ignore_ascii_case(b"FOLLOWS")
+                                    || word.eq_ignore_ascii_case(b"PRECEDES")
+                                {
+                                    after_order_kw = true;
+                                } else {
+                                    // Single-statement trigger body.
+                                    header_state = HeaderState::NotTrigger;
+                                }
+                            }
+                            HeaderState::NotTrigger => {}
+                        }
+                    }
+                } else {
+                    after_dot = b == b'.';
+                    if blocks.is_empty() {
+                        if header_state == HeaderState::AfterDefinerUser {
+                            if b == b'@' {
+                                header_state = HeaderState::AfterDefinerAt;
+                            } else {
+                                header_state = HeaderState::InTriggerHeader;
+                            }
+                        } else if header_state == HeaderState::AfterDefiner && b != b'=' {
+                            header_state = HeaderState::InTriggerHeader;
+                        }
+                    } else if b != b'(' {
+                        // Non-word tokens end stmt start.
+                        at_stmt_start = false;
+                    }
+                    i += 1;
+                }
             }
         }
     }
@@ -1499,5 +1814,60 @@ mod tests {
             false,
         );
         assert_eq!(split.len(), 2);
+    }
+
+    #[test]
+    fn split_statements_trigger_round1_edge_cases() {
+        // 1. Unquoted keyword-colliding definer usernames (user, view, table, index, database, schema).
+        for kw in ["user", "view", "table", "index", "database", "schema"] {
+            let sql = format!(
+                "CREATE DEFINER = {kw}@localhost TRIGGER bi_t BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END; SELECT 9;"
+            );
+            let parts = split_statements(&sql, false);
+            assert_eq!(parts.len(), 2, "kw={kw}: {parts:?}");
+            assert!(parts[1] == "SELECT 9", "kw={kw}: {parts:?}");
+        }
+        // Unquoted IPv4 host in definer.
+        let ip_sql = "CREATE DEFINER = user@127.0.0.1 TRIGGER bi_t BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END; SELECT 1;";
+        let parts = split_statements(ip_sql, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 1");
+
+        // 2. Non-reserved `end` identifier inside compound trigger block.
+        let end_sql = "CREATE TRIGGER bi_end BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.end = 1; SET @x = NEW.end; SET @y = end; END; SELECT 2;";
+        let parts = split_statements(end_sql, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 2");
+
+        // 3. FOLLOWS begin (both single-statement and compound block).
+        let fb_single =
+            "CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW FOLLOWS begin SET @a = 1; SELECT 3;";
+        let parts = split_statements(fb_single, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 3");
+        let fb_comp = "CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW FOLLOWS begin BEGIN SET @a = 1; SET @b = 2; END; SELECT 4;";
+        let parts = split_statements(fb_comp, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 4");
+
+        // 4. BEGIN WORK; / BEGIN TRANSACTION; inside compound trigger block must not push BlockKind::Begin.
+        for kw in ["WORK", "TRANSACTION"] {
+            let sql = format!(
+                "CREATE TRIGGER t_tx BEFORE INSERT ON t FOR EACH ROW BEGIN BEGIN {kw}; SET @a = 1; END; SELECT 5;"
+            );
+            let parts = split_statements(&sql, false);
+            assert_eq!(parts.len(), 2, "kw={kw}: {parts:?}");
+            assert_eq!(parts[1], "SELECT 5");
+        }
+
+        // 5. Executable versioned comments wrapping CREATE / TRIGGER.
+        let vc_sql = "/*!50003 CREATE */ /*!50003 TRIGGER t_vc BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END */; SELECT 6;";
+        let parts = split_statements(vc_sql, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 6");
+        let vc_whole = "/*!50003 CREATE TRIGGER t_vc2 BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END */; SELECT 7;";
+        let parts = split_statements(vc_whole, false);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1], "SELECT 7");
     }
 }

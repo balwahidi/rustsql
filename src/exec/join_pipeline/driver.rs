@@ -216,7 +216,16 @@ pub(super) fn read_table(
     }
     let width = table.bt.schema.columns.len();
     let needed = needed_cols_to_mask(table.needed, width);
-    let full = execute_base_access(env.store, table.bt, table.method, needed, None, None, false)?;
+    let full = execute_base_access(
+        env.store,
+        table.bt,
+        table.method,
+        needed,
+        None,
+        None,
+        false,
+        env.ctx,
+    )?;
     let read = full.len() as u64;
     for row in full {
         if meets(env, table.terms, table.env.scope, &row)? {

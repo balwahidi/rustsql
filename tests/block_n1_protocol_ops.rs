@@ -604,7 +604,7 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
     let err = emb
         .execute_one("LOAD DATA LOCAL INFILE 'x.csv' INTO TABLE e")
         .unwrap_err();
-    assert_eq!((err.errno, err.sqlstate), (3948, "42000"));
+    assert_eq!((err.errno, err.sqlstate.as_ref()), (3948, "42000"));
 
     // 1. Default local_infile = OFF -> 3948 / 42000 BEFORE sending 0xFB.
     let mut c_local = WireConn::connect(port, "admin", "Secret#1", "app", CLIENT_LOCAL_FILES);

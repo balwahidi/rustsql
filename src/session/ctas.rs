@@ -127,6 +127,7 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         zerofill: column.zerofill,
         display_width: column.display_width,
         enum_values: column.enum_values.clone(),
+        generated: None,
         float_scale: None,
         legacy_collation: None,
         unsigned_number: false,
@@ -305,6 +306,7 @@ fn derive_column(
         zerofill: false,
         display_width: None,
         enum_values: Vec::new(),
+        generated: None,
         extra: None,
     };
     let default = expression_default(&column);

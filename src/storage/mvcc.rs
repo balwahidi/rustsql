@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::catalog::TableSchema;
 use crate::error::SqlError;
-use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix};
+use crate::storage::format::{StorageError, decode_u64_key};
 use crate::storage::lock_mgr::{LockKey, RowLockManager};
-use crate::storage::{TableLayoutMode, build_secondary_index_key};
+use crate::storage::{
+    TableLayoutMode, build_secondary_index_key_for_def, encode_index_prefix_for_def,
+};
 use crate::types::Value;
 
 /// Default upper bound on retained in-memory MVCC undo history (`512 MiB`, `--max-undo-bytes`).
@@ -798,16 +800,16 @@ fn buffered_index_key(
     row_key: &[u8],
     row: &[Value],
 ) -> Result<Vec<u8>, StorageError> {
-    let columns = &schema.indexes[idx_pos].columns;
+    let idx = &schema.indexes[idx_pos];
     let Some(layout_mode) = layout_mode else {
-        return encode_index_prefix(row, &schema.columns, columns).map(|(prefix, _)| prefix);
+        return encode_index_prefix_for_def(schema, idx, row).map(|(prefix, _)| prefix);
     };
     // Rows that have no row id yet all sort as row 0.
     let row_id = (layout_mode == TableLayoutMode::RowId).then(|| match row_key.len() {
         8 => decode_u64_key(row_key).unwrap_or(0),
         _ => 0,
     });
-    build_secondary_index_key(layout_mode, schema, columns, row, row_id).map(|(key, _, _)| key)
+    build_secondary_index_key_for_def(layout_mode, schema, idx, row, row_id).map(|(key, _, _)| key)
 }
 
 /// Private per-transaction logical row overlay enabling concurrent multi-statement transactions

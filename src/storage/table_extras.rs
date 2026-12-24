@@ -1,5 +1,5 @@
-//! The catalog section (V12+) for table comments, legacy character sets, index attributes and
-//! `DOUBLE(M,D)`. It follows the V11 column section.
+//! The catalog TLV section for table comments, legacy character sets, index attributes and
+//! `DOUBLE(M,D)`.
 
 use std::collections::BTreeMap;
 

@@ -110,9 +110,20 @@ fn check_engine(name: &str, span: Span) -> Result<(), SqlError> {
     }
 }
 
+fn add_index(index: TableIndexAst<'_>) -> AlterTableAction<'_> {
+    AlterTableAction::AddIndex {
+        name: index.name,
+        key_parts: index.key_parts,
+        unique: index.unique,
+        kind: index.kind,
+        span: index.span,
+        extra: index.extra,
+    }
+}
+
 /// The index of `CREATE TABLE`, `ALTER TABLE` and `CREATE INDEX` after its name.
 pub(super) struct KeyDefinition<'a> {
-    pub columns: Vec<Ident<'a>>,
+    pub key_parts: Vec<IndexKeyPartAst<'a>>,
     pub extra: IndexExtra,
 }
 
@@ -137,24 +148,12 @@ impl<'a> Parser<'a> {
         let mut extra = IndexExtra::default();
         self.parse_index_using(&mut extra)?;
         self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-        let mut columns = Vec::with_capacity(2);
+        let mut key_parts = Vec::with_capacity(2);
         loop {
-            if matches!(self.current.kind, TokenKind::LParen) {
-                return Err(SqlError::unsupported(
-                    "Functional index keys are not supported",
-                    Some(self.current.span),
-                ));
-            }
-            columns.push(self.parse_ident()?);
-            if matches!(self.current.kind, TokenKind::LParen) {
-                return Err(SqlError::unsupported(
-                    "Prefix index keys, column(length), are not supported",
-                    Some(self.current.span),
-                ));
-            }
+            key_parts.push(self.parse_key_part()?);
             if self.consume_kw("DESC")? {
-                if columns.len() <= 64 {
-                    extra.descending |= 1 << (columns.len() - 1);
+                if key_parts.len() <= 64 {
+                    extra.descending |= 1 << (key_parts.len() - 1);
                 }
             } else {
                 self.consume_kw("ASC")?;
@@ -184,14 +183,133 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(KeyDefinition { columns, extra })
+        Ok(KeyDefinition { key_parts, extra })
+    }
+
+    /// `column`, `column(length)` or `(expression)`.
+    fn parse_key_part(&mut self) -> Result<IndexKeyPartAst<'a>, SqlError> {
+        if matches!(self.current.kind, TokenKind::LParen) {
+            let open = self.advance()?;
+            let expr_start = self.current.span.start;
+            self.enter_nesting(open.span)?;
+            let expr_res = self.parse_expr();
+            self.leave_nesting();
+            let expr = expr_res?;
+            let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            let expr_sql = match self.stored_text(expr_start, close.span.start) {
+                Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
+                Cow::Owned(text) => Cow::Owned(text.trim().to_owned()),
+            };
+            return Ok(IndexKeyPartAst::Expr {
+                expr,
+                expr_sql,
+                span: open.span,
+            });
+        }
+        let ident = self.parse_ident()?;
+        let prefix_len = if matches!(self.current.kind, TokenKind::LParen) {
+            self.advance()?;
+            let tok = self.expect_kind("prefix length integer", |k| {
+                matches!(k, TokenKind::IntLit(_))
+            })?;
+            let TokenKind::IntLit(n) = tok.kind else {
+                unreachable!();
+            };
+            if n == 0 || n > u128::from(u32::MAX) {
+                return Err(SqlError::wrong_sub_part_key(Some(tok.span)));
+            }
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            Some(n as u32)
+        } else {
+            None
+        };
+        Ok(IndexKeyPartAst::Column { ident, prefix_len })
+    }
+
+    /// The columns and options of a primary key, which holds whole columns.
+    fn parse_primary_key(&mut self) -> Result<(Vec<Ident<'a>>, IndexExtra), SqlError> {
+        let KeyDefinition { key_parts, extra } = self.parse_key_definition()?;
+        let columns = key_parts
+            .into_iter()
+            .map(|part| match part {
+                IndexKeyPartAst::Column {
+                    ident,
+                    prefix_len: None,
+                } => Ok(ident),
+                IndexKeyPartAst::Column { ident, .. } => Err(SqlError::unsupported(
+                    "Prefix index keys, column(length), are not supported in a primary key",
+                    Some(ident.span),
+                )),
+                IndexKeyPartAst::Expr { span, .. } => Err(SqlError::unsupported(
+                    "Functional index keys are not supported in a primary key",
+                    Some(span),
+                )),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((columns, extra))
+    }
+
+    /// Whether an index that is not a primary key comes next; after `CONSTRAINT` only `UNIQUE`.
+    fn starts_index_definition(&mut self, constraint: bool) -> Result<bool, SqlError> {
+        if constraint && self.is_kw("FULLTEXT") {
+            return Err(SqlError::incorrect_usage(
+                "CONSTRAINT",
+                "FULLTEXT",
+                Some(self.current.span),
+            ));
+        }
+        Ok(self.is_kw("UNIQUE")
+            || self.is_kw("FULLTEXT")
+            || (!constraint && (self.is_kw("INDEX") || self.is_kw("KEY"))))
+    }
+
+    /// `[UNIQUE | FULLTEXT] [INDEX | KEY] [name] (key parts) [options]`.
+    fn parse_index_definition(
+        &mut self,
+        cname: Option<Ident<'a>>,
+        span: Span,
+    ) -> Result<TableIndexAst<'a>, SqlError> {
+        let unique = self.consume_kw("UNIQUE")?;
+        let fulltext = self.consume_kw("FULLTEXT")?;
+        if unique && fulltext {
+            return Err(SqlError::incorrect_usage("UNIQUE", "FULLTEXT", Some(span)));
+        }
+        if fulltext && self.is_kw("UNIQUE") {
+            return Err(SqlError::incorrect_usage(
+                "FULLTEXT",
+                "UNIQUE",
+                Some(self.current.span),
+            ));
+        }
+        let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
+        let name = if matches!(self.current.kind, TokenKind::LParen)
+            || self.is_kw("USING")
+            || self.is_kw("TYPE")
+        {
+            cname
+        } else {
+            Some(self.parse_ident()?)
+        };
+        let key = self.parse_key_definition()?;
+        Ok(TableIndexAst {
+            name,
+            key_parts: key.key_parts,
+            unique,
+            kind: if fulltext {
+                IndexKind::Fulltext
+            } else {
+                IndexKind::BTree
+            },
+            span,
+            extra: key.extra,
+        })
     }
 
     /// `PRIMARY KEY ...` after `ADD [CONSTRAINT [name]]`.
     fn parse_add_primary_key(&mut self) -> Result<AlterTableAction<'a>, SqlError> {
         let span = self.expect_kw("PRIMARY")?;
         self.expect_kw("KEY")?;
-        let KeyDefinition { columns, extra } = self.parse_key_definition()?;
+        let (columns, extra) = self.parse_primary_key()?;
         Ok(AlterTableAction::AddPrimaryKey {
             columns,
             span,
@@ -224,33 +342,15 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("PRIMARY") {
             let span = self.advance()?.span;
             self.expect_kw("KEY")?;
-            let key = self.parse_key_definition()?;
+            let (columns, extra) = self.parse_primary_key()?;
             if !into.table_pk.is_empty() {
                 return Err(SqlError::multiple_primary_keys(Some(span)));
             }
-            into.table_pk = key.columns;
-            into.primary_extra = key.extra;
-        } else if self.is_kw("UNIQUE")
-            || (!constraint && (self.is_kw("INDEX") || self.is_kw("KEY")))
-        {
-            let unique = self.consume_kw("UNIQUE")?;
-            let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
-            let name = if matches!(self.current.kind, TokenKind::LParen)
-                || self.is_kw("USING")
-                || self.is_kw("TYPE")
-            {
-                cname
-            } else {
-                Some(self.parse_ident()?)
-            };
-            let key = self.parse_key_definition()?;
-            into.table_indexes.push(TableIndexAst {
-                name,
-                columns: key.columns,
-                unique,
-                span: start_span,
-                extra: key.extra,
-            });
+            into.table_pk = columns;
+            into.primary_extra = extra;
+        } else if self.starts_index_definition(constraint)? {
+            into.table_indexes
+                .push(self.parse_index_definition(cname, start_span)?);
         } else if constraint {
             return Err(self.unexpected_token("FOREIGN KEY, CHECK, PRIMARY KEY, or UNIQUE"));
         } else {
@@ -461,15 +561,7 @@ impl<'a> Parser<'a> {
                 extra: elements.primary_extra,
             });
         }
-        for index in elements.table_indexes {
-            actions.push(AlterTableAction::AddIndex {
-                name: index.name,
-                columns: index.columns,
-                unique: index.unique,
-                span: index.span,
-                extra: index.extra,
-            });
-        }
+        actions.extend(elements.table_indexes.into_iter().map(add_index));
         actions.extend(
             elements
                 .foreign_keys
@@ -509,27 +601,8 @@ impl<'a> Parser<'a> {
             )
         } else if self.is_kw("CHECK") {
             AlterTableAction::AddCheck(self.parse_check_constraint(cname, start_span)?)
-        } else if self.is_kw("UNIQUE")
-            || (!constraint && (self.is_kw("INDEX") || self.is_kw("KEY")))
-        {
-            let unique = self.consume_kw("UNIQUE")?;
-            let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
-            let name = if matches!(self.current.kind, TokenKind::LParen)
-                || self.is_kw("USING")
-                || self.is_kw("TYPE")
-            {
-                cname
-            } else {
-                Some(self.parse_ident()?)
-            };
-            let key = self.parse_key_definition()?;
-            AlterTableAction::AddIndex {
-                name,
-                columns: key.columns,
-                unique,
-                span: start_span,
-                extra: key.extra,
-            }
+        } else if self.starts_index_definition(constraint)? {
+            add_index(self.parse_index_definition(cname, start_span)?)
         } else if constraint {
             return Err(self.unexpected_token("FOREIGN KEY, CHECK, PRIMARY KEY, or UNIQUE"));
         } else {

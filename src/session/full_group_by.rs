@@ -182,6 +182,7 @@ fn determined(from: &From, select: &SelectStmt<'_>, mut ok: HashSet<Col>) -> Has
             let keyed = (!pk.is_empty() && pk.iter().all(|&c| ok.contains(&(t, c))))
                 || schema.indexes.iter().any(|index| {
                     index.unique
+                        && !index.has_expr_part()
                         && index
                             .columns
                             .iter()

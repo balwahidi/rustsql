@@ -21,6 +21,7 @@ fn column_def(name: &str, v: &JsonTableValue) -> ColumnDef {
         zerofill: false,
         display_width: None,
         enum_values: v.members.clone(),
+        generated: None,
         extra: None,
     }
 }

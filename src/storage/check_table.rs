@@ -42,13 +42,14 @@ impl PersistentStore {
                 }
             }
         }
-        for index in &entry.schema.indexes {
+        // A full-text index holds words, not one entry for each row; its tree was read above.
+        for index in entry.schema.indexes.iter().filter(|x| !x.is_fulltext()) {
             let mut expected = Vec::with_capacity(rows.len());
             for (primary_key, row) in &rows {
-                let (key, _, _) = build_secondary_index_key(
+                let (key, _, _) = build_secondary_index_key_for_def(
                     entry.layout_mode,
                     &entry.schema,
-                    &index.columns,
+                    index,
                     row,
                     row_id(primary_key)?,
                 )?;

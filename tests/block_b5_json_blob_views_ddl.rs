@@ -2972,6 +2972,11 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len);
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 12);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // ext_tlv_sections = 0
+        payload[0..4].copy_from_slice(&10u32.to_le_bytes());
+        let old_len = old_len - 4;
+        let payload = &mut payload[..old_len];
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 10);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // view_check_options = 0
         payload[0..4].copy_from_slice(&9u32.to_le_bytes());

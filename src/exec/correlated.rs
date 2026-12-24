@@ -1045,6 +1045,7 @@ fn index_probe(bt: &BoundTable, keys: &[KeyTerm]) -> Option<IndexProbe> {
         .indexes
         .iter()
         .enumerate()
+        .filter(|(_, idx)| idx.is_plain_col_index())
         .map(|(i, idx)| (Some(i), leading(&idx.columns)));
     std::iter::once((None, pk))
         .chain(secondary)

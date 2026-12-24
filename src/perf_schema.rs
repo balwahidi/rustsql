@@ -43,6 +43,7 @@ pub const INFO_SCHEMA_TABLES: &[&str] = &[
     "TABLES",
     "TABLE_CONSTRAINTS",
     "TABLE_PRIVILEGES",
+    "TRIGGERS",
     "USER_PRIVILEGES",
     "VIEWS",
     "VIEW_TABLE_USAGE",
@@ -392,6 +393,7 @@ fn make_perf_schema(name: &str, cols: &[(&str, ColumnType, u8, bool)]) -> TableS
             display_width: None,
             enum_values: Vec::new(),
             extra: None,
+            generated: None,
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -974,7 +976,7 @@ mod tests {
 
     #[test]
     fn canonical_table_lists_are_sorted_and_complete() {
-        assert_eq!(INFO_SCHEMA_TABLES.len(), 25);
+        assert_eq!(INFO_SCHEMA_TABLES.len(), 26);
         assert!(INFO_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
         assert_eq!(PERF_SCHEMA_TABLES.len(), 9);

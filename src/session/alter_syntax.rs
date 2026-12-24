@@ -45,9 +45,12 @@ fn move_column(
         *column = new_position[*column];
     }
     for index in &mut moved.indexes {
-        for column in &mut index.columns {
-            *column = new_position[*column];
+        for part in &mut index.key_parts {
+            if let IndexKeyPart::Column { col_idx, .. } = part {
+                *col_idx = new_position[*col_idx];
+            }
         }
+        index.sync_columns_from_key_parts();
     }
     for foreign_key in &mut moved.foreign_keys {
         for column in &mut foreign_key.columns {

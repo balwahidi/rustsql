@@ -136,22 +136,6 @@ impl Session {
                     ],
                 ]),
             ),
-            ShowKind::Triggers => (
-                &[
-                    "Trigger",
-                    "Event",
-                    "Table",
-                    "Statement",
-                    "Timing",
-                    "Created",
-                    "sql_mode",
-                    "Definer",
-                    "character_set_client",
-                    "collation_connection",
-                    "Database Collation",
-                ],
-                Vec::new(),
-            ),
             ShowKind::Events => (
                 &[
                     "Db",
@@ -245,6 +229,7 @@ impl Session {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
                     extra: None,
                 })
                 .collect(),

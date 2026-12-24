@@ -156,8 +156,8 @@ impl IndexCursor {
                             .filter(|_| !schema.has_pk())
                             .map_or(u64::MAX, u64::from_be_bytes)
                     });
-                    let cols = &schema.indexes[i].columns;
-                    build_secondary_index_key(layout_mode, &schema, cols, &row, row_id)
+                    let idx = &schema.indexes[i];
+                    build_secondary_index_key_for_def(layout_mode, &schema, idx, &row, row_id)
                         .map_err(SqlError::from)?
                         .0
                 }
@@ -602,6 +602,10 @@ fn keys_of(bt: &BoundTable) -> Vec<Key> {
         });
     }
     for (i, idx) in bt.schema.indexes.iter().enumerate() {
+        // A prefix, expression or full-text index does not hold the column values.
+        if !idx.is_plain_col_index() {
+            continue;
+        }
         let mut cols = idx.columns.clone();
         if bt.layout_mode == TableLayoutMode::Clustered
             && let Some(pk) = bt.schema.pk_index
@@ -627,6 +631,7 @@ fn identifies_a_row(schema: &TableSchema, cols: &BTreeSet<usize>) -> bool {
     (!pk_cols.is_empty() && pk_cols.iter().all(|c| cols.contains(c)))
         || schema.indexes.iter().any(|idx| {
             idx.unique
+                && !idx.has_expr_part()
                 && idx
                     .columns
                     .iter()
@@ -743,6 +748,7 @@ fn planner_use(method: &AccessMethod) -> Option<(Option<Option<usize>>, usize)> 
         AccessMethod::CoveringIndexScan { idx_pos } => (Some(Some(*idx_pos)), 0),
         AccessMethod::CoveringPkScan => (Some(None), 0),
         AccessMethod::FullScan => (None, 0),
+        AccessMethod::Fulltext { .. } => return None,
     })
 }
 
@@ -929,6 +935,10 @@ pub(super) fn choose_order(
 
 /// How to answer the `ORDER BY` of `q` from an index instead of sorting.
 pub(super) fn plan_order(q: &Select<'_>) -> Result<Option<OrderedPlan>, SqlError> {
+    // Keys of a virtual column are computed when rows are decoded, which this path skips.
+    if q.table().schema.has_virtual_column() {
+        return Ok(None);
+    }
     if q.stmt.order_by.is_empty()
         || q.stmt.distinct
         || q.plan.has_group_or_agg
@@ -1072,6 +1082,9 @@ fn distinct_key(
 
 /// How to answer an aggregate or `DISTINCT` query from an index.
 fn plan_summary(q: &Select<'_>) -> Result<Option<Summary>, SqlError> {
+    if q.table().schema.has_virtual_column() {
+        return Ok(None);
+    }
     let stmt = q.stmt;
     if !q.may_stop_early() {
         return Ok(None);

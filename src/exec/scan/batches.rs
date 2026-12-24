@@ -197,6 +197,10 @@ impl<'e> TableRead<'e, '_> {
 
     /// The conditions, and how many leading columns of a row they and the result read directly.
     fn compile(&self, rows: &TableRows) -> Option<(RowFilter<'e>, usize)> {
+        // Virtual columns are computed when rows are decoded, which compiled reads skip.
+        if self.bt.schema.has_virtual_column() {
+            return None;
+        }
         let compiler = Compiler::new(self.env);
         let filter = compiler.filter(None, self.terms)?;
         for &column in rows.columns() {

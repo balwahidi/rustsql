@@ -103,9 +103,10 @@ impl<'a> RowRef<'a> {
                 ValueRef::Float(v) => EvalValue::Float(v),
                 ValueRef::Decimal(v) => EvalValue::Decimal(v),
                 ValueRef::Date(v) => EvalValue::Date(v),
-                ValueRef::DateTime(v) => {
-                    EvalValue::DateTime(crate::storage::format::session_us(&columns[idx], v))
-                }
+                ValueRef::DateTime(v) => EvalValue::DateTime(crate::storage::format::session_us(
+                    columns[idx].col_type,
+                    v,
+                )),
                 ValueRef::Time(v) => EvalValue::Time(v),
                 ValueRef::Year(v) => EvalValue::Year(v),
                 ValueRef::Bit { value, width } => EvalValue::Bit { value, width },
@@ -1298,6 +1299,7 @@ fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
         | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
+        ExprKind::MatchAgainst { query, .. } => f(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -1473,6 +1475,8 @@ impl<'c> Compiler<'c> {
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
                     | ExprKind::SelectRef(_)
+                    // Needs the index, not only the row.
+                    | ExprKind::MatchAgainst { .. }
             ) || matches!(kind, ExprKind::FuncCall { name, args }
                 if functions::is_volatile(name, args.len()))
         });
@@ -1509,6 +1513,8 @@ impl<'c> Compiler<'c> {
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
                     | ExprKind::SelectRef(_)
+                    // Needs the index, not only the row.
+                    | ExprKind::MatchAgainst { .. }
             )
         }) && collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new())
             .is_ok()
@@ -2789,6 +2795,10 @@ pub(super) fn scan_base_table<'e>(
     output: Option<Output<'e>>,
     env: Env<'e>,
 ) -> Result<Option<Scanned<'e>>, SqlError> {
+    // Virtual columns are computed when rows are decoded, which the compiled scan skips.
+    if scan.bt.schema.has_virtual_column() {
+        return Ok(None);
+    }
     let is_table_scan = matches!(
         scan.method,
         AccessMethod::FullScan | AccessMethod::CoveringPkScan | AccessMethod::PrimaryRange { .. }

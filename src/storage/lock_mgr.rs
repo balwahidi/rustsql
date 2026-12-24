@@ -144,6 +144,22 @@ impl SchemaLock {
             }
         }
     }
+
+    /// Waits (without setting `waiting_writers`) until no reader or writer holds the lock, or
+    /// `timeout` elapses. Used by DDL after temporarily releasing `L_table` so active MVCC
+    /// transactions holding `L0::read` can complete without `L_table <-> L0` deadlocks.
+    pub fn wait_idle_timeout(&self, timeout: Duration) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.writer_active && st.readers == 0 {
+            return;
+        }
+        st.waiting_pollers += 1;
+        let (mut next_st, _) = self
+            .cvar
+            .wait_timeout(st, timeout)
+            .unwrap_or_else(PoisonError::into_inner);
+        next_st.waiting_pollers = next_st.waiting_pollers.saturating_sub(1);
+    }
 }
 
 /// Owned shared read guard on a `SchemaLock`.
@@ -1557,6 +1573,413 @@ impl Drop for TxLockToken {
     }
 }
 
+// ============================================================================
+// Level L_table: Cross-Session Table Lock Manager (`LOCK TABLES` / `UNLOCK TABLES`)
+// Strict lock order: `L_backup -> L_table -> L0 -> L1 -> L1.5 -> WriteGate -> L2 -> L2.5/L3 -> L4`.
+// ============================================================================
+
+/// Canonical table lock key: `(db_ascii_lowercase, exact_table_name)`.
+pub type TableLockKey = (String, String);
+
+/// Table lock compatibility matrix preserving Stage 6 concurrent row-level DML:
+/// - `Ddl`: compatible with `StmtRead`, `StmtWrite`, `Ddl`; blocked by `TableRead`, `TableWrite`.
+/// - `StmtRead`: compatible with `StmtRead`, `StmtWrite`, `TableRead`; blocked by `TableWrite`.
+/// - `StmtWrite`: compatible with `StmtRead`, `StmtWrite`; blocked by `TableRead`, `TableWrite`.
+/// - `TableRead`: compatible with `StmtRead`, `TableRead`; blocked by `StmtWrite`, `TableWrite`.
+/// - `TableWrite`: exclusive against all other owners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableLockMode {
+    StmtRead,
+    StmtWrite,
+    /// A DDL statement: waits for `LOCK TABLES`, not for other statements.
+    Ddl,
+    TableRead,
+    TableWrite,
+}
+
+impl TableLockMode {
+    pub const fn is_compatible(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::StmtRead, Self::TableWrite) | (Self::TableWrite, Self::StmtRead) => false,
+            (Self::StmtRead, _) => true,
+            (Self::StmtWrite, Self::StmtRead | Self::StmtWrite | Self::Ddl) => true,
+            (Self::Ddl, Self::StmtRead | Self::StmtWrite | Self::Ddl) => true,
+            (Self::Ddl, Self::TableRead | Self::TableWrite) => false,
+            (Self::TableRead, Self::Ddl) => false,
+            (Self::StmtWrite, Self::TableRead | Self::TableWrite) => false,
+            (Self::TableRead, Self::StmtRead | Self::TableRead) => true,
+            (Self::TableRead, Self::StmtWrite | Self::TableWrite) => false,
+            (Self::TableWrite, _) => false,
+        }
+    }
+
+    pub const fn is_write(self) -> bool {
+        matches!(self, Self::StmtWrite | Self::TableWrite)
+    }
+
+    pub const fn is_explicit(self) -> bool {
+        matches!(self, Self::TableRead | Self::TableWrite)
+    }
+
+    pub const fn strength(self) -> u8 {
+        match self {
+            Self::StmtRead => 1,
+            Self::StmtWrite => 2,
+            Self::Ddl => 3,
+            Self::TableRead => 4,
+            Self::TableWrite => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableWaitOutcome {
+    Waiting,
+    Granted { prior: Option<TableLockMode> },
+    Aborted,
+}
+
+#[derive(Debug)]
+struct TableWaiterSlot {
+    owner_id: u64,
+    mode: TableLockMode,
+    outcome: Mutex<TableWaitOutcome>,
+    cvar: Condvar,
+}
+
+impl TableWaiterSlot {
+    fn new(owner_id: u64, mode: TableLockMode) -> Self {
+        Self {
+            owner_id,
+            mode,
+            outcome: Mutex::new(TableWaitOutcome::Waiting),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn set_outcome(&self, next: TableWaitOutcome) -> bool {
+        let mut st = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        if *st == TableWaitOutcome::Waiting {
+            *st = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct TableLockEntry {
+    holders: HashMap<u64, TableLockMode>,
+    waiters: VecDeque<Arc<TableWaiterSlot>>,
+}
+
+#[derive(Debug, Default)]
+struct TableLockManagerState {
+    locks: HashMap<TableLockKey, TableLockEntry>,
+}
+
+/// Cross-session table-level lock manager sitting strictly above `L0` (`SchemaLock`).
+#[derive(Debug)]
+pub struct TableLockManager {
+    state: Mutex<TableLockManagerState>,
+    next_owner_id: AtomicU64,
+}
+
+impl Default for TableLockManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TableLockManager {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(TableLockManagerState::default()),
+            next_owner_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Allocates a unique monotonic session owner ID (never collides with embedded `conn_id = 0`).
+    pub fn alloc_owner_id(&self) -> u64 {
+        self.next_owner_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Acquires a canonically sorted, deduplicated set of table locks for `owner_id`.
+    ///
+    /// Returns the list of keys newly acquired by this call (keys `owner_id` did not previously
+    /// hold) so callers only release locks they added. If `requests` is unsorted or contains
+    /// duplicate keys, entries are canonically sorted and merged to the strongest mode per key.
+    ///
+    /// Invariant: callers should not request a stronger mode for a key `owner_id` already holds
+    /// unless the original holder remains responsible for releasing that key; on timeout (`1205`)
+    /// or cancellation (`1317`), partial acquisitions are removed and any upgraded pre-existing
+    /// lock is restored to its prior mode before returning `Err`.
+    pub fn acquire_sorted(
+        &self,
+        owner_id: u64,
+        requests: &[(TableLockKey, TableLockMode)],
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Vec<TableLockKey>, SqlError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owned_dedup;
+        let effective: &[(TableLockKey, TableLockMode)] =
+            if requests.windows(2).all(|w| w[0].0 < w[1].0) {
+                requests
+            } else {
+                let mut merged: std::collections::BTreeMap<TableLockKey, TableLockMode> =
+                    std::collections::BTreeMap::new();
+                for (k, m) in requests {
+                    merged
+                        .entry(k.clone())
+                        .and_modify(|cur| {
+                            if m.strength() > cur.strength() {
+                                *cur = *m;
+                            }
+                        })
+                        .or_insert(*m);
+                }
+                owned_dedup = merged.into_iter().collect::<Vec<_>>();
+                &owned_dedup
+            };
+
+        let deadline = Instant::now() + timeout;
+        let mut rollback: Vec<(TableLockKey, Option<TableLockMode>)> =
+            Vec::with_capacity(effective.len());
+        let mut newly_acquired = Vec::with_capacity(effective.len());
+        for (key, mode) in effective {
+            match self.acquire_one(owner_id, key, *mode, deadline, cancel_flag) {
+                Ok(AcquireOneOutcome::Unchanged) => {}
+                Ok(AcquireOneOutcome::Acquired { prior }) => {
+                    if prior.is_none() {
+                        newly_acquired.push(key.clone());
+                    }
+                    rollback.push((key.clone(), prior));
+                }
+                Err(err) => {
+                    self.rollback_acquired(owner_id, &rollback);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(newly_acquired)
+    }
+
+    fn acquire_one(
+        &self,
+        owner_id: u64,
+        key: &TableLockKey,
+        mode: TableLockMode,
+        deadline: Instant,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<AcquireOneOutcome, SqlError> {
+        if let Some(flag) = cancel_flag
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err(SqlError::query_interrupted());
+        }
+
+        let slot = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = st.locks.entry(key.clone()).or_default();
+            if let Some(&cur) = entry.holders.get(&owner_id) {
+                if cur.strength() >= mode.strength() {
+                    return Ok(AcquireOneOutcome::Unchanged);
+                }
+                if entry.holders.len() == 1
+                    && entry
+                        .waiters
+                        .iter()
+                        .all(|w| w.owner_id == owner_id || mode.is_compatible(w.mode))
+                {
+                    entry.holders.insert(owner_id, mode);
+                    return Ok(AcquireOneOutcome::Acquired { prior: Some(cur) });
+                }
+            }
+
+            let compatible_with_holders = entry
+                .holders
+                .iter()
+                .all(|(&h_owner, &h_mode)| h_owner == owner_id || mode.is_compatible(h_mode));
+            let compatible_with_waiters = entry
+                .waiters
+                .iter()
+                .all(|w| w.owner_id == owner_id || mode.is_compatible(w.mode));
+            if compatible_with_holders && compatible_with_waiters {
+                let prior = entry.holders.insert(owner_id, mode);
+                return Ok(AcquireOneOutcome::Acquired { prior });
+            }
+
+            let slot = Arc::new(TableWaiterSlot::new(owner_id, mode));
+            entry.waiters.push_back(Arc::clone(&slot));
+            slot
+        };
+
+        let mut outcome_guard = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match *outcome_guard {
+                TableWaitOutcome::Granted { prior } => {
+                    return Ok(AcquireOneOutcome::Acquired { prior });
+                }
+                TableWaitOutcome::Aborted => return Err(SqlError::query_interrupted()),
+                TableWaitOutcome::Waiting => {}
+            }
+            let cancelled = cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+            let now = Instant::now();
+            if cancelled || now >= deadline {
+                // Strict lock order: drop `slot.outcome` BEFORE acquiring `self.state`.
+                drop(outcome_guard);
+                let granted_prior = {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let slot_out = *slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let TableWaitOutcome::Granted { prior } = slot_out {
+                        Ok(prior)
+                    } else {
+                        let _ = slot.set_outcome(TableWaitOutcome::Aborted);
+                        let mut wake = Vec::new();
+                        if let Some(entry) = st.locks.get_mut(key) {
+                            entry.waiters.retain(|w| !Arc::ptr_eq(w, &slot));
+                        }
+                        wake.extend(grant_eligible_table_waiters_locked(&mut st, key));
+                        Err(wake)
+                    }
+                };
+                match granted_prior {
+                    Ok(prior) => return Ok(AcquireOneOutcome::Acquired { prior }),
+                    Err(wake_list) => {
+                        for w in wake_list {
+                            w.cvar.notify_one();
+                        }
+                        return Err(if cancelled {
+                            SqlError::query_interrupted()
+                        } else {
+                            SqlError::lock_wait_timeout()
+                        });
+                    }
+                }
+            }
+            let wait_slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25));
+            let (next_guard, _) = slot
+                .cvar
+                .wait_timeout(outcome_guard, wait_slice)
+                .unwrap_or_else(PoisonError::into_inner);
+            outcome_guard = next_guard;
+        }
+    }
+
+    fn rollback_acquired(&self, owner_id: u64, acquired: &[(TableLockKey, Option<TableLockMode>)]) {
+        if acquired.is_empty() {
+            return;
+        }
+        let to_notify = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut wake_list = Vec::new();
+            for (key, prior) in acquired {
+                let changed = if let Some(entry) = st.locks.get_mut(key) {
+                    match prior {
+                        Some(prev_mode) => {
+                            entry.holders.insert(owner_id, *prev_mode);
+                            true
+                        }
+                        None => entry.holders.remove(&owner_id).is_some(),
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    wake_list.extend(grant_eligible_table_waiters_locked(&mut st, key));
+                }
+            }
+            wake_list
+        };
+        for w in to_notify {
+            w.cvar.notify_one();
+        }
+    }
+
+    /// Releases `keys` held by `owner_id` and wakes newly eligible FIFO waiters outside the mutex.
+    pub fn release_keys(&self, owner_id: u64, keys: &[TableLockKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let to_notify = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut wake_list = Vec::new();
+            for key in keys {
+                let removed = st
+                    .locks
+                    .get_mut(key)
+                    .is_some_and(|e| e.holders.remove(&owner_id).is_some());
+                if removed {
+                    wake_list.extend(grant_eligible_table_waiters_locked(&mut st, key));
+                }
+            }
+            wake_list
+        };
+        for w in to_notify {
+            w.cvar.notify_one();
+        }
+    }
+
+    /// Returns the number of table keys currently tracked (active holders or waiters).
+    pub fn tracked_table_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .locks
+            .len()
+    }
+
+    /// Returns the total number of queued waiters across all tracked table locks.
+    pub fn active_waiters(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .locks
+            .values()
+            .map(|e| e.waiters.len())
+            .sum()
+    }
+}
+
+enum AcquireOneOutcome {
+    Unchanged,
+    Acquired { prior: Option<TableLockMode> },
+}
+
+fn grant_eligible_table_waiters_locked(
+    st: &mut TableLockManagerState,
+    key: &TableLockKey,
+) -> Vec<Arc<TableWaiterSlot>> {
+    let mut wake_list = Vec::new();
+    while let Some(entry) = st.locks.get_mut(key) {
+        let Some(front) = entry.waiters.front() else {
+            if entry.holders.is_empty() {
+                st.locks.remove(key);
+            }
+            break;
+        };
+        let can_grant = entry.holders.iter().all(|(&h_owner, &h_mode)| {
+            h_owner == front.owner_id || front.mode.is_compatible(h_mode)
+        });
+        if !can_grant {
+            break;
+        }
+        let slot = entry.waiters.pop_front().expect("checked front");
+        let prior = entry.holders.get(&slot.owner_id).copied();
+        if slot.set_outcome(TableWaitOutcome::Granted { prior }) {
+            entry.holders.insert(slot.owner_id, slot.mode);
+            wake_list.push(slot);
+        }
+    }
+    wake_list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2026,5 +2449,122 @@ mod tests {
         assert!(mgr.metrics().total_lock_wait_us >= waited_to);
 
         mgr.release_all(tx1);
+    }
+
+    #[test]
+    fn table_lock_manager_matrix_fifo_upgrade_rollback_and_active_waiters() {
+        let mgr = Arc::new(TableLockManager::new());
+        let o1 = mgr.alloc_owner_id();
+        let o2 = mgr.alloc_owner_id();
+        let o3 = mgr.alloc_owner_id();
+        let t1 = ("app".to_owned(), "t1".to_owned());
+        let t2 = ("app".to_owned(), "t2".to_owned());
+
+        // Unsorted duplicate request deduplicates to strongest mode (TableWrite).
+        let held1 = mgr
+            .acquire_sorted(
+                o1,
+                &[
+                    (t2.clone(), TableLockMode::StmtRead),
+                    (t1.clone(), TableLockMode::StmtRead),
+                    (t1.clone(), TableLockMode::TableWrite),
+                ],
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap();
+        assert_eq!(held1.len(), 2);
+        // o2 cannot read t1 while o1 holds TableWrite.
+        let err = mgr
+            .acquire_sorted(
+                o2,
+                &[(t1.clone(), TableLockMode::StmtRead)],
+                Duration::from_millis(25),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.errno, 1205);
+        mgr.release_keys(o1, &held1);
+        assert_eq!(mgr.tracked_table_count(), 0);
+        assert_eq!(mgr.active_waiters(), 0);
+
+        // Same-owner upgrade rollback restores prior StmtRead instead of clobbering it!
+        let h_r = mgr
+            .acquire_sorted(
+                o1,
+                &[(t1.clone(), TableLockMode::StmtRead)],
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap();
+        assert_eq!(h_r, vec![t1.clone()]);
+        let h_o2 = mgr
+            .acquire_sorted(
+                o2,
+                &[(t2.clone(), TableLockMode::TableWrite)],
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap();
+        // o1 upgrades t1 -> TableWrite, then fails on t2 (held by o2) -> t1 must revert to StmtRead!
+        let err = mgr
+            .acquire_sorted(
+                o1,
+                &[
+                    (t1.clone(), TableLockMode::TableWrite),
+                    (t2.clone(), TableLockMode::StmtRead),
+                ],
+                Duration::from_millis(30),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.errno, 1205);
+        // o3 MUST still be able to acquire StmtRead on t1 (not blocked by leaked TableWrite)
+        // AND o2 MUST NOT be able to acquire TableWrite on t1 (prior StmtRead was not clobbered!).
+        let h_o3 = mgr
+            .acquire_sorted(
+                o3,
+                &[(t1.clone(), TableLockMode::StmtRead)],
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.acquire_sorted(
+                o2,
+                &[(t1.clone(), TableLockMode::TableWrite)],
+                Duration::from_millis(25),
+                None,
+            )
+            .unwrap_err()
+            .errno,
+            1205
+        );
+        mgr.release_keys(o3, &h_o3);
+        mgr.release_keys(o1, &h_r);
+
+        // FIFO fairness & active_waiters() visibility with cancel abort.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mgr_w = Arc::clone(&mgr);
+        let cancel_w = Arc::clone(&cancel);
+        let t2_w = t2.clone();
+        let waiter = thread::spawn(move || {
+            mgr_w.acquire_sorted(
+                o1,
+                &[(t2_w, TableLockMode::StmtRead)],
+                Duration::from_secs(5),
+                Some(&cancel_w),
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.active_waiters() == 0 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(mgr.active_waiters(), 1);
+        cancel.store(true, Ordering::Release);
+        assert_eq!(waiter.join().unwrap().unwrap_err().errno, 1317);
+        assert_eq!(mgr.active_waiters(), 0);
+        mgr.release_keys(o2, &h_o2);
+        assert_eq!(mgr.tracked_table_count(), 0);
     }
 }

@@ -234,9 +234,12 @@ fn split_added_columns<'a>(
             let keyed = column.primary_key
                 || column.unique
                 || actions.iter().any(|a| match a {
-                    AlterTableAction::AddPrimaryKey { columns, .. }
-                    | AlterTableAction::AddIndex { columns, .. } => {
+                    AlterTableAction::AddPrimaryKey { columns, .. } => {
                         columns.first().is_some_and(|c| same(c, name))
+                    }
+                    AlterTableAction::AddIndex { key_parts, .. } => {
+                        matches!(key_parts.first(), Some(IndexKeyPartAst::Column { ident, .. })
+                            if same(ident, name))
                     }
                     _ => false,
                 });
@@ -253,8 +256,12 @@ fn split_added_columns<'a>(
             if column.unique {
                 split.push(AlterTableAction::AddIndex {
                     name: None,
-                    columns: vec![column.name.clone()],
+                    key_parts: vec![IndexKeyPartAst::Column {
+                        ident: column.name.clone(),
+                        prefix_len: None,
+                    }],
                     unique: true,
+                    kind: IndexKind::BTree,
                     span: column.name.span,
                     extra: crate::catalog::IndexExtra::default(),
                 });

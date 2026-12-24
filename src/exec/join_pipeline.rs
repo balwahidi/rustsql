@@ -195,7 +195,7 @@ struct HashOp<'p> {
 
 struct PkOp<'p> {
     table_name: &'p str,
-    columns: &'p [ColumnDef],
+    schema: &'p TableSchema,
     pk_type: ColumnType,
     pk_col: usize,
     roots: Option<ResolvedPkLookup>,
@@ -722,7 +722,7 @@ fn pk_lookup<'c>(
         let found = match pk.roots {
             Some(roots) => env
                 .store
-                .pk_get_by_roots_projected(roots, pk.columns, key, pk.needed)?,
+                .pk_get_by_roots_projected(roots, pk.schema, key, pk.needed)?,
             None => env.store.pk_get_projected(pk.table_name, key, pk.needed)?,
         };
         if caching && pk.cache_bytes < PK_CACHE_BYTES {
@@ -750,7 +750,7 @@ fn pk_lookup<'c>(
     let BoundConst::Exact(value) = bound else {
         return Ok(None);
     };
-    let Ok(raw) = encode_raw_pk_val(&pk.columns[pk.pk_col], &value) else {
+    let Ok(raw) = encode_raw_pk_val(&pk.schema.columns[pk.pk_col], &value) else {
         return Ok(None);
     };
     let found = if pk.covering {
@@ -760,7 +760,7 @@ fn pk_lookup<'c>(
             .next()
     } else if let Some(roots) = pk.roots {
         env.store
-            .pk_get_by_roots_projected(roots, pk.columns, &raw, pk.needed)?
+            .pk_get_by_roots_projected(roots, pk.schema, &raw, pk.needed)?
     } else {
         env.store.pk_get_projected(pk.table_name, &raw, pk.needed)?
     };
@@ -1760,13 +1760,14 @@ pub(super) fn run_join<'q>(
                     let exact = *exact_on && probe_terms.is_empty();
                     let anti_probe = kind == Kind::Anti && exact;
                     let needed = if exact && !reordered {
-                        let without_on = collect_inner_needed_without_this_on(
+                        let mut without_on = collect_inner_needed_without_this_on(
                             stmt,
                             q.expanded,
                             &plan.scope,
                             join_idx,
                             target,
                         );
+                        expand_virtual_needed_cols(&mut without_on, &bt.schema);
                         needed_cols_to_mask(&without_on, width)
                     } else {
                         needed_mask
@@ -1778,7 +1779,7 @@ pub(super) fn run_join<'q>(
                     };
                     Op::Pk(Box::new(PkOp {
                         table_name: &bt.table_name,
-                        columns: &bt.schema.columns,
+                        schema: &bt.schema,
                         pk_type: bt.schema.columns[pk_col].col_type,
                         pk_col,
                         roots,
