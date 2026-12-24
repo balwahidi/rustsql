@@ -101,6 +101,9 @@ const CATALOG_EXT_TRIGGERS: u16 = 0x0010;
 const CATALOG_EXT_TABLE_ATTRS: u16 = 0x0020;
 /// Only with indexes whose keys are computed: the `INDEX_KEY_REVISION` that they were built with.
 const CATALOG_EXT_INDEX_KEYS: u16 = 0x0040;
+/// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
+/// tables of the view for everybody.
+const VIEW_TAG_INVOKER: u8 = 8;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -8501,7 +8504,9 @@ fn encode_catalog_with_revision(
     // Catalog v10+: view check options and explicit TEMPTABLE algorithms.
     let check_views: Vec<(&String, &ViewDef)> = views
         .iter()
-        .filter(|(_, v)| v.temptable || v.check_option != crate::ast::ViewCheckOption::None)
+        .filter(|(_, v)| {
+            v.temptable || v.invoker || v.check_option != crate::ast::ViewCheckOption::None
+        })
         .collect();
     out.extend_from_slice(&(check_views.len() as u32).to_le_bytes());
     for (view_key, view) in check_views {
@@ -8519,9 +8524,13 @@ fn encode_catalog_with_revision(
             crate::ast::ViewCheckOption::Local => 1u8,
             crate::ast::ViewCheckOption::Cascaded => 2u8,
             crate::ast::ViewCheckOption::None if view.temptable => 4u8,
-            crate::ast::ViewCheckOption::None => unreachable!(),
+            crate::ast::ViewCheckOption::None => 0u8,
         };
-        out.push(tag);
+        out.push(if view.invoker {
+            tag | VIEW_TAG_INVOKER
+        } else {
+            tag
+        });
     }
 
     // Catalog v11/v12+: extensible TLV section directory (generated cols, non-plain index meta, comments, triggers).
@@ -9349,6 +9358,7 @@ fn decode_catalog(
                         columns: vcols,
                         check_option: crate::ast::ViewCheckOption::None,
                         temptable: false,
+                        invoker: false,
                     },
                 )
                 .is_some()
@@ -9449,13 +9459,14 @@ fn decode_catalog(
                 )));
             }
             let tag = read_exact_slice(&mut pos, 1)?[0];
-            let opt = match tag {
+            let opt = match tag & !VIEW_TAG_INVOKER {
+                0 if tag != 0 => crate::ast::ViewCheckOption::None,
                 1 => crate::ast::ViewCheckOption::Local,
                 2 => crate::ast::ViewCheckOption::Cascaded,
                 4 => crate::ast::ViewCheckOption::None,
-                other => {
+                _ => {
                     return Err(corrupt(format!(
-                        "unknown view check_option tag {other} for view '{view_key}'"
+                        "unknown view check_option tag {tag} for view '{view_key}'"
                     )));
                 }
             };
@@ -9465,7 +9476,8 @@ fn decode_catalog(
                 )));
             };
             v.check_option = opt;
-            v.temptable = tag == 4;
+            v.temptable = tag & 4 != 0;
+            v.invoker = tag & VIEW_TAG_INVOKER != 0;
         }
     }
 
@@ -10005,6 +10017,7 @@ mod tests {
                 columns: vec!["order_id".to_owned(), "total".to_owned()],
                 check_option: crate::ast::ViewCheckOption::None,
                 temptable: false,
+                invoker: false,
             },
         );
         v7_views.insert(
@@ -10015,6 +10028,7 @@ mod tests {
                 columns: Vec::new(),
                 check_option: crate::ast::ViewCheckOption::None,
                 temptable: false,
+                invoker: false,
             },
         );
         let mut default_dbs = BTreeSet::new();

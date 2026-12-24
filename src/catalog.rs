@@ -1031,29 +1031,42 @@ pub struct ViewDef {
     pub check_option: crate::ast::ViewCheckOption,
     /// An explicitly materialized view is read-only.
     pub temptable: bool,
+    /// `SQL SECURITY INVOKER`: it reads its tables with the rights of whoever uses it.
+    pub invoker: bool,
 }
 
 impl ViewDef {
     /// The statement for a dump. It names no definer, so any account can load it.
     pub fn render_create_view_ddl(&self) -> String {
-        self.create_view(if self.temptable {
+        let algorithm = if self.temptable {
             "ALGORITHM=TEMPTABLE "
         } else {
             ""
-        })
+        };
+        let security = if self.invoker {
+            "SQL SECURITY INVOKER "
+        } else {
+            ""
+        };
+        self.create_view(&format!("{algorithm}{security}"))
     }
 
-    /// The statement as `SHOW CREATE VIEW` prints it. A view reads its tables with the rights of
-    /// the server's administrator, whoever created it.
+    /// The statement as `SHOW CREATE VIEW` prints it. Unless it is an `INVOKER` view, it reads its
+    /// tables with the rights of the server's administrator, whoever created it.
     pub fn show_create_view_ddl(&self) -> String {
         self.create_view(&format!(
-            "ALGORITHM={} DEFINER=`root`@`localhost` SQL SECURITY DEFINER ",
+            "ALGORITHM={} DEFINER=`root`@`localhost` SQL SECURITY {} ",
             if self.temptable {
                 "TEMPTABLE"
             } else {
                 "UNDEFINED"
-            }
+            },
+            self.security_type()
         ))
+    }
+
+    pub fn security_type(&self) -> &'static str {
+        if self.invoker { "INVOKER" } else { "DEFINER" }
     }
 
     fn create_view(&self, options: &str) -> String {

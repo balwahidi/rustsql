@@ -697,6 +697,38 @@ fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
     }
 }
 
+/// A time as the number that a column of type `col` stores for it. A column for whole numbers takes
+/// the nearest second, so `23:59:59.6` on the last day of a year is the next year.
+pub(super) fn time_for_number_column<'a>(value: EvalValue<'a>, col: ColumnType) -> EvalValue<'a> {
+    const SECOND: i64 = 1_000_000;
+    let whole = match col {
+        ColumnType::Float | ColumnType::Double | ColumnType::Decimal { .. } => false,
+        ColumnType::TinyInt
+        | ColumnType::TinyIntUnsigned
+        | ColumnType::SmallInt
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumInt
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::Int
+        | ColumnType::IntUnsigned
+        | ColumnType::BigInt
+        | ColumnType::BigIntUnsigned => true,
+        _ => return value,
+    };
+    let rounded = |us: i64| {
+        let up = (us.abs() + SECOND / 2) / SECOND * SECOND;
+        if us < 0 { -up } else { up }
+    };
+    match value {
+        EvalValue::DateTime(us) if whole => temporal_number(&EvalValue::DateTime(
+            us.saturating_add(SECOND / 2).div_euclid(SECOND) * SECOND,
+        )),
+        EvalValue::Time(us) if whole => temporal_number(&EvalValue::Time(rounded(us))),
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => temporal_number(&value),
+        other => other,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Constants next to a column
 // ---------------------------------------------------------------------------

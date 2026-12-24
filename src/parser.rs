@@ -1229,9 +1229,11 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_user_spec()?;
             }
         }
+        let mut invoker = false;
         if self.consume_kw("SQL")? {
             self.expect_kw("SECURITY")?;
-            if !(self.consume_kw("DEFINER")? || self.consume_kw("INVOKER")?) {
+            invoker = self.consume_kw("INVOKER")?;
+            if !invoker && !self.consume_kw("DEFINER")? {
                 return Err(self.unexpected_token("DEFINER or INVOKER"));
             }
         }
@@ -1283,6 +1285,7 @@ impl<'a> Parser<'a> {
             definition_sql,
             check_option,
             temptable,
+            invoker,
             must_exist: false,
             span: start_span,
         })

@@ -2006,6 +2006,88 @@ fn as_string_operand<'a>(
     EvalValue::Text(Cow::Owned(temporal_text(&v, fsp)))
 }
 
+/// Whether a column of this type stores a time as text.
+pub fn stores_times_as_text(column: &ColumnDef) -> bool {
+    matches!(
+        column.col_type,
+        ColumnType::Char(_)
+            | ColumnType::Varchar(_)
+            | ColumnType::Text
+            | ColumnType::Enum
+            | ColumnType::Set
+            | ColumnType::Binary(_)
+            | ColumnType::VarBinary(_)
+            | ColumnType::Blob
+    )
+}
+
+/// `value`, the result of `expr`, as it is stored in `column`: a string column takes a time with
+/// all fraction digits of the type of `expr`.
+pub fn assigned_value<'a>(
+    expr: &Expr<'_>,
+    value: EvalValue<'a>,
+    column: &ColumnDef,
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> EvalValue<'a> {
+    if !stores_times_as_text(column) {
+        return value;
+    }
+    time_as_text(expr, value, scope, store, ctx, params)
+}
+
+/// The columns of a table as an expression over one of its rows sees them.
+pub fn table_scope(ctx: EvalCtx<'_>, schema: &TableSchema) -> std::rc::Rc<QueryScope> {
+    stored_exprs::row_scope(target_db(ctx), schema, None)
+}
+
+/// A time that `expr` gave as text with all fraction digits of its type; any other value as it is.
+pub fn time_as_text<'a>(
+    expr: &Expr<'_>,
+    value: EvalValue<'a>,
+    scope: Option<&QueryScope>,
+    store: Option<&QueryStore<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> EvalValue<'a> {
+    let store = store.map(|store| (store, None, 0));
+    as_string_operand(expr, value, scope, None, store, None, ctx, params)
+}
+
+/// [`assigned_value`] for the rows of a query with the result `columns`; `targets` are the columns
+/// they are stored in.
+pub fn assign_query_rows(
+    rows: &mut [Vec<Value>],
+    columns: &[ColumnMeta],
+    schema: &TableSchema,
+    targets: &[usize],
+) {
+    let texts: Vec<(usize, u8)> = columns
+        .iter()
+        .zip(targets)
+        .enumerate()
+        .filter(|(_, (from, to))| {
+            matches!(
+                from.col_type,
+                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+            ) && stores_times_as_text(&schema.columns[**to])
+        })
+        .map(|(index, (from, _))| (index, from.decimals))
+        .collect();
+    if texts.is_empty() {
+        return;
+    }
+    for row in rows {
+        for &(index, fsp) in &texts {
+            if matches!(row[index], Value::DateTime(_) | Value::Time(_)) {
+                row[index] = Value::Text(temporal_text(&value_to_eval(&row[index]), fsp));
+            }
+        }
+    }
+}
+
 /// [`as_string_operand`] with what evaluating the operand used.
 fn subq_string_operand<'a>(
     expr: &Expr<'_>,
@@ -2024,7 +2106,7 @@ fn subq_string_operand<'a>(
 
 /// A temporal value with the fraction digits of its type. A value with more digits than that comes
 /// from a place without a type, such as a variable, and keeps them.
-fn temporal_text(v: &EvalValue<'_>, fsp: u8) -> String {
+pub fn temporal_text(v: &EvalValue<'_>, fsp: u8) -> String {
     let text = eval_value_to_string(v);
     let (EvalValue::DateTime(us) | EvalValue::Time(us)) = v else {
         return text;
@@ -5061,6 +5143,7 @@ fn coerce_to_column_type(
         return coerce_to_column_type(text, col, row_num, strict_mode);
     }
 
+    let val = convert::time_for_number_column(val, col.col_type);
     match col.col_type {
         ColumnType::TinyInt => {
             let n = coerce_eval_to_i128_int(&val, col, row_num)?;
@@ -5767,6 +5850,7 @@ pub fn validate_upsert_expr(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn eval_upsert_expr<'a>(
     expr: &'a Expr<'a>,
     schema: &TableSchema,
@@ -5775,6 +5859,7 @@ pub fn eval_upsert_expr<'a>(
     row_alias: Option<&str>,
     ctx: EvalCtx<'_>,
     params: &'a [Value],
+    column: &ColumnDef,
 ) -> Result<EvalValue<'a>, SqlError> {
     let scope = stored_exprs::row_scope(target_db(ctx), schema, None);
     let upsert = UpsertEvalCtx {
@@ -5782,7 +5867,7 @@ pub fn eval_upsert_expr<'a>(
         inserted_row,
         row_alias,
     };
-    eval_expr_with_upsert(
+    let value = eval_expr_with_upsert(
         expr,
         Some(&scope),
         EvalSource::Row(existing_row),
@@ -5792,7 +5877,30 @@ pub fn eval_upsert_expr<'a>(
         "field list",
         Some(upsert),
         None,
-    )
+    )?;
+    if !matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_))
+        || !stores_times_as_text(column)
+    {
+        return Ok(value);
+    }
+    // The new row has the types of the table under its own name.
+    let new_row = row_alias.map(|name| stored_exprs::row_scope(None, schema, Some(name)));
+    let new_row = new_row.as_deref().map(|scope| OuterScope::Scope {
+        scope,
+        parent: None,
+    });
+    let fsp = infer_expr_temporal_fsp(
+        expr,
+        Some(&scope),
+        None,
+        None,
+        new_row.as_ref(),
+        None,
+        Some(ctx),
+        params,
+        0,
+    );
+    Ok(EvalValue::Text(Cow::Owned(temporal_text(&value, fsp))))
 }
 
 pub fn eval_single_table_where(
@@ -6170,6 +6278,7 @@ pub fn eval_dml_set_subquery(
     ctx: EvalCtx<'_>,
     params: &[Value],
     cache: &mut DmlSubqueryCache,
+    times_as_text: bool,
 ) -> Result<Value, SqlError> {
     ctx.check_cancelled()?;
     if !cache.initialized {
@@ -6223,6 +6332,11 @@ pub fn eval_dml_set_subquery(
         None,
         Some(&mut subq),
     )?;
+    let value = if times_as_text {
+        time_as_text(expr, value, Some(scope), Some(&*subq.store), ctx, params)
+    } else {
+        value
+    };
     value.to_sql_value(expr.span)
 }
 
@@ -6234,6 +6348,8 @@ pub fn eval_scalar_expr_with_store(
     ctx: EvalCtx<'_>,
     params: &[Value],
     context: &str,
+    // The value of a time with all fraction digits of its type, for a string.
+    times_as_text: bool,
 ) -> Result<Value, SqlError> {
     match store {
         Some(qs) => {
@@ -6276,11 +6392,30 @@ pub fn eval_scalar_expr_with_store(
                 None,
                 Some(&mut sq),
             )?;
+            let ev = if times_as_text {
+                as_string_operand(
+                    expr,
+                    ev,
+                    None,
+                    None,
+                    Some((&*sq.store, None, 0)),
+                    None,
+                    ctx,
+                    params,
+                )
+            } else {
+                ev
+            };
             ev.to_sql_value(expr.span)
         }
         None => {
             validate_expr(expr, None, None, ctx, params, context, false)?;
             let ev = eval_expr_inner(expr, None, EvalSource::None, None, ctx, params, context)?;
+            let ev = if times_as_text {
+                as_string_operand(expr, ev, None, None, None, None, ctx, params)
+            } else {
+                ev
+            };
             ev.to_sql_value(expr.span)
         }
     }
@@ -12261,7 +12396,7 @@ fn infer_expr_temporal_fsp(
         ExprKind::FuncCall { name, args } => {
             let upper = name.to_ascii_uppercase();
             match upper.as_str() {
-                "TIME LITERAL" | "TIMESTAMP LITERAL" => args.first().map_or(0, |a| {
+                "TIME LITERAL" | "TIMESTAMP LITERAL" | "VALUES" => args.first().map_or(0, |a| {
                     infer_expr_temporal_fsp(
                         a, scope, aliases, store, outer, ctes, ctx, params, depth,
                     )

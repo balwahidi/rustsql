@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ast::{AlterAlgorithm, AlterLock, AlterOption};
+use crate::stmt_env;
 
 pub(crate) struct AlterPlan<'a> {
     pub actions: Vec<AlterTableAction<'a>>,
@@ -407,4 +408,42 @@ pub(crate) fn number_rows(
     }
     let next = rows.len() as u64 + 1;
     Ok((changed, rows, next))
+}
+
+/// Runs `change` on a stored row as the session sees it, and gives the row back as it is stored.
+/// `ALTER TABLE` works on stored rows, with `TIMESTAMP` in UTC, but expressions and conversions to
+/// other types read it in the time zone of the session.
+pub(crate) fn in_session_zone(
+    ctx: EvalCtx<'_>,
+    before: &TableSchema,
+    after: &TableSchema,
+    row: Vec<Value>,
+    change: impl FnOnce(&mut Vec<Value>) -> Result<(), SqlError>,
+) -> Result<Vec<Value>, SqlError> {
+    let stored = stmt_env::get();
+    let session = stmt_env::StmtEnv {
+        tz_offset_us: ctx.config.tz_offset_us(),
+        ..stored
+    };
+    let zoned = |schema: &TableSchema| stmt_env::has_timestamp(&schema.columns);
+    if session.tz_offset_us == stored.tz_offset_us || !(zoned(before) || zoned(after)) {
+        let mut row = row;
+        change(&mut row)?;
+        return Ok(row);
+    }
+    let guard = stmt_env::enter(session);
+    let mut row = RowSettings::of(stored).convert(before, &row)?;
+    change(&mut row)?;
+    drop(guard);
+    Ok(RowSettings::of(session).convert(after, &row)?)
+}
+
+/// The value that the rows of a table get for an added column, as it is stored.
+pub(crate) fn stored_backfill(ctx: EvalCtx<'_>, column: &ColumnDef, value: Value) -> Value {
+    match value {
+        Value::DateTime(us) if column.col_type == ColumnType::Timestamp => {
+            Value::DateTime(us.saturating_sub(ctx.config.tz_offset_us()))
+        }
+        other => other,
+    }
 }

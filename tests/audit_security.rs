@@ -434,6 +434,135 @@ fn changes_that_read_a_column_need_select() {
 }
 
 /// A trigger may use `NEW` and `OLD`, which its definer's `TRIGGER` right covers.
+/// What MySQL 8.4.10 allows: such a view reads its tables with the rights of the caller, through
+/// further views of the kind up to one that has the rights of its definer.
+#[test]
+fn an_invoker_view_needs_the_rights_of_its_caller() {
+    let server = Server::new();
+    server.root(&[
+        "CREATE SQL SECURITY INVOKER VIEW pub.vi AS SELECT id, secret, n FROM sec.t",
+        "CREATE SQL SECURITY DEFINER VIEW pub.vd AS SELECT id, secret, n FROM sec.t",
+        "CREATE VIEW pub.vdi AS SELECT * FROM pub.vi",
+        "CREATE SQL SECURITY INVOKER VIEW pub.vid AS SELECT * FROM pub.vd",
+        "CREATE SQL SECURITY INVOKER VIEW pub.vii AS SELECT * FROM pub.vi",
+        "CREATE SQL SECURITY INVOKER VIEW pub.vsub AS
+         SELECT a FROM pub.x WHERE a IN (SELECT id FROM sec.t)",
+        "CREATE SQL SECURITY INVOKER VIEW pub.own AS SELECT a FROM pub.x",
+    ]);
+    let mut u = server.user("inv", &["ALL ON pub.*"]);
+    let lacks = |view: &str| {
+        format!(
+            "View '{view}' references invalid table(s) or column(s) or function(s) or \
+             definer/invoker of view lack rights to use them"
+        )
+    };
+    for view in ["vd", "vdi", "vid"] {
+        assert_eq!(
+            cell(&mut u, &format!("SELECT COUNT(*) FROM pub.{view}")),
+            "3"
+        );
+    }
+    assert_eq!(cell(&mut u, "SELECT COUNT(*) FROM pub.own"), "2");
+    for view in ["vi", "vii", "vsub"] {
+        let name = format!("pub.{view}");
+        for sql in [
+            format!("SELECT * FROM {name}"),
+            format!("SELECT 1 UNION SELECT COUNT(*) FROM {name}"),
+            format!("SELECT (SELECT COUNT(*) FROM {name})"),
+            format!("WITH c AS (SELECT * FROM {name}) SELECT * FROM c"),
+            format!("SELECT * FROM pub.x WHERE EXISTS (SELECT 1 FROM {name})"),
+            format!("EXPLAIN SELECT * FROM {name}"),
+            format!("DO (SELECT COUNT(*) FROM {name})"),
+            format!("SET @a = (SELECT COUNT(*) FROM {name})"),
+            format!("INSERT INTO pub.x SELECT 9, COUNT(*) FROM {name}"),
+            format!("CREATE TABLE pub.copy AS SELECT * FROM {name}"),
+            format!("UPDATE pub.x SET b = (SELECT COUNT(*) FROM {name})"),
+            format!("UPDATE pub.x JOIN {name} v SET x.b = 1"),
+            format!("DELETE FROM pub.x WHERE a = (SELECT COUNT(*) FROM {name})"),
+            // The view that the user makes would read with the rights of the administrator.
+            format!("CREATE VIEW pub.mine AS SELECT * FROM {name}"),
+            format!("PREPARE p FROM 'SELECT * FROM {name}'"),
+        ] {
+            denied(&mut u, &sql, 1356, &lacks(&name));
+        }
+    }
+    for sql in [
+        "UPDATE pub.vi SET n = 1",
+        "UPDATE pub.vi SET n = 1 WHERE id = 1",
+        "DELETE FROM pub.vi WHERE secret LIKE 'a%'",
+    ] {
+        denied(&mut u, sql, 1356, &lacks("pub.vi"));
+    }
+    // A statement prepared before the rights were taken away is checked when it runs.
+    server.root(&["GRANT SELECT ON sec.t TO 'inv'@'127.0.0.1'"]);
+    for view in ["vi", "vii"] {
+        assert_eq!(
+            cell(&mut u, &format!("SELECT COUNT(*) FROM pub.{view}")),
+            "3"
+        );
+    }
+    assert_eq!(cell(&mut u, "SELECT COUNT(*) FROM pub.vsub"), "2");
+    ok(&mut u, "PREPARE p FROM 'SELECT COUNT(*) FROM pub.vi'");
+    assert_eq!(cell(&mut u, "EXECUTE p"), "3");
+    server.root(&["REVOKE SELECT ON sec.t FROM 'inv'@'127.0.0.1'"]);
+    denied(&mut u, "EXECUTE p", 1356, &lacks("pub.vi"));
+    // Replacing the view changes whose rights count, at once and for open sessions.
+    server.root(&["CREATE OR REPLACE VIEW pub.vi AS SELECT id FROM sec.t"]);
+    assert_eq!(cell(&mut u, "SELECT COUNT(*) FROM pub.vi"), "3");
+    server.root(&["CREATE OR REPLACE SQL SECURITY INVOKER VIEW pub.vi AS SELECT id FROM sec.t"]);
+    denied(
+        &mut u,
+        "SELECT COUNT(*) FROM pub.vi",
+        1356,
+        &lacks("pub.vi"),
+    );
+}
+
+#[test]
+fn an_invoker_view_stays_one() {
+    let dir = TempDir::new();
+    let copy = TempDir::new();
+    let check = |s: &mut Session| {
+        let shown = |view: &str| {
+            format!(
+                "SELECT security_type FROM information_schema.views WHERE table_name = '{view}'"
+            )
+        };
+        for (view, kind) in [
+            ("i", "INVOKER"),
+            ("c", "INVOKER"),
+            ("t", "INVOKER"),
+            ("d", "DEFINER"),
+        ] {
+            assert_eq!(cell(s, &shown(view)), kind, "{view}");
+        }
+        let Ok(QueryOutput::Rows { rows, .. }) = s.execute_one("SHOW CREATE VIEW i") else {
+            panic!("SHOW CREATE VIEW");
+        };
+        assert!(format!("{:?}", rows[0][1]).contains("SQL SECURITY INVOKER VIEW"));
+        let checked = s.execute_one("INSERT INTO c VALUES (-1)").unwrap_err();
+        assert_eq!(checked.errno, 1369);
+        assert!(s.execute_one("UPDATE t SET a = 1").is_err());
+    };
+    let mut s = Session::open(&dir.0).unwrap();
+    for sql in [
+        "CREATE TABLE x (a INT PRIMARY KEY)",
+        "CREATE SQL SECURITY INVOKER VIEW i AS SELECT a FROM x",
+        "CREATE SQL SECURITY INVOKER VIEW c AS SELECT a FROM x WHERE a > 0 WITH CHECK OPTION",
+        "CREATE ALGORITHM=TEMPTABLE SQL SECURITY INVOKER VIEW t AS SELECT a FROM x",
+        "CREATE VIEW d AS SELECT a FROM x",
+    ] {
+        ok(&mut s, sql);
+    }
+    check(&mut s);
+    drop(s);
+    check(&mut Session::open(&dir.0).unwrap());
+    let dump = rustsql::export_logical_sql_from_dir(&dir.0).unwrap();
+    let mut s = Session::open(&copy.0).unwrap();
+    rustsql::import_logical_sql(&mut s, &dump).unwrap();
+    check(&mut s);
+}
+
 #[test]
 fn a_trigger_statement_may_use_new_without_select_on_its_target() {
     let server = Server::new();

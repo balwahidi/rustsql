@@ -860,6 +860,8 @@ pub struct CreateViewStmt<'a> {
     pub definition_sql: Cow<'a, str>,
     pub check_option: ViewCheckOption,
     pub temptable: bool,
+    /// `SQL SECURITY INVOKER`.
+    pub invoker: bool,
     pub span: Span,
     /// `ALTER VIEW`: the view has to be there.
     pub must_exist: bool,
@@ -2178,6 +2180,7 @@ impl CreateViewStmt<'_> {
             definition_sql: cow_into_owned(self.definition_sql),
             check_option: self.check_option,
             temptable: self.temptable,
+            invoker: self.invoker,
             must_exist: self.must_exist,
             span: self.span,
         }
