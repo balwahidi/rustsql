@@ -1011,3 +1011,83 @@ fn a_volatile_subquery_condition_is_not_answered_from_one_run() {
         }
     }
 }
+
+/// Every case is `(SQL, expected, the different codes of its warnings)`; the warnings of a
+/// statement that fails are not compared.
+fn check_with_warnings(session: &mut Session, cases: &[(&str, &str, &[u16])]) {
+    let mut failures = Vec::new();
+    for (sql, expected, codes) in cases {
+        let got = run(session, sql);
+        let mut warned = warning_codes(session);
+        warned.dedup();
+        if got != *expected || (!got.starts_with('E') && warned != *codes) {
+            failures.push(format!(
+                "{sql}\n    expected {expected} {codes:?}\n    got      {got} {warned:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_time_with_a_fraction_is_no_date() {
+    // A `Value` prints a fraction with six digits.
+    check_with_warnings(
+        &mut Session::new(),
+        &[
+            ("SELECT TIME('10:11:12.123456')", "10:11:12.123456", &[]),
+            ("SELECT HOUR('10:11:12.12')", "10", &[]),
+            ("SELECT MINUTE('10:11:12.123')", "11", &[]),
+            ("SELECT TIME_TO_SEC('123:11:12.1234')", "443472", &[]),
+            (
+                "SELECT CAST('10:11:12.5000' AS TIME(1))",
+                "10:11:12.500000",
+                &[],
+            ),
+            (
+                "SELECT TIMEDIFF('10:11:12.5000', '10:11:11.0000')",
+                "00:00:01.500000",
+                &[],
+            ),
+            (
+                "SELECT ADDTIME('10:11:12.5000', '0:0:1.123456')",
+                "10:11:13.623456",
+                &[],
+            ),
+            (
+                "SELECT SUBTIME('2024-01-01 10:00:00', '00:00:00.500000')",
+                "2024-01-01 09:59:59.500000",
+                &[],
+            ),
+            (
+                "SELECT TIMESTAMP('2024-01-01', '10:11:12.123456')",
+                "2024-01-01 10:11:12.123456",
+                &[],
+            ),
+            (
+                "SELECT TIME_FORMAT('10:11:12.123456', '%H:%i:%s.%f')",
+                "10:11:12.123456",
+                &[],
+            ),
+            (
+                "SELECT TIME('2024-02-28 10:11:12.5')",
+                "10:11:12.500000",
+                &[],
+            ),
+            ("SELECT TIME('0000-00-00 10:11:12')", "10:11:12", &[]),
+            ("SELECT TIME('2024-02-00 10:11:12')", "10:11:12", &[]),
+            (
+                "SELECT TIMEDIFF('20240228101112', '20240228101100')",
+                "00:00:12",
+                &[],
+            ),
+            ("SELECT TIME('2024-02-30 10:00:00')", "NULL", &[1292]),
+            ("SELECT HOUR('2024-02-28 25:00:00')", "NULL", &[1292]),
+            (
+                "SELECT TIMEDIFF('2024-02-30 10:00:00', '10:00:00')",
+                "NULL",
+                &[1292],
+            ),
+        ],
+    );
+}

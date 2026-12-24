@@ -1397,9 +1397,7 @@ fn clamped_time<'a>(call: &Call<'_, '_, '_, '_, '_>, micros: i64) -> EvalValue<'
 fn reads_as_datetime(v: &EvalValue<'_>) -> Option<Parsed> {
     match v {
         EvalValue::Date(_) | EvalValue::DateTime(_) => None,
-        EvalValue::Text(s) => {
-            temporal::parse_datetime(s).filter(|p| p.has_time && p.micros().is_some())
-        }
+        EvalValue::Text(s) => temporal::parse_date_with_time(s).filter(|p| p.micros().is_some()),
         _ => None,
     }
 }
