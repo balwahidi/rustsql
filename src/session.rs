@@ -695,6 +695,9 @@ pub struct SessionConfig {
     /// generates the next sequence value. When `true` (`NO_AUTO_VALUE_ON_ZERO`), literal `0` is
     /// stored as `0` verbatim (used by logical SQL dump/restore).
     pub no_auto_value_on_zero: bool,
+    /// Set only while `import_logical_sql` runs: accept a `sql_mode` without `STRICT_ALL_TABLES`,
+    /// as every `mysqldump` file sets, instead of failing. Strict checking still stays on.
+    pub accept_non_strict_sql_mode: bool,
     /// Maximum allowed SQL statement length in bytes (default: `4096`).
     pub max_sql_bytes: usize,
     /// Maximum allowed expression nesting depth (default: `24`).
@@ -788,6 +791,7 @@ impl Default for SessionConfig {
             found_rows: false,
             no_backslash_escapes: false,
             no_auto_value_on_zero: false,
+            accept_non_strict_sql_mode: false,
             max_sql_bytes: 4096,
             max_nesting: 24,
             database: Some(DEFAULT_DATABASE.to_owned()),
@@ -13423,6 +13427,18 @@ fn apply_sysvar_assignment(
                         no_backslash_escapes = true;
                     } else if token.eq_ignore_ascii_case("NO_AUTO_VALUE_ON_ZERO") {
                         no_auto_value_on_zero = true;
+                    } else if cfg.accept_non_strict_sql_mode
+                        && [
+                            "STRICT_TRANS_TABLES",
+                            "ONLY_FULL_GROUP_BY",
+                            "NO_ZERO_IN_DATE",
+                            "NO_ZERO_DATE",
+                            "ERROR_FOR_DIVISION_BY_ZERO",
+                        ]
+                        .iter()
+                        .any(|m| token.eq_ignore_ascii_case(m))
+                    {
+                        // Does not change how dumped literals are read.
                     } else {
                         return Err(SqlError::invalid_setting(
                             "sql_mode",
@@ -13432,7 +13448,7 @@ fn apply_sysvar_assignment(
                         ));
                     }
                 }
-                if !has_strict_all {
+                if !has_strict_all && !cfg.accept_non_strict_sql_mode {
                     return Err(SqlError::invalid_setting(
                         "sql_mode",
                         mode,

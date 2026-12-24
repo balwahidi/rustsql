@@ -846,8 +846,11 @@ CREATE TABLE geo (id INT PRIMARY KEY, g VARCHAR(16), SPATIAL INDEX sp_g (g)) PAR
         .iter()
         .map(|c| (c.clause.as_str(), c.line))
         .collect();
-    assert!(clauses.contains(&("/*!...*/", 2)), "clauses={clauses:?}");
-    assert!(clauses.contains(&("LOCK TABLES", 3)), "clauses={clauses:?}");
+    // Lines 2 and 3 (executable comment, LOCK TABLES) are supported and must not be reported.
+    assert!(
+        clauses.iter().all(|&(_, line)| line != 2 && line != 3),
+        "clauses={clauses:?}"
+    );
     assert!(clauses.contains(&("FULLTEXT", 4)), "clauses={clauses:?}");
     assert!(
         clauses.contains(&("ENGINE=MyISAM", 4)),
@@ -1180,4 +1183,146 @@ fn shared_in_memory_failed_alter_add_unique_column_stays_atomic_and_cache_consis
             .errno,
         1054
     );
+}
+
+/// Layout of an unmodified `mysqldump` 8.4 file: child before parent, `LOCK TABLES`, executable
+/// comments, `ENGINE=InnoDB`, and a `sql_mode` without `STRICT_ALL_TABLES`.
+const STOCK_MYSQLDUMP: &str = r"-- MySQL dump 10.13  Distrib 8.4.9, for Linux (x86_64)
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!50503 SET NAMES utf8mb4 */;
+/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;
+/*!40103 SET TIME_ZONE='+00:00' */;
+/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
+/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
+
+DROP TABLE IF EXISTS `child`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `child` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `parent_id` int DEFAULT NULL,
+  `note` varchar(100) DEFAULT 'ENGINE=MyISAM',
+  PRIMARY KEY (`id`),
+  KEY `parent_id` (`parent_id`),
+  CONSTRAINT `child_ibfk_1` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+LOCK TABLES `child` WRITE;
+/*!40000 ALTER TABLE `child` DISABLE KEYS */;
+INSERT INTO `child` VALUES (0,2,'it\'s; */ fine'),(7,1,NULL);
+/*!40000 ALTER TABLE `child` ENABLE KEYS */;
+UNLOCK TABLES;
+
+DROP TABLE IF EXISTS `parent`;
+CREATE TABLE `parent` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `name` varchar(3) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+LOCK TABLES `parent` WRITE;
+INSERT INTO `parent` VALUES (1,'a'),(2,'b');
+UNLOCK TABLES;
+/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
+/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
+/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
+";
+
+#[test]
+fn import_accepts_stock_mysqldump_file_and_keeps_strict_checks() {
+    let dir = TempDir::new("mysqldump_imp");
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        let rep = import_logical_sql(&mut s, STOCK_MYSQLDUMP).expect("stock mysqldump imports");
+        assert_eq!((rep.tables_created, rep.rows_inserted), (2, 4));
+        let out = s
+            .execute_one("SELECT id, note FROM child ORDER BY id")
+            .unwrap();
+        let QueryOutput::Rows { rows, .. } = out else {
+            panic!("expected rows");
+        };
+        // NO_AUTO_VALUE_ON_ZERO was honored, and `*/` inside a string did not end a comment.
+        assert!(matches!(&rows[0][0], Value::Int(0)), "{rows:?}");
+        assert!(matches!(&rows[0][1], Value::Text(t) if t == "it's; */ fine"));
+
+        // The relaxed `sql_mode` ends with the import.
+        assert!(s.config().foreign_key_checks && !s.config().no_auto_value_on_zero);
+        let err = s
+            .execute_one("SET sql_mode='NO_AUTO_VALUE_ON_ZERO'")
+            .unwrap_err();
+        assert_eq!(err.errno, 1231);
+    }
+    integrity_check(dir.path()).expect("imported database is consistent");
+
+    // The header `mysqldump --databases` adds.
+    let mut s = Session::new();
+    let header = "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */;\nUSE `shop`;\n";
+    import_logical_sql(&mut s, &format!("{header}{STOCK_MYSQLDUMP}")).expect("--databases dump");
+    s.execute_one("SELECT id FROM shop.parent").unwrap();
+    let err = s
+        .execute_one("CREATE DATABASE e DEFAULT ENCRYPTION='Y'")
+        .unwrap_err();
+    assert_eq!(err.errno, 1235);
+
+    // An over-long value still fails instead of being truncated, and session state is restored.
+    let mut s = Session::new();
+    let too_long = STOCK_MYSQLDUMP.replace("(2,'b')", "(2,'toolong')");
+    assert_eq!(
+        import_logical_sql(&mut s, &too_long).unwrap_err().errno,
+        1406
+    );
+    assert!(s.config().foreign_key_checks && !s.config().accept_non_strict_sql_mode);
+}
+
+#[test]
+fn import_precheck_scans_inside_executable_comments() {
+    let sql = "/*!50003 CREATE*/ /*!50017 DEFINER=`r`@`h`*/ /*!50003 TRIGGER t BEFORE INSERT ON x\n\
+               FOR EACH ROW SET NEW.a = 1 */;\n\
+               /*!99999 CREATE EVENT skipped ON SCHEDULE EVERY 1 DAY DO SELECT 1 */;\n\
+               /*M!100100 SET @a = 1 */;\n";
+    let clauses: Vec<(String, usize)> = check_import_sql(sql)
+        .unsupported_clauses
+        .into_iter()
+        .map(|c| (c.clause, c.line))
+        .collect();
+    assert_eq!(
+        clauses,
+        [("TRIGGER".to_owned(), 1), ("/*M!...*/".to_owned(), 4)]
+    );
+}
+
+#[test]
+fn dump_of_self_referencing_rows_imports_in_any_order_and_with_cycles() {
+    let src = TempDir::new("selfref_src");
+    let dst = TempDir::new("selfref_dst");
+    let (digests, dump) = {
+        let mut s = Session::open(src.path()).unwrap();
+        for sql in [
+            "CREATE TABLE emp (id INT PRIMARY KEY, boss INT, FOREIGN KEY (boss) REFERENCES emp (id));",
+            "INSERT INTO emp VALUES (1, NULL), (2, NULL), (3, NULL), (4, 4);",
+            "UPDATE emp SET boss = 3 WHERE id = 2;",
+            "UPDATE emp SET boss = 2 WHERE id = 1;",
+            "UPDATE emp SET boss = 1 WHERE id = 3;",
+        ] {
+            s.execute_one(sql).unwrap();
+        }
+        s.flush().unwrap();
+        drop(s);
+        let mut cat = Catalog::open(src.path()).unwrap();
+        (
+            compute_table_digests(&mut cat).unwrap(),
+            export_logical_sql(&mut cat).unwrap(),
+        )
+    };
+    {
+        let mut s = Session::open(dst.path()).unwrap();
+        import_logical_sql(&mut s, &dump).expect("self-referencing dump imports");
+        assert!(s.config().foreign_key_checks);
+    }
+    integrity_check(dst.path()).expect("no FK violations");
+    let mut cat = Catalog::open(dst.path()).unwrap();
+    assert_eq!(digests, compute_table_digests(&mut cat).unwrap());
 }

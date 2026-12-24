@@ -528,6 +528,18 @@ impl<'a> Parser<'a> {
                         return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
                     };
                     db_collation = Some((coll, coll_name.into_owned(), coll_span));
+                } else if self.consume_kw("ENCRYPTION")? {
+                    // `mysqldump --databases` always writes `DEFAULT ENCRYPTION='N'`.
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (value, value_span) = self.parse_word_or_str("'Y' or 'N'")?;
+                    if !value.eq_ignore_ascii_case("N") {
+                        return Err(SqlError::unsupported(
+                            "Database encryption is not supported; only ENCRYPTION='N' is accepted",
+                            Some(value_span),
+                        ));
+                    }
                 } else if had_default {
                     return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
                 } else {

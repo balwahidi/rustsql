@@ -6975,18 +6975,22 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
         let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();
-        // If table has a self-referencing FK, place NULL-FK rows before non-NULL-FK rows.
-        if let Some(self_fk) = schema.foreign_keys.iter().find(|fk| {
-            fk.ref_db
-                .as_deref()
-                .is_none_or(|d| d.eq_ignore_ascii_case(table_db))
-                && fk.ref_table == schema.name
-        }) {
-            let cols = self_fk.columns.clone();
-            rows.sort_by_key(|r| u8::from(!cols.iter().any(|&c| matches!(r[c], Value::Null))));
-        }
+        // Rows of a self-referencing table can point at later rows, or at each other in a cycle, so
+        // no row order is always loadable. Suspend FK checks for them, as `mysqldump` does.
+        let suspend_fk_checks = !rows.is_empty()
+            && schema.foreign_keys.iter().any(|fk| {
+                fk.ref_db
+                    .as_deref()
+                    .is_none_or(|d| d.eq_ignore_ascii_case(table_db))
+                    && fk.ref_table.eq_ignore_ascii_case(&schema.name)
+            });
 
         if !rows.is_empty() {
+            if suspend_fk_checks {
+                out.push_str(
+                    "SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0;\n",
+                );
+            }
             let col_list = schema
                 .columns
                 .iter()
@@ -7008,6 +7012,9 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                     "INSERT INTO {} ({col_list}) VALUES ({vals});",
                     quote_ident(&schema.name)
                 );
+            }
+            if suspend_fk_checks {
+                out.push_str("SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;\n");
             }
         }
     }
@@ -7155,6 +7162,7 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
+    let mut in_exec_comment = false;
     let mut unsupported = Vec::new();
     let mut stmt_tokens: Vec<ScanTok> = Vec::new();
 
@@ -7234,21 +7242,31 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
                     i += 1;
                 }
             }
+            b'*' if in_exec_comment && bytes.get(i + 1) == Some(&b'/') => {
+                in_exec_comment = false;
+                i += 2;
+            }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
                 let start_line = line;
-                let is_mysql_exec = bytes.get(i + 2) == Some(&b'!');
+                // The engine runs the body of `/*!NNNNN ... */` up to its own MySQL version, so
+                // scan that body like ordinary SQL. Later versions are plain comments.
+                if bytes.get(i + 2) == Some(&b'!') && !in_exec_comment {
+                    match crate::lexer::parse_exec_comment_version(bytes, i + 3) {
+                        Some((ver, _)) if ver > crate::lexer::MYSQL_EXEC_COMMENT_VERSION => {}
+                        version => {
+                            in_exec_comment = true;
+                            i += 3 + version.map_or(0, |(_, digits)| digits);
+                            continue;
+                        }
+                    }
+                }
                 let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
                     && bytes.get(i + 3) == Some(&b'!');
-                if is_mysql_exec || is_maria_exec {
-                    let clause = if is_mysql_exec {
-                        "/*!...*/"
-                    } else {
-                        "/*M!...*/"
-                    };
+                if is_maria_exec {
                     unsupported.push(UnsupportedClause {
                         line: start_line,
-                        clause: clause.to_owned(),
-                        detail: "MySQL/MariaDB version-gated executable comments are not supported"
+                        clause: "/*M!...*/".to_owned(),
+                        detail: "MariaDB version-gated executable comments are not supported"
                             .to_owned(),
                     });
                 }
@@ -7317,19 +7335,6 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
             clause: "DELIMITER".to_owned(),
             detail: "Client DELIMITER directives (stored programs/triggers) are not supported"
                 .to_owned(),
-        });
-        return;
-    }
-
-    if (first == "LOCK" || first == "UNLOCK") && tokens.get(1).is_some_and(|t| t.word == "TABLES") {
-        out.push(UnsupportedClause {
-            line: tokens[0].line,
-            clause: if first == "LOCK" {
-                "LOCK TABLES".to_owned()
-            } else {
-                "UNLOCK TABLES".to_owned()
-            },
-            detail: "Explicit table locking clauses from mysqldump are not supported".to_owned(),
         });
         return;
     }
@@ -7413,6 +7418,9 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                     .get(idx + 2)
                     .map(|n| n.word.as_str())
                     .unwrap_or("UNKNOWN");
+                if matches!(engine_name, "INNODB" | "RUSTSQL") {
+                    continue;
+                }
                 let clause = if engine_name.eq_ignore_ascii_case("MYISAM") {
                     "ENGINE=MyISAM".to_owned()
                 } else {
@@ -7491,6 +7499,9 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     let prev_max_bytes = session.config().max_sql_bytes;
     let prev_no_backslash_escapes = session.config().no_backslash_escapes;
     let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
+    let prev_foreign_key_checks = session.config().foreign_key_checks;
+    let prev_accept_non_strict = session.config().accept_non_strict_sql_mode;
+    session.config_mut().accept_non_strict_sql_mode = true;
     let prev_database = session.config().database.clone();
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
@@ -7526,6 +7537,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     session.config_mut().max_sql_bytes = prev_max_bytes;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
     session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
+    session.config_mut().foreign_key_checks = prev_foreign_key_checks;
+    session.config_mut().accept_non_strict_sql_mode = prev_accept_non_strict;
     if let Some(ref prev_db) = prev_database
         && session.with_catalog(|c| c.has_database(prev_db))
     {
