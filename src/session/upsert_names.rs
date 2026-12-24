@@ -289,8 +289,9 @@ impl Session {
                 raw_text: Cow::Borrowed("source"),
             }));
         let extra = wider.projection.len() - select.projection.len();
+        let wider = QueryBody::Select(Box::new(wider));
         let QueryOutput::Rows { columns, mut rows } =
-            self.exec_query_stmt(QueryRef::Select(&wider), params)?
+            self.read_and_lock(|sess| sess.exec_latest_query_body(&wider, params))?
         else {
             unreachable!("a SELECT returns rows");
         };

@@ -274,11 +274,11 @@ fn the_reads_of_a_write_see_the_latest_rows_and_not_the_snapshot() {
         run(&mut a, "COMMIT");
         assert_eq!(rows(&mut a, "SELECT * FROM t"), Vec::<Vec<i64>>::new());
 
-        // Such a read does not fix the snapshot either.
+        // Such a read does not fix the snapshot either. It locks `t`, as in MySQL.
         run(&mut a, "BEGIN");
         run(&mut a, "INSERT INTO copy SELECT 50, COUNT(*) FROM t");
-        run(&mut b, "INSERT INTO t VALUES (4, 40)");
-        assert_eq!(number(&mut a, "SELECT COUNT(*) FROM t"), 1);
+        run(&mut b, "INSERT INTO one VALUES (4)");
+        assert_eq!(number(&mut a, "SELECT COUNT(*) FROM one"), 2);
         run(&mut a, "COMMIT");
     }
 }

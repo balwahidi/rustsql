@@ -41,6 +41,14 @@ pub(super) fn with_set_subqueries<R>(
     })
 }
 
+/// Whether an insert reads tables before the statement that adds the rows starts.
+pub(super) fn reads_before_insert(stmt: &InsertStmt<'_>) -> bool {
+    match &stmt.source {
+        InsertSource::Values(rows) => rows.iter().flatten().any(expr_has_subquery),
+        InsertSource::Query(_) => !stmt.on_duplicate.is_empty(),
+    }
+}
+
 /// The literal that stores the same as `value`.
 fn literal(value: Value, span: Span) -> Expr<'static> {
     let kind = match value {
@@ -79,10 +87,10 @@ impl Session {
             let mut values = Vec::with_capacity(row.len());
             for expr in row {
                 values.push(if expr_has_subquery(expr) {
-                    literal(
-                        self.eval_tableless_expr(expr, params, "field list", true)?,
-                        expr.span,
-                    )
+                    let value = self.read_and_lock(|sess| {
+                        sess.eval_tableless_expr(expr, params, "field list", true)
+                    })?;
+                    literal(value, expr.span)
                 } else {
                     expr.clone().into_owned()
                 });

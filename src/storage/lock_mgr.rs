@@ -507,6 +507,9 @@ pub enum LockKey {
         index_id: u32,
         key: Vec<u8>,
     },
+    /// A whole table: `Shared` for a statement that writes what it read in all of its rows,
+    /// `IntentExclusive` for everyone who locks a row of it exclusively or adds one.
+    Table { table_id: u32 },
 }
 
 /// Row lock compatibility mode (`FOR SHARE` / `LOCK IN SHARE MODE` vs `FOR UPDATE` / DML).
@@ -514,6 +517,33 @@ pub enum LockKey {
 pub enum LockMode {
     Shared,
     Exclusive,
+    /// Only for [`LockKey::Table`]. Whoever has this and `Shared` has `Exclusive`.
+    IntentExclusive,
+}
+
+impl LockKey {
+    /// The table of which this is a row, or an entry of a unique index.
+    pub fn table_of_row(&self) -> Option<u32> {
+        match *self {
+            Self::PrimaryRow { table_id, .. } | Self::UniqueKey { table_id, .. } => Some(table_id),
+            Self::Table { .. } => None,
+        }
+    }
+}
+
+impl LockMode {
+    fn conflicts_with(self, other: Self) -> bool {
+        self != other || self == Self::Exclusive
+    }
+
+    /// The mode that has the rights of both.
+    fn with(self, other: Self) -> Self {
+        if self == other { self } else { Self::Exclusive }
+    }
+
+    pub(crate) fn covers(self, other: Self) -> bool {
+        self.with(other) == self
+    }
 }
 
 /// Outcome of a blocking lock acquisition (`acquire_mode`).
@@ -543,6 +573,7 @@ pub enum TryLockResult {
 /// Live lock manager diagnostics counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LockManagerMetrics {
+    /// Keys that are locked. A table that is only announced to be written is not one.
     pub active_locks: usize,
     pub active_waiters: usize,
     pub deadlocks_detected: u64,
@@ -615,8 +646,14 @@ impl RowLockEntry {
         }
     }
 
-    fn all_shared(&self) -> bool {
-        self.holders.values().all(|&m| m == LockMode::Shared)
+    /// Whether nobody holds this in a mode that conflicts with `mode`.
+    fn admits(&self, mode: LockMode) -> bool {
+        self.holders.values().all(|m| !m.conflicts_with(mode))
+    }
+
+    /// Whether this only says that rows of the table are being written.
+    fn is_announcement(&self) -> bool {
+        (self.holders.values()).all(|m| *m == LockMode::IntentExclusive)
     }
 }
 
@@ -647,7 +684,7 @@ impl LockManagerState {
         self.locks
             .get(key)
             .and_then(|entry| entry.holders.get(&tx_id))
-            .is_some_and(|&held| held == LockMode::Exclusive || mode == LockMode::Shared)
+            .is_some_and(|held| held.covers(mode))
     }
 
     fn forget_reference(&mut self, tx_id: u64, key: &LockKey) {
@@ -667,6 +704,8 @@ pub struct ActiveLockSnapshot {
     pub table_id: u32,
     /// Hex-encoded canonical key bytes (prefixed with `idx=<id>:` for unique keys), truncated to <= 128 chars.
     pub pk_display: String,
+    /// The lock is on the table, not on one of its rows.
+    pub of_table: bool,
     pub mode: LockMode,
     pub status: &'static str, // "GRANTED" or "WAITING"
 }
@@ -703,6 +742,7 @@ fn lock_key_display(key: &LockKey) -> (u32, String) {
             let _ = write!(s, "idx={index_id}:");
             (*table_id, key.as_slice(), s)
         }
+        LockKey::Table { table_id } => (*table_id, &[][..], String::new()),
     };
 
     let rem = MAX_DISPLAY_LEN.saturating_sub(out.len());
@@ -785,7 +825,7 @@ impl RowLockManager {
     pub fn metrics(&self) -> LockManagerMetrics {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         LockManagerMetrics {
-            active_locks: st.locks.len(),
+            active_locks: st.locks.values().filter(|l| !l.is_announcement()).count(),
             active_waiters: st.waiting_for.len(),
             deadlocks_detected: st.deadlocks_detected,
             lock_wait_timeouts: st.lock_wait_timeouts,
@@ -823,6 +863,7 @@ impl RowLockManager {
                     tx_id,
                     table_id,
                     pk_display: pk_display.clone(),
+                    of_table: matches!(key, LockKey::Table { .. }),
                     mode,
                     status: "GRANTED",
                 });
@@ -835,6 +876,7 @@ impl RowLockManager {
                     tx_id: waiter.tx_id,
                     table_id,
                     pk_display: pk_display.clone(),
+                    of_table: matches!(key, LockKey::Table { .. }),
                     mode: waiter.mode,
                     status: "WAITING",
                 });
@@ -865,8 +907,7 @@ impl RowLockManager {
             let (table_id, pk_display) = lock_key_display(key);
             // 1. Conflicting active holders (excluding self).
             for (&holder, &holder_mode) in &entry.holders {
-                let compatible = waiter_mode == LockMode::Shared && holder_mode == LockMode::Shared;
-                if compatible || holder == requesting {
+                if !waiter_mode.conflicts_with(holder_mode) || holder == requesting {
                     continue;
                 }
                 out.push(LockWaitSnapshot {
@@ -884,15 +925,13 @@ impl RowLockManager {
                 if earlier.tx_id == requesting {
                     continue;
                 }
-                let compatible =
-                    waiter_mode == LockMode::Shared && earlier.mode == LockMode::Shared;
-                if compatible {
+                if !waiter_mode.conflicts_with(earlier.mode) {
                     continue;
                 }
-                let already_emitted_as_holder =
-                    entry.holders.get(&earlier.tx_id).is_some_and(|&hm| {
-                        waiter_mode == LockMode::Exclusive || hm == LockMode::Exclusive
-                    });
+                let already_emitted_as_holder = entry
+                    .holders
+                    .get(&earlier.tx_id)
+                    .is_some_and(|&held| waiter_mode.conflicts_with(held));
                 if already_emitted_as_holder {
                     continue;
                 }
@@ -972,10 +1011,10 @@ impl RowLockManager {
 
         if let Some(entry) = st.locks.get_mut(&key) {
             if let Some(&cur_mode) = entry.holders.get(&tx_id) {
-                if cur_mode == LockMode::Exclusive || mode == LockMode::Shared {
+                if cur_mode.covers(mode) {
                     return Ok(TryLockResult::AlreadyHeld);
                 }
-                // Upgrade Shared -> Exclusive: succeeds immediately iff we are the sole holder.
+                // Every upgrade is to Exclusive: it succeeds at once iff we are the sole holder.
                 if entry.holders.len() == 1 {
                     entry.holders.insert(tx_id, LockMode::Exclusive);
                     return Ok(TryLockResult::Upgraded);
@@ -983,9 +1022,8 @@ impl RowLockManager {
                 return Ok(TryLockResult::Contended);
             }
 
-            // Not yet held by `tx_id`: compatible iff requesting Shared, all holders are Shared,
-            // and no conflicting waiter is queued ahead.
-            if mode == LockMode::Shared && entry.waiters.is_empty() && entry.all_shared() {
+            // Not yet held by `tx_id`: compatible iff all holders are, and nobody is queued ahead.
+            if entry.waiters.is_empty() && entry.admits(mode) {
                 let held_count = st.counted_locks(tx_id);
                 if held_count >= self.max_locks_per_tx {
                     return Err(SqlError::lock_table_full());
@@ -994,7 +1032,7 @@ impl RowLockManager {
                     .get_mut(&key)
                     .expect("checked present")
                     .holders
-                    .insert(tx_id, LockMode::Shared);
+                    .insert(tx_id, mode);
                 st.held_by.entry(tx_id).or_default().push(key);
                 return Ok(TryLockResult::NewlyAcquired);
             }
@@ -1067,23 +1105,23 @@ impl RowLockManager {
             return (Err(SqlError::query_interrupted()), 0);
         }
 
+        let mut mode = mode;
         let (slot, is_upgrade, to_notify) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
             let mut is_upgrade = false;
             if let Some(entry) = st.locks.get_mut(&key) {
                 if let Some(&cur_mode) = entry.holders.get(&tx_id) {
-                    if cur_mode == LockMode::Exclusive || mode == LockMode::Shared {
+                    if cur_mode.covers(mode) {
                         return (Ok(AcquireResult::AlreadyHeld), 0);
                     }
-                    // Shared -> Exclusive lock upgrade.
+                    mode = cur_mode.with(mode);
                     if entry.holders.len() == 1 {
                         entry.holders.insert(tx_id, LockMode::Exclusive);
                         return (Ok(AcquireResult::Upgraded), 0);
                     }
                     is_upgrade = true;
-                } else if mode == LockMode::Shared && entry.waiters.is_empty() && entry.all_shared()
-                {
+                } else if entry.waiters.is_empty() && entry.admits(mode) {
                     let held_count = st.counted_locks(tx_id);
                     if held_count >= self.max_locks_per_tx {
                         return (Err(SqlError::lock_table_full()), 0);
@@ -1092,7 +1130,7 @@ impl RowLockManager {
                         .get_mut(&key)
                         .expect("checked present")
                         .holders
-                        .insert(tx_id, LockMode::Shared);
+                        .insert(tx_id, mode);
                     st.held_by.entry(tx_id).or_default().push(key);
                     return (Ok(AcquireResult::NewlyAcquired), 0);
                 }
@@ -1177,13 +1215,8 @@ impl RowLockManager {
                     }
                     return (Ok(AcquireResult::Upgraded), 0);
                 }
-                Some(entry)
-                    if !is_upgrade
-                        && mode == LockMode::Shared
-                        && entry.waiters.is_empty()
-                        && entry.all_shared() =>
-                {
-                    entry.holders.insert(tx_id, LockMode::Shared);
+                Some(entry) if !is_upgrade && entry.waiters.is_empty() && entry.admits(mode) => {
+                    entry.holders.insert(tx_id, mode);
                     st.held_by.entry(tx_id).or_default().push(key);
                     drop(st);
                     for s in to_notify {
@@ -1426,7 +1459,7 @@ fn release_holder_and_handoff_locked(
 }
 
 /// Grants locks to the head of `key`'s FIFO wait queue while compatible with active holders
-/// (waking consecutive `Shared` waiters together, or a single `Exclusive`/upgrade waiter), and
+/// (waking consecutive compatible waiters together, or a single `Exclusive`/upgrade waiter), and
 /// cleans up `st.locks[key]` once both holders and waiters are empty. Caller MUST hold L1.
 fn grant_eligible_waiters_locked(st: &mut LockManagerState, key: &LockKey) -> Vec<Arc<WaiterSlot>> {
     let mut wake_list = Vec::new();
@@ -1437,13 +1470,8 @@ fn grant_eligible_waiters_locked(st: &mut LockManagerState, key: &LockKey) -> Ve
             }
             break;
         };
-        let can_grant = match front.mode {
-            LockMode::Shared => entry.all_shared(),
-            LockMode::Exclusive => {
-                entry.holders.is_empty()
-                    || (entry.holders.len() == 1 && entry.holders.contains_key(&front.tx_id))
-            }
-        };
+        let can_grant = (entry.holders.iter())
+            .all(|(&holder, held)| holder == front.tx_id || !held.conflicts_with(front.mode));
         if !can_grant {
             break;
         }
@@ -1481,8 +1509,7 @@ fn collect_blocking_txs(
         if holder_tx == requester_tx {
             continue;
         }
-        let conflicts = req_mode == LockMode::Exclusive || holder_mode == LockMode::Exclusive;
-        if conflicts {
+        if req_mode.conflicts_with(holder_mode) {
             out.push(holder_tx);
         }
     }
@@ -1498,8 +1525,7 @@ fn collect_blocking_txs(
         if w.tx_id == requester_tx {
             continue;
         }
-        let blocks = req_mode == LockMode::Exclusive || w.mode == LockMode::Exclusive;
-        if blocks {
+        if req_mode.conflicts_with(w.mode) {
             out.push(w.tx_id);
         }
     }
