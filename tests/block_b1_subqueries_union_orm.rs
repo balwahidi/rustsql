@@ -561,7 +561,7 @@ fn block_b1_composite_pk_drop_truncate_persistence() {
             &mut s,
             "EXPLAIN SELECT tenant_id, user_id, role FROM memberships WHERE tenant_id = 1",
         );
-        assert_eq!(explain_prefix[0][5], Value::Text("PRIMARY".to_owned()));
+        assert_eq!(explain_prefix[0][6], Value::Text("PRIMARY".to_owned()));
         let indexed = query_rows(
             &mut s,
             "SELECT tenant_id, user_id, role FROM memberships WHERE tenant_id = 1 ORDER BY user_id",

@@ -59,10 +59,27 @@ impl Session {
         &self,
         stmt: &InsertStmt<'a>,
     ) -> Result<Option<InsertStmt<'a>>, SqlError> {
+        // A qualifier of an assigned column names the table written. Those of a view are checked
+        // when the statement is rewritten for its table.
+        let base = self.lookup_table_schema(&stmt.table, false);
+        if base.is_ok()
+            && let Some(assignment) = stmt.on_duplicate.iter().find(|a| {
+                a.table
+                    .as_ref()
+                    .is_some_and(|t| !t.name.eq_ignore_ascii_case(stmt.table.table_name()))
+            })
+            && let Some(qualifier) = &assignment.table
+        {
+            return Err(SqlError::unknown_column(
+                &format!("{}.{}", qualifier.name, assignment.column.name),
+                "field list",
+                Some(qualifier.span),
+            ));
+        }
         let Some(alias) = &stmt.row_alias else {
             return Ok(None);
         };
-        if alias.name.eq_ignore_ascii_case(stmt.table.table_name()) {
+        if base.is_ok() && alias.name.eq_ignore_ascii_case(stmt.table.table_name()) {
             return Err(SqlError::new(
                 ErrorCategory::UnknownTable,
                 1066,
@@ -74,7 +91,7 @@ impl Session {
         if stmt.row_columns.is_empty() {
             return Ok(None);
         }
-        let (_, _, schema) = self.lookup_table_schema(&stmt.table, false)?;
+        let (_, _, schema) = base?;
         let targets: Vec<String> = if stmt.columns.is_empty() {
             schema.columns.iter().map(|c| c.name.clone()).collect()
         } else {

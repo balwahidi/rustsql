@@ -601,15 +601,39 @@ impl<'a> Parser<'a> {
         {
             let q = self.parse_query_body()?;
             Ok(Statement::Explain {
-                options: ExplainOptions { analyze, format },
+                options: ExplainOptions {
+                    analyze,
+                    format,
+                    dml: None,
+                },
                 body: Box::new(q),
             })
+        } else if let Some(explained) = self.parse_explain_dml(ExplainOptions {
+            analyze,
+            format,
+            dml: None,
+        })? {
+            Ok(explained)
+        } else if self.consume_kw("FOR")? {
+            self.expect_kw("CONNECTION")?;
+            Err(self.unsupported_statement("EXPLAIN FOR CONNECTION", self.current.span))
         } else {
             let table = self.parse_qualified_table()?;
+            // A column name or a pattern may follow.
+            let like = match &self.current.kind {
+                TokenKind::StrLit(_) => {
+                    let TokenKind::StrLit(pattern) = self.advance()?.kind else {
+                        unreachable!();
+                    };
+                    Some(pattern)
+                }
+                TokenKind::Eof | TokenKind::Semicolon => None,
+                _ => Some(self.parse_ident()?.name),
+            };
             Ok(Statement::DescribeTable {
                 table,
                 full: false,
-                like: None,
+                like,
             })
         }
     }
@@ -4044,9 +4068,11 @@ impl<'a> Parser<'a> {
             self.expect_kw("KEY")?;
             self.expect_kw("UPDATE")?;
             loop {
+                let mut table = None;
                 let mut column = self.parse_ident()?;
                 while matches!(self.current.kind, TokenKind::Dot) {
                     self.advance()?;
+                    table = Some(column);
                     column = self.parse_ident()?;
                 }
                 self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
@@ -4061,7 +4087,7 @@ impl<'a> Parser<'a> {
                         self.parse_expr()?
                     };
                 on_duplicate.push(Assignment {
-                    table: None,
+                    table,
                     column,
                     value,
                 });

@@ -1420,7 +1420,7 @@ fn s1_r1_track_b_regressions() {
         assert_err_code(
             s,
             "INSERT INTO v_acc (id, vname) VALUES (1, 'z') ON DUPLICATE KEY UPDATE bogus.vname = 'z';",
-            1064,
+            1054,
             backend,
         );
 

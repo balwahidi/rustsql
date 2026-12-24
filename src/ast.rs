@@ -63,6 +63,16 @@ pub enum ExplainFormat {
 pub struct ExplainOptions {
     pub analyze: bool,
     pub format: ExplainFormat,
+    /// The body is how this data change finds its rows.
+    pub dml: Option<ExplainDml>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainDml {
+    Insert,
+    Replace,
+    Update,
+    Delete,
 }
 
 /// Parsed SQL statement (Stage 1–5 DML/DDL, startup/session, transactions, indexes, EXPLAIN).

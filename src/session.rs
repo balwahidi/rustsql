@@ -5117,6 +5117,13 @@ impl Session {
                                 false,
                             ),
                             ColumnMeta::new("table", "", ColumnType::Varchar(64), false, false),
+                            ColumnMeta::new(
+                                "partitions",
+                                "",
+                                ColumnType::Varchar(256),
+                                false,
+                                false,
+                            ),
                             ColumnMeta::new("type", "", ColumnType::Varchar(16), false, false),
                             ColumnMeta::new(
                                 "possible_keys",
@@ -5129,6 +5136,7 @@ impl Session {
                             ColumnMeta::new("key_len", "", ColumnType::Varchar(32), false, false),
                             ColumnMeta::new("ref", "", ColumnType::Varchar(128), false, false),
                             ColumnMeta::new("rows", "", ColumnType::BigInt, false, false),
+                            ColumnMeta::new("filtered", "", ColumnType::Double, false, false),
                             ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
                         ])
                     } else {

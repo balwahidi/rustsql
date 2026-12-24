@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use crate::ast::{
-    AggFunc, BinaryOp, CastType, CteDef, ExplainFormat, ExplainOptions, Expr, ExprKind, Ident,
+    AggFunc, BinaryOp, CastType, CteDef, ExplainDml, ExplainFormat, ExplainOptions, Expr, ExprKind, Ident,
     IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt,
     SetOpKind, SetOpQuery, SortDirection, SubqueryQuantifier, SysVarScope, TableRef, TableSource,
     WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
@@ -35842,17 +35842,35 @@ pub fn execute_explain_with_options(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
+    if options.dml.is_some() && (options.analyze || options.format == ExplainFormat::Tree) {
+        // What MySQL says for a change of one table; there is no tree of one to show.
+        return Ok(QueryOutput::Rows {
+            columns: vec![ColumnMeta::new(
+                "EXPLAIN",
+                "",
+                ColumnType::Text,
+                true,
+                false,
+            )],
+            rows: vec![vec![Value::Text(
+                "-> <not executable by iterator executor>\n".to_owned(),
+            )]],
+        });
+    }
+
     if !options.analyze && options.format == ExplainFormat::Traditional {
         let columns = vec![
             ColumnMeta::new("id", "", ColumnType::BigInt, true, false),
             ColumnMeta::new("select_type", "", ColumnType::Varchar(32), true, false),
             ColumnMeta::new("table", "", ColumnType::Varchar(64), false, false),
+            ColumnMeta::new("partitions", "", ColumnType::Varchar(256), false, false),
             ColumnMeta::new("type", "", ColumnType::Varchar(16), false, false),
             ColumnMeta::new("possible_keys", "", ColumnType::Varchar(256), false, false),
             ColumnMeta::new("key", "", ColumnType::Varchar(64), false, false),
             ColumnMeta::new("key_len", "", ColumnType::Varchar(32), false, false),
             ColumnMeta::new("ref", "", ColumnType::Varchar(128), false, false),
             ColumnMeta::new("rows", "", ColumnType::BigInt, false, false),
+            ColumnMeta::new("filtered", "", ColumnType::Double, false, false),
             ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
         ];
 
@@ -35869,7 +35887,10 @@ pub fn execute_explain_with_options(
             0,
         )?;
 
-        return Ok(QueryOutput::Rows { columns, rows });
+        return Ok(QueryOutput::Rows {
+            columns,
+            rows: finish_explain_rows(rows, options.dml),
+        });
     }
 
     let root = if options.analyze {
@@ -35962,7 +35983,51 @@ pub fn execute_explain_with_options(
     })
 }
 
-/// Executes `EXPLAIN <SELECT ... | UNION ...>` returning standard 10-column MySQL EXPLAIN metadata.
+/// Adds MySQL's `partitions` and `filtered` columns, and names the rows of a data change.
+fn finish_explain_rows(mut rows: Vec<Vec<Value>>, dml: Option<ExplainDml>) -> Vec<Vec<Value>> {
+    for row in &mut rows {
+        row.insert(3, Value::Null);
+        // Only a row that is not filtered has a share that is known without estimating.
+        let filtered = match (&row[2], &row[10]) {
+            (Value::Null, _) => Value::Null,
+            (_, Value::Text(extra)) if extra.contains("Using where") => Value::Null,
+            _ => Value::Float(100.0),
+        };
+        row.insert(10, filtered);
+    }
+    let Some(dml) = dml else {
+        return rows;
+    };
+    let name = match dml {
+        ExplainDml::Insert => "INSERT",
+        ExplainDml::Replace => "REPLACE",
+        ExplainDml::Update => "UPDATE",
+        ExplainDml::Delete => "DELETE",
+    };
+    let insert = matches!(dml, ExplainDml::Insert | ExplainDml::Replace);
+    if insert {
+        // The row of the union of the table written and the rows read is not a step.
+        rows.retain(|row| !matches!(&row[2], Value::Text(table) if table.starts_with("<union")));
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        if i == 0 {
+            row[1] = Value::Text(name.to_owned());
+            if insert {
+                // Writing a row reads none.
+                for cell in &mut row[5..] {
+                    *cell = Value::Null;
+                }
+                row[4] = Value::Text("ALL".to_owned());
+            }
+        } else if insert {
+            row[0] = Value::BigInt(1);
+            row[1] = Value::Text("SIMPLE".to_owned());
+        }
+    }
+    rows
+}
+
+/// Executes `EXPLAIN <SELECT ... | UNION ...>` returning standard MySQL EXPLAIN metadata.
 pub fn execute_explain(
     store: &mut QueryStore<'_>,
     body: &QueryBody<'_>,

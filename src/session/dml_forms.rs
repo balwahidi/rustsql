@@ -593,8 +593,10 @@ pub(super) fn check_target_not_read(
         collect_subquery_tables(&mut expr.clone(), &HashSet::new(), &mut read);
         for (schema, table) in &targets {
             let db = schema.or(current_db).unwrap_or(DEFAULT_DATABASE);
-            if read.iter().any(|(read_db, read_table)| {
-                read_table.eq_ignore_ascii_case(table)
+            if read.iter().any(|(read_db, read_table, aliased)| {
+                // MySQL lets the rows of an `INSERT` read its table under another name.
+                !(*aliased && matches!(stmt, Statement::Insert(_)))
+                    && read_table.eq_ignore_ascii_case(table)
                     && read_db
                         .as_deref()
                         .or(current_db)
@@ -614,7 +616,8 @@ pub(super) fn check_target_not_read(
     Ok(())
 }
 
-type TableNames = Vec<(Option<String>, String)>;
+/// Schema, name, and whether the reference has an alias.
+type TableNames = Vec<(Option<String>, String, bool)>;
 
 /// The base tables the subqueries of `expr` read, leaving derived tables out.
 fn collect_subquery_tables(expr: &mut Expr<'_>, ctes: &HashSet<String>, out: &mut TableNames) {
@@ -665,6 +668,7 @@ fn collect_select_tables(
             out.push((
                 schema.as_ref().map(|s| s.name.to_string()),
                 name.name.to_string(),
+                table.alias.is_some(),
             ));
         }
     }

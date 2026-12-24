@@ -500,7 +500,7 @@ fn indexed_order_matches_sorting_on_disk() {
 fn explain(s: &mut Session, sql: &str) -> (String, String, String) {
     let plan = rows(s, &format!("EXPLAIN {sql}"));
     assert_eq!(plan.len(), 1, "{sql}: {plan:?}");
-    (text(&plan[0][3]), text(&plan[0][5]), text(&plan[0][9]))
+    (text(&plan[0][4]), text(&plan[0][6]), text(&plan[0][11]))
 }
 
 #[test]

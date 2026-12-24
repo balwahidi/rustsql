@@ -29,16 +29,18 @@ use rustsql::{
 };
 
 const MAX_WIRE_PKT: usize = 16 * 1024 * 1024;
-const TRADITIONAL_EXPLAIN_COLS: [&str; 10] = [
+const TRADITIONAL_EXPLAIN_COLS: [&str; 12] = [
     "id",
     "select_type",
     "table",
+    "partitions",
     "type",
     "possible_keys",
     "key",
     "key_len",
     "ref",
     "rows",
+    "filtered",
     "Extra",
 ];
 
@@ -213,9 +215,9 @@ fn assert_explain_uses_hash_join(session: &mut Session, select_sql: &str, backen
     session.config_mut().force_full_scan = false;
     let exp_sql = format!("EXPLAIN {select_sql}");
     let (cols, rows) = query_cols_and_rows(session, &exp_sql);
-    assert_eq!(cols.len(), 10, "[{backend}] expected 10 EXPLAIN cols");
+    assert_eq!(cols.len(), 12, "[{backend}] expected 12 EXPLAIN cols");
     let has_hj = rows.iter().any(|r| {
-        r[9].as_str()
+        r[11].as_str()
             .is_some_and(|extra| extra.contains("Using join buffer (hash join)"))
     });
     assert!(
@@ -917,7 +919,7 @@ fn explain_traditional_tree_json_and_analyze_parity() {
             );
             assert!(
                 rows_def.iter().any(|r| {
-                    r[9].as_str()
+                    r[11].as_str()
                         .is_some_and(|e| e.contains("Using join buffer (hash join)"))
                 }),
                 "[{backend}] expected hash join buffer in Traditional EXPLAIN for `{sql}`, got {rows_def:?}"
@@ -930,7 +932,7 @@ fn explain_traditional_tree_json_and_analyze_parity() {
         assert_eq!(anti_cols, TRADITIONAL_EXPLAIN_COLS);
         assert!(
             anti_rows.iter().any(|r| {
-                r[9].as_str()
+                r[11].as_str()
                     .is_some_and(|e| e.contains("Not exists; Using join buffer (hash join)"))
             }),
             "[{backend}] expected Not exists + hash join in Traditional EXPLAIN, got {anti_rows:?}"
@@ -1795,7 +1797,7 @@ fn block_p_wire_protocol_and_prepared_explain() {
     assert_eq!(exp_cols, TRADITIONAL_EXPLAIN_COLS);
     assert!(
         exp_rows.iter().any(|r| {
-            r[9].as_deref()
+            r[11].as_deref()
                 .is_some_and(|e| e.contains("Using join buffer (hash join)"))
         }),
         "expected hash join in text EXPLAIN: {exp_rows:?}"
@@ -1885,7 +1887,7 @@ fn block_p_wire_protocol_and_prepared_explain() {
     assert_eq!(exp_ecols, TRADITIONAL_EXPLAIN_COLS);
     assert!(
         exp_bin_rows.iter().any(|r| {
-            r[9].as_deref()
+            r[11].as_deref()
                 .is_some_and(|e| e.contains("Using join buffer (hash join)"))
         }),
         "expected hash join in prepared Traditional EXPLAIN: {exp_bin_rows:?}"
@@ -2025,17 +2027,17 @@ fn block_p_audit_regressions_all_8_findings() {
         .find(|r| r[2] == Value::Text("c".to_owned()))
         .unwrap_or_else(|| panic!("missing inner table `c` row in EXPLAIN: {c_exp_rows:?}"));
     assert_eq!(
-        c_row[3],
+        c_row[4],
         Value::Text("ALL".to_owned()),
         "constant filter must not hijack join with ref on idx_active: {c_exp_rows:?}"
     );
     assert_eq!(
-        c_row[5],
+        c_row[6],
         Value::Null,
         "expected no index key hijacking HashJoin on `c`: {c_exp_rows:?}"
     );
     assert!(
-        c_row[9]
+        c_row[11]
             .as_str()
             .is_some_and(|e| e.contains("Using join buffer (hash join)")),
         "expected HashJoin on `c`, got {c_exp_rows:?}"

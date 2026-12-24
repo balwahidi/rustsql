@@ -1018,7 +1018,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
 
         // EXPLAIN / EXPLAIN FORMAT=TREE / EXPLAIN FORMAT=JSON / EXPLAIN ANALYZE on exact LATERAL query.
         let (exp_cols, exp_rows) = query_cols_and_rows(s, &format!("EXPLAIN {drizzle_sql}"));
-        assert_eq!(exp_cols.len(), 10, "[{backend}] EXPLAIN 10 columns");
+        assert_eq!(exp_cols.len(), 12, "[{backend}] EXPLAIN 12 columns");
         assert!(
             exp_rows
                 .iter()
@@ -1028,7 +1028,7 @@ fn block_t_drizzle_default_lateral_json_agg_and_window_order() {
         assert!(
             exp_rows
                 .iter()
-                .any(|r| r[9].as_str().is_some_and(|e| e.contains("Rematerialize"))),
+                .any(|r| r[11].as_str().is_some_and(|e| e.contains("Rematerialize"))),
             "[{backend}] EXPLAIN missing Rematerialize: {exp_rows:?}"
         );
 

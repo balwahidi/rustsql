@@ -5,8 +5,9 @@ use std::borrow::Cow;
 
 use super::{Parser, bare_select};
 use crate::ast::{
-    CteDef, DeleteStmt, Expr, ExprKind, Ident, IndexHint, IndexHintKind, IndexHintScope,
-    LimitParam, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrepareSource,
+    CteDef, DeleteStmt, ExplainDml, ExplainOptions, Expr, ExprKind, Ident, IndexHint,
+    IndexHintKind, IndexHintScope, InsertMode, InsertSource, LimitClause, LimitParam, SetOpBranch,
+    SetOpKind, SetOpQuery, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrepareSource,
     QualifiedTable, QueryBody, SelectProjectionItem, Statement, TableRef, TableSource,
 };
 use crate::error::{Span, SqlError};
@@ -384,5 +385,109 @@ impl<'a> Parser<'a> {
 
     pub(super) fn unsupported_statement(&self, what: &str, span: Span) -> SqlError {
         SqlError::unsupported(format!("{what} is not supported"), Some(span))
+    }
+}
+
+impl<'a> Parser<'a> {
+    /// `EXPLAIN` of a data change. What is explained is how its rows are found, so it becomes
+    /// the query that finds them, marked with the kind of statement.
+    pub(super) fn parse_explain_dml(
+        &mut self,
+        options: ExplainOptions,
+    ) -> Result<Option<Statement<'a>>, SqlError> {
+        if !["INSERT", "REPLACE", "UPDATE", "DELETE"]
+            .iter()
+            .any(|verb| self.is_kw(verb))
+        {
+            return Ok(None);
+        }
+        let scan = |from: TableRef<'a>| {
+            let mut select = bare_select(vec![SelectProjectionItem::Wildcard {
+                schema: None,
+                table: None,
+                span: from.span,
+            }]);
+            select.from = Some(from);
+            select
+        };
+        let named = |table: QualifiedTable<'a>, alias: Option<Ident<'a>>| TableRef {
+            span: table.span(),
+            source: TableSource::Named {
+                schema: table.schema,
+                name: table.table,
+            },
+            alias,
+            lateral: false,
+            index_hints: Vec::new(),
+        };
+        let (kind, body) = match self.parse_stmt()? {
+            Statement::Insert(insert) => {
+                let kind = if insert.mode == InsertMode::Replace {
+                    ExplainDml::Replace
+                } else {
+                    ExplainDml::Insert
+                };
+                let span = insert.table.span();
+                let target = scan(named(insert.table, None));
+                let body = match insert.source {
+                    InsertSource::Values(_) => QueryBody::Select(Box::new(target)),
+                    // The first branch stands for the table written, the second for the rows.
+                    InsertSource::Query(source) => QueryBody::Union(Box::new(SetOpQuery {
+                        ctes: Vec::new(),
+                        first: Box::new(QueryBody::Select(Box::new(target))),
+                        branches: vec![SetOpBranch {
+                            op: SetOpKind::Union,
+                            all: true,
+                            span,
+                            body: *source,
+                        }],
+                        order_by: Vec::new(),
+                        limit: None,
+                        nested: false,
+                    })),
+                };
+                (kind, body)
+            }
+            Statement::Update(update) => {
+                let mut select = scan(named(update.table, update.alias));
+                select.where_clause = update.where_clause;
+                select.order_by = update.order_by;
+                select.limit = update.limit.map(|count| LimitClause {
+                    count,
+                    offset: LimitParam::Lit(0),
+                });
+                (ExplainDml::Update, QueryBody::Select(Box::new(select)))
+            }
+            Statement::Delete(delete) => {
+                let mut select = scan(named(delete.table, None));
+                select.where_clause = delete.where_clause;
+                select.order_by = delete.order_by;
+                select.limit = delete.limit.map(|count| LimitClause {
+                    count,
+                    offset: LimitParam::Lit(0),
+                });
+                (ExplainDml::Delete, QueryBody::Select(Box::new(select)))
+            }
+            Statement::MultiUpdate(update) => {
+                let mut select = scan(update.from);
+                select.joins = update.joins;
+                select.where_clause = update.where_clause;
+                (ExplainDml::Update, QueryBody::Select(Box::new(select)))
+            }
+            Statement::MultiDelete(delete) => {
+                let mut select = scan(delete.from);
+                select.joins = delete.joins;
+                select.where_clause = delete.where_clause;
+                (ExplainDml::Delete, QueryBody::Select(Box::new(select)))
+            }
+            _ => return Err(self.unexpected_token("a data change statement")),
+        };
+        Ok(Some(Statement::Explain {
+            options: ExplainOptions {
+                dml: Some(kind),
+                ..options
+            },
+            body: Box::new(body),
+        }))
     }
 }
