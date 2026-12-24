@@ -264,6 +264,38 @@ fn number_of_time(text: &str) -> EvalValue<'static> {
     double(&temporal_number(&time)).map_or(EvalValue::Null, EvalValue::Float)
 }
 
+/// A number that a string expression gives where a number is expected.
+pub(super) fn number_of_string(value: EvalValue<'_>) -> EvalValue<'_> {
+    let number = match &value {
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
+            double(&temporal_number(&value))
+        }
+        value => double(value),
+    };
+    number.map_or(value, EvalValue::Float)
+}
+
+/// The value of a chosen branch next to a date. Unlike a column or a function, `IF` and `CASE` are
+/// `NULL` there if the value is no date.
+pub(super) fn moment_or_null<'a>(
+    value: EvalValue<'a>,
+    is_date: bool,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<EvalValue<'a>, SqlError> {
+    if is_no_moment(&value) {
+        return Ok(EvalValue::Null);
+    }
+    if let Some(text) = text_next_to_temporal(&value)
+        && compared_moment(&text).is_none()
+    {
+        let kind = if is_date { "date" } else { "datetime" };
+        truncated(ctx, format!("Incorrect {kind} value: '{text}'"), span)?;
+        return Ok(EvalValue::Null);
+    }
+    Ok(value)
+}
+
 /// [`operand_number`] if the operand is compared with a number.
 pub(super) fn read_quietly(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
     if is_plain_number(other) {

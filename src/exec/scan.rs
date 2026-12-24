@@ -944,6 +944,8 @@ enum Node<'e> {
     },
     /// An operand whose string is read as a number.
     Number(&'e Expr<'e>, Box<Node<'e>>),
+    /// An `IF` or `CASE` whose number depends on the chosen branch.
+    InterpretedNumber(&'e Expr<'e>),
     Interpreted(&'e Expr<'e>),
 }
 
@@ -1335,6 +1337,10 @@ impl<'e> Node<'e> {
                 TriBool::False => EvalValue::Bool(false),
                 TriBool::Unknown => EvalValue::Null,
             }),
+            Self::InterpretedNumber(expr) => {
+                choices::Row::of_group(Some(env.scope), row.decoded()?, env.ctx, env.params)
+                    .number(expr, None)
+            }
             Self::Interpreted(expr) => eval_expr_with_upsert(
                 expr,
                 Some(env.scope),
@@ -1672,7 +1678,7 @@ pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Exp
     }
 }
 
-fn is_temporal_type(col: ColumnType) -> bool {
+pub(super) fn is_temporal_type(col: ColumnType) -> bool {
     matches!(
         col,
         ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
@@ -1894,6 +1900,47 @@ impl<'c> Compiler<'c> {
         Node::Interpreted(expr)
     }
 
+    /// The node of an operand that is computed with. `is_general` leaves out the form for integers.
+    fn number_node<'e>(&self, expr: &'e Expr<'e>, is_general: bool) -> Option<Node<'e>> {
+        if self.depends_on_use(expr) {
+            return self.needs_only_the_row(expr).then(|| {
+                self.interprets.set(true);
+                Node::InterpretedNumber(expr)
+            });
+        }
+        let node = if is_general {
+            self.general_node(expr)?
+        } else {
+            self.node(expr)?
+        };
+        Some(numeric_node(expr, node))
+    }
+
+    /// Whether an expression gives another number than its value does.
+    fn depends_on_use(&self, expr: &Expr<'_>) -> bool {
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        choices::depends_on_use(
+            expr,
+            Some(self.env.scope),
+            outer.as_ref(),
+            self.env.ctx,
+            self.env.params,
+        )
+    }
+
+    /// Whether an operand gives something else than its value next to `other`.
+    fn is_read_beside(&self, expr: &Expr<'_>, other: &Expr<'_>) -> bool {
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        choices::is_read_beside(
+            expr,
+            other,
+            Some(self.env.scope),
+            outer.as_ref(),
+            self.env.ctx,
+            self.env.params,
+        )
+    }
+
     fn interpreted_pred<'e>(&self, expr: &'e Expr<'e>) -> Pred<'e> {
         self.interprets.set(true);
         Pred::Interpreted(expr)
@@ -2064,8 +2111,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(numeric_node(left, self.general_node(left)?)),
-                right: Box::new(numeric_node(right, self.general_node(right)?)),
+                left: Box::new(self.number_node(left, true)?),
+                right: Box::new(self.number_node(right, true)?),
                 span: expr.span,
             }),
             ExprKind::Binary {
@@ -2074,8 +2121,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Divide {
                 op: *op,
-                left: Box::new(numeric_node(left, self.node(left)?)),
-                right: Box::new(numeric_node(right, self.node(right)?)),
+                left: Box::new(self.number_node(left, false)?),
+                right: Box::new(self.number_node(right, false)?),
                 span: expr.span,
             }),
             ExprKind::Collate { expr: operand, .. }
@@ -2084,6 +2131,22 @@ impl<'c> Compiler<'c> {
             | ExprKind::UnaryNeg(operand)
             | ExprKind::UnaryBinary(operand)
             | ExprKind::Cast { expr: operand, .. } => {
+                let computes = matches!(
+                    &expr.kind,
+                    ExprKind::UnaryNeg(_)
+                        | ExprKind::Cast {
+                            target: CastType::Signed
+                                | CastType::Unsigned
+                                | CastType::Decimal { .. }
+                                | CastType::Double,
+                            ..
+                        }
+                );
+                if computes && self.depends_on_use(operand) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted(expr));
+                }
                 let mut node = self.node(operand)?;
                 if reads_a_string(expr) {
                     node = self.string_operand(operand, node, false);
@@ -2105,7 +2168,7 @@ impl<'c> Compiler<'c> {
                     op: Operator::from_name(name)?,
                     args: args
                         .iter()
-                        .map(|a| Some(numeric_node(a, self.general_node(a)?)))
+                        .map(|a| self.number_node(a, true))
                         .collect::<Option<_>>()?,
                     span: expr.span,
                 })
@@ -2142,7 +2205,7 @@ impl<'c> Compiler<'c> {
                         .iter()
                         .map(|(when, then)| {
                             let when = if can_be_json(when) {
-                                Pred::BranchTruth(numeric_node(when, self.node(when)?), when.span)
+                                Pred::BranchTruth(self.number_node(when, false)?, when.span)
                             } else {
                                 self.pred(when)?
                             };
@@ -2233,7 +2296,18 @@ impl<'c> Compiler<'c> {
     fn func_call<'e>(&self, span: Span, name: &'e str, exprs: &'e [Expr<'e>]) -> Option<Node<'e>> {
         let func = resolve_scalar_func(name)?;
         func.validate_arity(name, exprs.len(), span).ok()?;
-        let args = exprs.iter().map(|e| self.node(e)).collect::<Option<_>>()?;
+        let computes = functions::reads_numbers(name);
+        let args = exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let is_number = computes || i == 0 && matches!(func, ScalarFunc::If);
+                match is_number && self.depends_on_use(e) {
+                    true => self.number_node(e, false),
+                    false => self.node(e),
+                }
+            })
+            .collect::<Option<_>>()?;
         Some(self.call_node(FuncCall {
             func,
             name,
@@ -2249,6 +2323,9 @@ impl<'c> Compiler<'c> {
         // How a result compares can depend on its type, which is not known here.
         if !self.windows.is_empty() && expr_any(expr, &|k| matches!(k, ExprKind::Window { .. })) {
             return None;
+        }
+        if self.depends_on_use(expr) {
+            return Some(Pred::Truth(self.number_node(expr, false)?, expr.span));
         }
         if let Some(value) = self.constant(expr) {
             let value = convert::operand_number(expr, value);
@@ -2321,7 +2398,9 @@ impl<'c> Compiler<'c> {
             } => {
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
-                if self.is_column_pair_to_interpret(&l, &r)
+                if self.is_read_beside(left, right)
+                    || self.is_read_beside(right, left)
+                    || self.is_column_pair_to_interpret(&l, &r)
                     || self.is_result_to_interpret(left, &l, &r)
                     || self.is_result_to_interpret(right, &r, &l)
                     || self.is_invalid_date(&l, &r)
@@ -2363,6 +2442,9 @@ impl<'c> Compiler<'c> {
                         matches!(node, Node::Const(EvalValue::Null))
                             && !is_null_of_no_type(e, self.env.params)
                     })
+                    || [value_expr, low_expr, high_expr]
+                        .iter()
+                        .any(|e| self.depends_on_use(e))
                 {
                     return self
                         .needs_only_the_row(expr)
@@ -2414,6 +2496,11 @@ impl<'c> Compiler<'c> {
                 list,
                 negated,
             } => {
+                if self.depends_on_use(value) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
                 let node = self.node(value)?;
                 let collation =
                     in_list_collation(value, list, expr.span, &mut |e| self.operand_collation(e))
@@ -2886,6 +2973,18 @@ impl<'e> GroupPlan<'e> {
                             return None;
                         }
                         let collation = compiler.operand_collation(arg).ok()?;
+                        if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::Stat(_))
+                            && compiler.depends_on_use(arg)
+                        {
+                            let node = compiler.number_node(arg, false)?;
+                            return Some(Aggregate {
+                                func: *func,
+                                distinct: *distinct,
+                                arg: Some(node),
+                                collation: collation.collation,
+                                expr,
+                            });
+                        }
                         let node = compiler.node(arg)?;
                         let node = match func {
                             AggFunc::Sum | AggFunc::Avg if convert::is_own_number(arg) => {

@@ -1,10 +1,12 @@
 mod aggregates;
 mod cast_number;
+mod choices;
 mod column_rules;
 mod conditions;
 mod constants;
 mod convert;
 mod correlated;
+mod derived;
 mod first_rows;
 mod functions;
 mod hints;
@@ -13892,6 +13894,15 @@ fn eval_bool_with_upsert(
     upsert: Option<UpsertEvalCtx<'_, '_>>,
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<TriBool, SqlError> {
+    let row = choices::Row {
+        scope,
+        src,
+        aliases,
+        ctx,
+        params,
+        context,
+        upsert,
+    };
     // In a value MySQL evaluates the operands as they stand.
     let in_order = |left, right| match context {
         "field list" => (left, right),
@@ -13988,39 +13999,7 @@ fn eval_bool_with_upsert(
             high,
             negated,
         } => {
-            let v = eval_expr_with_upsert(
-                target,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let lo = eval_expr_with_upsert(
-                low,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let hi = eval_expr_with_upsert(
-                high,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let [v, lo, hi] = row.numbers_together([target, low, high], &mut subq)?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14065,17 +14044,6 @@ fn eval_bool_with_upsert(
             list,
             negated,
         } => {
-            let v = eval_expr_with_upsert(
-                target,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14085,6 +14053,9 @@ fn eval_bool_with_upsert(
                         | ExprKind::ConnectionId
                 )
             };
+            let v = row.value(target, subq.as_deref_mut())?;
+            // What a choice is next to a number.
+            let mut number = None;
             // The whole list compares under one collation, aggregated over every operand.
             let coll = if is_numeric_lit(target) && list.iter().all(is_numeric_lit) {
                 Collation::Utf8mb4Bin
@@ -14095,18 +14066,19 @@ fn eval_bool_with_upsert(
             };
             let mut acc = TriBool::False;
             for item in list {
-                let iv = eval_expr_with_upsert(
-                    item,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let eq = equals_item((target, v.clone()), (item, iv), list, coll, ctx, expr.span)?;
+                let iv = match convert::is_plain_number(&v) {
+                    true => row.beside(item, &v, subq.as_deref_mut())?,
+                    false => row.value(item, subq.as_deref_mut())?,
+                };
+                let v = if choices::is_choice(target) && convert::is_plain_number(&iv) {
+                    if number.is_none() {
+                        number = Some(row.beside(target, &iv, subq.as_deref_mut())?);
+                    }
+                    number.clone().unwrap_or(EvalValue::Null)
+                } else {
+                    v.clone()
+                };
+                let eq = equals_item((target, v), (item, iv), list, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {
                     // As in MySQL, the items after it are not evaluated.
@@ -14426,28 +14398,7 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
-            let l = eval_expr_with_upsert(
-                left,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let r = eval_expr_with_upsert(
-                right,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let (l, r) = row.both(left, right, subq.as_deref_mut())?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14466,12 +14417,7 @@ fn eval_bool_with_upsert(
             };
             compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
         }
-        _ => {
-            let value = eval_expr_with_upsert(
-                expr, scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
-            eval_truth(&convert::operand_number(expr, value), ctx, expr.span)
-        }
+        _ => eval_truth(&row.number(expr, subq)?, ctx, expr.span),
     }
 }
 
@@ -15103,7 +15049,7 @@ fn eval_scalar_func_loosely<'a>(
             }
         }
         ScalarFunc::If => {
-            let cond = convert::operand_number(&args[0], call.value(0)?);
+            let cond = call.number(0)?;
             let is_true = branch_truth(&cond, ctx, args[0].span)?.is_true();
             let chosen = if is_true { 1 } else { 2 };
             let val = call.value(chosen)?;
@@ -16392,8 +16338,7 @@ fn eval_expr_with_upsert<'a>(
         | ExprKind::UnaryNeg(inner)
         | ExprKind::UnaryBinary(inner)
         | ExprKind::Cast { expr: inner, .. } => {
-            let mut value = eval_expr_with_upsert(
-                inner,
+            let row = choices::Row {
                 scope,
                 src,
                 aliases,
@@ -16401,8 +16346,8 @@ fn eval_expr_with_upsert<'a>(
                 params,
                 context,
                 upsert,
-                subq.as_deref_mut(),
-            )?;
+            };
+            let mut value = row.operand_of(expr, inner, subq.as_deref_mut())?;
             if reads_a_string(expr) {
                 value = subq_string_operand(inner, value, scope, aliases, ctx, params, &subq);
             }
@@ -16429,126 +16374,16 @@ fn eval_expr_with_upsert<'a>(
                 TriBool::Unknown => Ok(EvalValue::Null),
             }
         }
-        ExprKind::Case {
-            operand,
-            when_clauses,
-            else_expr,
-        } => {
-            let mut chosen = else_expr.as_deref();
-            if let Some(op_expr) = operand {
-                let op_val = eval_expr_with_upsert(
-                    op_expr,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                if !matches!(op_val, EvalValue::Null) {
-                    for (when_expr, then_expr) in when_clauses {
-                        let w_val = eval_expr_with_upsert(
-                            when_expr,
-                            scope,
-                            src,
-                            aliases,
-                            ctx,
-                            params,
-                            context,
-                            upsert,
-                            subq.as_deref_mut(),
-                        )?;
-                        let coll = resolve_binary_collation(
-                            operand_collation(op_expr, scope, aliases, ctx, params, &mut subq)?,
-                            operand_collation(when_expr, scope, aliases, ctx, params, &mut subq)?,
-                            Some(when_expr.span),
-                        )?
-                        .collation;
-                        let (mut x, mut w_val) = (op_val.clone(), w_val);
-                        // `CASE y WHEN 1` does not read the constant as a year.
-                        convert::beside(op_expr, false, &mut x, &w_val);
-                        convert::beside(when_expr, false, &mut w_val, &x);
-                        if compare_eval_values_collated(
-                            &x,
-                            &w_val,
-                            BinaryOp::Eq,
-                            coll,
-                            ctx,
-                            when_expr.span,
-                        )?
-                        .is_true()
-                        {
-                            chosen = Some(then_expr);
-                            break;
-                        }
-                    }
-                }
-            } else {
-                for (cond_expr, then_expr) in when_clauses {
-                    let truth = if can_be_json(cond_expr) {
-                        let value = eval_expr_with_upsert(
-                            cond_expr,
-                            scope,
-                            src,
-                            aliases,
-                            ctx,
-                            params,
-                            context,
-                            upsert,
-                            subq.as_deref_mut(),
-                        )?;
-                        branch_truth(&value, ctx, cond_expr.span)?
-                    } else {
-                        eval_bool_with_upsert(
-                            cond_expr,
-                            scope,
-                            src,
-                            aliases,
-                            ctx,
-                            params,
-                            context,
-                            upsert,
-                            subq.as_deref_mut(),
-                        )?
-                    };
-                    if truth.is_true() {
-                        chosen = Some(then_expr);
-                        break;
-                    }
-                }
-            }
-            let Some(chosen) = chosen else {
-                return Ok(EvalValue::Null);
-            };
-            let val = eval_expr_with_upsert(
-                chosen,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let branches = when_clauses
-                .iter()
-                .map(|(_, then_expr)| then_expr)
-                .chain(else_expr.as_deref());
-            as_result_type(
-                val,
-                chosen,
-                branches,
-                Digits::OfBranch,
-                scope,
-                aliases,
-                ctx,
-                params,
-                &mut subq,
-            )
+        ExprKind::Case { .. } => choices::Row {
+            scope,
+            src,
+            aliases,
+            ctx,
+            params,
+            context,
+            upsert,
         }
+        .choice(expr, subq),
         ExprKind::FuncCall { name, args } => {
             // Outside an upsert, the registry's `VALUES` gives `NULL`.
             if name.eq_ignore_ascii_case("VALUES")
@@ -16610,79 +16445,37 @@ fn eval_expr_with_upsert<'a>(
                 },
             )
         }
-        ExprKind::Binary { op, left, right } => match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
-                let l = eval_expr_with_upsert(
-                    left,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let r = eval_expr_with_upsert(
-                    right, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
-                let l = convert::operand_number(left, l);
-                eval_arithmetic(*op, l, convert::operand_number(right, r), ctx, expr.span)
+        ExprKind::Binary {
+            op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod),
+            left,
+            right,
+        } => {
+            let row = choices::Row {
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+            };
+            let l = row.number(left, subq.as_deref_mut())?;
+            let r = row.number(right, subq)?;
+            match op {
+                BinaryOp::Div => eval_division(l, r, ctx, expr.span),
+                BinaryOp::Mod => eval_modulo(l, r, ctx, expr.span),
+                op => eval_arithmetic(*op, l, r, ctx, expr.span),
             }
-            BinaryOp::Div => {
-                let l = eval_expr_with_upsert(
-                    left,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let r = eval_expr_with_upsert(
-                    right, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
-                let l = convert::operand_number(left, l);
-                eval_division(l, convert::operand_number(right, r), ctx, expr.span)
+        }
+        ExprKind::Binary { .. } => {
+            match eval_bool_with_upsert(
+                expr, scope, src, aliases, ctx, params, context, upsert, subq,
+            )? {
+                TriBool::True => Ok(EvalValue::Bool(true)),
+                TriBool::False => Ok(EvalValue::Bool(false)),
+                TriBool::Unknown => Ok(EvalValue::Null),
             }
-            BinaryOp::Mod => {
-                let l = eval_expr_with_upsert(
-                    left,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let r = eval_expr_with_upsert(
-                    right, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
-                let l = convert::operand_number(left, l);
-                eval_modulo(l, convert::operand_number(right, r), ctx, expr.span)
-            }
-            BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::NullSafeEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-            | BinaryOp::And
-            | BinaryOp::Or => {
-                match eval_bool_with_upsert(
-                    expr, scope, src, aliases, ctx, params, context, upsert, subq,
-                )? {
-                    TriBool::True => Ok(EvalValue::Bool(true)),
-                    TriBool::False => Ok(EvalValue::Bool(false)),
-                    TriBool::Unknown => Ok(EvalValue::Null),
-                }
-            }
-        },
+        }
         ExprKind::Aggregate {
             func,
             distinct,
@@ -17366,17 +17159,8 @@ fn eval_aggregate(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
+                let row = choices::Row::of_group(scope, r, ctx, params);
+                let v = row.argument(arg_expr, subq.as_deref_mut())?;
                 let row = aggregates::state(stat, arg_expr, &v, ctx);
                 aggregates::add(stat, &mut total, row, span)?;
             }
@@ -17442,21 +17226,11 @@ fn eval_aggregate(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
+                let row = choices::Row::of_group(scope, r, ctx, params);
+                let v = row.argument(arg_expr, subq.as_deref_mut())?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
-                let v = convert::own_number(arg_expr, v);
                 if let Some(ref mut s) = seen {
                     let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll =
@@ -17481,21 +17255,11 @@ fn eval_aggregate(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
+                let row = choices::Row::of_group(scope, r, ctx, params);
+                let v = row.argument(arg_expr, subq.as_deref_mut())?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
-                let v = convert::own_number(arg_expr, v);
                 if let Some(ref mut s) = seen {
                     let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll =
@@ -22654,7 +22418,7 @@ fn materialize_ctes_exec(
             if cte.recursive && query_body_references_cte(&cte.query, cte.name.name.as_ref()) {
                 execute_recursive_cte(store, cte, ctx, params, outer_ctx, &scope, depth)?
             } else {
-                let QueryRows { columns, rows, .. } = execute_query_body_inner(
+                let QueryRows { columns, rows, .. } = derived::execute(
                     store,
                     &cte.query,
                     ctx,
@@ -22662,7 +22426,6 @@ fn materialize_ctes_exec(
                     outer_ctx,
                     Some(&scope),
                     depth + 1,
-                    false,
                 )?;
                 let schema = build_cte_schema(cte, &columns)?;
                 (schema, rows)
@@ -23287,17 +23050,9 @@ fn bind_table_ref_exec_unhinted(
                     ),
                     ..ctx
                 };
-                let QueryRows { columns, rows, .. } = execute_query_body_inner(
-                    store,
-                    &body,
-                    view_ctx,
-                    &[],
-                    None,
-                    None,
-                    depth + 1,
-                    false,
-                )
-                .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
+                let QueryRows { columns, rows, .. } =
+                    derived::execute(store, &body, view_ctx, &[], None, None, depth + 1)
+                        .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
                 let view_schema = apply_view_column_names(&view, &columns, Some(name.span))?;
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
@@ -23363,7 +23118,7 @@ fn bind_table_ref_exec_unhinted(
                     false,
                 ),
             };
-            let QueryRows { columns, rows, .. } = result?;
+            let QueryRows { columns, rows, .. } = derived::as_derived(query_body, result?);
             let schema = schema_from_column_metas(
                 alias_ident.name.as_ref(),
                 &columns,
@@ -27942,8 +27697,7 @@ fn lateral_rows(
     {
         return json_table_rows(store, table, stmt, ctx, params, Some(outer), ctes, depth);
     }
-    let found =
-        execute_query_body_inner(store, query, ctx, params, Some(outer), ctes, depth, false)?;
+    let found = derived::execute(store, query, ctx, params, Some(outer), ctes, depth)?;
     Ok(found.rows)
 }
 

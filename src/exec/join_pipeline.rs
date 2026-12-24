@@ -417,7 +417,7 @@ fn refresh_chain(
             src: EvalSource::Row(&row[..refresh.width]),
             parent: env.outer_ctx,
         };
-        let rows = execute_query_body_inner(
+        let rows = derived::execute(
             env.store,
             refresh.query,
             env.ctx,
@@ -425,7 +425,6 @@ fn refresh_chain(
             Some(&outer),
             env.active_ctes,
             env.depth + 1,
-            false,
         )?
         .rows;
         refresh.memory = memory_charge(env.ctx);
@@ -1695,7 +1694,7 @@ pub(super) fn run_join<'q>(
                 Op::Loop(TableRows::new([]))
             } else if join_type == JoinType::Right {
                 // A RIGHT JOIN's lateral table cannot use the left side: read it once.
-                let rows = execute_query_body_inner(
+                let rows = derived::execute(
                     env.store,
                     query,
                     env.ctx,
@@ -1703,7 +1702,6 @@ pub(super) fn run_join<'q>(
                     env.outer_ctx,
                     env.active_ctes,
                     env.depth + 1,
-                    false,
                 )?
                 .rows;
                 build.charge.rows(&rows)?;

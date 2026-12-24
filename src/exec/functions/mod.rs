@@ -252,6 +252,24 @@ pub(super) fn by_name(name: &str) -> Option<ScalarFunc> {
     by_name.get(std::str::from_utf8(upper).ok()?).copied()
 }
 
+/// Whether a function computes with its arguments as numbers.
+pub(super) fn reads_numbers(name: &str) -> bool {
+    match resolve_scalar_func(name) {
+        Some(ScalarFunc::Operator(op)) => op.is_compiled(),
+        Some(ScalarFunc::Registry(f)) => {
+            numeric::FUNCTIONS.iter().any(|n| n.names == f.names) && !f.names.contains(&"CONV")
+        }
+        Some(
+            ScalarFunc::Abs
+            | ScalarFunc::Round
+            | ScalarFunc::Floor
+            | ScalarFunc::Ceil
+            | ScalarFunc::Mod,
+        ) => true,
+        _ => false,
+    }
+}
+
 /// Arguments that a scan has compiled, for one row.
 pub(super) trait CompiledArgs<'a> {
     fn value(&self, i: usize) -> Result<EvalValue<'a>, SqlError>;
@@ -279,13 +297,17 @@ pub(super) struct Call<'c, 'a, 'u, 's, 'q> {
     pub compiled: Option<&'c dyn CompiledArgs<'a>>,
 }
 
-impl<'a> Call<'_, 'a, '_, '_, '_> {
+impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
     pub(super) fn value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
         if let Some(compiled) = self.compiled {
             return compiled.value(i);
         }
+        let arg = &self.args[i];
+        if choices::is_choice(arg) && reads_numbers(self.name) {
+            return self.row().number(arg, self.subq.as_deref_mut());
+        }
         eval_expr_with_upsert(
-            &self.args[i],
+            arg,
             self.scope,
             self.src,
             self.aliases,
@@ -297,10 +319,24 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         )
     }
 
+    fn row(&self) -> choices::Row<'c, 'a, 'u> {
+        choices::Row {
+            scope: self.scope,
+            src: self.src,
+            aliases: self.aliases,
+            ctx: self.ctx,
+            params: self.params,
+            context: self.context,
+            upsert: self.upsert,
+        }
+    }
+
     /// The value of an argument that is a number: a hexadecimal literal is the number of its bytes.
     pub(super) fn number(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
-        let value = self.value(i)?;
-        Ok(convert::operand_number(&self.args[i], value))
+        if let Some(compiled) = self.compiled {
+            return Ok(convert::operand_number(&self.args[i], compiled.value(i)?));
+        }
+        self.row().number(&self.args[i], self.subq.as_deref_mut())
     }
 
     /// The value of argument `i` for a function that reads it as a string.
