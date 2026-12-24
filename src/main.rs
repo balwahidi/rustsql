@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
+use rustsql::ast::TableOp;
 use rustsql::ast::Statement;
 use rustsql::server::CONNECTION_THREAD_STACK_BYTES;
 use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
@@ -1116,7 +1117,12 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::EmptyComment
         | Statement::ShowGrants { .. }
         | Statement::ShowTables { .. }
-        | Statement::ShowProcesslist { .. } => true,
+        | Statement::ShowProcesslist { .. }
+        | Statement::TableMaintenance {
+            op: TableOp::Check | TableOp::Checksum,
+            ..
+        } => true,
+        Statement::TableMaintenance { .. } => false,
         Statement::CreateDatabase { .. }
         | Statement::AlterDatabase { .. }
         | Statement::DropDatabase { .. }

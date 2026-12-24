@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::catalog::IndexExtra;
 use crate::catalog::OnDeleteAction;
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
@@ -81,7 +82,8 @@ pub enum Statement<'a> {
     },
     AlterDatabase {
         name: Option<Ident<'a>>,
-        collation: Collation,
+        /// `None` keeps the collation.
+        collation: Option<Collation>,
     },
     DropDatabase {
         if_exists: bool,
@@ -97,12 +99,17 @@ pub enum Statement<'a> {
     },
     AlterTable(Box<AlterTableStmt<'a>>),
     RenameTables(Vec<(QualifiedTable<'a>, QualifiedTable<'a>)>),
+    /// `CHECK`, `OPTIMIZE`, `REPAIR` or `CHECKSUM TABLE`.
+    TableMaintenance {
+        op: TableOp,
+        tables: Vec<QualifiedTable<'a>>,
+    },
     CreateView(Box<CreateViewStmt<'a>>),
     DropView {
         if_exists: bool,
         views: Vec<QualifiedTable<'a>>,
     },
-    CreateIndex(CreateIndexStmt<'a>),
+    CreateIndex(Box<CreateIndexStmt<'a>>),
     DropIndex(DropIndexStmt<'a>),
     Insert(Box<InsertStmt<'a>>),
     Update(Box<UpdateStmt<'a>>),
@@ -670,6 +677,8 @@ pub struct CreateViewStmt<'a> {
     pub check_option: ViewCheckOption,
     pub temptable: bool,
     pub span: Span,
+    /// `ALTER VIEW`: the view has to be there.
+    pub must_exist: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -724,6 +733,11 @@ pub struct ColumnDefAst<'a> {
     pub zerofill: bool,
     pub display_width: Option<u8>,
     pub enum_values: Vec<String>,
+    /// `(M, D)` of `DOUBLE(M,D)` / `FLOAT(M,D)`.
+    pub float_scale: Option<(u8, u8)>,
+    pub legacy_collation: Option<&'static str>,
+    /// `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE`.
+    pub unsigned_number: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -732,6 +746,7 @@ pub struct TableIndexAst<'a> {
     pub columns: Vec<Ident<'a>>,
     pub unique: bool,
     pub span: Span,
+    pub extra: IndexExtra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -747,12 +762,74 @@ pub struct CreateTableStmt<'a> {
     pub default_collation: Option<Collation>,
     /// `CREATE TABLE t LIKE other`: everything else is empty.
     pub like: Option<QualifiedTable<'a>>,
+    pub primary_extra: IndexExtra,
+    pub comment: String,
+    pub legacy_collation: Option<&'static str>,
+    /// `[IGNORE | REPLACE] [AS] query`.
+    pub source: Option<Box<CreateSource<'a>>>,
+    /// Warnings about the statement's text.
+    pub warnings: Vec<(u16, &'static str)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSource<'a> {
+    pub mode: InsertMode,
+    pub query: QueryBody<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableOp {
+    Check,
+    Optimize,
+    Repair,
+    Checksum,
+}
+
+impl TableOp {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Optimize => "optimize",
+            Self::Repair => "repair",
+            Self::Checksum => "checksum",
+        }
+    }
+}
+
+/// A table-wide clause of `ALTER TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterOption<'a> {
+    AutoIncrement(u64),
+    Comment(String),
+    /// `FORCE`, or a table option that only affects MySQL's storage.
+    Rebuild,
+    Storage,
+    OrderBy(Vec<(Ident<'a>, bool)>),
+    Algorithm(AlterAlgorithm),
+    Lock(AlterLock),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterAlgorithm {
+    Default,
+    Instant,
+    Inplace,
+    Copy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterLock {
+    Default,
+    None,
+    Shared,
+    Exclusive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterTableStmt<'a> {
     pub table: QualifiedTable<'a>,
     pub actions: Vec<AlterTableAction<'a>>,
+    pub warnings: Vec<(u16, &'static str)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -770,7 +847,11 @@ pub enum AlterTableAction<'a> {
     AddPrimaryKey {
         columns: Vec<Ident<'a>>,
         span: Span,
+        extra: IndexExtra,
     },
+    Option(AlterOption<'a>),
+    /// Internal: turns on `AUTO_INCREMENT` of an added column and numbers the existing rows.
+    NumberRows(Ident<'a>),
     RenameIndex {
         old: Ident<'a>,
         new: Ident<'a>,
@@ -793,6 +874,7 @@ pub enum AlterTableAction<'a> {
         columns: Vec<Ident<'a>>,
         unique: bool,
         span: Span,
+        extra: IndexExtra,
     },
     DropIndex(Ident<'a>),
     AddForeignKey(ForeignKeyAst<'a>),
@@ -804,9 +886,10 @@ pub enum AlterTableAction<'a> {
     },
     DisableKeys,
     EnableKeys,
-    SetDefaultCollation(Collation),
+    SetDefaultCollation(Collation, Option<&'static str>),
     ConvertToCharset {
         collation: Collation,
+        legacy: Option<&'static str>,
     },
 }
 
@@ -816,6 +899,9 @@ pub struct CreateIndexStmt<'a> {
     pub table: QualifiedTable<'a>,
     pub columns: Vec<Ident<'a>>,
     pub unique: bool,
+    pub extra: IndexExtra,
+    pub algorithm: AlterAlgorithm,
+    pub lock: AlterLock,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1533,6 +1619,7 @@ impl CreateViewStmt<'_> {
             definition_sql: cow_into_owned(self.definition_sql),
             check_option: self.check_option,
             temptable: self.temptable,
+            must_exist: self.must_exist,
             span: self.span,
         }
     }
@@ -1617,6 +1704,9 @@ impl ColumnDefAst<'_> {
             zerofill: self.zerofill,
             display_width: self.display_width,
             enum_values: self.enum_values,
+            float_scale: self.float_scale,
+            legacy_collation: self.legacy_collation,
+            unsigned_number: self.unsigned_number,
         }
     }
 }
@@ -1628,6 +1718,7 @@ impl TableIndexAst<'_> {
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             unique: self.unique,
             span: self.span,
+            extra: self.extra,
         }
     }
 }
@@ -1661,6 +1752,16 @@ impl CreateTableStmt<'_> {
                 .collect(),
             auto_increment_start: self.auto_increment_start,
             default_collation: self.default_collation,
+            primary_extra: self.primary_extra,
+            comment: self.comment,
+            legacy_collation: self.legacy_collation,
+            source: self.source.map(|source| {
+                Box::new(CreateSource {
+                    mode: source.mode,
+                    query: source.query.into_owned(),
+                })
+            }),
+            warnings: self.warnings,
         }
     }
 }
@@ -1676,10 +1777,17 @@ impl AlterTableAction<'_> {
                 name: name.into_owned(),
                 default: default.map(Expr::into_owned),
             },
-            Self::AddPrimaryKey { columns, span } => AlterTableAction::AddPrimaryKey {
+            Self::AddPrimaryKey {
+                columns,
+                span,
+                extra,
+            } => AlterTableAction::AddPrimaryKey {
                 columns: columns.into_iter().map(Ident::into_owned).collect(),
                 span,
+                extra,
             },
+            Self::Option(option) => AlterTableAction::Option(option.into_owned()),
+            Self::NumberRows(name) => AlterTableAction::NumberRows(name.into_owned()),
             Self::RenameIndex { old, new } => AlterTableAction::RenameIndex {
                 old: old.into_owned(),
                 new: new.into_owned(),
@@ -1702,11 +1810,13 @@ impl AlterTableAction<'_> {
                 columns,
                 unique,
                 span,
+                extra,
             } => AlterTableAction::AddIndex {
                 name: name.map(Ident::into_owned),
                 columns: columns.into_iter().map(Ident::into_owned).collect(),
                 unique,
                 span,
+                extra,
             },
             Self::DropIndex(i) => AlterTableAction::DropIndex(i.into_owned()),
             Self::AddForeignKey(fk) => AlterTableAction::AddForeignKey(fk.into_owned()),
@@ -1721,9 +1831,11 @@ impl AlterTableAction<'_> {
             },
             Self::DisableKeys => AlterTableAction::DisableKeys,
             Self::EnableKeys => AlterTableAction::EnableKeys,
-            Self::SetDefaultCollation(c) => AlterTableAction::SetDefaultCollation(c),
-            Self::ConvertToCharset { collation } => {
-                AlterTableAction::ConvertToCharset { collation }
+            Self::SetDefaultCollation(c, legacy) => {
+                AlterTableAction::SetDefaultCollation(c, legacy)
+            }
+            Self::ConvertToCharset { collation, legacy } => {
+                AlterTableAction::ConvertToCharset { collation, legacy }
             }
         }
     }
@@ -1738,6 +1850,7 @@ impl AlterTableStmt<'_> {
                 .into_iter()
                 .map(AlterTableAction::into_owned)
                 .collect(),
+            warnings: self.warnings,
         }
     }
 }
@@ -1749,6 +1862,27 @@ impl CreateIndexStmt<'_> {
             table: self.table.into_owned(),
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             unique: self.unique,
+            extra: self.extra,
+            algorithm: self.algorithm,
+            lock: self.lock,
+        }
+    }
+}
+
+impl AlterOption<'_> {
+    pub fn into_owned(self) -> AlterOption<'static> {
+        match self {
+            Self::AutoIncrement(v) => AlterOption::AutoIncrement(v),
+            Self::Comment(text) => AlterOption::Comment(text),
+            Self::Rebuild => AlterOption::Rebuild,
+            Self::Storage => AlterOption::Storage,
+            Self::OrderBy(keys) => AlterOption::OrderBy(
+                keys.into_iter()
+                    .map(|(name, desc)| (name.into_owned(), desc))
+                    .collect(),
+            ),
+            Self::Algorithm(v) => AlterOption::Algorithm(v),
+            Self::Lock(v) => AlterOption::Lock(v),
         }
     }
 }
@@ -2170,6 +2304,10 @@ impl Statement<'_> {
                 table: table.into_owned(),
             },
             Self::AlterTable(s) => Statement::AlterTable(Box::new(s.into_owned())),
+            Self::TableMaintenance { op, tables } => Statement::TableMaintenance {
+                op,
+                tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
+            },
             Self::RenameTables(pairs) => Statement::RenameTables(
                 pairs
                     .into_iter()
@@ -2181,7 +2319,7 @@ impl Statement<'_> {
                 if_exists,
                 views: views.into_iter().map(QualifiedTable::into_owned).collect(),
             },
-            Self::CreateIndex(i) => Statement::CreateIndex(i.into_owned()),
+            Self::CreateIndex(i) => Statement::CreateIndex(Box::new(i.into_owned())),
             Self::DropIndex(i) => Statement::DropIndex(i.into_owned()),
             Self::Insert(i) => Statement::Insert(Box::new(i.into_owned())),
             Self::Update(u) => Statement::Update(Box::new(u.into_owned())),

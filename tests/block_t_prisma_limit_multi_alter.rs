@@ -539,16 +539,27 @@ fn multi_action_alter_table_prisma_dependent_renames_and_atomicity() {
             ]
         );
 
-        // Chained dependent actions: ADD COLUMN -> ADD INDEX -> ADD CHECK -> RENAME COLUMN -> MODIFY COLUMN.
+        // MySQL 8.4: the actions of one statement name the columns as they were before it.
+        assert_eq!(
+            s.execute_one(
+                "ALTER TABLE User ADD COLUMN score INT, RENAME COLUMN score TO points"
+            )
+            .unwrap_err()
+            .errno,
+            1054
+        );
+        // Chained dependent actions: ADD COLUMN -> ADD INDEX -> ADD CHECK, then RENAME and MODIFY.
         s.execute_one(
             "ALTER TABLE User \
                 ADD COLUMN score INT NOT NULL DEFAULT 10, \
                 ADD INDEX idx_score (score), \
-                ADD CONSTRAINT chk_score CHECK (score >= 0), \
-                RENAME COLUMN score TO points, \
-                MODIFY COLUMN points BIGINT NOT NULL DEFAULT 25",
+                ADD CONSTRAINT chk_score CHECK (score >= 0)",
         )
         .unwrap();
+        s.execute_one("ALTER TABLE User RENAME COLUMN score TO points")
+            .unwrap();
+        s.execute_one("ALTER TABLE User MODIFY COLUMN points BIGINT NOT NULL DEFAULT 25")
+            .unwrap();
         s.execute_one("INSERT INTO User (id, name) VALUES (4, 'dave')")
             .unwrap();
         assert_eq!(
@@ -865,7 +876,7 @@ fn preview_alter_multi_action_aggregation() {
                 c,
                 "ALTER TABLE products \
                     DISABLE KEYS, \
-                    ADD COLUMN bad_col INT NOT NULL",
+                    ADD COLUMN bad_col DATETIME NOT NULL",
             )
         })
         .unwrap();

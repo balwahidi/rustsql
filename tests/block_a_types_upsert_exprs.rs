@@ -425,9 +425,9 @@ fn block_a_new_types_crud_indexes_persistence_and_dump_roundtrip() {
             .expect("SHOW CREATE TABLE DDL text");
         for expected_fragment in [
             "bigint NOT NULL AUTO_INCREMENT",
-            "tinyint NOT NULL DEFAULT 1",
+            "tinyint(1) NOT NULL DEFAULT '1'",
             "`flag` tinyint",
-            "decimal(10,2) NOT NULL DEFAULT 0.00",
+            "decimal(10,2) NOT NULL DEFAULT '0.00'",
             "`born` date",
             "datetime NOT NULL DEFAULT CURRENT_TIMESTAMP",
             "timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP",

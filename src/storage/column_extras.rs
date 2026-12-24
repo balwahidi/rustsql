@@ -112,6 +112,7 @@ pub(super) fn decode(
             on_update_now: flags & ON_UPDATE_NOW != 0,
             default_expr,
             comment,
+            ..ColumnExtra::default()
         }));
     }
     Ok(())
@@ -156,13 +157,13 @@ mod tests {
 
     #[test]
     fn a_newer_catalog_version_is_refused_by_name() {
-        let error = decode_catalog(&12u32.to_le_bytes(), 8, 1)
+        let error = decode_catalog(&13u32.to_le_bytes(), 8, 1)
             .err()
             .expect("refused");
         assert!(
             error
                 .to_string()
-                .contains("unsupported catalog payload version 12"),
+                .contains("unsupported catalog payload version 13"),
             "{error}"
         );
     }

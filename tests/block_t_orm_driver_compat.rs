@@ -1518,7 +1518,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
         );
         assert_err_code(
             s,
-            "CREATE TABLE bad_charset (id INT PRIMARY KEY) DEFAULT CHARSET=latin1",
+            "CREATE TABLE bad_charset (id INT PRIMARY KEY) DEFAULT CHARSET=koi8r",
             1115,
         );
         assert_err_code(
@@ -2816,7 +2816,7 @@ fn pr12_bug0002_temporal_fsp_ddl_introspection_validation_and_persistence() {
             "[{backend}] expected bare datetime with DEFAULT CURRENT_TIMESTAMP, got:\n{ddl}"
         );
         assert!(
-            ddl.contains("`plain_dt3` datetime(3),") || ddl.contains("`plain_dt3` datetime(3)\n"),
+            ddl.contains("`plain_dt3` datetime(3) DEFAULT NULL"),
             "[{backend}] expected nullable datetime(3), got:\n{ddl}"
         );
         assert!(
