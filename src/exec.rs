@@ -10306,6 +10306,36 @@ fn is_untyped_null_expr(expr: &Expr<'_>, params: &[Value]) -> bool {
     }
 }
 
+/// Whether an expression is `NULL` or can only give one, so that it has no type.
+fn is_null_of_no_type(expr: &Expr<'_>, params: &[Value]) -> bool {
+    let all = |exprs: &[Expr<'_>]| exprs.iter().all(|e| is_null_of_no_type(e, params));
+    match &expr.kind {
+        ExprKind::Case {
+            when_clauses,
+            else_expr,
+            ..
+        } => {
+            when_clauses
+                .iter()
+                .all(|(_, then)| is_null_of_no_type(then, params))
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| is_null_of_no_type(e, params))
+        }
+        ExprKind::FuncCall { name, args } => match args.as_slice() {
+            [_, results @ ..] if name.eq_ignore_ascii_case("IF") => all(results),
+            [value, _] if name.eq_ignore_ascii_case("NULLIF") => is_null_of_no_type(value, params),
+            args if name.eq_ignore_ascii_case("COALESCE")
+                || name.eq_ignore_ascii_case("IFNULL") =>
+            {
+                all(args)
+            }
+            _ => false,
+        },
+        _ => is_untyped_null_expr(expr, params),
+    }
+}
+
 /// An integer literal above `i64::MAX` is `BIGINT UNSIGNED`.
 fn integer_literal(n: i128) -> EvalValue<'static> {
     match u64::try_from(n) {
@@ -13729,11 +13759,22 @@ fn eval_bool_with_upsert(
                     if !matches!(value, EvalValue::Null) {
                         // A hexadecimal literal is a string here.
                         kinds.add(value);
-                    } else if matches!(operand.kind, ExprKind::Column { .. })
-                        && let Ok((col, _)) =
-                            infer_expr_type(operand, scope, None, None, None, ctx, params, 0)
-                    {
-                        kinds.add_type(col);
+                    } else if !is_null_of_no_type(operand, params) {
+                        // `NULL` still has the type of its expression.
+                        let sq = subq.as_deref();
+                        let outer = sq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
+                        if let Ok((col, _)) = infer_expr_type(
+                            operand,
+                            scope,
+                            sq.map(|sq| &*sq.store),
+                            outer.as_ref(),
+                            sq.and_then(|sq| sq.ctes),
+                            ctx,
+                            params,
+                            sq.map_or(0, |sq| sq.depth),
+                        ) {
+                            kinds.add_type(col);
+                        }
                     }
                 }
                 if kinds.has_number() {

@@ -1937,6 +1937,18 @@ impl<'c> Compiler<'c> {
                 let value = self.node(value)?;
                 let (low_expr, high_expr) = (low, high);
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
+                // A constant that is `NULL` decides by its type how the others compare.
+                if [(low_expr, &low), (high_expr, &high)]
+                    .iter()
+                    .any(|(e, node)| {
+                        matches!(node, Node::Const(EvalValue::Null))
+                            && !is_null_of_no_type(e, self.env.params)
+                    })
+                {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then_some(Pred::Interpreted(expr));
+                }
                 let mixed = if self
                     .column_type(&value)
                     .is_some_and(convert::reads_constants)

@@ -1457,3 +1457,57 @@ fn a_key_finds_a_row_only_under_the_collation_of_the_comparison() {
         ("SELECT * FROM p ORDER BY id", "1|a|1;2|b|12;3|C|3"),
     ]);
 }
+
+#[test]
+fn between_a_null_that_is_a_number_compares_numbers() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, i INT, ch CHAR(5), st SET('a','b','c'), en ENUM('a','b','c'), s VARCHAR(5), d DATE)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,NULL,'a','a,b','b','b','2024-01-01'),(2,NULL,'c','a','a','a',NULL),(3,5,'2','b,c','c','3','2023-01-01'),(4,NULL,'b','','a','7','2020-02-02')",
+            "OK 4",
+        ),
+        (
+            "SELECT id, ch NOT BETWEEN st AND NULLIF(1, 1), ch NOT BETWEEN st AND i, ch NOT BETWEEN st AND NULL, ch NOT BETWEEN st AND CAST(NULL AS SIGNED) FROM t",
+            "1|1|1|1|1;2|1|1|NULL|1;3|1|1|1|1;4|NULL|NULL|NULL|NULL",
+        ),
+        (
+            "SELECT id, s NOT BETWEEN ch AND NULLIF(1, 1), s NOT BETWEEN ch AND NULL, s BETWEEN NULLIF(1, 1) AND ch FROM t",
+            "1|NULL|NULL|NULL;2|NULL|1|NULL;3|NULL|NULL|0;4|NULL|1|0",
+        ),
+        (
+            "SELECT id, s NOT BETWEEN en AND NULLIF(1.5, 1.5), s NOT BETWEEN en AND IF(1, NULL, 1), en NOT BETWEEN s AND COALESCE(NULL, i) FROM t",
+            "1|1|1|NULL;2|1|1|NULL;3|NULL|NULL|0;4|NULL|NULL|1",
+        ),
+        (
+            "SELECT id, s NOT BETWEEN en AND NULLIF(i, 5), s NOT BETWEEN en AND (SELECT NULL + 1), en NOT BETWEEN s AND NULLIF(d, d) FROM t",
+            "1|1|1|NULL;2|1|1|NULL;3|NULL|NULL|NULL;4|NULL|NULL|NULL",
+        ),
+        (
+            "SELECT id, s NOT BETWEEN en AND CASE WHEN id > 9 THEN 1 END, s NOT BETWEEN en AND (SELECT MAX(x.i) FROM t x WHERE x.id > t.id + 9) FROM t",
+            "1|1|1;2|1|1;3|NULL|NULL;4|NULL|NULL",
+        ),
+        (
+            "SELECT id, s NOT BETWEEN en AND IF(1, NULL, NULL), s NOT BETWEEN en AND COALESCE(NULL, NULL), s NOT BETWEEN en AND NULLIF(NULL, 1), s NOT BETWEEN en AND CASE WHEN 1 THEN NULL END FROM t",
+            "1|NULL|NULL|NULL|NULL;2|NULL|NULL|NULL|NULL;3|1|1|1|1;4|1|1|1|1",
+        ),
+        (
+            "SELECT id, s NOT BETWEEN en AND NULLIF('a', 'a'), i NOT BETWEEN '3x' AND NULLIF('a', 'a'), d NOT BETWEEN '2023-06-01' AND NULLIF(d, d) FROM t",
+            "1|NULL|NULL|NULL;2|NULL|NULL|NULL;3|1|NULL|1;4|1|NULL|1",
+        ),
+        (
+            "SELECT id FROM t WHERE s NOT BETWEEN en AND NULLIF(1, 1) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE NOT (s BETWEEN en AND IF(id > 0, NULL, 1)) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON x.s NOT BETWEEN y.en AND NULLIF(x.id, x.id) ORDER BY x.id, y.id",
+            "1|1;1|2;1|3;1|4;2|1;2|2;2|3;2|4",
+        ),
+    ]);
+}
