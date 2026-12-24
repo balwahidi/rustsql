@@ -1,0 +1,37 @@
+# Comparison with MySQL
+
+Scripts that run the same statements on RustSQL and on a real MySQL 8.4 and print what differs. They
+found most of the bugs in `docs/audit/`. Nothing here is part of the product or of `cargo test`.
+
+## Set up
+
+- `npm install` in this folder (it needs only `mysql2`), and `cargo build --release --locked`.
+- A MySQL 8.4 that holds nothing of value: the scripts create and drop databases, and connect as
+  `root`. `MYSQL_PORT` (default 33984) and `MYSQL_PASSWORD` (default empty) say where it is. The results
+  in `docs/audit/` came from a server started with
+  `--sql-mode=STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION --default-time-zone=+00:00
+  --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci --skip-log-bin
+  --innodb-buffer-pool-size=64M`.
+- `./serve.sh start 34100` and `./serve.sh stop 34100` run RustSQL with a data directory under `run/`.
+  `RUSTSQL_BIN` chooses another build. The password `auditpass` is only for these servers.
+
+## Scripts
+
+| Script | What it does |
+|---|---|
+| `node diff.cjs file.sql --port 34100 [--all] [--unordered]` | Runs one SQL file on both servers; `smoke.sql` is an example |
+| `node fuzz.cjs --port 34100 --seed 1 --rounds 10 --queries 150 [--kinds join,sub]` | Random queries of every kind, with and without indexes |
+| `node idxfuzz.cjs --port 34100 --seed 1` | Random queries that can use an index |
+| `node joinfuzz.cjs --port 34100 --before-port 34101 --seed 1` | Random joins; also compares with an older build on the second port |
+| `node numfuzz.cjs 34100 1 20000` | Random numeric expressions |
+| `node collfuzz.cjs 1 utf8mb4_0900_ai_ci --port 34100` | Indexes under a collation |
+| `node functions.cjs 34100` | Every built-in function and operator of MySQL 8.4 |
+| `RSPORT=34100 node pool.cjs` | Connection pools, transactions, streaming |
+| `PORT=34100 node locks.cjs rustsql <case>` | Locking and isolation; `mysql` in place of `rustsql` for the reference |
+| `node crash.cjs 34100 <data dir> 5 1` | Kills its own server under load and checks that no commit is lost |
+| `node perf2.cjs 34100 [filter]` | Speed of each kind of query next to MySQL (`ROWS=100000`) |
+| `./rebench.sh <binary> 34100` | The shorter benchmark for one build |
+| `probe_storage.rs` | Damaged pages and logs; see its first lines |
+
+A fuzzer that finds something prints the seed and the query. Reduce the query, then add it to `tests/`
+with the result that MySQL gives.

@@ -16,6 +16,9 @@ The full suite passes on Linux: 890 tests in 57 binaries, none ignored, debug bu
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
+The scripts for the comparison and the benchmarks are in `tools/compare/` (see its README). The audit
+report and notes on how the code works are in `docs/audit/`.
+
 ## Decisions made while merging
 
 - **Catalog format.** Version 12 with tagged sections, as the pull requests define it. Table

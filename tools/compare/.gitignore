@@ -1,0 +1,8 @@
+node_modules/
+package-lock.json
+run/
+*.jsonl
+*.log.sql
+fuzz_*.json
+functions.csv
+functions_detail.txt
