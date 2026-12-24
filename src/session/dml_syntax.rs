@@ -122,6 +122,7 @@ impl Session {
         select: &SelectStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        self.warn_of_into(select);
         let QueryOutput::Rows { columns, mut rows } =
             self.exec_query_stmt(QueryRef::Select(select), params)?
         else {

@@ -44,6 +44,7 @@ pub(crate) fn bare_select<'a>(projection: Vec<SelectProjectionItem<'a>>) -> Sele
         json_table: None,
         outfile: None,
         calc_found_rows: false,
+        into_before_lock: false,
         lock_of: Vec::new(),
     }
 }
@@ -157,11 +158,24 @@ impl<'a> Parser<'a> {
         self.into_allowed = false;
         Ok(match body {
             QueryBody::Select(mut select) => {
-                if select.into.is_empty() && select.outfile.is_none() && self.is_kw("INTO") {
+                if self.is_kw("INTO") {
+                    if !select.into.is_empty() || select.outfile.is_some() {
+                        return Err(SqlError::new(
+                            ErrorCategory::Syntax,
+                            3953,
+                            "HY000",
+                            "Multiple INTO clauses in one query block.",
+                            Some(self.current.span),
+                        ));
+                    }
                     if self.at_into_file()? {
                         select.outfile = Some(Box::new(self.parse_into_file()?));
                     } else {
                         select.into = self.parse_into_variables()?;
+                    }
+                    if select.lock.is_none() && (self.is_kw("FOR") || self.is_kw("LOCK")) {
+                        (select.lock, select.lock_of) = self.parse_lock_clauses()?;
+                        select.into_before_lock = true;
                     }
                 }
                 Statement::Select(select)

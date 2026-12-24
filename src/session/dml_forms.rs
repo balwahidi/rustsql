@@ -50,10 +50,7 @@ fn not_preparable() -> SqlError {
 
 /// Whether the rows of `select` are simply sent to the client.
 pub(super) fn is_plain_select(select: &SelectStmt<'_>) -> bool {
-    select.into.is_empty()
-        && select.outfile.is_none()
-        && !select.calc_found_rows
-        && select.lock_of.is_empty()
+    select.into.is_empty() && select.outfile.is_none() && !select.calc_found_rows
 }
 
 fn done() -> QueryOutput {
@@ -271,41 +268,34 @@ impl Session {
         Ok(done())
     }
 
-    /// `SQL_CALC_FOUND_ROWS`, `INTO OUTFILE` / `DUMPFILE` and `FOR UPDATE OF`.
+    /// Warns of `SELECT ... INTO ... FOR UPDATE`.
+    pub(super) fn warn_of_into(&mut self, select: &SelectStmt<'_>) {
+        if select.into_before_lock {
+            self.last_warnings.push(WarningEntry {
+                level: "Warning",
+                code: 3962,
+                message: "The INTO clause is deprecated inside query blocks of query expressions \
+                          and will be removed in a future release. Please move the INTO clause to \
+                          the end of statement instead."
+                    .to_owned(),
+            });
+        }
+    }
+
+    /// `SQL_CALC_FOUND_ROWS`, `INTO OUTFILE` and `DUMPFILE`.
     pub(super) fn exec_select_extended(
         &mut self,
         select: &SelectStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
-        for table in &select.lock_of {
-            let named = select
-                .from
-                .iter()
-                .chain(select.joins.iter().map(|join| &join.table))
-                .any(|tr| {
-                    tr.alias
-                        .as_ref()
-                        .or_else(|| tr.table_name_ident())
-                        .is_some_and(|name| name.name.eq_ignore_ascii_case(&table.name))
-                });
-            if !named {
-                return Err(SqlError::new(
-                    ErrorCategory::UnknownTable,
-                    3568,
-                    "HY000",
-                    format!("Unresolved table name `{}` in locking clause.", table.name),
-                    Some(table.span),
-                ));
-            }
-        }
         let mut plain = select.clone();
-        plain.lock_of.clear();
         plain.outfile = None;
         plain.calc_found_rows = false;
         if select.calc_found_rows {
             plain.limit = None;
         }
         let mut output = if plain.into.is_empty() {
+            self.warn_of_into(select);
             self.exec_query_stmt(QueryRef::Select(&plain), params)?
         } else {
             self.exec_select_into(&plain, params)?

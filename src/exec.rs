@@ -9,6 +9,7 @@ mod functions;
 mod hints;
 mod ignore;
 mod json_table;
+pub(crate) mod lock_clauses;
 mod non_strict;
 mod operators;
 mod ordered;
@@ -26172,25 +26173,17 @@ fn reject_locking_read_on_views(
     active_ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
 ) -> Result<(), SqlError> {
-    let Some(lock_clause) = stmt.lock else {
-        return Ok(());
-    };
-    let check_ref = |tr: &TableRef<'_>| -> Result<(), SqlError> {
-        if let TableSource::Named { schema, name } = &tr.source
+    let clauses = lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
+    let tables = (stmt.from.iter()).chain(stmt.joins.iter().map(|join| &join.table));
+    for (tr, clause) in tables.zip(clauses) {
+        if let (TableSource::Named { schema, name }, Some(clause)) = (&tr.source, clause)
             && lookup_named_view(store, active_ctes, schema.as_ref(), name, ctx).is_some()
         {
             return Err(SqlError::unsupported(
                 "Locking reads on views are not supported",
-                Some(lock_clause.span),
+                Some(clause.span),
             ));
         }
-        Ok(())
-    };
-    if let Some(ref from_ref) = stmt.from {
-        check_ref(from_ref)?;
-    }
-    for j in &stmt.joins {
-        check_ref(&j.table)?;
     }
     Ok(())
 }
@@ -26206,6 +26199,9 @@ fn validate_select_inner(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if !stmt.lock_of.is_empty() {
+        lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     }
     if let Some(table) = &stmt.json_table {
         let document = json_table_document(stmt);

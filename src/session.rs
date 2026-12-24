@@ -64,6 +64,7 @@ mod read_locks;
 use crate::exec::read_log;
 mod key_text;
 mod latest_rows;
+mod locking_reads;
 mod removed_keys;
 use read_locks::{ReadLocks, StateBefore};
 mod temp_tables;
@@ -72,6 +73,7 @@ mod upsert_names;
 mod view_access;
 pub(crate) use alter_syntax::{Reshape, reshape};
 
+use crate::exec::lock_clauses;
 use crate::exec::other_tables;
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
@@ -3731,31 +3733,15 @@ impl Session {
                 // writers, so require `UPDATE` (or `DELETE`) privilege in addition to `SELECT` on
                 // every locked base table (as in MySQL, or `LOCK TABLES`); `FOR SHARE` / `LOCK IN SHARE MODE` remains permitted
                 // for `SELECT`-only accounts.
-                if s.lock.is_some_and(|lk| lk.mode == SelectLockMode::Update) {
-                    let cte_names: HashSet<String> = s
-                        .ctes
-                        .iter()
-                        .map(|c| c.name.name.to_ascii_lowercase())
-                        .collect();
-                    let locked_tables = s.from.iter().chain(s.joins.iter().map(|j| &j.table));
-                    for tr in locked_tables {
-                        if let TableSource::Named { schema, name } = &tr.source {
-                            let s_name = schema.as_ref().map(|i| i.name.as_ref());
-                            let eff_db = s_name.or(db);
-                            if is_virtual_schema_name(eff_db) {
-                                continue;
-                            }
-                            if s_name.is_none()
-                                && cte_names.contains(&name.name.to_ascii_lowercase())
-                            {
-                                continue;
-                            }
-                            let tbl = name.name.as_ref();
-                            let named = (eff_db.unwrap_or_default(), tbl);
-                            if !store.may_lock_rows(user, host, named) {
-                                let command = "SELECT with locking clause";
-                                return Err(store.command_denied(command, user, host, tbl));
-                            }
+                for (tr, lock) in lock_clauses::with_row_locks(s, db)? {
+                    if lock.mode == SelectLockMode::Update
+                        && let TableSource::Named { name, .. } = &tr.source
+                    {
+                        let tbl = name.name.as_ref();
+                        let named = (tr.schema_name().or(db).unwrap_or_default(), tbl);
+                        if !store.may_lock_rows(user, host, named) {
+                            let command = "SELECT with locking clause";
+                            return Err(store.command_denied(command, user, host, tbl));
                         }
                     }
                 }
@@ -9551,29 +9537,20 @@ impl Session {
                         &mut visited_views,
                     )?;
                 }
-                if s.lock.is_some_and(|lk| lk.mode == SelectLockMode::Update) {
-                    let cte_names: HashSet<String> = s
-                        .ctes
-                        .iter()
-                        .map(|c| c.name.name.to_ascii_lowercase())
-                        .collect();
-                    for tr in s.from.iter().chain(s.joins.iter().map(|j| &j.table)) {
-                        if let TableSource::Named { schema, name } = &tr.source {
-                            if schema.is_none()
-                                && cte_names.contains(&name.name.to_ascii_lowercase())
-                            {
-                                continue;
-                            }
-                            add_ref(
-                                self,
-                                schema.as_ref().map(|x| x.name.as_ref()),
-                                name.name.as_ref(),
-                                TableLockMode::StmtWrite,
-                                &mut tables,
-                                &mut views,
-                                &mut visited_views,
-                            )?;
-                        }
+                let session_db = self.config.database.as_deref();
+                for (tr, lock) in lock_clauses::with_row_locks(s, session_db)? {
+                    if lock.mode == SelectLockMode::Update
+                        && let TableSource::Named { name, .. } = &tr.source
+                    {
+                        add_ref(
+                            self,
+                            tr.schema_name(),
+                            name.name.as_ref(),
+                            TableLockMode::StmtWrite,
+                            &mut tables,
+                            &mut views,
+                            &mut visited_views,
+                        )?;
                     }
                 }
             }
@@ -11362,30 +11339,22 @@ impl Session {
         params: &[Value],
         capture_template: bool,
     ) -> Result<(QueryOutput, Option<CachedSelectTemplate>), SqlError> {
-        // `SERIALIZABLE` reads lock, and `sql_select_limit` limits.
-        if let QueryRef::Select(s) = query {
-            let lock = self.serializable_read(s.lock) && s.from.is_some();
-            let limit = if s.limit.is_none() {
-                self.select_limit()
-            } else {
-                None
-            };
-            if lock || limit.is_some() {
-                let mut changed = s.clone();
-                if lock {
-                    changed.lock = Some(client_rules::share_lock());
-                }
-                changed.limit = changed.limit.or(limit);
-                // A template of the changed statement must not answer the original one.
-                return self.exec_query_stmt_inner(QueryRef::Select(&changed), params, false);
-            }
-        }
         if let QueryRef::Select(s) = query
-            && let Some(lock_clause) = s.lock
+            && s.limit.is_none()
+            && let Some(limit) = self.select_limit()
+        {
+            let mut changed = s.clone();
+            changed.limit = Some(limit);
+            // A template of the changed statement must not answer the original one.
+            return self.exec_query_stmt_inner(QueryRef::Select(&changed), params, false);
+        }
+        let in_transaction = self.active_tx.is_some() || !self.autocommit;
+        if let QueryRef::Select(s) = query
             && matches!(self.catalog, CatalogBackend::Shared(_))
+            && let Some(clauses) = locking_reads::row_locks_of(s, &self.config, in_transaction)?
         {
             return self
-                .exec_locking_select_shared(s, lock_clause, params)
+                .exec_locking_select(s, &clauses, params)
                 .map(|o| (o, None));
         }
 
@@ -11397,6 +11366,16 @@ impl Session {
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
         let is_non_analyze_explain = query.is_non_analyze_explain();
+        if in_transaction
+            && has_tables
+            && self.config.is_serializable()
+            && !is_non_analyze_explain
+            && matches!(self.catalog, CatalogBackend::Shared(_))
+        {
+            return self
+                .exec_serializable_query(query, params)
+                .map(|o| (o, None));
+        }
 
         // Block Q2: lazy per-query disk-spill arena (zero filesystem syscalls unless spilling).
         let spill_arena = SpillArena::new(self.config.max_spill_bytes);
@@ -14916,134 +14895,6 @@ impl Session {
         )
     }
 
-    fn exec_locking_select_shared(
-        &mut self,
-        stmt: &SelectStmt<'_>,
-        lock_clause: SelectLockClause,
-        params: &[Value],
-    ) -> Result<QueryOutput, SqlError> {
-        let CatalogBackend::Shared(sc_ref) = &self.catalog else {
-            unreachable!("exec_locking_select_shared requires SharedCatalog");
-        };
-        let sc = sc_ref.clone();
-        let needs = self.query_virtual_schema_needs(QueryRef::Select(stmt));
-        let perf_schema_denied = !self.caller_is_super_or_admin();
-        let perf_tables =
-            (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
-        let deadline = self.compute_deadline();
-        let ctx = EvalCtx {
-            config: &self.config,
-            autocommit: self.autocommit,
-            cancel_flag: self.cancel_flag.as_deref(),
-            deadline,
-            last_insert_id: self.last_insert_id,
-            now_utc_us: self.config.now_us(),
-            active_views: &[],
-            string_wire_params: &self.active_string_wire_params,
-            user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
-            dml_target_db: None,
-            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
-            database_collation: self.active_database_collation(),
-            spill_arena: None,
-            text_rows: None,
-            trigger_rows: self.active_trigger_ctx.as_ref(),
-        };
-        let user_filter = UserTableFilter {
-            account_store: self.account_store.as_ref(),
-            user: self.config.current_user.as_deref(),
-            host: self.config.current_host.as_str(),
-            needs_info: needs.info,
-            perf_tables: perf_tables.as_ref(),
-            perf_schema_denied,
-            info_triggers: None,
-        };
-
-        // Autocommit locking SELECT: temporary ConcurrentTx acquires locks for the duration of
-        // the statement and releases them automatically on drop.
-        if self.active_tx.is_none() && self.autocommit {
-            let mut tx = ConcurrentTx::new_autocommit(&sc);
-            tx.ensure_schema_read(&sc);
-            tx.write_buf.begin_statement();
-            let res = exec_locking_select_on_tx(
-                &mut tx,
-                &sc,
-                &mut self.schema_cache,
-                stmt,
-                lock_clause,
-                ctx,
-                params,
-                Some(user_filter),
-            );
-            let waited_us = tx.take_lock_wait_us();
-            drop(tx);
-            if waited_us > 0 {
-                self.session_counters.record_lock_wait_us(waited_us);
-            }
-            return res;
-        }
-
-        // Explicit transaction (`BEGIN`) or `autocommit = 0`.
-        if self.active_tx.is_none() {
-            self.active_tx = Some(ActiveTx::concurrent(&sc));
-        }
-
-        let (res, waited_us) = {
-            let Some(ActiveTx {
-                state: ActiveTxState::Concurrent(tx),
-                ..
-            }) = self.active_tx.as_mut()
-            else {
-                unreachable!("SharedCatalog active_tx is always Concurrent");
-            };
-            let mut table_refs = Vec::new();
-            QueryRef::Select(stmt).collect_table_refs(&mut table_refs);
-            tx.begin_table_access(
-                &sc,
-                &mut self.schema_cache,
-                &table_refs,
-                self.config.database.as_deref(),
-                TableAccess::Direct,
-                ctx,
-            )?;
-            tx.write_buf.begin_statement();
-            let out = match exec_locking_select_on_tx(
-                tx,
-                &sc,
-                &mut self.schema_cache,
-                stmt,
-                lock_clause,
-                ctx,
-                params,
-                Some(user_filter),
-            ) {
-                Ok(out) => {
-                    tx.write_buf.commit_statement();
-                    Ok(out)
-                }
-                Err(err) => {
-                    if err.category != ErrorCategory::Deadlock {
-                        tx.write_buf.rollback_statement(tx.tx_id, sc.lock_mgr());
-                    }
-                    Err(err)
-                }
-            };
-            tx.end_table_access();
-            (out, tx.take_lock_wait_us())
-        };
-        if waited_us > 0 {
-            self.session_counters.record_lock_wait_us(waited_us);
-        }
-
-        // InnoDB parity: Deadlock (1213/40001) rolls back the entire transaction!
-        if let Err(ref err) = res
-            && err.category == ErrorCategory::Deadlock
-        {
-            self.active_tx = None;
-        }
-        res
-    }
-
     fn validate_multi_update_prepare(
         &mut self,
         stmt: &MultiUpdateStmt<'_>,
@@ -17904,6 +17755,7 @@ fn empty_select_body() -> QueryBody<'static> {
         json_table: None,
         outfile: None,
         calc_found_rows: false,
+        into_before_lock: false,
         lock_of: Vec::new(),
         having: None,
         order_by: Vec::new(),
@@ -36640,6 +36492,10 @@ struct DmlRowSource<'a> {
     ctx: EvalCtx<'a>,
     params: &'a [Value],
     user_filter: Option<UserTableFilter<'a>>,
+    /// Not `SkipLocked`, see `select_and_lock_free` for that.
+    wait: SelectLockWait,
+    /// The commit sequence that subqueries read, if not the latest.
+    subqueries_at: Option<u64>,
 }
 
 /// Canonical key of a locked row and its latest version, if it still exists.
@@ -37068,7 +36924,7 @@ impl DmlRowSource<'_> {
         let needs_is = expr_references_info_schema(w, self.ctx.config.database.as_deref());
         let snap_ctx = SnapshotReadCtx {
             mvcc: sc.mvcc(),
-            snap_seq: view.visible_seq(),
+            snap_seq: self.subqueries_at.unwrap_or_else(|| view.visible_seq()),
             write_buf: Some(&tx.write_buf),
         };
         with_catalog_query_store(
@@ -37142,18 +36998,18 @@ impl DmlRowSource<'_> {
         if is_synthetic_heap_key(ck) {
             return Ok(());
         }
-        acquire_tx_lock_mode(
-            tx,
-            sc,
-            LockKey::PrimaryRow {
-                table_id: self.table_id,
-                key: ck.to_vec(),
-            },
-            lock_mode,
-            lock_timeout,
-            self.ctx.cancel_flag,
-        )
-        .map(|_| ())
+        let key = LockKey::PrimaryRow {
+            table_id: self.table_id,
+            key: ck.to_vec(),
+        };
+        if self.wait != SelectLockWait::Wait {
+            return match try_acquire_tx_lock_mode(tx, sc, key, lock_mode)? {
+                TryLockResult::Contended => Err(SqlError::lock_nowait()),
+                _ => Ok(()),
+            };
+        }
+        let cancel_flag = self.ctx.cancel_flag;
+        acquire_tx_lock_mode(tx, sc, key, lock_mode, lock_timeout, cancel_flag).map(|_| ())
     }
 
     /// Selects and locks the first `limit` rows in `ORDER BY` order. Locks only those rows.
@@ -37217,6 +37073,75 @@ impl DmlRowSource<'_> {
                 return Ok(selected);
             }
         }
+    }
+
+    /// Finds the rows that match and locks them. With `limit`, locks only the first ones in
+    /// `ORDER BY` order.
+    fn select_and_lock(
+        &self,
+        tx: &mut ConcurrentTx,
+        sc: &SharedCatalog,
+        order_by: &[OrderByItem<'_>],
+        limit: Option<usize>,
+        lock_mode: LockMode,
+        lock_timeout: Duration,
+    ) -> Result<Vec<KeyedRow>, SqlError> {
+        if !self.has_subquery
+            && self.alias.is_none()
+            && let Some(w) = self.where_clause
+            && let Some(opt_pk) = try_extract_dml_point_pk(w, self.schema, self.ctx, self.params)?
+        {
+            let Some(raw_pk) = opt_pk else {
+                return Ok(Vec::new());
+            };
+            self.lock_row(tx, sc, &raw_pk, lock_mode, lock_timeout)?;
+            let latest = self.load_latest(tx, sc, std::iter::once(raw_pk))?;
+            return Ok(latest
+                .into_iter()
+                .filter_map(|(ck, row)| row.map(|row| (ck, row)))
+                .collect());
+        }
+        if let Some(limit) = limit {
+            return self.select_and_lock_limited(tx, sc, order_by, limit, lock_mode, lock_timeout);
+        }
+
+        let (candidates, seen_at) = self.find(tx, sc, &BTreeMap::new(), None)?;
+        for (ck, _) in &candidates {
+            self.lock_row(tx, sc, ck, lock_mode, lock_timeout)?;
+        }
+        let mut rows: Vec<KeyedRow> = Vec::new();
+        let mut changed: Vec<KeyedRow> = Vec::new();
+        if self.is_unchanged_since(tx, sc, seen_at) {
+            rows = candidates;
+        } else {
+            let latest = self.load_latest(tx, sc, candidates.iter().map(|(ck, _)| ck.clone()))?;
+            for ((_, seen), (ck, now)) in candidates.into_iter().zip(latest) {
+                match now {
+                    Some(now) if now == seen => rows.push((ck, now)),
+                    Some(now) => changed.push((ck, now)),
+                    None => {}
+                }
+            }
+        }
+        if !changed.is_empty() {
+            if self.has_subquery {
+                tx.await_seen_commits(sc);
+            }
+            let mut view = sc.open_read_view();
+            let mut cache = DmlSubqueryCache::new();
+            rows.extend(self.filter(tx, sc, &mut view, &mut cache, changed)?);
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        sort_and_limit_dml_rows_with_alias(
+            &mut rows,
+            self.schema,
+            self.alias,
+            order_by,
+            None,
+            self.ctx,
+            self.params,
+        )?;
+        Ok(rows)
     }
 }
 
@@ -37332,7 +37257,7 @@ fn select_and_lock_dml_rows_concurrent(
     lock_mode: LockMode,
     lock_timeout: Duration,
 ) -> Result<Vec<KeyedRow>, SqlError> {
-    let source = DmlRowSource {
+    DmlRowSource {
         table_id,
         storage_key,
         schema,
@@ -37343,55 +37268,10 @@ fn select_and_lock_dml_rows_concurrent(
         ctx,
         params,
         user_filter,
-    };
-    if !has_subquery
-        && alias.is_none()
-        && let Some(w) = where_clause
-        && let Some(opt_pk) = try_extract_dml_point_pk(w, schema, ctx, params)?
-    {
-        let Some(raw_pk) = opt_pk else {
-            return Ok(Vec::new());
-        };
-        source.lock_row(tx, sc, &raw_pk, lock_mode, lock_timeout)?;
-        let latest = source.load_latest(tx, sc, std::iter::once(raw_pk))?;
-        return Ok(latest
-            .into_iter()
-            .filter_map(|(ck, row)| row.map(|row| (ck, row)))
-            .collect());
+        wait: SelectLockWait::Wait,
+        subqueries_at: None,
     }
-    if let Some(limit) = limit {
-        return source.select_and_lock_limited(tx, sc, order_by, limit, lock_mode, lock_timeout);
-    }
-
-    let (candidates, seen_at) = source.find(tx, sc, &BTreeMap::new(), None)?;
-    for (ck, _) in &candidates {
-        source.lock_row(tx, sc, ck, lock_mode, lock_timeout)?;
-    }
-    let mut rows: Vec<KeyedRow> = Vec::new();
-    let mut changed: Vec<KeyedRow> = Vec::new();
-    if source.is_unchanged_since(tx, sc, seen_at) {
-        rows = candidates;
-    } else {
-        let latest = source.load_latest(tx, sc, candidates.iter().map(|(ck, _)| ck.clone()))?;
-        for ((_, seen), (ck, now)) in candidates.into_iter().zip(latest) {
-            match now {
-                Some(now) if now == seen => rows.push((ck, now)),
-                Some(now) => changed.push((ck, now)),
-                None => {}
-            }
-        }
-    }
-    if !changed.is_empty() {
-        if has_subquery {
-            tx.await_seen_commits(sc);
-        }
-        let mut view = sc.open_read_view();
-        let mut cache = DmlSubqueryCache::new();
-        rows.extend(source.filter(tx, sc, &mut view, &mut cache, changed)?);
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-    sort_and_limit_dml_rows_with_alias(&mut rows, schema, alias, order_by, None, ctx, params)?;
-    Ok(rows)
+    .select_and_lock(tx, sc, order_by, limit, lock_mode, lock_timeout)
 }
 
 struct PreparedConcurrentUpdate {
@@ -39806,1079 +39686,6 @@ fn select_has_agg_or_window(stmt: &SelectStmt<'_>) -> bool {
         .order_by
         .iter()
         .any(|o| expr_contains_agg_or_window(&o.expr))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_locking_select_on_tx(
-    tx: &mut ConcurrentTx,
-    sc: &SharedCatalog,
-    schema_cache: &mut SessionSchemaCache,
-    stmt: &SelectStmt<'_>,
-    lock_clause: SelectLockClause,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    user_filter: Option<UserTableFilter<'_>>,
-) -> Result<QueryOutput, SqlError> {
-    let mut table_refs = Vec::new();
-    collect_select_table_refs(stmt, &mut table_refs);
-    let needs_is = refs_direct_virtual_needs(&table_refs, ctx.config.database.as_deref()).info;
-
-    if stmt.from.is_none() {
-        let empty = BTreeMap::new();
-        let empty_dbs = BTreeSet::new();
-        let mut qs = QueryStore::InMemory {
-            tables: &empty,
-            views: None,
-            databases: &empty_dbs,
-            default_db: None,
-            snapshot: None,
-            virtual_schemas: make_virtual_schemas(None, user_filter),
-            table_stats: None,
-        };
-        return execute_select(&mut qs, stmt, ctx, params);
-    }
-
-    // Validate full SELECT upfront under brief L2 (before acquiring any row locks).
-    {
-        let mut cat = sc.lock();
-        let snap_ctx = SnapshotReadCtx {
-            mvcc: sc.mvcc(),
-            snap_seq: sc.mvcc().visible_seq(),
-            write_buf: Some(&tx.write_buf),
-        };
-        with_catalog_query_store(
-            &mut cat,
-            Some(snap_ctx),
-            needs_is,
-            user_filter,
-            Some(ctx),
-            |qs| {
-                validate_select_and_columns(qs, stmt, ctx, params.len())?;
-                Ok(())
-            },
-        )?;
-    }
-
-    let lock_mode = match lock_clause.mode {
-        SelectLockMode::Update => LockMode::Exclusive,
-        SelectLockMode::Share => LockMode::Shared,
-    };
-    let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
-
-    // Check eligibility for the Single Base-Table Precision Path (handles LIMIT-bounded locking,
-    // point-PK fast path, NOWAIT, and race-free SKIP LOCKED job queues).
-    // Queries with CTEs route to `exec_locking_select_general` so WHERE/projection subqueries
-    // referencing CTEs retain full CTE bindings.
-    if stmt.ctes.is_empty()
-        && let Some(ref from_ref) = stmt.from
-        && stmt.joins.is_empty()
-        && !stmt.distinct
-        && stmt.group_by.is_empty()
-        && stmt.having.is_none()
-        && !select_has_agg_or_window(stmt)
-        && let TableSource::Named {
-            schema: tbl_schema,
-            name,
-        } = &from_ref.source
-        && !other_tables::is_temporary(from_ref, ctx.config.database.as_deref())
-        && !is_virtual_schema_name(
-            tbl_schema
-                .as_ref()
-                .map(|s| s.name.as_ref())
-                .or(ctx.config.database.as_deref()),
-        )
-    {
-        let qt = QualifiedTable {
-            schema: tbl_schema.clone(),
-            table: name.clone(),
-        };
-        let meta = schema_cache.get_or_load(sc, &qt, ctx.config)?;
-        let alias = from_ref.alias.as_ref().map(|a| a.name.as_ref());
-        let lock_ctx = EvalCtx {
-            dml_target_db: Some(meta.db_name.as_str()),
-            ..ctx
-        };
-        // Ensure all ORDER BY items resolve directly against the table schema (no SELECT alias).
-        let order_by_direct = !crate::exec::order_by_refers_to_select_list(stmt)
-            && stmt.order_by.iter().all(|ob| {
-                validate_single_table_expr_with_alias(
-                    &ob.expr,
-                    Some(&meta.schema),
-                    alias,
-                    lock_ctx,
-                    params,
-                    "order clause",
-                )
-                .is_ok()
-            });
-        if order_by_direct {
-            return exec_locking_select_single_table(
-                tx,
-                sc,
-                &meta,
-                alias,
-                stmt,
-                lock_mode,
-                lock_clause.wait,
-                lock_timeout,
-                lock_ctx,
-                params,
-                user_filter,
-                needs_is,
-            );
-        }
-    }
-
-    exec_locking_select_general(
-        tx,
-        sc,
-        schema_cache,
-        stmt,
-        lock_mode,
-        lock_clause.wait,
-        lock_timeout,
-        ctx,
-        params,
-        user_filter,
-        needs_is,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_locking_select_single_table(
-    tx: &mut ConcurrentTx,
-    sc: &SharedCatalog,
-    meta: &CachedTableMeta,
-    alias: Option<&str>,
-    stmt: &SelectStmt<'_>,
-    lock_mode: LockMode,
-    wait_mode: SelectLockWait,
-    lock_timeout: Duration,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    user_filter: Option<UserTableFilter<'_>>,
-    needs_is: bool,
-) -> Result<QueryOutput, SqlError> {
-    let table_id = meta.table_id;
-    let storage_key = meta.storage_key.as_str();
-    let schema = &meta.schema;
-    let layout_mode = meta.layout_mode;
-
-    let projects_subquery = stmt.projection.iter().any(|item| match item {
-        SelectProjectionItem::Expr { expr, .. } => expr_has_subquery(expr),
-        _ => false,
-    });
-    let project_rows =
-        |tx_ref: &ConcurrentTx, rows: Vec<Vec<Value>>| -> Result<QueryOutput, SqlError> {
-            if projects_subquery {
-                tx_ref.await_seen_commits(sc);
-            }
-            let mut cat = sc.lock();
-            let snap_ctx = SnapshotReadCtx {
-                mvcc: sc.mvcc(),
-                snap_seq: sc.mvcc().visible_seq(),
-                write_buf: Some(&tx_ref.write_buf),
-            };
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                user_filter,
-                Some(ctx),
-                |qs| {
-                    let has_pk_map = qs
-                        .get_table_info(storage_key)
-                        .is_some_and(|info| info.has_pk_map);
-                    let scope = QueryScope::single_table_in_db_with_alias(
-                        Some(meta.db_name.clone()),
-                        (**schema).clone(),
-                        alias,
-                        layout_mode,
-                        has_pk_map,
-                    );
-                    project_locked_rows(qs, None, stmt, &scope, rows, ctx, params)
-                },
-            )
-        };
-
-    let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
-
-    // LIMIT 0 locks zero rows!
-    if resolved_limit.is_some_and(|l| l.count == 0) {
-        return project_rows(tx, Vec::new());
-    }
-
-    let offset = resolved_limit.map_or(0, |l| l.offset);
-    let needed_limit = resolved_limit.map(|l| l.offset.saturating_add(l.count));
-    let has_subquery = stmt.where_clause.as_ref().is_some_and(expr_has_subquery);
-
-    // Point-PK fast path (no subquery, no alias, offset == 0).
-    if !has_subquery
-        && alias.is_none()
-        && offset == 0
-        && let Some(ref w) = stmt.where_clause
-        && let Some(opt_pk) = try_extract_dml_point_pk(w, schema, ctx, params)?
-    {
-        let Some(raw_pk) = opt_pk else {
-            return project_rows(tx, Vec::new());
-        };
-        if !is_synthetic_heap_key(&raw_pk) {
-            let lk = LockKey::PrimaryRow {
-                table_id,
-                key: raw_pk.clone(),
-            };
-            match wait_mode {
-                SelectLockWait::Wait => {
-                    acquire_tx_lock_mode(tx, sc, lk, lock_mode, lock_timeout, ctx.cancel_flag)?;
-                }
-                SelectLockWait::NoWait => {
-                    if try_acquire_tx_lock_mode(tx, sc, lk, lock_mode)? == TryLockResult::Contended
-                    {
-                        return Err(SqlError::lock_nowait());
-                    }
-                }
-                SelectLockWait::SkipLocked => {
-                    if try_acquire_tx_lock_mode(tx, sc, lk, lock_mode)? == TryLockResult::Contended
-                    {
-                        return project_rows(tx, Vec::new());
-                    }
-                }
-            }
-        }
-        let rows = {
-            let mut cat = sc.lock();
-            tx.observe_staged_epoch(&cat);
-            match get_latest_row_overlaid(&mut cat, tx, table_id, storage_key, schema, &raw_pk)? {
-                Some(r) => vec![r],
-                None => Vec::new(),
-            }
-        };
-        return project_rows(tx, rows);
-    }
-
-    let final_rows: Vec<Vec<Value>> = match wait_mode {
-        SelectLockWait::Wait => {
-            let matched = select_and_lock_dml_rows_concurrent(
-                tx,
-                sc,
-                table_id,
-                storage_key,
-                schema,
-                alias,
-                layout_mode,
-                stmt.where_clause.as_ref(),
-                &stmt.order_by,
-                needed_limit,
-                has_subquery,
-                ctx,
-                params,
-                user_filter,
-                lock_mode,
-                lock_timeout,
-            )?;
-            let mut rows: Vec<Vec<Value>> =
-                matched.into_iter().skip(offset).map(|(_, r)| r).collect();
-            if let Some(lim) = resolved_limit {
-                rows.truncate(lim.count);
-            }
-            rows
-        }
-        SelectLockWait::NoWait => {
-            let mut locked_pks: HashSet<Vec<u8>> = HashSet::new();
-            let matched = loop {
-                ctx.check_cancelled()?;
-                if has_subquery {
-                    tx.await_seen_commits(sc);
-                }
-                let (selected, to_lock) = {
-                    let mut cat = sc.lock();
-                    tx.observe_latest_rows(sc, &cat);
-                    let mut matched = scan_and_filter_single_table_latest(
-                        &mut cat,
-                        sc,
-                        tx,
-                        table_id,
-                        storage_key,
-                        schema,
-                        alias,
-                        layout_mode,
-                        stmt.where_clause.as_ref(),
-                        has_subquery,
-                        ctx,
-                        params,
-                        user_filter,
-                        needs_is,
-                    )?;
-                    sort_and_limit_dml_rows_with_alias(
-                        &mut matched,
-                        schema,
-                        alias,
-                        &stmt.order_by,
-                        needed_limit,
-                        ctx,
-                        params,
-                    )?;
-                    let mut to_lock: Vec<Vec<u8>> = matched
-                        .iter()
-                        .map(|(ck, _)| ck)
-                        .filter(|ck| !is_synthetic_heap_key(ck) && !locked_pks.contains(*ck))
-                        .cloned()
-                        .collect();
-                    to_lock.sort();
-                    to_lock.dedup();
-                    (matched, to_lock)
-                }; // Release L2!
-
-                if to_lock.is_empty() {
-                    break selected;
-                }
-                for ck in to_lock {
-                    let lk = LockKey::PrimaryRow {
-                        table_id,
-                        key: ck.clone(),
-                    };
-                    if try_acquire_tx_lock_mode(tx, sc, lk, lock_mode)? == TryLockResult::Contended
-                    {
-                        return Err(SqlError::lock_nowait());
-                    }
-                    locked_pks.insert(ck);
-                }
-            };
-            let mut rows: Vec<Vec<Value>> =
-                matched.into_iter().skip(offset).map(|(_, r)| r).collect();
-            if let Some(lim) = resolved_limit {
-                rows.truncate(lim.count);
-            }
-            rows
-        }
-        SelectLockWait::SkipLocked => {
-            if has_subquery {
-                tx.await_seen_commits(sc);
-            }
-            let mut candidates = {
-                let mut cat = sc.lock();
-                tx.observe_latest_rows(sc, &cat);
-                scan_and_filter_single_table_latest(
-                    &mut cat,
-                    sc,
-                    tx,
-                    table_id,
-                    storage_key,
-                    schema,
-                    alias,
-                    layout_mode,
-                    stmt.where_clause.as_ref(),
-                    has_subquery,
-                    ctx,
-                    params,
-                    user_filter,
-                    needs_is,
-                )?
-            }; // Release L2!
-            sort_and_limit_dml_rows_with_alias(
-                &mut candidates,
-                schema,
-                alias,
-                &stmt.order_by,
-                None,
-                ctx,
-                params,
-            )?;
-
-            let mut accepted: Vec<KeyedRow> = Vec::new();
-            let mut accepted_pks: HashSet<Vec<u8>> = HashSet::new();
-
-            for (ck, row) in candidates {
-                ctx.check_cancelled()?;
-                if needed_limit.is_some_and(|lim| accepted.len() >= lim) {
-                    break;
-                }
-                if accepted_pks.contains(&ck) {
-                    continue;
-                }
-                if is_synthetic_heap_key(&ck) {
-                    accepted_pks.insert(ck.clone());
-                    accepted.push((ck, row));
-                    continue;
-                }
-
-                let lk = LockKey::PrimaryRow {
-                    table_id,
-                    key: ck.clone(),
-                };
-                let try_res = try_acquire_tx_lock_mode(tx, sc, lk.clone(), lock_mode)?;
-                if try_res == TryLockResult::Contended {
-                    continue;
-                }
-                let newly_acquired = try_res == TryLockResult::NewlyAcquired;
-
-                // Re-verify row existence and WHERE under brief L2 right after locking.
-                if has_subquery {
-                    tx.await_seen_commits(sc);
-                }
-                let verified_row: Option<Vec<Value>> = {
-                    let mut cat = sc.lock();
-                    tx.observe_staged_epoch(&cat);
-                    match get_latest_row_overlaid(&mut cat, tx, table_id, storage_key, schema, &ck)?
-                    {
-                        None => None,
-                        Some(latest_row) => {
-                            let still_matches = match stmt.where_clause.as_ref() {
-                                None => true,
-                                Some(w) if has_subquery => {
-                                    let snap_ctx = SnapshotReadCtx {
-                                        mvcc: sc.mvcc(),
-                                        snap_seq: sc.mvcc().visible_seq(),
-                                        write_buf: Some(&tx.write_buf),
-                                    };
-                                    with_catalog_query_store(
-                                        &mut cat,
-                                        Some(snap_ctx),
-                                        needs_is,
-                                        user_filter,
-                                        Some(ctx),
-                                        |qs| {
-                                            let mut sq_cache = DmlSubqueryCache::new();
-                                            eval_single_table_where_with_cache_and_alias(
-                                                qs,
-                                                w,
-                                                schema,
-                                                alias,
-                                                &latest_row,
-                                                ctx,
-                                                params,
-                                                &mut sq_cache,
-                                            )
-                                        },
-                                    )?
-                                }
-                                Some(w) => eval_single_table_where_with_alias(
-                                    w,
-                                    schema,
-                                    alias,
-                                    &latest_row,
-                                    ctx,
-                                    params,
-                                )?,
-                            };
-                            if still_matches {
-                                Some(latest_row)
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                }; // Release L2 BEFORE touching L1!
-
-                if let Some(latest_row) = verified_row {
-                    accepted_pks.insert(ck.clone());
-                    accepted.push((ck, latest_row));
-                } else if newly_acquired {
-                    sc.lock_mgr().release_key(tx.tx_id, &lk);
-                    tx.write_buf.unrecord_stmt_lock(&lk);
-                }
-            }
-
-            if !stmt.order_by.is_empty() && accepted.len() > 1 {
-                sort_and_limit_dml_rows_with_alias(
-                    &mut accepted,
-                    schema,
-                    alias,
-                    &stmt.order_by,
-                    None,
-                    ctx,
-                    params,
-                )?;
-            }
-            let mut rows: Vec<Vec<Value>> =
-                accepted.into_iter().skip(offset).map(|(_, r)| r).collect();
-            if let Some(lim) = resolved_limit {
-                rows.truncate(lim.count);
-            }
-            rows
-        }
-    };
-
-    project_rows(tx, final_rows)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_and_filter_single_table_latest(
-    cat: &mut Catalog,
-    sc: &SharedCatalog,
-    tx: &ConcurrentTx,
-    table_id: u32,
-    storage_key: &str,
-    schema: &TableSchema,
-    alias: Option<&str>,
-    layout_mode: TableLayoutMode,
-    where_clause: Option<&Expr<'_>>,
-    has_subquery: bool,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    user_filter: Option<UserTableFilter<'_>>,
-    needs_is: bool,
-) -> Result<Vec<KeyedRow>, SqlError> {
-    let all = scan_latest_canonical_rows(
-        cat,
-        storage_key,
-        schema,
-        layout_mode,
-        table_id,
-        &tx.write_buf,
-    )?;
-    let Some(w) = where_clause else {
-        return Ok(all);
-    };
-    if has_subquery {
-        let snap_ctx = SnapshotReadCtx {
-            mvcc: sc.mvcc(),
-            snap_seq: sc.mvcc().visible_seq(),
-            write_buf: Some(&tx.write_buf),
-        };
-        with_catalog_query_store(
-            cat,
-            Some(snap_ctx),
-            needs_is,
-            user_filter,
-            Some(ctx),
-            |qs| {
-                let mut out = Vec::new();
-                let mut sq_cache = DmlSubqueryCache::new();
-                for (ck, row) in all {
-                    if eval_single_table_where_with_cache_and_alias(
-                        qs,
-                        w,
-                        schema,
-                        alias,
-                        &row,
-                        ctx,
-                        params,
-                        &mut sq_cache,
-                    )? {
-                        out.push((ck, row));
-                    }
-                }
-                Ok(out)
-            },
-        )
-    } else {
-        let mut out = Vec::new();
-        for (ck, row) in all {
-            if eval_single_table_where_with_alias(w, schema, alias, &row, ctx, params)? {
-                out.push((ck, row));
-            }
-        }
-        Ok(out)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_locking_select_general(
-    tx: &mut ConcurrentTx,
-    sc: &SharedCatalog,
-    schema_cache: &mut SessionSchemaCache,
-    stmt: &SelectStmt<'_>,
-    lock_mode: LockMode,
-    wait_mode: SelectLockWait,
-    lock_timeout: Duration,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    user_filter: Option<UserTableFilter<'_>>,
-    needs_is: bool,
-) -> Result<QueryOutput, SqlError> {
-    let Some(ref from_ref) = stmt.from else {
-        unreachable!("checked from.is_some()");
-    };
-    // Collect user base table metadata per FROM/JOIN slot.
-    let mut slot_metas: Vec<Option<CachedTableMeta>> = Vec::with_capacity(1 + stmt.joins.len());
-    let cte_names: HashSet<String> = stmt
-        .ctes
-        .iter()
-        .map(|c| c.name.name.to_ascii_lowercase())
-        .collect();
-    let mut collect_slot = |tr: &TableRef<'_>| -> Result<Option<CachedTableMeta>, SqlError> {
-        if let TableSource::Named { schema, name } = &tr.source
-            && (schema.is_some() || !cte_names.contains(&name.name.to_ascii_lowercase()))
-            && !other_tables::is_temporary(tr, ctx.config.database.as_deref())
-            && !is_virtual_schema_name(
-                schema
-                    .as_ref()
-                    .map(|s| s.name.as_ref())
-                    .or(ctx.config.database.as_deref()),
-            )
-        {
-            let qt = QualifiedTable {
-                schema: schema.clone(),
-                table: name.clone(),
-            };
-            // Locking reads on views are rejected upfront by `reject_locking_read_on_views`;
-            // guard here too so a view can never silently bypass row locking.
-            match schema_cache.get_or_load(sc, &qt, ctx.config) {
-                Ok(meta) => Ok(Some(meta)),
-                Err(e) if e.errno == 1288 => Err(SqlError::unsupported(
-                    "Locking reads on views are not supported",
-                    stmt.lock.map(|l| l.span).or(Some(tr.span)),
-                )),
-                Err(e) => Err(e),
-            }
-        } else {
-            Ok(None)
-        }
-    };
-    slot_metas.push(collect_slot(from_ref)?);
-    for j in &stmt.joins {
-        slot_metas.push(collect_slot(&j.table)?);
-    }
-
-    let has_any_base_table = slot_metas.iter().any(Option::is_some);
-    if !has_any_base_table {
-        tx.await_seen_commits(sc);
-        let mut cat = sc.lock();
-        let snap_ctx = SnapshotReadCtx {
-            mvcc: sc.mvcc(),
-            snap_seq: sc.mvcc().visible_seq(),
-            write_buf: Some(&tx.write_buf),
-        };
-        return with_catalog_query_store(
-            &mut cat,
-            Some(snap_ctx),
-            needs_is,
-            user_filter,
-            Some(ctx),
-            |qs| execute_select(qs, stmt, ctx, params),
-        );
-    }
-
-    let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
-
-    // `LIMIT 0` locks zero rows and returns empty resultset with inferred column metadata.
-    if resolved_limit.is_some_and(|l| l.count == 0) {
-        let mut cat = sc.lock();
-        let snap_ctx = SnapshotReadCtx {
-            mvcc: sc.mvcc(),
-            snap_seq: sc.mvcc().visible_seq(),
-            write_buf: Some(&tx.write_buf),
-        };
-        return with_catalog_query_store(
-            &mut cat,
-            Some(snap_ctx),
-            needs_is,
-            user_filter,
-            Some(ctx),
-            |qs| {
-                let prematerialized_ctes =
-                    materialize_ctes_for_select(qs, &stmt.ctes, ctx, params)?;
-                let empty_slots: Vec<Option<Vec<KeyedRow>>> = slot_metas
-                    .iter()
-                    .map(|m| m.as_ref().map(|_| Vec::new()))
-                    .collect();
-                let (scope, _) = eval_keyed_join_with_store(
-                    qs,
-                    prematerialized_ctes.as_ref(),
-                    from_ref,
-                    &stmt.joins,
-                    stmt.where_clause.as_ref(),
-                    &empty_slots,
-                    ctx,
-                    params,
-                )?;
-                execute_select_from_locked_rows(
-                    qs,
-                    prematerialized_ctes.as_ref(),
-                    stmt,
-                    &scope,
-                    Vec::new(),
-                    ctx,
-                    params,
-                )
-            },
-        );
-    }
-
-    // Snapshot pre-statement user variables when CTEs are present so that if a concurrent writer
-    // commits while we wait on a row lock (`sc.mvcc().visible_seq()` advances), we can cleanly
-    // re-materialize CTEs against the freshly committed state without double-applying `@var :=`
-    // assignments; when no concurrent commit occurs, CTEs stay materialized once across passes.
-    let saved_user_vars: Option<HashMap<String, Value>> = if !stmt.ctes.is_empty() {
-        ctx.user_vars.map(|uv| uv.borrow().clone())
-    } else {
-        None
-    };
-    let mut prematerialized_ctes: Option<crate::exec::CteScope> = None;
-    let mut cte_visible_seq: Option<u64> = None;
-
-    let is_simple_row_level = !stmt.distinct
-        && stmt.group_by.is_empty()
-        && stmt.having.is_none()
-        && !select_has_agg_or_window(stmt);
-    let offset = resolved_limit.map_or(0, |l| l.offset);
-    let needed = resolved_limit.map(|l| l.offset.saturating_add(l.count));
-
-    let extract_row_keys = |jr: &crate::exec::KeyedJoinRow| -> Vec<(u32, Vec<u8>)> {
-        let mut keys = Vec::new();
-        for (slot_idx, key_opt) in jr.keys.iter().enumerate() {
-            if let (Some(ck), Some(meta)) = (key_opt, &slot_metas[slot_idx])
-                && !is_synthetic_heap_key(ck)
-            {
-                keys.push((meta.table_id, ck.clone()));
-            }
-        }
-        keys.sort();
-        keys.dedup();
-        keys
-    };
-
-    // Strict L0 -> L1 -> L2 lock-and-reverify loop:
-    // - Never falls back to an unlocked read.
-    // - Resolves projection aliases & positional ORDER BY via `sort_keyed_join_rows_for_select`.
-    // - Applies ORDER BY + LIMIT before acquiring locks so NOWAIT/Wait lock only <= needed rows.
-    // - Re-verifies under L2 after locking (refreshing CTEs whenever visible_seq advanced) so
-    //   concurrent commits can neither slip unlocked rows in nor leave stale CTE filters behind.
-    // - Releases any newly-acquired-by-this-statement locks that were excluded from the final
-    //   result set after a lock wait / CTE refresh (preserving locks held prior to this statement).
-    let mut locked_keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
-    let mut newly_acquired_keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
-    let mut skipped_keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
-
-    loop {
-        ctx.check_cancelled()?;
-
-        enum LockingProbe {
-            Done(QueryOutput, HashSet<(u32, Vec<u8>)>),
-            NeedWaitOrNoWait(Vec<(u32, Vec<u8>)>),
-            /// Ordered per-row remaining unlocked keys for every non-skipped row in `jrows`.
-            /// Empty inner `Vec` means that row is already fully locked (or has no lock keys,
-            /// e.g. a NULL-extended outer-join row), preserving exact row order for `LIMIT`.
-            NeedSkipLocked(Vec<Vec<(u32, Vec<u8>)>>),
-        }
-
-        tx.await_seen_commits(sc);
-        let probe = {
-            let mut cat = sc.lock();
-            tx.observe_latest_rows(sc, &cat);
-            let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
-                Vec::with_capacity(slot_metas.len());
-            for m in &slot_metas {
-                if let Some(meta) = m {
-                    let rows = scan_latest_canonical_rows(
-                        &mut cat,
-                        &meta.storage_key,
-                        &meta.schema,
-                        meta.layout_mode,
-                        meta.table_id,
-                        &tx.write_buf,
-                    )?;
-                    table_rows_by_slot.push(Some(rows));
-                } else {
-                    table_rows_by_slot.push(None);
-                }
-            }
-            let cur_seq = sc.mvcc().visible_seq();
-            let snap_ctx = SnapshotReadCtx {
-                mvcc: sc.mvcc(),
-                snap_seq: cur_seq,
-                write_buf: Some(&tx.write_buf),
-            };
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                user_filter,
-                Some(ctx),
-                |qs| -> Result<LockingProbe, SqlError> {
-                    if !stmt.ctes.is_empty() && cte_visible_seq != Some(cur_seq) {
-                        if cte_visible_seq.is_some()
-                            && let (Some(uv_cell), Some(saved)) =
-                                (ctx.user_vars, saved_user_vars.as_ref())
-                        {
-                            *uv_cell.borrow_mut() = saved.clone();
-                        }
-                        prematerialized_ctes =
-                            materialize_ctes_for_select(qs, &stmt.ctes, ctx, params)?;
-                        cte_visible_seq = Some(cur_seq);
-                    }
-                    let active_ctes = prematerialized_ctes.as_ref();
-                    let (scope, mut jrows) = eval_keyed_join_with_store(
-                        qs,
-                        active_ctes,
-                        from_ref,
-                        &stmt.joins,
-                        stmt.where_clause.as_ref(),
-                        &table_rows_by_slot,
-                        ctx,
-                        params,
-                    )?;
-                    if is_simple_row_level && !stmt.order_by.is_empty() && jrows.len() > 1 {
-                        sort_keyed_join_rows_for_select(
-                            qs,
-                            active_ctes,
-                            stmt,
-                            &scope,
-                            &mut jrows,
-                            ctx,
-                            params,
-                        )?;
-                    }
-
-                    if wait_mode == SelectLockWait::SkipLocked {
-                        // Exclude any join row touching a key already observed as contended.
-                        if !skipped_keys.is_empty() {
-                            jrows.retain(|jr| {
-                                !jr.keys.iter().enumerate().any(|(slot_idx, key_opt)| {
-                                    if let (Some(ck), Some(meta)) = (key_opt, &slot_metas[slot_idx])
-                                    {
-                                        skipped_keys.contains(&(meta.table_id, ck.clone()))
-                                    } else {
-                                        false
-                                    }
-                                })
-                            });
-                        }
-
-                        if is_simple_row_level {
-                            let target_len = needed.map_or(jrows.len(), |lim| lim.min(jrows.len()));
-                            let all_target_locked = jrows[..target_len].iter().all(|jr| {
-                                extract_row_keys(jr).iter().all(|k| locked_keys.contains(k))
-                            });
-                            if all_target_locked {
-                                // Retain locks for ALL matched rows in `0..target_len` (including
-                                // `OFFSET` rows `0..offset`), releasing only locks on rows excluded
-                                // by a lock-wait / concurrent commit / CTE refresh.
-                                let kept_keys: HashSet<(u32, Vec<u8>)> = jrows[..target_len]
-                                    .iter()
-                                    .flat_map(&extract_row_keys)
-                                    .collect();
-                                let mut final_rows: Vec<Vec<Value>> = jrows
-                                    .into_iter()
-                                    .take(target_len)
-                                    .skip(offset)
-                                    .map(|jr| jr.row)
-                                    .collect();
-                                if let Some(lim) = resolved_limit {
-                                    final_rows.truncate(lim.count);
-                                }
-                                let out = project_locked_rows(
-                                    qs,
-                                    active_ctes,
-                                    stmt,
-                                    &scope,
-                                    final_rows,
-                                    ctx,
-                                    params,
-                                )?;
-                                return Ok(LockingProbe::Done(out, kept_keys));
-                            }
-                            let ordered_candidates: Vec<Vec<(u32, Vec<u8>)>> = jrows
-                                .iter()
-                                .map(|jr| {
-                                    extract_row_keys(jr)
-                                        .into_iter()
-                                        .filter(|k| !locked_keys.contains(k))
-                                        .collect()
-                                })
-                                .collect();
-                            return Ok(LockingProbe::NeedSkipLocked(ordered_candidates));
-                        }
-
-                        // Grouped / DISTINCT / HAVING / aggregate / window SKIP LOCKED:
-                        // every contributing base-table row must be locked (contended rows skipped).
-                        let all_locked = jrows
-                            .iter()
-                            .all(|jr| extract_row_keys(jr).iter().all(|k| locked_keys.contains(k)));
-                        if all_locked {
-                            let kept_keys: HashSet<(u32, Vec<u8>)> =
-                                jrows.iter().flat_map(&extract_row_keys).collect();
-                            let rows: Vec<Vec<Value>> =
-                                jrows.into_iter().map(|jr| jr.row).collect();
-                            let out = execute_select_from_locked_rows(
-                                qs,
-                                active_ctes,
-                                stmt,
-                                &scope,
-                                rows,
-                                ctx,
-                                params,
-                            )?;
-                            return Ok(LockingProbe::Done(out, kept_keys));
-                        }
-                        let ordered_candidates: Vec<Vec<(u32, Vec<u8>)>> = jrows
-                            .iter()
-                            .map(|jr| {
-                                extract_row_keys(jr)
-                                    .into_iter()
-                                    .filter(|k| !locked_keys.contains(k))
-                                    .collect()
-                            })
-                            .collect();
-                        return Ok(LockingProbe::NeedSkipLocked(ordered_candidates));
-                    }
-
-                    // Wait or NoWait: bound simple row-level locking strictly to `<= offset + count`.
-                    if is_simple_row_level && let Some(lim) = needed {
-                        jrows.truncate(lim);
-                    }
-
-                    let mut to_lock: Vec<(u32, Vec<u8>)> = Vec::new();
-                    for jr in &jrows {
-                        for k in extract_row_keys(jr) {
-                            if !locked_keys.contains(&k) {
-                                to_lock.push(k);
-                            }
-                        }
-                    }
-                    to_lock.sort();
-                    to_lock.dedup();
-
-                    if to_lock.is_empty() {
-                        // `jrows` is already bounded to `0..(offset + count)` for row-level reads;
-                        // keep locks on all matched rows including `OFFSET` rows while releasing
-                        // locks on any rows excluded after a lock wait / CTE refresh.
-                        let kept_keys: HashSet<(u32, Vec<u8>)> =
-                            jrows.iter().flat_map(&extract_row_keys).collect();
-                        let out = if is_simple_row_level {
-                            let mut final_rows: Vec<Vec<Value>> =
-                                jrows.into_iter().skip(offset).map(|jr| jr.row).collect();
-                            if let Some(lim) = resolved_limit {
-                                final_rows.truncate(lim.count);
-                            }
-                            project_locked_rows(
-                                qs,
-                                active_ctes,
-                                stmt,
-                                &scope,
-                                final_rows,
-                                ctx,
-                                params,
-                            )?
-                        } else {
-                            let rows: Vec<Vec<Value>> =
-                                jrows.into_iter().map(|jr| jr.row).collect();
-                            execute_select_from_locked_rows(
-                                qs,
-                                active_ctes,
-                                stmt,
-                                &scope,
-                                rows,
-                                ctx,
-                                params,
-                            )?
-                        };
-                        return Ok(LockingProbe::Done(out, kept_keys));
-                    }
-
-                    Ok(LockingProbe::NeedWaitOrNoWait(to_lock))
-                },
-            )?
-        }; // Release L2 BEFORE touching L1!
-
-        match probe {
-            LockingProbe::Done(out, kept_keys) => {
-                // Release any locks newly acquired during this statement whose rows were later
-                // excluded after a lock wait / concurrent commit / CTE refresh, while leaving all
-                // locks already held by `tx` prior to this statement completely untouched.
-                for (tid, ck) in newly_acquired_keys {
-                    if !kept_keys.contains(&(tid, ck.clone())) {
-                        let lk = LockKey::PrimaryRow {
-                            table_id: tid,
-                            key: ck,
-                        };
-                        sc.lock_mgr().release_key(tx.tx_id, &lk);
-                        tx.write_buf.unrecord_stmt_lock(&lk);
-                    }
-                }
-                return Ok(out);
-            }
-            LockingProbe::NeedWaitOrNoWait(to_lock) => {
-                for (tid, ck) in to_lock {
-                    let lk = LockKey::PrimaryRow {
-                        table_id: tid,
-                        key: ck.clone(),
-                    };
-                    match wait_mode {
-                        SelectLockWait::Wait => {
-                            if acquire_tx_lock_mode(
-                                tx,
-                                sc,
-                                lk,
-                                lock_mode,
-                                lock_timeout,
-                                ctx.cancel_flag,
-                            )? == AcquireResult::NewlyAcquired
-                            {
-                                newly_acquired_keys.insert((tid, ck.clone()));
-                            }
-                        }
-                        SelectLockWait::NoWait => {
-                            match try_acquire_tx_lock_mode(tx, sc, lk, lock_mode)? {
-                                TryLockResult::Contended => return Err(SqlError::lock_nowait()),
-                                TryLockResult::NewlyAcquired => {
-                                    newly_acquired_keys.insert((tid, ck.clone()));
-                                }
-                                TryLockResult::AlreadyHeld | TryLockResult::Upgraded => {}
-                            }
-                        }
-                        SelectLockWait::SkipLocked => unreachable!(),
-                    }
-                    locked_keys.insert((tid, ck));
-                }
-            }
-            LockingProbe::NeedSkipLocked(ordered_candidates) => {
-                // Process rows strictly in order so a later lock-free (outer-join NULL) row
-                // NEVER counts toward `needed` ahead of an earlier unlocked row!
-                let mut satisfied = 0usize;
-                for row_keys in ordered_candidates {
-                    ctx.check_cancelled()?;
-                    if is_simple_row_level && needed.is_some_and(|lim| satisfied >= lim) {
-                        break;
-                    }
-                    if row_keys.is_empty() {
-                        satisfied += 1;
-                        continue;
-                    }
-                    if row_keys.iter().any(|k| skipped_keys.contains(k)) {
-                        continue;
-                    }
-                    let mut acquired_here: Vec<LockKey> = Vec::new();
-                    let mut contended = false;
-                    for (tid, ck) in &row_keys {
-                        if locked_keys.contains(&(*tid, ck.clone())) {
-                            continue;
-                        }
-                        let lk = LockKey::PrimaryRow {
-                            table_id: *tid,
-                            key: ck.clone(),
-                        };
-                        match try_acquire_tx_lock_mode(tx, sc, lk.clone(), lock_mode)? {
-                            TryLockResult::Contended => {
-                                skipped_keys.insert((*tid, ck.clone()));
-                                contended = true;
-                                break;
-                            }
-                            TryLockResult::NewlyAcquired => acquired_here.push(lk),
-                            TryLockResult::AlreadyHeld | TryLockResult::Upgraded => {}
-                        }
-                    }
-                    if contended {
-                        for lk in acquired_here {
-                            sc.lock_mgr().release_key(tx.tx_id, &lk);
-                            tx.write_buf.unrecord_stmt_lock(&lk);
-                        }
-                        continue;
-                    }
-                    for lk in acquired_here {
-                        if let LockKey::PrimaryRow { table_id, key } = lk {
-                            newly_acquired_keys.insert((table_id, key));
-                        }
-                    }
-                    for k in row_keys {
-                        locked_keys.insert(k);
-                    }
-                    satisfied += 1;
-                }
-            }
-        }
-    }
 }
 
 fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
