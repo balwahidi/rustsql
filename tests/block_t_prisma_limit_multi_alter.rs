@@ -554,8 +554,18 @@ fn multi_action_alter_table_prisma_dependent_renames_and_atomicity() {
                 ADD CONSTRAINT chk_score CHECK (score >= 0)",
         )
         .unwrap();
-        s.execute_one("ALTER TABLE User RENAME COLUMN score TO points")
-            .unwrap();
+        // MySQL 8.4: a column that a CHECK constraint reads is renamed only without it.
+        assert_eq!(
+            s.execute_one("ALTER TABLE User RENAME COLUMN score TO points")
+                .unwrap_err()
+                .errno,
+            3959
+        );
+        s.execute_one(
+            "ALTER TABLE User DROP CHECK chk_score, RENAME COLUMN score TO points, \
+             ADD CONSTRAINT chk_score CHECK (points >= 0)",
+        )
+        .unwrap();
         s.execute_one("ALTER TABLE User MODIFY COLUMN points BIGINT NOT NULL DEFAULT 25")
             .unwrap();
         s.execute_one("INSERT INTO User (id, name) VALUES (4, 'dave')")

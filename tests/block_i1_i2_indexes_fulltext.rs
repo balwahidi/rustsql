@@ -495,15 +495,22 @@ fn generated_columns_alter_fk_cascade_and_dump_import() {
             Value::Int(45)
         );
 
-        // ALTER TABLE RENAME COLUMN & CHANGE COLUMN rewrite generated col expressions.
-        exec_ok(&mut s, "ALTER TABLE c RENAME COLUMN pid TO parent_id");
-        exec_ok(
+        // MySQL 8.4 refuses to rename a column that a generated column reads.
+        assert_err_code(&mut s, "ALTER TABLE c RENAME COLUMN pid TO parent_id", 3108);
+        assert_err_code(
             &mut s,
-            "ALTER TABLE c ADD COLUMN tag VARCHAR(32) AS (CONCAT('P', parent_id)) VIRTUAL",
+            "ALTER TABLE c CHANGE COLUMN pid parent_id INT NOT NULL",
+            3108,
         );
         exec_ok(
             &mut s,
-            "ALTER TABLE c CHANGE COLUMN parent_id ref_id INT NOT NULL",
+            "ALTER TABLE c DROP COLUMN p_triple, DROP COLUMN p_double, RENAME COLUMN pid TO ref_id",
+        );
+        exec_ok(
+            &mut s,
+            "ALTER TABLE c ADD COLUMN p_double INT AS (ref_id * 2) STORED, \
+             ADD COLUMN p_triple INT AS (ref_id * 3) STORED, \
+             ADD COLUMN tag VARCHAR(32) AS (CONCAT('P', ref_id)) VIRTUAL",
         );
         assert_eq!(
             query_rows(&mut s, "SELECT ref_id, p_double, p_triple, tag FROM c"),
@@ -834,9 +841,23 @@ fn functional_indexes_explain_order_alter_and_dump() {
         assert_eq!(is_stats[0][0], Value::Null);
         assert!(val_to_string(&is_stats[0][1]).contains('+'));
 
-        // RENAME COLUMN & CHANGE COLUMN rewrite functional index expressions.
-        exec_ok(&mut s, "ALTER TABLE users RENAME COLUMN email TO mail");
-        exec_ok(&mut s, "ALTER TABLE users CHANGE COLUMN a x INT NOT NULL");
+        // MySQL 8.4 refuses to rename a column that a functional index reads.
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE users RENAME COLUMN email TO mail",
+            3837,
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE users CHANGE COLUMN a x INT NOT NULL",
+            3837,
+        );
+        exec_ok(
+            &mut s,
+            "ALTER TABLE users DROP INDEX uk_email_lower, DROP INDEX idx_sum, \
+             RENAME COLUMN email TO mail, CHANGE COLUMN a x INT NOT NULL, \
+             ADD UNIQUE KEY uk_email_lower ((LOWER(mail))), ADD KEY idx_sum ((x + b))",
+        );
         assert_err_code(
             &mut s,
             "INSERT INTO users VALUES (6, 'bob@example.com', 1, 1, NULL)",
@@ -2581,7 +2602,8 @@ fn round2_audit_regressions() {
         assert_eq!(err_upd.message, expected);
     }
 
-    // #7: admin::preview_alter rewrites generated column and functional index expr_sql on RENAME.
+    // #7: admin::preview_alter rewrites generated column and functional index expr_sql when the
+    // table is renamed. MySQL 8.4 does not rename a column that one of them reads.
     {
         let dir = TempDirGuard::new("r2_preview_alter");
         let mut s = Session::open(dir.path()).unwrap();
@@ -2603,7 +2625,11 @@ fn round2_audit_regressions() {
                 )
             })
             .unwrap();
-        assert!(p_col.safe_to_execute, "{p_col:?}");
+        assert!(!p_col.safe_to_execute, "{p_col:?}");
+        assert_eq!(
+            p_col.precheck_errors,
+            ["Column 'first_name' has a generated column dependency."]
+        );
         let p_tbl = s
             .with_catalog_mut(|c| {
                 rustsql::admin::preview_alter(c, "ALTER TABLE r2_prev RENAME TO r2_prev_new")

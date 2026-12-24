@@ -1132,7 +1132,8 @@ impl Session {
                     ..
                 } => return Err(no_fulltext()),
                 AlterTableAction::RenameTable(name) => {
-                    if let (Some(db), Some(temp)) = (name.schema_name(), &self.temp) {
+                    let db = name.schema_name().or(self.config.database.as_deref());
+                    if let (Some(db), Some(temp)) = (db, &self.temp) {
                         let known = self.with_catalog(|cat| cat.resolve_database(db));
                         let known = known
                             .ok_or_else(|| SqlError::unknown_database(db, Some(name.span())))?;

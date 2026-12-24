@@ -46,6 +46,7 @@ mod alter_plan;
 mod alter_syntax;
 mod column_access;
 mod column_extra;
+mod constraint_names;
 mod create_like;
 mod ctas;
 mod maintenance;
@@ -71,6 +72,7 @@ mod trigger_access;
 mod upsert_names;
 mod view_access;
 pub(crate) use alter_syntax::{Reshape, reshape};
+use constraint_names::{check_constraint_names, check_renamed_constraints, name_foreign_keys};
 
 use crate::exec::other_tables;
 use crate::exec::{
@@ -90,19 +92,20 @@ use crate::exec::{
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, plan_dml_row_ranges, preview_generated_columns,
     project_locked_rows, retain_matching_rows, rewrite_check_constraint_column,
-    rewrite_check_constraint_table, rows_are_in_stored_form, single_table_scope,
-    sort_keyed_join_rows_for_select, sql_like_match, stores_times_as_text, temporal_text,
-    time_as_text, try_execute_select_wire_text, try_extract_dml_point_pk,
-    validate_check_constraint_expr, validate_deterministic_expr,
-    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
-    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
-    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
-    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
-    validate_stored_check_constraint_expr, validate_upsert_expr,
+    rows_are_in_stored_form, single_table_scope, sort_keyed_join_rows_for_select, sql_like_match,
+    stores_times_as_text, temporal_text, time_as_text, try_execute_select_wire_text,
+    try_extract_dml_point_pk, validate_deterministic_expr, validate_multi_table_expr_with_store,
+    validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
+    validate_single_table_expr, validate_single_table_expr_with_alias,
+    validate_single_table_where_collecting_outer_spans, validate_single_table_where_with_store,
+    validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr,
+    validate_upsert_expr,
 };
 use crate::exec::{
-    check_added_default, check_default_exprs, check_not_read_by_default, default_expr_value,
-    expr_references_column, fill_added_column, fill_default_exprs,
+    add_new_checks, change_check, check_added_default, check_default_exprs,
+    check_not_read_auto_increment, check_not_read_by_default, check_prefix, default_expr_value,
+    expr_references_column, fill_added_column, fill_default_exprs, next_number, rename_table,
+    resolve_constraint,
 };
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -4139,15 +4142,7 @@ impl Session {
                                 Privilege::DROP,
                                 "DROP",
                             )?;
-                            let ndb = new_target.schema_name().unwrap_or(cur_db);
-                            if is_reserved_database_name(ndb) {
-                                return Err(SqlError::db_access_denied(
-                                    user,
-                                    host,
-                                    ndb,
-                                    Some(new_target.span()),
-                                ));
-                            }
+                            let ndb = check_target_db(new_target, db, user, host, false)?;
                             store.check_privilege(
                                 user,
                                 host,
@@ -11746,6 +11741,13 @@ impl Session {
                     Some(user_filter),
                     foreign_key_checks,
                 )?;
+                if self.only_temporary.is_none() {
+                    let default_db = cat.effective_default_db();
+                    let tables = cat
+                        .table_names()
+                        .filter_map(|key| Some((key, cat.get_schema(key).ok()?)));
+                    check_constraint_names(&target.storage_key, &schema, None, tables, default_db)?;
+                }
                 let ctx = EvalCtx {
                     config: &self.config,
                     autocommit: self.autocommit,
@@ -11883,6 +11885,16 @@ impl Session {
                             Some(user_filter),
                             foreign_key_checks,
                         )?;
+                        check_constraint_names(
+                            &target.storage_key,
+                            &schema,
+                            None,
+                            overlay
+                                .staged_entries
+                                .iter()
+                                .map(|(key, e)| (key, &e.schema)),
+                            &eff_default,
+                        )?;
                         let tid = store
                             .create_table_keyed_with_auto_inc_in_tx(
                                 &mut overlay,
@@ -11955,6 +11967,14 @@ impl Session {
                             },
                             Some(user_filter),
                             foreign_key_checks,
+                        )?;
+                        check_constraint_names(
+                            &target.storage_key,
+                            &schema,
+                            None,
+                            cat.table_names()
+                                .filter_map(|key| Some((key, cat.get_schema(key).ok()?))),
+                            cat.effective_default_db(),
                         )?;
                         let tid = cat.create_table_in_db_with_auto_inc(
                             &target.db,
@@ -13039,34 +13059,7 @@ impl Session {
                     }
                     let pre_rename_keys: Vec<String> = tables.keys().cloned().collect();
                     let mut tbl = tables.remove(old_key).expect("validated table exists");
-                    tbl.schema.name = new_display.clone();
-                    for chk in &mut tbl.schema.check_constraints {
-                        chk.expr_sql = rewrite_check_constraint_table(
-                            &chk.expr_sql,
-                            &old_display,
-                            &new_display,
-                        );
-                    }
-                    for col in &mut tbl.schema.columns {
-                        if let Some(ref mut g) = col.generated {
-                            g.expr_sql = rewrite_check_constraint_table(
-                                &g.expr_sql,
-                                &old_display,
-                                &new_display,
-                            );
-                        }
-                    }
-                    for idx in &mut tbl.schema.indexes {
-                        for part in &mut idx.key_parts {
-                            if let IndexKeyPart::Expr { expr_sql, .. } = part {
-                                *expr_sql = rewrite_check_constraint_table(
-                                    expr_sql,
-                                    &old_display,
-                                    &new_display,
-                                );
-                            }
-                        }
-                    }
+                    rename_table(&mut tbl.schema, &new_display);
                     if !old_db.eq_ignore_ascii_case(&new_db) {
                         for fk in &mut tbl.schema.foreign_keys {
                             let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
@@ -13129,6 +13122,7 @@ impl Session {
             CatalogBackend::Owned(cat) => {
                 let eff_default = cat.effective_default_db().to_owned();
                 let resolved = validate_pairs(cat)?;
+                check_renamed_constraints(cat, &resolved)?;
                 if let Some(store) = cat.persistent_store_mut() {
                     let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
                     store
@@ -13170,6 +13164,7 @@ impl Session {
                     let mut cat = sc.lock();
                     let eff_default = cat.effective_default_db().to_owned();
                     let resolved = validate_pairs(&cat)?;
+                    check_renamed_constraints(&cat, &resolved)?;
                     let mut stale = Vec::with_capacity(resolved.len() * 2);
                     for (old_k, new_k) in &resolved {
                         stale.push(old_k.clone());
@@ -13320,6 +13315,7 @@ impl Session {
                         stmt,
                         ctx,
                         Some(user_filter),
+                        self.only_temporary.is_none(),
                     )?;
                     cat.remove_in_memory_table_stats(&res.1);
                     if let Some(db) = stmt.table.schema_name().or(session_db.as_deref()) {
@@ -13400,6 +13396,7 @@ impl Session {
                             stmt,
                             ctx,
                             Some(user_filter),
+                            true,
                         )?;
                         let ai_sync = tables
                             .get(&final_key)
@@ -21740,7 +21737,7 @@ fn build_information_schema_tables(
                 Value::Text(db_name.to_owned()),
                 Value::Text(schema.name.clone()),
                 Value::Text("CHECK".to_owned()),
-                Value::Text("YES".to_owned()),
+                Value::Text(if chk.enforced { "YES" } else { "NO" }.to_owned()),
             ]);
         }
     }
@@ -22394,20 +22391,6 @@ pub(crate) fn allocate_auto_fk_name(table: &str, existing: &[ForeignKeyDef]) -> 
         if !existing
             .iter()
             .any(|fk| fk.name.eq_ignore_ascii_case(&cand))
-        {
-            return cand;
-        }
-        n += 1;
-    }
-}
-
-pub(crate) fn allocate_auto_check_name(table: &str, existing: &[CheckConstraintDef]) -> String {
-    let mut n = 1usize;
-    loop {
-        let cand = format!("{table}_chk_{n}");
-        if !existing
-            .iter()
-            .any(|chk| chk.name.eq_ignore_ascii_case(&cand))
         {
             return cand;
         }
@@ -23524,56 +23507,19 @@ fn validate_create_table_local<'a>(
 
     all_fks.extend(stmt.foreign_keys.iter().cloned());
 
-    // Validate column-level and table-level CHECK constraints against the finalized schema.
-    for col in &stmt.columns {
-        for chk in &col.checks {
-            let chk_name = match &chk.name {
-                Some(ident) => {
-                    if schema.find_check_constraint(ident.name.as_ref()).is_some() {
-                        return Err(SqlError::duplicate_check_constraint(
-                            ident.name.as_ref(),
-                            Some(ident.span),
-                        ));
-                    }
-                    ident.name.as_ref().to_owned()
-                }
-                None => allocate_auto_check_name(&schema.name, &schema.check_constraints),
-            };
-            let canonical_sql = validate_check_constraint_expr(
-                &chk_name,
-                chk.expr_sql.as_ref(),
-                &schema,
-                ctx,
-                Some(col.name.name.as_ref()),
-            )?;
-            schema.check_constraints.push(CheckConstraintDef {
-                name: chk_name,
-                expr_sql: canonical_sql,
-            });
-        }
-    }
-    for chk in &stmt.check_constraints {
-        let chk_name = match &chk.name {
-            Some(ident) => {
-                if schema.find_check_constraint(ident.name.as_ref()).is_some() {
-                    return Err(SqlError::duplicate_check_constraint(
-                        ident.name.as_ref(),
-                        Some(ident.span),
-                    ));
-                }
-                ident.name.as_ref().to_owned()
-            }
-            None => allocate_auto_check_name(&schema.name, &schema.check_constraints),
-        };
-        let canonical_sql =
-            validate_check_constraint_expr(&chk_name, chk.expr_sql.as_ref(), &schema, ctx, None)?;
-        schema.check_constraints.push(CheckConstraintDef {
-            name: chk_name,
-            expr_sql: canonical_sql,
-        });
-    }
+    let column_checks = stmt.columns.iter().flat_map(|col| &col.checks);
+    let checks = column_checks.chain(&stmt.check_constraints);
+    add_new_checks(&mut schema, checks, ctx)?;
 
     Ok((schema, all_fks))
+}
+
+/// The database of a table that a statement names: the current one if it does not say.
+fn database_of<'a>(table: &'a QualifiedTable<'_>, ctx: EvalCtx<'a>) -> Result<&'a str, SqlError> {
+    table
+        .schema_name()
+        .or(ctx.config.database.as_deref())
+        .ok_or_else(|| SqlError::no_database_selected(Some(table.span())))
 }
 
 fn finalize_create_table_fks(
@@ -23585,7 +23531,7 @@ fn finalize_create_table_fks(
     user_filter: Option<UserTableFilter<'_>>,
     foreign_key_checks: bool,
 ) -> Result<TableSchema, SqlError> {
-    for fk_ast in all_fks {
+    for fk_ast in &name_foreign_keys(&schema.name, all_fks)? {
         let fk = validate_fk_against_schemas(
             child_db,
             &schema.name,
@@ -23824,42 +23770,6 @@ fn validate_drop_column_safety(
                     &col_def.name,
                     &fk.name,
                     true,
-                    Some(col_ident.span),
-                ));
-            }
-        }
-    }
-    for chk in &schema.check_constraints {
-        if check_constraint_references_column(&chk.expr_sql, &col_def.name) {
-            return Err(SqlError::check_constraint_uses_column(
-                &chk.name,
-                &col_def.name,
-                Some(col_ident.span),
-            ));
-        }
-    }
-    // Reject dropping a column referenced by another generated column (`3108`).
-    for (other_idx, other_col) in schema.columns.iter().enumerate() {
-        if other_idx == col_idx {
-            continue;
-        }
-        if let Some(ref g) = other_col.generated
-            && check_constraint_references_column(&g.expr_sql, &col_def.name)
-        {
-            return Err(SqlError::generated_col_drop_dep(
-                &col_def.name,
-                Some(col_ident.span),
-            ));
-        }
-    }
-    // Reject dropping a column referenced by a functional index expression (`3837`).
-    for idx in &schema.indexes {
-        for part in &idx.key_parts {
-            if let IndexKeyPart::Expr { expr_sql, .. } = part
-                && check_constraint_references_column(expr_sql, &col_def.name)
-            {
-                return Err(SqlError::drop_column_used_by_functional_index(
-                    &col_def.name,
                     Some(col_ident.span),
                 ));
             }
@@ -24685,34 +24595,8 @@ pub(crate) fn plan_modify_or_change_column(
         }
     }
 
-    // Add any inline CHECK constraints specified on the modified column.
-    for chk in &new_col_ast.checks {
-        let chk_name = match &chk.name {
-            Some(ident) => {
-                if new_schema
-                    .find_check_constraint(ident.name.as_ref())
-                    .is_some()
-                {
-                    return Err(SqlError::duplicate_check_constraint(
-                        ident.name.as_ref(),
-                        Some(ident.span),
-                    ));
-                }
-                ident.name.as_ref().to_owned()
-            }
-            None => allocate_auto_check_name(&new_schema.name, &new_schema.check_constraints),
-        };
-        let canonical_sql = validate_check_constraint_expr(
-            &chk_name,
-            chk.expr_sql.as_ref(),
-            &new_schema,
-            ctx,
-            Some(&new_col_def.name),
-        )?;
-        new_schema.check_constraints.push(CheckConstraintDef {
-            name: chk_name,
-            expr_sql: canonical_sql,
-        });
+    if new_col_def.auto_increment && !old_col.auto_increment {
+        check_not_read_auto_increment(&new_schema)?;
     }
 
     // Re-validate all generated columns, functional indexes, and CHECK constraint expressions against `new_schema`.
@@ -25138,6 +25022,7 @@ fn exec_alter_table_persistent(
         false,
     )?;
     let mut target_db = target.db;
+    let first_db = target_db.clone();
     let mut storage_key = target.storage_key;
     let table_name = stmt.table.table_name();
     let table_span = stmt.table.span();
@@ -25184,6 +25069,14 @@ fn exec_alter_table_persistent(
                 .map_err(SqlError::from)?;
         }
     }
+    if let Some(entry) = overlay.staged_entries.get(&storage_key) {
+        let before = (target_db == first_db).then_some(&schema);
+        let tables = overlay
+            .staged_entries
+            .iter()
+            .map(|(key, e)| (key, &e.schema));
+        check_constraint_names(&storage_key, &entry.schema, before, tables, &eff_default)?;
+    }
     let affected = if plan.copies { row_count } else { 0 };
     Ok((affected, storage_key))
 }
@@ -25226,6 +25119,9 @@ fn exec_alter_table_action_persistent(
             | AlterTableAction::AlterColumnDefault { .. }
             | AlterTableAction::CheckDefaults
             | AlterTableAction::SetColumnVisibility { .. }
+            | AlterTableAction::AddCheck(_)
+            | AlterTableAction::DropCheck { .. }
+            | AlterTableAction::AlterCheck { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let rows = || {
@@ -25426,57 +25322,6 @@ fn exec_alter_table_action_persistent(
                 } else {
                     None
                 };
-                // Validate inline CHECK constraints on the newly added column.
-                let mut new_checks: Vec<CheckConstraintDef> = Vec::new();
-                if !col_ast.checks.is_empty() {
-                    let mut tmp_schema = schema.clone();
-                    tmp_schema.columns.push(col_def.clone());
-                    for chk in &col_ast.checks {
-                        let chk_name = match &chk.name {
-                            Some(ident) => {
-                                if tmp_schema
-                                    .find_check_constraint(ident.name.as_ref())
-                                    .is_some()
-                                {
-                                    return Err(SqlError::duplicate_check_constraint(
-                                        ident.name.as_ref(),
-                                        Some(ident.span),
-                                    ));
-                                }
-                                ident.name.as_ref().to_owned()
-                            }
-                            None => allocate_auto_check_name(
-                                &tmp_schema.name,
-                                &tmp_schema.check_constraints,
-                            ),
-                        };
-                        let canonical_sql = validate_check_constraint_expr(
-                            &chk_name,
-                            chk.expr_sql.as_ref(),
-                            &tmp_schema,
-                            ctx,
-                            Some(&col_def.name),
-                        )?;
-                        let def = CheckConstraintDef {
-                            name: chk_name,
-                            expr_sql: canonical_sql,
-                        };
-                        tmp_schema.check_constraints.push(def.clone());
-                        new_checks.push(def);
-                    }
-                    if row_count > 0 && !is_computed {
-                        let existing = store
-                            .scan_rows_in_tx(Some(&*overlay), &storage_key)
-                            .map_err(SqlError::from)?;
-                        for (_, mut row) in existing {
-                            row.push(backfill.clone());
-                            in_session_zone(ctx, &tmp_schema, &tmp_schema, row, |row| {
-                                eval_check_constraints(&tmp_schema, row, ctx, None)
-                            })?;
-                        }
-                    }
-                }
-
                 let added_rows = if is_computed && row_count > 0 {
                     let col_idx = schema.columns.len();
                     let col_name_owned = col_def.name.clone();
@@ -25486,7 +25331,6 @@ fn exec_alter_table_action_persistent(
                     if let Some(ref fk) = foreign_key {
                         new_schema.foreign_keys.push(fk.clone());
                     }
-                    new_schema.check_constraints.extend(new_checks);
                     let existing = store
                         .scan_rows_in_tx(Some(&*overlay), &storage_key)
                         .map_err(SqlError::from)?;
@@ -25499,8 +25343,7 @@ fn exec_alter_table_action_persistent(
                             row,
                             |row| {
                                 row.push(Value::Null);
-                                fill_added_column(&new_schema, row, rows_done + 1, ctx)?;
-                                eval_check_constraints(&new_schema, row, ctx, None)
+                                fill_added_column(&new_schema, row, rows_done + 1, ctx)
                             },
                         )?);
                     }
@@ -25552,7 +25395,7 @@ fn exec_alter_table_action_persistent(
                         .map_err(SqlError::from)?;
                     affected
                 } else {
-                    let added = store
+                    store
                         .alter_table_add_column_in_tx(
                             overlay,
                             &storage_key,
@@ -25562,13 +25405,7 @@ fn exec_alter_table_action_persistent(
                             unique_index,
                             foreign_key,
                         )
-                        .map_err(SqlError::from)?;
-                    for chk in new_checks {
-                        store
-                            .alter_table_add_check_in_tx(overlay, &storage_key, chk)
-                            .map_err(SqlError::from)?;
-                    }
-                    added
+                        .map_err(SqlError::from)?
                 };
                 Ok(added_rows)
             }
@@ -25597,7 +25434,7 @@ fn exec_alter_table_action_persistent(
                     .map_err(SqlError::from)
             }
             AlterTableAction::RenameTable(new_target) => {
-                let raw_new_db = new_target.schema_name().unwrap_or(&target_db);
+                let raw_new_db = database_of(new_target, ctx)?;
                 if is_reserved_database_name(raw_new_db) {
                     return Err(SqlError::db_access_denied(
                         user,
@@ -25887,13 +25724,13 @@ fn exec_alter_table_action_persistent(
                         .check_constraints
                         .iter()
                         .map(|chk| CheckConstraintDef {
-                            name: chk.name.clone(),
                             expr_sql: rewrite_check_constraint_column(
                                 &chk.expr_sql,
                                 &schema.name,
                                 &old_col.name,
                                 new_cname,
                             ),
+                            ..chk.clone()
                         })
                         .collect();
                     let updated_gen_exprs: Vec<(usize, String)> = schema
@@ -25983,68 +25820,6 @@ fn exec_alter_table_action_persistent(
                         None,
                     )
                     .map_err(SqlError::from)
-            }
-            AlterTableAction::AddCheck(chk_ast) => {
-                let chk_name = match &chk_ast.name {
-                    Some(ident) => {
-                        if schema.find_check_constraint(ident.name.as_ref()).is_some() {
-                            return Err(SqlError::duplicate_check_constraint(
-                                ident.name.as_ref(),
-                                Some(ident.span),
-                            ));
-                        }
-                        ident.name.as_ref().to_owned()
-                    }
-                    None => allocate_auto_check_name(&schema.name, &schema.check_constraints),
-                };
-                let canonical_sql = validate_check_constraint_expr(
-                    &chk_name,
-                    chk_ast.expr_sql.as_ref(),
-                    &schema,
-                    ctx,
-                    None,
-                )?;
-                let mut tmp_schema = schema.clone();
-                let chk_def = CheckConstraintDef {
-                    name: chk_name,
-                    expr_sql: canonical_sql,
-                };
-                tmp_schema.check_constraints.push(chk_def.clone());
-                let existing = store
-                    .scan_rows_in_tx(Some(&*overlay), &storage_key)
-                    .map_err(SqlError::from)?;
-                for (_, row) in existing {
-                    in_session_zone(ctx, &tmp_schema, &tmp_schema, row, |row| {
-                        eval_check_constraints(&tmp_schema, row, ctx, Some(chk_ast.span))
-                    })?;
-                }
-                store
-                    .alter_table_add_check_in_tx(overlay, &storage_key, chk_def)
-                    .map_err(SqlError::from)?;
-                Ok(0)
-            }
-            AlterTableAction::DropCheck {
-                name,
-                is_generic_constraint: is_constraint,
-            } => {
-                if let Some((pos, _)) = schema.find_check_constraint(name.name.as_ref()) {
-                    store
-                        .alter_table_drop_check_in_tx(overlay, &storage_key, pos)
-                        .map_err(SqlError::from)?;
-                    Ok(0)
-                } else if *is_constraint
-                    && let Some((fk_pos, _)) = schema.find_foreign_key(name.name.as_ref())
-                {
-                    store
-                        .alter_table_drop_foreign_key_in_tx(overlay, &storage_key, fk_pos)
-                        .map_err(SqlError::from)?;
-                    Ok(0)
-                } else {
-                    Err(SqlError::constraint_does_not_exist(
-                        name.name.as_ref(),
-                        Some(name.span),
-                    ))
-                }
             }
             AlterTableAction::Option(option) => {
                 let mut rows = || -> Result<Vec<Vec<Value>>, SqlError> {
@@ -26206,6 +25981,7 @@ fn exec_alter_table_in_memory(
     stmt: &AlterTableStmt<'_>,
     ctx: EvalCtx<'_>,
     user_filter: Option<UserTableFilter<'_>>,
+    unique_names: bool,
 ) -> Result<(u64, String), SqlError> {
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
@@ -26227,11 +26003,22 @@ fn exec_alter_table_in_memory(
     };
     let row_count = table.row_count() as u64;
     let plan = plan_alter(&table.schema, &stmt.actions, ctx.config.foreign_key_checks)?;
-    let snapshot = if plan.actions.len() > 1 {
+    let before = table.schema.clone();
+    let first_db = target_db.clone();
+    let names_constraint = |action: &AlterTableAction<'_>| {
+        matches!(
+            action,
+            AlterTableAction::AddCheck(_)
+                | AlterTableAction::AddForeignKey(_)
+                | AlterTableAction::RenameTable(_)
+        )
+    };
+    let snapshot = if plan.actions.len() > 1 || plan.actions.iter().any(names_constraint) {
         Some((tables.clone(), triggers.as_ref().map(|t| (**t).clone())))
     } else {
         None
     };
+    let mut result = Ok(());
     for action in &plan.actions {
         let before = tables
             .get(&storage_key)
@@ -26247,8 +26034,8 @@ fn exec_alter_table_in_memory(
             host,
             table_name,
             table_span,
-            target_db,
-            storage_key,
+            target_db.clone(),
+            storage_key.clone(),
             action,
             ctx,
             user_filter,
@@ -26263,15 +26050,27 @@ fn exec_alter_table_in_memory(
                 }
             }
             Err(err) => {
-                if let Some((saved_tables, saved_trigs)) = snapshot {
-                    *tables = saved_tables;
-                    if let (Some(dst), Some(src)) = (triggers, saved_trigs) {
-                        *dst = src;
-                    }
-                }
-                return Err(err);
+                result = Err(err);
+                break;
             }
         }
+    }
+    if result.is_ok()
+        && unique_names
+        && let Some(table) = tables.get(&storage_key)
+    {
+        let before = (target_db == first_db).then_some(&before);
+        let others = tables.iter().map(|(key, table)| (key, &table.schema));
+        result = check_constraint_names(&storage_key, &table.schema, before, others, eff_default);
+    }
+    if let Err(err) = result {
+        if let Some((saved_tables, saved_trigs)) = snapshot {
+            *tables = saved_tables;
+            if let (Some(dst), Some(src)) = (triggers, saved_trigs) {
+                *dst = src;
+            }
+        }
+        return Err(err);
     }
     Ok((if plan.copies { row_count } else { 0 }, storage_key))
 }
@@ -26309,6 +26108,9 @@ fn exec_alter_table_action_in_memory(
             | AlterTableAction::AlterColumnDefault { .. }
             | AlterTableAction::CheckDefaults
             | AlterTableAction::SetColumnVisibility { .. }
+            | AlterTableAction::AddCheck(_)
+            | AlterTableAction::DropCheck { .. }
+            | AlterTableAction::AlterCheck { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let table = tables.get_mut(&storage_key).expect("table exists");
@@ -26326,7 +26128,7 @@ fn exec_alter_table_action_in_memory(
                         .rebuild_with_schema(new_schema, new_rows, existing_next_auto_inc)
                         .map_err(SqlError::from)?;
                 }
-                Ok(0)
+                Ok::<u64, SqlError>(0)
             }
             AlterTableAction::AddColumn(col_ast) => {
                 check_column_count(schema.columns.len() + 1)?;
@@ -26487,54 +26289,6 @@ fn exec_alter_table_action_in_memory(
                 } else {
                     None
                 };
-                let mut new_checks: Vec<CheckConstraintDef> = Vec::new();
-                if !col_ast.checks.is_empty() {
-                    let mut tmp_schema = schema.clone();
-                    tmp_schema.columns.push(col_def.clone());
-                    for chk in &col_ast.checks {
-                        let chk_name = match &chk.name {
-                            Some(ident) => {
-                                if tmp_schema
-                                    .find_check_constraint(ident.name.as_ref())
-                                    .is_some()
-                                {
-                                    return Err(SqlError::duplicate_check_constraint(
-                                        ident.name.as_ref(),
-                                        Some(ident.span),
-                                    ));
-                                }
-                                ident.name.as_ref().to_owned()
-                            }
-                            None => allocate_auto_check_name(
-                                &tmp_schema.name,
-                                &tmp_schema.check_constraints,
-                            ),
-                        };
-                        let canonical_sql = validate_check_constraint_expr(
-                            &chk_name,
-                            chk.expr_sql.as_ref(),
-                            &tmp_schema,
-                            ctx,
-                            Some(&col_def.name),
-                        )?;
-                        let def = CheckConstraintDef {
-                            name: chk_name,
-                            expr_sql: canonical_sql,
-                        };
-                        tmp_schema.check_constraints.push(def.clone());
-                        new_checks.push(def);
-                    }
-                    if row_count > 0 && !is_computed {
-                        let tbl = tables.get(&storage_key).expect("table exists");
-                        for row in tbl.rows.values() {
-                            let mut r = row.clone();
-                            r.push(backfill.clone());
-                            in_session_zone(ctx, &tmp_schema, &tmp_schema, r, |row| {
-                                eval_check_constraints(&tmp_schema, row, ctx, None)
-                            })?;
-                        }
-                    }
-                }
                 if is_computed && row_count > 0 {
                     let col_idx = schema.columns.len();
                     let col_name_owned = col_def.name.clone();
@@ -26544,7 +26298,6 @@ fn exec_alter_table_action_in_memory(
                     if let Some(ref fk) = foreign_key {
                         new_schema.foreign_keys.push(fk.clone());
                     }
-                    new_schema.check_constraints.extend(new_checks);
                     let mut rebuilt_rows = {
                         let tbl = tables.get(&storage_key).expect("table exists");
                         let mut rows = Vec::with_capacity(tbl.rows.len());
@@ -26552,8 +26305,7 @@ fn exec_alter_table_action_in_memory(
                             let row = row.clone();
                             rows.push(in_session_zone(ctx, &schema, &new_schema, row, |row| {
                                 row.push(Value::Null);
-                                fill_added_column(&new_schema, row, rows_done + 1, ctx)?;
-                                eval_check_constraints(&new_schema, row, ctx, None)
+                                fill_added_column(&new_schema, row, rows_done + 1, ctx)
                             })?);
                         }
                         rows
@@ -26596,7 +26348,6 @@ fn exec_alter_table_action_in_memory(
                     let tbl = tables.get_mut(&storage_key).expect("table exists");
                     tbl.add_column(col_def, default_val, backfill, unique_index, foreign_key)
                         .map_err(SqlError::from)?;
-                    tbl.schema.check_constraints.extend(new_checks);
                 }
                 Ok(row_count)
             }
@@ -26630,7 +26381,7 @@ fn exec_alter_table_action_in_memory(
                 Ok(row_count)
             }
             AlterTableAction::RenameTable(new_target) => {
-                let raw_new_db = new_target.schema_name().unwrap_or(&target_db);
+                let raw_new_db = database_of(new_target, ctx)?;
                 if is_reserved_database_name(raw_new_db) {
                     return Err(SqlError::db_access_denied(
                         user,
@@ -26672,28 +26423,7 @@ fn exec_alter_table_action_in_memory(
                     }
                     let pre_rename_keys: Vec<String> = tables.keys().cloned().collect();
                     let mut tbl = tables.remove(&storage_key).expect("table exists");
-                    tbl.schema.name = new_name.to_owned();
-                    for chk in &mut tbl.schema.check_constraints {
-                        chk.expr_sql =
-                            rewrite_check_constraint_table(&chk.expr_sql, &schema.name, new_name);
-                    }
-                    for col in &mut tbl.schema.columns {
-                        if let Some(ref mut g) = col.generated {
-                            g.expr_sql =
-                                rewrite_check_constraint_table(&g.expr_sql, &schema.name, new_name);
-                        }
-                    }
-                    for idx in &mut tbl.schema.indexes {
-                        for part in &mut idx.key_parts {
-                            if let IndexKeyPart::Expr { expr_sql, .. } = part {
-                                *expr_sql = rewrite_check_constraint_table(
-                                    expr_sql,
-                                    &schema.name,
-                                    new_name,
-                                );
-                            }
-                        }
-                    }
+                    rename_table(&mut tbl.schema, new_name);
                     let cross_db_move = !target_db.eq_ignore_ascii_case(&new_db);
                     if cross_db_move {
                         for fk in &mut tbl.schema.foreign_keys {
@@ -27097,75 +26827,6 @@ fn exec_alter_table_action_in_memory(
                     .rebuild_with_schema(new_schema, existing_rows, existing_next_auto_inc)
                     .map_err(SqlError::from)?;
                 Ok(row_count)
-            }
-            AlterTableAction::AddCheck(chk_ast) => {
-                let chk_name = match &chk_ast.name {
-                    Some(ident) => {
-                        if schema.find_check_constraint(ident.name.as_ref()).is_some() {
-                            return Err(SqlError::duplicate_check_constraint(
-                                ident.name.as_ref(),
-                                Some(ident.span),
-                            ));
-                        }
-                        ident.name.as_ref().to_owned()
-                    }
-                    None => allocate_auto_check_name(&schema.name, &schema.check_constraints),
-                };
-                let canonical_sql = validate_check_constraint_expr(
-                    &chk_name,
-                    chk_ast.expr_sql.as_ref(),
-                    &schema,
-                    ctx,
-                    None,
-                )?;
-                let mut tmp_schema = schema.clone();
-                let chk_def = CheckConstraintDef {
-                    name: chk_name,
-                    expr_sql: canonical_sql,
-                };
-                tmp_schema.check_constraints.push(chk_def.clone());
-                let tbl = tables.get(&storage_key).expect("table exists");
-                for row in tbl.rows.values() {
-                    in_session_zone(ctx, &tmp_schema, &tmp_schema, row.clone(), |row| {
-                        eval_check_constraints(&tmp_schema, row, ctx, Some(chk_ast.span))
-                    })?;
-                }
-                tables
-                    .get_mut(&storage_key)
-                    .expect("table exists")
-                    .schema
-                    .check_constraints
-                    .push(chk_def);
-                Ok(0)
-            }
-            AlterTableAction::DropCheck {
-                name,
-                is_generic_constraint: is_constraint,
-            } => {
-                if let Some((pos, _)) = schema.find_check_constraint(name.name.as_ref()) {
-                    tables
-                        .get_mut(&storage_key)
-                        .expect("table exists")
-                        .schema
-                        .check_constraints
-                        .remove(pos);
-                    Ok(0)
-                } else if *is_constraint
-                    && let Some((fk_pos, _)) = schema.find_foreign_key(name.name.as_ref())
-                {
-                    tables
-                        .get_mut(&storage_key)
-                        .expect("table exists")
-                        .schema
-                        .foreign_keys
-                        .remove(fk_pos);
-                    Ok(0)
-                } else {
-                    Err(SqlError::constraint_does_not_exist(
-                        name.name.as_ref(),
-                        Some(name.span),
-                    ))
-                }
             }
             AlterTableAction::Option(option) => {
                 let table = tables.get_mut(&storage_key).expect("table exists");

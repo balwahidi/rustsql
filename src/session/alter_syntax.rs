@@ -1,5 +1,5 @@
 //! `ALTER TABLE` actions that only reshape a table: `FIRST`/`AFTER`, `ALTER COLUMN ...
-//! DEFAULT`, `ADD PRIMARY KEY` and `RENAME INDEX`.
+//! DEFAULT`, `ADD PRIMARY KEY`, `RENAME INDEX` and those for `CHECK` constraints.
 
 use super::*;
 use crate::catalog::IndexExtra;
@@ -187,6 +187,12 @@ pub(crate) fn reshape(
         AlterTableAction::CheckDefaults => {
             check_default_exprs(schema, ctx)?;
             Ok(Reshape::Nothing)
+        }
+        AlterTableAction::AddCheck(_)
+        | AlterTableAction::DropCheck { .. }
+        | AlterTableAction::AlterCheck { .. } => {
+            let changed = change_check(schema, action, rows, ctx)?;
+            Ok(changed.map_or(Reshape::Nothing, Reshape::Schema))
         }
         AlterTableAction::SetColumnVisibility { name, visible } => {
             let index = column_index(schema, name)?;

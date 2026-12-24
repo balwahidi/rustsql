@@ -894,6 +894,9 @@ pub struct CheckConstraintAst<'a> {
     pub name: Option<Ident<'a>>,
     pub expr_sql: Cow<'a, str>,
     pub expr: Expr<'a>,
+    pub enforced: bool,
+    /// The column whose definition contains the check, which may read no other one.
+    pub only_column: Option<Ident<'a>>,
     pub span: Span,
 }
 
@@ -1124,6 +1127,12 @@ pub enum AlterTableAction<'a> {
     DropCheck {
         name: Ident<'a>,
         is_generic_constraint: bool,
+    },
+    /// `ALTER {CHECK | CONSTRAINT} name [NOT] ENFORCED`
+    AlterCheck {
+        name: Ident<'a>,
+        is_generic_constraint: bool,
+        enforced: bool,
     },
     DisableKeys,
     EnableKeys,
@@ -2213,6 +2222,8 @@ impl CheckConstraintAst<'_> {
             name: self.name.map(Ident::into_owned),
             expr_sql: cow_into_owned(self.expr_sql),
             expr: self.expr.into_owned(),
+            enforced: self.enforced,
+            only_column: self.only_column.map(Ident::into_owned),
             span: self.span,
         }
     }
@@ -2467,6 +2478,15 @@ impl AlterTableAction<'_> {
             } => AlterTableAction::DropCheck {
                 name: name.into_owned(),
                 is_generic_constraint,
+            },
+            Self::AlterCheck {
+                name,
+                is_generic_constraint,
+                enforced,
+            } => AlterTableAction::AlterCheck {
+                name: name.into_owned(),
+                is_generic_constraint,
+                enforced,
             },
             Self::DisableKeys => AlterTableAction::DisableKeys,
             Self::EnableKeys => AlterTableAction::EnableKeys,

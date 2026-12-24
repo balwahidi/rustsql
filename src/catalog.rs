@@ -754,6 +754,8 @@ pub struct CheckConstraintDef {
     pub name: String,
     /// Raw SQL predicate expression validated on DDL and evaluated on DML.
     pub expr_sql: String,
+    /// `false` for `NOT ENFORCED`: rows may violate it.
+    pub enforced: bool,
 }
 
 /// Definition of a SQL `TRIGGER` persisted in Catalog V12+ (`CATALOG_EXT_TRIGGERS = 0x0010`).
@@ -1435,6 +1437,12 @@ impl TableSchema {
             .find(|(_, chk)| chk.name.eq_ignore_ascii_case(name))
     }
 
+    /// Puts the checks in the order of their names, as MySQL shows and evaluates them.
+    pub(crate) fn sort_checks(&mut self) {
+        self.check_constraints
+            .sort_by_cached_key(|check| check.name.to_lowercase());
+    }
+
     /// Returns the explicit literal DEFAULT value for column `idx`, if defined.
     pub fn column_default(&self, idx: usize) -> Option<&Value> {
         self.column_defaults.get(idx).and_then(Option::as_ref)
@@ -1606,7 +1614,9 @@ impl TableSchema {
                 lines.push(format!("  {kind} {} {parts}", quote_ident(&idx.name)));
             }
         }
-        for fk in &self.foreign_keys {
+        let mut foreign_keys: Vec<&ForeignKeyDef> = self.foreign_keys.iter().collect();
+        foreign_keys.sort_by_cached_key(|fk| fk.name.to_lowercase());
+        for fk in foreign_keys {
             let fk_cols = fk
                 .columns
                 .iter()
@@ -1641,9 +1651,14 @@ impl TableSchema {
         for chk in &self.check_constraints {
             // Expressions stored before comments were dropped may still hold one.
             lines.push(format!(
-                "  CONSTRAINT {} CHECK ({})",
+                "  CONSTRAINT {} CHECK ({}){}",
                 quote_ident(&chk.name),
-                crate::exec::canonicalize_check_constraint_sql(&chk.expr_sql, false)
+                crate::exec::canonicalize_check_constraint_sql(&chk.expr_sql, false),
+                if chk.enforced {
+                    ""
+                } else {
+                    " /*!80016 NOT ENFORCED */"
+                }
             ));
         }
         let auto_inc_tail = if self.auto_increment_index().is_some()
