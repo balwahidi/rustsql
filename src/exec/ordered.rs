@@ -1427,20 +1427,23 @@ pub(super) fn try_select(
     let mut aggregated = None;
     let (out, examined) = if let Some(plan) = plan_order(q)? {
         let mut out = Vec::new();
+        let mut memory = memory_charge(q.ctx);
         let examined = if count == Some(0) {
             0
         } else {
             let count = count.map(|c| c as u64);
             let Some((examined, met)) =
                 read_matching(store, q, &plan, offset as u64, count, &mut |row| {
-                    out.push(eval_expanded_row(
+                    let row = eval_expanded_row(
                         q.expanded,
                         &q.plan.scope,
                         EvalSource::Row(row),
                         q.ctx,
                         q.params,
                         None,
-                    )?);
+                    )?;
+                    memory.add(estimate_row_bytes(&row))?;
+                    out.push(row);
                     Ok(())
                 })?
             else {

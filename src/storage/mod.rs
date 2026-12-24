@@ -643,6 +643,7 @@ fn decode_row_for_schema(bytes: &[u8], schema: &TableSchema) -> Result<Vec<Value
     if schema.has_virtual_column() {
         crate::exec::materialize_virtual_columns_storage(schema, &mut row, None)?;
     }
+    crate::memory::row_was_read(&row)?;
     Ok(row)
 }
 
@@ -668,6 +669,7 @@ fn decode_row_projected_for_schema(
     if schema.has_virtual_column() {
         crate::exec::materialize_virtual_columns_storage(schema, &mut row, needed_mask)?;
     }
+    crate::memory::row_was_read(&row)?;
     Ok(Some(row))
 }
 
@@ -6685,12 +6687,12 @@ fn scan_rows_with_pager<P: PageAccess + ?Sized>(
         }
         Ok(out)
     } else {
-        let raw_entries = BTree::scan_all(pager, entry.root_page_id)?;
-        let mut out = Vec::with_capacity(raw_entries.len());
-        for (key, val_bytes) in raw_entries {
-            let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
-            out.push((key, row));
-        }
+        let mut out = Vec::new();
+        let visit = |key: &[u8], bytes: &[u8]| {
+            out.push((key.to_vec(), decode_row_for_schema(bytes, &entry.schema)?));
+            Ok(true)
+        };
+        BTree::visit_range(pager, entry.root_page_id, None, true, None, true, visit)?;
         Ok(out)
     }
 }

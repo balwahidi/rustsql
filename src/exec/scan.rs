@@ -1289,6 +1289,7 @@ impl<'e> Node<'e> {
                     upsert: None,
                     subq: None,
                     compiled: Some(&RowArgs { call, row, env }),
+                    memory: None,
                 },
             ),
             Self::Native(native, span) => {

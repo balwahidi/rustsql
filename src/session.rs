@@ -101,6 +101,7 @@ use crate::row_stream::RowStream;
 use crate::spill::{
     DEFAULT_MAX_SPILL_BYTES, DEFAULT_SORT_BUFFER_SIZE, DEFAULT_TMP_TABLE_SIZE,
     MAX_SORT_BUFFER_SIZE, MAX_TMP_TABLE_SIZE, MIN_SORT_BUFFER_SIZE, MIN_TMP_TABLE_SIZE, SpillArena,
+    estimate_row_bytes,
 };
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{MAX_KEY_BYTES, StorageError, decode_u64_key, next_prefix_key};
@@ -776,6 +777,9 @@ pub struct SessionConfig {
     pub max_nesting: usize,
     /// What the functions of the session keep between statements.
     pub functions: crate::exec::SessionFunctions,
+    /// What this session holds, and may hold, in memory for its queries.
+    #[doc(hidden)]
+    pub memory: crate::memory::SessionMemory,
     /// Configured database name for this session (validated by `USE` / `COM_INIT_DB`).
     pub database: Option<String>,
     /// Connection identifier assigned by the protocol server (`0` for local CLI sessions).
@@ -881,6 +885,7 @@ impl Default for SessionConfig {
             port: 0,
             collation_connection: "utf8mb4_bin".to_owned(),
             functions: Default::default(),
+            memory: Default::default(),
             force_full_scan: false,
             lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
             metadata_lock_wait_timeout_secs: DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
@@ -2083,6 +2088,7 @@ impl Session {
 
     pub fn with_config(mut config: SessionConfig) -> Self {
         config.functions = Default::default();
+        config.memory = config.memory.for_new_session();
         let mut catalog = Catalog::new();
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
@@ -2128,6 +2134,7 @@ impl Session {
 
     pub fn with_owned_catalog(mut config: SessionConfig, mut catalog: Catalog) -> Self {
         config.functions = Default::default();
+        config.memory = config.memory.for_new_session();
         if let Some(ref db) = config.database {
             if !catalog.databases_explicit() {
                 let _ = catalog.ensure_startup_database(db, false);
@@ -2204,6 +2211,7 @@ impl Session {
 
     pub fn with_shared_catalog(mut config: SessionConfig, catalog: SharedCatalog) -> Self {
         config.functions = Default::default();
+        config.memory = config.memory.for_new_session();
         let table_lock_owner_id = catalog.table_lock_mgr().alloc_owner_id();
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
@@ -6599,7 +6607,15 @@ impl Session {
                     },
                 }
 
-                let prev_user_vars = self.user_vars.borrow().clone();
+                // Without a `:=` in an expression, nothing is set before all of it is known.
+                let assigns = |value: &SetAssignmentValue<'_>| matches!(value, SetAssignmentValue::Expr(e) if crate::exec::expr_has_user_var_assign(e));
+                let mut memory = crate::memory::charge();
+                let prev_user_vars = if items.iter().any(|item| assigns(&item.value)) {
+                    memory.add(self.config.memory.variable_bytes() as usize)?;
+                    Some(self.user_vars.borrow().clone())
+                } else {
+                    None
+                };
                 let res: Result<(), SqlError> = (|| {
                     let mut evaluated = Vec::with_capacity(items.len());
                     for item in items {
@@ -6610,6 +6626,7 @@ impl Session {
                             ) => {
                                 let val =
                                     self.eval_tableless_expr(expr, params, "field list", false)?;
+                                memory.add(estimate_row_bytes(std::slice::from_ref(&val)))?;
                                 evaluated
                                     .push(EvaluatedAssign::UserVar(name.to_ascii_lowercase(), val));
                             }
@@ -6858,7 +6875,9 @@ impl Session {
                     Ok(())
                 })();
                 if let Err(err) = res {
-                    *self.user_vars.borrow_mut() = prev_user_vars;
+                    if let Some(vars) = prev_user_vars {
+                        *self.user_vars.borrow_mut() = vars;
+                    }
                     return Err(err);
                 }
             }
@@ -11283,9 +11302,12 @@ impl Session {
             && let Some(lock_clause) = s.lock
             && matches!(self.catalog, CatalogBackend::Shared(_))
         {
-            return self
-                .exec_locking_select_shared(s, lock_clause, params)
-                .map(|o| (o, None));
+            let out = self.exec_locking_select_shared(s, lock_clause, params)?;
+            if let QueryOutput::Rows { rows, .. } = &out {
+                let bytes: usize = rows.iter().map(|row| estimate_row_bytes(row)).sum();
+                self.config.memory.hold_result(bytes as u64)?;
+            }
+            return Ok((out, None));
         }
 
         let mut table_refs = Vec::new();
@@ -11483,6 +11505,16 @@ impl Session {
         self.record_spill_arena(&spill_arena);
         drop(spill_arena);
         self.text_rows = text_rows;
+        if let Ok((QueryOutput::Rows { rows, .. }, _)) = &result {
+            let mut bytes = rows
+                .iter()
+                .map(|row| estimate_row_bytes(row))
+                .sum::<usize>();
+            if let Some(text) = &self.text_rows {
+                bytes += text.bytes();
+            }
+            self.config.memory.hold_result(bytes as u64)?;
+        }
         result
     }
 
@@ -14376,7 +14408,7 @@ impl Session {
                             }
                             LoadDataSlot::UserVar(var_key) => {
                                 let is_raw = matches!(val, Value::Bytes(_));
-                                ctx.set_user_var(var_key, val);
+                                ctx.set_user_var(var_key, val)?;
                                 if is_raw {
                                     file_byte_vars.borrow_mut().insert(var_key.clone());
                                 }
@@ -30276,6 +30308,7 @@ fn exec_insert_in_memory(
     };
 
     // Materialize INSERT ... SELECT rows BEFORE mutating target table so self-inserts read a clean snapshot.
+    let mut query_memory = crate::memory::charge();
     let input = if let Some((column_count, rows)) = pre_materialized {
         PreparedInsertInput::Materialized { column_count, rows }
     } else {
@@ -30310,6 +30343,7 @@ fn exec_insert_in_memory(
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
                 assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                query_memory.rows(&rows)?;
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -31286,6 +31320,7 @@ fn exec_insert_persistent(
     };
 
     // Materialize INSERT ... SELECT rows BEFORE mutating target table so self-inserts read a clean snapshot.
+    let mut query_memory = crate::memory::charge();
     let input = if let Some((column_count, rows)) = pre_materialized {
         PreparedInsertInput::Materialized { column_count, rows }
     } else {
@@ -31314,6 +31349,7 @@ fn exec_insert_persistent(
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
                 assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                query_memory.rows(&rows)?;
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -35329,6 +35365,7 @@ fn exec_insert_concurrent(
 
     // Materialize INSERT ... SELECT via the session's MVCC read-view + tx.write_buf BEFORE
     // acquiring any L1 target row/unique locks (preserving strict L0 -> L1 -> L2 ordering).
+    let mut query_memory = crate::memory::charge();
     let input = if let Some((column_count, rows)) = pre_materialized {
         PreparedInsertInput::Materialized { column_count, rows }
     } else {
@@ -35375,6 +35412,7 @@ fn exec_insert_concurrent(
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
                 assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                query_memory.rows(&rows)?;
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -36424,6 +36462,9 @@ impl OrderedRow {
 /// First and largest number of rows read per step of a table scan.
 const DML_SCAN_CHUNK: (usize, usize) = (256, 16 * 1024);
 
+/// About the most bytes read per step, once the size of the rows is known.
+const DML_SCAN_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
 /// First number of rows read per step through an index, unless more are wanted.
 const DML_INDEX_CHUNK: usize = 16;
 
@@ -36529,7 +36570,7 @@ impl DmlRowSource<'_> {
             };
             ranges.sort_by(|a, b| a.start.cmp(&b.start));
             let mut chunk = match (stop_after, idx_pos) {
-                (None, _) => DML_SCAN_CHUNK.1,
+                (None, _) => DML_SCAN_CHUNK.0,
                 (Some(limit), Some(_)) => limit.clamp(DML_INDEX_CHUNK, DML_SCAN_CHUNK.1),
                 (Some(limit), None) => limit.clamp(DML_SCAN_CHUNK.0, DML_SCAN_CHUNK.1),
             };
@@ -36546,6 +36587,7 @@ impl DmlRowSource<'_> {
             let mut overlaid = overlaid.into_iter().peekable();
 
             let mut out: Vec<KeyedRow> = Vec::new();
+            let mut memory = crate::memory::charge();
             let mut taken: HashSet<Vec<u8>> = HashSet::new();
             let is_split = ranges.len() > 1;
             let mut found = 0;
@@ -36555,6 +36597,8 @@ impl DmlRowSource<'_> {
                     let (mut rows, exhausted) =
                         self.scan_in_order(&mut view, idx_pos, &range, chunk)?;
                     let last = rows.last().map(|r| r.place().to_vec());
+                    let read_bytes: usize = rows.iter().map(|r| estimate_row_bytes(&r.row.1)).sum();
+                    let row_bytes = read_bytes.checked_div(rows.len()).unwrap_or(0).max(1);
                     // The transaction's own rows up to the last one read, or to the end of the range.
                     let read = match (&last, exhausted) {
                         (Some(last), false) => KeyRange {
@@ -36581,6 +36625,8 @@ impl DmlRowSource<'_> {
                         .iter()
                         .filter(|(ck, _)| !latest.contains_key(ck))
                         .count();
+                    let bytes = |(ck, row): &KeyedRow| ck.len() + estimate_row_bytes(row);
+                    memory.add(matched.iter().map(bytes).sum())?;
                     out.extend(matched);
                     if found >= limit {
                         return Ok((out, seen_at));
@@ -36590,7 +36636,8 @@ impl DmlRowSource<'_> {
                     }
                     range.start = last;
                     range.start_inc = false;
-                    chunk = (chunk * 2).min(DML_SCAN_CHUNK.1);
+                    let fitting = (DML_SCAN_CHUNK_BYTES / row_bytes).max(1);
+                    chunk = (chunk * 2).min(DML_SCAN_CHUNK.1).min(fitting);
                 }
             }
             return Ok((out, seen_at));
@@ -37127,6 +37174,9 @@ fn select_and_lock_dml_rows_concurrent(
     }
 
     let (candidates, seen_at) = source.find(tx, sc, &BTreeMap::new(), None)?;
+    let mut memory = crate::memory::charge();
+    let bytes = |(ck, row): &KeyedRow| ck.len() + estimate_row_bytes(row);
+    memory.add(candidates.iter().map(bytes).sum())?;
     for (ck, _) in &candidates {
         source.lock_row(tx, sc, ck, lock_mode, lock_timeout)?;
     }
@@ -46951,6 +47001,7 @@ impl Session {
             (stmt.table.schema_name(), stmt.table.table_name()),
         ];
         self.run_in_trigger_atomic_boundary(&targets, |sess| {
+            let mut query_memory = crate::memory::charge();
             let raw_rows: Vec<Vec<Value>> = if let Some((col_count, rows)) = pre_materialized {
                 if !rows.is_empty() && col_count != target_indices.len() {
                     return Err(SqlError::column_count_mismatch(1));
@@ -47034,6 +47085,7 @@ impl Session {
                             return Err(SqlError::column_count_mismatch(1));
                         }
                         assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                        query_memory.rows(&rows)?;
                         rows
                     }
                 }

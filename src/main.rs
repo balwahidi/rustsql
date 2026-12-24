@@ -9,6 +9,7 @@ use std::thread;
 
 use rustsql::ast::Statement;
 use rustsql::ast::TableOp;
+use rustsql::memory::MemoryLimits;
 use rustsql::server::CONNECTION_THREAD_STACK_BYTES;
 use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
 use rustsql::{
@@ -132,6 +133,14 @@ fn print_root_help() {
            --max-transaction-bytes <N>\n  \
                                     Pages one transaction may change, in bytes; half as much in\n  \
                                     buffered rows. All of it is kept in memory (default: 1073741824)\n  \
+           --max-query-memory-bytes <N>\n  \
+                                    Memory one query may hold; more fails with error 1038\n  \
+                                    (default: a quarter of the machine's memory)\n  \
+           --max-total-query-memory-bytes <N>\n  \
+                                    The same for all queries together (default: half of it)\n  \
+           --max-query-temp-bytes <N>\n  \
+                                    Temporary files of one query, for sorting and for results\n  \
+                                    that wait for a slow client (default: 4294967296)\n  \
            --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
            --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
            --tls-ca <PATH>          PEM CA bundle verifying client certificates (requires --tls-cert/--tls-key)\n  \
@@ -170,6 +179,9 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut max_packet_bytes: Option<usize> = None;
     let mut max_undo_bytes: Option<usize> = None;
     let mut max_transaction_bytes: Option<usize> = None;
+    let mut max_query_memory: Option<u64> = None;
+    let mut max_total_query_memory: Option<u64> = None;
+    let mut max_query_temp: Option<u64> = None;
     // Stage 7:
     // Block N2: networking & mTLS flags.
     let mut bind_address: Option<std::net::IpAddr> = None;
@@ -280,6 +292,13 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             max_undo_bytes = Some(parse_flag_num(args, &mut i, "--max-undo-bytes")?);
         } else if flag_matches(arg, "--max-transaction-bytes") {
             max_transaction_bytes = Some(parse_flag_num(args, &mut i, "--max-transaction-bytes")?);
+        } else if flag_matches(arg, "--max-query-memory-bytes") {
+            max_query_memory = Some(parse_flag_num(args, &mut i, "--max-query-memory-bytes")?);
+        } else if flag_matches(arg, "--max-total-query-memory-bytes") {
+            let flag = "--max-total-query-memory-bytes";
+            max_total_query_memory = Some(parse_flag_num(args, &mut i, flag)?);
+        } else if flag_matches(arg, "--max-query-temp-bytes") {
+            max_query_temp = Some(parse_flag_num(args, &mut i, "--max-query-temp-bytes")?);
         } else if flag_matches(arg, "--tls-cert") {
             tls_cert = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-cert")?));
         } else if flag_matches(arg, "--tls-key") {
@@ -371,6 +390,11 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     }
     if let Some(max_tx) = max_transaction_bytes {
         config = config.with_max_transaction_bytes(max_tx);
+    }
+    config.memory_limits =
+        MemoryLimits::of_machine().with(max_query_memory, max_total_query_memory)?;
+    if let Some(bytes) = max_query_temp {
+        config.max_spill_bytes = bytes;
     }
     if let Some(dir) = data_dir {
         config = config.with_data_dir(dir);
