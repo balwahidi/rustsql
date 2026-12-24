@@ -147,3 +147,16 @@ fn a_log_that_starts_after_the_database_is_refused() {
     assert!(message.contains("commits are missing"), "{message}");
     assert_eq!(fs::read(mixed.join("rustsql.db")).unwrap(), old);
 }
+
+/// `restore` into an existing directory prepares the files in a subdirectory of it. Cut there, it
+/// leaves no database, and a start must not take the directory for a new one.
+#[test]
+fn an_interrupted_restore_is_not_opened_as_a_new_database() {
+    let dir = TempDir::new("cut_restore");
+    fs::create_dir(dir.join(".rustsql-restore-stage-1_1_0")).unwrap();
+    for _ in 0..2 {
+        let err = open_error(&dir.0);
+        assert!(err.contains("interrupted restore"), "{err}");
+    }
+    assert!(!dir.join("rustsql.wal").exists());
+}

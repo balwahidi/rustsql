@@ -976,12 +976,31 @@ enum FrameParse {
 /// Refuses a data directory whose database was in use but whose log is gone: the commits since the
 /// last checkpoint were only there. A crash while the directory was being created can leave a new
 /// database without its log. With an archive the log's numbering goes on from the archive.
+///
+/// Refuses the remains of a restore, too, that was cut before it moved the first file into `dir`:
+/// a start would make a new, empty database there.
 pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
+    let db = dir.join(crate::storage::pager::DB_FILE_NAME);
+    if std::fs::metadata(&db).map_or(0, |meta| meta.len()) == 0
+        && let Ok(entries) = std::fs::read_dir(dir)
+        && let Some(stage) = entries
+            .filter_map(|entry| Some(entry.ok()?.file_name()))
+            .find(|name| {
+                name.to_string_lossy()
+                    .starts_with(".rustsql-restore-stage-")
+            })
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "'{}' holds an interrupted restore ({}); discard it and restore into a fresh directory",
+            dir.display(),
+            stage.to_string_lossy()
+        )));
+    }
     if dir.join(WAL_FILE_NAME).exists() || dir.join(WAL_ARCHIVE_CONFIG_FILE).exists() {
         return Ok(());
     }
     let mut page0 = [0u8; PAGE_SIZE];
-    let superblock = File::open(dir.join(crate::storage::pager::DB_FILE_NAME))
+    let superblock = File::open(&db)
         .and_then(|mut file| file.read_exact(&mut page0))
         .ok()
         .and_then(|()| Superblock::decode_without_size_check(&page0).ok());
@@ -1194,8 +1213,9 @@ fn has_valid_frame_after(wal: &[u8], after_pos: usize, wal_generation: u64, min_
 /// Whether the damage at `pos` is the last transaction of the log, cut by a power failure. One
 /// commit is written with one sync, and until the sync its sectors reach the disk in any order, so
 /// frames of it (its commit too) can follow a sector that still holds the zeros of an unwritten
-/// log. It was never acknowledged. Frames of any other transaction after the damage may be from a
-/// later write, which was only made once everything before it was durable.
+/// log. It was never acknowledged then. A sector that a disk lost later looks the same, so the caller
+/// says what it drops. Frames of any other transaction after the damage may be from a later write,
+/// which was only made once everything before it was durable.
 ///
 /// `open_tx` is the transaction with frames but no commit before `pos`.
 fn is_torn_last_transaction(
@@ -1641,6 +1661,14 @@ pub fn recover_with_expected_timeline(
                         pending_ops.keys().next().copied(),
                         max_tx_id,
                     );
+                if torn_last && has_valid_frame_after(&wal_bytes, pos, wal_gen, prev_lsn) {
+                    crate::log::write(
+                        crate::log::LogLevel::Warn,
+                        &format!(
+                            "recovery: the last transaction in the log (offset {pos}) misses a disk sector and was dropped. A power failure during its commit leaves this, and it was not acknowledged then; if there was none, the disk lost a sector of a committed transaction"
+                        ),
+                    );
+                }
                 // Check A: Lookahead for any subsequent valid frame -> INTERIOR corruption!
                 // Skip the scan when the entire remainder is already verified all-zero prealloc tail.
                 if !torn_last
