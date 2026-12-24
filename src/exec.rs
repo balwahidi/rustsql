@@ -3542,32 +3542,31 @@ impl<'q> SubqueryExecCtx<'_, 'q> {
     }
 }
 
-/// The collation of a column of an enclosing query, or `None` if `expr` is something else.
+/// The collation of `expr`, a column that a query does not have itself, from the enclosing queries.
 fn outer_column_collation(
     expr: &Expr<'_>,
-    scope: Option<&QueryScope>,
-    outer: Option<&OuterCtx<'_>>,
+    outer: Option<&OuterScope<'_>>,
     ctx: EvalCtx<'_>,
-) -> Result<Option<DerivedCollation>, SqlError> {
-    let ExprKind::Column {
-        schema,
-        table,
-        column,
-    } = &expr.kind
-    else {
-        return Ok(None);
+) -> Option<DerivedCollation> {
+    let (scope, parent) = match *outer? {
+        OuterScope::Scope { scope, parent } => (scope, parent.copied()),
+        OuterScope::Ctx(outer) => (outer.scope, outer.parent.map(OuterScope::Ctx)),
     };
-    let is_in = |sc: &QueryScope| {
-        sc.resolve_column_or_coalesced(schema.as_deref(), table.as_ref(), column, "expression")
-            .is_ok()
-    };
-    if outer.is_none() || scope.is_some_and(is_in) {
-        return Ok(None);
-    }
-    std::iter::successors(outer, |outer| outer.parent)
-        .find(|outer| is_in(outer.scope))
-        .map(|outer| infer_expr_collation(expr, Some(outer.scope), None, ctx))
-        .transpose()
+    correlated_collation(expr, Some(scope), None, parent.as_ref(), ctx).ok()
+}
+
+/// [`infer_expr_collation`] for an expression that may name columns of the enclosing queries.
+fn correlated_collation(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctx: EvalCtx<'_>,
+) -> Result<DerivedCollation, SqlError> {
+    derive_collation(expr, scope, aliases, ctx, &mut |operand| match operand {
+        RuntimeOperand::OuterColumn(column) => outer_column_collation(column, outer, ctx),
+        RuntimeOperand::Subquery(_) | RuntimeOperand::Param(_) => None,
+    })
 }
 
 /// The collation of a comparison operand, including what only the running statement knows: the
@@ -3580,11 +3579,11 @@ fn operand_collation(
     params: &[Value],
     subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<DerivedCollation, SqlError> {
-    let outer = subq.as_deref().and_then(|sq| sq.outer);
-    if let Some(collation) = outer_column_collation(expr, scope, outer, ctx)? {
-        return Ok(collation);
-    }
     derive_collation(expr, scope, aliases, ctx, &mut |operand| match operand {
+        RuntimeOperand::OuterColumn(column) => {
+            let outer = subq.as_deref().and_then(|sq| sq.outer);
+            outer_column_collation(column, outer.map(OuterScope::Ctx).as_ref(), ctx)
+        }
         RuntimeOperand::Subquery(query) => subquery_collation(query, scope, ctx, params, subq),
         RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
     })
@@ -10974,7 +10973,7 @@ fn arg_types<'e, 'a>(
             expr,
             col,
             not_null,
-            collation: infer_expr_collation(expr, scope, None, ctx)?,
+            collation: correlated_collation(expr, scope, None, outer, ctx)?,
             fsp: infer_expr_temporal_fsp(
                 expr,
                 scope,
@@ -11896,6 +11895,8 @@ enum RuntimeOperand<'q, 'a> {
     Subquery(&'q QueryBody<'a>),
     /// A bound parameter, which may be a number.
     Param(usize),
+    /// A column that the query does not have itself.
+    OuterColumn(&'q Expr<'a>),
 }
 
 type RuntimeCollation<'f> = dyn FnMut(RuntimeOperand<'_, '_>) -> Option<DerivedCollation> + 'f;
@@ -12076,7 +12077,7 @@ fn derive_collation(
             {
                 Ok(col_def_derived_collation(col))
             } else {
-                Ok(conn_coercible())
+                Ok(runtime(RuntimeOperand::OuterColumn(expr)).unwrap_or(conn_coercible()))
             }
         }
         ExprKind::ScalarSubquery(query) => {
@@ -14073,7 +14074,9 @@ fn eval_bool_with_upsert(
                         upsert,
                         subq.as_deref_mut(),
                     )?;
-                    lhs.push((value, infer_expr_collation(item, scope, aliases, ctx)?));
+                    let collation =
+                        operand_collation(item, scope, aliases, ctx, params, &mut subq)?;
+                    lhs.push((value, collation));
                 }
                 let found = row_subquery::eval_row_in_subquery(
                     &lhs, query, expr.span, scope, src, ctx, params, subq,
@@ -16352,8 +16355,8 @@ fn eval_expr_with_upsert<'a>(
                             subq.as_deref_mut(),
                         )?;
                         let coll = resolve_binary_collation(
-                            infer_expr_collation(op_expr, scope, aliases, ctx)?,
-                            infer_expr_collation(when_expr, scope, aliases, ctx)?,
+                            operand_collation(op_expr, scope, aliases, ctx, params, &mut subq)?,
+                            operand_collation(when_expr, scope, aliases, ctx, params, &mut subq)?,
                             Some(when_expr.span),
                         )?
                         .collation;
@@ -17529,7 +17532,8 @@ fn eval_group_concat(
     let mut distinct_colls = Vec::new();
     if distinct {
         for expr in exprs {
-            distinct_colls.push(infer_expr_collation(expr, scope, None, ctx)?.collation);
+            let derived = operand_collation(expr, scope, None, ctx, params, &mut subq)?;
+            distinct_colls.push(derived.collation);
         }
     }
     let mut order_exprs = Vec::with_capacity(order_by.len());
@@ -17542,7 +17546,7 @@ fn eval_group_concat(
         order_exprs.push(key);
         dirs.push((
             ob.direction,
-            infer_expr_collation(key, scope, None, ctx)?.collation,
+            operand_collation(key, scope, None, ctx, params, &mut subq)?.collation,
         ));
     }
     for (row_idx, r) in group_rows.iter().enumerate() {
@@ -24364,6 +24368,11 @@ fn expand_select_projection<'a>(
                                                 RuntimeOperand::Param(idx) => {
                                                     return numeric_param_collation(params, idx);
                                                 }
+                                                RuntimeOperand::OuterColumn(column) => {
+                                                    return outer_column_collation(
+                                                        column, outer, ctx,
+                                                    );
+                                                }
                                             };
                                             let child_outer = scope.map(|sc| OuterScope::Scope {
                                                 scope: sc,
@@ -25784,6 +25793,9 @@ fn infer_select_columns(
                                     RuntimeOperand::Param(idx) => {
                                         return numeric_param_collation(params, idx);
                                     }
+                                    RuntimeOperand::OuterColumn(column) => {
+                                        return outer_column_collation(column, outer, ctx);
+                                    }
                                 };
                                 let child_outer = scope_ref.map(|sc| OuterScope::Scope {
                                     scope: sc,
@@ -26730,12 +26742,14 @@ fn order_by_directions(
     stmt: &SelectStmt<'_>,
     scope: &QueryScope,
     aliases: &AliasMap<'_>,
+    outer: Option<&OuterCtx<'_>>,
     ctx: EvalCtx<'_>,
 ) -> Vec<(SortDirection, Collation)> {
+    let outer = outer.map(OuterScope::Ctx);
     stmt.order_by
         .iter()
         .map(|o| {
-            let c = infer_expr_collation(&o.expr, Some(scope), Some(aliases), ctx)
+            let c = correlated_collation(&o.expr, Some(scope), Some(aliases), outer.as_ref(), ctx)
                 .map_or(Collation::Utf8mb4Bin, |d| d.collation);
             (o.direction, c)
         })
@@ -27633,7 +27647,9 @@ fn execute_union_inner(
     let t_union = collect_timing.then(Instant::now);
     let mut rows = first_res.rows;
     if !stmt.branches.is_empty() || whole.is_some() {
-        let from = all_branch_cols[0].iter().map(|c| &c.meta);
+        // Without other operands the first one's columns are the merged ones.
+        let first = all_branch_cols.first().unwrap_or(&merged_cols);
+        let from = first.iter().map(|c| &c.meta);
         coerce_union_rows(&mut rows, from, &row_cols);
     }
 
@@ -28674,8 +28690,14 @@ fn execute_select_once(
         .order_by
         .iter()
         .map(|ob| {
-            let c = infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
-                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+            let c = correlated_collation(
+                &ob.expr,
+                Some(&plan.scope),
+                Some(&aliases),
+                outer_ctx.map(OuterScope::Ctx).as_ref(),
+                ctx,
+            )
+            .map_or(Collation::Utf8mb4Bin, |d| d.collation);
             (ob.direction, c)
         })
         .collect();
@@ -29073,7 +29095,14 @@ fn execute_select_once(
             let mut gcolls = Vec::with_capacity(stmt.group_by.len());
             for gexpr in &stmt.group_by {
                 gcolls.push(
-                    infer_expr_collation(gexpr, Some(&plan.scope), Some(&aliases), ctx)?.collation,
+                    correlated_collation(
+                        gexpr,
+                        Some(&plan.scope),
+                        Some(&aliases),
+                        outer_ctx.map(OuterScope::Ctx).as_ref(),
+                        ctx,
+                    )?
+                    .collation,
                 );
             }
             let mut pairs = Vec::with_capacity(combined_rows.len());
@@ -29153,9 +29182,14 @@ fn execute_select_once(
                         "group statement",
                         Some(&mut sq),
                     )?;
-                    let gcoll =
-                        infer_expr_collation(gexpr, Some(&plan.scope), Some(&aliases), ctx)?
-                            .collation;
+                    let gcoll = correlated_collation(
+                        gexpr,
+                        Some(&plan.scope),
+                        Some(&aliases),
+                        outer_ctx.map(OuterScope::Ctx).as_ref(),
+                        ctx,
+                    )?
+                    .collation;
                     gkey.push(GroupKey::with_collation(gv, gcoll));
                 }
                 map.entry(gkey).or_default().push(row);
@@ -29523,7 +29557,7 @@ fn execute_select_once(
             }
             let (offset, count) = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
             if sorts {
-                let dirs = order_by_directions(stmt, &plan.scope, &aliases, ctx);
+                let dirs = order_by_directions(stmt, &plan.scope, &aliases, outer_ctx, ctx);
                 let keep = resolved_limit.map(|_| offset.saturating_add(count));
                 sort_query_pairs(&mut keyed, keep, ctx, &dirs)?;
             }
@@ -29665,7 +29699,7 @@ fn execute_select_once(
     // exact `ORDER BY` order and restores the requested order afterward.
     let order_dirs: Vec<(SortDirection, Collation)> =
         if !stmt.order_by.is_empty() && (!already_ordered || stmt.distinct) {
-            order_by_directions(stmt, &plan.scope, &aliases, ctx)
+            order_by_directions(stmt, &plan.scope, &aliases, outer_ctx, ctx)
         } else if has_win_order_key {
             vec![(SortDirection::Asc, Collation::Binary)]
         } else {
@@ -29959,14 +29993,16 @@ fn order_specs(
     order_by: &[OrderByItem<'_>],
     scope: Option<&QueryScope>,
     aliases: Option<&AliasMap<'_>>,
+    outer: Option<&OuterCtx<'_>>,
     ctx: EvalCtx<'_>,
 ) -> Result<Vec<(SortDirection, Collation)>, SqlError> {
+    let outer = outer.map(OuterScope::Ctx);
     order_by
         .iter()
         .map(|ob| {
             Ok((
                 ob.direction,
-                infer_expr_collation(&ob.expr, scope, aliases, ctx)?.collation,
+                correlated_collation(&ob.expr, scope, aliases, outer.as_ref(), ctx)?.collation,
             ))
         })
         .collect()
@@ -29979,7 +30015,7 @@ pub(crate) fn sort_dml_rows(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(), SqlError> {
-    let specs = order_specs(order_by, Some(scope), None, ctx)?;
+    let specs = order_specs(order_by, Some(scope), None, None, ctx)?;
     let mut keyed = Vec::with_capacity(rows.len());
     for row in rows.drain(..) {
         let mut keys = Vec::with_capacity(order_by.len());
@@ -31435,10 +31471,17 @@ fn evaluate_windows<'a>(
         //    Rows that are equal keep their order.
         let mut terms = Vec::with_capacity(width);
         for pexpr in &over.partition_by {
-            let collation = infer_expr_collation(pexpr, scope, win_aliases, ctx)?.collation;
+            let collation = correlated_collation(
+                pexpr,
+                scope,
+                win_aliases,
+                outer_ctx.map(OuterScope::Ctx).as_ref(),
+                ctx,
+            )?
+            .collation;
             terms.push((SortDirection::Asc, collation));
         }
-        let dir_colls = order_specs(&over.order_by, scope, win_aliases, ctx)?;
+        let dir_colls = order_specs(&over.order_by, scope, win_aliases, outer_ctx, ctx)?;
         terms.extend_from_slice(&dir_colls);
         let has_win_order = width > 0;
         let order: Vec<usize> = if has_win_order {
@@ -31933,9 +31976,14 @@ fn evaluate_windows<'a>(
                                 }
                                 WindowFunc::Min | WindowFunc::Max => {
                                     let is_max = matches!(func, WindowFunc::Max);
-                                    let coll =
-                                        infer_expr_collation(&args[0], scope, win_aliases, ctx)?
-                                            .collation;
+                                    let coll = correlated_collation(
+                                        &args[0],
+                                        scope,
+                                        win_aliases,
+                                        outer_ctx.map(OuterScope::Ctx).as_ref(),
+                                        ctx,
+                                    )?
+                                    .collation;
                                     if is_full_partition && len > 0 {
                                         let mut best: Option<usize> = None;
                                         for (k, v) in part_vals.iter().enumerate() {

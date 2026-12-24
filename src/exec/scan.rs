@@ -869,6 +869,35 @@ pub(super) struct Env<'c> {
     pub(super) params: &'c [Value],
 }
 
+impl Env<'_> {
+    fn collation(&self, expr: &Expr<'_>) -> Result<DerivedCollation, SqlError> {
+        let outer = self.outer.map(OuterScope::Ctx);
+        correlated_collation(expr, Some(self.scope), None, outer.as_ref(), self.ctx)
+    }
+
+    /// [`operand_collation`] with `subquery` for the collation of the column a subquery selects.
+    fn operand_collation(
+        &self,
+        expr: &Expr<'_>,
+        subquery: impl Fn(&QueryBody<'_>) -> Option<DerivedCollation>,
+    ) -> Result<DerivedCollation, SqlError> {
+        let outer = self.outer.map(OuterScope::Ctx);
+        derive_collation(
+            expr,
+            Some(self.scope),
+            None,
+            self.ctx,
+            &mut |operand| match operand {
+                RuntimeOperand::Param(idx) => numeric_param_collation(self.params, idx),
+                RuntimeOperand::Subquery(query) => subquery(query),
+                RuntimeOperand::OuterColumn(column) => {
+                    outer_column_collation(column, outer.as_ref(), self.ctx)
+                }
+            },
+        )
+    }
+}
+
 /// A value computed from a row. Columns are positions in the row of all joined tables.
 enum Node<'e> {
     Const(EvalValue<'static>),
@@ -956,12 +985,7 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
 
     fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
         once(&self.call.collations[i], || {
-            infer_expr_collation(
-                &self.call.exprs[i],
-                Some(self.env.scope),
-                None,
-                self.env.ctx,
-            )
+            self.env.collation(&self.call.exprs[i])
         })
     }
 
@@ -985,7 +1009,7 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
                 outer,
                 ctx,
                 params,
-                &mut |e| operand_collation(e, Some(scope), None, ctx, params, &mut None),
+                &mut |e| self.env.operand_collation(e, |_| None),
             )
         })
     }
@@ -2406,23 +2430,11 @@ impl<'c> Compiler<'c> {
     }
 
     fn operand_collation(&self, expr: &Expr<'_>) -> Result<DerivedCollation, SqlError> {
-        let Env {
-            scope,
-            outer,
-            ctx,
-            params,
-        } = self.env;
-        if let Some(collation) = outer_column_collation(expr, Some(scope), outer, ctx)? {
-            return Ok(collation);
-        }
-        derive_collation(expr, Some(scope), None, ctx, &mut |operand| match operand {
-            RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
-            RuntimeOperand::Subquery(query) => {
-                let known = self.subqueries.borrow();
-                known
-                    .get(&known_values::address(query))
-                    .map(|&(_, collation)| collation)
-            }
+        self.env.operand_collation(expr, |query| {
+            let known = self.subqueries.borrow();
+            known
+                .get(&known_values::address(query))
+                .map(|&(_, collation)| collation)
         })
     }
 
@@ -2707,8 +2719,14 @@ impl<'e> GroupPlan<'e> {
             };
             let aliases = AliasMap::new(expanded);
             let env = compiler.env;
-            let collation =
-                infer_expr_collation(expr, Some(env.scope), Some(&aliases), env.ctx).ok()?;
+            let collation = correlated_collation(
+                expr,
+                Some(env.scope),
+                Some(&aliases),
+                env.outer.map(OuterScope::Ctx).as_ref(),
+                env.ctx,
+            )
+            .ok()?;
             let node = match item.map(|it| it.kind) {
                 None => compiler.node(expr)?,
                 Some(ExpandedSelectKind::ColumnGlobal(idx)) => compiler.column(idx),

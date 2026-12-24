@@ -150,11 +150,9 @@ impl<'e> WindowPlan<'e> {
                 _ => return None,
             },
         };
-        let Env {
-            scope, ctx, params, ..
-        } = compiler.env;
+        let Env { ctx, params, .. } = compiler.env;
         let collation = |e: &Expr<'_>| {
-            let derived = infer_expr_collation(e, Some(scope), None, ctx).ok()?;
+            let derived = compiler.env.collation(e).ok()?;
             Some(derived.collation)
         };
         let mut arg = |e: &'e Expr<'e>| {
