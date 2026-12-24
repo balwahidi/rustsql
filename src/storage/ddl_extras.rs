@@ -1,17 +1,25 @@
-//! The catalog TLV section for `INVISIBLE` columns, defaults that read other columns and
-//! `NOT ENFORCED` checks. An older build has to refuse it: it would insert into other columns,
-//! could not compute the default and would refuse rows that the table can hold.
+//! The catalog TLV section for `INVISIBLE` columns, defaults that read other columns, long index
+//! keys and `NOT ENFORCED` checks. An older build has to refuse it: it would insert into other
+//! columns, could not compute the default, could not read the keys and would refuse rows that the
+//! table can hold.
 
 use std::collections::BTreeMap;
 
 use super::table_extras::{Reader, put_text};
 use super::{CatalogEntry, StorageError};
-use crate::catalog::{ColumnDef, TableSchema};
+use crate::catalog::{ColumnDef, IndexKeyPart, TableSchema};
+use crate::collation::Collation;
 use crate::exec::default_reads_columns;
+use crate::types::ColumnType;
 
 const INVISIBLE: u8 = 1;
 /// Written for older builds only: the expression itself says what it reads.
 const DEFAULT_READS_COLUMNS: u8 = 2;
+/// Also for older builds only, on the first column: a key of the table can be longer than the
+/// [`OLD_MAX_KEY_BYTES`] that they read.
+const LONG_KEYS: u8 = 16;
+const KNOWN: u8 = INVISIBLE | DEFAULT_READS_COLUMNS | LONG_KEYS;
+const OLD_MAX_KEY_BYTES: usize = 1536;
 
 fn column_flags(column: &ColumnDef) -> u8 {
     let mut flags = 0;
@@ -24,12 +32,57 @@ fn column_flags(column: &ColumnDef) -> u8 {
     flags
 }
 
+/// The most bytes that a value takes in a stored key.
+fn longest_part(col_type: ColumnType, collation: Collation, prefix_len: Option<u32>) -> usize {
+    let length = |declared: u32| prefix_len.unwrap_or(declared) as usize;
+    let bytes = match col_type {
+        ColumnType::Char(n) | ColumnType::Varchar(n) => length(n),
+        ColumnType::Text => length(u32::MAX),
+        // A zero byte is written as two.
+        ColumnType::Binary(n) | ColumnType::VarBinary(n) => return 3 + 2 * length(n),
+        ColumnType::Blob => return 3 + 2 * length(u32::MAX),
+        _ => return 17,
+    };
+    // A sort key of three levels.
+    3 + bytes
+        * if collation == Collation::Utf8mb40900AsCs {
+            9
+        } else {
+            5
+        }
+}
+
+fn has_long_keys(schema: &TableSchema) -> bool {
+    // An entry of an index ends with the primary key, or a row number, of at most 40 bytes.
+    let is_long = |bytes: usize| bytes + 40 > OLD_MAX_KEY_BYTES;
+    let of_column = |column: usize, prefix_len| {
+        let column = &schema.columns[column];
+        longest_part(column.col_type, column.collation, prefix_len)
+    };
+    is_long(schema.pk_cols().iter().map(|&c| of_column(c, None)).sum())
+        || schema.indexes.iter().any(|index| {
+            let parts = index.key_parts.iter().map(|part| match part {
+                IndexKeyPart::Column {
+                    col_idx,
+                    prefix_len,
+                } => of_column(*col_idx, *prefix_len),
+                IndexKeyPart::Expr {
+                    inferred_type,
+                    collation,
+                    ..
+                } => longest_part(*inferred_type, *collation, None),
+            });
+            !index.is_fulltext() && is_long(parts.sum())
+        })
+}
+
 /// The columns with flags, by position.
 fn columns(schema: &TableSchema) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut of_table = if has_long_keys(schema) { LONG_KEYS } else { 0 };
     schema
         .columns
         .iter()
-        .map(column_flags)
+        .map(move |column| column_flags(column) | std::mem::take(&mut of_table))
         .enumerate()
         .filter(|&(_, flags)| flags != 0)
 }
@@ -90,7 +143,7 @@ pub(super) fn decode(
         let column = entries
             .get_mut(&key)
             .and_then(|entry| entry.schema.columns.get_mut(index))
-            .filter(|_| flags & !(INVISIBLE | DEFAULT_READS_COLUMNS) == 0)
+            .filter(|_| flags & !KNOWN == 0)
             .ok_or_else(|| reader.corrupt())?;
         column.set_invisible(flags & INVISIBLE != 0);
     }

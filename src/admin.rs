@@ -2772,6 +2772,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 key_parts,
                 unique,
                 kind,
+                span,
                 ..
             } => {
                 let (built_parts, col_indices) = match crate::session::validate_index_key_parts(
@@ -2812,7 +2813,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     format!("ADD INDEX {idx_name}")
                 };
 
-                let new_idx = IndexDef {
+                let mut new_idx = IndexDef {
                     name: idx_name.clone(),
                     columns: col_indices.clone(),
                     unique: *unique,
@@ -2820,6 +2821,12 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     kind: *kind,
                     key_parts: built_parts,
                 };
+                let config = SessionConfig::default();
+                if let Err(err) =
+                    crate::session::limit_index(&sim_schema, &mut new_idx, &config, *span)
+                {
+                    precheck_errors.push(err.message);
+                }
 
                 let mut est_bytes = 0u64;
                 if precheck_errors.is_empty() && !new_idx.is_fulltext() {

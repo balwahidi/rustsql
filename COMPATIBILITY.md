@@ -73,7 +73,7 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 - Default max wire packet payload: **64 MiB** (`DEFAULT_MAX_PACKET_BYTES`), including payloads split over several 16 MiB packets; the handshake is limited to 1 MiB. `COM_STMT_SEND_LONG_DATA` may collect up to `max_allowed_packet` bytes per parameter (`1105` on execute beyond that) and 1 GiB per connection.
 - Default max concurrent connections: **`256`** (`DEFAULT_MAX_CONNECTIONS`, configurable via `--max-connections`; rejected with `1040 / 08004`). As in MySQL, one connection more is let in for an account with `SUPER` or `CONNECTION_ADMIN`; a client without either gets `1040` after its login then.
 - Live prepared statements: **`max_prepared_stmt_count`**, default **16,382** for the whole server as in MySQL (`0`..`4,194,304`, `SET GLOBAL`/`PERSIST`; `1461 / 42000` beyond it, `Prepared_stmt_count` in `SHOW GLOBAL STATUS`). Unlike MySQL, their SQL text is also limited to 1 GiB in total (`1037 / HY001`).
-- Max B+ tree key length: **`1,536` bytes** (`MAX_KEY_BYTES`; MySQL allows `3,072`).
+- Index keys: **`3,072` bytes** and **16 columns** as in MySQL, by the declared types (`1071`, `1070`); without strict mode a key that is not unique is cut with warning `1071`. A string expression of more than 512 characters cannot be indexed (`3757`).
 - Temporary files of one query (sorts, `DISTINCT`, `GROUP BY`, joins): **`4 GiB`** (`1038 / HY001` beyond it).
 - Inline leaf value threshold: **`2,000` bytes** (`MAX_INLINE_VALUE_BYTES`); larger values spill into `PageType::Overflow` chains; an encoded row may be up to **`1 GiB`** (`MAX_VALUE_BYTES`).
 - One transaction may change **1 GiB** of pages and hold **512 MiB** of buffered rows (`serve --max-transaction-bytes`, up to 4 GiB; the buffer is half of it). Everything is kept in memory until the commit, and writing the commit needs several times the size of the change: about 1.8 GB at the peak for an `UPDATE` of 200,000 rows of 1 KB. Past the limit the statement fails with `1197 / HY000` and is rolled back. MySQL keeps such transactions on disk.
@@ -253,6 +253,8 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1066` | `42000` | `Not unique table/alias` |
 | `1067` | `42000` | `Invalid default value` for column |
 | `1068` | `42000` | `Multiple primary key defined` |
+| `1070` | `42000` | Key of more than 16 columns |
+| `1071` | `42000` | Key of more than 3,072 bytes |
 | `1075` | `42000` | `Cannot drop PRIMARY KEY column` |
 | `1090` | `42000` | `You can't delete all columns with ALTER TABLE` |
 | `1091` | `42000` | `Can't DROP` non-existent index/column/key |
@@ -375,6 +377,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `3685` | `HY000` | Invalid regular expression pattern (`REGEXP`/`RLIKE`/`REGEXP_LIKE`); an unbalanced parenthesis is `3691` |
 | `3687` | `HY000` | Regular expression groups nested deeper than 99 |
 | `3730` | `HY000` | Cannot drop table referenced by a foreign key constraint |
+| `3757` | `HY000` | Functional index on an expression of the type `TEXT` or `BLOB` |
 | `3766` | `HY000` | Column that a `DEFAULT (expr)` reads cannot be dropped or renamed |
 | `3767` / `3768` / `3771` | `HY000` | `DEFAULT (expr)` refers to a later column with an expression, an `AUTO_INCREMENT` column or a row value |
 | `3769` / `3770` / `3772` | `HY000` | `DEFAULT (expr)` contains a disallowed function or a variable |
