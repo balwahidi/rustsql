@@ -400,6 +400,9 @@ impl ServerConfig {
     }
 }
 
+/// How long [`LoopbackServer::shutdown`] waits for connections that are about to end.
+const LEAVING_GRACE: Duration = Duration::from_millis(500);
+
 struct ActiveConnGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -1154,8 +1157,16 @@ impl LoopbackServer {
 
     /// Signals the listener to stop accepting new connections, joins the accept thread, and
     /// flushes/syncs the catalog cleanly.
+    ///
+    /// Connections whose client has left still hold the data directory until their thread is done,
+    /// so this waits a moment for them. It does not end connections that are in use.
     pub fn shutdown(&mut self) {
+        let first = !self.shutdown.load(Ordering::Acquire);
         self.stop_listening();
+        let started = Instant::now();
+        while first && self.active_connections() > 0 && started.elapsed() < LEAVING_GRACE {
+            thread::sleep(Duration::from_millis(1));
+        }
         self.save_auto_inc();
         let _ = self.catalog.flush();
     }
