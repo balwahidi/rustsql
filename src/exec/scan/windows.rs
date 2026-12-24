@@ -195,8 +195,17 @@ impl<'e> WindowPlan<'e> {
                     None => None,
                     Some(e) => {
                         let number = arg(e)?;
-                        // It is only computed where it is needed, so it must have no effect.
-                        if !matches!(self.args[number].0, Node::Const(_) | Node::Column(_)) {
+                        // Values of two types would have to be converted to the one that both
+                        // have in common. A constant or column has no effect if it is not needed.
+                        let column_type = compiler.column_type(&self.args[arg_number].0);
+                        let same_type = match &self.args[number].0 {
+                            Node::Const(EvalValue::Null) => true,
+                            node @ Node::Column(_) => {
+                                column_type.is_some() && column_type == compiler.column_type(node)
+                            }
+                            _ => false,
+                        };
+                        if !same_type {
                             return None;
                         }
                         Some(number)

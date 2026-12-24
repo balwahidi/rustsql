@@ -458,6 +458,10 @@ const FUNCTIONS: &[&str] = &[
     "LAG(#, 1, #)",
     "LEAD(#, 1, NULL)",
     "LAG(#, 0)",
+    "LAG(de, 1, -9)",
+    "LEAD(vc, 2, 7)",
+    "LAG(i, 1, 5)",
+    "LEAD(i, 1, 2.5)",
     "NTH_VALUE(#, 2)",
 ];
 
