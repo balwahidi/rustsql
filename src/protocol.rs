@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
@@ -1600,10 +1600,62 @@ fn is_telemetry_startup_query(sql: &str) -> bool {
     false
 }
 
+/// The socket of a client. Until it has logged in, all it does together has to be done by a
+/// deadline: a timeout per read alone would let it keep a connection slot by sending a byte now
+/// and then.
+pub struct ClientSocket {
+    pub(crate) tcp: TcpStream,
+    read_timeout: Option<Duration>,
+    login_deadline: Option<Instant>,
+}
+
+impl ClientSocket {
+    pub(crate) fn new(tcp: TcpStream, login_deadline: Instant) -> Self {
+        Self {
+            read_timeout: tcp.read_timeout().ok().flatten(),
+            tcp,
+            login_deadline: Some(login_deadline),
+        }
+    }
+
+    pub(crate) fn logged_in(&mut self) {
+        self.login_deadline = None;
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+        let _ = self.tcp.set_read_timeout(timeout);
+    }
+}
+
+impl Read for ClientSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.login_deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let timeout = self.read_timeout.map_or(left, |timeout| timeout.min(left));
+            self.tcp.set_read_timeout(Some(timeout))?;
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for ClientSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// Transport stream for a MySQL client connection supporting plain TCP and `rustls` TLS upgrade.
 pub enum ConnStream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    Plain(ClientSocket),
+    Tls(Box<StreamOwned<ServerConnection, ClientSocket>>),
 }
 
 impl Read for ConnStream {
@@ -1632,21 +1684,10 @@ impl Write for ConnStream {
 }
 
 impl ConnStream {
-    fn set_read_timeout(&self, dur: Option<Duration>) {
+    fn socket(&mut self) -> &mut ClientSocket {
         match self {
-            Self::Plain(tcp) => {
-                let _ = tcp.set_read_timeout(dur);
-            }
-            Self::Tls(tls) => {
-                let _ = tls.sock.set_read_timeout(dur);
-            }
-        }
-    }
-
-    fn read_timeout(&self) -> io::Result<Option<Duration>> {
-        match self {
-            Self::Plain(tcp) => tcp.read_timeout(),
-            Self::Tls(tls) => tls.sock.read_timeout(),
+            Self::Plain(socket) => socket,
+            Self::Tls(tls) => &mut tls.sock,
         }
     }
 
@@ -1663,13 +1704,10 @@ impl ConnStream {
     /// Reads and drops what a client is still sending, so that it gets as far as reading the
     /// error instead of failing on a reset connection.
     fn discard_input(&mut self) {
-        let sock = match self {
-            Self::Plain(tcp) => tcp,
-            Self::Tls(tls) => &mut tls.sock,
-        };
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+        let sock = self.socket();
+        sock.set_read_timeout(Some(Duration::from_millis(500)));
         let mut scratch = vec![0u8; 64 * 1024];
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         while started.elapsed() < Duration::from_secs(30) {
             match sock.read(&mut scratch) {
                 Ok(0) | Err(_) => break,
@@ -1689,8 +1727,8 @@ impl ConnStream {
         let mut scratch = [0u8; 1024];
         match self {
             Self::Plain(tcp) => {
-                let _ = tcp.shutdown(Shutdown::Write);
-                let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = tcp.tcp.shutdown(Shutdown::Write);
+                tcp.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut drained = 0usize;
                 while drained < 64 * 1024 {
                     match tcp.read(&mut scratch) {
@@ -1702,8 +1740,8 @@ impl ConnStream {
             Self::Tls(tls) => {
                 tls.conn.send_close_notify();
                 let _ = tls.flush();
-                let _ = tls.sock.shutdown(Shutdown::Write);
-                let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = tls.sock.tcp.shutdown(Shutdown::Write);
+                tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut drained = 0usize;
                 while drained < 64 * 1024 {
                     match tls.sock.read(&mut scratch) {
@@ -1713,6 +1751,22 @@ impl ConnStream {
                 }
             }
         }
+    }
+}
+
+/// Tells a client that has not logged in by the deadline why the connection ends.
+fn send_login_timeout(
+    conn: &mut ConnStream,
+    seq: u8,
+    err: &io::Error,
+    obs: &ObservabilityRegistry,
+) {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        let message = "Got timeout reading communication packets";
+        send_terminal_err(conn, seq, 1159, "08S01", message, obs);
     }
 }
 
@@ -1775,6 +1829,8 @@ pub struct ConnectionContext {
     pub telemetry: ServerTelemetry,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
     pub require_secure_transport: bool,
+    /// How long a client may take from connecting to having logged in.
+    pub connect_timeout: Duration,
     pub cancel_registry: CancelRegistry,
     pub max_execution_time_ms: Option<u64>,
     /// Block O: server-wide observability registry shared across all connections.
@@ -1951,7 +2007,7 @@ fn handle_com_query(
             None
         };
 
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let lock_wait_before = session.session_lock_wait_us();
         let exec_res = if let Some(ld) = local_load_stmt {
             let deadline = session.compute_deadline();
@@ -1986,7 +2042,7 @@ fn handle_com_query(
                         .expect("pkt_reader present for LOAD DATA LOCAL");
                     let max_load_bytes = runtime_config.max_load_data_bytes();
                     let mut payload: Vec<u8> = Vec::new();
-                    let mut wait_start = std::time::Instant::now();
+                    let mut wait_start = Instant::now();
                     let mut stream_ok = true;
                     loop {
                         if cancel_guard.is_killed() {
@@ -2008,7 +2064,7 @@ fn handle_com_query(
                             break;
                         }
                         if cancel_guard.flag().load(Ordering::Acquire)
-                            || deadline.is_some_and(|end| std::time::Instant::now() >= end)
+                            || deadline.is_some_and(|end| Instant::now() >= end)
                         {
                             let err = SqlError::query_interrupted();
                             record_query_observability(
@@ -2076,7 +2132,7 @@ fn handle_com_query(
                                     keep_open = false;
                                     break;
                                 }
-                                wait_start = std::time::Instant::now();
+                                wait_start = Instant::now();
                                 let bytes_in = (data.len() + 4) as u64;
                                 observability.record_bytes_in(bytes_in);
                                 session.record_bytes_received(bytes_in);
@@ -2367,7 +2423,8 @@ fn handle_com_query(
 pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let _ = stream.set_nodelay(true);
     let peer_tcp = stream.try_clone().ok();
-    let mut conn = ConnStream::Plain(stream);
+    let login_deadline = Instant::now() + ctx.connect_timeout;
+    let mut conn = ConnStream::Plain(ClientSocket::new(stream, login_deadline));
     let mut out_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut handshake_bytes_in: u64 = 0;
     let mut handshake_bytes_out: u64 = 0;
@@ -2425,7 +2482,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             );
             return;
         }
-        Err(PacketReadError::Io(_)) => return,
+        Err(PacketReadError::Io(err)) => {
+            send_login_timeout(&mut conn, 1, &err, &ctx.observability);
+            return;
+        }
     };
 
     // 2b. Optional TLS upgrade when server has TLS configured and client sent SSLRequest.
@@ -2581,6 +2641,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         rejection_reason: Some(format!("TLS handshake error: {err}")),
                         startup_queries: Vec::new(),
                     });
+                    send_login_timeout(&mut conn, 2, &err, &ctx.observability);
                     return;
                 }
             }
@@ -2707,7 +2768,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     last_seq = seq;
                     switch_reply
                 }
-                Ok(None) | Err(PacketReadError::Io(_)) => return,
+                Ok(None) => return,
+                Err(PacketReadError::Io(err)) => {
+                    let seq = last_seq.wrapping_add(2);
+                    send_login_timeout(&mut conn, seq, &err, &ctx.observability);
+                    return;
+                }
                 Err(PacketReadError::TooLarge { seq, .. }) => {
                     let err = SqlError::packet_too_large(ctx.max_packet_bytes);
                     send_terminal_err(
@@ -2918,6 +2984,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     };
     handshake_bytes_out = handshake_bytes_out.saturating_add(sent);
     conn_metrics.mark_authenticated();
+    conn.socket().logged_in();
 
     // 6. Initialize per-connection Session, CancelGuard, and PreparedStmtStore.
     let cancel_guard = ctx.cancel_registry.register_connection(
@@ -2969,18 +3036,18 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let mut prepared_stmts = PreparedStmtStore::new(usize::MAX)
         .counted_in(Arc::clone(&prepared_stmt_gauge), ctx.runtime_config.clone());
     let mut pkt_reader = PacketReader::new();
-    let configured_read_timeout = conn.read_timeout().ok().flatten();
+    let configured_read_timeout = conn.socket().read_timeout;
     let kill_poll_slice = Duration::from_millis(25);
     let effective_poll =
         configured_read_timeout.map_or(kill_poll_slice, |t| t.min(kill_poll_slice));
-    conn.set_read_timeout(Some(effective_poll));
+    conn.socket().set_read_timeout(Some(effective_poll));
 
     // 7. Command phase loop.
     'cmd_loop: loop {
         if cancel_guard.is_killed() {
             break;
         }
-        let mut idle_start = std::time::Instant::now();
+        let mut idle_start = Instant::now();
         let mut received = pkt_reader.received;
         let at_start = received;
         let idle_limit = session.wait_timeout().or(configured_read_timeout);
@@ -3022,7 +3089,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     }
                     if received != pkt_reader.received {
                         received = pkt_reader.received;
-                        idle_start = std::time::Instant::now();
+                        idle_start = Instant::now();
                     } else if idle_start.elapsed()
                         >= if received == at_start {
                             idle_limit
@@ -3330,7 +3397,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         no_backslash_escapes,
                     );
                     let _run_guard = ctx.observability.begin_running_query();
-                    let t0 = std::time::Instant::now();
+                    let t0 = Instant::now();
                     let lock_wait_before = session.session_lock_wait_us();
                     let exec_res = session.execute_with_params_in_db_and_meta(
                         &decoded.sql,

@@ -2,9 +2,10 @@
 //! numbers and messages come from MySQL 8.4.10.
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rustsql::auth::AccountStore;
 use rustsql::protocol::{
@@ -461,4 +462,65 @@ fn show_create_database_needs_a_privilege_on_it() {
         1044,
         "Access denied for user 'own'@'127.0.0.1' to database 'information_schema'",
     );
+}
+
+/// Reads the greeting of a server and then what it sends until it closes the connection.
+fn read_to_end(stream: &mut TcpStream) -> Vec<u8> {
+    let mut all = Vec::new();
+    let _ = stream.read_to_end(&mut all);
+    all
+}
+
+/// A client that does not log in loses its connection, also if it sends a byte now and then, so
+/// that strangers cannot keep all connections for themselves.
+#[test]
+fn a_client_that_does_not_log_in_is_dropped() {
+    let config = ServerConfig::new(0, "root", "Root#1234", "app")
+        .with_max_connections(2)
+        .with_connect_timeout(Duration::from_millis(600));
+    let server = LoopbackServer::bind(config).expect("server");
+    let connect = || {
+        let stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream
+    };
+    let started = Instant::now();
+    let mut silent = connect();
+    let mut dripping = connect();
+    let drip = {
+        let mut stream = dripping.try_clone().unwrap();
+        thread::spawn(move || {
+            // The header of a packet of 200 bytes, then its bytes one at a time.
+            let mut sent = stream.write_all(&[200, 0, 0, 1]);
+            for _ in 0..100 {
+                if sent.is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+                sent = stream.write_all(&[0]);
+            }
+        })
+    };
+    for stream in [&mut silent, &mut dripping] {
+        let got = read_to_end(stream);
+        let text = String::from_utf8_lossy(&got);
+        assert!(
+            text.contains("08S01Got timeout reading communication packets"),
+            "{text:?}"
+        );
+    }
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(500) && took < Duration::from_secs(8),
+        "{took:?}"
+    );
+    drip.join().unwrap();
+    // Their places are free again.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.active_connections() > 0 {
+        assert!(Instant::now() < deadline, "connections still open");
+        thread::sleep(Duration::from_millis(10));
+    }
 }

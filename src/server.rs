@@ -29,6 +29,9 @@ use crate::storage::PersistentStoreConfig;
 /// Default hard cap on concurrent authenticated/handshaking connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
+/// MySQL's default `connect_timeout`.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Stack reserved for each connection thread. Parsing, binding and evaluation recurse along the
 /// syntax tree, up to `parser::MAX_EXPR_DEPTH` levels for a statement and as many again through
 /// views, at about 4 KiB a level (6 KiB for nested parentheses). Stacks are committed only as they
@@ -77,6 +80,8 @@ pub struct ServerConfig {
     pub max_transaction_bytes: Option<usize>,
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
+    /// How long a client may take from connecting to having logged in.
+    pub connect_timeout: Duration,
     pub data_dir: Option<PathBuf>,
     pub wal_archive_dir: Option<PathBuf>,
     // Stage 7 + Block N2: TLS / mTLS configuration and query execution timeout budget.
@@ -140,6 +145,7 @@ impl fmt::Debug for ServerConfig {
             .field("max_transaction_bytes", &self.max_transaction_bytes)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
+            .field("connect_timeout", &self.connect_timeout)
             .field("data_dir", &self.data_dir)
             .field("wal_archive_dir", &self.wal_archive_dir)
             .field("tls_cert", &self.tls_cert)
@@ -192,6 +198,7 @@ impl ServerConfig {
             max_transaction_bytes: None,
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             data_dir: None,
             wal_archive_dir: None,
             tls_cert: None,
@@ -288,6 +295,11 @@ impl ServerConfig {
 
     pub fn with_read_timeout(mut self, read_timeout: Option<Duration>) -> Self {
         self.read_timeout = read_timeout;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
         self
     }
 
@@ -931,6 +943,7 @@ impl LoopbackServer {
         let database_for_loop = config.database.clone();
         let read_timeout = config.read_timeout;
         let write_timeout = config.write_timeout;
+        let connect_timeout = config.connect_timeout;
 
         let accept_thread = thread::Builder::new()
             .name("rustsql-accept".to_owned())
@@ -988,6 +1001,7 @@ impl LoopbackServer {
                         telemetry: accept_telemetry.clone(),
                         tls_config: accept_tls.clone(),
                         require_secure_transport,
+                        connect_timeout,
                         cancel_registry: accept_cancel.clone(),
                         max_execution_time_ms: {
                             let ms = accept_runtime_config.max_execution_time_ms();

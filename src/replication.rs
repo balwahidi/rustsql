@@ -31,7 +31,7 @@ use rustls_pki_types::{CertificateDer, ServerName};
 use crate::auth::{AccountStore, ClientCertInfo, ReplicationAuthError, normalize_ip};
 use crate::catalog::SharedCatalog;
 use crate::error::{ErrorCategory, SqlError};
-use crate::protocol::compute_caching_sha2_scramble;
+use crate::protocol::{ClientSocket, compute_caching_sha2_scramble};
 use crate::runtime_config::RuntimeConfig;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, verify_page,
@@ -415,7 +415,7 @@ pub fn load_tls_client_config_with_ca_and_client_auth(
 
 enum ReplStream {
     Plain(TcpStream),
-    ServerTls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    ServerTls(Box<StreamOwned<ServerConnection, ClientSocket>>),
     ClientTls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
@@ -423,7 +423,7 @@ impl ReplStream {
     fn tcp_ref(&self) -> &TcpStream {
         match self {
             Self::Plain(s) => s,
-            Self::ServerTls(s) => &s.sock,
+            Self::ServerTls(s) => &s.sock.tcp,
             Self::ClientTls(s) => &s.sock,
         }
     }
@@ -984,7 +984,10 @@ fn serve_primary_replica(
 ) {
     let mut stream = match tls_config {
         Some(cfg) => match ServerConnection::new(cfg) {
-            Ok(conn) => ReplStream::ServerTls(Box::new(StreamOwned::new(conn, tcp))),
+            Ok(conn) => {
+                let socket = ClientSocket::new(tcp, Instant::now() + REPL_IO_TIMEOUT);
+                ReplStream::ServerTls(Box::new(StreamOwned::new(conn, socket)))
+            }
             Err(_) => return,
         },
         None => ReplStream::Plain(tcp),
@@ -1055,6 +1058,9 @@ fn serve_primary_replica(
                 return;
             }
         };
+    if let ReplStream::ServerTls(tls) = &mut stream {
+        tls.sock.logged_in();
+    }
     if kind != FRAME_CLIENT_AUTH {
         send_error(
             &mut stream,
