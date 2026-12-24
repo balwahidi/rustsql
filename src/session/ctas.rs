@@ -181,7 +181,7 @@ impl Session {
             return Err(SqlError::unsupported("CREATE TABLE needs a query", None));
         };
         let tables = self.ctas_source_tables(&source.query);
-        let derived = columns
+        let mut derived = columns
             .iter()
             .enumerate()
             .map(|(position, meta)| {
@@ -194,8 +194,38 @@ impl Session {
                     table_collation,
                 )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        for (position, found) in derived.iter_mut().enumerate() {
+            fit_values(&mut found.column, rows.iter().map(|row| &row[position]));
+        }
         Ok((derived, rows))
+    }
+}
+
+/// Widens a column whose values are longer than it says: the length of what a function gives is only
+/// an estimate.
+fn fit_values<'v>(column: &mut ColumnDef, values: impl Iterator<Item = &'v Value>) {
+    let (limit, most, long) = match column.col_type {
+        ColumnType::Varchar(limit) => (limit, 16_383, ColumnType::Text),
+        ColumnType::VarBinary(limit) => (limit, 65_532, ColumnType::Blob),
+        _ => return,
+    };
+    let length = |value: &Value| match value {
+        // Only a string of more bytes can have more characters.
+        Value::Text(s) if s.len() <= limit as usize => 0,
+        Value::Text(s) if long == ColumnType::Text => s.chars().count(),
+        Value::Text(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    };
+    let longest = values.map(length).max().unwrap_or(0);
+    if longest > most {
+        column.col_type = long;
+    } else if longest > limit as usize {
+        column.col_type = match long {
+            ColumnType::Text => ColumnType::Varchar(longest as u32),
+            _ => ColumnType::VarBinary(longest as u32),
+        };
     }
 }
 
@@ -286,6 +316,14 @@ fn derive_column(
     } else {
         Collation::Binary
     };
+    if collation == Collation::Binary {
+        // A string function of binary strings: a column of characters could not hold its bytes.
+        col_type = match col_type {
+            ColumnType::Varchar(len) => ColumnType::VarBinary(len),
+            ColumnType::Text => ColumnType::Blob,
+            other => other,
+        };
+    }
     let column = ColumnDef {
         name: meta.name.clone(),
         col_type,

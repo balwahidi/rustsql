@@ -14,6 +14,7 @@ mod group_rows;
 mod key_table;
 mod known_values;
 mod membership;
+mod native;
 pub(super) mod projection;
 
 use std::cell::{OnceCell, RefCell};
@@ -25,9 +26,11 @@ pub(super) use self::group_rows::GroupRows;
 use self::key_table::KeyTable;
 use self::known_values::KnownValues;
 use self::membership::{Candidate, Membership};
+use self::native::Native;
 use self::projection::{Added, Output, Projected, ProjectedRows, Projection};
 use super::functions::datetime::DatePart;
 use super::operators::Operator;
+use super::text_rows::{append_decimal, append_digits, append_str, append_value};
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
@@ -64,6 +67,42 @@ enum Cells<'a> {
     Values(&'a [Value]),
 }
 
+/// A stored value of `column`.
+#[inline]
+fn stored_value<'a>(value: ValueRef<'a>, column: &'a ColumnDef) -> EvalValue<'a> {
+    match value {
+        ValueRef::Null => EvalValue::Null,
+        ValueRef::Int(n) => EvalValue::Int(i128::from(n)),
+        ValueRef::UInt(n) => EvalValue::UInt(n),
+        ValueRef::Float32(v) => EvalValue::Float32(v),
+        ValueRef::Float(v) => EvalValue::Float(v),
+        ValueRef::Decimal(v) => EvalValue::Decimal(v),
+        ValueRef::Date(v) => EvalValue::Date(v),
+        ValueRef::DateTime(v) => {
+            EvalValue::DateTime(crate::storage::format::session_us(column.col_type, v))
+        }
+        ValueRef::Time(v) => EvalValue::Time(v),
+        ValueRef::Year(v) => EvalValue::Year(v),
+        ValueRef::Bit { value, width } => EvalValue::Bit { value, width },
+        ValueRef::Enum(n) => EvalValue::Enum {
+            idx: n,
+            label: Cow::Borrowed(
+                usize::from(n)
+                    .checked_sub(1)
+                    .and_then(|i| column.enum_values.get(i))
+                    .map_or("", String::as_str),
+            ),
+        },
+        ValueRef::Set(bits) => EvalValue::Set {
+            bits,
+            label: Cow::Owned(reconstruct_set_label(&column.enum_values, bits).into_string()),
+        },
+        ValueRef::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
+        ValueRef::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
+        ValueRef::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b)),
+    }
+}
+
 impl<'a> RowRef<'a> {
     pub(super) fn values(row: &'a [Value]) -> Self {
         Self {
@@ -97,6 +136,45 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    /// The value of a column if it is `NULL` or text.
+    #[inline]
+    fn text(&self, idx: usize) -> Result<Option<&str>, NotInt> {
+        match &self.cells {
+            Cells::Values(values) => match &values[idx] {
+                Value::Null => Ok(None),
+                Value::Text(s) => Ok(Some(s)),
+                _ => Err(NotInt),
+            },
+            Cells::Encoded { row, .. } => match row.column(idx) {
+                Ok(ValueRef::Null) => Ok(None),
+                Ok(ValueRef::Text(s)) => Ok(Some(s)),
+                _ => Err(NotInt),
+            },
+        }
+    }
+
+    /// Appends a column as the text protocol sends it.
+    #[inline]
+    fn append_text(
+        &self,
+        idx: usize,
+        meta: &ColumnMeta,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SqlError> {
+        if let Cells::Encoded { row, columns, .. } = &self.cells {
+            match row.column(idx)? {
+                ValueRef::Null => out.push(0xFB),
+                ValueRef::Int(n) => append_digits(out, n < 0, n.unsigned_abs(), 0, 1),
+                ValueRef::Text(s) | ValueRef::Json(s) => append_str(out, s.as_bytes()),
+                ValueRef::Decimal(number) => append_decimal(out, number),
+                other => append_value(out, Some(meta), &stored_value(other, &columns[idx])),
+            }
+        } else {
+            append_value(out, Some(meta), &self.column(idx)?);
+        }
+        Ok(())
+    }
+
     /// A date, or a date and time in the session's time zone, in microseconds since 1970.
     #[inline]
     fn micros(&self, idx: usize) -> Result<Option<i64>, NotInt> {
@@ -124,40 +202,9 @@ impl<'a> RowRef<'a> {
     pub(super) fn column(&self, idx: usize) -> Result<EvalValue<'a>, SqlError> {
         match &self.cells {
             Cells::Values(values) => Ok(value_to_eval(&values[idx])),
-            Cells::Encoded { row, columns, .. } => Ok(match row.column(idx)? {
-                ValueRef::Null => EvalValue::Null,
-                ValueRef::Int(n) => EvalValue::Int(i128::from(n)),
-                ValueRef::UInt(n) => EvalValue::UInt(n),
-                ValueRef::Float32(v) => EvalValue::Float32(v),
-                ValueRef::Float(v) => EvalValue::Float(v),
-                ValueRef::Decimal(v) => EvalValue::Decimal(v),
-                ValueRef::Date(v) => EvalValue::Date(v),
-                ValueRef::DateTime(v) => EvalValue::DateTime(crate::storage::format::session_us(
-                    columns[idx].col_type,
-                    v,
-                )),
-                ValueRef::Time(v) => EvalValue::Time(v),
-                ValueRef::Year(v) => EvalValue::Year(v),
-                ValueRef::Bit { value, width } => EvalValue::Bit { value, width },
-                ValueRef::Enum(n) => EvalValue::Enum {
-                    idx: n,
-                    label: Cow::Borrowed(
-                        usize::from(n)
-                            .checked_sub(1)
-                            .and_then(|i| columns[idx].enum_values.get(i))
-                            .map_or("", String::as_str),
-                    ),
-                },
-                ValueRef::Set(bits) => EvalValue::Set {
-                    bits,
-                    label: Cow::Owned(
-                        reconstruct_set_label(&columns[idx].enum_values, bits).into_string(),
-                    ),
-                },
-                ValueRef::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
-                ValueRef::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
-                ValueRef::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b)),
-            }),
+            Cells::Encoded { row, columns, .. } => {
+                Ok(stored_value(row.column(idx)?, &columns[idx]))
+            }
         }
     }
 
@@ -849,6 +896,8 @@ enum Node<'e> {
         span: Span,
     },
     Call(Box<FuncCall<'e>>),
+    /// A function call that needs less than that.
+    Native(Box<Native<'e>>),
     Interpreted(&'e Expr<'e>),
 }
 
@@ -929,6 +978,13 @@ enum IntNode {
     Column(usize),
     /// `YEAR` and the like of a date column.
     DatePart(DatePart, usize),
+    /// `LENGTH` or `CHAR_LENGTH` of a text column.
+    Length {
+        column: usize,
+        in_characters: bool,
+    },
+    Abs(Box<IntNode>),
+    /// `+`, `-`, `*` or `%`.
     Arith(BinaryOp, Box<(IntNode, IntNode)>),
 }
 
@@ -945,6 +1001,20 @@ impl IntNode {
                 Some(us) => part.of_micros(us).map(Some).ok_or(NotInt),
                 None => Ok(None),
             },
+            Self::Length {
+                column,
+                in_characters,
+            } => Ok(row.text(*column)?.map(|text| {
+                (if *in_characters {
+                    text.chars().count()
+                } else {
+                    text.len()
+                }) as i64
+            })),
+            Self::Abs(operand) => match operand.eval(row)? {
+                Some(n) => n.checked_abs().map(Some).ok_or(NotInt),
+                None => Ok(None),
+            },
             Self::Arith(op, operands) => {
                 let (Some(l), Some(r)) = (operands.0.eval(row)?, operands.1.eval(row)?) else {
                     return Ok(None);
@@ -953,6 +1023,8 @@ impl IntNode {
                     BinaryOp::Add => l.checked_add(r),
                     BinaryOp::Sub => l.checked_sub(r),
                     BinaryOp::Mul => l.checked_mul(r),
+                    // Nothing for a division by zero, which the general form reports.
+                    BinaryOp::Mod => l.checked_rem(r),
                     _ => None,
                 };
                 result.map(Some).ok_or(NotInt)
@@ -961,18 +1033,55 @@ impl IntNode {
     }
 }
 
-/// An `IN` or `BETWEEN` as it stands in the statement, with its `NOT`.
-#[derive(Clone, Copy)]
-struct Whole<'e> {
-    expr: &'e Expr<'e>,
-    negated: bool,
+/// The date and time that a string is next to a date, if all of it is one.
+fn whole_moment(text: &str) -> Option<i64> {
+    let moment = convert::parse_moment(text)?;
+    (!moment.truncated).then_some(moment.micros)
 }
 
-impl Whole<'_> {
-    /// The result without the `NOT`, which the predicate around this one adds.
-    fn positive(self, row: &RowRef<'_>, env: &Env<'_>) -> Result<TriBool, SqlError> {
-        let result = interpret_condition(self.expr, row, env)?;
-        Ok(if self.negated { result.not() } else { result })
+/// The operands of a comparison of which some are computed for each row. What they are decides how
+/// some of their values compare (see [`mixes_kinds`]).
+struct Operands<'e, const N: usize> {
+    exprs: [&'e Expr<'e>; N],
+    /// What the constant strings among them are next to a date, in microseconds since 1970.
+    moments: [Option<i64>; N],
+}
+
+impl<'e, const N: usize> Operands<'e, N> {
+    fn new(exprs: [&'e Expr<'e>; N], nodes: [&Node<'_>; N]) -> Self {
+        Self {
+            exprs,
+            moments: nodes.map(|node| match node {
+                Node::Const(EvalValue::Text(text)) => whole_moment(text),
+                _ => None,
+            }),
+        }
+    }
+
+    /// All values as microseconds, if each is a date or a string that is one.
+    #[inline]
+    fn as_moments(&self, values: [&EvalValue<'_>; N]) -> Option<[i64; N]> {
+        let mut all = [0; N];
+        for (i, value) in values.into_iter().enumerate() {
+            all[i] = match value {
+                EvalValue::Date(days) => i64::from(*days) * MICROS_PER_DAY,
+                EvalValue::DateTime(us) => *us,
+                _ => self.moments[i]?,
+            };
+        }
+        Some(all)
+    }
+}
+
+/// Whether two values with this order are related by `op`.
+fn holds(op: BinaryOp, order: Ordering) -> bool {
+    match op {
+        BinaryOp::Neq => order != Ordering::Equal,
+        BinaryOp::Lt => order == Ordering::Less,
+        BinaryOp::LtEq => order != Ordering::Greater,
+        BinaryOp::Gt => order == Ordering::Greater,
+        BinaryOp::GtEq => order != Ordering::Less,
+        _ => order == Ordering::Equal,
     }
 }
 
@@ -1004,8 +1113,8 @@ enum Pred<'e> {
         right: Node<'e>,
         collation: Collation,
         span: Span,
-        /// See [`Compiler::by_expression`].
-        expr: Option<&'e Expr<'e>>,
+        /// See [`is_computed`].
+        operands: Option<Box<Operands<'e, 2>>>,
     },
     IntCompare {
         op: BinaryOp,
@@ -1020,9 +1129,9 @@ enum Pred<'e> {
         high: Node<'e>,
         collation: Collation,
         span: Span,
-        expr: Option<Whole<'e>>,
+        operands: Option<Box<Operands<'e, 3>>>,
     },
-    In(Node<'e>, InList, Option<Whole<'e>>),
+    In(Node<'e>, InList<'e>),
     Like {
         value: Node<'e>,
         pattern: LikePattern,
@@ -1045,7 +1154,7 @@ enum Pred<'e> {
 
 impl EvalValue<'_> {
     /// The same value without copying its text.
-    fn reborrow(&self) -> EvalValue<'_> {
+    pub(super) fn reborrow(&self) -> EvalValue<'_> {
         match self {
             Self::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
             Self::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
@@ -1146,6 +1255,7 @@ impl<'e> Node<'e> {
                     compiled: Some(&RowArgs { call, row, env }),
                 },
             ),
+            Self::Native(native) => native.eval(row, env),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
@@ -1213,12 +1323,23 @@ impl Pred<'_> {
                 right,
                 collation,
                 span,
-                expr,
+                operands,
             } => {
                 let (left, right) = (left.eval(row, env)?, right.eval(row, env)?);
-                match expr {
-                    Some(expr) if mixes_kinds(&left, &right) => {
-                        interpret_condition(expr, row, env)?
+                if let (EvalValue::Text(l), EvalValue::Text(r)) = (&left, &right) {
+                    return Ok(TriBool::from_bool(match op {
+                        BinaryOp::Eq if collation.is_binary() => l == r,
+                        BinaryOp::Neq if collation.is_binary() => l != r,
+                        _ => holds(*op, collation.cmp_str(l, r)),
+                    }));
+                }
+                match operands {
+                    Some(operands) if mixes_kinds(&left, &right) => {
+                        if let Some([left, right]) = operands.as_moments([&left, &right]) {
+                            return Ok(TriBool::from_bool(holds(*op, left.cmp(&right))));
+                        }
+                        let [l, r] = operands.exprs;
+                        compare_operands((l, left), (r, right), *op, *collation, env.ctx, *span)?
                     }
                     _ => compare_eval_values_collated(
                         &left, &right, *op, *collation, env.ctx, *span,
@@ -1248,14 +1369,19 @@ impl Pred<'_> {
                 high,
                 collation,
                 span,
-                expr,
+                operands,
             } => {
                 let mut value = value.eval(row, env)?;
                 let (mut low, mut high) = (low.eval(row, env)?, high.eval(row, env)?);
-                if let Some(whole) = expr
+                if let Some(operands) = operands
                     && (mixes_kinds(&value, &low) || mixes_kinds(&value, &high))
                 {
-                    return whole.positive(row, env);
+                    if let Some([value, low, high]) = operands.as_moments([&value, &low, &high]) {
+                        return Ok(TriBool::from_bool(low <= value && value <= high));
+                    }
+                    let [v, l, h] = operands.exprs;
+                    let values = [(v, value), (l, low), (h, high)];
+                    return is_between(values, *collation, env.ctx, *span);
                 }
                 convert::between_operands(&mut value, &mut low, &mut high, env.ctx, *span)?;
                 let cmp = |bound, op| {
@@ -1263,13 +1389,7 @@ impl Pred<'_> {
                 };
                 cmp(&low, BinaryOp::GtEq)?.and(cmp(&high, BinaryOp::LtEq)?)
             }
-            Self::In(value, list, expr) => {
-                let value = value.eval(row, env)?;
-                match expr {
-                    Some(whole) if list.mixes_kinds(&value) => whole.positive(row, env)?,
-                    _ => list.has(&value, env.ctx)?,
-                }
-            }
+            Self::In(value, list) => list.has(&value.eval(row, env)?, env.ctx)?,
             Self::Like {
                 value,
                 pattern,
@@ -1295,6 +1415,15 @@ impl Pred<'_> {
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
     }
+}
+
+/// Whether an operand of a comparison is computed for each row. A comparison of columns and
+/// constants is compiled only if their values say how they compare; what an expression gives is
+/// only known for each row, and some values need more (see [`mixes_kinds`]).
+fn is_computed<const N: usize>(operands: [&Node<'_>; N]) -> bool {
+    !operands
+        .iter()
+        .all(|node| matches!(node, Node::Column(_) | Node::Const(_)))
 }
 
 /// Whether how two values compare can depend on the expressions they come from, as it does for a
@@ -1580,7 +1709,11 @@ impl<'c> Compiler<'c> {
     fn node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {
         let node = self.general_node(expr)?;
         Some(match node {
-            Node::Arith { .. } | Node::Call(_) => match self.int_node(&node) {
+            Node::Arith { .. }
+            | Node::Divide {
+                op: BinaryOp::Mod, ..
+            }
+            | Node::Call(_) => match self.int_node(&node) {
                 Some(int) => Node::Int(int, Box::new(node)),
                 None => node,
             },
@@ -1597,11 +1730,20 @@ impl<'c> Compiler<'c> {
             }
             Node::Arith {
                 op, left, right, ..
+            }
+            | Node::Divide {
+                op: op @ BinaryOp::Mod,
+                left,
+                right,
+                ..
             } => {
                 let operands = (self.int_node(left)?, self.int_node(right)?);
                 Some(IntNode::Arith(*op, Box::new(operands)))
             }
             Node::Call(call) => {
+                if let Some(int) = self.int_call(call) {
+                    return Some(int);
+                }
                 let (part, idx) = match (call.args.as_slice(), call.exprs) {
                     ([Node::Column(idx)], _) => (DatePart::of(call.name)?, idx),
                     ([_, Node::Column(idx)], [unit, _])
@@ -1627,27 +1769,17 @@ impl<'c> Compiler<'c> {
     }
 
     /// The comparison of `left` with `right`, done with integers where that is possible.
-    /// The whole comparison if an operand is computed. A comparison of a column with a constant is
-    /// compiled only if its values say how they compare; what an expression gives is only known
-    /// for each row, and the interpreter compares those that need more (see [`mixes_kinds`]).
-    fn by_expression<'e>(
-        &self,
-        expr: &'e Expr<'e>,
-        operands: &[&Node<'_>],
-    ) -> Option<&'e Expr<'e>> {
-        let known = |node: &&Node<'_>| matches!(node, Node::Column(_) | Node::Const(_));
-        (!operands.iter().all(known) && self.needs_only_the_row(expr)).then_some(expr)
-    }
-
     fn compare<'e>(
         &self,
         op: BinaryOp,
         left: Node<'e>,
         right: Node<'e>,
         collation: Collation,
-        expr: &'e Expr<'e>,
+        exprs: [&'e Expr<'e>; 2],
+        span: Span,
     ) -> Pred<'e> {
-        let by_expression = self.by_expression(expr, &[&left, &right]);
+        let operands =
+            is_computed([&left, &right]).then(|| Box::new(Operands::new(exprs, [&left, &right])));
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
             node => (self.int_node(&node), node),
@@ -1658,8 +1790,8 @@ impl<'c> Compiler<'c> {
             left,
             right,
             collation,
-            span: expr.span,
-            expr: by_expression,
+            span,
+            operands,
         };
         match (left_int, right_int) {
             (Some(left), Some(right)) => Pred::IntCompare {
@@ -1811,7 +1943,7 @@ impl<'c> Compiler<'c> {
         let func = resolve_scalar_func(name)?;
         func.validate_arity(name, exprs.len(), span).ok()?;
         let args = exprs.iter().map(|e| self.node(e)).collect::<Option<_>>()?;
-        Some(Node::Call(Box::new(FuncCall {
+        Some(self.call_node(FuncCall {
             func,
             name,
             exprs,
@@ -1819,7 +1951,7 @@ impl<'c> Compiler<'c> {
             args,
             collations: vec![OnceCell::new(); exprs.len()],
             result: OnceCell::new(),
-        })))
+        }))
     }
 
     fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
@@ -1897,7 +2029,9 @@ impl<'c> Compiler<'c> {
                 Some(
                     self.int_range(*op, &l, &r)
                         .or_else(|| self.int_range(swap_sides(*op), &r, &l))
-                        .unwrap_or_else(|| self.compare(*op, l, r, collation, expr)),
+                        .unwrap_or_else(|| {
+                            self.compare(*op, l, r, collation, [left, right], expr.span)
+                        }),
                 )
             }
             ExprKind::Between {
@@ -1907,6 +2041,7 @@ impl<'c> Compiler<'c> {
                 negated,
             } => {
                 let collation = self.collation(&[value, low, high], expr.span)?;
+                let value_expr = value;
                 let value = self.node(value)?;
                 let (low_expr, high_expr) = (low, high);
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
@@ -1918,8 +2053,12 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then_some(Pred::Interpreted(expr));
                 }
-                self.convert_constant(low_expr, &mut low, &value);
-                self.convert_constant(high_expr, &mut high, &value);
+                let is_computed = is_computed([&value, &low, &high]);
+                if !is_computed {
+                    // What the value is next to one bound can depend on the other one.
+                    self.convert_constant(low_expr, &mut low, &value);
+                    self.convert_constant(high_expr, &mut high, &value);
+                }
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -1929,12 +2068,10 @@ impl<'c> Compiler<'c> {
                         Some(Pred::IntRange { high, .. }),
                     ) => Pred::IntRange { column, low, high },
                     _ => Pred::Between {
-                        expr: self
-                            .by_expression(expr, &[&value, &low, &high])
-                            .map(|expr| Whole {
-                                expr,
-                                negated: *negated,
-                            }),
+                        operands: is_computed.then(|| {
+                            let exprs = [&**value_expr, low_expr, high_expr];
+                            Box::new(Operands::new(exprs, [&value, &low, &high]))
+                        }),
                         value,
                         low,
                         high,
@@ -1978,15 +2115,11 @@ impl<'c> Compiler<'c> {
                     items.push(constant);
                 }
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
-                    let by_expression = self.by_expression(expr, &[&node]).map(|expr| Whole {
-                        expr,
-                        negated: *negated,
-                    });
-                    Pred::In(
-                        node,
-                        InList::new(items, collation, expr.span),
-                        by_expression,
-                    )
+                    let mut in_list = InList::new(items, collation, expr.span);
+                    if is_computed([&node]) {
+                        in_list.compare_by_expression(value, list);
+                    }
+                    Pred::In(node, in_list)
                 });
                 Some(negate(pred, *negated))
             }

@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 918 tests in 61 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 928 tests in 61 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -63,8 +63,16 @@ report and notes on how the code works are in `docs/audit/`.
 - If saving a change of the accounts fails, it stays in memory (found by reading, not reproduced).
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-
 - `LOCATE('é', 'aE')` gives 2; MySQL gives 0, because it compares parts of the same length in bytes.
+- `CAST('2x' AS SIGNED)` (also `UNSIGNED`, `DECIMAL`, `DOUBLE`) gives error 1292 in strict mode; MySQL
+  gives 2 and a warning.
+- `VARBINARY` columns used as numbers (`MOD(x, 3)`) are read as hexadecimal literals, not as strings.
+- `GROUP_CONCAT` damages binary strings that are not valid UTF-8. A computed binary string that is valid
+  UTF-8 counts and changes case as characters (`UPPER(CONCAT(x, s))`).
+- `AVG` of a wide `DECIMAL(38,10)` gives 1264. `ZEROFILL` columns lose their zeros in string functions.
+  `d BETWEEN COALESCE(y, y) AND '2025-01-01'` with a `YEAR` column `y` gives 0, MySQL 1.
+- `JSON_TABLE`: 14 unusual conversions to `DATE`, `TIME` and `ENUM` differ, and a `DECIMAL` in the document
+  is rounded as a `DOUBLE`.
 
 ## Not a problem
 
@@ -83,29 +91,30 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Still slower than MySQL 8.4
 
-Measured before the last merges; 1.0x is equal, higher is slower.
+Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,000 rows, 2026-12-24;
+1.0x is equal, higher is slower. Runs vary by about 20%.
 
 | Query | Time |
 |---|---|
-| date parts (`YEAR`, `MONTH`, ...) | 4.4-5.5x |
-| `JSON_EXTRACT` | about 4.6x |
-| `STR_TO_DATE` | 2.8-3.7x |
-| `JSON_TABLE` | 2.2-4.9x |
-| update of 1,000 rows | 2.71x |
-| `LEFT JOIN` + `GROUP BY` | 2.31x |
-| `UPPER` / `CONCAT` | 1.59x |
-| top row of each group | 1.56x |
-| `INSERT ... SELECT` | 1.38x |
-| two-column read of all rows | 1.38x |
-| `GROUP BY` on text | 1.34x |
-| running sum | 1.32x |
-| multi-row `INSERT` | 1.24x |
-| `DELETE` | 1.23x |
-| `ROW_NUMBER` | 1.22x |
+| `GROUP_CONCAT` (MySQL cuts it at 1,024 bytes) | 3.0-3.5x |
+| update of 1,000 rows | 2.2-2.6x |
+| top row of each group | 1.5-2.0x |
+| `ROW_NUMBER` | 1.3-1.9x |
+| `SELECT *` of all rows | 1.0-1.5x |
+| running sum | 1.2-1.3x |
+| `DISTINCT` on text | 1.1-1.4x |
+| `LEFT JOIN` + `GROUP BY` | 1.1-1.4x |
+| `STR_TO_DATE` with month names | 1.2x |
+| two-column read of all rows | 1.0-1.35x |
+| `DELETE` of 100 rows, multi-row `INSERT`, `INSERT ... SELECT` | 1.1-1.2x |
 
-Ideas not tried: the faster hash in `src/hash_join.rs` (it uses the default hasher), function names
-and `JSON_TABLE` paths resolved once per statement instead of per row, one compiled regular
-expression per statement, link-time optimization, parallel scans.
+Faster than MySQL or equal by now: date parts, `JSON_EXTRACT`, `JSON_TABLE`, other `STR_TO_DATE`,
+`COALESCE`, `ROUND`, `IF`, `LENGTH`, `UPPER` and `CONCAT`.
+
+Ideas not tried: sending rows while they are computed (the first bytes of a `SELECT *` come after
+about 21 ms, those of MySQL after 0.6 ms; `src/session.rs`, `src/protocol.rs`), the faster hash in
+`src/hash_join.rs`, link-time optimization (about 2.5% overall, 5-15% on scans, 2.5 times the build
+time), parallel scans.
 
 ## Missing against MySQL
 

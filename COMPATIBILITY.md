@@ -80,7 +80,7 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 - Row history for open snapshots is kept in memory, up to **512 MiB** (`DEFAULT_MAX_UNDO_BYTES`, `serve --max-undo-bytes`). When it runs short, versions that no open snapshot can see are dropped, including those newer than the oldest snapshot. When it is full of versions in use the oldest snapshots are discarded: writers never fail, and the next consistent read of a discarded snapshot fails with `1412 / HY000` ("Snapshot too old"; MySQL keeps undo on disk and has no such limit). End the transaction and retry.
 - Default max row locks per transaction: **`4,000,000`** (`DEFAULT_MAX_LOCKS_PER_TX`; `1206 / HY000`).
 - Default recursive CTE iteration depth: **`1,000`** (`DEFAULT_CTE_MAX_RECURSION_DEPTH`, configurable via `SET SESSION cte_max_recursion_depth`; `3636 / HY000`).
-- JSON & regex safety bounds: `MAX_JSON_DEPTH = 100`, `MAX_PATH_EVAL_STEPS = 65,536`; linear-time NFA regex engine bounded by `MAX_REGEX_PATTERN_BYTES = 8,192`, `MAX_REGEX_NESTING_DEPTH = 99` (one group more is `3687 / HY000`), `MAX_REGEX_QUANTIFIER = 1,000`, `MAX_REGEX_STATES = 4,096`.
+- JSON & regex safety bounds: `MAX_JSON_DEPTH = 100`, `MAX_PATH_EVAL_STEPS = 65,536` for paths with `**` (2^28 steps for others, which visit each value once); linear-time NFA regex engine bounded by `MAX_REGEX_PATTERN_BYTES = 8,192`, `MAX_REGEX_NESTING_DEPTH = 99` (one group more is `3687 / HY000`), `MAX_REGEX_QUANTIFIER = 1,000`, `MAX_REGEX_STATES = 4,096`.
 
 ---
 

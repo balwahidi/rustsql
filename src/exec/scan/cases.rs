@@ -75,9 +75,19 @@ impl<T> Keys<T> {
     }
 }
 
+/// `x IN (...)` as it stands in the statement.
+struct InOperands<'e> {
+    target: &'e Expr<'e>,
+    list: &'e [Expr<'e>],
+    /// What the constant strings of the list are next to a date, in microseconds since 1970.
+    moments: Vec<Option<i64>>,
+}
+
 /// The constants of `x IN (...)`.
-pub(super) struct InList {
+pub(super) struct InList<'e> {
     items: Vec<EvalValue<'static>>,
+    /// For an operand that is computed for each row.
+    operands: Option<InOperands<'e>>,
     collation: Collation,
     span: Span,
     /// The same constants without `NULL`, if there are many.
@@ -87,7 +97,7 @@ pub(super) struct InList {
     has_special: bool,
 }
 
-impl InList {
+impl<'e> InList<'e> {
     pub(super) fn new(items: Vec<EvalValue<'static>>, collation: Collation, span: Span) -> Self {
         let is_null = |item: &&EvalValue<'_>| matches!(item, EvalValue::Null);
         let constants = items.iter().filter(|item| !is_null(item));
@@ -100,17 +110,72 @@ impl InList {
                 .iter()
                 .any(|item| is_temporal(item) || is_year_or_binary(item)),
             items,
+            operands: None,
             collation,
             span,
         }
     }
 
-    pub(super) fn mixes_kinds(&self, value: &EvalValue<'_>) -> bool {
+    /// Lets the expressions decide where the values do not say how they compare.
+    pub(super) fn compare_by_expression(&mut self, target: &'e Expr<'e>, list: &'e [Expr<'e>]) {
+        let moments = self.items.iter().map(|item| match item {
+            EvalValue::Text(text) => whole_moment(text),
+            _ => None,
+        });
+        self.operands = Some(InOperands {
+            target,
+            list,
+            moments: moments.collect(),
+        });
+    }
+
+    fn mixes_kinds(&self, value: &EvalValue<'_>) -> bool {
         let special = self.has_special || is_temporal(value) || is_year_or_binary(value);
         special && self.items.iter().any(|item| mixes_kinds(value, item))
     }
 
+    fn has_by_expression(
+        &self,
+        operands: &InOperands<'_>,
+        value: &EvalValue<'_>,
+        ctx: EvalCtx<'_>,
+    ) -> Result<TriBool, SqlError> {
+        let InOperands {
+            target,
+            list,
+            moments,
+        } = operands;
+        let moment = match value {
+            EvalValue::Date(days) => Some(i64::from(*days) * MICROS_PER_DAY),
+            EvalValue::DateTime(us) => Some(*us),
+            _ => None,
+        };
+        let mut found = TriBool::False;
+        for ((item, expr), item_moment) in self.items.iter().zip(*list).zip(moments) {
+            found = found.or(match (moment, item_moment) {
+                (Some(a), Some(b)) => TriBool::from_bool(a == *b),
+                _ => equals_item(
+                    (target, value.reborrow()),
+                    (expr, item.reborrow()),
+                    list,
+                    self.collation,
+                    ctx,
+                    self.span,
+                )?,
+            });
+            if found == TriBool::True {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
     pub(super) fn has(&self, value: &EvalValue<'_>, ctx: EvalCtx<'_>) -> Result<TriBool, SqlError> {
+        if let Some(operands) = &self.operands
+            && self.mixes_kinds(value)
+        {
+            return self.has_by_expression(operands, value, ctx);
+        }
         match self.keys.as_ref().map(|keys| keys.find(value)) {
             Some(Found::Key(())) => return Ok(TriBool::True),
             Some(Found::No) if self.has_null => return Ok(TriBool::Unknown),

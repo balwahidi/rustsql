@@ -20,6 +20,7 @@ mod text_rows;
 mod unique_rows;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
+pub use self::json_table::JsonTablePlan;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
@@ -1988,6 +1989,131 @@ fn eval_value_text<'v>(v: &'v EvalValue<'_>) -> Cow<'v, str> {
     }
 }
 
+/// Appends `s` in upper or lower case. One character gives one, as MySQL maps them: `ß` has no
+/// single upper case.
+fn push_in_case(out: &mut String, s: &str, upper: bool) {
+    if s.is_ascii() {
+        let start = out.len();
+        out.push_str(s);
+        if upper {
+            out[start..].make_ascii_uppercase();
+        } else {
+            out[start..].make_ascii_lowercase();
+        }
+    } else if upper {
+        out.extend(s.chars().map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        }));
+    } else {
+        out.extend(s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)));
+    }
+}
+
+/// The string made of the bytes of binary strings. A binary value would be a number to conditions
+/// and arithmetic, as a hexadecimal literal is, which such a string is not.
+fn binary_string(bytes: Vec<u8>) -> EvalValue<'static> {
+    match String::from_utf8(bytes) {
+        Ok(text) => EvalValue::Text(Cow::Owned(text)),
+        Err(err) => EvalValue::RawStringBytes(Cow::Owned(err.into_bytes())),
+    }
+}
+
+/// The bytes of a binary string.
+fn binary_bytes<'v>(v: &'v EvalValue<'_>) -> Option<&'v [u8]> {
+    match v {
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// The characters of an operand of a string function. If its string is binary, each byte of the
+/// operands is one.
+fn characters(v: &EvalValue<'_>, is_binary: bool) -> String {
+    if !is_binary {
+        return eval_value_to_string(v);
+    }
+    match binary_bytes(v) {
+        Some(b) => b.iter().copied().map(char::from).collect(),
+        None => eval_value_text(v).bytes().map(char::from).collect(),
+    }
+}
+
+/// The string that has these [`characters`].
+fn string_of_characters(s: String, is_binary: bool) -> EvalValue<'static> {
+    if is_binary {
+        binary_string(s.chars().map(|c| c as u8).collect())
+    } else {
+        EvalValue::Text(Cow::Owned(s))
+    }
+}
+
+/// What `CONCAT` puts together. It has the bytes of binary strings if the result is one.
+enum Joined {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Joined {
+    fn push(&mut self, text: &str) {
+        match self {
+            Self::Text(s) => s.push_str(text),
+            Self::Bytes(b) => b.extend_from_slice(text.as_bytes()),
+        }
+    }
+
+    /// Adds an argument. `is_binary` tells whether the result is a binary string.
+    fn push_argument(
+        &mut self,
+        expr: &Expr<'_>,
+        value: &EvalValue<'_>,
+        is_binary: impl FnOnce() -> bool,
+    ) {
+        match binary_bytes(value) {
+            Some(bytes) if std::str::from_utf8(bytes).is_err() && is_binary() => {
+                if let Self::Text(s) = self {
+                    *self = Self::Bytes(std::mem::take(s).into_bytes());
+                }
+                if let Self::Bytes(b) = self {
+                    b.extend_from_slice(bytes);
+                }
+            }
+            _ => self.push(&argument_text(expr, value)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Bytes(b) => b.len(),
+        }
+    }
+
+    fn into_value(self) -> EvalValue<'static> {
+        match self {
+            Self::Text(s) => EvalValue::Text(Cow::Owned(s)),
+            Self::Bytes(b) => binary_string(b),
+        }
+    }
+}
+
+/// Whether strings of these collations are a binary string together.
+fn is_binary_together(
+    collations: impl IntoIterator<Item = Result<DerivedCollation, SqlError>>,
+) -> bool {
+    let mut together = DerivedCollation::ignorable();
+    for collation in collations {
+        match collation.and_then(|c| aggregate_collations(together, c, None)) {
+            Ok(c) => together = c,
+            Err(_) => return false,
+        }
+    }
+    together.collation == Collation::Binary
+}
+
 /// A part of the string form of a value; `part` gives its place in bytes.
 fn part_of_text<'a>(
     v: EvalValue<'a>,
@@ -1995,10 +2121,36 @@ fn part_of_text<'a>(
 ) -> EvalValue<'a> {
     EvalValue::Text(match v {
         EvalValue::Text(Cow::Borrowed(s)) => Cow::Borrowed(&s[part(s)]),
+        EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => {
+            let s = characters(&v, true);
+            return string_of_characters(s[part(&s)].to_owned(), true);
+        }
         v => {
             let s = eval_value_text(&v);
             Cow::Owned(s[part(&s)].to_owned())
         }
+    })
+}
+
+/// `SUBSTRING` of a value that is not `NULL`.
+fn substring(value: EvalValue<'_>, pos: i128, len: Option<i128>) -> EvalValue<'_> {
+    if pos == 0 {
+        return EvalValue::Text(Cow::Borrowed(""));
+    }
+    part_of_text(value, |s| {
+        let start = if pos > 0 {
+            pos - 1
+        } else {
+            s.chars().count() as i128 + pos
+        };
+        let Ok(start) = usize::try_from(start) else {
+            return 0..0;
+        };
+        let start = char_offset(s, start);
+        let len = len.map_or(usize::MAX, |l| {
+            usize::try_from(l.max(0)).unwrap_or(usize::MAX)
+        });
+        start..start + char_offset(&s[start..], len)
     })
 }
 
@@ -13647,13 +13799,8 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let (mut v, mut lo, mut hi) = (v, lo, hi);
-            conform((target, &mut v), (low, &mut lo));
-            conform((target, &mut v), (high, &mut hi));
-            convert::between_operands(&mut v, &mut lo, &mut hi, ctx, expr.span)?;
-            let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, coll, ctx, expr.span)?;
-            let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, coll, ctx, expr.span)?;
-            let res = ge.and(le);
+            let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
+            let res = is_between(operands, coll, ctx, expr.span)?;
             Ok(if *negated { res.not() } else { res })
         }
         ExprKind::InList {
@@ -13702,22 +13849,12 @@ fn eval_bool_with_upsert(
                     upsert,
                     subq.as_deref_mut(),
                 )?;
-                let (mut v, mut iv) = (v.clone(), iv);
-                if list.len() == 1 {
-                    conform((target, &mut v), (item, &mut iv));
-                    reject_invalid_temporal((target, &v), (item, &iv), ctx)?;
-                } else {
-                    convert::beside(target, false, &mut v, &iv);
-                    // In a list a `YEAR` reads decimals, and strings if all are strings, as
-                    // years; integers stay as they are.
-                    let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_))
-                        && list.iter().all(|e| {
-                            std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind)
-                        });
-                    convert::beside(item, year, &mut iv, &v);
-                }
-                let eq = compare_eval_values_collated(&v, &iv, BinaryOp::Eq, coll, ctx, expr.span)?;
+                let eq = equals_item((target, v.clone()), (item, iv), list, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
+                if acc == TriBool::True {
+                    // As in MySQL, the items after it are not evaluated.
+                    break;
+                }
             }
             Ok(if *negated { acc.not() } else { acc })
         }
@@ -14062,10 +14199,7 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let (mut l, mut r) = (l, r);
-            conform((left, &mut l), (right, &mut r));
-            reject_invalid_temporal((left, &l), (right, &r), ctx)?;
-            compare_eval_values_collated(&l, &r, *op, coll, ctx, expr.span)
+            compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
         }
         _ => eval_truth(
             &eval_expr_with_upsert(
@@ -14075,6 +14209,58 @@ fn eval_bool_with_upsert(
             expr.span,
         ),
     }
+}
+
+/// Compares the values of two operands. What the operands are decides how some values compare.
+fn compare_operands<'a>(
+    (left, mut l): (&Expr<'_>, EvalValue<'a>),
+    (right, mut r): (&Expr<'_>, EvalValue<'a>),
+    op: BinaryOp,
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<TriBool, SqlError> {
+    conform((left, &mut l), (right, &mut r));
+    reject_invalid_temporal((left, &l), (right, &r), ctx)?;
+    compare_eval_values_collated(&l, &r, op, collation, ctx, span)
+}
+
+/// `BETWEEN` for the values of a target, a low and a high bound.
+fn is_between<'a>(
+    [(target, mut v), (low, mut lo), (high, mut hi)]: [(&Expr<'_>, EvalValue<'a>); 3],
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<TriBool, SqlError> {
+    conform((target, &mut v), (low, &mut lo));
+    conform((target, &mut v), (high, &mut hi));
+    convert::between_operands(&mut v, &mut lo, &mut hi, ctx, span)?;
+    let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, collation, ctx, span)?;
+    let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, collation, ctx, span)?;
+    Ok(ge.and(le))
+}
+
+/// Whether the target of an `IN` equals an item of its `list`.
+fn equals_item<'a>(
+    (target, mut v): (&Expr<'_>, EvalValue<'a>),
+    (item, mut iv): (&Expr<'_>, EvalValue<'a>),
+    list: &[Expr<'_>],
+    collation: Collation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<TriBool, SqlError> {
+    if list.len() == 1 {
+        return compare_operands((target, v), (item, iv), BinaryOp::Eq, collation, ctx, span);
+    }
+    convert::beside(target, false, &mut v, &iv);
+    // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
+    // as they are.
+    let year = matches!(item.kind, ExprKind::DecLit(_) | ExprKind::StrLit(_))
+        && list
+            .iter()
+            .all(|e| std::mem::discriminant(&e.kind) == std::mem::discriminant(&item.kind));
+    convert::beside(item, year, &mut iv, &v);
+    compare_eval_values_collated(&v, &iv, BinaryOp::Eq, collation, ctx, span)
 }
 
 /// [`convert::beside`] for both operands of a comparison.
@@ -14488,7 +14674,9 @@ fn eval_scalar_func<'a>(
                     _ => true,
                 },
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
-                EvalValue::RawStringBytes(_) => false,
+                EvalValue::RawStringBytes(ref b) => {
+                    parse_leading_f64_mysql(&String::from_utf8_lossy(b)) != 0.0
+                }
             };
             let val = call.value(if is_true { 1 } else { 2 })?;
             call.result(val, 1, Digits::OfBranch)
@@ -14498,29 +14686,13 @@ fn eval_scalar_func<'a>(
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
+            if let Some(b) = binary_bytes(&v) {
+                // Bytes have no case.
+                return Ok(binary_string(b.to_vec()));
+            }
             let s = eval_value_text(&v);
-            // One character for one, as MySQL maps them: `ß` has no single upper case.
-            let out = if s.is_ascii() {
-                if matches!(func, ScalarFunc::Lower) {
-                    s.to_ascii_lowercase()
-                } else {
-                    s.to_ascii_uppercase()
-                }
-            } else if matches!(func, ScalarFunc::Lower) {
-                s.chars()
-                    .map(|c| c.to_lowercase().next().unwrap_or(c))
-                    .collect()
-            } else {
-                s.chars()
-                    .map(|c| {
-                        let mut upper = c.to_uppercase();
-                        match (upper.next(), upper.next()) {
-                            (Some(u), None) => u,
-                            _ => c,
-                        }
-                    })
-                    .collect()
-            };
+            let mut out = String::with_capacity(s.len());
+            push_in_case(&mut out, &s, matches!(func, ScalarFunc::Upper));
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Length | ScalarFunc::CharLength | ScalarFunc::BitLength => {
@@ -14547,42 +14719,47 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(len as i128))
         }
         ScalarFunc::Concat => {
-            let mut out = String::new();
+            let mut out = Joined::Text(String::new());
             for (i, a) in args.iter().enumerate() {
                 let v = call.value(i)?;
                 if matches!(v, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
-                out.push_str(&argument_text(a, &v));
+                out.push_argument(a, &v, || {
+                    is_binary_together((0..args.len()).map(|i| call.collation(i)))
+                });
                 if functions::over_max_packet(ctx, "concat", out.len() as u128) {
                     return Ok(EvalValue::Null);
                 }
             }
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(out.into_value())
         }
         ScalarFunc::ConcatWs => {
             let sep = call.value(0)?;
             if matches!(sep, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let sep_str = eval_value_to_string(&sep);
-            let mut out = String::new();
+            let mut out = Joined::Text(String::new());
             let mut first = true;
             for (i, a) in args.iter().enumerate().skip(1) {
                 let v = call.value(i)?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
+                let is_binary = || is_binary_together((0..args.len()).map(|i| call.collation(i)));
                 if !first {
-                    out.push_str(&sep_str);
+                    match binary_bytes(&sep) {
+                        Some(_) => out.push_argument(&args[0], &sep, is_binary),
+                        None => out.push(&eval_value_text(&sep)),
+                    }
                 }
-                out.push_str(&argument_text(a, &v));
+                out.push_argument(a, &v, is_binary);
                 first = false;
                 if functions::over_max_packet(ctx, "concat_ws", out.len() as u128) {
                     return Ok(EvalValue::Null);
                 }
             }
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(out.into_value())
         }
         ScalarFunc::Substring => {
             let s_val = call.value(0)?;
@@ -14602,24 +14779,7 @@ fn eval_scalar_func<'a>(
                 Some(ref lv) => Some(eval_to_int_arg(lv, args[2].span)?),
                 None => None,
             };
-            if pos == 0 {
-                return Ok(EvalValue::Text(Cow::Borrowed("")));
-            }
-            Ok(part_of_text(s_val, |s| {
-                let start = if pos > 0 {
-                    pos - 1
-                } else {
-                    s.chars().count() as i128 + pos
-                };
-                let Ok(start) = usize::try_from(start) else {
-                    return 0..0;
-                };
-                let start = char_offset(s, start);
-                let len = len_opt.map_or(usize::MAX, |l| {
-                    usize::try_from(l.max(0)).unwrap_or(usize::MAX)
-                });
-                start..start + char_offset(&s[start..], len)
-            }))
+            Ok(substring(s_val, pos, len_opt))
         }
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
             let v = call.value(0)?;
@@ -14664,29 +14824,37 @@ fn eval_scalar_func<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&s_val);
-            let from = eval_value_to_string(&from_val);
-            let to = eval_value_to_string(&to_val);
+            let is_binary = binary_bytes(&s_val).is_some();
+            let s = characters(&s_val, is_binary);
+            let from = characters(&from_val, is_binary);
+            let to = characters(&to_val, is_binary);
             if from.is_empty() {
-                return Ok(EvalValue::Text(Cow::Owned(s)));
+                return Ok(string_of_characters(s, is_binary));
             }
+            let size = |s: &str| {
+                if is_binary {
+                    s.chars().count()
+                } else {
+                    s.len()
+                }
+            };
             // Only a longer replacement can grow the string past the limit.
-            if to.len() > from.len() {
-                let grown = (to.len() - from.len()) as u128 * s.matches(&from).count() as u128;
-                if functions::over_max_packet(ctx, "replace", s.len() as u128 + grown) {
+            if size(&to) > size(&from) {
+                let grown = (size(&to) - size(&from)) as u128 * s.matches(&from).count() as u128;
+                if functions::over_max_packet(ctx, "replace", size(&s) as u128 + grown) {
                     return Ok(EvalValue::Null);
                 }
             }
-            Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
+            Ok(string_of_characters(s.replace(&from, &to), is_binary))
         }
         ScalarFunc::Reverse => {
             let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_text(&v);
-            let out: String = s.chars().rev().collect();
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            let is_binary = binary_bytes(&v).is_some();
+            let out = characters(&v, is_binary).chars().rev().collect();
+            Ok(string_of_characters(out, is_binary))
         }
         ScalarFunc::Lpad | ScalarFunc::Rpad => {
             let s_val = call.value(0)?;
@@ -14707,13 +14875,14 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
             let target_len = target_i128 as usize;
-            let s = eval_value_to_string(&s_val);
+            let is_binary = binary_bytes(&s_val).is_some();
+            let s = characters(&s_val, is_binary);
             let s_chars: Vec<char> = s.chars().collect();
             if s_chars.len() >= target_len {
                 let out: String = s_chars[..target_len].iter().collect();
-                return Ok(EvalValue::Text(Cow::Owned(out)));
+                return Ok(string_of_characters(out, is_binary));
             }
-            let pad = eval_value_to_string(&pad_val);
+            let pad = characters(&pad_val, is_binary);
             let pad_chars: Vec<char> = pad.chars().collect();
             if pad_chars.is_empty() {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
@@ -14727,7 +14896,7 @@ fn eval_scalar_func<'a>(
                 out.extend(s_chars.iter().copied());
                 out.extend(pad_chars.iter().cycle().take(pad_needed).copied());
             }
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(string_of_characters(out, is_binary))
         }
         ScalarFunc::Instr => {
             // As in MySQL, the string that is searched decides, whatever the other one has.
@@ -16238,12 +16407,17 @@ fn apply_to_operand<'a>(
             ))),
         },
         ExprKind::Cast { target, .. } => {
-            let value =
-                if matches!(target, CastType::Char(_)) && matches!(value, EvalValue::Float(_)) {
+            let value = match (value, target) {
+                (value @ EvalValue::Float(_), CastType::Char(_)) => {
                     EvalValue::Text(Cow::Owned(argument_text(operand, &value).into_owned()))
-                } else {
-                    value
-                };
+                }
+                (value, CastType::Char(_) | CastType::Binary(_)) => value,
+                // Everything else is read from a string.
+                (EvalValue::RawStringBytes(b), _) => {
+                    EvalValue::Text(Cow::Owned(String::from_utf8_lossy(&b).into_owned()))
+                }
+                (value, _) => value,
+            };
             eval_cast_value(value, *target, ctx, expr.span)
         }
         // `COLLATE` changes how the value is compared, not the value.
@@ -16443,6 +16617,22 @@ impl SumAcc {
         ctx: EvalCtx<'_>,
         span: Span,
     ) -> Result<bool, SqlError> {
+        // Most rows add a number to a sum of its type.
+        match (&mut *self, val) {
+            (Self::Int(cur), EvalValue::Int(n)) => {
+                if let Some(sum) = cur.checked_add(*n) {
+                    *cur = sum;
+                    return Ok(true);
+                }
+            }
+            (Self::Decimal(cur), EvalValue::Decimal(d)) => {
+                if let Some(sum) = cur.checked_add(*d) {
+                    *cur = sum;
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
         if let Some(text) = convert::string_of(val) {
             let f = convert::double_of_text(&text, ctx, span)?;
             return self.add_eval(&EvalValue::Float(f), func_name, ctx, span);
@@ -26984,17 +27174,8 @@ fn execute_select_inner(
     mut telemetry: Option<&mut QueryExecTelemetry>,
 ) -> Result<QueryRows, SqlError> {
     if let Some(table) = &stmt.json_table {
-        let document = json_table_document(stmt);
-        let found = execute_select_inner(
-            store, &document, ctx, params, outer_ctx, ctes, depth, false, None,
-        )?;
-        let span = stmt.projection.first().and_then(|p| match p {
-            SelectProjectionItem::Expr { expr, .. } => Some(expr.span),
-            _ => None,
-        });
         let columns = json_table::columns(table);
-        let value = found.rows.first().and_then(|row| row.first());
-        let rows = json_table::rows(table, value, span.unwrap_or(Span::new(0, 0, 1, 1)), ctx)?;
+        let rows = json_table_rows(store, table, stmt, ctx, params, outer_ctx, ctes, depth)?;
         return Ok(QueryRows {
             untyped_nulls: vec![false; columns.len()],
             derived_collations: columns.iter().map(|c| c.derived_collation).collect(),
@@ -27024,6 +27205,85 @@ fn execute_select_inner(
             *telemetry = QueryExecTelemetry::default();
         }
     }
+}
+
+/// The rows of a `LATERAL` table for one row of the tables before it, `outer`.
+fn lateral_rows(
+    store: &mut QueryStore<'_>,
+    query: &QueryBody<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: &OuterCtx<'_>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    if let QueryBody::Select(stmt) = query
+        && let Some(table) = &stmt.json_table
+    {
+        return json_table_rows(store, table, stmt, ctx, params, Some(outer), ctes, depth);
+    }
+    let found =
+        execute_query_body_inner(store, query, ctx, params, Some(outer), ctes, depth, false)?;
+    Ok(found.rows)
+}
+
+/// The rows of a `JSON_TABLE`, for the document that the select list of `stmt` gives.
+#[allow(clippy::too_many_arguments)]
+fn json_table_rows(
+    store: &mut QueryStore<'_>,
+    table: &crate::ast::JsonTable,
+    stmt: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer_ctx: Option<&OuterCtx<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    let expr = stmt.projection.first().and_then(|item| match item {
+        SelectProjectionItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    });
+    let span = expr.map_or(Span::new(0, 0, 1, 1), |expr| expr.span);
+    // Most documents are a column of a table before this one, or are made from one.
+    if let (Some(expr), Some(outer)) = (expr, outer_ctx) {
+        if let ExprKind::Column {
+            schema,
+            table: qualifier,
+            column,
+        } = &expr.kind
+            && let Ok(OuterValLookup::Found(document)) =
+                outer.resolve_value(schema.as_deref(), qualifier.as_ref(), column, "field list")
+        {
+            return json_table::rows(table, Some(document), span, ctx);
+        }
+        if json_table::is_per_row(expr) {
+            let mut subqueries = SubqueryExecCtx {
+                store: &mut *store,
+                outer: outer_ctx,
+                ctes,
+                depth,
+                cache: &mut HashMap::new(),
+                uncorrelated: &HashSet::new(),
+            };
+            let document = eval_projected_with_subq(
+                expr,
+                None,
+                EvalSource::None,
+                None,
+                ctx,
+                params,
+                "field list",
+                Some(&mut subqueries),
+            )?;
+            return json_table::rows(table, Some(&document), span, ctx);
+        }
+    }
+    let document = json_table_document(stmt);
+    let found = execute_select_inner(
+        store, &document, ctx, params, outer_ctx, ctes, depth, false, None,
+    )?;
+    let value = found.rows.first().and_then(|row| row.first());
+    json_table::rows(table, value, span, ctx)
 }
 
 /// The `SELECT` of the document of a `JSON_TABLE`.

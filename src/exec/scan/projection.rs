@@ -323,7 +323,11 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
             Rows::Text(batch) => {
                 let start = batch.arena.len();
                 for (item, meta) in items.iter().zip(self.plan.output.columns) {
-                    append_value(&mut batch.arena, Some(meta), &item.eval(row, env)?);
+                    if let Item::Column(column) = item {
+                        row.append_text(*column, meta, &mut batch.arena)?;
+                    } else {
+                        append_value(&mut batch.arena, Some(meta), &item.eval(row, env)?);
+                    }
                 }
                 batch.rows.push((start, batch.arena.len() - start));
             }

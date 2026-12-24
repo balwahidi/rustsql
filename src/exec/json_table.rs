@@ -3,6 +3,8 @@
 //! The parser makes it a lateral derived table with one projected expression, the document, so
 //! references to earlier tables work as in any other derived table.
 
+use std::sync::{Arc, OnceLock};
+
 use super::*;
 use crate::ast::{JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue};
 use crate::json::JsonPath;
@@ -64,160 +66,470 @@ pub(super) fn columns(table: &JsonTable) -> Vec<TypedCol> {
     out
 }
 
-fn width(columns: &[JsonTableColumn]) -> usize {
+/// What is the same for every document of a `JSON_TABLE`: its paths, columns and default values.
+#[derive(Debug)]
+pub struct Plan {
+    path: JsonPath,
+    columns: Vec<Column>,
+}
+
+/// A [`Plan`] that a statement keeps once it is made.
+#[derive(Debug, Clone, Default)]
+pub struct JsonTablePlan(OnceLock<Arc<Plan>>);
+
+impl PartialEq for JsonTablePlan {
+    /// It follows from the rest of the statement.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for JsonTablePlan {}
+
+#[derive(Debug)]
+enum Column {
+    Ordinality,
+    Value(Box<ValueColumn>),
+    Nested {
+        path: JsonPath,
+        columns: Vec<Column>,
+        width: usize,
+    },
+}
+
+#[derive(Debug)]
+struct ValueColumn {
+    target: Target,
+    path: JsonPath,
+    exists: bool,
+    on_empty: On,
+    on_error: On,
+}
+
+/// What values are converted to.
+#[derive(Debug)]
+struct Target {
+    def: ColumnDef,
+    /// Fraction digits that a time is rounded to. `def` has room for all of them.
+    fsp: u8,
+}
+
+#[derive(Debug)]
+enum On {
+    Error,
+    Value(Value),
+}
+
+/// Whether the document can be calculated without a query around it.
+pub(super) fn is_per_row(expr: &Expr<'_>) -> bool {
+    !scan::expr_any(expr, &|kind| {
+        matches!(
+            kind,
+            ExprKind::Aggregate { .. }
+                | ExprKind::GroupConcat { .. }
+                | ExprKind::Window { .. }
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Exists { .. }
+                | ExprKind::InSubquery { .. }
+                | ExprKind::QuantifiedSubquery { .. }
+                | ExprKind::MatchAgainst { .. }
+        )
+    })
+}
+
+fn width(columns: &[Column]) -> usize {
     columns
         .iter()
         .map(|c| match c {
-            JsonTableColumn::Nested(_, inner) => width(inner),
+            Column::Nested { width, .. } => *width,
             _ => 1,
         })
         .sum()
 }
 
+fn plan(table: &JsonTable, span: Span) -> Result<Arc<Plan>, SqlError> {
+    if let Some(plan) = table.plan.0.get() {
+        return Ok(Arc::clone(plan));
+    }
+    let plan = Arc::new(Plan {
+        path: parse_json_path(&table.path, Some(span))?,
+        columns: plan_columns(&table.columns, span)?,
+    });
+    Ok(Arc::clone(table.plan.0.get_or_init(|| plan)))
+}
+
+fn plan_columns(columns: &[JsonTableColumn], span: Span) -> Result<Vec<Column>, SqlError> {
+    let planned = columns.iter().map(|column| {
+        Ok(match column {
+            JsonTableColumn::Ordinality(_) => Column::Ordinality,
+            JsonTableColumn::Value(name, v) => {
+                let mut def = column_def(name, v);
+                def.temporal_fsp = 6;
+                let target = Target { def, fsp: v.fsp };
+                Column::Value(Box::new(ValueColumn {
+                    path: parse_json_path(&v.path, Some(span))?,
+                    exists: v.exists,
+                    on_empty: plan_action(&v.on_empty, &target, span)?,
+                    on_error: plan_action(&v.on_error, &target, span)?,
+                    target,
+                }))
+            }
+            JsonTableColumn::Nested(path, inner) => {
+                let columns = plan_columns(inner, span)?;
+                Column::Nested {
+                    path: parse_json_path(path, Some(span))?,
+                    width: width(&columns),
+                    columns,
+                }
+            }
+        })
+    });
+    planned.collect()
+}
+
+fn plan_action(action: &JsonTableOn, target: &Target, span: Span) -> Result<On, SqlError> {
+    Ok(match action {
+        JsonTableOn::Null => On::Value(Value::Null),
+        JsonTableOn::Error => On::Error,
+        JsonTableOn::Default(raw) => {
+            let v =
+                parse_json(raw, Some(span)).map_err(|e| invalid_text("JSON_TABLE", &e, span))?;
+            On::Value(convert(&v, target, span).map_err(|stop| match stop {
+                Stop::Error(e) => e,
+                Stop::Malformed => SqlError::invalid_json_text(raw.as_str(), Some(span)),
+            })?)
+        }
+    })
+}
+
+fn invalid_text(function: &str, error: &SqlError, span: Span) -> SqlError {
+    SqlError::invalid_json_text_in_param(
+        format!(
+            "Invalid JSON text in argument 1 to function {function}: {}",
+            error.message
+        ),
+        Some(span),
+    )
+}
+
+/// Why a table could not be read.
+enum Stop {
+    Error(SqlError),
+    /// The text of the document is not what [`crate::json`] writes, so it has to be parsed.
+    Malformed,
+}
+
+impl From<SqlError> for Stop {
+    fn from(error: SqlError) -> Self {
+        Self::Error(error)
+    }
+}
+
+/// What a value of a document is to a column that is not `JSON`.
+enum Content<'d> {
+    Null,
+    Bool(bool),
+    Int(i128),
+    /// The number and how JSON writes it.
+    Real(f64, Cow<'d, str>),
+    Text(Cow<'d, str>),
+    Container,
+}
+
+/// A value of a document: a part of its tree, or of its text.
+trait Node<'d>: Copy {
+    fn find(self, path: &JsonPath, out: &mut Vec<Self>, span: Span) -> Result<(), Stop>;
+    fn content(self) -> Result<Content<'d>, Stop>;
+    fn text(self) -> Cow<'d, str>;
+}
+
+impl<'d> Node<'d> for &'d JsonValue {
+    fn find(self, path: &JsonPath, out: &mut Vec<Self>, span: Span) -> Result<(), Stop> {
+        crate::json::eval_path(self, path, out, Some(span))?;
+        Ok(())
+    }
+
+    fn content(self) -> Result<Content<'d>, Stop> {
+        Ok(match self {
+            JsonValue::Null => Content::Null,
+            JsonValue::Bool(b) => Content::Bool(*b),
+            JsonValue::Int(n) => Content::Int(i128::from(*n)),
+            JsonValue::UInt(n) => Content::Int(i128::from(*n)),
+            JsonValue::Double(f) => Content::Real(*f, self.text()),
+            JsonValue::Decimal(d) => Content::Real(d.to_f64(), self.text()),
+            JsonValue::String(s) => Content::Text(Cow::Borrowed(s)),
+            JsonValue::Array(_) | JsonValue::Object(_) => Content::Container,
+        })
+    }
+
+    fn text(self) -> Cow<'d, str> {
+        Cow::Owned(self.to_canonical_string())
+    }
+}
+
+impl<'d> Node<'d> for &'d str {
+    fn find(self, path: &JsonPath, out: &mut Vec<Self>, _: Span) -> Result<(), Stop> {
+        crate::json::texts_at_path(self, path, out).ok_or(Stop::Malformed)
+    }
+
+    fn content(self) -> Result<Content<'d>, Stop> {
+        let bytes = self.as_bytes();
+        Ok(match bytes.first() {
+            Some(b'"') if bytes.len() > 1 && !bytes.contains(&b'\\') => {
+                Content::Text(Cow::Borrowed(&self[1..self.len() - 1]))
+            }
+            Some(b'[' | b'{') => Content::Container,
+            _ if bytes.len() < 19 && bytes.iter().all(u8::is_ascii_digit) => {
+                Content::Int(bytes.iter().fold(0, |n, d| n * 10 + i128::from(d - b'0')))
+            }
+            _ => match parse_json(self, None).map_err(|_| Stop::Malformed)? {
+                JsonValue::Null => Content::Null,
+                JsonValue::Bool(b) => Content::Bool(b),
+                JsonValue::Int(n) => Content::Int(i128::from(n)),
+                JsonValue::UInt(n) => Content::Int(i128::from(n)),
+                JsonValue::Double(f) => Content::Real(f, Cow::Borrowed(self)),
+                JsonValue::String(s) => Content::Text(Cow::Owned(s)),
+                _ => return Err(Stop::Malformed),
+            },
+        })
+    }
+
+    fn text(self) -> Cow<'d, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+/// An error about column `column` of the table.
+fn column_error(errno: u16, state: &'static str, message: String, span: Span) -> SqlError {
+    SqlError::new(ErrorCategory::TypeError, errno, state, message, Some(span))
+}
+
+fn many_values(column: &str, span: Span) -> SqlError {
+    let message =
+        format!("Can't store an array or an object in the scalar JSON_TABLE column '{column}'");
+    column_error(3666, "2203F", message, span)
+}
+
+fn out_of_range(column: &str, span: Span) -> SqlError {
+    let message = format!("Value is out of range for JSON_TABLE's column '{column}'");
+    column_error(3669, "22003", message, span)
+}
+
+/// MySQL gives row 1, whatever row it is.
+fn invalid_cast(kind: &str, column: &str, span: Span) -> SqlError {
+    let message = format!("Invalid JSON value for CAST to {kind} from column {column} at row 1");
+    column_error(3156, "22018", message, span)
+}
+
+/// A value of the document as a column holds it.
+fn convert<'d>(node: impl Node<'d>, target: &Target, span: Span) -> Result<Value, Stop> {
+    use ColumnType as T;
+    let Target { def, fsp } = target;
+    let content = node.content()?;
+    if matches!(content, Content::Null) {
+        return Ok(Value::Null);
+    }
+    if def.col_type == T::Json {
+        return Ok(Value::Json(node.text().into()));
+    }
+    let col_type = def.col_type;
+    let invalid = |kind| Stop::Error(invalid_cast(kind, &def.name, span));
+    let is_integer = col_type.is_integer() || matches!(col_type, T::Year | T::Bit(_));
+    let as_written =
+        col_type.is_text_like() || matches!(col_type, T::Binary(_) | T::VarBinary(_) | T::Blob);
+    let value = match content {
+        Content::Null => return Ok(Value::Null),
+        Content::Container => return Err(many_values(&def.name, span).into()),
+        Content::Bool(b) if !as_written => EvalValue::Int(i128::from(b)),
+        Content::Bool(b) => EvalValue::Text(Cow::Borrowed(if b { "true" } else { "false" })),
+        Content::Int(n) => match (col_type, i32::try_from(n)) {
+            (T::Int, Ok(n)) => return Ok(Value::Int(n)),
+            _ => EvalValue::Int(n),
+        },
+        Content::Real(_, text) if as_written => EvalValue::Text(text),
+        Content::Real(f, _) if is_integer => {
+            let n = f.round_ties_even();
+            if !(-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&n) {
+                let message = format!(
+                    "Out of range JSON value for CAST to INTEGER from column {} at row 1",
+                    def.name
+                );
+                return Err(column_error(3155, "22003", message, span).into());
+            }
+            EvalValue::Int(n as i128)
+        }
+        Content::Real(f, _) => EvalValue::Float(f),
+        Content::Text(s) if is_integer => match s.trim_ascii_start().parse::<i128>() {
+            Ok(n) => EvalValue::Int(n),
+            Err(_) => return Err(invalid("INTEGER")),
+        },
+        Content::Text(s) if matches!(col_type, T::Double | T::Float) => {
+            let number = convert::number_prefix(&s);
+            if number.rest || s.ends_with([' ', '\t', '\n', '\r']) {
+                return Err(invalid("DOUBLE"));
+            }
+            EvalValue::Float(number.value)
+        }
+        Content::Text(s) if matches!(col_type, T::Decimal { .. }) => {
+            let number = convert::number_prefix(&s);
+            if number.rest || number.digits.is_empty() {
+                return Err(invalid("DECIMAL"));
+            }
+            EvalValue::Text(Cow::Owned(number.digits.to_owned()))
+        }
+        Content::Text(s) => EvalValue::Text(s),
+    };
+    let stored = coerce_for_column(value, def, 1, true)
+        .map_err(|_| Stop::Error(out_of_range(&def.name, span)))?;
+    Ok(match stored {
+        Value::DateTime(us) => Value::DateTime(functions::datetime::round_to(us, *fsp)),
+        Value::Time(us) => Value::Time(functions::datetime::round_to(us, *fsp)),
+        other => other,
+    })
+}
+
+/// The rows of one document.
 struct Run {
     span: Span,
     rows: usize,
 }
 
-fn no_value(column: &str, errno: u16, message: &str, span: Span) -> SqlError {
-    SqlError::new(
-        ErrorCategory::TypeError,
-        errno,
-        "22035",
-        format!("{message} column '{column}'"),
-        Some(span),
-    )
-}
-
 impl Run {
-    fn find<'d>(&self, doc: &'d JsonValue, path: &str) -> Result<Vec<&'d JsonValue>, SqlError> {
-        let path: JsonPath = parse_json_path(path, Some(self.span))?;
-        let mut out = Vec::new();
-        crate::json::eval_path(doc, &path, &mut out, Some(self.span))?;
-        Ok(out)
-    }
-
-    fn convert(&self, v: &JsonValue, column: &ColumnDef) -> Result<Value, SqlError> {
-        if matches!(v, JsonValue::Null) {
-            return Ok(Value::Null);
-        }
-        let value = if column.col_type == ColumnType::Json {
-            EvalValue::Json(Cow::Owned(v.to_canonical_string()))
-        } else {
-            match v {
-                JsonValue::String(s) => EvalValue::Text(Cow::Borrowed(s.as_str())),
-                JsonValue::Bool(b) if !column.col_type.is_text_like() => {
-                    EvalValue::Int(i128::from(*b))
-                }
-                JsonValue::Int(n) => EvalValue::Int(i128::from(*n)),
-                JsonValue::UInt(n) => EvalValue::Int(i128::from(*n)),
-                JsonValue::Double(f) => EvalValue::Float(*f),
-                JsonValue::Array(_) | JsonValue::Object(_) => {
-                    return Err(no_value(
-                        &column.name,
-                        3665,
-                        "Can't store an array or an object in the scalar",
-                        self.span,
-                    ));
-                }
-                other => EvalValue::Text(Cow::Owned(other.to_canonical_string())),
-            }
-        };
-        coerce_for_column(value, column, self.rows + 1, true)
-    }
-
-    fn on(
+    /// A row of the columns, and where the values of nested paths go in it.
+    fn row<'d, 'p, N: Node<'d>>(
         &self,
-        action: &JsonTableOn,
-        column: &ColumnDef,
-        error: SqlError,
-    ) -> Result<Value, SqlError> {
-        match action {
-            JsonTableOn::Null => Ok(Value::Null),
-            JsonTableOn::Error => Err(error),
-            JsonTableOn::Default(raw) => {
-                let v = parse_json(raw, Some(self.span))?;
-                self.convert(&v, column)
+        node: N,
+        columns: &'p [Column],
+        ordinal: u64,
+        nested: &mut Vec<(usize, &'p Column)>,
+        found: &mut Vec<N>,
+    ) -> Result<Vec<Value>, Stop> {
+        let mut row = Vec::with_capacity(width(columns));
+        for column in columns {
+            match column {
+                Column::Ordinality => row.push(Value::UInt(ordinal)),
+                Column::Value(column) => row.push(self.value(node, column, found)?),
+                Column::Nested { width, .. } => {
+                    nested.push((row.len(), column));
+                    row.resize(row.len() + width, Value::Null);
+                }
             }
         }
+        Ok(row)
     }
 
-    fn value(&self, node: &JsonValue, name: &str, v: &JsonTableValue) -> Result<Value, SqlError> {
-        let column = column_def(name, v);
-        let found = self.find(node, &v.path)?;
-        if v.exists {
+    /// The value of a column. `found` is scratch space.
+    fn value<'d, N: Node<'d>>(
+        &self,
+        node: N,
+        column: &ValueColumn,
+        found: &mut Vec<N>,
+    ) -> Result<Value, Stop> {
+        found.clear();
+        node.find(&column.path, found, self.span)?;
+        let def = &column.target.def;
+        if column.exists {
             let exists = EvalValue::Int(i128::from(!found.is_empty()));
-            return coerce_for_column(exists, &column, self.rows + 1, true);
+            return Ok(coerce_for_column(exists, def, 1, true)?);
         }
-        let many = || {
-            no_value(
-                name,
-                3665,
-                "Can't store an array or an object in the scalar",
-                self.span,
-            )
-        };
         match found.as_slice() {
-            [] => {
-                let missing = no_value(name, 3665, "Missing value for JSON_TABLE", self.span);
-                self.on(&v.on_empty, &column, missing)
-            }
-            [one] => match self.convert(one, &column) {
-                Ok(value) => Ok(value),
-                Err(e) => self.on(&v.on_error, &column, e),
+            [] => match &column.on_empty {
+                On::Value(value) => Ok(value.clone()),
+                On::Error => {
+                    let message = format!("Missing value for JSON_TABLE column '{}'", def.name);
+                    Err(column_error(3665, "22035", message, self.span).into())
+                }
             },
-            found if column.col_type == ColumnType::Json => {
-                let all = JsonValue::Array(found.iter().map(|&v| v.clone()).collect());
-                self.convert(&all, &column)
+            [one] => match (convert(*one, &column.target, self.span), &column.on_error) {
+                (Err(Stop::Error(_)), On::Value(value)) => Ok(value.clone()),
+                (result, _) => result,
+            },
+            found if def.col_type == ColumnType::Json => {
+                let items: Vec<Cow<'d, str>> = found.iter().map(|n| n.text()).collect();
+                let all = format!("[{}]", items.join(", "));
+                Ok(Value::Json(all.into()))
             }
-            _ => self.on(&v.on_error, &column, many()),
+            _ => match &column.on_error {
+                On::Value(value) => Ok(value.clone()),
+                On::Error => Err(many_values(&def.name, self.span).into()),
+            },
         }
     }
 
     /// The rows one match of a path gives for `columns`; `ordinal` numbers the match.
-    fn rows(
+    fn rows<'d, N: Node<'d>>(
         &mut self,
-        node: &JsonValue,
-        columns: &[JsonTableColumn],
+        node: N,
+        columns: &[Column],
         ordinal: u64,
-    ) -> Result<Vec<Vec<Value>>, SqlError> {
-        let mut base = Vec::with_capacity(width(columns));
+        out: &mut Vec<Vec<Value>>,
+    ) -> Result<(), Stop> {
         let mut nested = Vec::new();
-        for column in columns {
-            match column {
-                JsonTableColumn::Ordinality(_) => base.push(Value::UInt(ordinal)),
-                JsonTableColumn::Value(name, v) => base.push(self.value(node, name, v)?),
-                JsonTableColumn::Nested(path, inner) => {
-                    nested.push((base.len(), path, inner));
-                    base.resize(base.len() + width(inner), Value::Null);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for (at, path, inner) in nested {
-            for (i, found) in self.find(node, path)?.into_iter().enumerate() {
-                for part in self.rows(found, inner, i as u64 + 1)? {
+        let base = self.row(node, columns, ordinal, &mut nested, &mut Vec::new())?;
+        let before = out.len();
+        for (at, column) in nested {
+            let Column::Nested { path, columns, .. } = column else {
+                continue;
+            };
+            let mut matches = Vec::new();
+            node.find(path, &mut matches, self.span)?;
+            for (i, found) in matches.into_iter().enumerate() {
+                let mut parts = Vec::new();
+                self.rows(found, columns, i as u64 + 1, &mut parts)?;
+                for part in parts {
                     let mut row = base.clone();
                     row.splice(at..at + part.len(), part);
                     out.push(row);
                     self.rows += 1;
                     if self.rows > MAX_JSON_TABLE_ROWS {
-                        return Err(SqlError::limit_exceeded(
-                            format!("JSON_TABLE gives more than {MAX_JSON_TABLE_ROWS} rows"),
-                            Some(self.span),
-                        ));
+                        let message =
+                            format!("JSON_TABLE gives more than {MAX_JSON_TABLE_ROWS} rows");
+                        return Err(SqlError::limit_exceeded(message, Some(self.span)).into());
                     }
                 }
             }
         }
-        if out.is_empty() {
+        if out.len() == before {
             out.push(base);
+        }
+        Ok(())
+    }
+
+    fn table<'d, N: Node<'d>>(
+        &mut self,
+        document: N,
+        plan: &Plan,
+        ctx: EvalCtx<'_>,
+    ) -> Result<Vec<Vec<Value>>, Stop> {
+        let mut matches = Vec::new();
+        document.find(&plan.path, &mut matches, self.span)?;
+        let is_flat = !plan
+            .columns
+            .iter()
+            .any(|c| matches!(c, Column::Nested { .. }));
+        let mut out = Vec::with_capacity(matches.len());
+        let mut scratch = Vec::new();
+        for (i, found) in matches.into_iter().enumerate() {
+            if i.is_multiple_of(ROWS_PER_CHECK) {
+                ctx.check_cancelled()?;
+            }
+            let ordinal = i as u64 + 1;
+            if is_flat {
+                let mut nested = Vec::new();
+                out.push(self.row(found, &plan.columns, ordinal, &mut nested, &mut scratch)?);
+            } else {
+                self.rows(found, &plan.columns, ordinal, &mut out)?;
+            }
+            self.rows = out.len();
         }
         Ok(out)
     }
 }
 
 const MAX_JSON_TABLE_ROWS: usize = 1_000_000;
+
+/// Rows between two checks for cancellation.
+const ROWS_PER_CHECK: usize = 256;
 
 /// The rows of the table for the document the projection of its query gave.
 pub(super) fn rows(
@@ -226,26 +538,25 @@ pub(super) fn rows(
     span: Span,
     ctx: EvalCtx<'_>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    let doc = match document {
+    let plan = plan(table, span)?;
+    let tree = match document {
         None | Some(Value::Null) => return Ok(Vec::new()),
-        Some(Value::Json(s)) => parse_json(s, Some(span))?,
-        Some(Value::Text(s)) => parse_json(s, Some(span)).map_err(|e| {
-            SqlError::invalid_json_text_in_param(
-                format!(
-                    "Invalid JSON text in argument 1 to function json_table: {}",
-                    e.message
-                ),
-                Some(span),
-            )
-        })?,
+        Some(Value::Json(s)) => {
+            // Its text can be read as it is.
+            match (Run { span, rows: 0 }).table(&**s, &plan, ctx) {
+                Ok(rows) => return Ok(rows),
+                Err(Stop::Error(error)) => return Err(error),
+                Err(Stop::Malformed) => parse_json(s, Some(span))?,
+            }
+        }
+        Some(Value::Text(s)) => {
+            parse_json(s, Some(span)).map_err(|e| invalid_text("json_table", &e, span))?
+        }
         Some(_) => return Err(SqlError::invalid_json_data_type(Some(span))),
     };
-    let mut run = Run { span, rows: 0 };
-    let mut out = Vec::new();
-    for (i, found) in run.find(&doc, &table.path)?.into_iter().enumerate() {
-        ctx.check_cancelled()?;
-        out.extend(run.rows(found, &table.columns, i as u64 + 1)?);
-        run.rows = out.len();
+    match (Run { span, rows: 0 }).table(&tree, &plan, ctx) {
+        Ok(rows) => Ok(rows),
+        Err(Stop::Error(error)) => Err(error),
+        Err(Stop::Malformed) => Err(SqlError::invalid_json_data_type(Some(span))),
     }
-    Ok(out)
 }
