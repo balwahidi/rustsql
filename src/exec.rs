@@ -7112,15 +7112,26 @@ pub fn try_extract_dml_point_pk(
         return Ok(None);
     };
 
-    let (col_expr, val_expr) =
-        if is_pk_col_expr(left, schema, pk_col) && !expr_has_any_column(right) {
-            (left.as_ref(), right.as_ref())
-        } else if is_pk_col_expr(right, schema, pk_col) && !expr_has_any_column(left) {
-            (right.as_ref(), left.as_ref())
-        } else {
-            return Ok(None);
+    let val_expr = if is_pk_col_expr(left, schema, pk_col) && !expr_has_any_column(right) {
+        right.as_ref()
+    } else if is_pk_col_expr(right, schema, pk_col) && !expr_has_any_column(left) {
+        left.as_ref()
+    } else {
+        return Ok(None);
+    };
+    let pk_col_def = &schema.columns[pk_col];
+    if pk_col_def.col_type.is_text_like() {
+        // The key finds the row only if the comparison has the collation of the column.
+        let column = DerivedCollation {
+            collation: pk_col_def.collation,
+            coercibility: Coercibility::Implicit,
         };
-    let _ = col_expr;
+        let constant = infer_expr_collation(val_expr, None, None, ctx)?;
+        let common = resolve_binary_collation(column, constant, Some(expr.span))?;
+        if common.collation != pk_col_def.collation {
+            return Ok(None);
+        }
+    }
 
     let rhs = eval_expr_inner(
         val_expr,
@@ -7131,7 +7142,6 @@ pub fn try_extract_dml_point_pk(
         params,
         "where clause",
     )?;
-    let pk_col_def = &schema.columns[pk_col];
     match classify_bound_const(pk_col_def.col_type, &rhs, ctx, val_expr.span)? {
         BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => Ok(Some(None)),
         BoundConst::Exact(val) => match encode_raw_pk_val(pk_col_def, &val) {

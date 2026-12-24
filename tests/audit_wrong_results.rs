@@ -1340,3 +1340,120 @@ fn variables_are_assigned_in_the_order_of_the_result() {
         ),
     ]);
 }
+
+#[test]
+fn a_key_finds_a_row_only_under_the_collation_of_the_comparison() {
+    check(&[
+        (
+            "CREATE TABLE c (k VARCHAR(10) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY, v INT)",
+            "OK 0",
+        ),
+        (
+            "CREATE TABLE b (k VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY, v INT)",
+            "OK 0",
+        ),
+        ("INSERT INTO c VALUES ('a',1),('B',2),('x ',3)", "OK 3"),
+        ("INSERT INTO b VALUES ('a',1),('B',2),('A',3)", "OK 3"),
+        ("SELECT * FROM c WHERE k = 'A' COLLATE utf8mb4_bin", ""),
+        (
+            "SELECT * FROM c WHERE k = 'A' COLLATE utf8mb4_bin FOR UPDATE",
+            "",
+        ),
+        (
+            "SELECT * FROM c WHERE k COLLATE utf8mb4_bin = 'A' FOR UPDATE",
+            "",
+        ),
+        (
+            "UPDATE c SET v = v + 10 WHERE k = 'A' COLLATE utf8mb4_bin",
+            "OK 0",
+        ),
+        (
+            "UPDATE c SET v = v + 10 WHERE k = 'A' COLLATE utf8mb4_bin LIMIT 1",
+            "OK 0",
+        ),
+        (
+            "UPDATE c SET v = v + 10 WHERE k = 'A' COLLATE utf8mb4_bin AND v > 0",
+            "OK 0",
+        ),
+        (
+            "UPDATE c SET v = v + 10 WHERE 'A' COLLATE utf8mb4_bin = k",
+            "OK 0",
+        ),
+        (
+            "UPDATE c SET v = v + 10 WHERE k IN ('A' COLLATE utf8mb4_bin)",
+            "OK 0",
+        ),
+        ("UPDATE c SET v = v + 10 WHERE k = BINARY 'A'", "OK 0"),
+        ("UPDATE c SET v = v + 10 WHERE k = 'A'", "OK 1"),
+        (
+            "UPDATE c x SET v = v + 100 WHERE x.k = 'A' COLLATE utf8mb4_bin",
+            "OK 0",
+        ),
+        ("SELECT * FROM c ORDER BY k", "a|11;B|2;x |3"),
+        ("DELETE FROM c WHERE k = 'A' COLLATE utf8mb4_bin", "OK 0"),
+        (
+            "DELETE FROM c WHERE k = 'A' COLLATE utf8mb4_bin LIMIT 1",
+            "OK 0",
+        ),
+        ("SELECT * FROM c ORDER BY k", "a|11;B|2;x |3"),
+        (
+            "UPDATE b SET v = v + 10 WHERE k = 'A' COLLATE utf8mb4_0900_ai_ci",
+            "OK 2",
+        ),
+        (
+            "UPDATE b SET v = v + 10 WHERE k = 'b' COLLATE utf8mb4_general_ci",
+            "OK 1",
+        ),
+        ("SELECT * FROM b ORDER BY v", "a|11;B|12;A|13"),
+        (
+            "SELECT * FROM b WHERE k = 'A' COLLATE utf8mb4_0900_ai_ci ORDER BY v FOR UPDATE",
+            "a|11;A|13",
+        ),
+        (
+            "DELETE FROM b WHERE k = 'a' COLLATE utf8mb4_0900_ai_ci",
+            "OK 2",
+        ),
+        (
+            "DELETE FROM b WHERE k = 'b' COLLATE utf8mb4_general_ci LIMIT 1",
+            "OK 1",
+        ),
+        ("SELECT * FROM b ORDER BY v", ""),
+        ("BEGIN", "OK 0"),
+        (
+            "UPDATE c SET v = v + 10 WHERE k = 'b' COLLATE utf8mb4_bin",
+            "OK 0",
+        ),
+        ("DELETE FROM c WHERE k = 'b' COLLATE utf8mb4_bin", "OK 0"),
+        (
+            "SELECT * FROM c WHERE k = 'b' COLLATE utf8mb4_bin FOR SHARE",
+            "",
+        ),
+        ("COMMIT", "OK 0"),
+        ("SELECT * FROM c ORDER BY k", "a|11;B|2;x |3"),
+        (
+            "CREATE TABLE p (id INT, k CHAR(5) COLLATE utf8mb4_general_ci, v INT, PRIMARY KEY (id, k), UNIQUE KEY u (k))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO p VALUES (1, 'a', 1), (2, 'b', 2), (3, 'C', 3)",
+            "OK 3",
+        ),
+        (
+            "UPDATE p SET v = v + 10 WHERE k = 'A' COLLATE utf8mb4_bin",
+            "OK 0",
+        ),
+        (
+            "UPDATE p SET v = v + 10 WHERE id = 1 AND k = 'A' COLLATE utf8mb4_bin",
+            "OK 0",
+        ),
+        (
+            "UPDATE p SET v = v + 10 WHERE k IN ('A' COLLATE utf8mb4_bin, 'b')",
+            "OK 1",
+        ),
+        (
+            "DELETE FROM p WHERE k BETWEEN 'c' COLLATE utf8mb4_bin AND 'd'",
+            "OK 0",
+        ),
+        ("SELECT * FROM p ORDER BY id", "1|a|1;2|b|12;3|C|3"),
+    ]);
+}
