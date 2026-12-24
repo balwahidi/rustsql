@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 937 tests in 63 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 944 tests in 63 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -84,6 +84,8 @@ report and notes on how the code works are in `docs/audit/`.
 - A write of a unique value that an open transaction is removing gives 1062 at once; MySQL waits.
 - A missing `rustsql.auth` starts silently without the accounts that were created. A missing log is
   refused, but not with a WAL archive; nor is a clean log of an earlier generation (needs a format change).
+- `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
+  rows MySQL reads the primary key instead, and so takes other rows.
 - A panic in the thread that syncs a group commit would hang all commits (found by reading).
 - `stage4 group_commit_multi_writer...` and one test in stage 6 expect fewer than 0.5 syncs per commit.
   They depend on the speed of the disk and fail on a quiet machine, before and after the last merges.
@@ -111,7 +113,7 @@ Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,0
 | Query | Time |
 |---|---|
 | `GROUP_CONCAT` (MySQL cuts it at 1,024 bytes) | 3.0-3.5x |
-| update of 1,000 rows | 2.2-2.6x |
+| update of 1,000 rows | 1.2-1.4x on new tables, 1.5x on larger ones |
 | top row of each group | 1.5-2.0x |
 | `ROW_NUMBER` | 1.3-1.9x |
 | `SELECT *` of all rows | 1.0-1.5x |
@@ -120,7 +122,8 @@ Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,0
 | `LEFT JOIN` + `GROUP BY` | 1.1-1.4x |
 | `STR_TO_DATE` with month names | 1.2x |
 | two-column read of all rows | 1.0-1.35x |
-| `DELETE` of 100 rows, multi-row `INSERT`, `INSERT ... SELECT` | 1.1-1.2x |
+| `DELETE` of 100 rows, multi-row `INSERT` | 0.9-1.1x on new tables, 1.3-1.8x on larger ones |
+| `INSERT` of one row | 1.1-1.25x |
 
 Faster than MySQL or equal by now: date parts, `JSON_EXTRACT`, `JSON_TABLE`, other `STR_TO_DATE`,
 `COALESCE`, `ROUND`, `IF`, `LENGTH`, `UPPER` and `CONCAT`.
@@ -128,7 +131,9 @@ Faster than MySQL or equal by now: date parts, `JSON_EXTRACT`, `JSON_TABLE`, oth
 Ideas not tried: sending rows while they are computed (the first bytes of a `SELECT *` come after
 about 21 ms, those of MySQL after 0.6 ms; `src/session.rs`, `src/protocol.rs`), the faster hash in
 `src/hash_join.rs`, link-time optimization (about 2.5% overall, 5-15% on scans, 2.5 times the build
-time), parallel scans.
+time), parallel scans. For writes: one holder without a `HashMap` in `src/storage/lock_mgr.rs` (about
+5% of a large update), `encode_page_delta` in `src/storage/wal.rs` (12% of a large insert), and
+`persist_catalog_in_tx`, which writes the whole catalog for every insert with `AUTO_INCREMENT`.
 
 ## Missing against MySQL
 
