@@ -26,6 +26,7 @@ mod stored_exprs;
 mod text_rows;
 mod unique_rows;
 mod unused_columns;
+mod upsert_subquery;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
 pub use self::json_table::JsonTablePlan;
@@ -40,6 +41,7 @@ pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub(crate) use functions::{NullRule, StatementOutcome};
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
+pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -4915,15 +4917,7 @@ fn coerce_eval_to_i128_int(
             .trim()
             .parse::<i128>()
             .or_else(|_| DecimalVal::parse_str(s.trim()).map(DecimalVal::to_i128_rounded))
-            .map_err(|_| {
-                SqlError::type_error(
-                    format!(
-                        "Incorrect integer value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                )
-            }),
+            .map_err(|_| ignore::no_number(s, col, row_num)),
         EvalValue::Bytes(b) => bytes_to_u64_be(b)
             .map(i128::from)
             .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
@@ -5418,15 +5412,9 @@ fn coerce_to_column_type(
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b)
                     .map(|u| u as f64)
                     .ok_or_else(|| SqlError::out_of_range(&col.name, row_num))?,
-                EvalValue::Text(ref s) => s.trim().parse::<f64>().map_err(|_| {
-                    SqlError::type_error(
-                        format!(
-                            "Incorrect float value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    )
-                })?,
+                EvalValue::Text(ref s) => {
+                    (s.trim().parse::<f64>()).map_err(|_| ignore::no_number(s, col, row_num))?
+                }
                 _ => {
                     return Err(SqlError::type_error(
                         format!(
@@ -5472,13 +5460,7 @@ fn coerce_to_column_type(
                 {
                     Ok(Value::float(f))
                 } else {
-                    Err(SqlError::type_error(
-                        format!(
-                            "Incorrect double value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    ))
+                    Err(ignore::no_number(s, col, row_num))
                 }
             }
             _ => Err(SqlError::type_error(
@@ -6145,6 +6127,16 @@ pub struct DmlSubqueryCache {
 impl DmlSubqueryCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The subqueries that it has something about.
+    pub(crate) fn known(&self) -> HashSet<(usize, usize)> {
+        self.entries.keys().copied().collect()
+    }
+
+    /// Forgets what it has about other subqueries than `known`.
+    pub(crate) fn keep_only(&mut self, known: &HashSet<(usize, usize)>) {
+        self.entries.retain(|key, _| known.contains(key));
     }
 }
 
@@ -13465,7 +13457,14 @@ fn eval_scalar_subquery_val(
     let val = match rows.len() {
         0 => Value::Null,
         1 => label_of(rows.pop().expect("1 row").pop().expect("1 col")),
-        _ => return Err(SqlError::subquery_more_than_one_row(Some(expr_span))),
+        _ => {
+            let error = SqlError::subquery_more_than_one_row(Some(expr_span));
+            if !ctx.config.functions.ignores_errors() {
+                return Err(error);
+            }
+            ctx.config.functions.warn(error.errno, error.message);
+            Value::Null
+        }
     };
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Scalar(val.clone()));

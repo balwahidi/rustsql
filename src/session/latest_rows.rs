@@ -6,7 +6,7 @@ use crate::ast::Assignment;
 
 impl Session {
     /// Runs `f` on a store that has the latest rows. `needs` says which virtual schemas `f` reads.
-    fn with_latest_store<R>(
+    pub(super) fn with_latest_store<R>(
         &mut self,
         needs: VirtualSchemaNeeds,
         f: impl FnOnce(&mut QueryStore<'_>, EvalCtx<'_>) -> Result<R, SqlError>,

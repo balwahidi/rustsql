@@ -8,7 +8,8 @@
 //! C. -> 1062 Duplicate entry '1' for key 't.v'
 //! ```
 //!
-//! `?` runs a statement that may wait for a lock, and `.` ends one that does. A change gives the
+//! `?` runs a statement that may wait for a lock, and `.` ends one that does. A statement
+//! that waits for a table rather than for rows `-> waits for the table`. A change gives the
 //! number of affected rows, and warnings follow after `|`. Without `->` any success will do.
 
 #![allow(dead_code)]
@@ -152,6 +153,13 @@ pub fn run_script(sc: &SharedCatalog, script: &str) {
         assert_eq!(kind, '?', "{line}");
         let waiters = sc.lock_metrics().active_waiters;
         let running = Running::start(session, sql);
+        if expected == Some("waits for the table") {
+            // Such a wait is not counted.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!running.thread.is_finished(), "{line}\n  does not wait");
+            waiting.insert(name, running);
+            continue;
+        }
         let begun = Instant::now();
         while !running.thread.is_finished() && sc.lock_metrics().active_waiters <= waiters {
             assert!(begun.elapsed() < Duration::from_secs(20), "{line}\n  hangs");

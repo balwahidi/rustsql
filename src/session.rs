@@ -65,12 +65,16 @@ use crate::exec::read_log;
 mod key_text;
 mod latest_rows;
 mod locking_reads;
+mod outer_names;
 mod removed_keys;
 use read_locks::{ReadLocks, StateBefore};
 mod temp_tables;
 mod trigger_access;
 mod upsert_names;
+mod upsert_rows;
+mod used_tables;
 mod view_access;
+mod view_names;
 pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::lock_clauses;
@@ -1189,6 +1193,8 @@ type TriggerFireOutput = (Option<Vec<Value>>, Option<Vec<bool>>);
 #[derive(Debug, Default)]
 struct TriggerExecStack {
     active_tables: Vec<(String, String)>,
+    /// The tables that the statement reads, whose triggers may not change them either.
+    read_tables: Vec<(String, String)>,
     depth: usize,
     active_omitted: Option<Vec<bool>>,
 }
@@ -4992,6 +4998,8 @@ impl Session {
                                         Some(ins.table.span()),
                                     )
                                 })?;
+                            let named = self.insert_on_view(ins)?;
+                            let ins = named.as_ref().unwrap_or(ins);
                             let rewritten = rewrite_insert_for_view(ins, &chain)?;
                             return self.validate_prepared_stmt(
                                 &Statement::Insert(Box::new(rewritten)),
@@ -5056,27 +5064,7 @@ impl Session {
                     }
                 }
                 if !ins.on_duplicate.is_empty() {
-                    let mut ctx = self.make_eval_ctx();
-                    ctx.dml_target_db = Some(target_db.as_str());
-                    let row_alias = ins.row_alias.as_ref().map(|a| a.name.as_ref());
-                    for assign in &ins.on_duplicate {
-                        if schema.find_column(assign.column.name.as_ref()).is_none() {
-                            return Err(SqlError::unknown_column(
-                                assign.column.name.as_ref(),
-                                "field list",
-                                Some(assign.column.span),
-                            ));
-                        }
-                        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
-                            validate_upsert_expr(
-                                &assign.value,
-                                &schema,
-                                row_alias,
-                                ctx,
-                                &dummy_params,
-                            )?;
-                        }
-                    }
+                    self.prepare_upsert(&target_db, &schema, ins, &dummy_params)?;
                 }
                 Ok(Vec::new())
             }
@@ -5094,6 +5082,8 @@ impl Session {
                                         Some(upd.table.span()),
                                     )
                                 })?;
+                            let named = self.update_on_view(upd)?;
+                            let upd = named.as_ref().unwrap_or(upd);
                             let outer_spans = match upd.where_clause.as_ref() {
                                 Some(w) if expr_has_subquery(w) => {
                                     Some(self.collect_view_where_outer_spans(
@@ -5212,6 +5202,8 @@ impl Session {
                                         Some(del.table.span()),
                                     )
                                 })?;
+                            let named = self.delete_on_view(del)?;
+                            let del = named.as_ref().unwrap_or(del);
                             let outer_spans = match del.where_clause.as_ref() {
                                 Some(w) if expr_has_subquery(w) => {
                                     Some(self.collect_view_where_outer_spans(
@@ -13861,6 +13853,9 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         let renamed = self.rename_row_columns(stmt)?;
         let stmt = renamed.as_ref().unwrap_or(stmt);
+        let named = self.insert_on_view(stmt)?;
+        let stmt = named.as_ref().unwrap_or(stmt);
+        self.trigger_stack.read_tables = self.tables_insert_reads(stmt);
         if self.active_tx.is_none()
             && matches!(self.catalog, CatalogBackend::Shared(_))
             && dml_syntax::reads_before_insert(stmt)
@@ -13925,7 +13920,8 @@ impl Session {
             )?;
             let needs_trigs = resolved.triggers.has_insert()
                 || (stmt.mode == InsertMode::Replace && resolved.triggers.has_delete())
-                || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update());
+                || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update())
+                || dml_syntax::assignments_have_subquery(&stmt.on_duplicate);
             if needs_trigs {
                 let outcome =
                     self.exec_insert_with_triggers(stmt, params, pre_materialized, None, resolved)?;
@@ -14644,6 +14640,8 @@ impl Session {
         if self.is_temporary(&stmt.table) {
             return self.update_temporary(stmt, params);
         }
+        let named = self.update_on_view(stmt)?;
+        let stmt = named.as_ref().unwrap_or(stmt);
         if let Some(resolved) = self.resolve_dml_target_and_triggers(&stmt.table)? {
             self.check_trigger_table_not_active(
                 &resolved.db,
@@ -14651,6 +14649,13 @@ impl Session {
                 Some(stmt.table.span()),
             )?;
             if resolved.triggers.has_update() {
+                let mut read = upsert_rows::tables_of_assignments(&stmt.assignments);
+                for expr in
+                    (stmt.where_clause.iter()).chain(stmt.order_by.iter().map(|item| &item.expr))
+                {
+                    collect_expr_table_refs(expr, &mut read);
+                }
+                self.trigger_stack.read_tables = self.tables_used(&read);
                 return self.exec_update_with_triggers(stmt, params, resolved);
             }
         }
@@ -14785,6 +14790,8 @@ impl Session {
         if self.is_temporary(&stmt.table) {
             return self.delete_temporary(stmt, params);
         }
+        let named = self.delete_on_view(stmt)?;
+        let stmt = named.as_ref().unwrap_or(stmt);
         if let Some(resolved) = self.resolve_dml_target_and_triggers(&stmt.table)? {
             self.check_trigger_table_not_active(
                 &resolved.db,
@@ -14792,6 +14799,13 @@ impl Session {
                 Some(stmt.table.span()),
             )?;
             if resolved.triggers.has_delete() {
+                let mut read = Vec::new();
+                for expr in
+                    (stmt.where_clause.iter()).chain(stmt.order_by.iter().map(|item| &item.expr))
+                {
+                    collect_expr_table_refs(expr, &mut read);
+                }
+                self.trigger_stack.read_tables = self.tables_used(&read);
                 return self.exec_delete_with_triggers(stmt, params, resolved);
             }
         }
@@ -15172,6 +15186,10 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         if self.multi_dml_needs_trigger_path(&stmt.from, &stmt.joins, true) {
+            let values = stmt.assignments.iter().map(|assignment| &assignment.value);
+            let exprs = values.chain(&stmt.where_clause);
+            let read = self.tables_joined(&stmt.from, &stmt.joins, exprs);
+            self.trigger_stack.read_tables = read;
             return self.exec_multi_update_with_triggers(stmt, params);
         }
         let acct = self.account_store.clone();
@@ -15266,6 +15284,8 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         if self.multi_dml_needs_trigger_path(&stmt.from, &stmt.joins, false) {
+            let read = self.tables_joined(&stmt.from, &stmt.joins, stmt.where_clause.iter());
+            self.trigger_stack.read_tables = read;
             return self.exec_multi_delete_with_triggers(stmt, params);
         }
         let acct = self.account_store.clone();
@@ -20732,7 +20752,12 @@ fn rewrite_insert_for_view(
         let rw_ctx = ViewRewriteCtx {
             user_qual: &chain.outer_view_name,
             user_schema: Some(chain.outer_view_db.as_str()),
-            col_exprs: &base_col_exprs,
+            // A subquery may have a table with a column of the same name.
+            col_exprs: if expr_has_subquery(&assign.value) {
+                &chain.col_expr_map
+            } else {
+                &base_col_exprs
+            },
             row_alias: row_alias
                 .as_ref()
                 .zip(ra_exprs.as_deref())
@@ -29340,7 +29365,8 @@ fn validate_upsert_assignments(
                 Some(assign.value.span),
             ));
         }
-        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+        // Those with a subquery are checked by `prepare_upsert`.
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             let params = &upsert_names::with_source_row(ctx, 1, params);
             validate_upsert_expr(&assign.value, schema, row_alias, ctx, params)?;
         }
@@ -29841,6 +29867,7 @@ fn stage_and_validate_insert_rows(
                             row_num,
                             ctx,
                             params,
+                            None,
                         )
                     })
                     .transpose()?;
@@ -44295,6 +44322,8 @@ impl Session {
     ) -> R {
         let saved_len = self.trigger_stack.active_tables.len();
         self.trigger_stack.active_tables.extend(keys);
+        let read = std::mem::take(&mut self.trigger_stack.read_tables);
+        self.trigger_stack.active_tables.extend(read);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.trigger_stack.active_tables.truncate(saved_len);
         match res {
@@ -44806,13 +44835,12 @@ impl Session {
                 TriggerStmt::Dml(dml) => {
                     self.check_stmt_privileges(dml)?;
                     self.check_temporary_reads(dml)?;
+                    dml_forms::check_target_not_read(dml, self.config.database.as_deref())?;
                     let mut table_locks = self.acquire_stmt_table_locks(dml)?;
                     let null_rule = dml_syntax::null_rule(dml, self.config.strict_mode);
                     let outer_rule = self.config.functions.set_null_rule(null_rule);
                     let done = match dml.as_ref() {
-                        Statement::Insert(ins) => {
-                            self.exec_insert_outcome(ins, &[], None).map(|_| ())
-                        }
+                        Statement::Insert(ins) => self.exec_insert_stmt(ins, &[]).map(|_| ()),
                         Statement::Update(u) => self.exec_update_stmt(u, &[]).map(|_| ()),
                         Statement::MultiUpdate(mu) => {
                             let run = |s: &mut Self| s.exec_multi_update_stmt(mu, &[]);
@@ -46037,10 +46065,11 @@ impl Session {
         let table_id = resolved.table_id;
         let layout_mode = resolved.layout_mode;
 
-        let targets = [
+        let mut targets = upsert_rows::tables_of_assignments(&stmt.on_duplicate);
+        targets.extend([
             (Some(target_db.as_str()), tname.as_str()),
             (stmt.table.schema_name(), stmt.table.table_name()),
-        ];
+        ]);
         self.run_in_trigger_atomic_boundary(&targets, |sess| {
             let raw_rows: Vec<Vec<Value>> = if let Some((col_count, rows)) = pre_materialized {
                 if !rows.is_empty() && col_count != target_indices.len() {
@@ -46076,6 +46105,7 @@ impl Session {
                                     r_idx + 1,
                                     sess.make_eval_ctx(),
                                     params,
+                                    None,
                                 )?;
                                 drop(kept);
                                 out.push(row.into_iter().map(eval_val_to_value).collect());
@@ -46129,6 +46159,9 @@ impl Session {
                 }
             };
 
+            let mut upsert = (!eff_stmt.on_duplicate.is_empty())
+                .then(|| sess.prepare_upsert(&target_db, &schema, eff_stmt, params))
+                .transpose()?;
             if raw_rows.is_empty() {
                 sess.last_ok_insert_id = 0;
                 return Ok(InsertOutcome {
@@ -46140,14 +46173,6 @@ impl Session {
                     ids: InsertIds::default(),
                     warnings: Vec::new(),
                 });
-            }
-
-            if !eff_stmt.on_duplicate.is_empty() {
-                let ctx = EvalCtx {
-                    dml_target_db: Some(&target_db),
-                    ..sess.make_eval_ctx()
-                };
-                let _ = validate_upsert_assignments(&schema, eff_stmt, ctx, params)?;
             }
 
             sess.with_active_trigger_tables(vec![(db_ci.clone(), tname.clone())], |sess| {
@@ -46296,67 +46321,14 @@ impl Session {
                             &probe_row,
                         )?;
                         if let Some((old_ck, old_row)) = conflicts.into_iter().next() {
-                            let mut upd_row = old_row.clone();
-                            let row_alias = eff_stmt.row_alias.as_ref().map(|a| a.name.as_ref());
-                            let u_ctx = EvalCtx {
-                                dml_target_db: Some(&target_db),
-                                ..sess.make_eval_ctx()
-                            };
-                            let kept = (!trigs.before_update.is_empty())
-                                .then(|| u_ctx.config.functions.keep_nulls());
-                            for assign in &eff_stmt.on_duplicate {
-                                let (cidx, col_def) = schema
-                                    .find_column(assign.column.name.as_ref())
-                                    .ok_or_else(|| {
-                                        SqlError::unknown_column(
-                                            assign.column.name.as_ref(),
-                                            "field list",
-                                            Some(assign.column.span),
-                                        )
-                                    })?;
-                                if col_def.is_generated()
-                                    && matches!(assign.value.kind, ExprKind::DefaultVal)
-                                {
-                                    continue;
-                                }
-                                upd_row[cidx] = if matches!(assign.value.kind, ExprKind::DefaultVal)
-                                {
-                                    resolve_update_default_value(
-                                        &schema,
-                                        cidx,
-                                        &upd_row,
-                                        idx + 1,
-                                        u_ctx,
-                                    )?
-                                } else {
-                                    let ev = eval_upsert_expr(
-                                        &assign.value,
-                                        &schema,
-                                        &upd_row,
-                                        &probe_row,
-                                        row_alias,
-                                        u_ctx,
-                                        params,
-                                        col_def,
-                                    )?;
-                                    let strict = u_ctx.config.strict_mode;
-                                    coerce_dml(ev, col_def, idx + 1, strict, u_ctx)?
-                                };
-                            }
-                            drop(kept);
-                            // As without triggers, `ON UPDATE` values are set before they run.
-                            stamp_on_update(
-                                &schema,
+                            let mut upd_row = sess.upserted_row(
+                                upsert.as_mut().expect("an upsert has assignments"),
                                 &old_row,
-                                &mut upd_row,
-                                |c| {
-                                    eff_stmt.on_duplicate.iter().any(|a| {
-                                        let name = a.column.name.as_ref();
-                                        schema.columns[c].name.eq_ignore_ascii_case(name)
-                                    })
-                                },
-                                u_ctx,
-                            );
+                                &probe_row,
+                                idx + 1,
+                                params,
+                                !trigs.before_update.is_empty(),
+                            )?;
                             if !trigs.before_update.is_empty() {
                                 upd_row = sess
                                     .fire_triggers(
