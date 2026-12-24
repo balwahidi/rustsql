@@ -2949,7 +2949,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         ..SessionConfig::default()
     };
     let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog)
-        .with_account_store(ctx.accounts)
+        .with_account_store(ctx.accounts.for_logged_in())
         .with_cancel_flag(cancel_guard.flag())
         .with_cancel_registry(ctx.cancel_registry)
         .with_runtime_config(ctx.runtime_config.clone())

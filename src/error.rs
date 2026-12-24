@@ -831,6 +831,18 @@ impl SqlError {
         Self::new(ErrorCategory::Auth, 1142, "42000", message, None)
     }
 
+    pub fn column_denied(command: &str, user: &str, host: &str, column: &str, table: &str) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1143,
+            "42000",
+            format!(
+                "{command} command denied to user '{user}'@'{host}' for column '{column}' in table '{table}'"
+            ),
+            None,
+        )
+    }
+
     pub fn table_locked_read_only(table: &str) -> Self {
         Self::new(
             ErrorCategory::LockTimeout,

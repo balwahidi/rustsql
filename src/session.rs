@@ -51,6 +51,7 @@ mod maintenance;
 pub(crate) use column_extra::column_extra;
 use column_extra::{default_expr_value, stamp_on_update};
 mod dml_forms;
+mod dml_reads;
 mod dml_syntax;
 pub(crate) use alter_plan::{check_algorithm_and_lock, implicit_default, number_rows, plan_alter};
 mod lock_alias;
@@ -3532,7 +3533,8 @@ impl Session {
         Ok(())
     }
 
-    fn check_stmt_privileges(&self, stmt: &Statement<'_>) -> Result<(), SqlError> {
+    /// What `stmt` needs on the objects it names; see [`Self::check_stmt_privileges`].
+    fn check_object_privileges(&self, stmt: &Statement<'_>) -> Result<(), SqlError> {
         let (Some(store), Some(user)) = (&self.account_store, self.config.current_user.as_deref())
         else {
             return Ok(());
@@ -3957,9 +3959,6 @@ impl Session {
                     "CREATE",
                 )?;
                 let child_table = c.table.table_name();
-                if c.if_not_exists && self.table_or_view_exists_in_db(tdb, child_table) {
-                    return Ok(());
-                }
                 if let Some(source) = &c.source {
                     for (privilege, name) in std::iter::once((Privilege::INSERT, "INSERT")).chain(
                         (source.mode == InsertMode::Replace)
@@ -3988,6 +3987,9 @@ impl Session {
                         Privilege::SELECT,
                         "SELECT",
                     )?;
+                }
+                if c.if_not_exists && self.table_or_view_exists_in_db(tdb, child_table) {
+                    return Ok(());
                 }
                 for fk in &c.foreign_keys {
                     self.check_fk_parent_privilege(
@@ -4506,6 +4508,8 @@ impl Session {
             Statement::CreateUser { user: account, .. }
             | Statement::AlterUser { user: account, .. }
             | Statement::DropUser { user: account, .. }
+            | Statement::Grant { user: account, .. }
+            | Statement::Revoke { user: account, .. }
                 if store.protected_account(&account.username, account.host.as_deref())
                     && !store.has_super(user, host)
                     && !store.is_bootstrap(user, host) =>
@@ -4532,7 +4536,10 @@ impl Session {
                 store.check_privilege(user, host, None, None, Privilege::GRANT_OPTION, "DROP USER")
             }
             Statement::Grant {
-                target, privileges, ..
+                target,
+                privileges,
+                with_grant_option,
+                ..
             } => {
                 if privileges.contains(&PrivilegeKind::Super)
                     && !store.has_super(user, host)
@@ -4548,14 +4555,32 @@ impl Session {
                     return Err(SqlError::no_database_selected(Some(target.span)));
                 }
                 let (tdb, ttbl) = Self::resolve_grant_scope(target, db);
-                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "GRANT")
+                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "GRANT")?;
+                let privs = Privilege::from_kinds_for_scope(
+                    privileges,
+                    *with_grant_option,
+                    tdb.is_none(),
+                    "GRANT",
+                    Some(target.span),
+                )?;
+                store.check_delegation(user, host, tdb, ttbl, privs)
             }
-            Statement::Revoke { target, .. } => {
+            Statement::Revoke {
+                target, privileges, ..
+            } => {
                 if target.database.is_none() && target.table.is_some() && db.is_none() {
                     return Err(SqlError::no_database_selected(Some(target.span)));
                 }
                 let (tdb, ttbl) = Self::resolve_grant_scope(target, db);
-                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "REVOKE")
+                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "REVOKE")?;
+                let privs = Privilege::from_kinds_for_scope(
+                    privileges,
+                    false,
+                    tdb.is_none(),
+                    "REVOKE",
+                    Some(target.span),
+                )?;
+                store.check_delegation(user, host, tdb, ttbl, privs)
             }
             Statement::ShowGrants { for_user } => {
                 if let Some(spec) = for_user
@@ -4569,6 +4594,17 @@ impl Session {
                         Privilege::GRANT_OPTION,
                         "SHOW GRANTS",
                     )?;
+                }
+                Ok(())
+            }
+            Statement::ShowCreateDatabase(name) => {
+                if !store.has_any_database_privilege(user, host, &name.name) {
+                    return Err(SqlError::db_access_denied(
+                        user,
+                        host,
+                        &name.name,
+                        Some(name.span),
+                    ));
                 }
                 Ok(())
             }
@@ -4677,7 +4713,6 @@ impl Session {
             | Statement::ShowStatus { .. }
             | Statement::ShowCollation { .. }
             | Statement::ShowCharset { .. }
-            | Statement::ShowCreateDatabase(_)
             | Statement::ShowProcesslist { .. }
             | Statement::Use(_)
             | Statement::Begin
