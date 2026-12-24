@@ -816,11 +816,11 @@ fn remaining_mysql84_types_end_to_end() {
         );
         assert_eq!(
             query_scalar(&mut s, "SELECT ADDTIME('01:00:00', '00:30:15')"),
-            Value::Time(5_415_000_000)
+            Value::Text("01:30:15".into())
         );
         assert_eq!(
             query_scalar(&mut s, "SELECT SUBTIME('01:00:00', '00:30:15')"),
-            Value::Time(1_785_000_000)
+            Value::Text("00:29:45".into())
         );
         assert!(matches!(
             query_scalar(&mut s, "SELECT CURTIME(3)"),
@@ -2490,7 +2490,8 @@ fn round2_b_h2_m3_m4_m5_l7_l8_and_a_l1_regressions() {
     };
     assert_eq!(sub_cols[0].decimals, 3);
     assert_eq!(sub_cols[1].decimals, 3);
-    assert_eq!(sub_cols[2].decimals, 0);
+    // MySQL 8.4 gives TIMEDIFF of a string six digits.
+    assert_eq!(sub_cols[2].decimals, 6);
     assert_eq!(sub_cols[3].decimals, 0);
 
     // [R2B-M5]: TIMEDIFF mixed datetime + time text strings returns NULL

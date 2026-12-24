@@ -506,8 +506,16 @@ fn block_b1_union_and_cast_convert_semantics() {
 
     // Strict mode invalid cast (1292) & out-of-range UNSIGNED (1264).
     assert_err_code(&mut s, "SELECT CAST('not_a_number' AS SIGNED)", 1292);
-    assert_err_code(&mut s, "SELECT CAST('2026-02-30' AS DATE)", 1292);
-    assert_err_code(&mut s, "SELECT CAST(-1 AS UNSIGNED)", 1264);
+    // As in MySQL 8.4, a date that cannot be read is NULL with a warning, and a negative integer
+    // is read as its two's complement.
+    assert_eq!(
+        query_scalar(&mut s, "SELECT CAST('2026-02-30' AS DATE)"),
+        Value::Null
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT CAST(-1 AS UNSIGNED) = 18446744073709551615"),
+        Value::BigInt(1)
+    );
 }
 
 // ============================================================================
