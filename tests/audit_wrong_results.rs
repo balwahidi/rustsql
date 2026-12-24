@@ -831,3 +831,104 @@ fn casts_wrap_or_stop_at_the_limits() {
         ),
     ]);
 }
+
+#[test]
+fn subqueries_and_windows_give_labels() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, en ENUM('z','a','m'), st SET('a','b','c'), bt BIT(4))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 1, 'z', 'a,b', 5), (2, 1, 'a', 'c', 2), (3, 2, 'm', 'b', 1), (4, 2, NULL, NULL, NULL)",
+            "OK 4",
+        ),
+        (
+            "SELECT (SELECT en FROM t WHERE id = 3) + 0, (SELECT MAX(en) FROM t) + 0 FROM t WHERE id = 1",
+            "0|0",
+        ),
+        (
+            "SELECT (SELECT en FROM t WHERE id = 3) = 3, (SELECT st FROM t WHERE id = 1) + 0, (SELECT bt FROM t WHERE id = 1) + 0, (SELECT MAX(bt) FROM t) + 0, MAX(bt) + 0, MIN(bt) > 0 FROM t",
+            "0|0|5|5|5|1",
+        ),
+        ("SELECT COUNT(*) FROM t WHERE (SELECT MAX(st) FROM t)", "0"),
+        (
+            "SELECT COUNT(*) FROM t WHERE (SELECT en FROM t WHERE id = 3)",
+            "0",
+        ),
+        (
+            "SELECT a, MAX(en) + 1, IF(MAX(en), 'y', 'n'), CAST(MAX(st) AS CHAR), CONCAT(MIN(en), '!') FROM t GROUP BY a ORDER BY a",
+            "1|2|y|c|a!;2|4|y|b|m!",
+        ),
+        (
+            "SELECT m, m + 0 FROM (SELECT MAX(en) m FROM t GROUP BY a) x ORDER BY 1",
+            "z|1;m|3",
+        ),
+        (
+            "SELECT a, MAX(en) m FROM t GROUP BY a ORDER BY m",
+            "1|z;2|m",
+        ),
+        (
+            "SELECT a, MAX(en) m FROM t GROUP BY a ORDER BY MAX(en) DESC",
+            "2|m;1|z",
+        ),
+        (
+            "SELECT a, MAX(en) m FROM t GROUP BY a HAVING m = 'm' ORDER BY a",
+            "2|m",
+        ),
+        (
+            "SELECT a, MAX(en) m FROM t GROUP BY a HAVING MAX(en) > 'n' ORDER BY a",
+            "1|z",
+        ),
+        (
+            "SELECT a, MAX(en) m FROM t GROUP BY a HAVING MAX(en) IN ('z', 'q') ORDER BY a",
+            "1|z",
+        ),
+        (
+            "SELECT id, FIRST_VALUE(en) OVER (ORDER BY id) + 0, LAG(en) OVER (ORDER BY id) + 0, MAX(en) OVER (ORDER BY id) + 0, LEAD(st) OVER (ORDER BY id) + 0 FROM t ORDER BY id",
+            "1|0|NULL|0|0;2|0|0|0|0;3|0|0|0|NULL;4|0|0|0|NULL",
+        ),
+        (
+            "SELECT id, FIRST_VALUE(en) OVER (ORDER BY id) f, LAG(en) OVER (ORDER BY id) l, MAX(st) OVER (ORDER BY id) m FROM t ORDER BY id",
+            "1|z|NULL|a,b;2|z|z|c;3|z|a|c;4|z|m|c",
+        ),
+        (
+            "SELECT id, FIRST_VALUE(bt) OVER (ORDER BY id) f, LAG(bt) OVER (ORDER BY id) l, MAX(bt) OVER (ORDER BY id) m, SUM(bt) OVER (ORDER BY id) s FROM t ORDER BY id",
+            "1|5|NULL|5|5;2|5|5|5|7;3|5|2|5|8;4|5|1|5|8",
+        ),
+        (
+            "SELECT m, m + 0 FROM (SELECT id, LAST_VALUE(en) OVER (ORDER BY id) m FROM t) x ORDER BY id",
+            "z|0;a|0;m|0;NULL|NULL",
+        ),
+        (
+            "SELECT id, LAG(en, 1, 'q') OVER (ORDER BY id) l, LAG(bt, 1, 9) OVER (ORDER BY id) b, NTH_VALUE(en, 2) OVER (ORDER BY id) n FROM t ORDER BY id",
+            "1|q|9|NULL;2|z|5|a;3|a|2|a;4|m|1|a",
+        ),
+        (
+            "SELECT id FROM (SELECT id, LAG(en) OVER (ORDER BY id) l FROM t) x WHERE l = 1 OR l = 'a' ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id, MAX(en) OVER (PARTITION BY a ORDER BY id) m FROM t ORDER BY m, id",
+            "3|m;4|m;1|z;2|z",
+        ),
+        (
+            "CREATE TABLE c AS SELECT FIRST_VALUE(en) OVER (ORDER BY id) f, MAX(st) OVER (ORDER BY id) g, LAG(bt) OVER (ORDER BY id) h FROM t",
+            "OK 4",
+        ),
+        ("SELECT * FROM c", "z|a,b|NULL;z|c|5;z|c|2;z|c|1"),
+        (
+            "SELECT id FROM t WHERE en = (SELECT en FROM t WHERE id = 2) ORDER BY id",
+            "2",
+        ),
+        (
+            "UPDATE t SET en = (SELECT * FROM (SELECT en FROM t WHERE id = 3) x) WHERE id = 4",
+            "OK 1",
+        ),
+        (
+            "UPDATE t SET st = (SELECT * FROM (SELECT st FROM t WHERE id = 1) x), bt = (SELECT * FROM (SELECT bt FROM t WHERE id = 1) x) WHERE id = 4",
+            "OK 1",
+        ),
+        ("SELECT en + 0, st + 0, bt + 0 FROM t WHERE id = 4", "3|3|5"),
+    ]);
+}

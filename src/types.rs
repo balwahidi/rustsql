@@ -1254,6 +1254,15 @@ impl ColumnType {
         )
     }
 
+    /// The type of a value that a subquery or a window function gives for a column of this type.
+    /// `ENUM` and `SET` values are only their labels there.
+    pub const fn of_result(self) -> Self {
+        match self {
+            Self::Enum | Self::Set => Self::Varchar(255),
+            other => other,
+        }
+    }
+
     /// Whether values of this type are integers, `DECIMAL`, `FLOAT` or `DOUBLE`.
     pub const fn is_number(self) -> bool {
         self.is_integer() || matches!(self, Self::Decimal { .. } | Self::Float | Self::Double)

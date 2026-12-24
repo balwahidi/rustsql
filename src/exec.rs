@@ -10688,7 +10688,7 @@ fn infer_expr_type(
             if cols.len() != 1 {
                 return Err(SqlError::subquery_operand_columns(1, Some(expr.span)));
             }
-            Ok((cols[0].meta.col_type, false))
+            Ok((cols[0].meta.col_type.of_result(), false))
         }
         ExprKind::Exists { .. } => Ok((ColumnType::BigInt, true)),
         ExprKind::Not(_)
@@ -11070,7 +11070,7 @@ fn infer_expr_type(
                 } else {
                     (ColumnType::BigInt, false)
                 };
-                Ok((ct, false))
+                Ok((window_value_type(ct), false))
             }
             WindowFunc::Lag | WindowFunc::Lead => {
                 let ct = if let Some(a2) = args.get(2) {
@@ -11085,7 +11085,7 @@ fn infer_expr_type(
                 } else {
                     ColumnType::BigInt
                 };
-                Ok((ct, false))
+                Ok((window_value_type(ct), false))
             }
             WindowFunc::Sum | WindowFunc::Avg => {
                 let arg_ct = if let Some(a) = args.first() {
@@ -11102,7 +11102,7 @@ fn infer_expr_type(
                 } else {
                     (ColumnType::BigInt, false)
                 };
-                Ok((ct, false))
+                Ok((window_value_type(ct), false))
             }
         },
         ExprKind::GroupConcat { .. } => Ok((ColumnType::Text, false)),
@@ -12837,6 +12837,14 @@ fn eval_in_set(
     })
 }
 
+/// The label of an `ENUM` or `SET` value, without its number. Other values stay as they are.
+fn label_of(value: Value) -> Value {
+    match value {
+        Value::Enum { label, .. } | Value::Set { label, .. } => Value::Text(label.to_string()),
+        other => other,
+    }
+}
+
 fn eval_scalar_subquery_val(
     query: &QueryBody<'_>,
     expr_span: Span,
@@ -12907,7 +12915,7 @@ fn eval_scalar_subquery_val(
     };
     let val = match rows.len() {
         0 => Value::Null,
-        1 => rows.pop().expect("1 row").pop().expect("1 col"),
+        1 => label_of(rows.pop().expect("1 row").pop().expect("1 col")),
         _ => return Err(SqlError::subquery_more_than_one_row(Some(expr_span))),
     };
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
@@ -23594,14 +23602,10 @@ fn expand_select_projection<'a>(
                             || raw_text.as_ref().to_owned(),
                             |a| a.name.as_ref().to_owned(),
                         );
-                        let mut meta = ColumnMeta::new(
-                            out_name.clone(),
-                            "",
-                            cols[0].meta.col_type,
-                            false,
-                            false,
-                        );
-                        if cols[0].meta.col_type.is_text_like() {
+                        let col_type = cols[0].meta.col_type.of_result();
+                        let mut meta =
+                            ColumnMeta::new(out_name.clone(), "", col_type, false, false);
+                        if col_type.is_text_like() {
                             if let Some(c) = Collation::from_wire_id(cols[0].meta.collation_id) {
                                 meta = meta.with_collation(c);
                             }
@@ -25142,6 +25146,12 @@ fn infer_select_columns(
                             |a| a.name.as_ref().to_owned(),
                         );
                         let mut m = sub_cols[0].meta.clone();
+                        if m.is_enum || m.is_set {
+                            let labels = m.col_type.of_result();
+                            let collation_id = m.collation_id;
+                            m = ColumnMeta::new("", "", labels, false, false);
+                            m.collation_id = collation_id;
+                        }
                         m.name = out_name;
                         m.table = String::new();
                         m.schema = None;
@@ -30397,6 +30407,15 @@ fn window_column(expr: &Expr<'_>, scope: Option<&QueryScope>) -> Option<usize> {
     }
 }
 
+/// The type of a window function that gives values of its argument. A `BIT` becomes a number.
+fn window_value_type(arg: ColumnType) -> ColumnType {
+    match arg {
+        ColumnType::Bit(width) if width <= 32 => ColumnType::IntUnsigned,
+        ColumnType::Bit(_) => ColumnType::BigIntUnsigned,
+        other => other.of_result(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_windows<'a>(
     expanded: &[ExpandedSelectItem<'a>],
@@ -31382,6 +31401,15 @@ fn evaluate_windows<'a>(
             }
         }
 
+        for value in &mut out_vals {
+            match value {
+                Value::Bit { value: bits, .. } => *value = Value::UInt(*bits),
+                Value::Enum { .. } | Value::Set { .. } => {
+                    *value = label_of(std::mem::replace(value, Value::Null));
+                }
+                _ => {}
+            }
+        }
         values.insert(expr_ptr_key(win_expr), out_vals);
         if has_win_order {
             last_order = Some(order);
