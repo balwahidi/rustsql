@@ -2310,21 +2310,24 @@ fn substring(value: EvalValue<'_>, pos: i128, len: Option<i128>) -> EvalValue<'_
     if pos == 0 {
         return EvalValue::Text(Cow::Borrowed(""));
     }
-    part_of_text(value, |s| {
-        let start = if pos > 0 {
-            pos - 1
-        } else {
-            s.chars().count() as i128 + pos
-        };
-        let Ok(start) = usize::try_from(start) else {
-            return 0..0;
-        };
-        let start = char_offset(s, start);
-        let len = len.map_or(usize::MAX, |l| {
-            usize::try_from(l.max(0)).unwrap_or(usize::MAX)
-        });
-        start..start + char_offset(&s[start..], len)
-    })
+    part_of_text(value, |s| range_of_substring(s, pos, len))
+}
+
+/// The part of `s` that `SUBSTRING` gives for a position that is not 0.
+fn range_of_substring(s: &str, pos: i128, len: Option<i128>) -> std::ops::Range<usize> {
+    let start = if pos > 0 {
+        pos - 1
+    } else {
+        s.chars().count() as i128 + pos
+    };
+    let Ok(start) = usize::try_from(start) else {
+        return 0..0;
+    };
+    let start = char_offset(s, start);
+    let len = len.map_or(usize::MAX, |l| {
+        usize::try_from(l.max(0)).unwrap_or(usize::MAX)
+    });
+    start..start + char_offset(&s[start..], len)
 }
 
 /// Where character `n` of `s` starts, counted from 0. The end of `s` if it is shorter.

@@ -5830,7 +5830,7 @@ impl PersistentStore {
 
     fn persist_catalog_in_tx(&mut self, overlay: &mut TxOverlay) -> Result<(), StorageError> {
         let old_head = overlay.staged_superblock.catalog_root_page;
-        let old_pages = if old_head == INVALID_PAGE_ID {
+        let mut old_pages = if old_head == INVALID_PAGE_ID {
             Vec::new()
         } else {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
@@ -5838,6 +5838,7 @@ impl PersistentStore {
             pids
         };
 
+        let surplus;
         let new_head = if is_empty_default_catalog_state(
             overlay.staged_entries.is_empty(),
             overlay.staged_views.is_empty(),
@@ -5848,6 +5849,7 @@ impl PersistentStore {
             overlay.staged_database_collations.is_empty(),
             overlay.staged_table_stats.is_empty(),
         ) {
+            surplus = old_pages;
             INVALID_PAGE_ID
         } else {
             let payload = encode_catalog_with_revision(
@@ -5863,16 +5865,23 @@ impl PersistentStore {
                 self.index_key_revision,
             )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            write_catalog_pages(&mut op, &payload)?
+            // Pages that stay as they are cost neither log nor a new place in the file.
+            let kept = old_pages
+                .len()
+                .min(payload.len().div_ceil(CATALOG_PAGE_CAPACITY));
+            surplus = old_pages.split_off(kept);
+            write_catalog_pages(&mut op, &payload, old_pages)?
         };
 
-        overlay.staged_superblock.catalog_root_page = new_head;
-        overlay.superblock_dirty = true;
+        if new_head != old_head {
+            overlay.staged_superblock.catalog_root_page = new_head;
+            overlay.superblock_dirty = true;
+        }
         overlay.has_writes = true;
 
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            for old_pid in old_pages {
+            for old_pid in surplus {
                 op.free_page(old_pid)?;
             }
         }
@@ -9689,14 +9698,18 @@ fn decode_catalog(
     })
 }
 
+/// Writes the catalog into the pages `pids`, and into new ones if it needs more. Of the given
+/// pages, only those whose content changes are written.
 fn write_catalog_pages<P: PageAccess + ?Sized>(
     pager: &mut P,
     payload: &[u8],
+    mut pids: Vec<u32>,
 ) -> Result<u32, StorageError> {
     debug_assert!(!payload.is_empty());
     let num_pages = payload.len().div_ceil(CATALOG_PAGE_CAPACITY);
-    let mut pids = Vec::with_capacity(num_pages);
-    for _ in 0..num_pages {
+    let existing = pids.len();
+    debug_assert!(existing <= num_pages);
+    while pids.len() < num_pages {
         pids.push(pager.alloc_page()?);
     }
 
@@ -9707,14 +9720,23 @@ fn write_catalog_pages<P: PageAccess + ?Sized>(
 
     for (i, chunk) in payload.chunks(CATALOG_PAGE_CAPACITY).enumerate() {
         let pid = pids[i];
-        let next_pid = pids.get(i + 1).copied().unwrap_or(INVALID_PAGE_ID);
-        let mut page = Box::new([0u8; PAGE_SIZE]);
         let mut header = PageHeader::new(PageType::CatalogPage, pid);
         header.aux0 = chunk.len() as u32;
-        header.aux1 = next_pid;
+        header.aux1 = pids.get(i + 1).copied().unwrap_or(INVALID_PAGE_ID);
         header.aux2 = if i == 0 { total_len } else { 0 };
+        let content = PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len();
+        if i < existing {
+            let page = pager.read_page(pid)?;
+            let old = PageHeader::decode(page, pid)?;
+            if (old.aux0, old.aux1, old.aux2) == (header.aux0, header.aux1, header.aux2)
+                && page[content.clone()] == *chunk
+            {
+                continue;
+            }
+        }
+        let mut page = Box::new([0u8; PAGE_SIZE]);
         header.encode(page.as_mut());
-        page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+        page[content].copy_from_slice(chunk);
         pager.write_page(pid, page)?;
     }
 
@@ -11304,6 +11326,46 @@ mod tests {
         assert_eq!(final_stats.catalog_pages, 0);
         assert!(final_stats.tables.is_empty());
         assert_eq!(final_stats.free_pages, final_stats.total_pages - 1);
+    }
+
+    #[test]
+    fn catalog_pages_are_kept_and_only_changed_ones_are_written() {
+        let mut pager = Pager::open(Box::new(pager::MemPageStore::new()), 64).unwrap();
+        let bytes = |len: usize| (0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let mut payload = bytes(3 * CATALOG_PAGE_CAPACITY + 100);
+        let head = write_catalog_pages(&mut pager, &payload, Vec::new()).unwrap();
+        let (read, pids) = read_catalog_pages(&mut pager, head).unwrap();
+        assert_eq!((read, pids.len()), (payload.clone(), 4));
+
+        pager.flush_dirty_pages().unwrap();
+        write_catalog_pages(&mut pager, &payload, pids.clone()).unwrap();
+        assert_eq!(pager.dirty_page_count(), 0);
+
+        payload[CATALOG_PAGE_CAPACITY + 7] ^= 0xFF;
+        let head = write_catalog_pages(&mut pager, &payload, pids.clone()).unwrap();
+        assert_eq!(pager.dirty_page_count(), 1);
+        let expected = (payload.clone(), pids.clone());
+        assert_eq!(read_catalog_pages(&mut pager, head).unwrap(), expected);
+
+        // It grows within its last page, onto a new page, and shrinks to exactly two pages.
+        for len in [
+            3 * CATALOG_PAGE_CAPACITY + 101,
+            4 * CATALOG_PAGE_CAPACITY + 1,
+        ] {
+            payload.resize(len, 9);
+            let (_, old) = read_catalog_pages(&mut pager, head).unwrap();
+            assert_eq!(
+                write_catalog_pages(&mut pager, &payload, old).unwrap(),
+                head
+            );
+            let (read, now) = read_catalog_pages(&mut pager, head).unwrap();
+            assert_eq!(read, payload);
+            assert_eq!(now[..4], pids[..]);
+        }
+        payload.truncate(2 * CATALOG_PAGE_CAPACITY);
+        write_catalog_pages(&mut pager, &payload, pids[..2].to_vec()).unwrap();
+        let expected = (payload, pids[..2].to_vec());
+        assert_eq!(read_catalog_pages(&mut pager, head).unwrap(), expected);
     }
 
     #[test]

@@ -26,8 +26,7 @@ pub(super) enum Native<'e> {
         position: i128,
         length: Option<i128>,
     },
-    /// `STR_TO_DATE` with a literal format.
-    /// `STR_TO_DATE`, with a buffer for text that is put together first.
+    /// `STR_TO_DATE` with a literal format, and a buffer for text that is put together first.
     StrToDate(Node<'e>, DateFormat, RefCell<String>),
 }
 
@@ -181,9 +180,15 @@ fn join(
     env: &Env<'_>,
 ) -> Result<bool, SqlError> {
     for (node, expr) in args {
-        if !push_argument(node, expr, row, env, out, is_binary)?
-            || functions::over_max_packet(env.ctx, "concat", out.len() as u128)
-        {
+        let pushed = match (node.text(row), &mut *out) {
+            (Ok(Some(text)), Joined::Text(out)) => {
+                out.push_str(text);
+                true
+            }
+            (Ok(None), _) => false,
+            _ => push_argument(node, expr, row, env, out, is_binary)?,
+        };
+        if !pushed || functions::over_max_packet(env.ctx, "concat", out.len() as u128) {
             return Ok(false);
         }
     }
@@ -195,6 +200,29 @@ fn converted(node: Node<'_>, result: CommonType) -> Node<'_> {
     match node {
         Node::Const(value) => Node::Const(result.convert(value).into_owned()),
         node => node,
+    }
+}
+
+impl Node<'_> {
+    /// The value if it is `NULL` or text that is already there: a constant, a column, or a part of
+    /// one. This is much shorter than `eval`.
+    #[inline]
+    fn text<'r>(&'r self, row: &'r RowRef<'_>) -> Result<Option<&'r str>, NotInt> {
+        match self {
+            Self::Const(EvalValue::Text(text)) => Ok(Some(text)),
+            Self::Column(idx) => row.text(*idx),
+            Self::Native(native, _) => match &**native {
+                Native::Substring {
+                    value: Node::Column(idx),
+                    position,
+                    length,
+                } if *position != 0 => Ok(row
+                    .text(*idx)?
+                    .map(|text| &text[range_of_substring(text, *position, *length)])),
+                _ => Err(NotInt),
+            },
+            _ => Err(NotInt),
+        }
     }
 }
 
