@@ -16,6 +16,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 
 ### Fixed
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.
+- The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start.
 - A `DATETIME(n)` or `TIME(n)` stored in a string column has all `n` fraction digits, as in MySQL, not six or none.
 - Times can be stored in number columns (`20240102030405`), which gave error 1366.
 

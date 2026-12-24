@@ -2155,6 +2155,7 @@ fn block_p_audit_regressions_all_8_findings() {
         "INSERT INTO t_subvar_v VALUES (1, 50), (2, 40), (3, 30), (4, 20), (5, 10)",
     );
 
+    // MySQL 8.4.10 evaluates the select list only for the rows that it sends.
     for (sql, expected_len, expected_c) in [
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar ORDER BY id LIMIT 1",
@@ -2164,7 +2165,7 @@ fn block_p_audit_regressions_all_8_findings() {
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar ORDER BY id LIMIT 0",
             0usize,
-            1i64,
+            0i64,
         ),
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar_v ORDER BY v DESC LIMIT 1",
@@ -2174,17 +2175,17 @@ fn block_p_audit_regressions_all_8_findings() {
         (
             "SELECT id, (SELECT @c := @c + 1) FROM t_subvar_v ORDER BY v DESC LIMIT 0",
             0usize,
-            1i64,
+            0i64,
         ),
         (
             "SELECT id, (SELECT @c := @c + 1 + t_subvar_v.id * 0) FROM t_subvar_v ORDER BY v DESC LIMIT 1",
             1usize,
-            5i64,
+            1i64,
         ),
         (
             "SELECT id, (SELECT @c := @c + 1 + t_subvar_v.id * 0) FROM t_subvar_v ORDER BY v DESC LIMIT 0",
             0usize,
-            5i64,
+            0i64,
         ),
     ] {
         s.config_mut().force_full_scan = false;

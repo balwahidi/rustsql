@@ -54,6 +54,9 @@ report and notes on how the code works are in `docs/audit/`.
   `SQL SECURITY INVOKER` views (`src/session/view_access.rs`). To create a view, an account needs the
   rights on what it reads, also through invoker views. Tag 8 in the catalog's view section marks them;
   older builds refuse it.
+- **A damaged last commit** (decided 2026-12-24): a power failure during the sync of the last commit can
+  leave a hole with intact parts of that commit after it. As in InnoDB, the commit is dropped, the server
+  starts and the log says so. Damage followed by a later transaction is still refused.
 - **Computed index keys** (decided by the owner): when a fix gives an expression another result, raise
   `INDEX_KEY_REVISION` in `src/storage/index_rebuild.rs`. The indexes on expressions and `VIRTUAL`
   columns of older databases are then built again once, when the database is first opened for writing or
@@ -175,11 +178,6 @@ details.
 
 ## Needs the owner's decision
 
-- A power failure during the last commit can leave a hole in the log with intact parts of that commit after
-  it. The server then refuses to start, although the commit was never acknowledged. Commit `3a2475e` drops
-  such a commit and starts, but a disk that later lost a sector of an acknowledged last commit leaves the
-  same bytes, and that commit would be dropped too, with only a warning in the log. It is undone on this
-  branch until this is decided. A format change could tell the two cases apart.
 - How a replica gets its startup account.
 - The limits of 1,024 statements in a packet and 1,000,000 rows in a `LOAD DATA`.
 - The licence.
