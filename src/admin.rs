@@ -7616,6 +7616,7 @@ fn scan_sql_for_unsupported_clauses(
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut in_exec_comment = false;
     let mut unsupported = Vec::new();
     let mut stmt_tokens: Vec<ScanTok> = Vec::new();
 
@@ -7695,21 +7696,33 @@ fn scan_sql_for_unsupported_clauses(
                     i += 1;
                 }
             }
+            b'*' if in_exec_comment && bytes.get(i + 1) == Some(&b'/') => {
+                in_exec_comment = false;
+                i += 2;
+            }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                // What MySQL executes inside `/*!NNNNN ... */` is read as statement text, so a
-                // trigger written that way is still found.
-                if bytes.get(i + 2) == Some(&b'!') {
-                    let mut j = i + 3;
-                    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
-                        j += 1;
+                let start_line = line;
+                // The engine runs the body of `/*!NNNNN ... */` up to its own MySQL version, so
+                // scan that body like ordinary SQL. Later versions are plain comments.
+                if bytes.get(i + 2) == Some(&b'!') && !in_exec_comment {
+                    match crate::lexer::parse_exec_comment_version(bytes, i + 3) {
+                        Some((ver, _)) if ver > crate::lexer::MYSQL_EXEC_COMMENT_VERSION => {}
+                        version => {
+                            in_exec_comment = true;
+                            i += 3 + version.map_or(0, |(_, digits)| digits);
+                            continue;
+                        }
                     }
-                    if sql[i + 3..j]
-                        .parse::<u32>()
-                        .map_or(true, |v| v <= crate::lexer::MYSQL_EXEC_COMMENT_VERSION)
-                    {
-                        i = j;
-                        continue;
-                    }
+                }
+                let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
+                    && bytes.get(i + 3) == Some(&b'!');
+                if is_maria_exec {
+                    unsupported.push(UnsupportedClause {
+                        line: start_line,
+                        clause: "/*M!...*/".to_owned(),
+                        detail: "MariaDB version-gated executable comments are not supported"
+                            .to_owned(),
+                    });
                 }
                 i += 2;
                 while i < len {
@@ -7814,14 +7827,6 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                                  dump without them: no --routines or --events",
                                 tok.word
                             ),
-                        });
-                        break;
-                    }
-                    "TRIGGER" if first == "ALTER" => {
-                        out.push(UnsupportedClause {
-                            line: tok.line,
-                            clause: tok.word.clone(),
-                            detail: "ALTER TRIGGER is not supported".to_owned(),
                         });
                         break;
                     }
@@ -8014,6 +8019,8 @@ fn advance_import_mode(stmt: &Statement<'_>, config: &mut SessionConfig) -> Resu
 /// Pre-scans and imports a logical SQL dump into `session`.
 ///
 /// Refuses to execute ANY statement if `check_import_sql` finds unsupported clauses or syntax errors.
+/// Values are checked strictly even where the file, as every `mysqldump` file does, sets a `sql_mode`
+/// that is not strict: nobody would see the warnings about changed values.
 /// Expects to be the only writer, as the `import` command is: it holds the directory's lock.
 pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportReport, SqlError> {
     let precheck = check_import_sql_with_mode(sql, session.config().no_backslash_escapes);
@@ -8037,6 +8044,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     let prev_max_bytes = session.config().max_sql_bytes;
     let prev_no_backslash_escapes = session.config().no_backslash_escapes;
     let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
+    let prev_sql_modes = session.config().sql_modes;
+    let prev_strict_mode = session.config().strict_mode;
     let prev_database = session.config().database.clone();
     let prev_foreign_key_checks = session.config().foreign_key_checks;
     let prev_collation = session.config().collation_connection.clone();
@@ -8094,6 +8103,7 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
             match parsed {
                 Statement::CreateTable(_) => report.tables_created += 1,
                 Statement::CreateIndex(_) => report.indexes_created += 1,
+                Statement::Set(_) => session.config_mut().strict_mode = true,
                 Statement::Insert(_) => {
                     if let QueryOutput::Exec { affected_rows, .. } = out {
                         report.rows_inserted = report.rows_inserted.saturating_add(affected_rows);
@@ -8125,6 +8135,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     exec_res = exec_res.and_then(|()| session.flush());
 
     session.config_mut().max_sql_bytes = prev_max_bytes;
+    session.config_mut().set_sql_modes(prev_sql_modes);
+    session.config_mut().strict_mode = prev_strict_mode;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
     session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
     session.config_mut().foreign_key_checks = prev_foreign_key_checks;

@@ -758,6 +758,7 @@ pub struct RecoveryMetrics {
 
 /// Refuses a data directory whose database file is missing or empty while files that are only
 /// written beside a database remain: opening it would start an empty database over the old one.
+/// A log that still holds everything ever committed is let through: recovery rebuilds the database.
 fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
     let db = dir.join(crate::storage::pager::DB_FILE_NAME);
     if std::fs::metadata(&db).is_ok_and(|m| m.len() > 0) {
@@ -775,6 +776,12 @@ fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
     .filter(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_dir() || m.len() > 0))
     .collect();
     if left.is_empty() {
+        return Ok(());
+    }
+    let wal = dir.join(crate::storage::wal::WAL_FILE_NAME);
+    if left.contains(&crate::storage::wal::WAL_FILE_NAME)
+        && crate::storage::wal::holds_complete_history(&std::fs::read(wal)?)
+    {
         return Ok(());
     }
     Err(StorageError::Io(std::io::Error::new(

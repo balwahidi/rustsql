@@ -71,6 +71,8 @@ When `rustsql` opens a `--data-dir` after an abrupt process crash (`SIGKILL` / `
 
 RustSQL **intentionally refuses destructive automatic repair**. Silently discarding an interior corrupt WAL record or skipping a corrupt B+ tree leaf can silently drop acknowledged commits or desynchronize secondary indexes from primary rows.
 
+A data directory whose `rustsql.db` is missing or empty while its log, accounts or archive settings remain is refused as well, and left as it is: restore it from a backup. The exception is a log that was never recycled and still holds every commit; the database is then rebuilt from it.
+
 ### Storage Error Reference
 
 | Error | SQL Errno | Meaning | Immediate Action |

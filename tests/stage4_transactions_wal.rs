@@ -1463,3 +1463,58 @@ fn crash_matrix_10_real_os_process_kill_and_restart_recovery() {
     let stats = store.verify_integrity().unwrap();
     assert_eq!(stats.tables["stock"].entry_count, 50);
 }
+
+#[test]
+fn lost_database_file_is_refused_and_leaves_the_wal_untouched() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("rustsql_lost_db_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let db = dir.join("rustsql.db");
+    let wal = dir.join("rustsql.wal");
+
+    // 1. Before the first checkpoint the WAL holds everything, so the database is rebuilt.
+    {
+        let mut s = rustsql::Session::open(&dir).unwrap();
+        s.execute_one("CREATE TABLE t (a INT PRIMARY KEY)").unwrap();
+        s.execute_one("INSERT INTO t VALUES (1)").unwrap();
+        fs::copy(&wal, dir.join("wal.copy")).unwrap();
+        fs::copy(&db, dir.join("db.copy")).unwrap();
+    }
+    fs::rename(dir.join("wal.copy"), &wal).unwrap();
+    fs::remove_file(&db).unwrap();
+    {
+        let mut s = rustsql::Session::open(&dir).expect("complete WAL rebuilds the database");
+        s.execute_one("INSERT INTO t VALUES (2)").unwrap();
+        s.flush().unwrap();
+    }
+
+    // 2. After a checkpoint a missing or empty file is a loss: refuse, repeatably, and change
+    //    neither file.
+    let saved = fs::read(&db).unwrap();
+    let wal_before = fs::read(&wal).unwrap();
+    for empty in [false, true, true] {
+        if empty {
+            fs::write(&db, b"").unwrap();
+        } else {
+            fs::remove_file(&db).unwrap();
+        }
+        let err = rustsql::Session::open(&dir).expect_err("must refuse");
+        assert!(err.message.contains("missing or empty"), "{err}");
+        assert_eq!(fs::read(&wal).unwrap(), wal_before);
+        assert_eq!(db.exists(), empty);
+    }
+
+    // 3. Accounts without any database file are the same loss.
+    fs::rename(&wal, dir.join("wal.saved")).unwrap();
+    fs::write(dir.join("rustsql.auth"), b"x").unwrap();
+    assert!(rustsql::Session::open(&dir).is_err());
+    fs::remove_file(dir.join("rustsql.auth")).unwrap();
+    fs::rename(dir.join("wal.saved"), &wal).unwrap();
+
+    // 4. Putting the file back restores service.
+    fs::write(&db, saved).unwrap();
+    let mut s = rustsql::Session::open(&dir).unwrap();
+    s.execute_one("INSERT INTO t VALUES (3)").unwrap();
+    drop(s);
+    let _ = fs::remove_dir_all(&dir);
+}

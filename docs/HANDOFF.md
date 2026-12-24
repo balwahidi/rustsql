@@ -6,10 +6,12 @@ State on 2026-12-24. Delete this file when its list is done.
 
 Everything that was on `fix/audit-dml`, `fix/audit-clients`, `fix/audit-convert`, `fix/combined` and
 the branches of the three open pull requests (block N2, blocks I1/I2, block M1), merged onto the
-audit fixes. All of those branches are ancestors of this one, so nothing has to be fetched from them.
+audit fixes, and the three commits of the cloud branch `main-i8o87i` (lost database file, spill
+directories, `mysqldump` import). All of those branches are ancestors of this one, so nothing has to
+be fetched from them.
 
 **The merged code compiles, and `cargo fmt --check` and `cargo clippy --all-targets` are clean. The
-tests have not run on it.** Before the last four merges the full suite passed (751 tests); the merged
+tests have not run on it.** Before the last five merges the full suite passed (751 tests); the merged
 branches passed most of their own tests on their own. The tree now has about 880 tests.
 
 ## First steps
@@ -40,6 +42,14 @@ branches passed most of their own tests on their own. The tree now has about 880
   and indexes with a prefix or an expression; those use the general path. Joins therefore no longer
   probe prefix indexes: results are the same, speed may not be.
 - **`sql_mode`** has one implementation, in `src/session/sysvars.rs`; the dump import uses it too.
+- **Fixes of `main-i8o87i`.** This branch already had its own versions of all three, so each was
+  merged into one:
+  - A missing or empty `rustsql.db` beside other files is refused, unless the log still holds
+    everything ever committed; then recovery rebuilds the database (`check_database_file_present`).
+  - Left-over spill directories are removed when the server starts (`remove_abandoned_spill_dirs`),
+    and spilling still works on a file system without locks.
+  - `rustsql import` checks values strictly whatever `sql_mode` the file sets, and gives the session
+    its old mode back even when it fails. Dumps switch foreign key checks off once, in their header.
 - **Lock order** is unchanged: backup, metadata locks, schema lock, row locks, checkpoint gate, write
   gate, catalog, then MVCC and WAL. Never take the catalog lock twice on one thread.
 

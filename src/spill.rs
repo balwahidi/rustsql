@@ -468,7 +468,9 @@ const OWNER_LOCK_FILE: &str = "owner.lock";
 fn lock_owner_file(dir: &Path) -> std::io::Result<File> {
     let unnamed = dir.join("owner.new");
     let file = create_private_file(&unnamed)?;
-    file.lock()?;
+    // On a file system without locks, spill anyway: a later server cannot lock the file either, so
+    // it leaves the directory alone.
+    let _ = file.lock();
     fs::rename(unnamed, dir.join(OWNER_LOCK_FILE))?;
     Ok(file)
 }
@@ -1878,6 +1880,33 @@ mod tests {
             !dir_path.exists(),
             "spill temp dir must be cleaned up on drop"
         );
+    }
+
+    #[test]
+    fn sweep_removes_only_abandoned_spill_dirs() {
+        let base = std::env::temp_dir().join(format!("rustsql_sweep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let make = |name: &str| {
+            let p = base.join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("sort_1.run"), b"rows").unwrap();
+            p
+        };
+        let abandoned = make("rustsql_spill_1_1_aa");
+        fs::write(abandoned.join(OWNER_LOCK_FILE), b"").unwrap();
+        let live = make("rustsql_spill_2_1_bb");
+        let owner = lock_owner_file(&live).unwrap();
+        let unmarked = make("rustsql_spill_3_1_cc");
+        let unrelated = make("other");
+        fs::write(unrelated.join(OWNER_LOCK_FILE), b"").unwrap();
+
+        assert_eq!(remove_abandoned_spill_dirs(&base), 1);
+        assert!(!abandoned.exists());
+        assert!(live.join("sort_1.run").exists() && unmarked.exists() && unrelated.exists());
+        drop(owner);
+        assert_eq!(remove_abandoned_spill_dirs(&base), 1);
+        assert!(!live.exists(), "abandoned once its owner is gone");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

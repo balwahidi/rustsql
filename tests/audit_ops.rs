@@ -968,8 +968,12 @@ fn serve_refuses_a_data_directory_without_its_database() {
     client
         .query_bytes(b"CREATE TABLE app.t (id INT PRIMARY KEY)")
         .unwrap();
+    // The checkpoint moves the table to the database file: the WAL alone cannot rebuild it.
+    shut_down(server);
+    let server = Server::start(&data);
+    let mut client = server.connect();
     client.query_bytes(b"INSERT INTO app.t VALUES (1)").unwrap();
-    drop(server); // killed, so the WAL still holds the commits
+    drop(server); // killed, so the WAL holds this commit
 
     for emptied in [false, true] {
         for left in ["rustsql.wal", "rustsql.auth"] {
