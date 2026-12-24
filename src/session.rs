@@ -2959,9 +2959,12 @@ impl Session {
                 return Err(err);
             }
         };
+        // Text for a client with another character set has to be converted, which needs the values.
         self.text_rows = matches!(
             &stmt,
-            Statement::Select(s) if s.lock.is_none() && dml_forms::is_plain_select(s)
+            Statement::Select(s) if s.lock.is_none()
+                && dml_forms::is_plain_select(s)
+                && self.results_charset().is_none()
         )
         .then(TextRows::default);
         let result = self.execute_wire_statement(&stmt);
