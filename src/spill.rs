@@ -7,7 +7,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -241,11 +241,91 @@ pub struct SpillStatsSnapshot {
     pub spill_ops: u64,
 }
 
+/// File inside each spill directory whose OS lock is held for as long as the directory is in use.
+const SPILL_OWNER_LOCK: &str = "owner.lock";
+
+const SPILL_DIR_PREFIX: &str = "rustsql_spill_";
+
+#[derive(Debug)]
+struct SpillDir {
+    path: PathBuf,
+    /// Taken on drop so Windows can delete the file.
+    owner_lock: Option<File>,
+}
+
+impl Drop for SpillDir {
+    fn drop(&mut self) {
+        drop(self.owner_lock.take());
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Locks a directory just created by this process. Returns `None` if a concurrent
+/// [`sweep_abandoned_spill_dirs`] claimed it first.
+fn claim_spill_dir(path: PathBuf) -> std::io::Result<Option<SpillDir>> {
+    let lock_path = path.join(SPILL_OWNER_LOCK);
+    let lock = match create_private_file(&lock_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_dir(&path);
+            return Err(e);
+        }
+    };
+    // On a filesystem without locks, spill anyway: the sweep cannot lock the directory either, so
+    // it never removes it.
+    if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) || !lock_path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(SpillDir {
+        path,
+        owner_lock: Some(lock),
+    }))
+}
+
+/// Removes spill directories in `base` left behind by killed or crashed processes and returns how
+/// many were removed. A directory is only removed once its owner lock can be taken, so directories
+/// of running processes, and any without an owner lock, are left alone.
+pub fn sweep_abandoned_spill_dirs(base: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        // `file_type` does not follow symlinks.
+        if !entry.file_type().is_ok_and(|t| t.is_dir())
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(SPILL_DIR_PREFIX))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lock) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(SPILL_OWNER_LOCK))
+        else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        // Remove runs while holding the lock; the lock file itself must be closed first on Windows.
+        #[cfg(not(unix))]
+        drop(lock);
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Private per-query spill directory created lazily on first disk spill and removed on drop.
 #[derive(Debug)]
 pub struct SpillArena {
     budget: SpillBudget,
-    dir: OnceLock<PathBuf>,
+    dir: OnceLock<SpillDir>,
     next_file_id: AtomicU64,
 }
 
@@ -274,12 +354,12 @@ impl SpillArena {
 
     /// Returns the lazily created temp directory path if any file was spilled.
     pub fn temp_dir_path(&self) -> Option<&Path> {
-        self.dir.get().map(PathBuf::as_path)
+        self.dir.get().map(|d| d.path.as_path())
     }
 
     fn ensure_dir(&self) -> Result<&Path, SqlError> {
         if let Some(p) = self.dir.get() {
-            return Ok(p.as_path());
+            return Ok(p.path.as_path());
         }
         let base = std::env::temp_dir();
         let pid = std::process::id();
@@ -290,15 +370,18 @@ impl SpillArena {
                 spill_io_err(format!("failed to generate spill directory nonce: {e}"))
             })?;
             let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-            let candidate = base.join(format!("rustsql_spill_{pid}_{id}_{hex}"));
+            let candidate = base.join(format!("{SPILL_DIR_PREFIX}{pid}_{id}_{hex}"));
             match create_private_dir(&candidate) {
                 Ok(()) => {
-                    if let Err(unused) = self.dir.set(candidate) {
-                        fs::remove_dir(unused).map_err(|e| {
-                            spill_io_err(format!("failed to remove unused spill directory: {e}"))
-                        })?;
-                    }
-                    return Ok(self.dir.get().expect("dir just set").as_path());
+                    let Some(claimed) = claim_spill_dir(candidate).map_err(|e| {
+                        spill_io_err(format!("failed to lock spill directory: {e}"))
+                    })?
+                    else {
+                        continue;
+                    };
+                    // If another thread won the race, dropping `claimed` removes the directory.
+                    drop(self.dir.set(claimed));
+                    return Ok(self.dir.get().expect("dir just set").path.as_path());
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
@@ -354,14 +437,6 @@ fn remove_run(arena: &SpillArena, path: &Path, bytes: u64) {
         Ok(()) => arena.budget.release(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => arena.budget.release(bytes),
         Err(_) => {}
-    }
-}
-
-impl Drop for SpillArena {
-    fn drop(&mut self) {
-        if let Some(dir) = self.dir.get() {
-            let _ = fs::remove_dir_all(dir);
-        }
     }
 }
 
@@ -1613,6 +1688,32 @@ mod tests {
             !dir_path.exists(),
             "spill temp dir must be cleaned up on drop"
         );
+    }
+
+    #[test]
+    fn sweep_removes_only_abandoned_spill_dirs() {
+        let base = std::env::temp_dir().join(format!("rustsql_sweep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let make = |name: &str| {
+            let p = base.join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("sort_1.run"), b"rows").unwrap();
+            p
+        };
+        let abandoned = make("rustsql_spill_1_1_aa");
+        fs::write(abandoned.join(SPILL_OWNER_LOCK), b"").unwrap();
+        let live = make("rustsql_spill_2_1_bb");
+        let owner = claim_spill_dir(live.clone()).unwrap().expect("claimed");
+        let unmarked = make("rustsql_spill_3_1_cc");
+        let unrelated = make("other");
+        fs::write(unrelated.join(SPILL_OWNER_LOCK), b"").unwrap();
+
+        assert_eq!(sweep_abandoned_spill_dirs(&base), 1);
+        assert!(!abandoned.exists());
+        assert!(live.join("sort_1.run").exists() && unmarked.exists() && unrelated.exists());
+        drop(owner);
+        assert!(!live.exists(), "owner removes its directory on drop");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

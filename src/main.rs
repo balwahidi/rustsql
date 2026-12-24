@@ -998,6 +998,11 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         }
     };
 
+    let swept = rustsql::spill::sweep_abandoned_spill_dirs(&std::env::temp_dir());
+    if swept > 0 {
+        eprintln!("Removed {swept} temporary spill director(ies) left by an earlier crash");
+    }
+
     let mut ready_line = format!(
         "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\",\"tls\":{}",
         server.port(),
