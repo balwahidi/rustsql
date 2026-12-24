@@ -18,12 +18,15 @@ use crate::storage::format::StorageError;
 /// Parsed expressions that a thread keeps.
 const MAX_CACHED: usize = 1024;
 
+/// Tables whose [`row_scope`] a thread keeps.
+const MAX_SCOPES: usize = 4;
+
 #[derive(Default)]
 struct Cache {
     config: Option<Rc<SessionConfig>>,
     parsed: HashMap<Box<str>, Rc<Expr<'static>>>,
-    /// The table whose rows were read or written last.
-    scope: Option<Rc<QueryScope>>,
+    /// The tables whose rows were read or written last, the latest one first.
+    scopes: Vec<Rc<QueryScope>>,
 }
 
 thread_local! {
@@ -57,16 +60,40 @@ pub(super) fn parsed(sql: &str) -> Result<Rc<Expr<'static>>, SqlError> {
     Ok(expr)
 }
 
-fn scope_of(schema: &TableSchema) -> Rc<QueryScope> {
+/// The scope of a statement or stored expression over the rows of one table. It is kept for the next
+/// row, as making one copies the table definition.
+pub(super) fn row_scope(
+    db_name: Option<&str>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Rc<QueryScope> {
+    let is_wanted = |scope: &Rc<QueryScope>| {
+        let table = &scope.tables[0];
+        table.db_name.as_deref() == db_name
+            && table.has_explicit_alias == alias.is_some()
+            && alias.is_none_or(|alias| table.alias == alias)
+            && table.schema == *schema
+    };
     CACHE.with_borrow_mut(|cache| {
-        if let Some(scope) = &cache.scope
-            && scope.tables[0].schema == *schema
-        {
-            return Rc::clone(scope);
+        if let Some(at) = cache.scopes.iter().position(is_wanted) {
+            cache.scopes.swap(0, at);
+            return Rc::clone(&cache.scopes[0]);
         }
-        let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
-        Rc::clone(cache.scope.insert(Rc::new(scope)))
+        let scope = Rc::new(QueryScope::single_table_in_db_with_alias(
+            db_name.map(str::to_owned),
+            schema.clone(),
+            alias,
+            TableLayoutMode::Clustered,
+            false,
+        ));
+        cache.scopes.truncate(MAX_SCOPES - 1);
+        cache.scopes.insert(0, Rc::clone(&scope));
+        scope
     })
+}
+
+fn scope_of(schema: &TableSchema) -> Rc<QueryScope> {
+    row_scope(None, schema, None)
 }
 
 fn eval(
@@ -295,6 +322,11 @@ fn varying_columns(schema: &TableSchema) -> Option<u64> {
         .filter(|(_, col)| column_varies(schema, col, env))
         .fold(0, |mask, (i, _)| mask | 1 << i);
     (mask != 0).then_some(mask)
+}
+
+/// Whether [`row_to_storage`] leaves the rows of this table as they are.
+pub(crate) fn rows_are_in_stored_form(schema: &TableSchema) -> bool {
+    stmt_env::stored_bytes_are_session_values(&schema.columns) && varying_columns(schema).is_none()
 }
 
 /// Converts a whole row of session values to the form that is kept for all sessions, in place.
