@@ -876,7 +876,70 @@ impl<'a> Parser<'a> {
         Ok((stmts, Cow::Owned(sql)))
     }
 
+    /// Only dispatches, so that the frames of nested `IF`s stay small.
     fn parse_trigger_stmt(&mut self) -> Result<TriggerStmt<'a>, SqlError> {
+        let sp = self.current.span;
+        if self.consume_kw("IF")? {
+            self.parse_trigger_if(sp)
+        } else {
+            self.parse_simple_trigger_stmt()
+        }
+    }
+
+    /// The statements of one branch of an `IF`.
+    fn parse_trigger_branch(&mut self, what: &str) -> Result<Vec<TriggerStmt<'a>>, SqlError> {
+        let mut stmts = Vec::new();
+        while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
+            if matches!(self.current.kind, TokenKind::Eof) {
+                return Err(self.unexpected_token("END IF"));
+            }
+            stmts.push(self.parse_trigger_stmt()?);
+            self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+        }
+        if stmts.is_empty() {
+            return Err(self.unexpected_token(what));
+        }
+        Ok(stmts)
+    }
+
+    fn parse_trigger_if(&mut self, sp: Span) -> Result<TriggerStmt<'a>, SqlError> {
+        if self.depth >= self.max_nesting {
+            return Err(SqlError::limit_exceeded(
+                format!("IF nesting exceeds maximum depth of {}", self.max_nesting),
+                Some(sp),
+            ));
+        }
+        self.enter_nesting(sp)?;
+        let mut branches = Vec::new();
+        loop {
+            let cond = self.parse_expr()?;
+            self.expect_kw("THEN")?;
+            let what = if branches.is_empty() {
+                "statement inside IF branch"
+            } else {
+                "statement inside ELSEIF branch"
+            };
+            branches.push((cond, self.parse_trigger_branch(what)?));
+            if !self.consume_kw("ELSEIF")? {
+                break;
+            }
+        }
+        let else_body = if self.consume_kw("ELSE")? {
+            self.parse_trigger_branch("statement inside ELSE branch")?
+        } else {
+            Vec::new()
+        };
+        self.expect_kw("END")?;
+        self.expect_kw("IF")?;
+        self.leave_nesting();
+        Ok(TriggerStmt::If {
+            branches,
+            else_body,
+            span: sp,
+        })
+    }
+
+    fn parse_simple_trigger_stmt(&mut self) -> Result<TriggerStmt<'a>, SqlError> {
         let sp = self.current.span;
         if self.is_kw("CREATE")
             || self.is_kw("DROP")
@@ -951,73 +1014,6 @@ impl<'a> Parser<'a> {
                 }
             }
             return Ok(TriggerStmt::Set(items));
-        }
-        if self.consume_kw("IF")? {
-            if self.depth >= self.max_nesting {
-                return Err(SqlError::limit_exceeded(
-                    format!("IF nesting exceeds maximum depth of {}", self.max_nesting),
-                    Some(sp),
-                ));
-            }
-            self.enter_nesting(sp)?;
-            let res = (|| {
-                let mut branches = Vec::new();
-                let cond = self.parse_expr()?;
-                self.expect_kw("THEN")?;
-                let mut stmts = Vec::new();
-                while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
-                    if matches!(self.current.kind, TokenKind::Eof) {
-                        return Err(self.unexpected_token("END IF"));
-                    }
-                    stmts.push(self.parse_trigger_stmt()?);
-                    self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
-                }
-                if stmts.is_empty() {
-                    return Err(self.unexpected_token("statement inside IF branch"));
-                }
-                branches.push((cond, stmts));
-                while self.consume_kw("ELSEIF")? {
-                    let ec = self.parse_expr()?;
-                    self.expect_kw("THEN")?;
-                    let mut estmts = Vec::new();
-                    while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
-                        if matches!(self.current.kind, TokenKind::Eof) {
-                            return Err(self.unexpected_token("END IF"));
-                        }
-                        estmts.push(self.parse_trigger_stmt()?);
-                        self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
-                    }
-                    if estmts.is_empty() {
-                        return Err(self.unexpected_token("statement inside ELSEIF branch"));
-                    }
-                    branches.push((ec, estmts));
-                }
-                let else_body = if self.consume_kw("ELSE")? {
-                    let mut estmts = Vec::new();
-                    while !self.is_kw("END") {
-                        if matches!(self.current.kind, TokenKind::Eof) {
-                            return Err(self.unexpected_token("END IF"));
-                        }
-                        estmts.push(self.parse_trigger_stmt()?);
-                        self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
-                    }
-                    if estmts.is_empty() {
-                        return Err(self.unexpected_token("statement inside ELSE branch"));
-                    }
-                    estmts
-                } else {
-                    Vec::new()
-                };
-                self.expect_kw("END")?;
-                self.expect_kw("IF")?;
-                Ok(TriggerStmt::If {
-                    branches,
-                    else_body,
-                    span: sp,
-                })
-            })();
-            self.leave_nesting();
-            return res;
         }
         if self.consume_kw("SIGNAL")? {
             self.expect_kw("SQLSTATE")?;
