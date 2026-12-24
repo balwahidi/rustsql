@@ -391,6 +391,7 @@ fn make_perf_schema(name: &str, cols: &[(&str, ColumnType, u8, bool)]) -> TableS
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
         default_collation: crate::collation::Collation::Utf8mb4Bin,
+        extra: None,
     }
 }
 

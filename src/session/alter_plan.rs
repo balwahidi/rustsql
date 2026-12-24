@@ -1,0 +1,403 @@
+//! The order in which the actions of one `ALTER TABLE` are applied, what MySQL would copy for
+//! them, and `ALGORITHM` / `LOCK`.
+
+use super::*;
+use crate::ast::{AlterAlgorithm, AlterLock, AlterOption};
+
+pub(crate) struct AlterPlan<'a> {
+    pub actions: Vec<AlterTableAction<'a>>,
+    /// MySQL would write the table again, so every row counts as affected.
+    pub copies: bool,
+}
+
+/// Why MySQL would copy the table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyReason {
+    No,
+    ColumnType,
+    Other,
+}
+
+fn same(a: &Ident<'_>, b: &str) -> bool {
+    a.name.eq_ignore_ascii_case(b)
+}
+
+/// Whether changing `old` into `new` leaves the stored values as they are.
+fn changes_in_place(old: &ColumnDef, new: &ColumnDefAst<'_>) -> bool {
+    if new.collation.is_some_and(|c| c != old.collation) {
+        return false;
+    }
+    match (old.col_type, new.col_type) {
+        // Longer strings keep their length prefix below 256 bytes, or already have two bytes.
+        (ColumnType::Varchar(a), ColumnType::Varchar(b)) => {
+            b >= a && ((b * 4 <= 255) || (a * 4 > 255))
+        }
+        (ColumnType::Enum, ColumnType::Enum) | (ColumnType::Set, ColumnType::Set) => {
+            new.enum_values.starts_with(&old.enum_values)
+        }
+        (a, b) => a == b,
+    }
+}
+
+fn copy_reason(
+    schema: &TableSchema,
+    actions: &[AlterTableAction<'_>],
+    foreign_key_checks: bool,
+) -> CopyReason {
+    let adds_primary_key = actions.iter().any(|a| {
+        matches!(a, AlterTableAction::AddPrimaryKey { .. })
+            || matches!(a, AlterTableAction::AddColumn(c) if c.primary_key)
+    });
+    let mut reason = CopyReason::No;
+    for action in actions {
+        let found = match action {
+            AlterTableAction::ModifyColumn(new) => schema
+                .find_column(new.name.name.as_ref())
+                .filter(|(_, old)| !changes_in_place(old, new))
+                .map(|_| CopyReason::ColumnType),
+            AlterTableAction::ChangeColumn { old_name, new_col } => schema
+                .find_column(old_name.name.as_ref())
+                .filter(|(_, old)| !changes_in_place(old, new_col))
+                .map(|_| CopyReason::ColumnType),
+            AlterTableAction::DropPrimaryKey(_) if !adds_primary_key => Some(CopyReason::Other),
+            AlterTableAction::AddCheck(_) | AlterTableAction::Option(AlterOption::OrderBy(_)) => {
+                Some(CopyReason::Other)
+            }
+            AlterTableAction::Option(AlterOption::Algorithm(AlterAlgorithm::Copy)) => {
+                Some(CopyReason::Other)
+            }
+            AlterTableAction::AddForeignKey(_) if foreign_key_checks => Some(CopyReason::Other),
+            AlterTableAction::ConvertToCharset { collation, .. } => schema
+                .columns
+                .iter()
+                .enumerate()
+                .any(|(i, c)| {
+                    c.col_type.is_text_like()
+                        && c.collation != *collation
+                        && (schema.pk_cols().contains(&i)
+                            || schema.indexes.iter().any(|ix| ix.columns.contains(&i)))
+                })
+                .then_some(CopyReason::Other),
+            _ => None,
+        };
+        match found {
+            Some(CopyReason::ColumnType) => return CopyReason::ColumnType,
+            Some(other) => reason = other,
+            None => {}
+        }
+    }
+    reason
+}
+
+/// Refuses an `ALGORITHM` or `LOCK` that MySQL would refuse for `actions`.
+pub(crate) fn check_algorithm_and_lock(
+    actions: &[AlterTableAction<'_>],
+    copy: CopyReason,
+) -> Result<(), SqlError> {
+    let mut algorithm = AlterAlgorithm::Default;
+    let mut lock = AlterLock::Default;
+    let mut adds_index = false;
+    for action in actions {
+        match action {
+            AlterTableAction::Option(AlterOption::Algorithm(value)) => algorithm = *value,
+            AlterTableAction::Option(AlterOption::Lock(value)) => lock = *value,
+            AlterTableAction::AddIndex { .. }
+            | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::DropIndex(_)
+            | AlterTableAction::DropPrimaryKey(_)
+            | AlterTableAction::AddForeignKey(_)
+            | AlterTableAction::ConvertToCharset { .. }
+            | AlterTableAction::Option(AlterOption::Rebuild) => adds_index = true,
+            _ => {}
+        }
+    }
+    let refused = |code: u16, message: String| {
+        Err(SqlError::new(
+            ErrorCategory::Unsupported,
+            code,
+            "0A000",
+            message,
+            None,
+        ))
+    };
+    if algorithm == AlterAlgorithm::Instant && lock != AlterLock::Default {
+        return Err(SqlError::new(
+            ErrorCategory::Unsupported,
+            1221,
+            "HY000",
+            "Incorrect usage of ALGORITHM=INSTANT and LOCK=NONE/SHARED/EXCLUSIVE",
+            None,
+        ));
+    }
+    match (algorithm, copy) {
+        (AlterAlgorithm::Instant, CopyReason::ColumnType) => {
+            return refused(
+                1846,
+                "ALGORITHM=INSTANT is not supported. Reason: Need to rebuild the table to change column type. Try ALGORITHM=COPY/INPLACE.".to_owned(),
+            );
+        }
+        (AlterAlgorithm::Instant, _) if adds_index || copy == CopyReason::Other => {
+            return refused(
+                1845,
+                "ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE."
+                    .to_owned(),
+            );
+        }
+        (AlterAlgorithm::Inplace, CopyReason::ColumnType) => {
+            return refused(
+                1846,
+                "ALGORITHM=INPLACE is not supported. Reason: Cannot change column type INPLACE. Try ALGORITHM=COPY.".to_owned(),
+            );
+        }
+        _ => {}
+    }
+    if lock == AlterLock::None && copy == CopyReason::ColumnType {
+        return refused(
+            1846,
+            "LOCK=NONE is not supported. Reason: Cannot change column type INPLACE. Try LOCK=SHARED."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// The new name of a column that `action` renames from `old`.
+fn renaming<'s, 'a>(action: &'s AlterTableAction<'a>) -> Option<(&'s Ident<'a>, &'s Ident<'a>)> {
+    match action {
+        AlterTableAction::ChangeColumn { old_name, new_col } => Some((old_name, &new_col.name)),
+        AlterTableAction::RenameColumn { old_name, new_name } => Some((old_name, new_name)),
+        _ => None,
+    }
+}
+
+/// Where in the statement's effect an action belongs.
+fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
+    // Giving up `AUTO_INCREMENT` has to happen before the column loses its key.
+    let drops_auto = |old: &str, new: &ColumnDefAst<'_>| {
+        !new.auto_increment
+            && schema
+                .find_column(old)
+                .is_some_and(|(_, c)| c.auto_increment)
+    };
+    match action {
+        AlterTableAction::DropForeignKey(_) | AlterTableAction::DropCheck { .. } => 0,
+        AlterTableAction::ModifyColumn(c) if drops_auto(c.name.name.as_ref(), c) => 1,
+        AlterTableAction::ChangeColumn { old_name, new_col }
+            if drops_auto(old_name.name.as_ref(), new_col) =>
+        {
+            1
+        }
+        AlterTableAction::DropIndex(_) => 2,
+        AlterTableAction::DropPrimaryKey(_) => 3,
+        AlterTableAction::DropColumn(_) => 4,
+        AlterTableAction::ChangeColumn { .. } | AlterTableAction::RenameColumn { .. } => 5,
+        AlterTableAction::ModifyColumn(_) => 6,
+        AlterTableAction::AddColumn(_) => 7,
+        AlterTableAction::NumberRows(_) => 8,
+        AlterTableAction::AlterColumnDefault { .. } => 9,
+        AlterTableAction::RenameIndex { .. } => 10,
+        AlterTableAction::AddPrimaryKey { .. } | AlterTableAction::AddIndex { .. } => 11,
+        AlterTableAction::AddForeignKey(_) | AlterTableAction::AddCheck(_) => 12,
+        AlterTableAction::RenameTable(_) => 14,
+        _ => 13,
+    }
+}
+
+fn wrong_auto_key(span: Span) -> SqlError {
+    SqlError::new(
+        ErrorCategory::Constraint,
+        1075,
+        "42000",
+        "Incorrect table definition; there can be only one auto column and it must be defined as a key",
+        Some(span),
+    )
+}
+
+/// `ADD COLUMN ... [PRIMARY KEY] [AUTO_INCREMENT]` as the steps that make it up.
+fn split_added_columns<'a>(
+    schema: &TableSchema,
+    actions: &[AlterTableAction<'a>],
+) -> Result<Vec<AlterTableAction<'a>>, SqlError> {
+    let mut split = Vec::with_capacity(actions.len());
+    let mut has_auto = schema.columns.iter().any(|c| c.auto_increment);
+    for action in actions {
+        let AlterTableAction::AddColumn(column) = action else {
+            split.push(action.clone());
+            continue;
+        };
+        let mut plain = column.clone();
+        plain.primary_key = false;
+        plain.auto_increment = false;
+        let auto = column.auto_increment;
+        if auto {
+            let name = column.name.name.as_ref();
+            let keyed = column.primary_key
+                || column.unique
+                || actions.iter().any(|a| match a {
+                    AlterTableAction::AddPrimaryKey { columns, .. }
+                    | AlterTableAction::AddIndex { columns, .. } => {
+                        columns.first().is_some_and(|c| same(c, name))
+                    }
+                    _ => false,
+                });
+            if has_auto || !keyed {
+                return Err(wrong_auto_key(column.name.span));
+            }
+            has_auto = true;
+            // The rows are numbered before the key is built.
+            plain.unique = false;
+        }
+        split.push(AlterTableAction::AddColumn(plain));
+        if auto {
+            split.push(AlterTableAction::NumberRows(column.name.clone()));
+            if column.unique {
+                split.push(AlterTableAction::AddIndex {
+                    name: None,
+                    columns: vec![column.name.clone()],
+                    unique: true,
+                    span: column.name.span,
+                    extra: crate::catalog::IndexExtra::default(),
+                });
+            }
+        }
+        if column.primary_key {
+            split.push(AlterTableAction::AddPrimaryKey {
+                columns: vec![column.name.clone()],
+                span: column.name.span,
+                extra: crate::catalog::IndexExtra::default(),
+            });
+        }
+    }
+    Ok(split)
+}
+
+/// MySQL reads every `DROP`, `CHANGE` and `RENAME` against the table as it was, then adds.
+pub(crate) fn plan_alter<'a>(
+    schema: &TableSchema,
+    actions: &[AlterTableAction<'a>],
+    foreign_key_checks: bool,
+) -> Result<AlterPlan<'a>, SqlError> {
+    let copy = copy_reason(schema, actions, foreign_key_checks);
+    check_algorithm_and_lock(actions, copy)?;
+    let mut actions = split_added_columns(schema, actions)?;
+
+    // Two columns that trade names go through a temporary one.
+    let olds: Vec<String> = actions
+        .iter()
+        .filter_map(renaming)
+        .filter(|(old, new)| !same(new, old.name.as_ref()))
+        .map(|(old, _)| old.name.to_ascii_lowercase())
+        .collect();
+    let mut last = Vec::new();
+    let mut temporary = Vec::new();
+    for action in &mut actions {
+        let Some((old, new)) = renaming(action) else {
+            continue;
+        };
+        if same(new, old.name.as_ref()) || !olds.contains(&new.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let target = new.clone();
+        let held = Ident {
+            name: format!("#rename{}", last.len()).into(),
+            quoted: true,
+            span: target.span,
+        };
+        match action {
+            AlterTableAction::ChangeColumn { new_col, .. } => new_col.name = held.clone(),
+            AlterTableAction::RenameColumn { new_name, .. } => *new_name = held.clone(),
+            _ => {}
+        }
+        temporary.push((target.name.to_ascii_lowercase(), held.clone()));
+        last.push(AlterTableAction::RenameColumn {
+            old_name: held,
+            new_name: target,
+        });
+    }
+    for action in &mut actions {
+        if let AlterTableAction::MoveColumn { name, after } = action {
+            for moved in std::iter::once(name).chain(after.as_mut()) {
+                if let Some((_, held)) = temporary.iter().find(|(n, _)| same(moved, n)) {
+                    *moved = held.clone();
+                }
+            }
+        }
+    }
+
+    // A position clause stays behind the action whose column it moves.
+    let mut groups: Vec<(u8, Vec<AlterTableAction<'a>>)> = Vec::with_capacity(actions.len());
+    for action in actions {
+        match (&action, groups.last_mut()) {
+            (AlterTableAction::MoveColumn { .. }, Some((_, group))) => group.push(action),
+            _ => groups.push((phase(schema, &action), vec![action])),
+        }
+    }
+    if !last.is_empty() {
+        groups.push((5, last));
+    }
+    groups.sort_by_key(|(phase, _)| *phase);
+    Ok(AlterPlan {
+        actions: groups.into_iter().flat_map(|(_, group)| group).collect(),
+        copies: copy != CopyReason::No,
+    })
+}
+
+/// What `ADD COLUMN ... NOT NULL` without a default gives the rows that are there already.
+pub(crate) fn implicit_default(column: &ColumnDef) -> Result<Value, SqlError> {
+    Ok(match column.col_type {
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
+            // MySQL stores the zero date, which does not exist here.
+            return Err(SqlError::new(
+                ErrorCategory::Constraint,
+                1292,
+                "22007",
+                format!(
+                    "Incorrect date value: '0000-00-00' for column '{}' at row 1; zero dates are not supported, so give the column a DEFAULT",
+                    column.name
+                ),
+                None,
+            ));
+        }
+        ColumnType::Enum => Value::Enum {
+            idx: 1,
+            label: column.enum_values.first().map_or("", String::as_str).into(),
+        },
+        ColumnType::Set => Value::Set {
+            bits: 0,
+            label: "".into(),
+        },
+        ColumnType::Json => Value::Json("null".into()),
+        ColumnType::Time => Value::Time(0),
+        ColumnType::Year => Value::Year(0),
+        ColumnType::Bit(width) => Value::Bit { value: 0, width },
+        _ if column.col_type.is_text_like() => Value::Text(String::new()),
+        ColumnType::Binary(n) => Value::Bytes(vec![0; n as usize].into_boxed_slice()),
+        ColumnType::VarBinary(_) | ColumnType::Blob => Value::Bytes(Box::default()),
+        _ => coerce_for_column(sql_value_to_eval_value(Value::BigInt(0)), column, 1, true)?,
+    })
+}
+
+/// Turns on `AUTO_INCREMENT` of the column and numbers the rows from 1.
+pub(crate) fn number_rows(
+    schema: &TableSchema,
+    name: &Ident<'_>,
+    mut rows: Vec<Vec<Value>>,
+) -> Result<(TableSchema, Vec<Vec<Value>>, u64), SqlError> {
+    let (index, _) = schema
+        .find_column(name.name.as_ref())
+        .ok_or_else(|| SqlError::unknown_column(name.name.as_ref(), &schema.name, None))?;
+    let mut changed = schema.clone();
+    changed.columns[index].auto_increment = true;
+    changed.columns[index].not_null = true;
+    let column = changed.columns[index].clone();
+    for (row, number) in rows.iter_mut().zip(1u64..) {
+        row[index] = coerce_for_column(
+            sql_value_to_eval_value(Value::UInt(number)),
+            &column,
+            number as usize,
+            true,
+        )?;
+    }
+    let next = rows.len() as u64 + 1;
+    Ok((changed, rows, next))
+}

@@ -1933,10 +1933,10 @@ fn round1_c3_c5_c6_c7_c8_c10_c11_c12_c13_parser_ddl_and_dump() {
     let mut s_big = Session::with_config(cfg);
     assert_err_code(&mut s_big, &big_enum_sql, 1064);
 
-    // [C-5]: FLOAT/DOUBLE/REAL UNSIGNED/ZEROFILL rejected
-    assert_err_code(&mut s, "CREATE TABLE f1 (a FLOAT UNSIGNED)", 1235);
+    // [C-5]: FLOAT/DOUBLE/REAL UNSIGNED accepted as MySQL 8.4 does, ZEROFILL rejected
+    exec_ok(&mut s, "CREATE TABLE f1 (a FLOAT UNSIGNED)");
     assert_err_code(&mut s, "CREATE TABLE f2 (a FLOAT ZEROFILL)", 1235);
-    assert_err_code(&mut s, "CREATE TABLE f3 (a DOUBLE UNSIGNED)", 1235);
+    exec_ok(&mut s, "CREATE TABLE f3 (a DOUBLE UNSIGNED)");
     assert_err_code(&mut s, "CREATE TABLE f4 (a REAL ZEROFILL)", 1235);
 
     // [C-6]: COLLATE ... CHARACTER SET binary mismatch caught regardless of option order
@@ -2615,7 +2615,8 @@ fn unsigned_join_sum_checks_each_operation() {
 #[test]
 fn logical_dump_preserves_set_masks_and_rejects_unsupported_float_scale() {
     let mut s = Session::new();
-    assert_err_code(&mut s, "CREATE TABLE bad (v FLOAT(5,2))", 1235);
+    // MySQL 8.4 accepts `FLOAT(M,D)`; a scale above the precision is still an error.
+    assert_err_code(&mut s, "CREATE TABLE bad (v FLOAT(2,5))", 1064);
     exec_ok(
         &mut s,
         "CREATE TABLE t (id INT PRIMARY KEY, v SET('', 'x', 'a,b'))",

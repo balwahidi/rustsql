@@ -10,15 +10,17 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::ast::TableOp;
 use crate::ast::{
-    AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
-    CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr,
-    ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource, InsertStmt, JoinClause,
-    JoinType, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
-    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
-    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
-    SetAssignmentTarget, SetAssignmentValue, SetOpQuery, SetScope, SetStmt, Statement,
-    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption, WindowFrameOffset,
+    AlterOption, AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, CreateIndexStmt,
+    CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat,
+    ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource,
+    InsertStmt, JoinClause, JoinType, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget,
+    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
+    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    SelectProjectionItem, SelectStmt, SetAssignmentTarget, SetAssignmentValue, SetOpQuery,
+    SetScope, SetStmt, Statement, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
+    ViewCheckOption, WindowFrameOffset,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
@@ -29,14 +31,19 @@ use crate::catalog::{
     resolve_table_key_ci_in_map, resolve_table_key_in_map, split_storage_table_key,
     validate_database_name, validate_drop_database_fk_safety, validate_table_name,
 };
+use crate::catalog::{IndexAlgorithm, IndexExtra};
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
+mod alter_plan;
 mod alter_syntax;
 mod column_extra;
 mod create_like;
+mod ctas;
+mod maintenance;
 pub(crate) use column_extra::column_extra;
 use column_extra::{default_expr_value, stamp_on_update};
 mod dml_syntax;
+pub(crate) use alter_plan::{check_algorithm_and_lock, implicit_default, number_rows, plan_alter};
 pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::{
@@ -2402,6 +2409,10 @@ impl Session {
             | Statement::CreateIndex(_)
             | Statement::DropIndex(_)
             | Statement::AnalyzeTable { .. }
+            | Statement::TableMaintenance {
+                op: TableOp::Optimize | TableOp::Repair,
+                ..
+            }
             | Statement::CreateUser { .. }
             | Statement::AlterUser { .. }
             | Statement::DropUser { .. }
@@ -3597,6 +3608,24 @@ impl Session {
                 if c.if_not_exists && self.table_or_view_exists_in_db(tdb, child_table) {
                     return Ok(());
                 }
+                if let Some(source) = &c.source {
+                    for (privilege, name) in std::iter::once((Privilege::INSERT, "INSERT")).chain(
+                        (source.mode == InsertMode::Replace)
+                            .then_some((Privilege::DELETE, "DELETE")),
+                    ) {
+                        store.check_privilege(
+                            user,
+                            host,
+                            Some(tdb),
+                            Some(child_table),
+                            privilege,
+                            name,
+                        )?;
+                    }
+                    let mut refs = Vec::new();
+                    collect_query_table_refs(&source.query, &mut refs);
+                    check_select_refs(&refs)?;
+                }
                 if let Some(source) = &c.like {
                     let sdb = check_target_db(source, db, user, host, false)?;
                     store.check_privilege(
@@ -3947,6 +3976,28 @@ impl Session {
                     Privilege::SELECT,
                     "SHOW INDEXES",
                 )
+            }
+            Statement::TableMaintenance { op, tables } => {
+                for target in tables {
+                    let tdb = check_target_db(target, db, user, host, true)?;
+                    let needed: &[(Privilege, &str)] = match op {
+                        TableOp::Optimize | TableOp::Repair => {
+                            &[(Privilege::SELECT, "SELECT"), (Privilege::INSERT, "INSERT")]
+                        }
+                        TableOp::Check | TableOp::Checksum => &[(Privilege::SELECT, "SELECT")],
+                    };
+                    for &(privilege, name) in needed {
+                        store.check_privilege(
+                            user,
+                            host,
+                            Some(tdb),
+                            Some(target.table_name()),
+                            privilege,
+                            name,
+                        )?;
+                    }
+                }
+                Ok(())
             }
             Statement::AnalyzeTable { tables, .. } => {
                 for target in tables {
@@ -4506,6 +4557,14 @@ impl Session {
         let dummy_params = vec![Value::Null; num_params];
         match stmt {
             Statement::AnalyzeTable { .. } => Ok(analyze_columns()),
+            Statement::TableMaintenance {
+                op: TableOp::Checksum,
+                ..
+            } => Err(SqlError::unsupported(
+                "CHECKSUM TABLE cannot be prepared",
+                None,
+            )),
+            Statement::TableMaintenance { .. } => Ok(analyze_columns()),
             // With `INTO` the client gets no result set.
             Statement::Select(s) if !s.into.is_empty() => self
                 .validate_query_prepare(QueryRef::Select(s), num_params)
@@ -5600,7 +5659,7 @@ impl Session {
             Statement::DropDatabase { if_exists, name } => {
                 self.exec_drop_database_stmt(*if_exists, name)
             }
-            Statement::CreateTable(c) => self.exec_create_table_stmt(c),
+            Statement::CreateTable(c) => self.exec_create_table_stmt(c, params),
             Statement::DropTable { if_exists, tables } => {
                 self.exec_drop_table_stmt(*if_exists, tables)
             }
@@ -5654,6 +5713,7 @@ impl Session {
             }
             Statement::ShowIndexes { table } => self.exec_show_indexes(table),
             Statement::AnalyzeTable { tables, .. } => self.exec_analyze_table(tables),
+            Statement::TableMaintenance { op, tables } => self.exec_table_maintenance(*op, tables),
             Statement::ShowDatabases { like } => Ok(self.exec_show_databases(like.as_deref())),
             Statement::ShowVariables { global, like } => {
                 Ok(self.exec_show_variables(*global, like.as_deref()))
@@ -7740,6 +7800,7 @@ impl Session {
                     foreign_keys: Vec::new(),
                     check_constraints: Vec::new(),
                     default_collation: Collation::Utf8mb4Bin,
+                    extra: None,
                 }
             }
         };
@@ -8608,7 +8669,7 @@ impl Session {
     fn exec_alter_database_stmt(
         &mut self,
         name: Option<&Ident<'_>>,
-        collation: Collation,
+        collation: Option<Collation>,
     ) -> Result<QueryOutput, SqlError> {
         let span = name.map(|n| n.span);
         let db_owned: String = match name {
@@ -8632,6 +8693,8 @@ impl Session {
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
         }
+        let collation =
+            collation.unwrap_or_else(|| self.with_catalog(|c| c.database_collation(db)));
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 cat.set_database_collation(db, collation, span)?;
@@ -9361,6 +9424,7 @@ impl Session {
     fn exec_create_table_stmt(
         &mut self,
         stmt: &CreateTableStmt<'_>,
+        params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         let target_db_for_coll = stmt
             .table
@@ -9368,6 +9432,48 @@ impl Session {
             .or(self.config.database.as_deref())
             .unwrap_or(DEFAULT_DATABASE);
         let db_coll = self.with_catalog(|cat| cat.database_collation(target_db_for_coll));
+        let mut ctas = None;
+        let mut rows = None;
+        if let Some(source) = &stmt.source {
+            if self.active_tx.is_some() {
+                self.commit_active_tx()?;
+            }
+            // The query of a statement that creates nothing is not run.
+            if self.lookup_table_schema(&stmt.table, false).is_ok() {
+                return existing_table(
+                    stmt,
+                    stmt.table.table_name(),
+                    self.config.sql_notes,
+                    &mut self.last_warnings,
+                );
+            }
+            let table_collation = stmt.default_collation.unwrap_or(db_coll);
+            let (columns, found) = self.ctas_columns(source, table_collation, params)?;
+            let names: Vec<String> = columns.iter().map(|c| c.column.name.clone()).collect();
+            for (i, name) in names.iter().enumerate() {
+                if names[..i].iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    return Err(SqlError::duplicate_column(name, Some(stmt.table.span())));
+                }
+            }
+            let insert = InsertStmt {
+                mode: source.mode,
+                table: stmt.table.clone(),
+                columns: names
+                    .into_iter()
+                    .map(|name| Ident {
+                        name: name.into(),
+                        quoted: true,
+                        span: stmt.table.span(),
+                    })
+                    .collect(),
+                source: InsertSource::Values(Vec::new()),
+                row_alias: None,
+                on_duplicate: Vec::new(),
+            };
+            rows = Some((insert, found));
+            ctas = Some(ctas::CtasTable::new(stmt, columns));
+        }
+        let definition = ctas.as_ref().map_or(stmt, |c| &c.definition);
         let like = match &stmt.like {
             Some(source) => {
                 let session_db = self.config.database.clone();
@@ -9398,11 +9504,22 @@ impl Session {
                 spill_arena: None,
                 text_rows: None,
             };
-            validate_create_table_local(stmt, db_coll, ctx)?
+            validate_create_table_local(definition, db_coll, ctx)?
         };
         if stmt.like.is_none() {
-            apply_table_collation_inheritance(&mut base_schema, stmt, db_coll)?;
+            apply_table_collation_inheritance(&mut base_schema, definition, db_coll)?;
         }
+        if let Some(ctas) = &ctas {
+            ctas.finish(&mut base_schema);
+        }
+        let table_name = base_schema.name.clone();
+        let strict_mode = self.config.strict_mode;
+        let sql_notes = self.config.sql_notes;
+        // What the rows of the query did, once they are inserted.
+        let mut inserted = None;
+        let records = rows.as_ref().map_or(0, |(_, rows)| rows.len() as u64);
+        let deadline = self.compute_deadline();
+        let now_utc_us = current_utc_datetime_us_precise();
 
         let initial_auto_inc = stmt.auto_increment_start.unwrap_or(1).max(1);
         let session_db = self.config.database.clone();
@@ -9443,17 +9560,7 @@ impl Session {
                 if cat.has_table(&target.storage_key)
                     || cat.has_view_in_db(&target.db, &base_schema.name)
                 {
-                    if stmt.if_not_exists {
-                        return Ok(QueryOutput::Exec {
-                            matched_rows: 0,
-                            changed_rows: 0,
-                            affected_rows: 0,
-                        });
-                    }
-                    return Err(SqlError::duplicate_table(
-                        &base_schema.name,
-                        Some(stmt.table.span()),
-                    ));
+                    return existing_table(stmt, &table_name, sql_notes, &mut self.last_warnings);
                 }
                 let schema = finalize_create_table_fks(
                     &target.db,
@@ -9464,13 +9571,76 @@ impl Session {
                     Some(user_filter),
                     foreign_key_checks,
                 )?;
-                cat.create_table_in_db_with_auto_inc(&target.db, schema, initial_auto_inc)?;
+                let ctx = EvalCtx {
+                    config: &self.config,
+                    autocommit: self.autocommit,
+                    cancel_flag: self.cancel_flag.as_deref(),
+                    deadline,
+                    last_insert_id: self.last_insert_id,
+                    now_utc_us,
+                    active_views: &[],
+                    string_wire_params: &[],
+                    user_vars: Some(&self.user_vars),
+                    file_byte_vars: None,
+                    dml_target_db: None,
+                    live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+                    database_collation: db_coll,
+                    spill_arena: None,
+                    text_rows: None,
+                };
+                if cat.persistent_store_mut().is_some()
+                    && let Some((insert, found)) = rows.take()
+                    && let Some(store) = cat.persistent_store_mut()
+                {
+                    // One commit makes the table and its rows, or neither.
+                    let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                    store
+                        .create_table_keyed_with_auto_inc_in_tx(
+                            &mut overlay,
+                            target.storage_key,
+                            schema,
+                            initial_auto_inc,
+                        )
+                        .map_err(SqlError::from)?;
+                    inserted = Some(exec_insert_persistent(
+                        store,
+                        &mut overlay,
+                        ctx,
+                        strict_mode,
+                        &insert,
+                        &[],
+                        Some(user_filter),
+                        Some((insert.columns.len(), found)),
+                    )?);
+                    store
+                        .commit_overlay_owned(overlay)
+                        .map_err(SqlError::from)?;
+                } else {
+                    cat.create_table_in_db_with_auto_inc(&target.db, schema, initial_auto_inc)?;
+                    if let Some((insert, found)) = rows.take() {
+                        let (tables, views, databases, default_db) =
+                            cat.in_memory_all_parts_mut().expect("in-memory catalog");
+                        let result = exec_insert_in_memory(
+                            tables,
+                            Some(&*views),
+                            databases,
+                            None,
+                            default_db,
+                            ctx,
+                            strict_mode,
+                            &insert,
+                            &[],
+                            Some(user_filter),
+                            Some((insert.columns.len(), found)),
+                        );
+                        if result.is_err() {
+                            tables.remove(&target.storage_key);
+                        }
+                        inserted = Some(result?);
+                    }
+                }
                 cat.bump_schema_version();
-                Ok(QueryOutput::Exec {
-                    matched_rows: 0,
-                    changed_rows: 0,
-                    affected_rows: 0,
-                })
+                Ok::<(), SqlError>(())
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -9511,17 +9681,12 @@ impl Session {
                             )
                             .is_some()
                         {
-                            if stmt.if_not_exists {
-                                return Ok(QueryOutput::Exec {
-                                    matched_rows: 0,
-                                    changed_rows: 0,
-                                    affected_rows: 0,
-                                });
-                            }
-                            return Err(SqlError::duplicate_table(
-                                &base_schema.name,
-                                Some(stmt.table.span()),
-                            ));
+                            return existing_table(
+                                stmt,
+                                &table_name,
+                                sql_notes,
+                                &mut self.last_warnings,
+                            );
                         }
                         let dbs_snap = overlay.staged_databases.clone();
                         let schema = finalize_create_table_fks(
@@ -9550,6 +9715,38 @@ impl Session {
                                 initial_auto_inc,
                             )
                             .map_err(SqlError::from)?;
+                        if let Some((insert, found)) = rows.take() {
+                            let ctx = EvalCtx {
+                                config: &self.config,
+                                autocommit: self.autocommit,
+                                cancel_flag: self.cancel_flag.as_deref(),
+                                deadline,
+                                last_insert_id: self.last_insert_id,
+                                now_utc_us,
+                                active_views: &[],
+                                string_wire_params: &[],
+                                user_vars: Some(&self.user_vars),
+                                file_byte_vars: None,
+                                dml_target_db: None,
+                                live_database: self
+                                    .live_database_override
+                                    .as_ref()
+                                    .map(|o| o.as_deref()),
+                                database_collation: db_coll,
+                                spill_arena: None,
+                                text_rows: None,
+                            };
+                            inserted = Some(exec_insert_persistent(
+                                store,
+                                &mut overlay,
+                                ctx,
+                                strict_mode,
+                                &insert,
+                                &[],
+                                Some(user_filter),
+                                Some((insert.columns.len(), found)),
+                            )?);
+                        }
                         (tid, store.stage_commit(overlay).map_err(SqlError::from)?)
                     } else {
                         let target = resolve_qualified_table_in_set(
@@ -9564,17 +9761,12 @@ impl Session {
                         if cat.has_table(&target.storage_key)
                             || cat.has_view_in_db(&target.db, &base_schema.name)
                         {
-                            if stmt.if_not_exists {
-                                return Ok(QueryOutput::Exec {
-                                    matched_rows: 0,
-                                    changed_rows: 0,
-                                    affected_rows: 0,
-                                });
-                            }
-                            return Err(SqlError::duplicate_table(
-                                &base_schema.name,
-                                Some(stmt.table.span()),
-                            ));
+                            return existing_table(
+                                stmt,
+                                &table_name,
+                                sql_notes,
+                                &mut self.last_warnings,
+                            );
                         }
                         let schema = finalize_create_table_fks(
                             &target.db,
@@ -9592,6 +9784,47 @@ impl Session {
                             schema,
                             initial_auto_inc,
                         )?;
+                        if let Some((insert, found)) = rows.take() {
+                            let ctx = EvalCtx {
+                                config: &self.config,
+                                autocommit: self.autocommit,
+                                cancel_flag: self.cancel_flag.as_deref(),
+                                deadline,
+                                last_insert_id: self.last_insert_id,
+                                now_utc_us,
+                                active_views: &[],
+                                string_wire_params: &[],
+                                user_vars: Some(&self.user_vars),
+                                file_byte_vars: None,
+                                dml_target_db: None,
+                                live_database: self
+                                    .live_database_override
+                                    .as_ref()
+                                    .map(|o| o.as_deref()),
+                                database_collation: db_coll,
+                                spill_arena: None,
+                                text_rows: None,
+                            };
+                            let (tables, views, databases, default_db) =
+                                cat.in_memory_all_parts_mut().expect("in-memory catalog");
+                            let result = exec_insert_in_memory(
+                                tables,
+                                Some(&*views),
+                                databases,
+                                None,
+                                default_db,
+                                ctx,
+                                strict_mode,
+                                &insert,
+                                &[],
+                                Some(user_filter),
+                                Some((insert.columns.len(), found)),
+                            );
+                            if result.is_err() {
+                                tables.remove(&target.storage_key);
+                            }
+                            inserted = Some(result?);
+                        }
                         (tid, None)
                     }
                 };
@@ -9609,11 +9842,64 @@ impl Session {
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
                 }
-                Ok(QueryOutput::Exec {
-                    matched_rows: 0,
-                    changed_rows: 0,
-                    affected_rows: 0,
+                Ok::<(), SqlError>(())
+            }
+        }?;
+        self.finish_create_table(stmt, records, inserted)
+    }
+
+    /// The result of a `CREATE TABLE` that made the table.
+    fn finish_create_table(
+        &mut self,
+        stmt: &CreateTableStmt<'_>,
+        records: u64,
+        inserted: Option<InsertOutcome>,
+    ) -> Result<QueryOutput, SqlError> {
+        push_statement_warnings(&mut self.last_warnings, &stmt.warnings);
+        let mut affected = 0;
+        if let Some(outcome) = inserted {
+            if let QueryOutput::Exec { affected_rows, .. } = outcome.output {
+                affected = affected_rows;
+            }
+            self.last_warnings.extend(outcome.warnings);
+            let duplicates = records.abs_diff(affected);
+            self.last_info = Some(format!(
+                "Records: {records}  Duplicates: {duplicates}  Warnings: {}",
+                self.last_warnings.len()
+            ));
+        }
+        Ok(QueryOutput::Exec {
+            matched_rows: affected,
+            changed_rows: affected,
+            affected_rows: affected,
+        })
+    }
+
+    /// The notes of `DROP ... IF EXISTS` for names that nothing has.
+    fn note_missing_drops(&mut self, targets: &[QualifiedTable<'_>]) {
+        if !self.config.sql_notes {
+            return;
+        }
+        for target in targets {
+            let Some(database) = target.schema_name().or(self.config.database.as_deref()) else {
+                continue;
+            };
+            let (database, name) = (database.to_owned(), target.table_name());
+            // A table that `DROP VIEW` names is refused, and a view that `DROP TABLE` names has a
+            // note of its own.
+            let exists = self.with_catalog(|cat| {
+                cat.resolve_database(&database).is_some_and(|canonical| {
+                    let key =
+                        encode_storage_table_key(&canonical, name, cat.effective_default_db());
+                    cat.has_table(&key) || cat.has_view_in_db(&canonical, name)
                 })
+            });
+            if !exists {
+                self.last_warnings.push(WarningEntry {
+                    level: "Note",
+                    code: 1051,
+                    message: format!("Unknown table '{database}.{name}'"),
+                });
             }
         }
     }
@@ -9636,6 +9922,10 @@ impl Session {
         // MySQL 8.4 parity: DDL implicitly commits any active transaction first.
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
+        }
+
+        if if_exists {
+            self.note_missing_drops(tables);
         }
 
         match &mut self.catalog {
@@ -10105,6 +10395,12 @@ impl Session {
                 &host,
                 true,
             )?;
+            if stmt.must_exist
+                && !cat.has_table(&target.storage_key)
+                && !cat.has_view_in_db(&target.db, &view_name)
+            {
+                return Err(SqlError::unknown_table(&view_name, Some(stmt.name.span())));
+            }
             // Namespace check: cannot collide with an existing base table in target DB.
             if cat.has_table(&target.storage_key) {
                 return Err(if stmt.or_replace {
@@ -10319,6 +10615,10 @@ impl Session {
             Ok(to_drop)
         };
 
+        if if_exists {
+            self.note_missing_drops(views);
+        }
+
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 let to_drop = validate_views(cat)?;
@@ -10421,7 +10721,7 @@ impl Session {
             let eff_default = cat.effective_default_db().to_owned();
             let dbs = cat.databases_set();
             let mut working_tables: Vec<String> = cat.table_names().map(str::to_owned).collect();
-            let working_views: Vec<String> = cat.view_names();
+            let mut working_views: Vec<String> = cat.view_names();
             let mut resolved: Vec<(String, String)> = Vec::with_capacity(pairs.len());
             for (old_qt, new_qt) in pairs {
                 let old_t = resolve_qualified_table_in_set(
@@ -10444,22 +10744,29 @@ impl Session {
                 )?;
                 let old_key = old_t.storage_key;
                 let new_key = new_t.storage_key;
-                let Some(pos) = working_tables.iter().position(|t| t == &old_key) else {
-                    if working_views.iter().any(|v| {
-                        let (vdb, vname) = split_storage_table_key(v, &eff_default);
-                        vdb.eq_ignore_ascii_case(&old_t.db) && vname == old_qt.table_name()
-                    }) {
-                        return Err(SqlError::wrong_object_type(
-                            old_qt.table_name(),
-                            "BASE TABLE",
-                            Some(old_qt.span()),
-                        ));
-                    }
+                let table = working_tables.iter().position(|t| t == &old_key);
+                let view = working_views.iter().position(|v| {
+                    let (vdb, vname) = split_storage_table_key(v, &eff_default);
+                    vdb.eq_ignore_ascii_case(&old_t.db) && vname == old_qt.table_name()
+                });
+                if table.is_none() && view.is_none() {
                     return Err(SqlError::unknown_table(
                         old_qt.table_name(),
                         Some(old_qt.span()),
                     ));
-                };
+                }
+                if table.is_none() && !old_t.db.eq_ignore_ascii_case(&new_t.db) {
+                    return Err(SqlError::new(
+                        ErrorCategory::Unsupported,
+                        1450,
+                        "HY000",
+                        format!(
+                            "Changing schema from '{}' to '{}' is not allowed.",
+                            old_t.db, new_t.db
+                        ),
+                        Some(new_qt.span()),
+                    ));
+                }
                 if new_key != old_key
                     && (working_tables.iter().any(|t| {
                         if t == &old_key {
@@ -10479,15 +10786,27 @@ impl Session {
                         Some(new_qt.span()),
                     ));
                 }
-                working_tables.remove(pos);
-                working_tables.push(new_key.clone());
-                resolved.push((old_key, new_key));
+                match (table, view) {
+                    (Some(pos), _) => {
+                        working_tables.remove(pos);
+                        working_tables.push(new_key.clone());
+                        resolved.push((old_key, new_key));
+                    }
+                    (None, Some(pos)) => {
+                        // The view's own key, which may differ in case from the written one.
+                        let old_key = working_views.remove(pos);
+                        working_views.push(new_key.clone());
+                        resolved.push((old_key, new_key));
+                    }
+                    (None, None) => unreachable!("checked above"),
+                }
             }
             Ok(resolved)
         };
 
         let apply_in_memory_renames =
             |tables: &mut BTreeMap<String, Table>,
+             views: &mut BTreeMap<String, ViewDef>,
              eff_default: &str,
              resolved: &[(String, String)]| {
                 for (old_key, new_key) in resolved {
@@ -10500,6 +10819,11 @@ impl Session {
                     let (new_db_ref, new_disp_ref) = split_storage_table_key(new_key, eff_default);
                     let new_db = new_db_ref.to_owned();
                     let new_display = new_disp_ref.to_owned();
+                    if let Some(mut view) = views.remove(old_key) {
+                        view.name = new_display;
+                        views.insert(new_key.clone(), view);
+                        continue;
+                    }
                     let pre_rename_keys: Vec<String> = tables.keys().cloned().collect();
                     let mut tbl = tables.remove(old_key).expect("validated table exists");
                     tbl.schema.name = new_display.clone();
@@ -10572,8 +10896,9 @@ impl Session {
                     cat.bump_schema_version();
                     cat.bump_stats_version();
                 } else {
-                    let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
-                    apply_in_memory_renames(tables, &eff_default, &resolved);
+                    let (tables, views, ..) =
+                        cat.in_memory_all_parts_mut().expect("in-memory catalog");
+                    apply_in_memory_renames(tables, views, &eff_default, &resolved);
                     for (old_k, new_k) in &resolved {
                         cat.remove_in_memory_table_stats(old_k);
                         cat.remove_in_memory_table_stats(new_k);
@@ -10613,8 +10938,9 @@ impl Session {
                             .map_err(SqlError::from)?;
                         (stale, store.stage_commit(overlay).map_err(SqlError::from)?)
                     } else {
-                        let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
-                        apply_in_memory_renames(tables, &eff_default, &resolved);
+                        let (tables, views, ..) =
+                            cat.in_memory_all_parts_mut().expect("in-memory catalog");
+                        apply_in_memory_renames(tables, views, &eff_default, &resolved);
                         for k in &stale {
                             cat.remove_in_memory_table_stats(k);
                         }
@@ -10836,10 +11162,15 @@ impl Session {
                         (affected, old_key, final_key, ai_sync, None)
                     }
                 };
-                if let Some((tid, next_ai)) = auto_inc_sync
-                    && next_ai > 1
-                {
-                    sc.observe_auto_inc(tid, next_ai - 1);
+                if let Some((tid, next_ai)) = auto_inc_sync {
+                    // `AUTO_INCREMENT = n` may also lower the counter.
+                    if stmt.actions.iter().any(|a| {
+                        matches!(a, AlterTableAction::Option(AlterOption::AutoIncrement(_)))
+                    }) {
+                        sc.set_auto_inc(tid, next_ai);
+                    } else if next_ai > 1 {
+                        sc.observe_auto_inc(tid, next_ai - 1);
+                    }
                 }
                 sc.bump_schema_version();
                 let needs_cp = if let Some(ticket) = maybe_ticket {
@@ -10871,6 +11202,32 @@ impl Session {
                 ),
             });
         }
+        push_statement_warnings(&mut self.last_warnings, &stmt.warnings);
+        for action in &stmt.actions {
+            if matches!(action, AlterTableAction::Option(AlterOption::OrderBy(_))) {
+                let final_name = split_storage_table_key(&final_key, DEFAULT_DATABASE).1;
+                self.last_warnings.push(WarningEntry {
+                    level: "Warning",
+                    code: 1105,
+                    message: format!(
+                        "ORDER BY ignored as there is a user-defined clustered index in the table '{final_name}'"
+                    ),
+                });
+            }
+        }
+        if stmt.actions.iter().any(|a| {
+            !matches!(
+                a,
+                AlterTableAction::DisableKeys
+                    | AlterTableAction::EnableKeys
+                    | AlterTableAction::RenameTable(_)
+            )
+        }) {
+            self.last_info = Some(format!(
+                "Records: {affected}  Duplicates: 0  Warnings: {}",
+                self.last_warnings.len()
+            ));
+        }
 
         Ok(QueryOutput::Exec {
             matched_rows: affected,
@@ -10891,6 +11248,21 @@ impl Session {
             .unwrap_or("root")
             .to_owned();
         let host = self.config.current_host.clone();
+
+        check_algorithm_and_lock(
+            &[
+                AlterTableAction::AddIndex {
+                    name: None,
+                    columns: Vec::new(),
+                    unique: stmt.unique,
+                    span: stmt.name.span,
+                    extra: IndexExtra::default(),
+                },
+                AlterTableAction::Option(AlterOption::Algorithm(stmt.algorithm)),
+                AlterTableAction::Option(AlterOption::Lock(stmt.lock)),
+            ],
+            alter_plan::CopyReason::No,
+        )?;
 
         // Implicitly commit active tx first (MySQL DDL boundary).
         if self.active_tx.is_some() {
@@ -10922,9 +11294,17 @@ impl Session {
                         &target.storage_key,
                         stmt,
                     )?;
+                    let index_name = index.name.clone();
                     store
                         .create_index_in_tx(&mut overlay, &target.storage_key, index)
                         .map_err(SqlError::from)?;
+                    set_index_extra_in_tx(
+                        store,
+                        &mut overlay,
+                        &target.storage_key,
+                        &index_name,
+                        &stmt.extra,
+                    )?;
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
@@ -10990,9 +11370,17 @@ impl Session {
                             &target.storage_key,
                             stmt,
                         )?;
+                        let index_name = index.name.clone();
                         store
                             .create_index_in_tx(&mut overlay, &target.storage_key, index)
                             .map_err(SqlError::from)?;
+                        set_index_extra_in_tx(
+                            store,
+                            &mut overlay,
+                            &target.storage_key,
+                            &index_name,
+                            &stmt.extra,
+                        )?;
                         (
                             target.storage_key,
                             store.stage_commit(overlay).map_err(SqlError::from)?,
@@ -11079,6 +11467,13 @@ impl Session {
                     store
                         .drop_index_in_tx(&mut overlay, &target.storage_key, idx_pos)
                         .map_err(SqlError::from)?;
+                    set_index_extra_in_tx(
+                        store,
+                        &mut overlay,
+                        &target.storage_key,
+                        stmt.name.name.as_ref(),
+                        &IndexExtra::default(),
+                    )?;
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
@@ -11101,10 +11496,13 @@ impl Session {
                         tables.get(&target.storage_key).map(|t| &t.schema),
                         stmt,
                     )?;
-                    tables
+                    let table = tables
                         .get_mut(&target.storage_key)
-                        .expect("validated table")
-                        .drop_index(idx_pos);
+                        .expect("validated table");
+                    table.drop_index(idx_pos);
+                    table
+                        .schema
+                        .set_index_extra(stmt.name.name.as_ref(), IndexExtra::default());
                     cat.remove_in_memory_table_stats(&target.storage_key);
                     cat.bump_schema_version();
                 }
@@ -11155,6 +11553,13 @@ impl Session {
                         store
                             .drop_index_in_tx(&mut overlay, &target.storage_key, idx_pos)
                             .map_err(SqlError::from)?;
+                        set_index_extra_in_tx(
+                            store,
+                            &mut overlay,
+                            &target.storage_key,
+                            stmt.name.name.as_ref(),
+                            &IndexExtra::default(),
+                        )?;
                         (
                             target.storage_key,
                             store.stage_commit(overlay).map_err(SqlError::from)?,
@@ -11176,10 +11581,13 @@ impl Session {
                             tables.get(&target.storage_key).map(|t| &t.schema),
                             stmt,
                         )?;
-                        tables
+                        let table = tables
                             .get_mut(&target.storage_key)
-                            .expect("validated table")
-                            .drop_index(idx_pos);
+                            .expect("validated table");
+                        table.drop_index(idx_pos);
+                        table
+                            .schema
+                            .set_index_extra(stmt.name.name.as_ref(), IndexExtra::default());
                         cat.remove_in_memory_table_stats(&target.storage_key);
                         (target.storage_key, None)
                     }
@@ -14775,6 +15183,7 @@ fn make_virtual_table(
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
         default_collation: Collation::Utf8mb4Bin,
+        extra: None,
     };
     let mut tbl = Table::new(schema);
     for row in rows {
@@ -17651,6 +18060,7 @@ fn build_view_scope_schema(
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
         default_collation: base_schema.default_collation,
+        extra: None,
     }
 }
 
@@ -19662,6 +20072,57 @@ fn validate_schema_key_uniqueness(
     Ok(())
 }
 
+fn set_checked_index_extra(
+    schema: &mut TableSchema,
+    name: &str,
+    extra: &IndexExtra,
+) -> Result<(), SqlError> {
+    if extra.descending != 0 && extra.using == Some(IndexAlgorithm::Hash) {
+        return Err(SqlError::new(
+            ErrorCategory::Unsupported,
+            1221,
+            "HY000",
+            "Incorrect usage of spatial/fulltext/hash index and explicit index order",
+            None,
+        ));
+    }
+    schema.set_index_extra(name, extra.clone());
+    Ok(())
+}
+
+fn push_statement_warnings(into: &mut Vec<WarningEntry>, warnings: &[(u16, &'static str)]) {
+    into.extend(warnings.iter().map(|&(code, message)| WarningEntry {
+        level: "Warning",
+        code,
+        message: message.to_owned(),
+    }));
+}
+
+/// `CREATE TABLE` of a table that is there already.
+fn existing_table(
+    stmt: &CreateTableStmt<'_>,
+    name: &str,
+    sql_notes: bool,
+    warnings: &mut Vec<WarningEntry>,
+) -> Result<QueryOutput, SqlError> {
+    if !stmt.if_not_exists {
+        return Err(SqlError::duplicate_table(name, Some(stmt.table.span())));
+    }
+    push_statement_warnings(warnings, &stmt.warnings);
+    if sql_notes {
+        warnings.push(WarningEntry {
+            level: "Note",
+            code: 1050,
+            message: format!("Table '{name}' already exists"),
+        });
+    }
+    Ok(QueryOutput::Exec {
+        matched_rows: 0,
+        changed_rows: 0,
+        affected_rows: 0,
+    })
+}
+
 fn validate_create_table_local<'a>(
     stmt: &CreateTableStmt<'a>,
     db_coll: Collation,
@@ -19889,6 +20350,13 @@ fn validate_create_table_local<'a>(
 
     all_fks.extend(stmt.foreign_keys.iter().cloned());
 
+    // No default and `DEFAULT NULL` are stored alike, as a dump writes both the same way.
+    for default in &mut column_defaults {
+        if matches!(default, Some(Value::Null)) {
+            *default = None;
+        }
+    }
+
     let mut schema = TableSchema {
         name: stmt.table.table_name().to_owned(),
         columns,
@@ -19899,7 +20367,23 @@ fn validate_create_table_local<'a>(
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
         default_collation: stmt.default_collation.unwrap_or(db_coll),
+        extra: None,
     };
+    schema.set_comment(&stmt.comment);
+    schema.set_charset(stmt.legacy_collation);
+    for (column, ast) in schema.columns.iter_mut().zip(&stmt.columns) {
+        if ast.collation.is_none() && column.col_type.is_text_like() {
+            column.set_legacy_collation(stmt.legacy_collation);
+        }
+    }
+    if !stmt.table_pk.is_empty() {
+        set_checked_index_extra(&mut schema, "PRIMARY", &stmt.primary_extra)?;
+    }
+    let named = schema.indexes.len() - stmt.table_indexes.len();
+    for (position, index) in stmt.table_indexes.iter().enumerate() {
+        let name = schema.indexes[named + position].name.clone();
+        set_checked_index_extra(&mut schema, &name, &index.extra)?;
+    }
 
     // Validate column-level and table-level CHECK constraints against the finalized schema.
     for col in &stmt.columns {
@@ -20078,7 +20562,33 @@ fn exec_create_index_in_memory(
         validate_unique_backfill_rows(&table.schema, &index, &rows)?;
     }
     let table_mut = tables.get_mut(storage_key).expect("validated table exists");
+    let mut with_extra = table_mut.schema.clone();
+    set_checked_index_extra(&mut with_extra, &index.name, &stmt.extra)?;
+    let index_name = index.name.clone();
     table_mut.add_index(index).map_err(SqlError::from)?;
+    table_mut
+        .schema
+        .set_index_extra(&index_name, stmt.extra.clone());
+    Ok(())
+}
+
+fn set_index_extra_in_tx(
+    store: &mut PersistentStore,
+    overlay: &mut TxOverlay,
+    storage_key: &str,
+    index: &str,
+    extra: &IndexExtra,
+) -> Result<(), SqlError> {
+    let Some(entry) = overlay.staged_entries.get(storage_key) else {
+        return Ok(());
+    };
+    let mut schema = entry.schema.clone();
+    set_checked_index_extra(&mut schema, index, extra)?;
+    if schema != entry.schema {
+        store
+            .alter_table_replace_schema_in_tx(overlay, storage_key, schema)
+            .map_err(SqlError::from)?;
+    }
     Ok(())
 }
 
@@ -20148,9 +20658,9 @@ fn validate_drop_column_safety(
     eff_default: &str,
     existing_rows: &[Vec<Value>],
 ) -> Result<usize, SqlError> {
-    let (col_idx, col_def) = schema.find_column(col_ident.name.as_ref()).ok_or_else(|| {
-        SqlError::unknown_column(col_ident.name.as_ref(), &schema.name, Some(col_ident.span))
-    })?;
+    let (col_idx, col_def) = schema
+        .find_column(col_ident.name.as_ref())
+        .ok_or_else(|| SqlError::unknown_index(col_ident.name.as_ref(), Some(col_ident.span)))?;
     if schema.columns.len() <= 1 {
         return Err(SqlError::cannot_drop_all_columns(Some(col_ident.span)));
     }
@@ -20484,6 +20994,16 @@ fn parent_has_tuple_persistent(
         .any(|(_, r)| row_matches_fk_tuple_collated(r, &pcol_indices, &pschema.columns, tuple)))
 }
 
+/// A text column that names no character set of its own takes the table's.
+fn inherit_charset(column: &mut ColumnDef, ast: &ColumnDefAst<'_>, table: &TableSchema) {
+    if ast.collation.is_none()
+        && column.col_type.is_text_like()
+        && let Some(legacy) = table.extra.as_ref().and_then(|e| e.charset)
+    {
+        column.set_legacy_collation(Some(legacy));
+    }
+}
+
 fn coerce_for_alter_column(
     val: &Value,
     col: &ColumnDef,
@@ -20503,7 +21023,13 @@ fn coerce_for_alter_column(
             Ok(Value::Null)
         };
     }
-    if let ColumnType::Varchar(max_chars) = col.col_type {
+    // A column with a character set of its own is checked like any stored value.
+    if let ColumnType::Varchar(max_chars) = col.col_type
+        && col
+            .extra
+            .as_ref()
+            .is_none_or(|e| e.legacy_collation.is_none())
+    {
         let s = match val {
             Value::Text(s) => s.clone(),
             Value::Json(s) => s.as_ref().to_owned(),
@@ -20667,7 +21193,7 @@ pub(crate) fn plan_modify_or_change_column(
         }
     }
 
-    let new_col_def = ColumnDef {
+    let mut new_col_def = ColumnDef {
         name: new_name.to_owned(),
         col_type: new_col_ast.col_type,
         temporal_fsp: new_col_ast.temporal_fsp,
@@ -20688,6 +21214,7 @@ pub(crate) fn plan_modify_or_change_column(
         enum_values: new_col_ast.enum_values.clone(),
         extra: column_extra(new_col_ast, ctx)?,
     };
+    inherit_charset(&mut new_col_def, new_col_ast, schema);
     validate_enum_set_duplicates(
         &new_col_def.name,
         new_col_def.col_type,
@@ -20709,7 +21236,9 @@ pub(crate) fn plan_modify_or_change_column(
     let default_val = match &new_col_ast.default_value {
         Some(expr) => Some(evaluate_column_default(expr, &new_col_def, ctx)?),
         None => None,
-    };
+    }
+    // No default and `DEFAULT NULL` are stored alike, as a dump writes both the same way.
+    .filter(|value| !matches!(value, Value::Null));
 
     let target_storage_key = encode_storage_table_key(target_db, &schema.name, eff_default);
 
@@ -20920,13 +21449,22 @@ pub(crate) fn plan_modify_or_change_column(
         validate_stored_check_constraint_expr(&chk.name, &chk.expr_sql, &new_schema, ctx)?;
     }
 
+    let retyped = old_col.col_type != new_col_def.col_type;
     // Convert all existing rows atomically (any conversion/NULL/CHECK error aborts cleanly!).
     let mut new_rows = Vec::with_capacity(existing_rows.len());
     let mut max_ai_val: u64 = 0;
     for (idx, mut row) in existing_rows.into_iter().enumerate() {
         let row_num = idx + 1;
         row[col_idx] =
-            coerce_for_alter_column(&row[col_idx], &new_col_def, row_num, ctx.config.strict_mode)?;
+            coerce_for_alter_column(&row[col_idx], &new_col_def, row_num, ctx.config.strict_mode)
+                // A NULL that also changes type is a failed conversion to MySQL.
+                .map_err(|err| {
+                    if err.errno == 1138 && retyped {
+                        SqlError::data_truncated(&new_col_def.name, row_num)
+                    } else {
+                        err
+                    }
+                })?;
         eval_check_constraints(&new_schema, &row, ctx, None)?;
         if new_col_def.auto_increment
             && let Some(v) = row[col_idx].as_u64()
@@ -21252,9 +21790,23 @@ fn exec_alter_table_persistent(
     let mut storage_key = target.storage_key;
     let table_name = stmt.table.table_name();
     let table_span = stmt.table.span();
-    let mut total_affected = 0u64;
-    for action in &stmt.actions {
-        let (affected, next_db, next_key) = exec_alter_table_action_persistent(
+    let schema = overlay
+        .staged_entries
+        .get(&storage_key)
+        .ok_or_else(|| SqlError::unknown_table(table_name, Some(table_span)))?
+        .schema
+        .clone();
+    let row_count = store
+        .table_entry_count_in_tx(Some(&*overlay), &storage_key)
+        .map_err(SqlError::from)?;
+    let plan = plan_alter(&schema, &stmt.actions, ctx.config.foreign_key_checks)?;
+    for action in &plan.actions {
+        let before = overlay
+            .staged_entries
+            .get(&storage_key)
+            .filter(|e| e.schema.extra.is_some())
+            .map(|e| e.schema.clone());
+        let (_, next_db, next_key) = exec_alter_table_action_persistent(
             store,
             overlay,
             user,
@@ -21267,11 +21819,22 @@ fn exec_alter_table_persistent(
             ctx,
             user_filter,
         )?;
-        total_affected = total_affected.saturating_add(affected);
         target_db = next_db;
         storage_key = next_key;
+        if let Some(before) = before
+            && let Some(mut after) = overlay
+                .staged_entries
+                .get(&storage_key)
+                .map(|e| e.schema.clone())
+            && after.reconcile_index_extras(&before)
+        {
+            store
+                .alter_table_replace_schema_in_tx(overlay, &storage_key, after)
+                .map_err(SqlError::from)?;
+        }
     }
-    Ok((total_affected, storage_key))
+    let affected = if plan.copies { row_count } else { 0 };
+    Ok((affected, storage_key))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21349,24 +21912,6 @@ fn exec_alter_table_action_persistent(
                         Some(col_ast.name.span),
                     ));
                 }
-                if col_ast.primary_key {
-                    if schema.has_pk() {
-                        return Err(SqlError::multiple_primary_keys(Some(col_ast.name.span)));
-                    }
-                    return Err(SqlError::unsupported(
-                        "ALTER TABLE ADD COLUMN PRIMARY KEY is not supported",
-                        Some(col_ast.name.span),
-                    ));
-                }
-                if col_ast.auto_increment {
-                    return Err(SqlError::new(
-                        ErrorCategory::Constraint,
-                        1075,
-                        "42000",
-                        "Incorrect table definition; there can be only one auto column and it must be defined as a key",
-                        Some(col_ast.name.span),
-                    ));
-                }
                 if col_ast.default_current_timestamp
                     && (!matches!(
                         col_ast.col_type,
@@ -21376,7 +21921,7 @@ fn exec_alter_table_action_persistent(
                 {
                     return Err(SqlError::invalid_default(col_name, Some(col_ast.name.span)));
                 }
-                let col_def = ColumnDef {
+                let mut col_def = ColumnDef {
                     name: col_name.to_owned(),
                     col_type: col_ast.col_type,
                     temporal_fsp: col_ast.temporal_fsp,
@@ -21397,6 +21942,7 @@ fn exec_alter_table_action_persistent(
                     enum_values: col_ast.enum_values.clone(),
                     extra: column_extra(col_ast, ctx)?,
                 };
+                inherit_charset(&mut col_def, col_ast, &schema);
                 validate_enum_set_duplicates(
                     &col_def.name,
                     col_def.col_type,
@@ -21410,7 +21956,9 @@ fn exec_alter_table_action_persistent(
                 let default_val = match &col_ast.default_value {
                     Some(expr) => Some(evaluate_column_default(expr, &col_def, ctx)?),
                     None => None,
-                };
+                }
+                // No default and `DEFAULT NULL` are stored alike, as a dump writes both the same way.
+                .filter(|value| !matches!(value, Value::Null));
                 let row_count = store
                     .table_entry_count_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?;
@@ -21420,24 +21968,13 @@ fn exec_alter_table_action_persistent(
                         Some(col_ast.name.span),
                     ));
                 }
-                if row_count > 0
-                    && col_def.not_null
-                    && default_val.is_none()
-                    && !col_def.default_current_timestamp
-                {
-                    return Err(SqlError::invalid_use_of_null(
-                        format!(
-                            "Invalid use of NULL value: cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{}'",
-                            schema.name
-                        ),
-                        Some(col_ast.name.span),
-                    ));
-                }
                 let backfill = if col_def.default_current_timestamp {
                     Value::DateTime(truncate_datetime_us_to_fsp(
                         ctx.now_utc_us,
                         col_def.default_current_timestamp_fsp,
                     ))
+                } else if row_count > 0 && col_def.not_null && default_val.is_none() {
+                    implicit_default(&col_def)?
                 } else {
                     default_val.clone().unwrap_or(Value::Null)
                 };
@@ -21653,9 +22190,13 @@ fn exec_alter_table_action_persistent(
                 name,
                 columns,
                 unique,
+                extra,
                 ..
             } => {
                 let index = build_index_def_for_alter(&schema, name.as_ref(), columns, *unique)?;
+                let mut with_extra = schema.clone();
+                set_checked_index_extra(&mut with_extra, &index.name, extra)?;
+                let index_name = index.name.clone();
                 if index.unique {
                     let existing: Vec<Vec<Value>> = store
                         .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -21668,6 +22209,7 @@ fn exec_alter_table_action_persistent(
                 store
                     .create_index_in_tx(overlay, &storage_key, index)
                     .map_err(SqlError::from)?;
+                set_index_extra_in_tx(store, overlay, &storage_key, &index_name, extra)?;
                 Ok(0)
             }
             AlterTableAction::DropIndex(idx_ident) => {
@@ -21990,10 +22532,79 @@ fn exec_alter_table_action_persistent(
                     ))
                 }
             }
+            AlterTableAction::Option(option) => {
+                let mut rows = || -> Result<Vec<Vec<Value>>, SqlError> {
+                    Ok(store
+                        .scan_rows_in_tx(Some(&*overlay), &storage_key)
+                        .map_err(SqlError::from)?
+                        .into_iter()
+                        .map(|(_, r)| r)
+                        .collect())
+                };
+                match option {
+                    AlterOption::Comment(comment) => {
+                        let mut new_schema = schema.clone();
+                        new_schema.set_comment(comment);
+                        store
+                            .alter_table_replace_schema_in_tx(overlay, &storage_key, new_schema)
+                            .map_err(SqlError::from)?;
+                    }
+                    // Writing the table again also keeps the value above every stored one.
+                    AlterOption::AutoIncrement(next) => {
+                        let rows = rows()?;
+                        store
+                            .alter_table_rebuild_in_tx(
+                                overlay,
+                                &storage_key,
+                                schema.clone(),
+                                rows,
+                                *next,
+                                None,
+                            )
+                            .map_err(SqlError::from)?;
+                    }
+                    AlterOption::Rebuild => {
+                        let rows = rows()?;
+                        store
+                            .alter_table_rebuild_in_tx(
+                                overlay,
+                                &storage_key,
+                                schema.clone(),
+                                rows,
+                                existing_next_auto_inc,
+                                None,
+                            )
+                            .map_err(SqlError::from)?;
+                    }
+                    _ => {}
+                }
+                Ok(0)
+            }
+            AlterTableAction::NumberRows(name) => {
+                let rows = store
+                    .scan_rows_in_tx(Some(&*overlay), &storage_key)
+                    .map_err(SqlError::from)?
+                    .into_iter()
+                    .map(|(_, r)| r)
+                    .collect();
+                let (new_schema, new_rows, next) = number_rows(&schema, name, rows)?;
+                store
+                    .alter_table_rebuild_in_tx(
+                        overlay,
+                        &storage_key,
+                        new_schema,
+                        new_rows,
+                        next,
+                        None,
+                    )
+                    .map_err(SqlError::from)?;
+                Ok(0)
+            }
             AlterTableAction::DisableKeys | AlterTableAction::EnableKeys => Ok(0),
-            AlterTableAction::SetDefaultCollation(coll) => {
+            AlterTableAction::SetDefaultCollation(coll, legacy) => {
                 let mut new_schema = schema.clone();
                 new_schema.default_collation = *coll;
+                new_schema.set_charset(*legacy);
                 let existing_rows: Vec<Vec<Value>> = store
                     .scan_rows_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?
@@ -22012,7 +22623,7 @@ fn exec_alter_table_action_persistent(
                     .map_err(SqlError::from)?;
                 Ok(0)
             }
-            AlterTableAction::ConvertToCharset { collation } => {
+            AlterTableAction::ConvertToCharset { collation, legacy } => {
                 let all_tables: Vec<(String, TableSchema)> = overlay
                     .staged_entries
                     .iter()
@@ -22020,9 +22631,11 @@ fn exec_alter_table_action_persistent(
                     .collect();
                 let mut new_schema = schema.clone();
                 new_schema.default_collation = *collation;
+                new_schema.set_charset(*legacy);
                 for col in &mut new_schema.columns {
                     if col.col_type.is_text_like() {
                         col.collation = *collation;
+                        col.set_legacy_collation(*legacy);
                         validate_enum_set_duplicates(
                             &col.name,
                             col.col_type,
@@ -22094,16 +22707,21 @@ fn exec_alter_table_in_memory(
     let mut storage_key = target.storage_key;
     let table_name = stmt.table.table_name();
     let table_span = stmt.table.span();
-    if !tables.contains_key(&storage_key) {
+    let Some(table) = tables.get(&storage_key) else {
         return Err(SqlError::unknown_table(table_name, Some(table_span)));
-    }
-    let snapshot = if stmt.actions.len() > 1 {
+    };
+    let row_count = table.row_count() as u64;
+    let plan = plan_alter(&table.schema, &stmt.actions, ctx.config.foreign_key_checks)?;
+    let snapshot = if plan.actions.len() > 1 {
         Some(tables.clone())
     } else {
         None
     };
-    let mut total_affected = 0u64;
-    for action in &stmt.actions {
+    for action in &plan.actions {
+        let before = tables
+            .get(&storage_key)
+            .filter(|t| t.schema.extra.is_some())
+            .map(|t| t.schema.clone());
         match exec_alter_table_action_in_memory(
             tables,
             views,
@@ -22119,10 +22737,14 @@ fn exec_alter_table_in_memory(
             ctx,
             user_filter,
         ) {
-            Ok((affected, next_db, next_key)) => {
-                total_affected = total_affected.saturating_add(affected);
+            Ok((_, next_db, next_key)) => {
                 target_db = next_db;
                 storage_key = next_key;
+                if let Some(before) = &before
+                    && let Some(table) = tables.get_mut(&storage_key)
+                {
+                    table.schema.reconcile_index_extras(before);
+                }
             }
             Err(err) => {
                 if let Some(saved) = snapshot {
@@ -22132,7 +22754,7 @@ fn exec_alter_table_in_memory(
             }
         }
     }
-    Ok((total_affected, storage_key))
+    Ok((if plan.copies { row_count } else { 0 }, storage_key))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -22192,24 +22814,6 @@ fn exec_alter_table_action_in_memory(
                         Some(col_ast.name.span),
                     ));
                 }
-                if col_ast.primary_key {
-                    if schema.has_pk() {
-                        return Err(SqlError::multiple_primary_keys(Some(col_ast.name.span)));
-                    }
-                    return Err(SqlError::unsupported(
-                        "ALTER TABLE ADD COLUMN PRIMARY KEY is not supported",
-                        Some(col_ast.name.span),
-                    ));
-                }
-                if col_ast.auto_increment {
-                    return Err(SqlError::new(
-                        ErrorCategory::Constraint,
-                        1075,
-                        "42000",
-                        "Incorrect table definition; there can be only one auto column and it must be defined as a key",
-                        Some(col_ast.name.span),
-                    ));
-                }
                 if col_ast.default_current_timestamp
                     && (!matches!(
                         col_ast.col_type,
@@ -22219,7 +22823,7 @@ fn exec_alter_table_action_in_memory(
                 {
                     return Err(SqlError::invalid_default(col_name, Some(col_ast.name.span)));
                 }
-                let col_def = ColumnDef {
+                let mut col_def = ColumnDef {
                     name: col_name.to_owned(),
                     col_type: col_ast.col_type,
                     temporal_fsp: col_ast.temporal_fsp,
@@ -22240,6 +22844,7 @@ fn exec_alter_table_action_in_memory(
                     enum_values: col_ast.enum_values.clone(),
                     extra: column_extra(col_ast, ctx)?,
                 };
+                inherit_charset(&mut col_def, col_ast, &schema);
                 validate_enum_set_duplicates(
                     &col_def.name,
                     col_def.col_type,
@@ -22253,24 +22858,13 @@ fn exec_alter_table_action_in_memory(
                 let default_val = match &col_ast.default_value {
                     Some(expr) => Some(evaluate_column_default(expr, &col_def, ctx)?),
                     None => None,
-                };
+                }
+                // No default and `DEFAULT NULL` are stored alike, as a dump writes both the same way.
+                .filter(|value| !matches!(value, Value::Null));
                 let row_count = tables.get(&storage_key).expect("table exists").row_count() as u64;
                 if row_count > 0 && col_def.default_expr().is_some() {
                     return Err(SqlError::unsupported(
                         "ADD COLUMN with a DEFAULT expression needs an empty table",
-                        Some(col_ast.name.span),
-                    ));
-                }
-                if row_count > 0
-                    && col_def.not_null
-                    && default_val.is_none()
-                    && !col_def.default_current_timestamp
-                {
-                    return Err(SqlError::invalid_use_of_null(
-                        format!(
-                            "Invalid use of NULL value: cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{}'",
-                            schema.name
-                        ),
                         Some(col_ast.name.span),
                     ));
                 }
@@ -22279,6 +22873,8 @@ fn exec_alter_table_action_in_memory(
                         ctx.now_utc_us,
                         col_def.default_current_timestamp_fsp,
                     ))
+                } else if row_count > 0 && col_def.not_null && default_val.is_none() {
+                    implicit_default(&col_def)?
                 } else {
                     default_val.clone().unwrap_or(Value::Null)
                 };
@@ -22528,9 +23124,13 @@ fn exec_alter_table_action_in_memory(
                 name,
                 columns,
                 unique,
+                extra,
                 ..
             } => {
                 let index = build_index_def_for_alter(&schema, name.as_ref(), columns, *unique)?;
+                let mut with_extra = schema.clone();
+                set_checked_index_extra(&mut with_extra, &index.name, extra)?;
+                let index_name = index.name.clone();
                 if index.unique {
                     let rows: Vec<Vec<Value>> = tables
                         .get(&storage_key)
@@ -22546,6 +23146,11 @@ fn exec_alter_table_action_in_memory(
                     .expect("table exists")
                     .add_index(index)
                     .map_err(SqlError::from)?;
+                tables
+                    .get_mut(&storage_key)
+                    .expect("table exists")
+                    .schema
+                    .set_index_extra(&index_name, extra.clone());
                 Ok(0)
             }
             AlterTableAction::DropIndex(idx_ident) => {
@@ -22895,25 +23500,48 @@ fn exec_alter_table_action_in_memory(
                     ))
                 }
             }
-            AlterTableAction::DisableKeys | AlterTableAction::EnableKeys => Ok(0),
-            AlterTableAction::SetDefaultCollation(coll) => {
-                tables
-                    .get_mut(&storage_key)
-                    .expect("table exists")
-                    .schema
-                    .default_collation = *coll;
+            AlterTableAction::Option(option) => {
+                let table = tables.get_mut(&storage_key).expect("table exists");
+                match option {
+                    AlterOption::Comment(comment) => table.schema.set_comment(comment),
+                    AlterOption::AutoIncrement(next) => {
+                        let rows = table.rows.values().cloned().collect();
+                        table
+                            .rebuild_with_schema(schema.clone(), rows, *next)
+                            .map_err(SqlError::from)?;
+                    }
+                    _ => {}
+                }
                 Ok(0)
             }
-            AlterTableAction::ConvertToCharset { collation } => {
+            AlterTableAction::NumberRows(name) => {
+                let table = tables.get_mut(&storage_key).expect("table exists");
+                let rows = table.rows.values().cloned().collect();
+                let (new_schema, new_rows, next) = number_rows(&schema, name, rows)?;
+                table
+                    .rebuild_with_schema(new_schema, new_rows, next)
+                    .map_err(SqlError::from)?;
+                Ok(0)
+            }
+            AlterTableAction::DisableKeys | AlterTableAction::EnableKeys => Ok(0),
+            AlterTableAction::SetDefaultCollation(coll, legacy) => {
+                let table = tables.get_mut(&storage_key).expect("table exists");
+                table.schema.default_collation = *coll;
+                table.schema.set_charset(*legacy);
+                Ok(0)
+            }
+            AlterTableAction::ConvertToCharset { collation, legacy } => {
                 let all_tables: Vec<(String, TableSchema)> = tables
                     .iter()
                     .map(|(k, t)| (k.clone(), t.schema.clone()))
                     .collect();
                 let mut new_schema = schema.clone();
                 new_schema.default_collation = *collation;
+                new_schema.set_charset(*legacy);
                 for col in &mut new_schema.columns {
                     if col.col_type.is_text_like() {
                         col.collation = *collation;
+                        col.set_legacy_collation(*legacy);
                         validate_enum_set_duplicates(
                             &col.name,
                             col.col_type,

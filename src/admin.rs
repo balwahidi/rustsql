@@ -21,7 +21,7 @@ use crate::error::SqlError;
 use crate::exec::EvalCtx;
 use crate::lexer::split_statements;
 use crate::parser::parse_statement;
-use crate::session::{Reshape, column_extra, reshape};
+use crate::session::{Reshape, column_extra, implicit_default, reshape};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
@@ -1960,7 +1960,12 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                 }
                 let has_default = default_val.is_some() || col_def.default_current_timestamp;
-                if row_count > 0 && col_def.not_null && !has_default && !col_def.auto_increment {
+                // Other types get MySQL's implicit default; a zero date cannot be stored.
+                let needs_zero_date = matches!(
+                    col_def.col_type,
+                    ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                );
+                if row_count > 0 && col_def.not_null && !has_default && needs_zero_date {
                     precheck_errors.push(format!(
                     "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{sim_table}' ({row_count} existing rows)"
                 ));
@@ -1979,6 +1984,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         ColumnType::BigInt => Value::BigInt(1),
                         _ => Value::Null,
                     }
+                } else if col_def.not_null && row_count > 0 {
+                    implicit_default(&col_def).unwrap_or(Value::Null)
                 } else {
                     Value::Null
                 };
@@ -3045,7 +3052,18 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     precheck_errors,
                 })
             }
-            AlterTableAction::SetDefaultCollation(coll) => {
+            AlterTableAction::Option(_) | AlterTableAction::NumberRows(_) => Ok(MigrationPreview {
+                table: String::new(),
+                operation: "TABLE OPTION".to_owned(),
+                requires_table_rewrite: false,
+                affected_rows: 0,
+                estimated_rewrite_bytes: 0,
+                lock_risk: LockRisk::MetadataOnly,
+                warnings,
+                safe_to_execute: true,
+                precheck_errors,
+            }),
+            AlterTableAction::SetDefaultCollation(coll, _) => {
                 sim_schema.default_collation = *coll;
                 Ok(MigrationPreview {
                     table: String::new(),
@@ -3059,7 +3077,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     precheck_errors,
                 })
             }
-            AlterTableAction::ConvertToCharset { collation } => {
+            AlterTableAction::ConvertToCharset { collation, .. } => {
                 sim_schema.default_collation = *collation;
                 for col in &mut sim_schema.columns {
                     if col.col_type.is_text_like() {
@@ -7184,9 +7202,14 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 .map(|&c| quote_ident(&schema.columns[c].name))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let parts = if schema.index_extra(&idx.name).is_some() {
+                schema.index_parts_sql(&idx.name, &idx.columns)
+            } else {
+                format!("({col_list})")
+            };
             let _ = writeln!(
                 out,
-                "CREATE {unique_kw}INDEX {} ON {} ({col_list});",
+                "CREATE {unique_kw}INDEX {} ON {} {parts};",
                 quote_ident(&idx.name),
                 quote_ident(&schema.name)
             );
@@ -8479,6 +8502,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: crate::collation::Collation::Utf8mb4Bin,
+            extra: None,
         }
     }
 
@@ -8521,6 +8545,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: crate::collation::Collation::Utf8mb4Bin,
+            extra: None,
         };
 
         let dt0 = make_ts_schema(ColumnType::DateTime, 0);

@@ -2,6 +2,7 @@
 //! DEFAULT`, `ADD PRIMARY KEY` and `RENAME INDEX`.
 
 use super::*;
+use crate::catalog::IndexExtra;
 
 /// What one of these actions does to a table.
 pub(crate) enum Reshape {
@@ -157,7 +158,8 @@ pub(crate) fn reshape(
             let value = match default {
                 Some(expr) => Some(evaluate_column_default(expr, column, ctx)?),
                 None => None,
-            };
+            }
+            .filter(|value| !matches!(value, Value::Null));
             let mut changed = schema.clone();
             changed.column_defaults.resize(changed.columns.len(), None);
             changed.column_defaults[index] = value;
@@ -193,11 +195,23 @@ pub(crate) fn reshape(
                 return Err(SqlError::duplicate_key_name(&new.name, Some(new.span)));
             }
             let mut changed = schema.clone();
+            if let Some(extra) = schema.index_extra(&schema.indexes[index].name).cloned() {
+                changed.set_index_extra(&schema.indexes[index].name, IndexExtra::default());
+                changed.set_index_extra(new.name.as_ref(), extra);
+            }
             changed.indexes[index].name = new.name.as_ref().to_owned();
             Ok(Reshape::Schema(changed))
         }
-        AlterTableAction::AddPrimaryKey { columns, span } => {
-            add_primary_key(schema, rows()?, columns, *span)
+        AlterTableAction::AddPrimaryKey {
+            columns,
+            span,
+            extra,
+        } => {
+            let mut added = add_primary_key(schema, rows()?, columns, *span)?;
+            if let Reshape::Rows(keyed, _) = &mut added {
+                keyed.set_index_extra("PRIMARY", extra.clone());
+            }
+            Ok(added)
         }
         _ => Ok(Reshape::Nothing),
     }

@@ -1,0 +1,312 @@
+//! The columns of `CREATE TABLE ... SELECT`.
+//!
+//! A column that is read straight from a table keeps its definition, apart from keys and
+//! `AUTO_INCREMENT`. Any other column takes the type of the result.
+
+use super::*;
+use crate::ast::{CreateSource, SelectProjectionItem, TableSource};
+use crate::types::ColumnMeta;
+
+pub(crate) struct DerivedColumn {
+    pub column: ColumnDef,
+    pub default: Option<Value>,
+}
+
+/// Whether MySQL makes an `int` of an integer expression; otherwise it is a `bigint`.
+fn fits_int(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::IntLit(v) => v.unsigned_abs() < 1_000_000_000,
+        ExprKind::BoolLit(_)
+        | ExprKind::Not(_)
+        | ExprKind::IsNull { .. }
+        | ExprKind::Between { .. }
+        | ExprKind::InList { .. }
+        | ExprKind::Like { .. }
+        | ExprKind::Regexp { .. } => true,
+        ExprKind::UnaryNeg(inner) | ExprKind::UnaryPos(inner) => fits_int(inner),
+        ExprKind::Binary { left, right, .. } => fits_int(left) && fits_int(right),
+        _ => false,
+    }
+}
+
+/// The value MySQL gives a `NOT NULL` column of a computed value as its default.
+fn expression_default(column: &ColumnDef) -> Option<Value> {
+    if !column.not_null
+        || matches!(
+            column.col_type,
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Json
+        )
+    {
+        return None;
+    }
+    implicit_default(column).ok()
+}
+
+/// What `CREATE TABLE ... SELECT` creates and then fills.
+pub(crate) struct CtasTable<'a> {
+    /// The statement, with a definition for every column of the result.
+    pub definition: CreateTableStmt<'a>,
+    /// Columns that the query alone describes, by their position in the table.
+    pub derived: Vec<(usize, DerivedColumn)>,
+}
+
+impl<'a> CtasTable<'a> {
+    /// MySQL puts the columns that only the definition names first, then those of the query.
+    pub(crate) fn new(stmt: &CreateTableStmt<'a>, columns: Vec<DerivedColumn>) -> Self {
+        let mut definition = stmt.clone();
+        let mut explicit: Vec<Option<ColumnDefAst<'a>>> =
+            definition.columns.drain(..).map(Some).collect();
+        let mut selected = Vec::with_capacity(columns.len());
+        let mut derived = Vec::new();
+        for found in columns {
+            let named = explicit.iter_mut().find(|c| {
+                c.as_ref()
+                    .is_some_and(|c| c.name.name.eq_ignore_ascii_case(&found.column.name))
+            });
+            match named.and_then(Option::take) {
+                Some(column) => selected.push((column, None)),
+                None => {
+                    let column = placeholder(&found.column, stmt.table.span());
+                    selected.push((column, Some(found)));
+                }
+            }
+        }
+        definition.columns = explicit.into_iter().flatten().collect();
+        for (column, found) in selected {
+            if let Some(found) = found {
+                derived.push((definition.columns.len(), found));
+            }
+            definition.columns.push(column);
+        }
+        CtasTable {
+            definition,
+            derived,
+        }
+    }
+
+    /// Replaces the placeholders of the derived columns in the validated table.
+    pub(crate) fn finish(&self, schema: &mut TableSchema) {
+        for (position, found) in &self.derived {
+            let keyed = &schema.columns[*position];
+            let mut column = found.column.clone();
+            column.primary_key = keyed.primary_key;
+            column.not_null |= keyed.primary_key;
+            schema.columns[*position] = column;
+            schema.column_defaults[*position] = found
+                .default
+                .clone()
+                .filter(|v| !(matches!(v, Value::Null) && schema.columns[*position].not_null));
+        }
+    }
+}
+
+/// Stands in for a derived column while the keys and constraints are validated.
+fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
+    ColumnDefAst {
+        name: Ident {
+            name: column.name.clone().into(),
+            quoted: true,
+            span,
+        },
+        col_type: column.col_type,
+        temporal_fsp: column.temporal_fsp,
+        not_null: column.not_null,
+        explicit_null: false,
+        primary_key: false,
+        unique: false,
+        auto_increment: false,
+        default_current_timestamp: false,
+        default_current_timestamp_fsp: 0,
+        default_value: None,
+        default_expr: None,
+        on_update_now: None,
+        comment: String::new(),
+        references: None,
+        checks: Vec::new(),
+        collation: Some(column.collation),
+        zerofill: column.zerofill,
+        display_width: column.display_width,
+        enum_values: column.enum_values.clone(),
+        float_scale: None,
+        legacy_collation: None,
+        unsigned_number: false,
+    }
+}
+
+impl Session {
+    /// The base tables the query reads, under the names it calls them.
+    fn ctas_source_tables(&self, query: &QueryBody<'_>) -> Vec<(String, TableSchema)> {
+        let QueryBody::Select(select) = query else {
+            return Vec::new();
+        };
+        select
+            .from
+            .iter()
+            .chain(select.joins.iter().map(|join| &join.table))
+            .filter_map(|reference| {
+                let TableSource::Named { schema, name } = &reference.source else {
+                    return None;
+                };
+                if schema.is_none()
+                    && select
+                        .ctes
+                        .iter()
+                        .any(|cte| cte.name.name.eq_ignore_ascii_case(&name.name))
+                {
+                    return None;
+                }
+                let table = QualifiedTable {
+                    schema: schema.clone(),
+                    table: name.clone(),
+                };
+                let (_, _, found) = self.lookup_table_schema(&table, false).ok()?;
+                let called = reference.alias.as_ref().unwrap_or(name);
+                Some((called.name.to_string(), found))
+            })
+            .collect()
+    }
+
+    /// Runs the query and works out the columns that its result gives the new table.
+    pub(crate) fn ctas_columns(
+        &mut self,
+        source: &CreateSource<'_>,
+        table_collation: Collation,
+        params: &[Value],
+    ) -> Result<(Vec<DerivedColumn>, Vec<Vec<Value>>), SqlError> {
+        let text_rows = self.text_rows.take();
+        let output = self.exec_query_stmt(QueryRef::Body(&source.query), params);
+        self.text_rows = text_rows;
+        let QueryOutput::Rows { columns, rows } = output? else {
+            return Err(SqlError::unsupported("CREATE TABLE needs a query", None));
+        };
+        let tables = self.ctas_source_tables(&source.query);
+        let derived = columns
+            .iter()
+            .enumerate()
+            .map(|(position, meta)| {
+                derive_column(
+                    &source.query,
+                    &tables,
+                    &columns,
+                    position,
+                    meta,
+                    table_collation,
+                )
+            })
+            .collect();
+        Ok((derived, rows))
+    }
+}
+
+/// The name of the table (as the query calls it) and of the column that a result column is
+/// copied from.
+fn source_name<'q>(
+    query: &'q QueryBody<'_>,
+    meta: &'q [ColumnMeta],
+    position: usize,
+) -> Option<(Option<&'q str>, &'q str)> {
+    let QueryBody::Select(select) = query else {
+        return None;
+    };
+    let items = &select.projection;
+    let wildcards = items
+        .iter()
+        .filter(|i| matches!(i, SelectProjectionItem::Wildcard { .. }))
+        .count();
+    let expanded = meta.len() + wildcards - items.len().min(meta.len() + wildcards);
+    let mut at = 0;
+    for item in items {
+        match item {
+            SelectProjectionItem::Wildcard { .. } => {
+                if wildcards > 1 || position < at + expanded {
+                    let column = &meta[position];
+                    return Some((Some(column.table.as_str()), column.name.as_str()));
+                }
+                at += expanded;
+            }
+            SelectProjectionItem::Expr { expr, .. } => {
+                if at == position {
+                    let ExprKind::Column { table, column, .. } = &expr.kind else {
+                        return None;
+                    };
+                    return Some((
+                        table.as_ref().map(|t| t.name.as_ref()),
+                        column.name.as_ref(),
+                    ));
+                }
+                at += 1;
+            }
+        }
+    }
+    None
+}
+
+fn derive_column(
+    query: &QueryBody<'_>,
+    tables: &[(String, TableSchema)],
+    all: &[ColumnMeta],
+    position: usize,
+    meta: &ColumnMeta,
+    table_collation: Collation,
+) -> DerivedColumn {
+    let copied = source_name(query, all, position).and_then(|(table, column)| {
+        let mut found = tables
+            .iter()
+            .filter(|(called, _)| table.is_none_or(|t| called.eq_ignore_ascii_case(t)))
+            .filter_map(|(_, schema)| {
+                let (index, definition) = schema.find_column(column)?;
+                Some((definition, schema.column_default(index)))
+            });
+        found.next()
+    });
+    if let Some((definition, default)) = copied {
+        let mut column = definition.clone();
+        column.name.clone_from(&meta.name);
+        column.not_null = meta.not_null;
+        column.primary_key = false;
+        column.auto_increment = false;
+        let default = if definition.auto_increment {
+            expression_default(&column)
+        } else {
+            default.cloned()
+        };
+        return DerivedColumn { column, default };
+    }
+    let mut col_type = meta.col_type;
+    if col_type == ColumnType::BigInt
+        && let QueryBody::Select(select) = query
+        && let Some(SelectProjectionItem::Expr { expr, .. }) = select.projection.get(position)
+        && fits_int(expr)
+    {
+        col_type = ColumnType::Int;
+    }
+    let collation = if col_type.is_text_like() {
+        Collation::from_wire_id(meta.collation_id).unwrap_or(table_collation)
+    } else {
+        Collation::Binary
+    };
+    let column = ColumnDef {
+        name: meta.name.clone(),
+        col_type,
+        temporal_fsp: match col_type {
+            ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+                if meta.decimals <= 6 =>
+            {
+                meta.decimals
+            }
+            _ => 0,
+        },
+        not_null: meta.not_null,
+        primary_key: false,
+        auto_increment: false,
+        default_current_timestamp: false,
+        default_current_timestamp_fsp: 0,
+        collation,
+        zerofill: false,
+        display_width: None,
+        enum_values: Vec::new(),
+        extra: None,
+    };
+    let default = expression_default(&column);
+    DerivedColumn { column, default }
+}

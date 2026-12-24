@@ -120,7 +120,10 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
         // 1. Preview unsafe NOT NULL ADD COLUMN without DEFAULT on non-empty table.
         let unsafe_preview = s
             .with_catalog_mut(|cat| {
-                preview_alter(cat, "ALTER TABLE products ADD COLUMN bad_col INT NOT NULL;")
+                preview_alter(
+                    cat,
+                    "ALTER TABLE products ADD COLUMN bad_col DATETIME NOT NULL;",
+                )
             })
             .unwrap();
         assert!(!unsafe_preview.safe_to_execute);
@@ -134,12 +137,13 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
                 .any(|e| e.contains("NOT NULL") && e.contains("DEFAULT"))
         );
 
-        // Executing unsafe ADD COLUMN fails closed with 1138 / 22004 and leaves table intact.
+        // MySQL would store zero dates, which do not exist here: the column is refused.
+        // (MySQL 8.4 fills an INT with 0, so only date types are unsafe.)
         let err = s
-            .execute_one("ALTER TABLE products ADD COLUMN bad_col INT NOT NULL;")
+            .execute_one("ALTER TABLE products ADD COLUMN bad_col DATETIME NOT NULL;")
             .unwrap_err();
-        assert_eq!(err.errno, 1138);
-        assert_eq!(err.sqlstate, "22004");
+        assert_eq!(err.errno, 1292);
+        assert_eq!(err.sqlstate, "22007");
         assert_eq!(
             select_rows(&mut s, "SELECT COUNT(*) FROM products;"),
             vec![vec![Value::BigInt(3)]]
@@ -158,12 +162,13 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
         assert_eq!(add_preview.lock_risk, LockRisk::ExclusiveTableRewrite);
 
         let exec_out = s.execute_one(add_sql).unwrap();
+        // MySQL 8.4 adds the column in place and reports no rows.
         assert_eq!(
             exec_out,
             QueryOutput::Exec {
-                matched_rows: 3,
-                changed_rows: 3,
-                affected_rows: 3,
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
             }
         );
 
@@ -250,12 +255,13 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
                 .any(|w| w.contains("idx_price"))
         );
         let drop_out = s.execute_one(drop_sql).unwrap();
+        // MySQL 8.4 drops the column in place and reports no rows.
         assert_eq!(
             drop_out,
             QueryOutput::Exec {
-                matched_rows: 4,
-                changed_rows: 4,
-                affected_rows: 4,
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
             }
         );
         assert_eq!(
@@ -960,7 +966,7 @@ INSERT INTO ledger (id, acct_id, tag) VALUES (10, 1, 'pay'), (11, 2, 'fee');\n";
             "--data-dir",
             data_str,
             "--sql",
-            "ALTER TABLE ledger ADD COLUMN required_no_def INT NOT NULL;",
+            "ALTER TABLE ledger ADD COLUMN required_no_def DATETIME NOT NULL;",
         ],
         None,
     );

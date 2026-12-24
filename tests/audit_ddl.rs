@@ -1,0 +1,520 @@
+//! Audit regressions for table definition statements, checked against MySQL 8.4.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustsql::{QueryOutput, Session, export_logical_sql_from_dir, import_logical_sql};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rustsql_audit_ddl_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(session: &mut Session, sql: &str) -> u64 {
+    match session.execute_one(sql) {
+        Ok(QueryOutput::Exec { affected_rows, .. }) => affected_rows,
+        Ok(QueryOutput::Rows { .. }) => 0,
+        Err(err) => panic!("{sql}\n  -> {err}"),
+    }
+}
+
+fn errno(session: &mut Session, sql: &str) -> u16 {
+    match session.execute_one(sql) {
+        Err(err) => err.errno,
+        Ok(out) => panic!("{sql}\n  -> succeeded: {out:?}"),
+    }
+}
+
+fn rows(session: &mut Session, sql: &str) -> Vec<String> {
+    match session.execute_one(sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect(),
+        other => panic!("{sql}\n  -> {other:?}"),
+    }
+}
+
+fn create_of(session: &mut Session, table: &str) -> String {
+    let shown = rows(session, &format!("SHOW CREATE TABLE {table}"));
+    shown[0].split_once('|').unwrap().1.to_owned()
+}
+
+fn warning_codes(session: &Session) -> Vec<u16> {
+    session.last_warnings().iter().map(|w| w.code).collect()
+}
+
+/// Runs `check` against a session in memory and against one on disk that is reopened after
+/// `setup`.
+fn both(tag: &str, setup: impl Fn(&mut Session), check: impl Fn(&mut Session)) {
+    let mut memory = Session::new();
+    setup(&mut memory);
+    check(&mut memory);
+    let dir = TempDir::new(tag);
+    let path = dir.join("data");
+    setup(&mut Session::open(&path).unwrap());
+    check(&mut Session::open(&path).unwrap());
+}
+
+/// Dumps `source` and imports the dump into an empty directory.
+fn reimport(source: &Path, target: &Path) -> Session {
+    let dump = export_logical_sql_from_dir(source).unwrap();
+    let mut session = Session::open(target).unwrap();
+    if let Err(err) = import_logical_sql(&mut session, &dump) {
+        panic!("import failed: {err}\n{dump}");
+    }
+    session
+}
+
+#[test]
+fn create_table_select_copies_columns_and_counts_rows() {
+    both(
+        "ctas",
+        |s| {
+            run(
+                s,
+                "CREATE TABLE s (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+                 n VARCHAR(10) NOT NULL DEFAULT 'd' COMMENT 'c', d DECIMAL(8,2))",
+            );
+            run(s, "INSERT INTO s (n, d) VALUES ('q', 1.5), ('r', 2)");
+            assert_eq!(run(s, "CREATE TABLE a AS SELECT * FROM s"), 2);
+            assert_eq!(
+                s.last_info(),
+                Some("Records: 2  Duplicates: 0  Warnings: 0")
+            );
+            assert_eq!(
+                run(
+                    s,
+                    "CREATE TABLE b (extra INT DEFAULT 7, id INT PRIMARY KEY, KEY (n)) \
+                     SELECT id, n, d * 2 AS m FROM s"
+                ),
+                2
+            );
+            run(
+                s,
+                "CREATE TABLE u (v INT PRIMARY KEY) IGNORE SELECT 1 AS v UNION ALL SELECT 1",
+            );
+            assert_eq!(warning_codes(s), [1062]);
+            run(s, "CREATE TABLE IF NOT EXISTS u SELECT 5 AS v");
+            assert_eq!(warning_codes(s), [1050]);
+        },
+        |s| {
+            assert_eq!(
+                rows(s, "SELECT * FROM a ORDER BY id"),
+                ["1|q|1.50", "2|r|2.00"]
+            );
+            let a = create_of(s, "a");
+            assert!(a.contains("`id` int NOT NULL DEFAULT '0'"), "{a}");
+            assert!(
+                a.contains("`n` varchar(10)") && a.contains("COMMENT 'c'"),
+                "{a}"
+            );
+            assert!(!a.contains("PRIMARY KEY"), "{a}");
+            let b = create_of(s, "b");
+            assert!(b.find("`extra`").unwrap() < b.find("`id`").unwrap(), "{b}");
+            // MySQL says decimal(9,2); only the scale is known here.
+            assert!(
+                b.contains("`m` decimal(") && b.contains(",2) DEFAULT NULL"),
+                "{b}"
+            );
+            assert!(b.contains("KEY `n` (`n`)"), "{b}");
+            assert_eq!(rows(s, "SELECT * FROM u"), ["1"]);
+        },
+    );
+}
+
+#[test]
+fn create_table_select_leaves_nothing_behind_when_it_fails() {
+    let dir = TempDir::new("ctas_fail");
+    let path = dir.join("data");
+    {
+        let mut s = Session::open(&path).unwrap();
+        assert_eq!(
+            errno(
+                &mut s,
+                "CREATE TABLE t (v INT PRIMARY KEY) SELECT 1 AS v UNION ALL SELECT 1"
+            ),
+            1062
+        );
+        assert_eq!(
+            errno(&mut s, "CREATE TABLE t (z INT NOT NULL) SELECT 1 AS a"),
+            1364
+        );
+        assert_eq!(errno(&mut s, "CREATE TABLE t AS SELECT * FROM t"), 1146);
+        assert_eq!(
+            errno(&mut s, "CREATE TABLE t AS SELECT 1 AS a, 2 AS a"),
+            1060
+        );
+        assert!(rows(&mut s, "SHOW TABLES").is_empty());
+    }
+    let mut s = Session::open(&path).unwrap();
+    assert!(rows(&mut s, "SHOW TABLES").is_empty());
+}
+
+#[test]
+fn add_not_null_column_fills_rows_with_the_implicit_default() {
+    both(
+        "implicit",
+        |s| {
+            run(s, "CREATE TABLE p (k INT PRIMARY KEY)");
+            run(s, "INSERT INTO p VALUES (1), (2)");
+            run(
+                s,
+                "ALTER TABLE p ADD (g INT NOT NULL, h VARCHAR(5) NOT NULL), \
+                 ADD e ENUM('x','y') NOT NULL, ADD d DECIMAL(5,2) NOT NULL",
+            );
+        },
+        |s| {
+            assert_eq!(rows(s, "SELECT * FROM p WHERE k = 1"), ["1|0||x|0.00"]);
+        },
+    );
+}
+
+#[test]
+fn alter_table_reads_old_names_then_adds() {
+    both(
+        "multi",
+        |s| {
+            run(s, "CREATE TABLE m (a INT, b INT, c INT, KEY k (c))");
+            run(s, "INSERT INTO m VALUES (1, 2, 3)");
+            assert_eq!(
+                run(
+                    s,
+                    "ALTER TABLE m ADD c INT DEFAULT 9 FIRST, RENAME COLUMN a TO b, \
+                     CHANGE b a INT, DROP COLUMN c"
+                ),
+                0
+            );
+            assert_eq!(
+                s.last_info(),
+                Some("Records: 0  Duplicates: 0  Warnings: 0")
+            );
+            assert_eq!(errno(s, "ALTER TABLE m DROP COLUMN a, DROP COLUMN a"), 1091);
+            assert_eq!(
+                errno(s, "ALTER TABLE m DROP COLUMN a, MODIFY a BIGINT"),
+                1054
+            );
+            assert_eq!(run(s, "ALTER TABLE m MODIFY a BIGINT"), 1);
+        },
+        |s| {
+            assert_eq!(rows(s, "SELECT c, b, a FROM m"), ["9|1|2"]);
+        },
+    );
+}
+
+#[test]
+fn alter_table_adds_an_auto_increment_key_to_a_filled_table() {
+    both(
+        "autokey",
+        |s| {
+            run(s, "CREATE TABLE t (n VARCHAR(5))");
+            run(s, "INSERT INTO t VALUES ('a'), ('b')");
+            run(
+                s,
+                "ALTER TABLE t ADD id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST",
+            );
+        },
+        |s| {
+            assert_eq!(rows(s, "SELECT * FROM t ORDER BY id"), ["1|a", "2|b"]);
+            run(s, "INSERT INTO t (n) VALUES ('c')");
+            assert_eq!(rows(s, "SELECT id FROM t WHERE n = 'c'"), ["3"]);
+        },
+    );
+}
+
+#[test]
+fn alter_table_options() {
+    both(
+        "options",
+        |s| {
+            run(
+                s,
+                "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, n INT, KEY k (n))",
+            );
+            run(s, "INSERT INTO t VALUES (7, 1)");
+            run(
+                s,
+                "ALTER TABLE t AUTO_INCREMENT = 500, COMMENT = 'hello', ENGINE = InnoDB",
+            );
+            assert_eq!(
+                run(s, "ALTER TABLE t FORCE, ALGORITHM=INPLACE, LOCK=NONE"),
+                0
+            );
+            run(s, "ALTER TABLE t ORDER BY n");
+            assert_eq!(warning_codes(s), [1105]);
+            assert_eq!(
+                errno(s, "ALTER TABLE t MODIFY n BIGINT, ALGORITHM=INPLACE"),
+                1846
+            );
+            assert_eq!(
+                errno(s, "ALTER TABLE t ADD KEY j (n), ALGORITHM=INSTANT"),
+                1845
+            );
+            assert_eq!(errno(s, "ALTER TABLE t ENGINE = Nope"), 1286);
+        },
+        |s| {
+            let shown = create_of(s, "t");
+            assert!(shown.contains("AUTO_INCREMENT=500"), "{shown}");
+            assert!(shown.ends_with("COMMENT='hello'"), "{shown}");
+            run(s, "INSERT INTO t (n) VALUES (2)");
+            assert_eq!(rows(s, "SELECT MAX(id) FROM t"), ["500"]);
+            run(s, "ALTER TABLE t AUTO_INCREMENT = 1");
+            run(s, "INSERT INTO t (n) VALUES (3)");
+            assert_eq!(rows(s, "SELECT MAX(id) FROM t"), ["501"]);
+        },
+    );
+}
+
+#[test]
+fn column_type_synonyms_and_attributes() {
+    let mut s = Session::new();
+    run(
+        &mut s,
+        "CREATE TABLE y (a INT1, b INT2, c INT3, d MIDDLEINT, e INT8, f FLOAT4, g FLOAT8, \
+         h FIXED(5,2), i DEC, j CHARACTER VARYING(3), k LONG VARCHAR, l LONG VARBINARY, \
+         m NATIONAL CHARACTER(2), n NVARCHAR(4), o BOOL, p INT KEY, q DATETIME DEFAULT NOW(), \
+         r INT COLUMN_FORMAT DYNAMIC STORAGE DISK, t TIMESTAMP(3) DEFAULT LOCALTIME(3))",
+    );
+    assert!(warning_codes(&s).contains(&3720));
+    let shown = create_of(&mut s, "y");
+    for part in [
+        "`a` tinyint DEFAULT NULL",
+        "`d` mediumint",
+        "`e` bigint",
+        "`f` float",
+        "`g` double",
+        "`h` decimal(5,2)",
+        "`i` decimal(10,0)",
+        "`j` varchar(3)",
+        "`k` mediumtext",
+        "`l` mediumblob",
+        "`m` char(2) CHARACTER SET utf8mb3",
+        "`n` varchar(4) CHARACTER SET utf8mb3",
+        "`o` tinyint(1)",
+        "`p` int NOT NULL",
+        "`q` datetime DEFAULT CURRENT_TIMESTAMP",
+        "`t` timestamp(3) NULL DEFAULT CURRENT_TIMESTAMP(3)",
+        "PRIMARY KEY (`p`)",
+    ] {
+        assert!(shown.contains(part), "{part}\n{shown}");
+    }
+    run(&mut s, "CREATE TABLE w (a INT(11), b SERIAL)");
+    assert_eq!(warning_codes(&s), [1681]);
+}
+
+#[test]
+fn float_scale_unsigned_and_character_sets_check_values() {
+    let dir = TempDir::new("values");
+    let path = dir.join("data");
+    {
+        let mut s = Session::open(&path).unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE v (d DOUBLE(10,2), u DECIMAL(8,2) UNSIGNED, a VARCHAR(5) CHARACTER SET ascii, \
+             l VARCHAR(5) CHARACTER SET latin1, m VARCHAR(5) CHARACTER SET utf8mb3) \
+             COMMENT 'kept'",
+        );
+        run(
+            &mut s,
+            "INSERT INTO v VALUES (1.005e0 + 1.25, 1, 'ab', 'é€', 'é中')",
+        );
+    }
+    let check = |s: &mut Session| {
+        assert_eq!(rows(s, "SELECT d FROM v WHERE a = 'AB'"), ["2.25"]);
+        assert_eq!(errno(s, "INSERT INTO v (d) VALUES (1e9)"), 1264);
+        assert_eq!(errno(s, "INSERT INTO v (u) VALUES (-1)"), 1264);
+        assert_eq!(errno(s, "INSERT INTO v (a) VALUES ('é')"), 1366);
+        assert_eq!(errno(s, "INSERT INTO v (l) VALUES ('中')"), 1366);
+        assert_eq!(errno(s, "UPDATE v SET m = '😀'"), 1366);
+        let shown = create_of(s, "v");
+        for part in [
+            "`d` double(10,2)",
+            "`u` decimal(8,2) unsigned",
+            "`a` varchar(5) CHARACTER SET ascii COLLATE ascii_general_ci",
+            "`l` varchar(5) CHARACTER SET latin1 COLLATE latin1_swedish_ci",
+            "`m` varchar(5) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci",
+            "COMMENT='kept'",
+        ] {
+            assert!(shown.contains(part), "{part}\n{shown}");
+        }
+    };
+    check(&mut Session::open(&path).unwrap());
+    let mut imported = reimport(&path, &dir.join("imported"));
+    check(&mut imported);
+    run(
+        &mut imported,
+        "CREATE TABLE old (s VARCHAR(5)) DEFAULT CHARSET=latin1",
+    );
+    run(&mut imported, "ALTER TABLE old ADD t TEXT");
+    assert_eq!(
+        errno(&mut imported, "INSERT INTO old (t) VALUES ('中')"),
+        1366
+    );
+    assert!(create_of(&mut imported, "old").ends_with("DEFAULT CHARSET=latin1"));
+}
+
+#[test]
+fn index_attributes_are_kept() {
+    let dir = TempDir::new("index");
+    let path = dir.join("data");
+    {
+        let mut s = Session::open(&path).unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE i (id INT, a INT, b INT, PRIMARY KEY USING BTREE (id) COMMENT 'p', \
+             KEY k (a DESC, b) KEY_BLOCK_SIZE=8 COMMENT 'two')",
+        );
+        run(
+            &mut s,
+            "CREATE INDEX j USING BTREE ON i (b DESC) COMMENT 'one' ALGORITHM=INPLACE",
+        );
+        run(&mut s, "ALTER TABLE i ADD UNIQUE u USING HASH (a)");
+        run(&mut s, "ALTER TABLE i RENAME INDEX j TO j2");
+        run(&mut s, "ALTER TABLE i DROP COLUMN b");
+    }
+    let check = |s: &mut Session| {
+        let shown = create_of(s, "i");
+        for part in [
+            "PRIMARY KEY (`id`) USING BTREE COMMENT 'p'",
+            "UNIQUE KEY `u` (`a`) USING HASH",
+            "KEY `k` (`a` DESC) COMMENT 'two'",
+        ] {
+            assert!(shown.contains(part), "{part}\n{shown}");
+        }
+        assert!(!shown.contains("`j2`"), "{shown}");
+    };
+    check(&mut Session::open(&path).unwrap());
+    check(&mut reimport(&path, &dir.join("imported")));
+}
+
+#[test]
+fn show_create_table_writes_definitions_like_mysql() {
+    let mut s = Session::new();
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT DEFAULT 5, t TIMESTAMP, x TEXT, \
+         KEY (n), UNIQUE (t))",
+    );
+    let shown = create_of(&mut s, "t");
+    assert!(
+        shown.starts_with(
+            "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `n` int DEFAULT '5',\n  \
+             `t` timestamp NULL DEFAULT NULL,\n  `x` text"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.find("UNIQUE KEY `t`").unwrap() < shown.find("KEY `n`").unwrap(),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn table_maintenance_statements_report_like_mysql() {
+    both(
+        "maintenance",
+        |s| {
+            run(s, "CREATE TABLE t (id INT PRIMARY KEY, a INT, KEY k (a))");
+            run(s, "INSERT INTO t VALUES (1, 10), (2, NULL)");
+        },
+        |s| {
+            assert_eq!(rows(s, "CHECK TABLE t"), ["default.t|check|status|OK"]);
+            assert_eq!(
+                rows(s, "OPTIMIZE TABLE t"),
+                [
+                    "default.t|optimize|note|Table does not support optimize, \
+                     doing recreate + analyze instead",
+                    "default.t|optimize|status|OK"
+                ]
+            );
+            assert_eq!(
+                rows(s, "REPAIR TABLE t"),
+                ["default.t|repair|note|The storage engine for the table doesn't support repair"]
+            );
+            assert_eq!(
+                rows(s, "CHECK TABLE gone"),
+                [
+                    "default.gone|check|Error|Table 'default.gone' doesn't exist",
+                    "default.gone|check|status|Operation failed"
+                ]
+            );
+            let before = rows(s, "CHECKSUM TABLE t");
+            run(s, "ALTER TABLE t FORCE");
+            assert_eq!(rows(s, "CHECKSUM TABLE t"), before);
+            run(s, "UPDATE t SET a = 11 WHERE id = 1");
+            assert_ne!(rows(s, "CHECKSUM TABLE t"), before);
+            run(s, "UPDATE t SET a = 10 WHERE id = 1");
+            assert_eq!(rows(s, "SELECT id FROM t WHERE a = 10"), ["1"]);
+        },
+    );
+}
+
+#[test]
+fn view_statements_and_drop_notes() {
+    both(
+        "views",
+        |s| {
+            run(s, "CREATE VIEW v AS SELECT 1 AS a");
+            run(s, "ALTER VIEW v AS SELECT 2 AS b");
+            assert_eq!(errno(s, "ALTER VIEW nov AS SELECT 2"), 1146);
+            run(s, "CREATE TABLE c (a INT)");
+            run(s, "RENAME TABLE v TO w, c TO v, w TO c");
+            run(s, "DROP TABLES IF EXISTS z1, z2");
+            assert_eq!(warning_codes(s), [1051, 1051]);
+            run(s, "DROP VIEW IF EXISTS z1");
+            assert_eq!(warning_codes(s), [1051]);
+        },
+        |s| {
+            assert_eq!(rows(s, "SELECT b FROM c"), ["2"]);
+            assert!(rows(s, "SELECT a FROM v").is_empty());
+        },
+    );
+}
+
+#[test]
+fn alter_table_nulls_and_missing_columns_fail_like_mysql() {
+    both(
+        "nulls",
+        |s| {
+            run(s, "CREATE TABLE p (id INT PRIMARY KEY, a INT)");
+            run(s, "INSERT INTO p VALUES (1, NULL)");
+        },
+        |s| {
+            assert_eq!(errno(s, "ALTER TABLE p MODIFY a BIGINT NOT NULL"), 1265);
+            assert_eq!(errno(s, "ALTER TABLE p MODIFY a INT NOT NULL"), 1138);
+            assert_eq!(errno(s, "ALTER TABLE p DROP COLUMN zz"), 1091);
+        },
+    );
+}

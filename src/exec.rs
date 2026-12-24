@@ -1,3 +1,4 @@
+mod column_rules;
 mod correlated;
 mod first_rows;
 mod functions;
@@ -2551,6 +2552,7 @@ fn schema_from_column_metas(
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
         default_collation: Collation::Utf8mb4Bin,
+        extra: None,
     })
 }
 
@@ -4205,6 +4207,16 @@ fn coerce_text(
 }
 
 pub fn coerce_for_column(
+    val: EvalValue<'_>,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    let value = coerce_to_column_type(val, col, row_num, strict_mode)?;
+    column_rules::apply(value, col, row_num, strict_mode)
+}
+
+fn coerce_to_column_type(
     val: EvalValue<'_>,
     col: &ColumnDef,
     row_num: usize,
@@ -36960,6 +36972,7 @@ mod tests {
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
                 default_collation: Collation::Utf8mb4Bin,
+                extra: None,
             })
         };
         let mut info = BTreeMap::new();

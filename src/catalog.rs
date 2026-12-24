@@ -32,6 +32,11 @@ use crate::types::{
     format_time_fsp, lob_type_name,
 };
 
+mod table_extra;
+pub use table_extra::{
+    IndexAlgorithm, IndexExtra, TableExtra, charset_has, legacy_charset, legacy_collation,
+};
+
 /// Mutable borrows of an in-memory catalog's table and view maps.
 pub type InMemoryTablesAndViewsMut<'a> = (
     &'a mut BTreeMap<String, Table>,
@@ -65,9 +70,25 @@ pub struct ColumnExtra {
     /// The source of `DEFAULT (expr)`.
     pub default_expr: Option<String>,
     pub comment: String,
+    /// `(M, D)` of `DOUBLE(M,D)` / `FLOAT(M,D)`: values are rounded to `D` decimals.
+    pub float_scale: Option<(u8, u8)>,
+    /// The collation of a column whose `CHARACTER SET` is not `utf8mb4` or `binary`.
+    pub legacy_collation: Option<&'static str>,
+    /// `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE`: negative values are out of range.
+    pub unsigned: bool,
 }
 
 impl ColumnDef {
+    pub fn set_legacy_collation(&mut self, legacy: Option<&'static str>) {
+        if legacy.is_none() && self.extra.is_none() {
+            return;
+        }
+        self.extra.get_or_insert_default().legacy_collation = legacy;
+        if self.extra.as_deref() == Some(&ColumnExtra::default()) {
+            self.extra = None;
+        }
+    }
+
     pub fn on_update_now(&self) -> bool {
         self.extra.as_ref().is_some_and(|e| e.on_update_now)
     }
@@ -78,6 +99,27 @@ impl ColumnDef {
 
     pub fn comment(&self) -> &str {
         self.extra.as_ref().map_or("", |e| e.comment.as_str())
+    }
+
+    /// A type that is not an integer, with `(M,D)` and `unsigned`.
+    fn render_number(&self, base: &str) -> String {
+        let extra = self.extra.as_deref();
+        let mut sql = base.to_owned();
+        if let Some((m, d)) = extra.and_then(|e| e.float_scale) {
+            sql.push_str(&format!("({m},{d})"));
+        }
+        if extra.is_some_and(|e| e.unsigned) {
+            sql.push_str(" unsigned");
+        }
+        sql
+    }
+
+    /// The character set and collation that MySQL names for a text column.
+    pub fn charset_and_collation(&self) -> (&'static str, &'static str) {
+        match self.extra.as_deref().and_then(|e| e.legacy_collation) {
+            Some(legacy) => (charset_of(legacy), legacy),
+            None => (self.collation.charset_name(), self.collation.name()),
+        }
     }
 
     /// Renders the SQL data type specification for this column (used by `SHOW CREATE TABLE`,
@@ -101,6 +143,10 @@ impl ColumnDef {
             s
         };
         match self.col_type {
+            // MySQL still shows the width that marks a boolean.
+            ColumnType::TinyInt if self.display_width == Some(1) && !self.zerofill => {
+                "tinyint(1)".to_owned()
+            }
             ColumnType::TinyInt => "tinyint".to_owned(),
             ColumnType::TinyIntUnsigned => unsigned_zf("tinyint", true),
             ColumnType::SmallInt => "smallint".to_owned(),
@@ -111,21 +157,11 @@ impl ColumnDef {
             ColumnType::IntUnsigned => unsigned_zf("int", true),
             ColumnType::BigInt => "bigint".to_owned(),
             ColumnType::BigIntUnsigned => unsigned_zf("bigint", true),
-            ColumnType::Float => {
-                if self.zerofill {
-                    "float unsigned zerofill".to_owned()
-                } else {
-                    "float".to_owned()
-                }
+            ColumnType::Float => self.render_number("float"),
+            ColumnType::Double => self.render_number("double"),
+            ColumnType::Decimal { precision, scale } => {
+                self.render_number(&format!("decimal({precision},{scale})"))
             }
-            ColumnType::Double => {
-                if self.zerofill {
-                    "double unsigned zerofill".to_owned()
-                } else {
-                    "double".to_owned()
-                }
-            }
-            ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
             ColumnType::Date => "date".to_owned(),
             ColumnType::DateTime => {
                 let fsp = if self.default_current_timestamp {
@@ -664,9 +700,109 @@ pub struct TableSchema {
     pub check_constraints: Vec<CheckConstraintDef>,
     /// Table-level default collation (`Collation::Utf8mb4Bin` for V1–V7 compat).
     pub default_collation: Collation,
+    /// Table comment, legacy character set and index attributes (Catalog V12+).
+    pub extra: Option<Box<TableExtra>>,
 }
 
 impl TableSchema {
+    pub fn comment(&self) -> &str {
+        self.extra.as_ref().map_or("", |e| e.comment.as_str())
+    }
+
+    /// The attributes of the index called `name` (`PRIMARY` for the primary key).
+    pub fn index_extra(&self, name: &str) -> Option<&IndexExtra> {
+        self.extra
+            .as_ref()?
+            .indexes
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, e)| e)
+    }
+
+    /// Replaces the attributes of the index `name`; the default value removes them.
+    pub fn set_index_extra(&mut self, name: &str, value: IndexExtra) {
+        if value == IndexExtra::default() && self.extra.is_none() {
+            return;
+        }
+        let extra = self.extra.get_or_insert_default();
+        extra.indexes.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        if value != IndexExtra::default() {
+            extra.indexes.push((name.to_owned(), value));
+        }
+        self.drop_empty_extra();
+    }
+
+    /// Forgets the attributes of indexes that are gone, and keeps `DESC` with its column when a
+    /// key lost or moved columns since `before`. Returns whether anything changed.
+    pub fn reconcile_index_extras(&mut self, before: &TableSchema) -> bool {
+        fn key<'a>(schema: &'a TableSchema, name: &str) -> Option<Vec<&'a str>> {
+            let columns = if name.eq_ignore_ascii_case("PRIMARY") {
+                schema.has_pk().then(|| schema.pk_cols())?
+            } else {
+                &schema.find_index(name)?.1.columns
+            };
+            Some(
+                columns
+                    .iter()
+                    .map(|&c| schema.columns[c].name.as_str())
+                    .collect(),
+            )
+        }
+        let Some(extra) = &before.extra else {
+            return false;
+        };
+        let mut changed = false;
+        for (name, old) in &extra.indexes {
+            // A rename of the index has moved its attributes already.
+            if self.index_extra(name) != Some(old) {
+                continue;
+            }
+            let mut new = old.clone();
+            match (key(before, name), key(self, name)) {
+                (_, None) => new = IndexExtra::default(),
+                (Some(was), Some(now)) if was.len() != now.len() => {
+                    new.descending = now
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, column)| {
+                            was.iter().enumerate().any(|(i, w)| {
+                                w == *column && i < 64 && old.descending & (1 << i) != 0
+                            })
+                        })
+                        .fold(0, |mask, (i, _)| mask | (1 << i.min(63)));
+                }
+                _ => continue,
+            }
+            if new != *old {
+                self.set_index_extra(name, new);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn set_comment(&mut self, comment: &str) {
+        if !comment.is_empty() || self.extra.is_some() {
+            comment.clone_into(&mut self.extra.get_or_insert_default().comment);
+            self.drop_empty_extra();
+        }
+    }
+
+    /// The legacy character set that new columns of the table use.
+    pub fn set_charset(&mut self, legacy: Option<&'static str>) {
+        if legacy.is_none() && self.extra.is_none() {
+            return;
+        }
+        self.extra.get_or_insert_default().charset = legacy;
+        self.drop_empty_extra();
+    }
+
+    fn drop_empty_extra(&mut self) {
+        if self.extra.as_deref() == Some(&TableExtra::default()) {
+            self.extra = None;
+        }
+    }
+
     /// Returns `true` when this table has either a single-column or composite `PRIMARY KEY`.
     #[inline]
     pub fn has_pk(&self) -> bool {
@@ -788,19 +924,31 @@ impl TableSchema {
                 + self.check_constraints.len()
                 + 1,
         );
+        let (table_charset, table_collation) = self.charset_and_collation();
+        // A column says its collation when the table's is not the one the character set implies.
+        let implied = match legacy_charset(table_charset) {
+            Some(default) => default == table_collation,
+            None => self.default_collation.is_default_for_charset(),
+        };
         for (idx, col) in self.columns.iter().enumerate() {
             let type_sql = col.render_type_sql();
-            let collate_sql =
-                if col.col_type.is_text_like() && (col.collation != self.default_collation) {
-                    format!(
-                        " CHARACTER SET {} COLLATE {}",
-                        col.collation.charset_name(),
-                        col.collation.name()
-                    )
-                } else {
-                    String::new()
-                };
-            let null_sql = if col.not_null { " NOT NULL" } else { "" };
+            let (charset, collation) = col.charset_and_collation();
+            let collate_sql = if !col.col_type.is_text_like() {
+                String::new()
+            } else if collation != table_collation {
+                format!(" CHARACTER SET {charset} COLLATE {collation}")
+            } else if !implied {
+                format!(" COLLATE {collation}")
+            } else {
+                String::new()
+            };
+            let null_sql = if col.not_null {
+                " NOT NULL"
+            } else if col.col_type == ColumnType::Timestamp {
+                " NULL"
+            } else {
+                ""
+            };
             let default_sql = if col.default_current_timestamp {
                 let eff_fsp = col.temporal_fsp.max(col.default_current_timestamp_fsp);
                 if eff_fsp > 0 {
@@ -812,8 +960,17 @@ impl TableSchema {
                 format!(" DEFAULT ({expr})")
             } else {
                 match self.column_default(idx) {
-                    Some(val) => format!(" DEFAULT {}", format_sql_literal(val)),
-                    None => String::new(),
+                    Some(val) => format!(" DEFAULT {}", default_literal(val)),
+                    None if col.not_null
+                        || col.auto_increment
+                        || matches!(
+                            col.col_type,
+                            ColumnType::Text | ColumnType::Blob | ColumnType::Json
+                        ) =>
+                    {
+                        String::new()
+                    }
+                    None => " DEFAULT NULL".to_owned(),
                 }
             };
             let auto_inc_sql = if col.auto_increment {
@@ -839,29 +996,16 @@ impl TableSchema {
         }
         let pk_cols = self.pk_cols();
         if !pk_cols.is_empty() {
-            let pk_list = pk_cols
-                .iter()
-                .map(|&c| quote_ident(&self.columns[c].name))
-                .collect::<Vec<_>>()
-                .join(",");
-            lines.push(format!("  PRIMARY KEY ({pk_list})"));
+            let parts = self.index_parts_sql("PRIMARY", pk_cols);
+            lines.push(format!("  PRIMARY KEY {parts}"));
         }
         if include_secondary_indexes {
-            for idx in &self.indexes {
-                let col_list = idx
-                    .columns
-                    .iter()
-                    .map(|&c| quote_ident(&self.columns[c].name))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                if idx.unique {
-                    lines.push(format!(
-                        "  UNIQUE KEY {} ({col_list})",
-                        quote_ident(&idx.name)
-                    ));
-                } else {
-                    lines.push(format!("  KEY {} ({col_list})", quote_ident(&idx.name)));
-                }
+            // MySQL lists unique keys first.
+            let unique = self.indexes.iter().filter(|i| i.unique);
+            for idx in unique.chain(self.indexes.iter().filter(|i| !i.unique)) {
+                let kind = if idx.unique { "UNIQUE KEY" } else { "KEY" };
+                let parts = self.index_parts_sql(&idx.name, &idx.columns);
+                lines.push(format!("  {kind} {} {parts}", quote_ident(&idx.name)));
             }
         }
         for fk in &self.foreign_keys {
@@ -881,15 +1025,19 @@ impl TableSchema {
                 Some(db) => format!("{}.{}", quote_ident(db), quote_ident(&fk.ref_table)),
                 None => quote_ident(&fk.ref_table),
             };
+            let on_delete_sql = if fk.on_delete != OnDeleteAction::Restrict {
+                format!(" ON DELETE {}", fk.on_delete.as_sql())
+            } else {
+                String::new()
+            };
             let on_update_sql = if fk.on_update != OnDeleteAction::Restrict {
                 format!(" ON UPDATE {}", fk.on_update.as_sql())
             } else {
                 String::new()
             };
             lines.push(format!(
-                "  CONSTRAINT {} FOREIGN KEY ({fk_cols}) REFERENCES {ref_target} ({ref_cols}) ON DELETE {}{on_update_sql}",
+                "  CONSTRAINT {} FOREIGN KEY ({fk_cols}) REFERENCES {ref_target} ({ref_cols}){on_delete_sql}{on_update_sql}",
                 quote_ident(&fk.name),
-                fk.on_delete.as_sql(),
             ));
         }
         for chk in &self.check_constraints {
@@ -909,16 +1057,86 @@ impl TableSchema {
             String::new()
         };
         // Replaying this DDL may inherit a different database default, even for utf8mb4_bin.
-        let charset_tail = format!(
-            " DEFAULT CHARSET={} COLLATE={}",
-            self.default_collation.charset_name(),
-            self.default_collation.name()
-        );
+        let mut tail = format!(" ENGINE=InnoDB{auto_inc_tail} DEFAULT CHARSET={table_charset}");
+        if legacy_charset(table_charset) != Some(table_collation) {
+            tail.push_str(" COLLATE=");
+            tail.push_str(table_collation);
+        }
+        if !self.comment().is_empty() {
+            let comment = format_sql_literal(&Value::Text(self.comment().into()));
+            tail.push_str(" COMMENT=");
+            tail.push_str(&comment);
+        }
         format!(
-            "CREATE TABLE {} (\n{}\n){auto_inc_tail}{charset_tail}",
+            "CREATE TABLE {} (\n{}\n){tail}",
             quote_ident(&self.name),
             lines.join(",\n")
         )
+    }
+
+    /// The character set and collation that MySQL names for the table's default.
+    pub fn charset_and_collation(&self) -> (&'static str, &'static str) {
+        match self.extra.as_deref().and_then(|e| e.charset) {
+            Some(legacy) => (charset_of(legacy), legacy),
+            None => (
+                self.default_collation.charset_name(),
+                self.default_collation.name(),
+            ),
+        }
+    }
+
+    /// `(columns) [USING x] [COMMENT 'text']` of the index `name`.
+    pub fn index_parts_sql(&self, name: &str, columns: &[usize]) -> String {
+        let extra = self.index_extra(name);
+        let parts = columns
+            .iter()
+            .enumerate()
+            .map(|(position, &c)| {
+                let descending =
+                    extra.is_some_and(|e| position < 64 && e.descending & (1 << position) != 0);
+                format!(
+                    "`{}`{}",
+                    self.columns[c].name.replace('`', "``"),
+                    if descending { " DESC" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut sql = format!("({parts})");
+        if let Some(extra) = extra {
+            match extra.using {
+                Some(IndexAlgorithm::BTree) => sql.push_str(" USING BTREE"),
+                Some(IndexAlgorithm::Hash) => sql.push_str(" USING HASH"),
+                None => {}
+            }
+            if !extra.comment.is_empty() {
+                let comment = format_sql_literal(&Value::Text(extra.comment.clone()));
+                sql.push_str(" COMMENT ");
+                sql.push_str(&comment);
+            }
+        }
+        sql
+    }
+}
+
+/// The character set a legacy collation belongs to.
+fn charset_of(collation: &'static str) -> &'static str {
+    collation.split('_').next().unwrap_or(collation)
+}
+
+/// A literal `DEFAULT` as `SHOW CREATE TABLE` writes it: quoted, apart from bit and hex values.
+fn default_literal(value: &Value) -> String {
+    match value {
+        Value::TinyInt(_)
+        | Value::SmallInt(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::UInt(_)
+        | Value::Float32(_)
+        | Value::Float(_)
+        | Value::Decimal(_)
+        | Value::Year(_) => format!("'{}'", format_sql_literal(value)),
+        _ => format_sql_literal(value),
     }
 }
 
@@ -3021,6 +3239,16 @@ impl SharedCatalog {
             .min(u128::from(u64::MAX)) as u64
     }
 
+    /// Makes `next` the next `AUTO_INCREMENT` value of `table_id`.
+    pub fn set_auto_inc(&self, table_id: u32, next: u64) {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(table_id, u128::from(next.max(1)));
+        self.auto_inc_dirty.store(true, Ordering::Release);
+    }
+
     /// Advances the tracked `AUTO_INCREMENT` high-water mark for `table_id` past `val`.
     pub fn observe_auto_inc(&self, table_id: u32, val: u64) {
         let mut map = self
@@ -3895,6 +4123,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         };
         let ddl = schema.render_create_table_ddl_with_auto_inc(true, None);
         assert!(
@@ -3911,7 +4140,7 @@ mod tests {
             "unexpected ddl:\n{ddl}"
         );
         assert!(
-            ddl.contains("`plain_dt3` datetime(3),") || ddl.contains("`plain_dt3` datetime(3)\n"),
+            ddl.contains("`plain_dt3` datetime(3) DEFAULT NULL"),
             "unexpected ddl:\n{ddl}"
         );
     }

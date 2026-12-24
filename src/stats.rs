@@ -1426,6 +1426,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         }
     }
 
@@ -1609,6 +1610,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         };
 
         let prefix = "p".repeat(64);

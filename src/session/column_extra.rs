@@ -42,6 +42,9 @@ pub(crate) fn column_extra(
         on_update_now: column.on_update_now.is_some(),
         default_expr: column.default_expr.as_ref().map(|d| d.sql.to_string()),
         comment: column.comment.clone(),
+        float_scale: column.float_scale,
+        legacy_collation: column.legacy_collation,
+        unsigned: column.unsigned_number,
     };
     Ok((extra != ColumnExtra::default()).then(|| Box::new(extra)))
 }

@@ -1,4 +1,5 @@
 pub mod btree;
+mod check_table;
 mod column_extras;
 pub mod format;
 pub mod lock_mgr;
@@ -7,6 +8,7 @@ pub(crate) mod ordered;
 pub mod pager;
 pub mod replwal;
 pub mod standby;
+mod table_extras;
 pub mod tx;
 pub mod wal;
 
@@ -80,6 +82,8 @@ const CATALOG_FORMAT_VERSION: u32 = 10;
 /// Written only when a column has a `ColumnExtra`, so that a data directory without one stays
 /// readable by older builds, and one with it is refused by them.
 const CATALOG_FORMAT_VERSION_V11: u32 = 11;
+/// Written only when a table needs the V12 section.
+const CATALOG_FORMAT_VERSION_V12: u32 = 12;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -6221,7 +6225,9 @@ fn encode_catalog(
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
     );
-    let version = if column_extras::any(entries) {
+    let version = if table_extras::any(entries) {
+        CATALOG_FORMAT_VERSION_V12
+    } else if column_extras::any(entries) {
         CATALOG_FORMAT_VERSION_V11
     } else {
         CATALOG_FORMAT_VERSION
@@ -6576,6 +6582,9 @@ fn encode_catalog(
     if version >= CATALOG_FORMAT_VERSION_V11 {
         column_extras::encode(&mut out, entries)?;
     }
+    if version >= CATALOG_FORMAT_VERSION_V12 {
+        table_extras::encode(&mut out, entries);
+    }
 
     Ok(out)
 }
@@ -6604,7 +6613,7 @@ fn decode_catalog(
     let mut pos = 0usize;
     let ver_bytes = read_exact_slice(&mut pos, 4)?;
     let ver = u32::from_le_bytes([ver_bytes[0], ver_bytes[1], ver_bytes[2], ver_bytes[3]]);
-    if !(CATALOG_FORMAT_VERSION_V1..=CATALOG_FORMAT_VERSION_V11).contains(&ver) {
+    if !(CATALOG_FORMAT_VERSION_V1..=CATALOG_FORMAT_VERSION_V12).contains(&ver) {
         return Err(corrupt(format!(
             "unsupported catalog payload version {ver}"
         )));
@@ -7337,6 +7346,7 @@ fn decode_catalog(
             foreign_keys,
             check_constraints,
             default_collation,
+            extra: None,
         };
         if entries
             .insert(
@@ -7634,6 +7644,9 @@ fn decode_catalog(
 
     if ver >= CATALOG_FORMAT_VERSION_V11 {
         column_extras::decode(bytes, &mut pos, &mut entries, catalog_root)?;
+    }
+    if ver >= CATALOG_FORMAT_VERSION_V12 {
+        table_extras::decode(bytes, &mut pos, &mut entries, catalog_root)?;
     }
 
     if pos != bytes.len() {
@@ -8007,6 +8020,7 @@ mod tests {
                 expr_sql: "active >= 0".to_owned(),
             }],
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         };
         v5_entries.insert(
             "orders".to_owned(),
@@ -8076,6 +8090,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         };
         v5_entries.insert(
             "memberships".to_owned(),
@@ -8113,6 +8128,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         };
         v5_entries.insert(
             "audit_log".to_owned(),
@@ -8540,6 +8556,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         };
 
         assert_eq!(select_layout_mode(&schema), TableLayoutMode::RowId);
@@ -8786,6 +8803,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
+            extra: None,
         };
 
         let populate_large = |store: &mut PersistentStore| {
@@ -9017,6 +9035,7 @@ mod tests {
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
                 default_collation: Collation::Utf8mb4Bin,
+                extra: None,
             };
             store
                 .create_table(drop_schema.clone())
@@ -9109,6 +9128,7 @@ mod tests {
                     foreign_keys: Vec::new(),
                     check_constraints: Vec::new(),
                     default_collation: Collation::Utf8mb4Bin,
+                    extra: None,
                 };
                 store
                     .create_table(s)
@@ -9211,6 +9231,7 @@ mod tests {
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
                 default_collation: Collation::Utf8mb4Bin,
+                extra: None,
             },
         };
         let mut entries = BTreeMap::new();
@@ -9374,6 +9395,7 @@ mod tests {
                     foreign_keys: Vec::new(),
                     check_constraints: Vec::new(),
                     default_collation: Collation::Utf8mb4Bin,
+                    extra: None,
                 })
                 .expect("create table");
             store.checkpoint().expect("archive gen 1");
