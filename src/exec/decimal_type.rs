@@ -68,9 +68,13 @@ fn of_operation(op: BinaryOp, (p1, s1): Size, (p2, s2): Size) -> Size {
                 s1.saturating_add(increment),
             )
         }
-        BinaryOp::Mul => (p1.saturating_add(p2), s1 + s2),
+        BinaryOp::Mul => (p1.saturating_add(p2), s1.saturating_add(s2)),
         BinaryOp::Mod => (p1.max(p2), s1.max(s2)),
-        _ => (whole1.max(whole2) + 1 + s1.max(s2), s1.max(s2)),
+        _ => {
+            let scale = s1.max(s2);
+            let whole = whole1.max(whole2).saturating_add(1);
+            (whole.saturating_add(scale), scale)
+        }
     }
 }
 
@@ -147,16 +151,23 @@ pub(super) fn rounded((precision, scale): Size, places: Option<i128>) -> ColumnT
     let kept = places.clamp(0, i128::from(scale)) as u8;
     // `9.9` can become `10`.
     let carry = places < i128::from(scale) || places == 0;
-    of_size((precision - (scale - kept) + u8::from(carry), kept))
+    of_size((
+        precision
+            .saturating_sub(scale - kept)
+            .saturating_add(u8::from(carry)),
+        kept,
+    ))
 }
 
 /// The type of `FLOOR` and `CEIL` for a `DECIMAL`. A short one gives a `BIGINT`.
 pub(super) fn whole((precision, scale): Size) -> ColumnType {
-    let digits = precision.saturating_sub(scale);
-    if digits + u8::from(scale > 0) < 19 {
+    let digits = precision
+        .saturating_sub(scale)
+        .saturating_add(u8::from(scale > 0));
+    if digits < 19 {
         return ColumnType::BigInt;
     }
-    of_size((digits + u8::from(scale > 0), 0))
+    of_size((digits, 0))
 }
 
 /// The type of the literal `text`, which is `number`.

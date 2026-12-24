@@ -32,7 +32,7 @@ impl KeyTable {
     }
 
     /// Memory that the keys take.
-    pub(super) fn bytes(&self) -> usize {
+    pub(in crate::exec) fn bytes(&self) -> usize {
         self.bytes.len() + self.len() * Self::ENTRY_BYTES
     }
 

@@ -7,6 +7,7 @@ use super::*;
 use crate::ast::{CreateSource, SelectProjectionItem, TableSource};
 use crate::types::ColumnMeta;
 
+#[derive(Debug)]
 pub(crate) struct DerivedColumn {
     pub column: ColumnDef,
     pub default: Option<Value>,
@@ -131,6 +132,7 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         float_scale: None,
         legacy_collation: None,
         unsigned_number: false,
+        invisible: false,
     }
 }
 
@@ -167,6 +169,35 @@ impl Session {
             .collect()
     }
 
+    /// Runs the query with its rows locked, so that it waits for those that others are changing.
+    /// The locks are gone before the table is made: that needs the schema lock, for which nobody
+    /// may wait with row locks.
+    fn query_for_new_table(
+        &mut self,
+        query: &QueryBody<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        if let CatalogBackend::Shared(sc) = &self.catalog {
+            self.active_tx = Some(ActiveTx::concurrent(sc));
+        }
+        let output = self.read_and_lock(|sess| {
+            // The snapshot of the attempt before.
+            if let Some(ActiveTxState::Concurrent(tx)) =
+                sess.active_tx.as_mut().map(|tx| &mut tx.state)
+            {
+                tx.read_view = None;
+            }
+            sess.exec_query_stmt(QueryRef::Body(query), params)
+        });
+        if matches!(self.catalog, CatalogBackend::Shared(_)) {
+            match &output {
+                Ok(_) => self.commit_active_tx()?,
+                Err(_) => self.active_tx = None,
+            }
+        }
+        output
+    }
+
     /// Runs the query and works out the columns that its result gives the new table.
     pub(crate) fn ctas_columns(
         &mut self,
@@ -175,11 +206,22 @@ impl Session {
         params: &[Value],
     ) -> Result<(Vec<DerivedColumn>, Vec<Vec<Value>>), SqlError> {
         let text_rows = self.text_rows.take();
-        let output = self.exec_query_stmt(QueryRef::Body(&source.query), params);
+        let output = self.query_for_new_table(&source.query, params);
         self.text_rows = text_rows;
         let QueryOutput::Rows { columns, rows } = output? else {
             return Err(SqlError::unsupported("CREATE TABLE needs a query", None));
         };
+        Ok(self.derive_columns(source, table_collation, columns, rows))
+    }
+
+    /// The columns that the result `rows` of the query gives the new table, and `rows`.
+    pub(crate) fn derive_columns(
+        &self,
+        source: &CreateSource<'_>,
+        table_collation: Collation,
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<Value>>,
+    ) -> (Vec<DerivedColumn>, Vec<Vec<Value>>) {
         let tables = self.ctas_source_tables(&source.query);
         let mut derived = columns
             .iter()
@@ -198,7 +240,7 @@ impl Session {
         for (position, found) in derived.iter_mut().enumerate() {
             fit_values(&mut found.column, rows.iter().map(|row| &row[position]));
         }
-        Ok((derived, rows))
+        (derived, rows)
     }
 }
 
@@ -296,6 +338,7 @@ fn derive_column(
         column.not_null = meta.not_null;
         column.primary_key = false;
         column.auto_increment = false;
+        column.set_invisible(false);
         let default = if definition.auto_increment {
             expression_default(&column)
         } else {

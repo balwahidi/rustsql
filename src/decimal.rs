@@ -646,6 +646,10 @@ impl DecimalVal {
             }
             let scale = self.scale.max(other.scale);
             if scale <= SMALL_DIGITS {
+                let at = |n: i128, digits: u8| n.checked_mul(pow10_i128(scale - digits));
+                if let (Some(a), Some(b)) = (at(a, self.scale), at(b, other.scale)) {
+                    return a.cmp(&b);
+                }
                 let (a_unit, b_unit) = (pow10_i128(self.scale), pow10_i128(other.scale));
                 return (a / a_unit).cmp(&(b / b_unit)).then_with(|| {
                     let a = a % a_unit * pow10_i128(scale - self.scale);

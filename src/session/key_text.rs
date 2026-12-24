@@ -9,7 +9,7 @@ use crate::types::{ColumnType, Value};
 /// MySQL shows no more of a key.
 const MAX_BYTES: usize = 64;
 
-pub(crate) fn primary_key(schema: &TableSchema, row: &[Value]) -> String {
+pub(super) fn primary_key_text(schema: &TableSchema, row: &[Value]) -> String {
     let mut out = String::new();
     for &col in schema.pk_cols() {
         push_column(&mut out, schema, row, col, None);
@@ -17,7 +17,7 @@ pub(crate) fn primary_key(schema: &TableSchema, row: &[Value]) -> String {
     finish(out)
 }
 
-pub(super) fn index_key(schema: &TableSchema, index: &IndexDef, row: &[Value]) -> String {
+pub(super) fn index_key_text(schema: &TableSchema, index: &IndexDef, row: &[Value]) -> String {
     let mut out = String::new();
     for part in &index.key_parts {
         match part {

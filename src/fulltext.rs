@@ -5,9 +5,13 @@ use crate::catalog::{IndexDef, IndexKeyPart, TableSchema};
 use crate::collation::Collation;
 use crate::error::SqlError;
 use crate::storage::btree::BTree;
-use crate::storage::format::{MAX_KEY_BYTES, StorageError, next_prefix_key};
+use crate::storage::format::{StorageError, next_prefix_key};
 use crate::storage::pager::PageAccess;
 use crate::types::Value;
+
+/// A word that would make a longer key than this is not indexed. Changing it would need a rebuild of
+/// the existing indexes.
+const MAX_WORD_KEY_BYTES: usize = 1536;
 
 /// Minimum token length (in Unicode scalar values) indexed by FULLTEXT.
 pub const MIN_TOKEN_LEN: usize = 3;
@@ -336,7 +340,7 @@ pub fn tokenize_row_doc(
         if let Some(Value::Text(s)) = row.get(col_idx) {
             for tok in tokenize_text_as(s, word_collation) {
                 let esc_len = escape_token(&tok).len();
-                if 2usize.saturating_add(esc_len).saturating_add(locator_len) > MAX_KEY_BYTES {
+                if 2usize.saturating_add(esc_len).saturating_add(locator_len) > MAX_WORD_KEY_BYTES {
                     continue;
                 }
                 let entry = doc.term_freqs.entry(tok).or_insert(0);
@@ -925,7 +929,7 @@ impl<'a> FtMvccOverlay<'a> {
     }
 
     /// Builds an MVCC delta overlay, optionally overriding the locator length used for the
-    /// `MAX_KEY_BYTES` token budget (e.g., `Some(8)` on wide-PK `RowId` tables whose synthetic
+    /// `MAX_WORD_KEY_BYTES` token budget (e.g., `Some(8)` on wide-PK `RowId` tables whose synthetic
     /// MVCC key `[0xFF || raw_pk]` is longer than the physical 8-byte RowID locator).
     pub fn from_raw_delta_with_loc_len(
         idx: &'a IndexDef,
@@ -1453,6 +1457,7 @@ where
 mod tests {
     use super::*;
     use crate::catalog::{ColumnDef, TableSchema};
+    use crate::storage::format::MAX_KEY_BYTES;
     use crate::types::ColumnType;
 
     fn make_col(name: &str, col_type: ColumnType, not_null: bool, primary_key: bool) -> ColumnDef {

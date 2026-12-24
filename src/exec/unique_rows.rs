@@ -14,6 +14,8 @@ pub(super) struct UniqueRows {
     numbers: Numbers,
     /// The key of the row looked for last.
     key: Vec<u8>,
+    /// For the keys. The rows are counted by whoever adds them.
+    memory: Charge,
 }
 
 /// The position of each row.
@@ -45,7 +47,7 @@ fn as_int(row: &[EvalValue<'_>]) -> Option<Option<i64>> {
 
 impl UniqueRows {
     /// Strings are equal if they are in the collation of their column.
-    pub(super) fn new(collations: Vec<Collation>) -> Self {
+    pub(super) fn new(collations: Vec<Collation>, ctx: EvalCtx<'_>) -> Self {
         Self {
             rows: Vec::new(),
             numbers: if collations.len() == 1 {
@@ -55,6 +57,7 @@ impl UniqueRows {
             },
             collations,
             key: Vec::new(),
+            memory: memory_charge(ctx),
         }
     }
 
@@ -144,6 +147,13 @@ impl UniqueRows {
     pub(super) fn insert(&mut self, row: Vec<Value>) -> Result<Option<usize>, SqlError> {
         let found = self.look_up_values(&row, true)?;
         if found.is_none() {
+            let bytes = match &self.numbers {
+                Numbers::Ints(numbers) => numbers.len() * size_of::<(Option<i64>, u32, u64)>(),
+                Numbers::Encoded(numbers, _) => numbers.bytes(),
+                // The value and its key, besides those of all others.
+                Numbers::Compared(_) => self.memory.bytes() + 2 * estimate_row_bytes(&row),
+            };
+            self.memory.grow_to(bytes)?;
             self.push(row);
         }
         Ok(found)
@@ -180,7 +190,7 @@ pub(super) fn distinct_rows(
     columns: &[ColumnMeta],
     ctx: EvalCtx<'_>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    let mut unique = UniqueRows::new(column_collations(columns));
+    let mut unique = UniqueRows::new(column_collations(columns), ctx);
     for (i, row) in rows.into_iter().enumerate() {
         if i.is_multiple_of(256) {
             ctx.check_cancelled()?;
@@ -199,7 +209,7 @@ pub(super) fn matched_rows(
     all: bool,
     ctx: EvalCtx<'_>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    let mut unique = UniqueRows::new(column_collations(columns));
+    let mut unique = UniqueRows::new(column_collations(columns), ctx);
     // How often each row is on the right. With `ALL`, one of them stands for one on the left.
     let mut counts: Vec<usize> = Vec::new();
     for (i, row) in right.into_iter().enumerate() {
@@ -236,7 +246,7 @@ pub(super) fn matched_rows(
 /// The rows of a recursive query so far.
 pub(super) enum TotalRows {
     /// With `UNION`.
-    Unique(UniqueRows),
+    Unique(Box<UniqueRows>),
     /// With `UNION ALL`.
     All(Vec<Vec<Value>>),
 }
@@ -326,7 +336,10 @@ mod tests {
                 vec![9, 1, 4],
             ] {
                 let collations = vec![collation; kinds.len()];
-                let mut unique = UniqueRows::new(collations.clone());
+                let mut unique = UniqueRows::new(
+                    collations.clone(),
+                    EvalCtx::bare(&SessionConfig::default(), true),
+                );
                 let mut expected: Vec<Vec<GroupKey>> = Vec::new();
                 let mut seed = 1u64;
                 for _ in 0..600 {

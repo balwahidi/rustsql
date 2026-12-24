@@ -1,8 +1,9 @@
 //! `ALTER TABLE` actions that only reshape a table: `FIRST`/`AFTER`, `ALTER COLUMN ...
-//! DEFAULT`, `ADD PRIMARY KEY` and `RENAME INDEX`.
+//! DEFAULT`, `ADD PRIMARY KEY`, `RENAME INDEX` and those for `CHECK` constraints.
 
 use super::*;
 use crate::catalog::IndexExtra;
+use crate::exec::check_default_expr;
 
 /// What one of these actions does to a table.
 pub(crate) enum Reshape {
@@ -106,6 +107,7 @@ fn add_primary_key(
         _ => None,
     };
     keyed.pk_columns = columns;
+    check_primary_key(&keyed, span)?;
     let mut seen = HashSet::with_capacity(rows.len());
     for row in &rows {
         if keyed.pk_columns.iter().any(|&c| row[c] == Value::Null) {
@@ -116,8 +118,8 @@ fn add_primary_key(
         }
         let key = crate::storage::encode_raw_pk(&keyed, row).map_err(SqlError::from)?;
         if !seen.insert(key) {
-            let shown = super::key_text::primary_key(&keyed, row);
-            return Err(SqlError::duplicate_primary_key(&keyed.name, &shown));
+            let shown = primary_key_text(&keyed, row);
+            return Err(SqlError::duplicate_key(&keyed.name, "PRIMARY", &shown));
         }
     }
     Ok(Reshape::Rows(keyed, rows))
@@ -147,11 +149,25 @@ pub(crate) fn reshape(
             let (moved, rows) = move_column(schema, rows()?, from, to);
             Ok(Reshape::Rows(moved, rows))
         }
-        AlterTableAction::AlterColumnDefault { name, default } => {
+        AlterTableAction::AlterColumnDefault {
+            name,
+            default,
+            default_expr,
+        } => {
             let index = column_index(schema, name)?;
             let column = &schema.columns[index];
-            if column.auto_increment && default.is_some() {
+            if column.is_generated() && (default.is_some() || default_expr.is_some()) {
+                return Err(SqlError::incorrect_usage(
+                    "DEFAULT",
+                    "generated column",
+                    Some(name.span),
+                ));
+            }
+            if column.auto_increment && (default.is_some() || default_expr.is_some()) {
                 return Err(SqlError::invalid_default(&column.name, Some(name.span)));
+            }
+            if let Some(default) = default_expr {
+                check_default_expr(&default.expr, &column.name)?;
             }
             let value = match default {
                 Some(expr) => Some(evaluate_column_default(expr, column, ctx)?),
@@ -163,9 +179,26 @@ pub(crate) fn reshape(
             changed.column_defaults[index] = value;
             changed.columns[index].default_current_timestamp = false;
             changed.columns[index].default_current_timestamp_fsp = 0;
-            if let Some(extra) = &mut changed.columns[index].extra {
-                extra.default_expr = None;
-            }
+            let expr = default_expr.as_ref().map(|default| {
+                canonicalize_check_constraint_sql(&default.sql, ctx.config.no_backslash_escapes)
+            });
+            changed.columns[index].set_default_expr(expr);
+            Ok(Reshape::Schema(changed))
+        }
+        AlterTableAction::CheckDefaults => {
+            check_default_exprs(schema, ctx)?;
+            Ok(Reshape::Nothing)
+        }
+        AlterTableAction::AddCheck(_)
+        | AlterTableAction::DropCheck { .. }
+        | AlterTableAction::AlterCheck { .. } => {
+            let changed = change_check(schema, action, rows, ctx)?;
+            Ok(changed.map_or(Reshape::Nothing, Reshape::Schema))
+        }
+        AlterTableAction::SetColumnVisibility { name, visible } => {
+            let index = column_index(schema, name)?;
+            let mut changed = schema.clone();
+            changed.columns[index].set_invisible(!visible);
             Ok(Reshape::Schema(changed))
         }
         AlterTableAction::RenameIndex { old, new } => {

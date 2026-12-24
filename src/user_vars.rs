@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::collation::{Coercibility, Collation, DerivedCollation};
+use crate::spill::estimate_row_bytes;
 use crate::types::Value;
 
 #[derive(Debug, Clone)]
@@ -95,6 +96,14 @@ impl UserVars {
         if let Some(var) = self.0.remove(from) {
             self.0.insert(to.to_ascii_lowercase(), var);
         }
+    }
+
+    /// The memory that the variables take.
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        let bytes = |(name, var): (&String, &UserVar)| {
+            name.len() + estimate_row_bytes(std::slice::from_ref(&var.value))
+        };
+        self.0.iter().map(bytes).sum::<usize>() as u64
     }
 
     pub fn clear(&mut self) {

@@ -281,24 +281,35 @@ pub(super) struct Call<'c, 'a, 'u, 's, 'q> {
     pub subq: Option<&'c mut SubqueryExecCtx<'s, 'q>>,
     /// Gives the arguments in place of `args` and `src`.
     pub compiled: Option<&'c dyn CompiledArgs<'a>>,
+    /// The memory of the arguments that have been evaluated.
+    pub memory: Option<Charge>,
 }
+
+/// Smaller arguments are not worth the counting.
+const COUNTED_ARGUMENT_BYTES: usize = 1024;
 
 impl<'a> Call<'_, 'a, '_, '_, '_> {
     pub(super) fn value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
-        if let Some(compiled) = self.compiled {
-            return compiled.value(i);
+        let value = match self.compiled {
+            Some(compiled) => compiled.value(i)?,
+            None => eval_expr_with_upsert(
+                &self.args[i],
+                self.scope,
+                self.src,
+                self.aliases,
+                self.ctx,
+                self.params,
+                self.context,
+                self.upsert,
+                self.subq.as_deref_mut(),
+            )?,
+        };
+        let bytes = value.owned_bytes();
+        if bytes >= COUNTED_ARGUMENT_BYTES {
+            let ctx = self.ctx;
+            (self.memory.get_or_insert_with(|| memory_charge(ctx))).add(bytes)?;
         }
-        eval_expr_with_upsert(
-            &self.args[i],
-            self.scope,
-            self.src,
-            self.aliases,
-            self.ctx,
-            self.params,
-            self.context,
-            self.upsert,
-            self.subq.as_deref_mut(),
-        )
+        Ok(value)
     }
 
     /// The value of an argument that is a number: a hexadecimal literal is the number of its bytes.
@@ -341,7 +352,16 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
     pub(super) fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
         match self.compiled {
             Some(compiled) => compiled.collation(i),
-            None => infer_expr_collation(&self.args[i], self.scope, self.aliases, self.ctx),
+            None => {
+                let outer = self.subq.as_deref().and_then(|sq| sq.outer);
+                correlated_collation(
+                    &self.args[i],
+                    self.scope,
+                    self.aliases,
+                    outer.map(OuterScope::Ctx).as_ref(),
+                    self.ctx,
+                )
+            }
         }
     }
 
@@ -467,7 +487,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
     pub(super) fn arg_types(&self) -> Result<Vec<ArgType<'a, 'a>>, SqlError> {
         let subq = self.subq.as_deref();
         let outer = subq.and_then(|sq| sq.outer);
-        let mut types = arg_types(
+        arg_types(
             self.args,
             self.scope,
             subq.map(|sq| &*sq.store),
@@ -476,13 +496,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
             self.ctx,
             self.params,
             subq.map_or(0, |sq| sq.depth),
-        )?;
-        for t in &mut types {
-            if let Some(c) = outer_column_collation(t.expr, self.scope, outer, self.ctx)? {
-                t.collation = c;
-            }
-        }
-        Ok(types)
+        )
     }
 
     /// All argument values, or `None` if one is `NULL`.

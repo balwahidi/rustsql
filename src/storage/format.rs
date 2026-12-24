@@ -32,12 +32,14 @@ pub const SUPERBLOCK_MAGIC_OFFSET: usize = 32;
 pub const SUPERBLOCK_VERSION_OFFSET: usize = 40;
 pub const SUPERBLOCK_PAGE_SIZE_OFFSET: usize = 44;
 
-/// The longest key that an index may be defined for, in bytes of its columns.
-pub const MAX_DECLARED_KEY_BYTES: usize = 3072;
+/// Maximum B+ tree key length in bytes. It is more than what the 3,072 bytes that MySQL allows for
+/// the columns of a key can become: a zero byte takes two, and a shortened
+/// key of a text has a hash behind it, see `text_key`.
+pub const MAX_KEY_BYTES: usize = 7168;
 
-/// Maximum B+ tree key length in bytes, with what separates the columns of a key and with the locator
-/// of its row. An 8 KiB page has room for two of the largest cells, so every node split succeeds.
-pub const MAX_KEY_BYTES: usize = 3500;
+/// As much of a key is in its cell; what a longer one has behind it goes to an overflow chain.
+/// Two of the largest cells fit in a page, so every node split always succeeds.
+pub const MAX_INLINE_KEY_BYTES: usize = 3900;
 
 /// Values larger than this threshold spill into `PageType::Overflow` page chains.
 pub const MAX_INLINE_VALUE_BYTES: usize = 2000;
@@ -166,6 +168,8 @@ pub enum StorageError {
     QueryCancelled,
     /// The expression of an index has no value for the row.
     IndexExpression(Box<SqlError>),
+    /// The query holds more than it may.
+    OutOfMemory(String),
 }
 
 impl fmt::Display for StorageError {
@@ -240,6 +244,7 @@ impl fmt::Display for StorageError {
                 )
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
+            Self::OutOfMemory(message) => f.write_str(message),
             Self::QueryCancelled => write!(f, "Query execution was interrupted"),
             Self::IndexExpression(error) => write!(f, "{error}"),
         }
@@ -269,6 +274,7 @@ impl From<StorageError> for SqlError {
             }
             StorageError::QueryCancelled => SqlError::query_interrupted(),
             StorageError::IndexExpression(error) => *error,
+            StorageError::OutOfMemory(message) => crate::memory::out_of_memory(message),
             other => SqlError::storage(other.to_string()),
         }
     }
@@ -2514,6 +2520,36 @@ pub enum ValueRef<'a> {
     Bytes(&'a [u8]),
 }
 
+/// The payload starts with its length, which has 4 bytes.
+const VARIABLE_LEN: u8 = 0xFE;
+const UNKNOWN_TAG: u8 = 0xFF;
+
+/// How many bytes follow each value tag of a row.
+const PAYLOAD_LEN: [u8; 256] = {
+    let mut len = [UNKNOWN_TAG; 256];
+    len[VALUE_TAG_NULL as usize] = 0;
+    len[VALUE_TAG_TINYINT as usize] = 1;
+    len[VALUE_TAG_SMALLINT as usize] = 2;
+    len[VALUE_TAG_YEAR as usize] = 2;
+    len[VALUE_TAG_ENUM as usize] = 2;
+    len[VALUE_TAG_INT as usize] = 4;
+    len[VALUE_TAG_FLOAT32 as usize] = 4;
+    len[VALUE_TAG_DATE as usize] = 4;
+    len[VALUE_TAG_BIGINT as usize] = 8;
+    len[VALUE_TAG_UINT as usize] = 8;
+    len[VALUE_TAG_FLOAT as usize] = 8;
+    len[VALUE_TAG_DATETIME as usize] = 8;
+    len[VALUE_TAG_TIME as usize] = 8;
+    len[VALUE_TAG_SET as usize] = 8;
+    len[VALUE_TAG_BIT as usize] = 9;
+    len[VALUE_TAG_DECIMAL as usize] = SHORT_LEN as u8;
+    len[VALUE_TAG_LONG_DECIMAL as usize] = LONG_LEN as u8;
+    len[VALUE_TAG_TEXT as usize] = VARIABLE_LEN;
+    len[VALUE_TAG_JSON as usize] = VARIABLE_LEN;
+    len[VALUE_TAG_BYTES as usize] = VARIABLE_LEN;
+    len
+};
+
 /// A stored row whose columns are read one at a time and in place.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodedRow<'a> {
@@ -2540,31 +2576,21 @@ impl<'a> EncodedRow<'a> {
                 bytes.len()
             )));
         }
-        starts.clear();
+        starts.resize(width.min(column_count), 0);
         let mut pos = 3usize;
-        for idx in 0..width.min(column_count) {
+        for (idx, start) in starts.iter_mut().enumerate() {
             let tag = *bytes
                 .get(pos)
                 .ok_or_else(|| corrupt_row(format!("row ends before column {idx}")))?;
-            starts.push(pos as u32);
-            pos += 1 + match tag {
-                VALUE_TAG_NULL => 0,
-                VALUE_TAG_TINYINT => 1,
-                VALUE_TAG_SMALLINT | VALUE_TAG_YEAR | VALUE_TAG_ENUM => 2,
-                VALUE_TAG_INT | VALUE_TAG_FLOAT32 | VALUE_TAG_DATE => 4,
-                VALUE_TAG_BIGINT | VALUE_TAG_UINT | VALUE_TAG_FLOAT | VALUE_TAG_DATETIME
-                | VALUE_TAG_TIME | VALUE_TAG_SET => 8,
-                VALUE_TAG_BIT => 9,
-                VALUE_TAG_DECIMAL => SHORT_LEN,
-                VALUE_TAG_LONG_DECIMAL => LONG_LEN,
-                VALUE_TAG_TEXT | VALUE_TAG_JSON | VALUE_TAG_BYTES => {
-                    4 + u32::from_le_bytes(payload(bytes, pos + 1, idx)?) as usize
-                }
-                other => {
+            *start = pos as u32;
+            pos += 1 + match PAYLOAD_LEN[usize::from(tag)] {
+                VARIABLE_LEN => 4 + u32::from_le_bytes(payload(bytes, pos + 1, idx)?) as usize,
+                UNKNOWN_TAG => {
                     return Err(corrupt_row(format!(
-                        "unknown value tag 0x{other:02x} at column {idx}"
+                        "unknown value tag 0x{tag:02x} at column {idx}"
                     )));
                 }
+                len => usize::from(len),
             };
         }
         if pos > bytes.len() {

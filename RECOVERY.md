@@ -23,8 +23,9 @@ Stop `serve` in one of these ways. Each stops accepting connections, interrupts 
 
 - the SQL statement `SHUTDOWN`, or `mysqladmin --protocol=TCP --port <PORT> --user <USER> -p shutdown` (needs the `SHUTDOWN` privilege);
 - creating the file `rustsql.stop` in the data directory, which the server removes. A file left from before the start is removed and ignored. This needs no account, so a service manager can use it as its stop command.
+- on Unix, `SIGTERM` (what `kill`, systemd and container runtimes send) or `SIGINT` (`Ctrl+C`). A second one while the server stops ends it at once. Give the service manager's stop timeout enough time for a checkpoint; `SIGKILL` after it is a crash, which loses no acknowledged commit but needs recovery at the next start.
 
-**`Ctrl+C`, `SIGTERM`, closing the console window and a Windows service stop are not handled.** Safe Rust without extra dependencies cannot catch them, so they end the process at once, like a crash: acknowledged commits are kept and recovery runs at the next start, but it is not a clean shutdown. Configure service managers to use one of the two ways above.
+**On Windows, `Ctrl+C`, closing the console window and a service stop are not handled** and end the process like a crash. Configure the service to use one of the first two ways.
 
 ### The server log
 

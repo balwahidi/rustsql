@@ -42,8 +42,14 @@ pub const DEFAULT_GRACE_PARTITIONS: usize = 16;
 /// Maximum recursive re-partitioning depth for skewed Grace hash joins.
 pub const MAX_GRACE_DEPTH: usize = 4;
 
-/// Lowest per-query memory limit, whatever `max_spill_bytes` is.
-const MIN_QUERY_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
+/// Most memory for a query that may use `max_spill_bytes` of disk: a session with a small budget
+/// for temporary files does not make up for it in memory.
+pub(crate) fn memory_for_spill_limit(max_spill_bytes: u64) -> u64 {
+    if max_spill_bytes >= DEFAULT_MAX_SPILL_BYTES {
+        return u64::MAX;
+    }
+    max_spill_bytes.saturating_mul(4).max(16 * 1024 * 1024)
+}
 
 /// Buffered I/O wrapper size for spill files.
 const SPILL_IO_BUF_BYTES: usize = 16 * 1024;
@@ -112,8 +118,6 @@ pub struct SpillBudget {
     merge_passes: AtomicU64,
     tmp_disk_tables: AtomicU64,
     spill_ops: AtomicU64,
-    /// Bytes of rows the statement is holding in memory.
-    memory_bytes: AtomicU64,
 }
 
 impl SpillBudget {
@@ -127,39 +131,11 @@ impl SpillBudget {
             merge_passes: AtomicU64::new(0),
             tmp_disk_tables: AtomicU64::new(0),
             spill_ops: AtomicU64::new(0),
-            memory_bytes: AtomicU64::new(0),
         }
     }
 
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
-    }
-
-    /// Per-query limit on rows buffered in memory: four times `max_spill_bytes`
-    /// (1 GiB with the default), never under 16 MiB.
-    pub fn memory_limit(&self) -> u64 {
-        self.max_bytes.saturating_mul(4).max(MIN_QUERY_MEMORY_BYTES)
-    }
-
-    /// Accounts for `bytes` about to be buffered in memory. Fails with error 1038 when the
-    /// statement would hold more than [`Self::memory_limit`].
-    pub fn charge_memory(&self, bytes: u64) -> Result<(), SqlError> {
-        let held = self
-            .memory_bytes
-            .fetch_add(bytes, AtomicOrdering::Relaxed)
-            .saturating_add(bytes);
-        if held > self.memory_limit() {
-            self.release_memory(bytes);
-            return Err(out_of_sort_memory(format!(
-                "Out of sort memory; the query needs more than its memory limit of {} bytes",
-                self.memory_limit()
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn release_memory(&self, bytes: u64) {
-        self.memory_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
     }
 
     pub fn live_bytes(&self) -> u64 {
@@ -263,56 +239,6 @@ impl SpillBudget {
                 Err(actual) => cur = actual,
             }
         }
-    }
-}
-
-/// Memory that a statement is using, counted in its budget until this is dropped.
-#[derive(Debug)]
-pub struct Charge {
-    budget: Arc<SpillBudget>,
-    bytes: u64,
-}
-
-/// What [`Charge::grow_to`] adds at once, so that not every row costs an update.
-const CHARGE_STEP_BYTES: u64 = 64 * 1024;
-
-impl Charge {
-    pub fn new(budget: Arc<SpillBudget>) -> Self {
-        Self { budget, bytes: 0 }
-    }
-
-    pub fn add(&mut self, bytes: usize) -> Result<(), SqlError> {
-        self.budget.charge_memory(bytes as u64)?;
-        self.bytes += bytes as u64;
-        Ok(())
-    }
-
-    pub fn sub(&mut self, bytes: usize) {
-        let bytes = (bytes as u64).min(self.bytes);
-        self.budget.release_memory(bytes);
-        self.bytes -= bytes;
-    }
-
-    pub fn rows(&mut self, rows: &[Vec<Value>]) -> Result<(), SqlError> {
-        self.add(rows.iter().map(|row| estimate_row_bytes(row)).sum())
-    }
-
-    /// Counts at least `bytes` in all.
-    pub fn grow_to(&mut self, bytes: usize) -> Result<(), SqlError> {
-        let more = (bytes as u64).saturating_sub(self.bytes);
-        if more == 0 {
-            return Ok(());
-        }
-        let more = more.max(CHARGE_STEP_BYTES);
-        self.budget.charge_memory(more)?;
-        self.bytes += more;
-        Ok(())
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.budget.release_memory(self.bytes);
     }
 }
 
@@ -449,6 +375,61 @@ fn remove_run(arena: &SpillArena, path: &Path, bytes: u64) {
         Ok(()) => arena.budget.release(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => arena.budget.release(bytes),
         Err(_) => {}
+    }
+}
+
+/// Bytes on disk that come out in the order in which they went in.
+#[derive(Debug)]
+pub(crate) struct SpillQueue {
+    file: File,
+    read: u64,
+    written: u64,
+    /// The directory of the file, and the limit of its size.
+    arena: SpillArena,
+}
+
+impl SpillQueue {
+    pub(crate) fn new(max_bytes: u64) -> Result<Self, SqlError> {
+        let arena = SpillArena::new(max_bytes);
+        let path = arena.ensure_dir()?.join("queue.tmp");
+        let file = create_private_file(&path)
+            .map_err(|e| spill_io_err(format!("failed to create spill file: {e}")))?;
+        Ok(Self {
+            file,
+            read: 0,
+            written: 0,
+            arena,
+        })
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.written - self.read
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), SqlError> {
+        self.arena.budget.reserve(bytes.len() as u64)?;
+        (self.file.seek(SeekFrom::Start(self.written)))
+            .and_then(|_| self.file.write_all(bytes))
+            .map_err(|e| spill_io_err(format!("failed to write spill file: {e}")))?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Takes out up to `max` bytes and appends them to `out`.
+    pub(crate) fn pop(&mut self, max: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let bytes = self.len().min(max as u64);
+        self.file.seek(SeekFrom::Start(self.read))?;
+        let read = (&self.file).take(bytes).read_to_end(out)?;
+        if read as u64 != bytes {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.read += bytes;
+        if self.len() == 0 {
+            self.file.set_len(0)?;
+            self.arena.budget.release(self.written);
+            (self.read, self.written) = (0, 0);
+        }
+        Ok(())
     }
 }
 

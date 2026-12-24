@@ -20,6 +20,7 @@ pub mod json;
 pub mod lexer;
 pub mod load_data;
 mod log;
+pub mod memory;
 pub mod metrics_http;
 pub mod observability;
 pub mod parser;
@@ -54,11 +55,11 @@ pub use admin::{
     verify_foreign_keys, verify_wal_archive_dir, verify_wal_archive_for,
 };
 pub use auth::{
-    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, Account, AccountStore,
-    AuthenticatedUser, CancelGuard, CancelRegistry, ClientCertInfo, DEFAULT_ACCOUNT_HOST,
-    LegacyTableGrantConflict, Privilege, ProcessInfo, ReplicationAuthError, RequireTls,
-    compute_password_stage2, host_match_precedence, normalize_ip, parse_x509_cert_dn_info,
-    validate_host_pattern, verify_stage2_scramble,
+    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, AUTH_FILE_VERSION_V3, Account,
+    AccountStore, AuthenticatedUser, CancelGuard, CancelRegistry, ClientCertInfo,
+    DEFAULT_ACCOUNT_HOST, LegacyTableGrantConflict, Privilege, ProcessInfo, ReplicationAuthError,
+    RequireTls, compute_password_stage2, host_match_precedence, normalize_ip,
+    parse_x509_cert_dn_info, validate_host_pattern, verify_stage2_scramble,
 };
 pub use binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,

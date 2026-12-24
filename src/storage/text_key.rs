@@ -11,9 +11,10 @@ use std::borrow::Cow;
 use sha2::{Digest, Sha256};
 
 use crate::collation::Collation;
-use crate::storage::format::MAX_DECLARED_KEY_BYTES;
 use crate::types::{ColumnType, Value};
 
+/// How long the columns of a key may be together.
+const MAX_DECLARED_KEY_BYTES: usize = 3072;
 const HASH_BYTES: usize = 16;
 /// Above the first byte of every weight.
 const SHORTENED: u8 = 0xFF;

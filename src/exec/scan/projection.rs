@@ -403,7 +403,7 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         let has_json = columns.iter().any(|c| c.col_type == ColumnType::Json);
         let seen = (stmt.distinct && !has_json).then(|| SeenRows::new(columns, ctx));
         let unique =
-            (stmt.distinct && has_json).then(|| UniqueRows::new(column_collations(columns)));
+            (stmt.distinct && has_json).then(|| UniqueRows::new(column_collations(columns), ctx));
         Self {
             plan,
             windows: plan.windows.as_ref().map(|w| WindowRows::new(w, ctx)),
@@ -447,7 +447,7 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
             for (item, meta) in self.plan.items.iter().zip(columns) {
                 append_value(out, Some(meta), &item.eval(row, env)?);
             }
-            Ok::<(), SqlError>(())
+            Ok(())
         })?;
         if client.is_broken() {
             return Err(SqlError::query_interrupted());

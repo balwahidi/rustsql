@@ -20,7 +20,7 @@ pub(super) fn any(entries: &BTreeMap<String, CatalogEntry>) -> bool {
     })
 }
 
-fn put_text(out: &mut Vec<u8>, text: &str) {
+pub(super) fn put_text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&(text.len() as u32).to_le_bytes());
     out.extend_from_slice(text.as_bytes());
 }
@@ -84,6 +84,7 @@ pub(super) fn decode(
         bytes,
         pos,
         page_id,
+        section: "table attribute",
     };
     for _ in 0..reader.number(4)? {
         let key = reader.text()?;
@@ -132,17 +133,18 @@ pub(super) fn decode(
     Ok(())
 }
 
-struct Reader<'a, 'p> {
-    bytes: &'a [u8],
-    pos: &'p mut usize,
-    page_id: u32,
+pub(super) struct Reader<'a, 'p> {
+    pub bytes: &'a [u8],
+    pub pos: &'p mut usize,
+    pub page_id: u32,
+    pub section: &'static str,
 }
 
 impl<'a> Reader<'a, '_> {
-    fn corrupt(&self) -> StorageError {
+    pub fn corrupt(&self) -> StorageError {
         StorageError::CorruptPage {
             page_id: self.page_id,
-            reason: "invalid table attribute section in catalog".to_owned(),
+            reason: format!("invalid {} section in catalog", self.section),
         }
     }
 
@@ -157,7 +159,7 @@ impl<'a> Reader<'a, '_> {
     }
 
     /// A little-endian number of `n <= 8` bytes.
-    fn number(&mut self, n: usize) -> Result<u64, StorageError> {
+    pub fn number(&mut self, n: usize) -> Result<u64, StorageError> {
         Ok(self
             .take(n)?
             .iter()
@@ -165,7 +167,7 @@ impl<'a> Reader<'a, '_> {
             .fold(0, |v, &byte| (v << 8) | u64::from(byte)))
     }
 
-    fn text(&mut self) -> Result<String, StorageError> {
+    pub fn text(&mut self) -> Result<String, StorageError> {
         let length = self.number(4)? as usize;
         String::from_utf8(self.take(length)?.to_vec()).map_err(|_| self.corrupt())
     }
