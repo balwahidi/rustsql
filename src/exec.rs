@@ -2246,6 +2246,103 @@ impl std::ops::Deref for HeldRows {
     }
 }
 
+/// Conditions that the only reader of a derived table has for its rows. Rows for which one is not
+/// true need not be in the table.
+struct WantedRows<'a> {
+    table: &'a str,
+    terms: Vec<&'a Expr<'a>>,
+}
+
+impl<'a> WantedRows<'a> {
+    /// What `stmt` wants, if it reads nothing but a derived table in which each row stands for
+    /// itself.
+    fn of_derived_table(stmt: &'a SelectStmt<'a>) -> Option<Self> {
+        let (Some(from), [], Some(condition)) = (&stmt.from, &*stmt.joins, &stmt.where_clause)
+        else {
+            return None;
+        };
+        let (TableSource::Derived(body), Some(alias)) = (&from.source, &from.alias) else {
+            return None;
+        };
+        let QueryBody::Select(select) = body.as_ref() else {
+            return None;
+        };
+        if select.distinct || select.rollup || select.limit.is_some() || !select.order_by.is_empty()
+        {
+            return None;
+        }
+        let mut terms = Vec::new();
+        flatten_and_terms(condition, &mut terms);
+        Some(Self {
+            table: alias.name.as_ref(),
+            terms,
+        })
+    }
+
+    /// The derived table with these columns, and the conditions that can be checked while its rows
+    /// are computed. A condition after one that may fail is not among them, as the rows that it
+    /// drops might be those for which the other fails.
+    fn scope(
+        &self,
+        columns: &[ColumnMeta],
+        params: &[Value],
+    ) -> Option<(QueryScope, Vec<&Expr<'a>>)> {
+        let schema = schema_from_column_metas(self.table, columns, None, true).ok()?;
+        let scope = QueryScope {
+            total_cols: schema.columns.len(),
+            tables: vec![BoundTable {
+                table_name: self.table.to_owned(),
+                db_name: None,
+                alias: self.table.to_owned(),
+                has_explicit_alias: true,
+                schema,
+                layout_mode: TableLayoutMode::RowId,
+                has_pk_map: false,
+                col_offset: 0,
+                nullable_from_join: false,
+                source: BoundTableSource::Derived {
+                    rows: Arc::default(),
+                },
+                table_stats: None,
+                banned_access: Vec::new(),
+                banned_order: Vec::new(),
+            }],
+            visible_tables: None,
+            coalesced_cols: Vec::new(),
+            star_layout: Vec::new(),
+            using_conds: Vec::new(),
+            outer_ref_spans: None,
+        };
+        let terms = self.terms.iter().copied();
+        let terms: Vec<_> = terms
+            .take_while(|term| cannot_fail(term, &scope, params))
+            .collect();
+        (!terms.is_empty()).then_some((scope, terms))
+    }
+}
+
+/// How many warnings a statement had given at some point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Warnings {
+    functions: usize,
+    others: usize,
+}
+
+impl Warnings {
+    fn so_far(ctx: EvalCtx<'_>) -> Self {
+        Self {
+            functions: ctx.config.functions.warning_count(),
+            others: crate::stmt_env::warning_count(),
+        }
+    }
+
+    /// Forgets those that came after, as what gave them is done once more in another way.
+    fn forget_later(self, ctx: EvalCtx<'_>) {
+        ctx.config.functions.truncate_warnings(self.functions);
+        crate::stmt_env::keep_warnings(self.others);
+    }
+}
+
 /// A charge on the memory limit of the statement that `ctx` belongs to.
 fn memory_charge(ctx: EvalCtx<'_>) -> Charge {
     Charge::new(ctx.spill_arena.map_or_else(
@@ -3392,6 +3489,8 @@ struct WindowResults {
     last_order: Option<Vec<usize>>,
     /// These are the aggregates of groups of which only the first row was kept.
     are_aggregates: bool,
+    /// Groups with a `GROUP_CONCAT` that was cut, and the warnings about them.
+    cut_texts: Vec<(usize, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -6240,6 +6339,7 @@ pub fn eval_keyed_join_with_store(
         ctx,
         params,
         0,
+        None,
     )?;
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
@@ -6262,6 +6362,7 @@ pub fn eval_keyed_join_with_store(
             ctx,
             params,
             0,
+            None,
         )?;
         if has_duplicate_table_alias(&tables, &bt) {
             let span = join
@@ -14484,6 +14585,13 @@ fn eval_modulo<'a>(
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
+    // 64-bit integers need far less time than what the general case does for them.
+    if let (EvalValue::Int(l), EvalValue::Int(r)) = (&l, &r)
+        && let (Ok(l), Ok(r)) = (i64::try_from(*l), i64::try_from(*r))
+        && r > 0
+    {
+        return Ok(EvalValue::Int((l % r).into()));
+    }
     let operands = !matches!(l, EvalValue::Null) && !matches!(r, EvalValue::Null);
     let result = eval_mod_values(l, r, ctx, span)?;
     if operands && matches!(result, EvalValue::Null) {
@@ -16231,6 +16339,12 @@ fn eval_expr_with_upsert<'a>(
             order_by,
             separator,
         } => {
+            if let EvalSource::Windowed { window, .. } = src
+                && window.results.are_aggregates
+                && let Some(value) = src.window_value(expr)
+            {
+                return Ok(value_to_eval(value));
+            }
             let Some(group_rows) = src.group_rows() else {
                 return Err(group_function_misuse(expr.span));
             };
@@ -17213,16 +17327,19 @@ fn eval_group_concat(
             first = false;
         }
     }
-    let max_len = crate::stmt_env::get().group_concat_max_len;
-    if out.len() > max_len {
-        let mut end = max_len;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
+    if cut_group_concat(&mut out, crate::stmt_env::get().group_concat_max_len) {
         crate::stmt_env::warn(1260, "Row was cut by GROUP_CONCAT()");
     }
     Ok(EvalValue::Text(Cow::Owned(out)))
+}
+
+/// Cuts a `GROUP_CONCAT` that is too long. Returns whether it was.
+fn cut_group_concat(text: &mut String, max_len: usize) -> bool {
+    let is_long = text.len() > max_len;
+    if is_long {
+        text.truncate(text.floor_char_boundary(max_len));
+    }
+    is_long
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -22690,6 +22807,7 @@ fn bind_table_ref_exec(
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
+    wanted: Option<&WantedRows<'_>>,
 ) -> Result<BoundTable, SqlError> {
     let mut bt = bind_table_ref_exec_unhinted(
         store,
@@ -22701,6 +22819,7 @@ fn bind_table_ref_exec(
         ctx,
         params,
         depth,
+        wanted,
     )?;
     hints::apply(&mut bt, tref)?;
     Ok(bt)
@@ -22717,6 +22836,7 @@ fn bind_table_ref_exec_unhinted(
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
+    wanted: Option<&WantedRows<'_>>,
 ) -> Result<BoundTable, SqlError> {
     match &tref.source {
         TableSource::Named { schema, name } => {
@@ -22797,16 +22917,31 @@ fn bind_table_ref_exec_unhinted(
             if depth + 1 > ctx.config.max_nesting {
                 return Err(SqlError::select_nesting(Some(tref.span)));
             }
-            let QueryRows { columns, rows, .. } = execute_query_body_inner(
-                store,
-                query_body,
-                ctx,
-                params,
-                outer_ctx,
-                ctes,
-                depth + 1,
-                false,
-            )?;
+            let result = match (query_body.as_ref(), wanted) {
+                (QueryBody::Select(select), Some(_)) => execute_select_for(
+                    store,
+                    select,
+                    ctx,
+                    params,
+                    outer_ctx,
+                    ctes,
+                    depth + 1,
+                    false,
+                    None,
+                    wanted,
+                ),
+                _ => execute_query_body_inner(
+                    store,
+                    query_body,
+                    ctx,
+                    params,
+                    outer_ctx,
+                    ctes,
+                    depth + 1,
+                    false,
+                ),
+            };
+            let QueryRows { columns, rows, .. } = result?;
             let schema = schema_from_column_metas(
                 alias_ident.name.as_ref(),
                 &columns,
@@ -23357,6 +23492,7 @@ fn build_query_scope_exec(
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
+    wanted: Option<&WantedRows<'_>>,
 ) -> Result<QueryScope, SqlError> {
     let mut tables = Vec::with_capacity(1 + stmt.joins.len());
     let mut offset = 0usize;
@@ -23376,6 +23512,7 @@ fn build_query_scope_exec(
         ctx,
         params,
         depth,
+        wanted,
     )?;
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
@@ -23514,6 +23651,7 @@ fn build_query_scope_exec(
                 ctx,
                 params,
                 depth,
+                None,
             )?
         };
         if has_duplicate_table_alias(&tables, &bt) {
@@ -27167,7 +27305,35 @@ fn execute_select_inner(
     ctes: Option<&CteScope>,
     depth: usize,
     exists_early_stop: bool,
+    telemetry: Option<&mut QueryExecTelemetry>,
+) -> Result<QueryRows, SqlError> {
+    execute_select_for(
+        store,
+        stmt,
+        ctx,
+        params,
+        outer_ctx,
+        ctes,
+        depth,
+        exists_early_stop,
+        telemetry,
+        None,
+    )
+}
+
+/// `wanted` may let rows be left out.
+#[allow(clippy::too_many_arguments)]
+fn execute_select_for(
+    store: &mut QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer_ctx: Option<&OuterCtx<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+    exists_early_stop: bool,
     mut telemetry: Option<&mut QueryExecTelemetry>,
+    wanted: Option<&WantedRows<'_>>,
 ) -> Result<QueryRows, SqlError> {
     if let Some(table) = &stmt.json_table {
         let columns = json_table::columns(table);
@@ -27180,6 +27346,7 @@ fn execute_select_inner(
         });
     }
     let mut joined_rows = JoinedRows::MayReduce;
+    let warnings = Warnings::so_far(ctx);
     loop {
         let found = execute_select_once(
             store,
@@ -27191,12 +27358,14 @@ fn execute_select_inner(
             depth,
             exists_early_stop,
             telemetry.as_deref_mut(),
+            wanted,
             &mut joined_rows,
         )?;
         if joined_rows != JoinedRows::CannotReduce {
             return Ok(found);
         }
         joined_rows = JoinedRows::Keep;
+        warnings.forget_later(ctx);
         if let Some(telemetry) = telemetry.as_deref_mut() {
             *telemetry = QueryExecTelemetry::default();
         }
@@ -27310,6 +27479,7 @@ fn execute_select_once(
     depth: usize,
     exists_early_stop: bool,
     mut telemetry: Option<&mut QueryExecTelemetry>,
+    wanted: Option<&WantedRows<'_>>,
     joined_rows: &mut JoinedRows,
 ) -> Result<QueryRows, SqlError> {
     // Stage 7: check cancellation / deadline before starting query work.
@@ -27655,7 +27825,17 @@ fn execute_select_once(
         });
     }
 
-    let scope = build_query_scope_exec(store, active_ctes, stmt, outer_ctx, ctx, params, depth)?;
+    let wanted_here = WantedRows::of_derived_table(stmt).filter(|_| telemetry.is_none());
+    let scope = build_query_scope_exec(
+        store,
+        active_ctes,
+        stmt,
+        outer_ctx,
+        ctx,
+        params,
+        depth,
+        wanted_here.as_ref(),
+    )?;
     let expanded = expand_select_projection(
         stmt,
         Some(&scope),
@@ -28045,12 +28225,13 @@ fn execute_select_once(
         .min(ctx.config.max_heap_table_size);
     // Rows are projected one at a time where nothing needs them all.
     let mut projects = !plan.has_group_or_agg
-        && !plan.has_window
         && exists_target_rows.is_none()
         && !query_has_user_var_assign
         && *joined_rows == JoinedRows::MayReduce;
+    let wanted_scope = wanted.and_then(|wanted| wanted.scope(&columns, params));
     let output = Output {
         stmt,
+        has_window: plan.has_window,
         items: &expanded,
         columns: &columns,
         aliases: &aliases,
@@ -28059,6 +28240,9 @@ fn execute_select_once(
         skips_rows: defer_projection && order_by_safe_to_skip,
         max_distinct_bytes: ctx.spill_arena.map(|_| tmp_limit),
         text: text_rows,
+        wanted: wanted_scope
+            .as_ref()
+            .map(|(scope, terms)| (scope, terms.as_slice())),
     };
 
     let row_env = scan::Env {
@@ -28125,7 +28309,7 @@ fn execute_select_once(
             combined_rows = match scanned.rows {
                 scan::ScannedRows::Rows(rows) => rows,
                 scan::ScannedRows::Groups(groups) => {
-                    folded = Some(groups);
+                    folded = Some(*groups);
                     Vec::new()
                 }
                 scan::ScannedRows::Projected(rows) => {
@@ -28257,7 +28441,9 @@ fn execute_select_once(
         };
         let group_plan =
             if row_by_row && plan.has_group_or_agg && *joined_rows == JoinedRows::MayReduce {
+                // The general path holds all joined rows in memory, which is more than their texts.
                 scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
+                    .map(scan::GroupPlan::with_texts_in_memory)
             } else {
                 None
             };
@@ -28335,6 +28521,9 @@ fn execute_select_once(
             if projected.sorted {
                 tel.sort = timing();
                 tel.used_top_k_sort = projected.used_top_k;
+            }
+            if plan.has_window {
+                tel.window = timing();
             }
             if stmt.distinct {
                 tel.distinct = timing();
@@ -28569,16 +28758,17 @@ fn execute_select_once(
             });
         }
 
-        // Numbers of the groups that `HAVING` keeps, for finding their aggregates.
-        let mut kept_numbers: Option<Vec<usize>> = None;
-        let mut surviving_groups: scan::GroupRows = if let Some(ref h) = stmt.having {
+        if let Some(ref h) = stmt.having {
             let t_hav = collect_timing.then(Instant::now);
-            let numbers = kept_numbers.insert(Vec::new());
-            for grp_idx in 0..groups.len() {
+            let warnings = Warnings::so_far(ctx);
+            let mut kept = Vec::new();
+            let mut grp_idx = 0;
+            while grp_idx < groups.len() {
                 if (grp_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let src = EvalSource::group(groups.get(grp_idx), aggregates, grp_idx);
+                let number = groups.number(grp_idx);
+                let src = EvalSource::group(groups.get(grp_idx), aggregates, number);
                 let mut sq = SubqueryExecCtx {
                     store,
                     outer: outer_ctx,
@@ -28587,7 +28777,7 @@ fn execute_select_once(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                if eval_bool_with_upsert(
+                let passes = eval_bool_with_upsert(
                     h,
                     Some(&plan.scope),
                     src,
@@ -28597,24 +28787,40 @@ fn execute_select_once(
                     "having clause",
                     None,
                     Some(&mut sq),
-                )?
-                .is_true()
-                {
-                    numbers.push(grp_idx);
+                );
+                if !groups.is_sorted() && (passes.is_err() || Warnings::so_far(ctx) != warnings) {
+                    // What is said about the groups has to come in their order.
+                    warnings.forget_later(ctx);
+                    groups.sort();
+                    kept.clear();
+                    grp_idx = 0;
+                    continue;
                 }
+                if passes?.is_true() {
+                    kept.push(grp_idx);
+                }
+                grp_idx += 1;
             }
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_hav) {
                 tel.having_filter = Some(OpTiming::from_elapsed(
                     start.elapsed(),
-                    numbers.len() as u64,
+                    kept.len() as u64,
                     1,
                 ));
             }
-            groups.keep(numbers);
-            groups
-        } else {
-            groups
-        };
+            groups.keep(&kept);
+        }
+        groups.sort();
+        let mut surviving_groups = groups;
+        if let Some(aggregates) = aggregates.filter(|a| !a.cut_texts.is_empty()) {
+            let kept = (0..surviving_groups.len()).map(|group| surviving_groups.number(group));
+            let kept: HashSet<usize> = kept.collect();
+            for (group, warning) in &aggregates.cut_texts {
+                if kept.contains(group) {
+                    crate::stmt_env::warn(1260, warning.as_str());
+                }
+            }
+        }
 
         let win_results = if plan.has_window {
             let t_win = collect_timing.then(Instant::now);
@@ -28660,6 +28866,7 @@ fn execute_select_once(
         rows_with_keys.reserve(surviving_groups.len());
         for iter_idx in 0..surviving_groups.len() {
             let grp_idx = win_order.map_or(iter_idx, |p| p[iter_idx]);
+            let number = surviving_groups.number(grp_idx);
             let group_rows = surviving_groups.get(grp_idx);
             // Stage 7:
             if (iter_idx & 0xFF) == 0 {
@@ -28674,7 +28881,6 @@ fn execute_select_once(
                     },
                 }
             } else {
-                let number = kept_numbers.as_ref().map_or(grp_idx, |kept| kept[grp_idx]);
                 EvalSource::group(group_rows, aggregates, number)
             };
 
@@ -31545,6 +31751,7 @@ fn evaluate_windows<'a>(
         values,
         last_order,
         are_aggregates: false,
+        cut_texts: Vec::new(),
     })
 }
 

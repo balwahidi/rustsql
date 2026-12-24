@@ -82,6 +82,16 @@ pub fn warn(code: u16, message: impl Into<String>) {
     });
 }
 
+/// How many warnings the statement has given so far.
+pub fn warning_count() -> usize {
+    WARNINGS.with_borrow(Vec::len)
+}
+
+/// Forgets all warnings but the first `count`.
+pub fn keep_warnings(count: usize) {
+    WARNINGS.with_borrow_mut(|w| w.truncate(count));
+}
+
 pub fn take_warnings() -> Vec<(u16, String)> {
     WARNINGS.with_borrow_mut(std::mem::take)
 }

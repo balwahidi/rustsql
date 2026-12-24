@@ -191,8 +191,16 @@ impl CorrelatedQuery {
             }
         }
         let depth = sq.depth + 1;
-        let scope =
-            build_query_scope_exec(sq.store, sq.ctes, stmt, Some(outer), ctx, params, depth)?;
+        let scope = build_query_scope_exec(
+            sq.store,
+            sq.ctes,
+            stmt,
+            Some(outer),
+            ctx,
+            params,
+            depth,
+            None,
+        )?;
         let outer_scope = OuterScope::Ctx(outer);
         let expanded = expand_select_projection(
             stmt,

@@ -17,13 +17,13 @@ const CANCEL_CHECK_ROWS: usize = 256;
 const SPILL_BLOCK_BYTES: usize = 32 * 1024;
 
 /// Turns sort values into keys. All values of one item have to be of one kind.
-struct KeyMaker<'s> {
+pub(super) struct KeyMaker<'s> {
     terms: &'s [SortTerm],
     kinds: Vec<Option<KeyKind>>,
 }
 
 impl<'s> KeyMaker<'s> {
-    fn new(terms: &'s [SortTerm]) -> Self {
+    pub(super) fn new(terms: &'s [SortTerm]) -> Self {
         Self {
             terms,
             kinds: vec![None; terms.len()],
@@ -31,7 +31,7 @@ impl<'s> KeyMaker<'s> {
     }
 
     /// Appends the bytes of the value for item `term`. Returns `false` if it has none.
-    fn append(&mut self, term: usize, value: EvalValue<'_>, out: &mut Vec<u8>) -> bool {
+    pub(super) fn append(&mut self, term: usize, value: EvalValue<'_>, out: &mut Vec<u8>) -> bool {
         let (direction, collation) = self.terms[term];
         let from = out.len();
         let value = match value {
@@ -61,7 +61,7 @@ struct Entry {
 
 /// Keys that are sorted in memory.
 #[derive(Default)]
-struct Run {
+pub(super) struct Run {
     bytes: Vec<u8>,
     entries: Vec<Entry>,
 }
@@ -71,7 +71,12 @@ impl Run {
         self.bytes.len() + self.entries.len() * size_of::<Entry>()
     }
 
-    fn push(&mut self, key: &[u8], row: u32) {
+    pub(super) fn clear(&mut self) {
+        self.bytes.clear();
+        self.entries.clear();
+    }
+
+    pub(super) fn push(&mut self, key: &[u8], row: u32) {
         self.entries.push(Entry {
             prefix: 0,
             start: self.bytes.len(),
@@ -113,7 +118,12 @@ impl Run {
         }
     }
 
-    fn sort(&mut self) {
+    /// The rows in the order that the keys have now.
+    pub(super) fn rows(&self) -> impl Iterator<Item = u32> {
+        self.entries.iter().map(|e| e.row)
+    }
+
+    pub(super) fn sort(&mut self) {
         self.set_prefixes();
         let bytes = &self.bytes;
         self.entries
@@ -241,21 +251,56 @@ impl<'s> KeySorter<'s> {
             .collect()
     }
 
+    /// Length of the key of the row at hand, as far as it has been given.
+    pub(super) fn key_len(&self) -> usize {
+        self.key.len()
+    }
+
     /// The order of the rows, or of the first `keep` of them.
     pub(super) fn finish(mut self, keep: Option<usize>) -> Result<Vec<u32>, SqlError> {
-        let (Some(mut spilled), Some(arena)) = (self.spilled, self.ctx.spill_arena) else {
-            if let Some(k) = self.keep
-                && k > 0
-                && self.run.entries.len() > k
-            {
-                self.run.keep_first(k);
-            }
-            self.run.sort();
-            let mut order: Vec<u32> = self.run.entries.iter().map(|e| e.row).collect();
+        if self.spilled.is_none() {
+            self.sort_in_memory();
+            let mut order: Vec<u32> = self.run.rows().collect();
             if let Some(k) = keep {
                 order.truncate(k);
             }
             return Ok(order);
+        }
+        let wanted = keep.unwrap_or(usize::MAX);
+        let mut order = Vec::new();
+        self.visit(|_, row| {
+            order.push(row);
+            Ok(order.len() < wanted)
+        })?;
+        Ok(order)
+    }
+
+    fn sort_in_memory(&mut self) {
+        if let Some(k) = self.keep
+            && k > 0
+            && self.run.entries.len() > k
+        {
+            self.run.keep_first(k);
+        }
+        self.run.sort();
+    }
+
+    /// Passes the keys and rows to `emit` in order, until it returns `false`.
+    pub(super) fn visit(
+        mut self,
+        mut emit: impl FnMut(&[u8], u32) -> Result<bool, SqlError>,
+    ) -> Result<(), SqlError> {
+        let (Some(mut spilled), Some(arena)) = (self.spilled.take(), self.ctx.spill_arena) else {
+            self.sort_in_memory();
+            for (i, entry) in self.run.entries.iter().enumerate() {
+                if i.is_multiple_of(CANCEL_CHECK_ROWS) {
+                    self.ctx.check_cancelled()?;
+                }
+                if !emit(self.run.key(entry), entry.row)? {
+                    break;
+                }
+            }
+            return Ok(());
         };
         let budget = arena.budget();
         if !self.run.entries.is_empty() {
@@ -279,14 +324,9 @@ impl<'s> KeySorter<'s> {
             spilled = merged;
         }
         let mut file = spilled.file.finish_for_read()?;
-        let wanted = keep.unwrap_or(usize::MAX);
-        let mut order = Vec::new();
-        merge(&spilled.runs, &mut file, &self.ctx, |_, row| {
-            order.push(row);
-            Ok(order.len() < wanted)
-        })?;
+        merge(&spilled.runs, &mut file, &self.ctx, emit)?;
         budget.record_merge_pass();
-        Ok(order)
+        Ok(())
     }
 }
 
@@ -383,8 +423,7 @@ impl<'a> RunFile<'a> {
             }
             Ok(())
         })?;
-        run.entries.clear();
-        run.bytes.clear();
+        run.clear();
         Ok(())
     }
 }
@@ -584,6 +623,15 @@ mod tests {
                     label: ["", "z", "a", "z,a"][bits as usize].into(),
                 }
             }
+            // The keys of numbers are as long as the numbers.
+            16 => {
+                let n = 1i64 << rng.below(63);
+                Value::BigInt([n, -n, n - 1, 1 - n, -n - 1][rng.below(5) as usize])
+            }
+            17 => {
+                let digits = i128::from(rng.below(u64::MAX) as i64 >> rng.below(64));
+                Value::Decimal(DecimalVal::new(digits, rng.below(37) as u8))
+            }
             _ => {
                 let letters = ["a", "B", "b", "é", "z", " ", "\0"];
                 Value::Text(
@@ -606,7 +654,7 @@ mod tests {
             Collation::Utf8mb4UnicodeCi,
         ] {
             for direction in [SortDirection::Asc, SortDirection::Desc] {
-                for kind in 0..16 {
+                for kind in 0..18 {
                     // A second item shows that no key runs into the one after it.
                     let terms = [(direction, collation), (SortDirection::Asc, collation)];
                     let mut maker = KeyMaker::new(&terms);

@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use super::*;
 
 /// Span-insensitive equality: whether `a` and `b` are the same grouping expression.
-fn same_expr(a: &Expr<'_>, b: &Expr<'_>) -> bool {
+pub(super) fn same_expr(a: &Expr<'_>, b: &Expr<'_>) -> bool {
     fn canonical<'a>(mut expr: Expr<'a>) -> Expr<'a> {
         expr.span = Span::new(0, 0, 1, 1);
         if let ExprKind::Column { column, table, .. } = &mut expr.kind {
