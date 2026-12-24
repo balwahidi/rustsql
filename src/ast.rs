@@ -711,6 +711,13 @@ pub struct SelectLockClause {
     pub span: Span,
 }
 
+/// A clause like `FOR UPDATE OF a, b`. Without tables it is for all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableLocks<'a> {
+    pub clause: SelectLockClause,
+    pub tables: Vec<QualifiedTable<'a>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectStmt<'a> {
     pub ctes: Vec<CteDef<'a>>,
@@ -733,8 +740,10 @@ pub struct SelectStmt<'a> {
     pub outfile: Option<Box<IntoFile<'a>>>,
     /// `SQL_CALC_FOUND_ROWS`.
     pub calc_found_rows: bool,
-    /// The tables of `FOR UPDATE OF`.
-    pub lock_of: Vec<Ident<'a>>,
+    /// `INTO` stands before the locking clause, which MySQL warns of.
+    pub into_before_lock: bool,
+    /// All locking clauses, if one has `OF` or there are several. `lock` is the first one.
+    pub lock_of: Vec<TableLocks<'a>>,
 }
 
 /// `JSON_TABLE(doc, path COLUMNS (..))` without the document.
@@ -2086,7 +2095,15 @@ impl SelectStmt<'_> {
                 })
             }),
             calc_found_rows: self.calc_found_rows,
-            lock_of: self.lock_of.into_iter().map(Ident::into_owned).collect(),
+            into_before_lock: self.into_before_lock,
+            lock_of: (self.lock_of.into_iter())
+                .map(|locks| TableLocks {
+                    clause: locks.clause,
+                    tables: (locks.tables.into_iter())
+                        .map(QualifiedTable::into_owned)
+                        .collect(),
+                })
+                .collect(),
             having: self.having.map(Expr::into_owned),
             order_by: self
                 .order_by

@@ -727,10 +727,35 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         vec![vec![Some("0".into())]]
     );
 
-    // 8. Post-EOF parse/constraint error returns normal ERR AND keeps connection alive.
+    // 8. LOCAL turns the error of a value into a warning (as MySQL 8.4.10 does), because the
+    // server cannot stop the client.
     let bad = b"bad_int\tName\tn\tt\n";
     let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[bad]);
+    match msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 1);
+            assert!(info.ends_with("Warnings: 1"), "{info}");
+        }
+        other => panic!("expected OK, got {other:?}"),
+    }
+    assert_eq!(
+        c_local.query_rows("SELECT name FROM items WHERE id = 0"),
+        vec![vec![Some("Name".into())]]
+    );
+    // With REPLACE a bad value is an error, which keeps the connection alive.
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'bad.tsv' REPLACE INTO TABLE items",
+        &[bad],
+    );
     assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
+    // An error that is left after the data is sent as one, and the connection goes on.
+    c_local.query_ok(
+        "CREATE TRIGGER refuse BEFORE INSERT ON items FOR EACH ROW SIGNAL SQLSTATE '45000'",
+    );
+    let row = b"77\tName\tn\tt\n";
+    let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[row]);
+    assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
+    c_local.query_ok("DROP TRIGGER refuse");
     assert_eq!(
         c_local.query_rows("SELECT 42"),
         vec![vec![Some("42".into())]]
@@ -745,17 +770,21 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         "LOAD DATA filename leaked into digest table: {digests:?}"
     );
 
-    // 10. Verify @user_var is restored on post-EOF error.
-    c_local.query_ok("SET @nm = 'KEEP_ME'");
+    // 10. A user variable keeps what a failed statement gave it, as in MySQL 8.4.10.
+    c_local.query_ok(
+        "CREATE TRIGGER refuse BEFORE INSERT ON items FOR EACH ROW SIGNAL SQLSTATE '45000'",
+    );
+    c_local.query_ok("SET @nm = 'before'");
     let msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'err.tsv' INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note, full_tag)",
-        &[b"not_an_int,OVERWRITTEN,x,y\n"],
+        &[b"5,from_file,x,y\n"],
     );
-    assert!(matches!(msg, WireMsg::Err { .. }));
+    assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
     assert_eq!(
         c_local.query_rows("SELECT @nm"),
-        vec![vec![Some("KEEP_ME".into())]]
+        vec![vec![Some("from_file".into())]]
     );
+    c_local.query_ok("DROP TRIGGER refuse");
 
     // 11. Privilege check happens BEFORE sending 0xFB.
     c_local.query_ok("CREATE USER 'ro'@'127.0.0.1' IDENTIFIED BY 'Ro#1'");
@@ -830,7 +859,8 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         "expected insert_id 0 on zero-row LOAD DATA, got {zero_msg:?}"
     );
 
-    // 16. REPLACE / SET error rollback: row 1 mutates @nm, row 2 fails in SET -> rows AND @nm roll back.
+    // 16. REPLACE / SET error rollback: row 1 mutates @nm, row 2 fails in SET -> the rows roll back. @nm
+    // keeps its value, as in MySQL 8.4.10.
     c_local.query_ok("SET @nm = 'BEFORE_SET_ERR'");
     let set_err_msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'set_err.tsv' REPLACE INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note) \
@@ -843,7 +873,7 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
     );
     assert_eq!(
         c_local.query_rows("SELECT @nm"),
-        vec![vec![Some("BEFORE_SET_ERR".into())]]
+        vec![vec![Some("Row2".into())]]
     );
     assert_eq!(
         c_local.query_rows("SELECT COUNT(*) FROM items WHERE id IN (30, 31)"),

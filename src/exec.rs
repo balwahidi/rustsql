@@ -10,12 +10,14 @@ mod functions;
 mod hints;
 pub(crate) mod ignore;
 mod json_table;
+pub(crate) mod lock_clauses;
 mod non_strict;
 mod operators;
 mod ordered;
 pub(crate) mod other_tables;
 mod outer_aggregates;
 mod param_types;
+pub(crate) mod read_log;
 mod result_type;
 mod rollup;
 mod row_subquery;
@@ -25,11 +27,13 @@ mod stored_exprs;
 mod text_rows;
 mod unique_rows;
 mod unused_columns;
+mod upsert_subquery;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
 pub use self::param_types::ParamType;
 pub(crate) use self::param_types::bind_param_types;
+use self::read_log::RowLimits;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
@@ -38,6 +42,7 @@ pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub(crate) use functions::{NullRule, StatementOutcome};
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
+pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -79,6 +84,7 @@ use crate::json::{
     parse_json, parse_json_path, require_single_target_path, text_at_path,
 };
 use crate::lexer::{Lexer, TokenKind};
+use crate::memory::Charge;
 use crate::parser::{
     MAX_STORED_SQL_BYTES, enter_view, parse_expr_standalone, parse_query_body_standalone,
     parse_view_body,
@@ -86,8 +92,7 @@ use crate::parser::{
 use crate::regex::{RegexFlags, regex_is_match};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig, sysvars};
 use crate::spill::{
-    Charge, ExternalPairSorter, SpillArena, SpillBudget, estimate_row_bytes, run_spilled_distinct,
-    run_spilled_group_by,
+    ExternalPairSorter, SpillArena, estimate_row_bytes, run_spilled_distinct, run_spilled_group_by,
 };
 use crate::stats::{
     ColumnStats, TableStats, estimate_eq_selectivity, estimate_in_list_selectivity,
@@ -289,7 +294,7 @@ impl<'a> EvalCtx<'a> {
         vars.borrow().get(&key).cloned().unwrap_or(Value::Null)
     }
 
-    pub fn set_user_var(&self, name: &str, val: Value) {
+    pub fn set_user_var(&self, name: &str, val: Value) -> Result<(), SqlError> {
         if let Some(vars) = self.user_vars {
             let key = name.to_ascii_lowercase();
             if let Some(file_vars) = self.file_byte_vars {
@@ -300,9 +305,27 @@ impl<'a> EvalCtx<'a> {
                 Value::Decimal(d) => Value::Decimal(d.unhidden()),
                 other => other,
             };
+            let is_big = estimate_row_bytes(std::slice::from_ref(&val)) > COUNTED_VARIABLE_BYTES;
             vars.borrow_mut().insert(key, val);
+            if is_big {
+                self.config
+                    .memory
+                    .hold_variables(variable_bytes(&vars.borrow()))?;
+            }
         }
+        Ok(())
     }
+}
+
+/// Smaller variables are counted at the end of the statement.
+const COUNTED_VARIABLE_BYTES: usize = 4096;
+
+/// The memory that user variables take.
+pub(crate) fn variable_bytes(vars: &HashMap<String, Value>) -> u64 {
+    let bytes = |(name, value): (&String, &Value)| {
+        name.len() + estimate_row_bytes(std::slice::from_ref(value))
+    };
+    vars.iter().map(bytes).sum::<usize>() as u64
 }
 
 /// Optional Stage 6 MVCC snapshot & transaction write-buffer overlay for `QueryStore` reads.
@@ -845,6 +868,9 @@ impl<'a> QueryStore<'a> {
         else {
             return Ok(None);
         };
+        if read_log::recording() {
+            return Ok(None);
+        }
         let roots = store
             .resolve_pk_lookup(*overlay, name)
             .map_err(SqlError::from)?;
@@ -897,6 +923,9 @@ impl<'a> QueryStore<'a> {
         else {
             return Ok(None);
         };
+        if read_log::recording() {
+            return Ok(None);
+        }
         let roots = store
             .resolve_sec_lookup(*overlay, name, idx_pos)
             .map_err(SqlError::from)?;
@@ -1062,6 +1091,7 @@ impl<'a> QueryStore<'a> {
         {
             return row;
         }
+        read_log::note_key(name, raw_pk);
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)? {
             if has_local
                 && let Some(wb) = snap.write_buf
@@ -1234,6 +1264,20 @@ impl<'a> QueryStore<'a> {
         }) {
             return rows;
         }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit,
+            };
+            let all = start.is_none() && end.is_none();
+            return log.read(self, name, all, limits, |store, l| {
+                store.pk_range_projected(
+                    name, start, start_inc, end, end_inc, false, l.needed, l.filter, l.limit,
+                )
+            });
+        }
+        let _counted = crate::memory::count_rows_read();
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
         {
@@ -1490,6 +1534,36 @@ impl<'a> QueryStore<'a> {
         }) {
             return rows;
         }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit: limit.filter(|_| !prefix_group_limit),
+            };
+            let all = start.is_none() && end.is_none();
+            return log.read(self, name, all, limits, |store, l| {
+                // Without the filter, a limit of rows for each value is not one of rows read.
+                let limit = if prefix_group_limit && l.filter == filter {
+                    limit
+                } else {
+                    l.limit
+                };
+                store.sec_range_projected(
+                    name,
+                    idx_pos,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    false,
+                    l.needed,
+                    l.filter,
+                    limit,
+                    prefix_group_limit,
+                )
+            });
+        }
+        let _counted = crate::memory::count_rows_read();
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1574,6 +1648,22 @@ impl<'a> QueryStore<'a> {
         }) {
             return count;
         }
+        if read_log::recording() {
+            let rows = self.sec_range_projected(
+                name,
+                idx_pos,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                false,
+                Some(0),
+                None,
+                None,
+                false,
+            )?;
+            return Ok(rows.len() as u64);
+        }
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1625,6 +1715,20 @@ impl<'a> QueryStore<'a> {
         }) {
             return count;
         }
+        if read_log::recording() {
+            let rows = self.pk_range_projected(
+                name,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                false,
+                Some(0),
+                None,
+                None,
+            )?;
+            return Ok(rows.len() as u64);
+        }
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
         {
@@ -1666,6 +1770,29 @@ impl<'a> QueryStore<'a> {
         }) {
             return hits;
         }
+        let hits = self.fulltext_hits(name, idx_pos, query, mode, ctx)?;
+        if read_log::recording()
+            && let Some(schema) = self.table_schema(name)
+        {
+            if read_log::has_row_keys(schema) {
+                for (_, row, _) in &hits {
+                    read_log::note_row(name, schema, row)?;
+                }
+            } else {
+                read_log::note_whole(name);
+            }
+        }
+        Ok(hits)
+    }
+
+    fn fulltext_hits(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        query: &str,
+        mode: FulltextMode,
+        ctx: EvalCtx<'_>,
+    ) -> Result<Vec<fulltext::FulltextHit>, SqlError> {
         let mut cancel_check = || {
             ctx.check_cancelled()
                 .map_err(|_| StorageError::QueryCancelled)
@@ -1793,6 +1920,7 @@ impl<'a> QueryStore<'a> {
         limit: Option<usize>,
         ctx: EvalCtx<'_>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let _counted = crate::memory::count_rows_read();
         let mut matched = self.eval_fulltext_for_table(name, idx_pos, query, mode, ctx)?;
         matched.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let mut out = Vec::with_capacity(matched.len());
@@ -1822,6 +1950,17 @@ impl<'a> QueryStore<'a> {
         }) {
             return rows;
         }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit,
+            };
+            return log.read(self, name, true, limits, |store, l| {
+                store.full_scan_projected(name, l.needed, l.filter, l.limit)
+            });
+        }
+        let _counted = crate::memory::count_rows_read();
         let zoned = self.zoned_schema(name)?;
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
@@ -1958,6 +2097,15 @@ pub enum EvalValue<'a> {
 }
 
 impl EvalValue<'_> {
+    /// Bytes of a string that this value holds itself.
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Text(Cow::Owned(s)) | Self::Json(Cow::Owned(s)) => s.len(),
+            Self::Bytes(Cow::Owned(b)) | Self::RawStringBytes(Cow::Owned(b)) => b.len(),
+            _ => 0,
+        }
+    }
+
     pub fn into_owned(self) -> EvalValue<'static> {
         match self {
             Self::Null => EvalValue::Null,
@@ -2610,10 +2758,8 @@ impl Warnings {
 
 /// A charge on the memory limit of the statement that `ctx` belongs to.
 fn memory_charge(ctx: EvalCtx<'_>) -> Charge {
-    Charge::new(ctx.spill_arena.map_or_else(
-        || Arc::new(SpillBudget::new(ctx.config.max_spill_bytes)),
-        |arena| Arc::clone(arena.budget()),
-    ))
+    let limit = crate::spill::memory_for_spill_limit(ctx.config.max_spill_bytes);
+    ctx.config.memory.charge(limit)
 }
 
 /// One active non-recursive CTE entry (either schema-only during validation/inference or
@@ -4805,15 +4951,7 @@ fn coerce_eval_to_i128_int(
             .trim()
             .parse::<i128>()
             .or_else(|_| DecimalVal::parse_str(s.trim()).map(DecimalVal::to_i128_rounded))
-            .map_err(|_| {
-                SqlError::type_error(
-                    format!(
-                        "Incorrect integer value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                )
-            }),
+            .map_err(|_| ignore::no_number(s, col, row_num)),
         EvalValue::Bytes(b) => bytes_to_u64_be(b)
             .map(i128::from)
             .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
@@ -5309,15 +5447,9 @@ fn coerce_to_column_type(
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b)
                     .map(|u| u as f64)
                     .ok_or_else(|| SqlError::out_of_range(&col.name, row_num))?,
-                EvalValue::Text(ref s) => s.trim().parse::<f64>().map_err(|_| {
-                    SqlError::type_error(
-                        format!(
-                            "Incorrect float value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    )
-                })?,
+                EvalValue::Text(ref s) => {
+                    (s.trim().parse::<f64>()).map_err(|_| ignore::no_number(s, col, row_num))?
+                }
                 _ => {
                     return Err(SqlError::type_error(
                         format!(
@@ -5363,13 +5495,7 @@ fn coerce_to_column_type(
                 {
                     Ok(Value::float(f))
                 } else {
-                    Err(SqlError::type_error(
-                        format!(
-                            "Incorrect double value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    ))
+                    Err(ignore::no_number(s, col, row_num))
                 }
             }
             _ => Err(SqlError::type_error(
@@ -6037,6 +6163,16 @@ pub struct DmlSubqueryCache {
 impl DmlSubqueryCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The subqueries that it has something about.
+    pub(crate) fn known(&self) -> HashSet<(usize, usize)> {
+        self.entries.keys().copied().collect()
+    }
+
+    /// Forgets what it has about other subqueries than `known`.
+    pub(crate) fn keep_only(&mut self, known: &HashSet<(usize, usize)>) {
+        self.entries.retain(|key, _| known.contains(key));
     }
 }
 
@@ -7196,6 +7332,8 @@ pub fn project_locked_rows(
         }
     }
     let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
+    let mut memory = memory_charge(ctx);
+    memory.rows(&rows)?;
     let mut out_rows = Vec::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         if (row_idx & 0xFF) == 0 {
@@ -7217,6 +7355,7 @@ pub fn project_locked_rows(
             params,
             Some(&mut sq),
         )?;
+        memory.add(estimate_row_bytes(&proj))?;
         out_rows.push(proj);
     }
     Ok(client_rows(columns, out_rows))
@@ -7407,6 +7546,8 @@ pub fn execute_select_from_locked_rows(
 
     let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    // Counts `rows_with_keys`.
+    let mut result_memory = memory_charge(ctx);
 
     if has_group_or_agg {
         let groups: Vec<Vec<Vec<Value>>> = if stmt.group_by.is_empty() {
@@ -7562,6 +7703,7 @@ pub fn execute_select_from_locked_rows(
             } else {
                 Vec::new()
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     } else {
@@ -7681,6 +7823,7 @@ pub fn execute_select_from_locked_rows(
             } else {
                 Vec::new()
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     }
@@ -8315,7 +8458,7 @@ fn query_body_has_user_var_assign(body: &QueryBody<'_>) -> bool {
     }
 }
 
-fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
+pub(crate) fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
     match &expr.kind {
         ExprKind::AssignUserVar { .. } => true,
         ExprKind::NullLit
@@ -11865,6 +12008,18 @@ fn infer_expr_type(
     }
 }
 
+/// About the memory that a value takes as part of a JSON document.
+fn json_bytes(value: &EvalValue<'_>) -> usize {
+    let text = match value {
+        EvalValue::Text(s) => s.len(),
+        // Its values are in a tree.
+        EvalValue::Json(s) => s.len() * 4,
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.len() * 2,
+        _ => 0,
+    };
+    size_of::<JsonValue>() + text
+}
+
 fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlError> {
     match val {
         EvalValue::Null => Ok(JsonValue::Null),
@@ -13357,7 +13512,14 @@ fn eval_scalar_subquery_val(
     let val = match rows.len() {
         0 => Value::Null,
         1 => label_of(rows.pop().expect("1 row").pop().expect("1 col")),
-        _ => return Err(SqlError::subquery_more_than_one_row(Some(expr_span))),
+        _ => {
+            let error = SqlError::subquery_more_than_one_row(Some(expr_span));
+            if !ctx.config.functions.ignores_errors() {
+                return Err(error);
+            }
+            ctx.config.functions.warn(error.errno, error.message);
+            Value::Null
+        }
     };
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::Scalar(val.clone()));
@@ -16124,7 +16286,7 @@ fn eval_expr_with_upsert<'a>(
                 value, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
             let sql_val = ev.to_sql_value(expr.span)?;
-            ctx.set_user_var(name.as_ref(), sql_val);
+            ctx.set_user_var(name.as_ref(), sql_val)?;
             if matches!(ev, EvalValue::RawStringBytes(_))
                 && let Some(vars) = ctx.file_byte_vars
             {
@@ -16619,6 +16781,7 @@ fn eval_expr_with_upsert<'a>(
                     upsert,
                     subq,
                     compiled: None,
+                    memory: None,
                 },
             )
         }
@@ -17364,6 +17527,7 @@ fn eval_aggregate(
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
+    let mut memory = memory_charge(ctx);
     match func {
         AggFunc::Stat(stat) => {
             let arg_expr = args.first().expect("the aggregate has an argument");
@@ -17412,7 +17576,11 @@ fn eval_aggregate(
                         let coll =
                             operand_collation(arg_expr, scope, None, ctx, params, &mut subq)?
                                 .collation;
-                        seen.insert(GroupKey::with_collation(v, coll));
+                        // The value and its key.
+                        let bytes = 2 * estimate_row_bytes(std::slice::from_ref(&v));
+                        if seen.insert(GroupKey::with_collation(v, coll)) {
+                            memory.add(bytes)?;
+                        }
                     }
                 }
                 Ok(EvalValue::Int(seen.len() as i128))
@@ -17466,7 +17634,10 @@ fn eval_aggregate(
                     let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll =
                         operand_collation(arg_expr, scope, None, ctx, params, &mut subq)?.collation;
-                    s.insert(GroupKey::with_collation(sql_v, coll));
+                    let bytes = 2 * estimate_row_bytes(std::slice::from_ref(&sql_v));
+                    if s.insert(GroupKey::with_collation(sql_v, coll)) {
+                        memory.add(bytes)?;
+                    }
                     continue;
                 }
                 let _ = acc.add_eval(&v, "SUM", ctx, span)?;
@@ -17504,7 +17675,10 @@ fn eval_aggregate(
                     let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll =
                         operand_collation(arg_expr, scope, None, ctx, params, &mut subq)?.collation;
-                    s.insert(GroupKey::with_collation(sql_v, coll));
+                    let bytes = 2 * estimate_row_bytes(std::slice::from_ref(&sql_v));
+                    if s.insert(GroupKey::with_collation(sql_v, coll)) {
+                        memory.add(bytes)?;
+                    }
                     continue;
                 }
                 if acc.add_eval(&v, "AVG", ctx, span)? {
@@ -17567,6 +17741,7 @@ fn eval_aggregate(
             }
             let arg_expr = args.first().expect("JSON_ARRAYAGG(expr) has argument");
             let mut items = Vec::with_capacity(group_rows.len());
+            let mut all_bytes = 0;
             for (row_idx, r) in group_rows.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
@@ -17582,8 +17757,13 @@ fn eval_aggregate(
                     None,
                     subq.as_deref_mut(),
                 )?;
+                let bytes = json_bytes(&v);
+                memory.add(bytes)?;
+                all_bytes += bytes;
                 items.push(eval_to_json_value(&v, arg_expr.span)?);
             }
+            // The text, which grows by doubling.
+            memory.add(all_bytes * 2)?;
             let arr = JsonValue::Array(items);
             Ok(EvalValue::Json(Cow::Owned(arr.to_canonical_string())))
         }
@@ -17594,6 +17774,7 @@ fn eval_aggregate(
             let key_expr = &args[0];
             let val_expr = &args[1];
             let mut map = BTreeMap::new();
+            let mut all_bytes = 0;
             for (row_idx, r) in group_rows.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
@@ -17625,9 +17806,13 @@ fn eval_aggregate(
                     None,
                     subq.as_deref_mut(),
                 )?;
+                let bytes = key_str.len() + json_bytes(&vv);
+                memory.add(bytes)?;
+                all_bytes += bytes;
                 let jval = eval_to_json_value(&vv, val_expr.span)?;
                 map.insert(JsonKey(key_str), jval);
             }
+            memory.add(all_bytes * 2)?;
             let obj = JsonValue::Object(map);
             Ok(EvalValue::Json(Cow::Owned(obj.to_canonical_string())))
         }
@@ -17646,6 +17831,10 @@ fn eval_group_concat(
     params: &[Value],
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<EvalValue<'static>, SqlError> {
+    let mut memory = memory_charge(ctx);
+    let max_length = crate::stmt_env::get().group_concat_max_len;
+    // Bytes of `entries`, if they stay in this order and all of them are used.
+    let mut length = 0;
     let mut entries = Vec::with_capacity(group_rows.len());
     let mut distinct_colls = Vec::new();
     if distinct {
@@ -17714,6 +17903,17 @@ fn eval_group_concat(
             )?;
             keys.push(k);
         }
+        if order_by.is_empty() && !distinct {
+            // The rest will be cut off.
+            if length > max_length {
+                continue;
+            }
+            length += item.len();
+        }
+        // Twice, as the result needs it too.
+        let parts_bytes: usize = parts.iter().map(Vec::len).sum();
+        memory
+            .add(item.len() * 2 + parts_bytes + estimate_row_bytes(&keys) + size_of_val(&item))?;
         entries.push((item, parts, keys));
     }
 
@@ -22406,7 +22606,10 @@ fn execute_recursive_cte(
     let rec_branches = &flat_branches[rec_start..];
     let dedup = rec_branches.iter().any(|&(all, _, _)| !all);
     let mut total = if dedup {
-        TotalRows::Unique(UniqueRows::new(column_collations(&final_metas)))
+        TotalRows::Unique(Box::new(UniqueRows::new(
+            column_collations(&final_metas),
+            ctx,
+        )))
     } else {
         TotalRows::All(Vec::new())
     };
@@ -26065,25 +26268,17 @@ fn reject_locking_read_on_views(
     active_ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
 ) -> Result<(), SqlError> {
-    let Some(lock_clause) = stmt.lock else {
-        return Ok(());
-    };
-    let check_ref = |tr: &TableRef<'_>| -> Result<(), SqlError> {
-        if let TableSource::Named { schema, name } = &tr.source
+    let clauses = lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
+    let tables = (stmt.from.iter()).chain(stmt.joins.iter().map(|join| &join.table));
+    for (tr, clause) in tables.zip(clauses) {
+        if let (TableSource::Named { schema, name }, Some(clause)) = (&tr.source, clause)
             && lookup_named_view(store, active_ctes, schema.as_ref(), name, ctx).is_some()
         {
             return Err(SqlError::unsupported(
                 "Locking reads on views are not supported",
-                Some(lock_clause.span),
+                Some(clause.span),
             ));
         }
-        Ok(())
-    };
-    if let Some(ref from_ref) = stmt.from {
-        check_ref(from_ref)?;
-    }
-    for j in &stmt.joins {
-        check_ref(&j.table)?;
     }
     Ok(())
 }
@@ -26099,6 +26294,9 @@ fn validate_select_inner(
 ) -> Result<Vec<TypedCol>, SqlError> {
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
+    }
+    if !stmt.lock_of.is_empty() {
+        lock_clauses::clauses_by_table(stmt, ctx.config.database.as_deref())?;
     }
     if let Some(table) = &stmt.json_table {
         let document = json_table_document(stmt);
@@ -27307,7 +27505,7 @@ fn apply_set_op_step(
     }
     let max_bytes = ctx.spill_arena.map(|_| ctx.config.tmp_table_size);
     if op == SetOpKind::Union {
-        let mut unique = UniqueRows::new(column_collations(output_cols));
+        let mut unique = UniqueRows::new(column_collations(output_cols), ctx);
         let mut bytes = 0usize;
         let mut rows = left.into_iter().chain(right);
         for (i, row) in rows.by_ref().enumerate() {
@@ -28356,6 +28554,7 @@ fn execute_select_once(
             base_src.into_eval_source()
         };
 
+        let mut memory = memory_charge(ctx);
         let mut row = Vec::with_capacity(expanded.len());
         for item in &expanded {
             let val = match item.kind {
@@ -28383,6 +28582,7 @@ fn execute_select_once(
                     unreachable!()
                 }
             };
+            memory.add(estimate_row_bytes(std::slice::from_ref(&val)))?;
             row.push(val);
         }
         let mut rows = vec![row];
@@ -28928,6 +29128,9 @@ fn execute_select_once(
                 base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
                 ctx,
             )?;
+            let mut memory = memory_charge(ctx);
+            memory.rows(&combined_rows)?;
+            _joined_memory = Some(memory);
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
                 tel.base_scan =
                     OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
@@ -29181,6 +29384,8 @@ fn execute_select_once(
     let aggregates = aggregates.as_ref();
 
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    // Counts `rows_with_keys`.
+    let mut result_memory = memory_charge(ctx);
     let has_win_order_key: bool;
 
     if plan.has_group_or_agg {
@@ -29528,6 +29733,7 @@ fn execute_select_once(
                     Some(&mut sq),
                 )?
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     } else {
@@ -29684,14 +29890,16 @@ fn execute_select_once(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                rows.push(eval_expanded_row(
+                let row = eval_expanded_row(
                     &expanded,
                     &plan.scope,
                     EvalSource::Row(row),
                     ctx,
                     params,
                     Some(&mut sq),
-                )?);
+                )?;
+                result_memory.add(estimate_row_bytes(&row))?;
+                rows.push(row);
             }
             if let Some(tel) = telemetry {
                 tel.total_output_rows = rows.len() as u64;
@@ -29802,6 +30010,7 @@ fn execute_select_once(
             } else {
                 Vec::new()
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     }
@@ -31491,6 +31700,7 @@ fn evaluate_windows<'a>(
     }
 
     let n = sources.len();
+    let mut memory = memory_charge(ctx);
     let mut values: HashMap<usize, Vec<Value>> = HashMap::with_capacity(win_exprs.len());
     let mut last_order: Option<Vec<usize>> = None;
 
@@ -32510,6 +32720,7 @@ fn evaluate_windows<'a>(
         for value in &mut out_vals {
             *value = window_value(std::mem::replace(value, Value::Null));
         }
+        memory.add(estimate_row_bytes(&out_vals))?;
         values.insert(expr_ptr_key(win_expr), out_vals);
         if has_win_order {
             last_order = Some(order);

@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 993 tests in 65 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 1,156 tests in 81 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -88,8 +88,6 @@ report and notes on how the code works are in `docs/audit/`.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
 - A panic in the thread that syncs a group commit would hang all commits (found by reading).
-- `stage4 group_commit_multi_writer...` and one test in stage 6 expect fewer than 0.5 syncs per commit.
-  They depend on the speed of the disk and fail on a quiet machine, before and after the last merges.
 
 - `STR_TO_DATE` with a format that is constant but not a literal (`CONCAT('%Y-%m-%d')`) gives a
   `DATETIME`, MySQL a `DATE`; two equal warnings of one row are given once.
@@ -134,33 +132,23 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Still slower than MySQL 8.4
 
-Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,000 rows, 2026-12-24;
-1.0x is equal, higher is slower. Runs vary by about 20%.
+Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,000 rows, two runs of
+all 84 queries, 2026-12-24; 1.0x is equal, higher is slower. Runs vary by about 20%.
 
 | Query | Time |
 |---|---|
-| `STR_TO_DATE` with month names | 1.2-1.7x |
-| a CTE that is read once (`q cte`) | 1.2-1.3x |
-| `UNION` that removes duplicates | 1.1-1.7x |
-| update of 1,000 rows | 1.0-1.4x on new tables, 1.5x on larger ones |
-| range of an index with another filter | 1.2x |
-| join of a few rows by key (`j point`) | 1.1-1.2x |
-| last or first rows by key, `MIN`/`MAX` from an index | 1.0-1.2x |
-| comparison with an average (`q > avg`) | 1.0-1.15x |
-| `DELETE` of 100 rows, multi-row `INSERT` | 0.9-1.1x on new tables, 1.3-1.8x on larger ones |
-| `INSERT` of one row | 0.75x on new tables, 1.1-1.25x on larger ones |
+| `STR_TO_DATE` with month names | 1.3-1.45x |
+| join of a few rows by key (`j point`) | 1.1-1.25x |
+| `DISTINCT` of an integer, full sort by an integer, `COALESCE`, `STR_TO_DATE`, update of 1,000 rows | 1.1x, within the noise |
 
-All other queries of `perf2.cjs` are as fast as MySQL or faster, also those that led this table before:
-`GROUP_CONCAT` (0.6x), the top row of each group (0.8-0.9x), `ROW_NUMBER` (0.75x), running sums
-(0.7-0.9x), `SELECT *` of all rows (1.0x), `DISTINCT` on text (0.7x), `LEFT JOIN` + `GROUP BY` (0.95x).
-The rows of a simple `SELECT` now leave while the scan runs (`src/row_stream.rs`), but not over TLS and
-not for prepared statements.
+All others are as fast as MySQL or faster. In the first query the time goes to `CONCAT` and `SUBSTRING`
+(1.4-1.6x without `STR_TO_DATE`), not to reading the date (0.8x). On tables that have grown, inserts of
+1,000 rows take 1.0-1.1x.
 
-Ideas not tried: the faster hash in
-`src/hash_join.rs`, link-time optimization (about 2.5% overall, 5-15% on scans, 2.5 times the build
-time), parallel scans. For writes: one holder without a `HashMap` in `src/storage/lock_mgr.rs` (about
-5% of a large update), `encode_page_delta` in `src/storage/wal.rs` (12% of a large insert), and
-`persist_catalog_in_tx`, which writes the whole catalog for every insert with `AUTO_INCREMENT`.
+Rows of a simple `SELECT` leave while the scan runs (`src/row_stream.rs`), but not over TLS and not for
+prepared statements. Link-time optimization was measured: no gain overall, 2.5 times the build time.
+Not tried: the faster hash in `src/hash_join.rs`, parallel scans. An insert with `AUTO_INCREMENT` still
+encodes the whole catalog, though it writes only the pages that change.
 
 ## Missing against MySQL
 
@@ -173,7 +161,6 @@ details.
 ## Not done
 
 - Limits on page memory, and the remaining places that hold the catalog lock for long.
-- `README.md` and `CHANGELOG.md` for the merged features.
 - Runs on macOS and Windows, and power-loss evidence.
 
 ## Needs the owner's decision

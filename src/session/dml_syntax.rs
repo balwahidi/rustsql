@@ -43,6 +43,14 @@ pub(super) fn with_set_subqueries<R>(
     })
 }
 
+/// Whether an insert reads tables before the statement that adds the rows starts.
+pub(super) fn reads_before_insert(stmt: &InsertStmt<'_>) -> bool {
+    match &stmt.source {
+        InsertSource::Values(rows) => rows.iter().flatten().any(expr_has_subquery),
+        InsertSource::Query(_) => !stmt.on_duplicate.is_empty(),
+    }
+}
+
 /// The literal that stores the same as `value`.
 fn literal(value: Value, span: Span) -> Expr<'static> {
     let kind = match value {
@@ -76,15 +84,23 @@ impl Session {
         if !rows.iter().flatten().any(expr_has_subquery) {
             return Ok(None);
         }
+        let target = self.row_target(stmt)?;
         let mut bound = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(target) = &target
+                && row.len() == target.columns.len()
+                && self.subqueries_read_row(row)
+            {
+                bound.push(self.bind_row_in_order(target, row, index + 1, params)?);
+                continue;
+            }
             let mut values = Vec::with_capacity(row.len());
             for expr in row {
                 values.push(if expr_has_subquery(expr) {
-                    literal(
-                        self.eval_tableless_expr(expr, params, "field list", true)?,
-                        expr.span,
-                    )
+                    let value = self.read_and_lock(|sess| {
+                        sess.eval_tableless_expr(expr, params, "field list", true)
+                    })?;
+                    literal(value, expr.span)
                 } else {
                     expr.clone().into_owned()
                 });
@@ -105,6 +121,88 @@ impl Session {
         owned.source = InsertSource::Values(bound);
         Ok(Some(owned))
     }
+
+    /// The table that `stmt` inserts into, unless it names a view.
+    fn row_target(&mut self, stmt: &InsertStmt<'_>) -> Result<Option<RowTarget>, SqlError> {
+        let Ok((db, _, schema)) = self.lookup_table_schema(&stmt.table, false) else {
+            return Ok(None);
+        };
+        let columns = resolve_insert_column_indices(&schema, stmt)?;
+        let has_trigger = !self.is_temporary(&stmt.table)
+            && (self.resolve_dml_target_and_triggers(&stmt.table)?)
+                .is_some_and(|target| !target.triggers.before_insert.is_empty());
+        Ok(Some(RowTarget {
+            db,
+            schema,
+            columns,
+            has_trigger,
+        }))
+    }
+
+    /// Whether a subquery of the row reads columns of the row itself.
+    fn subqueries_read_row(&self, row: &[Expr<'_>]) -> bool {
+        // `NEW` and `OLD` are the rows of a trigger.
+        let of_trigger = |table: &Ident<'_>| {
+            self.active_trigger_ctx.is_some()
+                && (["NEW", "OLD"].iter()).any(|row| table.name.eq_ignore_ascii_case(row))
+        };
+        let mut reads = false;
+        for expr in row.iter().filter(|expr| expr_has_subquery(expr)) {
+            let _ = self.each_outer_name(&mut expr.clone(), &mut |name, _| {
+                reads |= matches!(
+                    &name.kind,
+                    ExprKind::Column { table, .. } if !table.as_ref().is_some_and(of_trigger)
+                );
+                Ok(())
+            });
+        }
+        reads
+    }
+
+    /// The values of a row whose subqueries read what the values before them stored.
+    fn bind_row_in_order(
+        &mut self,
+        target: &RowTarget,
+        row: &[Expr<'_>],
+        row_num: usize,
+        params: &[Value],
+    ) -> Result<Vec<Expr<'static>>, SqlError> {
+        let mut refs = Vec::new();
+        for expr in row {
+            collect_expr_table_refs(expr, &mut refs);
+        }
+        let needs = self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref());
+        let RowTarget { schema, .. } = target;
+        let values = self.read_and_lock(|sess| {
+            sess.with_latest_store(needs, |store, ctx| {
+                let ctx = EvalCtx {
+                    dml_target_db: Some(&target.db),
+                    ..ctx
+                };
+                let _kept = (target.has_trigger).then(|| ctx.config.functions.keep_nulls());
+                with_set_subqueries(store, schema, None, ctx, params, |subquery| {
+                    let columns = &target.columns;
+                    let subquery = Some(subquery);
+                    eval_row_reading_columns(schema, columns, row, row_num, ctx, params, subquery)
+                })
+            })
+        })?;
+        Ok((row.iter().zip(values))
+            .map(|(expr, value)| match expr.kind {
+                ExprKind::DefaultVal => expr.clone().into_owned(),
+                _ => literal(eval_val_to_value(value), expr.span),
+            })
+            .collect())
+    }
+}
+
+/// The table that a `VALUES` row is for.
+struct RowTarget {
+    db: String,
+    schema: TableSchema,
+    columns: Vec<usize>,
+    /// Whether a `BEFORE` trigger still replaces the `NULL`s that the columns refuse.
+    has_trigger: bool,
 }
 
 impl Session {
@@ -114,6 +212,7 @@ impl Session {
         select: &SelectStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        self.warn_of_into(select);
         let QueryOutput::Rows { columns, mut rows } =
             self.exec_query_stmt(QueryRef::Select(select), params)?
         else {
@@ -170,6 +269,7 @@ pub(super) fn eval_row_reading_columns(
     row_num: usize,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<Vec<EvalValue<'static>>, SqlError> {
     let mut row: Vec<Value> = schema
         .columns
@@ -188,7 +288,7 @@ pub(super) fn eval_row_reading_columns(
         })
         .collect();
     let mut out = Vec::with_capacity(exprs.len());
-    for (&col_idx, expr) in target_indices.iter().zip(exprs) {
+    for (i, (&col_idx, expr)) in target_indices.iter().zip(exprs).enumerate() {
         // Only `DEFAULT` may name it, and it is computed from the whole row.
         if schema.columns[col_idx].is_generated() {
             out.push(EvalValue::Null);
@@ -196,6 +296,8 @@ pub(super) fn eval_row_reading_columns(
         }
         let value = if matches!(expr.kind, ExprKind::DefaultVal) {
             resolve_insert_default_eval_value(schema, col_idx, &row, ctx)?
+        } else if let Some(subquery) = subquery.as_mut().filter(|_| expr_has_subquery(expr)) {
+            sql_value_to_eval_value(subquery(i, expr, &row, &schema.columns[col_idx])?)
         } else {
             let value =
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;
@@ -286,17 +388,7 @@ impl Session {
     /// The info text of an `INSERT` or `REPLACE`, which MySQL sends for more than one row and
     /// for `INSERT ... SELECT`, and the warning for the deprecated `VALUES()`.
     pub(super) fn report_insert(&mut self, stmt: &InsertStmt<'_>, outcome: &InsertOutcome) {
-        if stmt.on_duplicate.iter().any(|a| calls_values(&a.value)) {
-            self.last_warnings.push(WarningEntry {
-                level: "Warning",
-                code: 1287,
-                message:
-                    "'VALUES function' is deprecated and will be removed in a future release. \
-                    Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace \
-                    VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead"
-                        .into(),
-            });
-        }
+        self.warn_of_values_calls(&stmt.on_duplicate);
         if matches!(&stmt.source, InsertSource::Values(rows) if rows.len() < 2) {
             return;
         }
@@ -336,7 +428,7 @@ impl Session {
     }
 }
 
-fn calls_values(expr: &Expr<'_>) -> bool {
+pub(super) fn calls_values(expr: &Expr<'_>) -> bool {
     fn walk(expr: &mut Expr<'_>) -> Result<(), ()> {
         if matches!(&expr.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("VALUES"))
         {

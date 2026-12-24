@@ -50,10 +50,7 @@ fn not_preparable() -> SqlError {
 
 /// Whether the rows of `select` are simply sent to the client.
 pub(super) fn is_plain_select(select: &SelectStmt<'_>) -> bool {
-    select.into.is_empty()
-        && select.outfile.is_none()
-        && !select.calc_found_rows
-        && select.lock_of.is_empty()
+    select.into.is_empty() && select.outfile.is_none() && !select.calc_found_rows
 }
 
 fn done() -> QueryOutput {
@@ -271,41 +268,34 @@ impl Session {
         Ok(done())
     }
 
-    /// `SQL_CALC_FOUND_ROWS`, `INTO OUTFILE` / `DUMPFILE` and `FOR UPDATE OF`.
+    /// Warns of `SELECT ... INTO ... FOR UPDATE`.
+    pub(super) fn warn_of_into(&mut self, select: &SelectStmt<'_>) {
+        if select.into_before_lock {
+            self.last_warnings.push(WarningEntry {
+                level: "Warning",
+                code: 3962,
+                message: "The INTO clause is deprecated inside query blocks of query expressions \
+                          and will be removed in a future release. Please move the INTO clause to \
+                          the end of statement instead."
+                    .to_owned(),
+            });
+        }
+    }
+
+    /// `SQL_CALC_FOUND_ROWS`, `INTO OUTFILE` and `DUMPFILE`.
     pub(super) fn exec_select_extended(
         &mut self,
         select: &SelectStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
-        for table in &select.lock_of {
-            let named = select
-                .from
-                .iter()
-                .chain(select.joins.iter().map(|join| &join.table))
-                .any(|tr| {
-                    tr.alias
-                        .as_ref()
-                        .or_else(|| tr.table_name_ident())
-                        .is_some_and(|name| name.name.eq_ignore_ascii_case(&table.name))
-                });
-            if !named {
-                return Err(SqlError::new(
-                    ErrorCategory::UnknownTable,
-                    3568,
-                    "HY000",
-                    format!("Unresolved table name `{}` in locking clause.", table.name),
-                    Some(table.span),
-                ));
-            }
-        }
         let mut plain = select.clone();
-        plain.lock_of.clear();
         plain.outfile = None;
         plain.calc_found_rows = false;
         if select.calc_found_rows {
             plain.limit = None;
         }
         let mut output = if plain.into.is_empty() {
+            self.warn_of_into(select);
             self.exec_query_stmt(QueryRef::Select(&plain), params)?
         } else {
             self.exec_select_into(&plain, params)?
@@ -526,18 +516,20 @@ fn encode_file_row(file: &IntoFile<'_>, row: &[Value], out: &mut Vec<u8>) {
 
 /// Error 1093: `UPDATE` and `DELETE` may not read the table they change in a subquery, and
 /// neither may the rows of `INSERT ... VALUES`. A derived table is read before anything changes,
-/// so it is allowed.
+/// so it is allowed, except in `ON DUPLICATE KEY UPDATE`.
 pub(super) fn check_target_not_read(
     stmt: &Statement<'_>,
     current_db: Option<&str>,
 ) -> Result<(), SqlError> {
     let mut targets: Vec<(Option<&str>, &str)> = Vec::new();
     let mut exprs: Vec<&Expr<'_>> = Vec::new();
+    let mut upserts: Vec<&Expr<'_>> = Vec::new();
     match stmt {
         Statement::Insert(insert) => {
             if let InsertSource::Values(rows) = &insert.source {
                 targets.push((insert.table.schema_name(), insert.table.table_name()));
                 exprs.extend(rows.iter().flatten());
+                upserts.extend(insert.on_duplicate.iter().map(|a| &a.value));
             }
         }
         Statement::Update(update) => {
@@ -589,15 +581,19 @@ pub(super) fn check_target_not_read(
         }
         _ => {}
     }
-    for expr in exprs {
+    let upserts = upserts.into_iter().map(|expr| (expr, true));
+    for (expr, derived) in exprs.into_iter().map(|expr| (expr, false)).chain(upserts) {
         if !crate::exec::expr_has_subquery(expr) {
             continue;
         }
-        let mut read = Vec::new();
+        let mut read = SubqueryTables {
+            derived,
+            names: Vec::new(),
+        };
         collect_subquery_tables(&mut expr.clone(), &HashSet::new(), &mut read);
         for (schema, table) in &targets {
             let db = schema.or(current_db).unwrap_or(DEFAULT_DATABASE);
-            if read.iter().any(|(read_db, read_table, aliased)| {
+            if read.names.iter().any(|(read_db, read_table, aliased)| {
                 // MySQL lets the rows of an `INSERT` read its table under another name.
                 !(*aliased && matches!(stmt, Statement::Insert(_)))
                     && read_table.eq_ignore_ascii_case(table)
@@ -620,11 +616,15 @@ pub(super) fn check_target_not_read(
     Ok(())
 }
 
-/// Schema, name, and whether the reference has an alias.
-type TableNames = Vec<(Option<String>, String, bool)>;
+struct SubqueryTables {
+    /// Whether to look into derived tables and `WITH` tables.
+    derived: bool,
+    /// Schema, name, and whether the reference has an alias.
+    names: Vec<(Option<String>, String, bool)>,
+}
 
-/// The base tables the subqueries of `expr` read, leaving derived tables out.
-fn collect_subquery_tables(expr: &mut Expr<'_>, ctes: &HashSet<String>, out: &mut TableNames) {
+/// The base tables the subqueries of `expr` read.
+fn collect_subquery_tables(expr: &mut Expr<'_>, ctes: &HashSet<String>, out: &mut SubqueryTables) {
     match &mut expr.kind {
         ExprKind::ScalarSubquery(body) => collect_body_tables(body, ctes, out),
         ExprKind::Exists { query, .. }
@@ -638,13 +638,26 @@ fn collect_subquery_tables(expr: &mut Expr<'_>, ctes: &HashSet<String>, out: &mu
     });
 }
 
-fn collect_body_tables(body: &mut QueryBody<'_>, outer: &HashSet<String>, out: &mut TableNames) {
+fn collect_body_tables(
+    body: &mut QueryBody<'_>,
+    outer: &HashSet<String>,
+    out: &mut SubqueryTables,
+) {
     let own = match body {
         QueryBody::Select(select) => &select.ctes,
         QueryBody::Union(union) => &union.ctes,
     };
     let mut ctes = outer.clone();
     ctes.extend(own.iter().map(|c| c.name.name.to_ascii_lowercase()));
+    if out.derived {
+        let own = match body {
+            QueryBody::Select(select) => &mut select.ctes,
+            QueryBody::Union(union) => &mut union.ctes,
+        };
+        for cte in own {
+            collect_body_tables(&mut cte.query, &ctes, out);
+        }
+    }
     match body {
         QueryBody::Select(select) => collect_select_tables(select, &ctes, out),
         QueryBody::Union(union) => {
@@ -659,21 +672,21 @@ fn collect_body_tables(body: &mut QueryBody<'_>, outer: &HashSet<String>, out: &
 fn collect_select_tables(
     select: &mut SelectStmt<'_>,
     ctes: &HashSet<String>,
-    out: &mut TableNames,
+    out: &mut SubqueryTables,
 ) {
-    for table in select
-        .from
-        .iter()
-        .chain(select.joins.iter().map(|j| &j.table))
-    {
-        if let TableSource::Named { schema, name } = &table.source
-            && (schema.is_some() || !ctes.contains(&name.name.to_ascii_lowercase()))
-        {
-            out.push((
-                schema.as_ref().map(|s| s.name.to_string()),
-                name.name.to_string(),
-                table.alias.is_some(),
-            ));
+    for table in (select.from.iter_mut()).chain(select.joins.iter_mut().map(|j| &mut j.table)) {
+        match &mut table.source {
+            TableSource::Named { schema, name }
+                if schema.is_some() || !ctes.contains(&name.name.to_ascii_lowercase()) =>
+            {
+                out.names.push((
+                    schema.as_ref().map(|s| s.name.to_string()),
+                    name.name.to_string(),
+                    table.alias.is_some(),
+                ));
+            }
+            TableSource::Derived(query) if out.derived => collect_body_tables(query, ctes, out),
+            _ => {}
         }
     }
     let exprs = select

@@ -1411,42 +1411,52 @@ impl Session {
                 .then(|| store.virtual_schemas().info_schema.cloned())
                 .flatten())
         };
+        let mut f = Some(f);
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            return self.exec_shared_dml(&[], reads, TableAccess::Direct, |tx, sc, _, ctx| {
-                tx.await_seen_commits(sc);
-                let snapshot = sc.mvcc().register_snapshot();
-                let expired = snapshot.expiry_flag();
-                let pages = sc.open_frozen_pages();
-                let write_buf = std::mem::take(&mut tx.write_buf);
-                let mut tables = SharedTables {
-                    catalog: sc.clone(),
-                    snapshot,
-                    pages: pages.map(RefCell::new),
-                    write_buf: RefCell::new(write_buf),
-                    info_schema: None,
-                };
-                if needs_info {
-                    let mut view = sc.open_read_view();
-                    tables.info_schema = with_catalog_query_store(
-                        &mut view,
-                        None,
-                        true,
-                        Some(filter),
-                        Some(ctx),
-                        info_schema,
-                    )?;
-                }
-                let tables = Rc::new(tables);
-                let result = {
-                    let _other = other_tables::enter(Some(tables.clone()));
-                    f()
-                };
-                tx.write_buf = tables.write_buf.take();
-                if expired.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(SqlError::snapshot_expired());
-                }
-                result
-            });
+            return self.exec_shared_dml(
+                &[],
+                reads,
+                TableAccess::Direct,
+                false,
+                |tx, sc, _, ctx| {
+                    tx.await_seen_commits(sc);
+                    let snapshot = sc.mvcc().register_snapshot();
+                    let expired = snapshot.expiry_flag();
+                    let pages = sc.open_frozen_pages();
+                    let write_buf = std::mem::take(&mut tx.write_buf);
+                    let mut tables = SharedTables {
+                        catalog: sc.clone(),
+                        snapshot,
+                        pages: pages.map(RefCell::new),
+                        write_buf: RefCell::new(write_buf),
+                        info_schema: None,
+                    };
+                    if needs_info {
+                        let mut view = sc.open_read_view();
+                        tables.info_schema = with_catalog_query_store(
+                            &mut view,
+                            None,
+                            true,
+                            Some(filter),
+                            Some(ctx),
+                            info_schema,
+                        )?;
+                    }
+                    let tables = Rc::new(tables);
+                    let result = {
+                        let _other = other_tables::enter(Some(tables.clone()));
+                        let f = f
+                            .take()
+                            .expect("without locks on what is read this runs once");
+                        f()
+                    };
+                    tx.write_buf = tables.write_buf.take();
+                    if expired.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(SqlError::snapshot_expired());
+                    }
+                    result
+                },
+            );
         }
         let empty = CatalogBackend::Owned(Catalog::new());
         let CatalogBackend::Owned(mut catalog) = std::mem::replace(&mut self.catalog, empty) else {
@@ -1477,7 +1487,7 @@ impl Session {
         let tables = Rc::new(tables);
         let result = result.and_then(|()| {
             let _other = other_tables::enter(Some(tables.clone()));
-            f()
+            f.take().expect("runs once")()
         });
         self.catalog = CatalogBackend::Owned(tables.catalog.take());
         self.active_tx = tables.tx.take();
@@ -1521,7 +1531,7 @@ impl Session {
                 perf_schema_denied,
                 info_triggers: info_triggers.as_deref(),
             };
-            self.exec_shared_dml(&[], &stored, TableAccess::Direct, |tx, sc, _, ctx| {
+            self.exec_shared_dml(&[], &stored, TableAccess::Direct, true, |tx, sc, _, ctx| {
                 tx.await_seen_commits(sc);
                 let snapshot = sc.mvcc().register_snapshot();
                 let mut read = StatementRead {

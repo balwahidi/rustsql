@@ -160,6 +160,8 @@ pub enum StorageError {
     WalHalted(String),
     DiskFull(String),
     QueryCancelled,
+    /// The query holds more than it may.
+    OutOfMemory(String),
 }
 
 impl fmt::Display for StorageError {
@@ -234,6 +236,7 @@ impl fmt::Display for StorageError {
                 )
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
+            Self::OutOfMemory(message) => f.write_str(message),
             Self::QueryCancelled => write!(f, "Query execution was interrupted"),
         }
     }
@@ -261,6 +264,7 @@ impl From<StorageError> for SqlError {
                 SqlError::new(ErrorCategory::Storage, 1197, "HY000", err.to_string(), None)
             }
             StorageError::QueryCancelled => SqlError::query_interrupted(),
+            StorageError::OutOfMemory(message) => crate::memory::out_of_memory(message),
             other => SqlError::storage(other.to_string()),
         }
     }
@@ -2535,6 +2539,35 @@ pub enum ValueRef<'a> {
     Bytes(&'a [u8]),
 }
 
+/// The payload starts with its length, which has 4 bytes.
+const VARIABLE_LEN: u8 = 0xFE;
+const UNKNOWN_TAG: u8 = 0xFF;
+
+/// How many bytes follow each value tag of a row.
+const PAYLOAD_LEN: [u8; 256] = {
+    let mut len = [UNKNOWN_TAG; 256];
+    len[VALUE_TAG_NULL as usize] = 0;
+    len[VALUE_TAG_TINYINT as usize] = 1;
+    len[VALUE_TAG_SMALLINT as usize] = 2;
+    len[VALUE_TAG_YEAR as usize] = 2;
+    len[VALUE_TAG_ENUM as usize] = 2;
+    len[VALUE_TAG_INT as usize] = 4;
+    len[VALUE_TAG_FLOAT32 as usize] = 4;
+    len[VALUE_TAG_DATE as usize] = 4;
+    len[VALUE_TAG_BIGINT as usize] = 8;
+    len[VALUE_TAG_UINT as usize] = 8;
+    len[VALUE_TAG_FLOAT as usize] = 8;
+    len[VALUE_TAG_DATETIME as usize] = 8;
+    len[VALUE_TAG_TIME as usize] = 8;
+    len[VALUE_TAG_SET as usize] = 8;
+    len[VALUE_TAG_BIT as usize] = 9;
+    len[VALUE_TAG_DECIMAL as usize] = 17;
+    len[VALUE_TAG_TEXT as usize] = VARIABLE_LEN;
+    len[VALUE_TAG_JSON as usize] = VARIABLE_LEN;
+    len[VALUE_TAG_BYTES as usize] = VARIABLE_LEN;
+    len
+};
+
 /// A stored row whose columns are read one at a time and in place.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodedRow<'a> {
@@ -2561,30 +2594,21 @@ impl<'a> EncodedRow<'a> {
                 bytes.len()
             )));
         }
-        starts.clear();
+        starts.resize(width.min(column_count), 0);
         let mut pos = 3usize;
-        for idx in 0..width.min(column_count) {
+        for (idx, start) in starts.iter_mut().enumerate() {
             let tag = *bytes
                 .get(pos)
                 .ok_or_else(|| corrupt_row(format!("row ends before column {idx}")))?;
-            starts.push(pos as u32);
-            pos += 1 + match tag {
-                VALUE_TAG_NULL => 0,
-                VALUE_TAG_TINYINT => 1,
-                VALUE_TAG_SMALLINT | VALUE_TAG_YEAR | VALUE_TAG_ENUM => 2,
-                VALUE_TAG_INT | VALUE_TAG_FLOAT32 | VALUE_TAG_DATE => 4,
-                VALUE_TAG_BIGINT | VALUE_TAG_UINT | VALUE_TAG_FLOAT | VALUE_TAG_DATETIME
-                | VALUE_TAG_TIME | VALUE_TAG_SET => 8,
-                VALUE_TAG_BIT => 9,
-                VALUE_TAG_DECIMAL => 17,
-                VALUE_TAG_TEXT | VALUE_TAG_JSON | VALUE_TAG_BYTES => {
-                    4 + u32::from_le_bytes(payload(bytes, pos + 1, idx)?) as usize
-                }
-                other => {
+            *start = pos as u32;
+            pos += 1 + match PAYLOAD_LEN[usize::from(tag)] {
+                VARIABLE_LEN => 4 + u32::from_le_bytes(payload(bytes, pos + 1, idx)?) as usize,
+                UNKNOWN_TAG => {
                     return Err(corrupt_row(format!(
-                        "unknown value tag 0x{other:02x} at column {idx}"
+                        "unknown value tag 0x{tag:02x} at column {idx}"
                     )));
                 }
+                len => usize::from(len),
             };
         }
         if pos > bytes.len() {

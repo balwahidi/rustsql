@@ -2576,5 +2576,6 @@ fn load_data_set_observes_previous_row_trigger_and_keeps_rollback_atomic() {
         1048,
     );
     assert!(query_rows(&mut s, "SELECT id FROM counted").is_empty());
-    assert_eq!(query_scalar(&mut s, "SELECT @seen"), Value::BigInt(0));
+    // The rows are gone, but a user variable keeps its value (checked with MySQL 8.4.10).
+    assert_eq!(query_scalar(&mut s, "SELECT @seen"), Value::BigInt(3));
 }

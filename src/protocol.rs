@@ -20,6 +20,7 @@ use crate::collation::Collation;
 use crate::error::SqlError;
 use crate::exec::bind_param_types;
 use crate::log;
+use crate::memory::SessionMemory;
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
 };
@@ -29,6 +30,9 @@ use crate::storage::WireTextRowBatch;
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
 
 mod login;
+mod outgoing;
+
+use outgoing::Outgoing;
 
 /// Block O: records one finished statement into the server registry + session counters.
 /// Shared by `COM_QUERY` and `COM_STMT_EXECUTE` instrumentation.
@@ -1441,25 +1445,26 @@ fn write_result_end(
 
 #[allow(clippy::too_many_arguments)]
 fn write_text_resultset_into(
-    out_buf: &mut Vec<u8>,
+    out: &mut Outgoing<'_>,
     mut seq: u8,
     columns: &[ColumnMeta],
-    rows: &[Vec<Value>],
+    rows: Vec<Vec<Value>>,
     schema: &str,
     deprecate_eof: bool,
     status_flags: u16,
     binary_results: bool,
     more_results: bool,
-) -> u8 {
+) -> io::Result<u8> {
     let col_est = columns.len().saturating_mul(64).min(64 * 1024);
     let row_est = rows
         .len()
         .saturating_mul(columns.len().saturating_mul(16).max(32))
         .min(256 * 1024);
-    out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
+    out.buf
+        .reserve(col_est.saturating_add(row_est).saturating_add(32));
 
     seq = write_result_head(
-        out_buf,
+        out.buf,
         seq,
         columns,
         schema,
@@ -1469,17 +1474,24 @@ fn write_text_resultset_into(
     );
 
     for row in rows {
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_text_row_into(buf, columns, row);
+        seq = write_packet_in_place(out.buf, seq, |buf| {
+            encode_text_row_into(buf, columns, &row);
         });
+        out.send_if_full()?;
     }
 
-    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
+    Ok(write_result_end(
+        out.buf,
+        seq,
+        deprecate_eof,
+        status_flags,
+        more_results,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn write_text_resultset_from_wire_batch_into(
-    out_buf: &mut Vec<u8>,
+    out: &mut Outgoing<'_>,
     mut seq: u8,
     columns: &[ColumnMeta],
     batch: &WireTextRowBatch,
@@ -1488,16 +1500,18 @@ fn write_text_resultset_from_wire_batch_into(
     status_flags: u16,
     binary_results: bool,
     more_results: bool,
-) -> u8 {
+) -> io::Result<u8> {
     let col_est = columns.len().saturating_mul(64).min(64 * 1024);
     let row_est = batch
         .arena
         .len()
-        .saturating_add(batch.rows.len().saturating_mul(4));
-    out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
+        .saturating_add(batch.rows.len().saturating_mul(4))
+        .min(1024 * 1024);
+    out.buf
+        .reserve(col_est.saturating_add(row_est).saturating_add(32));
 
     seq = write_result_head(
-        out_buf,
+        out.buf,
         seq,
         columns,
         schema,
@@ -1510,18 +1524,23 @@ fn write_text_resultset_from_wire_batch_into(
         let payload = &batch.arena[start..start + len];
         if payload.len() < MAX_MYSQL_PACKET_CHUNK {
             let l = payload.len() as u32;
-            out_buf.push((l & 0xFF) as u8);
-            out_buf.push(((l >> 8) & 0xFF) as u8);
-            out_buf.push(((l >> 16) & 0xFF) as u8);
-            out_buf.push(seq);
-            out_buf.extend_from_slice(payload);
+            out.buf.extend_from_slice(&l.to_le_bytes()[..3]);
+            out.buf.push(seq);
+            out.buf.extend_from_slice(payload);
             seq = seq.wrapping_add(1);
         } else {
-            seq = write_packet(out_buf, seq, payload).expect("Vec write is infallible");
+            seq = write_packet(out.buf, seq, payload)?;
         }
+        out.send_if_full()?;
     }
 
-    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
+    Ok(write_result_end(
+        out.buf,
+        seq,
+        deprecate_eof,
+        status_flags,
+        more_results,
+    ))
 }
 
 /// Fast zero-alloc check for whether a single SQL statement begins with `LOAD` (skipping leading
@@ -1846,6 +1865,8 @@ fn flush_wire_buf(
 
 /// Context passed into `serve_connection` for one accepted TCP client.
 pub struct ConnectionContext {
+    pub memory: SessionMemory,
+    pub max_spill_bytes: u64,
     pub connection_id: u32,
     pub peer_ip: IpAddr,
     pub peer_addr: String,
@@ -2350,10 +2371,11 @@ fn handle_com_query(
         } else {
             // What is in `out_buf` has to arrive first.
             let socket = conn.for_rows().filter(|_| out_buf.is_empty());
-            let to_client = socket.map(|socket| {
-                RowStream::new(socket, result_format(session, deprecate_eof), next_seq)
-            });
-            let (result, stream) = session.execute_one_wire_to(stmt_sql, to_client);
+            let format = result_format(session, deprecate_eof);
+            let config = session.config();
+            let (max_bytes, max_disk_bytes) = (config.memory.limit(), config.max_spill_bytes);
+            let to_client = RowStream::new(socket, format, next_seq, max_bytes, max_disk_bytes);
+            let (result, stream) = session.execute_one_wire_to(stmt_sql, Some(to_client));
             // Before anything was sent, an error needs nothing but its own packet.
             sent_rows = stream.filter(|s| result.is_ok() || s.bytes_sent() > 0);
             result
@@ -2396,7 +2418,22 @@ fn handle_com_query(
                 keep_open = false;
                 break;
             }
-            (*out_buf, next_seq) = stream.into_rest();
+            // The rest comes after what is in `out_buf`.
+            let Ok(mut sent) = flush_wire_buf(conn, out_buf, observability) else {
+                keep_open = false;
+                break;
+            };
+            let rest = stream.finish(|bytes| {
+                sent += bytes.len() as u64;
+                observability.record_bytes_out(bytes.len() as u64);
+                conn.write_all(bytes)
+            });
+            session.record_bytes_sent(sent);
+            let Ok(rest) = rest else {
+                keep_open = false;
+                break;
+            };
+            (*out_buf, next_seq) = rest;
         }
         match exec_res {
             Ok(_) if has_sent_rows => {
@@ -2436,17 +2473,29 @@ fn handle_com_query(
                     .config()
                     .character_set_results
                     .eq_ignore_ascii_case("binary");
-                next_seq = write_text_resultset_into(
-                    out_buf,
+                let mut out = Outgoing {
+                    to: Some((&mut *conn, observability)),
+                    buf: out_buf,
+                    sent: 0,
+                };
+                let written = write_text_resultset_into(
+                    &mut out,
                     next_seq,
                     &columns,
-                    &rows,
+                    rows,
                     current_db,
                     deprecate_eof,
                     status,
                     binary_results,
                     more_results,
                 );
+                let sent = out.sent;
+                session.record_bytes_sent(sent);
+                let Ok(seq) = written else {
+                    keep_open = false;
+                    break;
+                };
+                next_seq = seq;
             }
             Ok(WireQueryOutput::WireTextRows { columns, batch }) => {
                 let status = session_status_flags(session);
@@ -2455,8 +2504,13 @@ fn handle_com_query(
                     .config()
                     .character_set_results
                     .eq_ignore_ascii_case("binary");
-                next_seq = write_text_resultset_from_wire_batch_into(
-                    out_buf,
+                let mut out = Outgoing {
+                    to: Some((&mut *conn, observability)),
+                    buf: out_buf,
+                    sent: 0,
+                };
+                let written = write_text_resultset_from_wire_batch_into(
+                    &mut out,
                     next_seq,
                     &columns,
                     &batch,
@@ -2466,6 +2520,13 @@ fn handle_com_query(
                     binary_results,
                     more_results,
                 );
+                let sent = out.sent;
+                session.record_bytes_sent(sent);
+                let Ok(seq) = written else {
+                    keep_open = false;
+                    break;
+                };
+                next_seq = seq;
             }
             Err(err) => {
                 write_packet_in_place(out_buf, next_seq, |buf| {
@@ -2474,6 +2535,7 @@ fn handle_com_query(
                 break;
             }
         }
+        session.config().memory.result_is_gone();
 
         if !more_results {
             break;
@@ -2991,6 +3053,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             .unwrap_or(usize::MAX),
         max_packet_bytes: rt_snap.max_allowed_packet,
         max_sql_bytes: rt_snap.max_allowed_packet,
+        memory: ctx.memory.clone(),
+        max_spill_bytes: ctx.max_spill_bytes,
         ..SessionConfig::default()
     };
     let accounts =
@@ -3444,8 +3508,13 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                 .config()
                                 .character_set_results
                                 .eq_ignore_ascii_case("binary");
-                            write_binary_resultset(
-                                &mut out_buf,
+                            let mut out = Outgoing {
+                                to: Some((&mut conn, &ctx.observability)),
+                                buf: &mut out_buf,
+                                sent: 0,
+                            };
+                            let written = write_binary_resultset(
+                                &mut out,
                                 reply_seq,
                                 &columns,
                                 &rows,
@@ -3453,7 +3522,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                 deprecate_eof,
                                 status,
                                 binary_results,
-                            )
+                            );
+                            let sent = out.sent;
+                            session.record_bytes_sent(sent);
+                            session.config().memory.result_is_gone();
+                            written
                         }
                         Err(err) => {
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
@@ -3560,6 +3633,14 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn in_memory(buf: &mut Vec<u8>) -> Outgoing<'_> {
+        Outgoing {
+            to: None,
+            buf,
+            sent: 0,
+        }
+    }
 
     #[test]
     fn caching_sha2_password_scramble_verifies_in_constant_time() {
@@ -3885,10 +3966,10 @@ mod tests {
 
             let mut actual = Vec::new();
             let _next = write_text_resultset_into(
-                &mut actual,
+                &mut in_memory(&mut actual),
                 1,
                 &cols,
-                &rows,
+                rows.to_vec(),
                 "app",
                 deprecate_eof,
                 SERVER_STATUS_AUTOCOMMIT,
@@ -4143,10 +4224,10 @@ mod tests {
             let mut std_buf = Vec::new();
             let mut fast_buf = Vec::new();
             let _next_std = write_text_resultset_into(
-                &mut std_buf,
+                &mut in_memory(&mut std_buf),
                 1,
                 &col_metas,
-                &proj_rows,
+                proj_rows.clone(),
                 "app",
                 deprecate_eof,
                 SERVER_STATUS_AUTOCOMMIT,
@@ -4154,7 +4235,7 @@ mod tests {
                 false,
             );
             let _next_fast = write_text_resultset_from_wire_batch_into(
-                &mut fast_buf,
+                &mut in_memory(&mut fast_buf),
                 1,
                 &col_metas,
                 &batch,

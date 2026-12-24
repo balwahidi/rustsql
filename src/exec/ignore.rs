@@ -101,6 +101,22 @@ pub fn omitted_default(col: &ColumnDef) -> Option<Value> {
     }
 }
 
+/// The error for a string that a column of numbers cannot take.
+pub(super) fn no_number(text: &str, col: &ColumnDef, row_num: usize) -> SqlError {
+    match numeric_kind(col.col_type) {
+        Some(kind @ ("integer" | "decimal")) if numeric_prefix(text).is_empty() => {
+            SqlError::type_error(
+                format!(
+                    "Incorrect {kind} value: '{text}' for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )
+        }
+        _ => SqlError::data_truncated(&col.name, row_num),
+    }
+}
+
 fn numeric_kind(col_type: ColumnType) -> Option<&'static str> {
     match col_type {
         ColumnType::TinyInt
