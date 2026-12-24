@@ -764,17 +764,21 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         "LOAD DATA filename leaked into digest table: {digests:?}"
     );
 
-    // 10. Verify @user_var is restored on post-EOF error.
-    c_local.query_ok("SET @nm = 'KEEP_ME'");
+    // 10. A user variable keeps what a failed statement gave it, as in MySQL 8.4.10.
+    c_local.query_ok(
+        "CREATE TRIGGER refuse BEFORE INSERT ON items FOR EACH ROW SIGNAL SQLSTATE '45000'",
+    );
+    c_local.query_ok("SET @nm = 'before'");
     let msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'err.tsv' INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note, full_tag)",
-        &[b"not_an_int,OVERWRITTEN,x,y\n"],
+        &[b"5,from_file,x,y\n"],
     );
-    assert!(matches!(msg, WireMsg::Err { .. }));
+    assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
     assert_eq!(
         c_local.query_rows("SELECT @nm"),
-        vec![vec![Some("KEEP_ME".into())]]
+        vec![vec![Some("from_file".into())]]
     );
+    c_local.query_ok("DROP TRIGGER refuse");
 
     // 11. Privilege check happens BEFORE sending 0xFB.
     c_local.query_ok("CREATE USER 'ro'@'127.0.0.1' IDENTIFIED BY 'Ro#1'");
@@ -849,7 +853,8 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         "expected insert_id 0 on zero-row LOAD DATA, got {zero_msg:?}"
     );
 
-    // 16. REPLACE / SET error rollback: row 1 mutates @nm, row 2 fails in SET -> rows AND @nm roll back.
+    // 16. REPLACE / SET error rollback: row 1 mutates @nm, row 2 fails in SET -> the rows roll back. @nm
+    // keeps its value, as in MySQL 8.4.10.
     c_local.query_ok("SET @nm = 'BEFORE_SET_ERR'");
     let set_err_msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'set_err.tsv' REPLACE INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note) \
@@ -862,7 +867,7 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
     );
     assert_eq!(
         c_local.query_rows("SELECT @nm"),
-        vec![vec![Some("BEFORE_SET_ERR".into())]]
+        vec![vec![Some("Row2".into())]]
     );
     assert_eq!(
         c_local.query_rows("SELECT COUNT(*) FROM items WHERE id IN (30, 31)"),

@@ -14388,11 +14388,11 @@ impl Session {
                 rows: Vec::new(),
             })
             .filter(|input| !input.names.is_empty() || !plan.set_slots.is_empty());
-        // `LOCAL` alone only skips duplicate keys here: bad values still fail.
-        if stmt.duplicate_mode == LoadDataDuplicateMode::Ignore {
+        // `LOCAL` without `REPLACE` is the same as `IGNORE`.
+        if plan.insert_mode == InsertMode::Ignore {
             self.config.functions.ignore_errors();
         }
-        let prev_user_vars = self.user_vars.borrow().clone();
+        // User variables keep what they were given, also if the statement fails.
         let build_res: Result<BuiltLoadRows, SqlError> = (|| {
             let mut materialized_rows: Vec<Vec<Value>> = Vec::new();
             let mut warnings: Vec<WarningEntry> = Vec::new();
@@ -14434,10 +14434,7 @@ impl Session {
                                 ),
                             )
                         };
-                        if !stmt.local
-                            && plan.insert_mode != InsertMode::Ignore
-                            && self.config.strict_mode
-                        {
+                        if plan.insert_mode != InsertMode::Ignore && self.config.strict_mode {
                             return Err(SqlError::new(
                                 ErrorCategory::TypeError,
                                 code,
@@ -14534,13 +14531,7 @@ impl Session {
             Ok((total_records, materialized_rows, warnings))
         })();
 
-        let (total_records, materialized_rows, load_warnings) = match build_res {
-            Ok(triple) => triple,
-            Err(err) => {
-                *self.user_vars.borrow_mut() = prev_user_vars;
-                return Err(err);
-            }
-        };
+        let (total_records, materialized_rows, load_warnings) = build_res?;
 
         if total_records == 0 {
             self.last_ok_insert_id = 0;
@@ -14579,13 +14570,7 @@ impl Session {
         } else {
             self.exec_insert_outcome_inner(&synth_insert, &[], materialized, true)
         };
-        let outcome = match outcome {
-            Ok(o) => o,
-            Err(err) => {
-                *self.user_vars.borrow_mut() = prev_user_vars;
-                return Err(err);
-            }
-        };
+        let outcome = outcome?;
 
         let affected_rows = match outcome.output {
             QueryOutput::Exec { affected_rows, .. } => affected_rows,
