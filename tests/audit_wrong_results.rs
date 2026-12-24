@@ -1204,3 +1204,139 @@ fn an_aggregate_of_an_outer_query_uses_its_group() {
         ),
     ]);
 }
+
+#[test]
+fn variables_are_assigned_in_the_order_of_the_result() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, score INT, name VARCHAR(10), KEY (g), KEY gs (g, score))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,1,10,'a'),(2,2,50,'b'),(3,1,30,'c'),(4,NULL,40,'d'),(5,2,20,'e'),(6,3,60,'f')",
+            "OK 6",
+        ),
+        (
+            "SELECT @r := @r + 1 rn, id, score FROM t, (SELECT @r := 0) i ORDER BY score DESC",
+            "1|6|60;2|2|50;3|4|40;4|3|30;5|5|20;6|1|10",
+        ),
+        (
+            "SELECT @r := @r + 1 rn, id FROM t, (SELECT @r := 0) i ORDER BY id",
+            "1|1;2|2;3|3;4|4;5|5;6|6",
+        ),
+        (
+            "SELECT @r := @r + 1 rn, id FROM t JOIN (SELECT @r := 0) i ORDER BY id DESC",
+            "1|6;2|5;3|4;4|3;5|2;6|1",
+        ),
+        (
+            "SELECT @r := @r + 1 rn, name FROM t CROSS JOIN (SELECT @r := 0) i ORDER BY name DESC",
+            "1|f;2|e;3|d;4|c;5|b;6|a",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT (@r := @r + 1) rn, id FROM t ORDER BY g, score",
+            "1|4;2|1;3|3;4|5;5|2;6|6",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT (@r := @r + 1) rn, id FROM t WHERE g IS NOT NULL ORDER BY score DESC LIMIT 3",
+            "1|6;2|2;3|3",
+        ),
+        ("SELECT @r", "3"),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT (@r := @r + 1) rn, id FROM t ORDER BY score DESC LIMIT 2 OFFSET 2",
+            "1|4;2|3",
+        ),
+        ("SELECT @r", "2"),
+        ("SET @r = 0, @g = NULL", "OK 0"),
+        (
+            "SELECT id, g, @r := IF(@g <=> g, @r + 1, 1) rn, @g := g gg FROM t ORDER BY g, score DESC",
+            "4|NULL|1|NULL;3|1|1|1;1|1|2|1;2|2|1|2;5|2|2|2;6|3|1|3",
+        ),
+        (
+            "SELECT id, g, rn FROM (SELECT id, g, @r := IF(@g <=> g, @r + 1, 1) rn, @g := g gg FROM t, (SELECT @r := 0, @g := NULL) i ORDER BY g, score DESC LIMIT 100) x WHERE rn <= 1 ORDER BY id",
+            "2|2|1;3|1|1;4|NULL|1;6|3|1",
+        ),
+        (
+            "SELECT * FROM (SELECT id, @r := @r + 1 rn FROM t, (SELECT @r := 0) i ORDER BY id) x WHERE rn = 2",
+            "2|2",
+        ),
+        (
+            "SELECT * FROM (SELECT id, @r := @r + 1 rn FROM t, (SELECT @r := 0) i ORDER BY score DESC LIMIT 10) x WHERE rn = 2",
+            "2|2",
+        ),
+        ("SET @s = 0", "OK 0"),
+        (
+            "SELECT id, score, (@s := @s + score) run FROM t ORDER BY score DESC, id",
+            "6|60|60;2|50|110;4|40|150;3|30|180;5|20|200;1|10|210",
+        ),
+        ("SET @s = 0", "OK 0"),
+        (
+            "SELECT DISTINCT (@s := @s + 1) x FROM t ORDER BY x DESC",
+            "6;5;4;3;2;1",
+        ),
+        ("SET @s = 0", "OK 0"),
+        (
+            "SELECT g, COUNT(*) c, (@s := @s + 1) x FROM t GROUP BY g ORDER BY c DESC, g DESC",
+            "2|2|3;1|2|2;3|1|4;NULL|1|1",
+        ),
+        ("SET @p = NULL", "OK 0"),
+        (
+            "SELECT id, score - @p diff, @p := score p FROM t ORDER BY id",
+            "1|NULL|10;2|40|50;3|-20|30;4|10|40;5|-20|20;6|40|60",
+        ),
+        (
+            "SELECT x.id, @r := @r + 1 rn FROM t x JOIN t y ON y.id = x.id, (SELECT @r := 0) i ORDER BY x.score",
+            "1|1;5|2;3|3;4|4;2|5;6|6",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT id, (@r := @r + 1) rn FROM t ORDER BY -score",
+            "6|1;2|2;4|3;3|4;5|5;1|6",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT id, (@r := @r + 1) rn FROM t HAVING rn <> 3 ORDER BY score DESC",
+            "6|7;2|8;4|9;5|10;1|11",
+        ),
+        (
+            "CREATE TABLE d (id INT AUTO_INCREMENT PRIMARY KEY, src INT, rn INT)",
+            "OK 0",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "INSERT INTO d (src, rn) SELECT id, @r := @r + 1 FROM t ORDER BY score DESC",
+            "OK 6",
+        ),
+        (
+            "SELECT * FROM d ORDER BY id",
+            "1|6|1;2|2|2;3|4|3;4|3|4;5|5|5;6|1|6",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT id, (@r := @r + 1) rn FROM t ORDER BY rn DESC",
+            "6|6;5|5;2|4;3|3;1|2;4|1",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT id, @r := @r + 1 FROM t WHERE id < 4 UNION ALL SELECT id, @r := @r + 1 FROM t WHERE id > 3 ORDER BY 1 DESC",
+            "6|6;5|5;4|4;3|3;2|2;1|1",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "(SELECT id, (@r := @r + 1) rn FROM t ORDER BY score DESC LIMIT 2) UNION ALL (SELECT id, (@r := @r + 1) rn FROM t ORDER BY score LIMIT 2)",
+            "6|1;2|2;1|3;5|4",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT x.id, (SELECT @r := @r + 1) rn FROM t x ORDER BY score DESC",
+            "6|1;2|2;4|3;3|4;5|5;1|6",
+        ),
+        ("SET @r = 0", "OK 0"),
+        (
+            "SELECT x.id, (SELECT @r := @r + y.score FROM t y WHERE y.id = x.id) rn FROM t x ORDER BY score DESC",
+            "6|60;2|110;4|150;3|180;5|200;1|210",
+        ),
+    ]);
+}

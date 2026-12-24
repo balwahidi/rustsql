@@ -28772,6 +28772,83 @@ fn execute_select_once(
             combined_rows
         };
 
+        // `SELECT @n := @n + 1 ... ORDER BY score` numbers the rows as they are sent, so the
+        // select list is evaluated after the sort, and only for the rows within the limit.
+        let assigns = |item: &ExpandedSelectItem<'_>| matches!(item.kind, ExpandedSelectKind::Expr(e) if expr_has_user_var_assign(e));
+        let order_assigns = order_has_user_var_assign
+            || stmt.order_by.iter().any(|ob| {
+                scan::expr_any(
+                    &ob.expr,
+                    &|kind| matches!(kind, ExprKind::SelectRef(i) if assigns(&expanded[*i])),
+                )
+            });
+        if !plan.has_window && !stmt.distinct && !order_assigns && expanded.iter().any(assigns) {
+            let sorts = !already_ordered && !stmt.order_by.is_empty();
+            let mut keyed = Vec::with_capacity(surviving_rows.len());
+            for row in surviving_rows {
+                ctx.check_cancelled()?;
+                let keys = if sorts {
+                    let mut sq = SubqueryExecCtx {
+                        store,
+                        outer: outer_ctx,
+                        ctes: active_ctes,
+                        depth,
+                        cache: &mut subq_cache,
+                        uncorrelated: &uncorrelated,
+                    };
+                    eval_order_keys(
+                        stmt,
+                        &plan.scope,
+                        EvalSource::Row(&row),
+                        &aliases,
+                        None,
+                        ctx,
+                        params,
+                        Some(&mut sq),
+                    )?
+                } else {
+                    Vec::new()
+                };
+                keyed.push((row, keys));
+            }
+            let (offset, count) = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
+            if sorts {
+                let dirs = order_by_directions(stmt, &plan.scope, &aliases, ctx);
+                let keep = resolved_limit.map(|_| offset.saturating_add(count));
+                sort_query_pairs(&mut keyed, keep, ctx, &dirs)?;
+            }
+            let mut rows = Vec::new();
+            for (row, _) in keyed.iter().skip(offset).take(count) {
+                ctx.check_cancelled()?;
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: outer_ctx,
+                    ctes: active_ctes,
+                    depth,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                };
+                rows.push(eval_expanded_row(
+                    &expanded,
+                    &plan.scope,
+                    EvalSource::Row(row),
+                    ctx,
+                    params,
+                    Some(&mut sq),
+                )?);
+            }
+            if let Some(tel) = telemetry {
+                tel.total_output_rows = rows.len() as u64;
+                tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
+            }
+            return Ok(QueryRows {
+                columns,
+                untyped_nulls,
+                derived_collations,
+                rows,
+            });
+        }
+
         let win_results = if plan.has_window {
             let t_win = collect_timing.then(Instant::now);
             let sources: Vec<BaseEvalSource<'_>> = surviving_rows
@@ -33837,6 +33914,7 @@ fn build_select_plan_tree(
                 depth,
             )?;
         }
+        let has_own_agg = |e: &Expr<'_>| outer_aggregates::has_own(e, None, outer);
         let has_agg = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => has_own_agg(e),
             ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
@@ -33914,7 +33992,6 @@ fn build_select_plan_tree(
     let mut plan = build_plan(
         scope,
         stmt,
-        let has_own_agg = |e: &Expr<'_>| outer_aggregates::has_own(e, None, outer);
         &expanded,
         store,
         outer,
@@ -38982,6 +39059,7 @@ fn build_reordered_join_plan<'a>(
             star_layout: Vec::new(),
             using_conds: Vec::new(),
             outer_ref_spans: None,
+            aggregates: Default::default(),
         };
         let mut ti_only_terms: Vec<&Expr<'_>> = Vec::new();
         let mut ready_join_terms: Vec<&Expr<'_>> = Vec::new();
@@ -39059,7 +39137,6 @@ fn build_reordered_join_plan<'a>(
 
     Ok(ReorderedJoinPlanMeta {
         driving_table_idx: t0,
-            aggregates: Default::default(),
         driving_plan,
         driving_terms,
         steps,
