@@ -4,6 +4,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,27 @@ use rustsql::{
 };
 
 const MAX_PACKET: usize = 1 << 20;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rustsql_audit_security_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// A logged-in connection.
 struct Client(TcpStream);
@@ -523,4 +546,53 @@ fn a_client_that_does_not_log_in_is_dropped() {
         assert!(Instant::now() < deadline, "connections still open");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The files with the data are not readable for other accounts of the machine.
+#[cfg(unix)]
+#[test]
+fn data_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let data = dir.0.join("data");
+    let files = ["rustsql.db", "rustsql.wal", "rustsql.lock"];
+    drop(SharedCatalog::open(&data).expect("create"));
+    assert_eq!(mode(&data), 0o700);
+    for name in files {
+        assert_eq!(mode(&data.join(name)), 0o600, "{name}");
+        // What an older version made.
+        let old = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(data.join(name), old).unwrap();
+    }
+    drop(SharedCatalog::open(&data).expect("open"));
+    for name in files {
+        assert_eq!(mode(&data.join(name)), 0o640, "{name}");
+    }
+}
+
+/// MySQL makes the files of `INTO OUTFILE` unreadable for other accounts.
+#[cfg(unix)]
+#[test]
+fn outfile_is_not_readable_for_everyone() {
+    let dir = TempDir::new();
+    let out = dir.0.join("priv");
+    std::fs::create_dir_all(&out).unwrap();
+    let config = ServerConfig::new(0, "root", "Root#1234", "app").with_secure_file_priv(&out);
+    let server = LoopbackServer::bind(config).expect("server");
+    let mut root = Client::connect(server.port(), "root", "Root#1234");
+    for sql in [
+        "GRANT SUPER ON *.* TO root@'127.0.0.1'",
+        "SELECT 1 INTO OUTFILE 'one.txt'",
+    ] {
+        let reply = root.query(sql);
+        assert_eq!(reply[0], 0x00, "{}", String::from_utf8_lossy(&reply));
+    }
+    assert_eq!(mode(&out.join("one.txt")), 0o640);
 }

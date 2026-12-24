@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::storage::format::{
     PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::PageStore;
+use crate::storage::pager::{PageStore, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -664,12 +664,7 @@ impl fmt::Debug for FileWalStore {
 impl FileWalStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = data_dir.as_ref().join(WAL_FILE_NAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = open_private_file(&path)?;
         let file_len = file.metadata()?.len();
         Ok(Self {
             path,
