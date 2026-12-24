@@ -1199,7 +1199,16 @@ fn wire_enforces_max_connections_and_max_packet_bytes() {
     )
     .unwrap();
 
-    // 3rd concurrent connection exceeds max_connections=2 -> ERR 1040/08004 immediately on seq 0.
+    // As in MySQL, one connection more is kept for an administrator.
+    let spare = WireClient::connect(
+        port,
+        "lab",
+        "pw123",
+        Some("lab_db"),
+        default_client_caps(false, true),
+    )
+    .unwrap();
+    // The next one exceeds max_connections=2 -> ERR 1040/08004 immediately on seq 0.
     let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (seq, pkt) = read_packet(&mut s3, 1024).unwrap().unwrap();
@@ -1213,6 +1222,7 @@ fn wire_enforces_max_connections_and_max_packet_bytes() {
         } if sqlstate == "08004"
     ));
     drop(s3);
+    drop(spare);
 
     // Oversized packet (> 256 bytes) on c2 -> ERR 1153/08S01.
     let big_payload = vec![b'A'; 300];

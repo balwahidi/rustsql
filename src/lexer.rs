@@ -491,6 +491,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// The name right after the `@` of an account, which needs no quotes even where it is no
+    /// name otherwise, as in `root@127.0.0.1`.
+    pub(crate) fn next_host_name(&mut self) -> Option<Token<'a>> {
+        let (start, line, col) = (self.pos, self.line, self.col);
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+        {
+            self.bump();
+        }
+        (self.pos > start).then(|| Token {
+            kind: TokenKind::Word(&self.src[start..self.pos]),
+            span: Span::new(start, self.pos, line, col),
+        })
+    }
+
     /// Reads the next token from the stream.
     pub fn next_token(&mut self) -> Result<Token<'a>, SqlError> {
         self.skip_whitespace_and_comments()?;

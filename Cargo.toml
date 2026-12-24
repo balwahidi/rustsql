@@ -7,6 +7,7 @@ description = "Single-node relational SQL engine in pure Rust"
 [dependencies]
 crc32fast = "=1.5.5"
 getrandom = "=0.2.17"
+ring = "=0.17.14"
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "=1.0.4"
 rustls-pki-types = "=1.15.1"

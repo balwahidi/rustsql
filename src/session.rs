@@ -18,14 +18,14 @@ use crate::ast::TableOp;
 use crate::ast::{
     AlterOption, AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, ColumnRefAst,
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, CreateViewStmt, CteDef, DeleteStmt,
-    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget,
-    Ident, IndexKeyPartAst, InsertMode, InsertSource, InsertStmt, JoinClause, JoinType,
+    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, Ident,
+    IndexKeyPartAst, InsertMode, InsertSource, InsertStmt, JoinClause, JoinType,
     LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget,
-    MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause,
-    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignmentTarget,
-    SetAssignmentValue, SetOpQuery, SetScope, SetStmt, Statement, TableLockItem, TableRef,
-    TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
-    TriggerTiming, UpdateStmt, UserSpec, ViewCheckOption, WindowFrameOffset,
+    MultiUpdateStmt, OrderByItem, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
+    SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignmentTarget, SetAssignmentValue,
+    SetOpQuery, SetScope, SetStmt, Statement, TableLockItem, TableRef, TableSource, TriggerDefiner,
+    TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt, TriggerTiming, UpdateStmt,
+    ViewCheckOption, WindowFrameOffset,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
@@ -41,12 +41,15 @@ use crate::catalog::{
 use crate::catalog::{IndexAlgorithm, IndexExtra};
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
+mod accounts;
 mod alter_plan;
 mod alter_syntax;
+mod column_access;
 mod column_extra;
 mod create_like;
 mod ctas;
 mod maintenance;
+mod metadata_access;
 pub(crate) use column_extra::column_extra;
 use column_extra::{default_expr_value, stamp_on_update};
 mod dml_forms;
@@ -2741,12 +2744,8 @@ impl Session {
             | Statement::TableMaintenance {
                 op: TableOp::Optimize | TableOp::Repair,
                 ..
-            }
-            | Statement::CreateUser { .. }
-            | Statement::AlterUser { .. }
-            | Statement::DropUser { .. }
-            | Statement::Grant { .. }
-            | Statement::Revoke { .. } => true,
+            } => true,
+            Statement::Account(stmt) => stmt.changes_accounts(),
             Statement::LockTables(items) => items.iter().any(|it| it.write),
             // Keep BACKUP DATABASE TO allowed for SUPER even on standbys.
             _ => false,
@@ -2857,6 +2856,9 @@ impl Session {
     pub fn use_database(&mut self, db: &str, span: Option<Span>) -> Result<QueryOutput, SqlError> {
         self.last_info = None;
         self.last_ok_insert_id = 0;
+        if (self.account_store.as_ref()).is_some_and(AccountStore::must_change_password) {
+            return Err(SqlError::must_change_password());
+        }
         if let Err(err) = validate_database_name(db, span) {
             self.record_error_warning(&err);
             return Err(err);
@@ -3478,18 +3480,6 @@ impl Session {
         }
     }
 
-    fn resolve_grant_scope<'a>(
-        target: &'a GrantTarget<'a>,
-        session_db: Option<&'a str>,
-    ) -> (Option<&'a str>, Option<&'a str>) {
-        match (target.database.as_deref(), target.table.as_deref()) {
-            (None, None) => (None, None),
-            (Some(db), None) => (Some(db), None),
-            (Some(db), Some(tbl)) => (Some(db), Some(tbl)),
-            (None, Some(tbl)) => (session_db, Some(tbl)),
-        }
-    }
-
     fn table_or_view_exists_in_db(&self, req_db: &str, name: &str) -> bool {
         match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::Persistent { overlay }) => {
@@ -3602,10 +3592,13 @@ impl Session {
                     host,
                     Some(&check_db),
                     Some(&check_tbl),
-                    Privilege::SELECT,
+                    Privilege::REFERENCES,
                     "REFERENCES",
                 )
-                .map_err(|_| SqlError::command_denied("REFERENCES", user, ref_name))?;
+                .map_err(|_| {
+                    let named = format!("{raw_parent_db}.{ref_name}");
+                    store.command_denied("REFERENCES", user, host, &named)
+                })?;
         }
         Ok(())
     }
@@ -3642,18 +3635,11 @@ impl Session {
                     }
                     continue;
                 }
-                if eff_db.is_none() {
+                let Some(eff_db) = eff_db else {
                     return Err(SqlError::no_database_selected(None));
-                }
-                store.check_privilege(
-                    user,
-                    host,
-                    eff_db,
-                    Some(tbl),
-                    Privilege::SELECT,
-                    "SELECT",
-                )?;
-                self.check_invoker_view(eff_db.unwrap_or_default(), tbl)?;
+                };
+                store.check_table(user, host, (eff_db, tbl), Privilege::SELECT)?;
+                self.check_invoker_view(eff_db, tbl)?;
             }
             Ok(())
         };
@@ -3693,7 +3679,7 @@ impl Session {
                 check_select_refs(&refs)?;
                 // SEC_0004: `SELECT ... FOR UPDATE` acquires exclusive row locks and can block
                 // writers, so require `UPDATE` (or `DELETE`) privilege in addition to `SELECT` on
-                // every locked base table; `FOR SHARE` / `LOCK IN SHARE MODE` remains permitted
+                // every locked base table (as in MySQL, or `LOCK TABLES`); `FOR SHARE` / `LOCK IN SHARE MODE` remains permitted
                 // for `SELECT`-only accounts.
                 if s.lock.is_some_and(|lk| lk.mode == SelectLockMode::Update) {
                     let cte_names: HashSet<String> = s
@@ -3715,21 +3701,10 @@ impl Session {
                                 continue;
                             }
                             let tbl = name.name.as_ref();
-                            let can_lock_exclusive = store.has_privilege(
-                                user,
-                                host,
-                                eff_db,
-                                Some(tbl),
-                                Privilege::UPDATE,
-                            ) || store.has_privilege(
-                                user,
-                                host,
-                                eff_db,
-                                Some(tbl),
-                                Privilege::DELETE,
-                            );
-                            if !can_lock_exclusive {
-                                return Err(SqlError::command_denied("UPDATE", user, tbl));
+                            let named = (eff_db.unwrap_or_default(), tbl);
+                            if !store.may_lock_rows(user, host, named) {
+                                let command = "SELECT with locking clause";
+                                return Err(store.command_denied(command, user, host, tbl));
                             }
                         }
                     }
@@ -3744,7 +3719,8 @@ impl Session {
             Statement::Explain { body, .. } => {
                 let mut refs = Vec::new();
                 collect_query_table_refs(body, &mut refs);
-                check_select_refs(&refs)
+                check_select_refs(&refs)?;
+                self.check_explain_views(&refs)
             }
             Statement::CreateDatabase { name, .. } => {
                 if is_reserved_database_name(name.name.as_ref()) {
@@ -3807,34 +3783,14 @@ impl Session {
             }
             Statement::Insert(i) => {
                 let tdb = check_target_db(&i.table, db, user, host, false)?;
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(tdb),
-                    Some(i.table.table_name()),
-                    Privilege::INSERT,
-                    "INSERT",
-                )?;
+                let mut needed = Privilege::INSERT;
                 if i.mode == InsertMode::Replace {
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(tdb),
-                        Some(i.table.table_name()),
-                        Privilege::DELETE,
-                        "DELETE",
-                    )?;
+                    needed |= Privilege::DELETE;
                 }
                 if !i.on_duplicate.is_empty() {
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(tdb),
-                        Some(i.table.table_name()),
-                        Privilege::UPDATE,
-                        "UPDATE",
-                    )?;
+                    needed |= Privilege::UPDATE;
                 }
+                store.check_table(user, host, (tdb, i.table.table_name()), needed)?;
                 let mut refs = Vec::new();
                 match &i.source {
                     InsertSource::Values(rows) => {
@@ -3855,14 +3811,7 @@ impl Session {
             }
             Statement::Update(u) => {
                 let tdb = check_target_db(&u.table, db, user, host, false)?;
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(tdb),
-                    Some(u.table.table_name()),
-                    Privilege::UPDATE,
-                    "UPDATE",
-                )?;
+                store.check_table(user, host, (tdb, u.table.table_name()), Privilege::UPDATE)?;
                 let mut refs = Vec::new();
                 for assign in &u.assignments {
                     collect_expr_table_refs(&assign.value, &mut refs);
@@ -3916,25 +3865,17 @@ impl Session {
                         if let Some(&(schema, tbl, _)) = matching.next()
                             && matching.next().is_none()
                         {
-                            let eff_db = schema.or(db);
-                            if let Some(d) = eff_db
-                                && is_reserved_database_name(d)
-                            {
+                            let eff_db = schema.or(db).unwrap_or_default();
+                            if is_reserved_database_name(eff_db) {
                                 return Err(SqlError::db_access_denied(
                                     user,
                                     host,
-                                    d,
+                                    eff_db,
                                     Some(qual.span),
                                 ));
                             }
-                            store.check_privilege(
-                                user,
-                                host,
-                                eff_db,
-                                Some(tbl),
-                                Privilege::UPDATE,
-                                "UPDATE",
-                            )?;
+                            let column = &assign.column.name;
+                            store.check_column_update(user, host, (eff_db, tbl), column)?;
                         }
                     }
                 }
@@ -4028,29 +3969,16 @@ impl Session {
             }
             Statement::CreateTable(c) => {
                 let tdb = check_target_db(&c.table, db, user, host, false)?;
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(tdb),
-                    Some(c.table.table_name()),
-                    Privilege::CREATE,
-                    "CREATE",
-                )?;
                 let child_table = c.table.table_name();
-                if let Some(source) = &c.source {
-                    for (privilege, name) in std::iter::once((Privilege::INSERT, "INSERT")).chain(
-                        (source.mode == InsertMode::Replace)
-                            .then_some((Privilege::DELETE, "DELETE")),
-                    ) {
-                        store.check_privilege(
-                            user,
-                            host,
-                            Some(tdb),
-                            Some(child_table),
-                            privilege,
-                            name,
-                        )?;
+                let needed = match &c.source {
+                    None => Privilege::CREATE,
+                    Some(source) if source.mode == InsertMode::Replace => {
+                        Privilege::CREATE | Privilege::INSERT | Privilege::DELETE
                     }
+                    Some(_) => Privilege::CREATE | Privilege::INSERT,
+                };
+                store.check_table(user, host, (tdb, child_table), needed)?;
+                if let Some(source) = &c.source {
                     let mut refs = Vec::new();
                     collect_query_table_refs(&source.query, &mut refs);
                     check_select_refs(&refs)?;
@@ -4214,38 +4142,10 @@ impl Session {
                 for (old_t, new_t) in pairs {
                     let old_db = check_target_db(old_t, db, user, host, false)?;
                     let new_db = check_target_db(new_t, db, user, host, false)?;
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(old_db),
-                        Some(old_t.table_name()),
-                        Privilege::ALTER,
-                        "ALTER",
-                    )?;
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(old_db),
-                        Some(old_t.table_name()),
-                        Privilege::DROP,
-                        "DROP",
-                    )?;
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(new_db),
-                        Some(new_t.table_name()),
-                        Privilege::CREATE,
-                        "CREATE",
-                    )?;
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(new_db),
-                        Some(new_t.table_name()),
-                        Privilege::INSERT,
-                        "INSERT",
-                    )?;
+                    let old = (old_db, old_t.table_name());
+                    store.check_table(user, host, old, Privilege::ALTER | Privilege::DROP)?;
+                    let new = (new_db, new_t.table_name());
+                    store.check_table(user, host, new, Privilege::CREATE | Privilege::INSERT)?;
                 }
                 Ok(())
             }
@@ -4256,7 +4156,7 @@ impl Session {
                     host,
                     Some(vdb),
                     Some(cv.name.table_name()),
-                    Privilege::CREATE,
+                    Privilege::CREATE_VIEW,
                     "CREATE VIEW",
                 )?;
                 if cv.or_replace {
@@ -4303,14 +4203,7 @@ impl Session {
                 if is_reserved_database_name(vdb) {
                     return Ok(());
                 }
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(vdb),
-                    Some(v.table_name()),
-                    Privilege::SELECT,
-                    "SHOW CREATE VIEW",
-                )
+                self.check_show_view(vdb, v.table_name(), true)
             }
             Statement::CreateTrigger(ct) => {
                 let trig_db = check_target_db(&ct.name, db, user, host, false)?;
@@ -4324,18 +4217,16 @@ impl Session {
                     Some(tbl_db),
                     Some(ct.table.table_name()),
                     Privilege::TRIGGER,
-                    "CREATE TRIGGER",
+                    "TRIGGER",
                 )?;
-                if let Some(TriggerDefiner::User(spec)) = &ct.definer {
-                    let def_host = spec.host.as_deref().unwrap_or(DEFAULT_ACCOUNT_HOST);
-                    if (spec.username.as_ref() != user || def_host != host)
-                        && !store.has_super(user, host)
-                    {
-                        return Err(SqlError::specific_access_denied(
-                            "SUPER or SET_USER_ID",
-                            Some(spec.span),
-                        ));
-                    }
+                if let Some(TriggerDefiner::User(spec)) = &ct.definer
+                    && self.account_name(spec) != (user, host)
+                    && !store.has_super(user, host)
+                {
+                    return Err(SqlError::specific_access_denied(
+                        "SUPER or SET_USER_ID",
+                        Some(spec.span),
+                    ));
                 }
                 Ok(())
             }
@@ -4357,7 +4248,7 @@ impl Session {
                     Some(tdb),
                     maybe_tbl.as_deref(),
                     Privilege::TRIGGER,
-                    "DROP TRIGGER",
+                    "TRIGGER",
                 )
             }
             Statement::ShowCreateTrigger(target) => {
@@ -4395,16 +4286,22 @@ impl Session {
             }
             Statement::ShowTriggers { database, .. } => {
                 let eff = database.as_ref().map(|d| d.name.as_ref()).or(db);
-                if let Some(d) = eff
-                    && crate::catalog::is_performance_schema_name(d)
-                    && !caller_is_admin
-                {
-                    return Err(SqlError::db_access_denied(
-                        user,
-                        host,
-                        "performance_schema",
-                        database.as_ref().map(|i| i.span),
-                    ));
+                let span = database.as_ref().map(|i| i.span);
+                match eff {
+                    Some(d) if crate::catalog::is_performance_schema_name(d) => {
+                        if !caller_is_admin {
+                            let name = "performance_schema";
+                            return Err(SqlError::db_access_denied(user, host, name, span));
+                        }
+                    }
+                    Some(d)
+                        if !is_reserved_database_name(d)
+                            && self.with_catalog(|cat| cat.resolve_database(d)).is_some()
+                            && !store.has_any_database_privilege(user, host, d) =>
+                    {
+                        return Err(SqlError::db_access_denied(user, host, d, span));
+                    }
+                    Some(_) | None => {}
                 }
                 Ok(())
             }
@@ -4446,14 +4343,13 @@ impl Session {
                 if is_reserved_database_name(tdb) {
                     return Ok(());
                 }
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(tdb),
-                    Some(t.table_name()),
-                    Privilege::SELECT,
-                    "SHOW CREATE TABLE",
-                )
+                if self.lookup_view_def_in_db(tdb, t.table_name()).is_some() {
+                    return self.check_show_view(tdb, t.table_name(), false);
+                }
+                if store.has_any_privilege_on_table(user, host, tdb, t.table_name()) {
+                    return Ok(());
+                }
+                Err(store.command_denied("SHOW", user, host, t.table_name()))
             }
             Statement::DescribeTable { table, .. } => {
                 let tdb = check_target_db(table, db, user, host, true)?;
@@ -4471,14 +4367,10 @@ impl Session {
                 if is_reserved_database_name(tdb) {
                     return Ok(());
                 }
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(tdb),
-                    Some(table.table_name()),
-                    Privilege::SELECT,
-                    "DESCRIBE",
-                )
+                if store.has_any_table_privilege(user, host, tdb, table.table_name()) {
+                    return Ok(());
+                }
+                Err(store.command_denied("SELECT", user, host, table.table_name()))
             }
             Statement::ShowIndexes { table } => {
                 let tdb = check_target_db(table, db, user, host, true)?;
@@ -4496,33 +4388,31 @@ impl Session {
                 if is_reserved_database_name(tdb) {
                     return Ok(());
                 }
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(tdb),
-                    Some(table.table_name()),
-                    Privilege::SELECT,
-                    "SHOW INDEXES",
-                )
+                if store.has_any_table_privilege(user, host, tdb, table.table_name()) {
+                    return Ok(());
+                }
+                Err(store.command_denied("SELECT", user, host, table.table_name()))
             }
             Statement::TableMaintenance { op, tables } => {
                 for target in tables {
                     let tdb = check_target_db(target, db, user, host, true)?;
-                    let needed: &[(Privilege, &str)] = match op {
+                    let table = target.table_name();
+                    match op {
                         TableOp::Optimize | TableOp::Repair => {
-                            &[(Privilege::SELECT, "SELECT"), (Privilege::INSERT, "INSERT")]
+                            let needed = Privilege::SELECT | Privilege::INSERT;
+                            store.check_table(user, host, (tdb, table), needed)?;
                         }
-                        TableOp::Check | TableOp::Checksum => &[(Privilege::SELECT, "SELECT")],
-                    };
-                    for &(privilege, name) in needed {
-                        store.check_privilege(
-                            user,
-                            host,
-                            Some(tdb),
-                            Some(target.table_name()),
-                            privilege,
-                            name,
-                        )?;
+                        TableOp::Check | TableOp::Checksum => {
+                            let needed = Privilege::SELECT;
+                            store.check_privilege(
+                                user,
+                                host,
+                                Some(tdb),
+                                Some(table),
+                                needed,
+                                "SELECT",
+                            )?;
+                        }
                     }
                 }
                 Ok(())
@@ -4538,22 +4428,8 @@ impl Session {
                             Some(target.span()),
                         ));
                     }
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(tdb),
-                        Some(target.table_name()),
-                        Privilege::SELECT,
-                        "ANALYZE",
-                    )?;
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(tdb),
-                        Some(target.table_name()),
-                        Privilege::INSERT,
-                        "ANALYZE",
-                    )?;
+                    let needed = Privilege::SELECT | Privilege::INSERT;
+                    store.check_table(user, host, (tdb, target.table_name()), needed)?;
                 }
                 Ok(())
             }
@@ -4577,104 +4453,16 @@ impl Session {
                     }
                 } else if database.is_some()
                     && !is_reserved_database_name(req_db)
+                    && self
+                        .with_catalog(|cat| cat.resolve_database(req_db))
+                        .is_some()
                     && !store.has_any_database_privilege(user, host, req_db)
                 {
                     return Err(SqlError::db_access_denied(user, host, req_db, db_span));
                 }
                 Ok(())
             }
-            Statement::CreateUser { user: account, .. }
-            | Statement::AlterUser { user: account, .. }
-            | Statement::DropUser { user: account, .. }
-            | Statement::Grant { user: account, .. }
-            | Statement::Revoke { user: account, .. }
-                if store.protected_account(&account.username, account.host.as_deref())
-                    && !store.has_super(user, host)
-                    && !store.is_bootstrap(user, host) =>
-            {
-                Err(SqlError::super_privilege_required(None))
-            }
-            Statement::CreateUser { .. } => store.check_privilege(
-                user,
-                host,
-                None,
-                None,
-                Privilege::GRANT_OPTION,
-                "CREATE USER",
-            ),
-            Statement::AlterUser { .. } => store.check_privilege(
-                user,
-                host,
-                None,
-                None,
-                Privilege::GRANT_OPTION,
-                "ALTER USER",
-            ),
-            Statement::DropUser { .. } => {
-                store.check_privilege(user, host, None, None, Privilege::GRANT_OPTION, "DROP USER")
-            }
-            Statement::Grant {
-                target,
-                privileges,
-                with_grant_option,
-                ..
-            } => {
-                if privileges.contains(&PrivilegeKind::Super)
-                    && !store.has_super(user, host)
-                    && !store.is_bootstrap(user, host)
-                {
-                    return Err(SqlError::super_privilege_required(None));
-                }
-                if privileges.contains(&PrivilegeKind::Shutdown) && !store.has_shutdown(user, host)
-                {
-                    return Err(shutdown_privilege_required());
-                }
-                if target.database.is_none() && target.table.is_some() && db.is_none() {
-                    return Err(SqlError::no_database_selected(Some(target.span)));
-                }
-                let (tdb, ttbl) = Self::resolve_grant_scope(target, db);
-                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "GRANT")?;
-                let privs = Privilege::from_kinds_for_scope(
-                    privileges,
-                    *with_grant_option,
-                    tdb.is_none(),
-                    "GRANT",
-                    Some(target.span),
-                )?;
-                store.check_delegation(user, host, tdb, ttbl, privs)
-            }
-            Statement::Revoke {
-                target, privileges, ..
-            } => {
-                if target.database.is_none() && target.table.is_some() && db.is_none() {
-                    return Err(SqlError::no_database_selected(Some(target.span)));
-                }
-                let (tdb, ttbl) = Self::resolve_grant_scope(target, db);
-                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "REVOKE")?;
-                let privs = Privilege::from_kinds_for_scope(
-                    privileges,
-                    false,
-                    tdb.is_none(),
-                    "REVOKE",
-                    Some(target.span),
-                )?;
-                store.check_delegation(user, host, tdb, ttbl, privs)
-            }
-            Statement::ShowGrants { for_user } => {
-                if let Some(spec) = for_user
-                    && spec.username.as_ref() != user
-                {
-                    store.check_privilege(
-                        user,
-                        host,
-                        None,
-                        None,
-                        Privilege::GRANT_OPTION,
-                        "SHOW GRANTS",
-                    )?;
-                }
-                Ok(())
-            }
+            Statement::Account(stmt) => self.check_account_stmt(stmt),
             Statement::ShowCreateDatabase(name) => {
                 if !store.has_any_database_privilege(user, host, &name.name) {
                     return Err(SqlError::db_access_denied(
@@ -4698,24 +4486,12 @@ impl Session {
             Statement::LockTables(items) => {
                 for item in items {
                     let tdb = check_target_db(&item.table, db, user, host, false)?;
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(tdb),
-                        Some(item.table.table_name()),
-                        Privilege::SELECT,
-                        "SELECT",
-                    )?;
-                    if item.write {
-                        store.check_privilege(
-                            user,
-                            host,
-                            Some(tdb),
-                            Some(item.table.table_name()),
-                            Privilege::UPDATE,
-                            "UPDATE",
-                        )?;
+                    let table = item.table.table_name();
+                    let span = Some(item.table.span());
+                    if !store.may_lock_table(user, host, (tdb, table), item.write, span)? {
+                        return Err(store.command_denied("SELECT", user, host, table));
                     }
+                    self.check_invoker_view(tdb, table)?;
                 }
                 Ok(())
             }
@@ -4723,6 +4499,12 @@ impl Session {
             | Statement::KillConnection { connection_id, .. } => {
                 let mut refs = Vec::new();
                 collect_expr_table_refs(connection_id, &mut refs);
+                check_select_refs(&refs)
+            }
+            // What it filters is checked when it runs.
+            Statement::ShowWhere { filter, .. } => {
+                let mut refs = Vec::new();
+                collect_expr_table_refs(filter, &mut refs);
                 check_select_refs(&refs)
             }
             Statement::BackupDatabase { .. } => {
@@ -4740,25 +4522,16 @@ impl Session {
                     self.secure_import_dir()?;
                 }
                 let tdb = check_target_db(&ld.table, db, user, host, false)?;
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(tdb),
-                    Some(ld.table.table_name()),
-                    Privilege::INSERT,
-                    "INSERT",
-                )?;
+                let mut needed = Privilege::INSERT;
                 if ld.duplicate_mode == crate::ast::LoadDataDuplicateMode::Replace {
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(tdb),
-                        Some(ld.table.table_name()),
-                        Privilege::DELETE,
-                        "DELETE",
-                    )?;
+                    needed |= Privilege::DELETE;
                 }
-                Ok(())
+                store.check_table(user, host, (tdb, ld.table.table_name()), needed)?;
+                let mut refs = Vec::new();
+                for assign in &ld.set_assignments {
+                    collect_expr_table_refs(&assign.value, &mut refs);
+                }
+                check_select_refs(&refs)
             }
             Statement::ResetPersist { .. } => {
                 if !store.has_super_or_admin(user, host) {
@@ -4798,7 +4571,6 @@ impl Session {
             | Statement::StartTransaction { .. }
             | Statement::EndTransaction { .. }
             | Statement::ShowExtra { .. }
-            | Statement::ShowWhere { .. }
             | Statement::Commit
             | Statement::Rollback
             | Statement::Savepoint(_)
@@ -5659,23 +5431,7 @@ impl Session {
                 }
                 Ok(cols)
             }
-            Statement::ShowGrants { for_user } => {
-                let header = match for_user {
-                    Some(spec) => format!(
-                        "Grants for {}@{}",
-                        spec.username,
-                        spec.host.as_deref().unwrap_or(DEFAULT_ACCOUNT_HOST)
-                    ),
-                    None => format!("Grants for {}", self.config.current_user_display()),
-                };
-                Ok(vec![ColumnMeta::new(
-                    header,
-                    "",
-                    ColumnType::Varchar(512),
-                    true,
-                    false,
-                )])
-            }
+            Statement::Account(stmt) => Ok(self.account_stmt_columns(stmt)),
             _ => Ok(Vec::new()),
         }
     }
@@ -6344,14 +6100,7 @@ impl Session {
                 // Standby account metadata is local and never touches replicated pages.
                 let local_account_change = self.standby_locked()
                     && self.caller_has_super()
-                    && matches!(
-                        stmt,
-                        Statement::CreateUser { .. }
-                            | Statement::AlterUser { .. }
-                            | Statement::DropUser { .. }
-                            | Statement::Grant { .. }
-                            | Statement::Revoke { .. }
-                    );
+                    && matches!(stmt, Statement::Account(_));
                 if Self::is_mutating_stmt(stmt)
                     && !local_account_change
                     && let Some(opt) = self.read_only_block_option()
@@ -6576,45 +6325,7 @@ impl Session {
             Statement::UnlockTables => self.exec_unlock_tables(),
             Statement::EmptyComment => unreachable!(),
             // Stage 7: accounts, grants, metadata, and query cancellation.
-            Statement::CreateUser {
-                if_not_exists,
-                user,
-                password,
-                password_span,
-                require_tls,
-            } => self.exec_create_user(
-                *if_not_exists,
-                user,
-                password.as_ref(),
-                *password_span,
-                require_tls,
-            ),
-            Statement::AlterUser {
-                if_exists,
-                user,
-                password,
-                password_span,
-                require_tls,
-            } => self.exec_alter_user(
-                *if_exists,
-                user,
-                password.as_deref(),
-                *password_span,
-                require_tls.as_ref(),
-            ),
-            Statement::DropUser { if_exists, user } => self.exec_drop_user(*if_exists, user),
-            Statement::Grant {
-                privileges,
-                target,
-                user,
-                with_grant_option,
-            } => self.exec_grant(privileges, target, user, *with_grant_option),
-            Statement::Revoke {
-                privileges,
-                target,
-                user,
-            } => self.exec_revoke(privileges, target, user),
-            Statement::ShowGrants { for_user } => self.exec_show_grants(for_user.as_ref()),
+            Statement::Account(stmt) => self.exec_account_stmt(stmt),
             Statement::ShowTables {
                 full,
                 database,
@@ -7001,7 +6712,9 @@ impl Session {
                                         ));
                                     }
                                     if !self.caller_is_super_or_admin() {
-                                        return Err(SqlError::super_privilege_required(Some(span)));
+                                        return Err(SqlError::system_variables_admin_required(
+                                            Some(span),
+                                        ));
                                     }
                                     let value =
                                         sysvars::global_value(var, &val, &self.config, span)?;
@@ -7236,7 +6949,7 @@ impl Session {
             }
             "long_query_time" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let us = parse_long_query_time_us(val, span)?
                     .unwrap_or(crate::observability::DEFAULT_LONG_QUERY_TIME_US);
@@ -7245,7 +6958,7 @@ impl Session {
             }
             "max_connections" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let n = parse_u64_setting(
                     "max_connections",
@@ -7260,7 +6973,7 @@ impl Session {
             }
             "max_execution_time" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let ms = parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, span)?;
                 require_persist_enabled()?;
@@ -7268,7 +6981,7 @@ impl Session {
             }
             "innodb_lock_wait_timeout" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let secs = parse_u64_setting(
                     "innodb_lock_wait_timeout",
@@ -7283,7 +6996,7 @@ impl Session {
             }
             "cte_max_recursion_depth" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let depth = parse_u64_setting(
                     "cte_max_recursion_depth",
@@ -7298,7 +7011,7 @@ impl Session {
             }
             "local_infile" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let enabled = parse_bool_setting("local_infile", val, false, span)?;
                 require_persist_enabled()?;
@@ -7306,7 +7019,7 @@ impl Session {
             }
             "max_prepared_stmt_count" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let n = parse_u64_setting(
                     "max_prepared_stmt_count",
@@ -7321,7 +7034,7 @@ impl Session {
             }
             "max_allowed_packet" => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 let n = parse_u64_setting(
                     "max_allowed_packet",
@@ -7364,7 +7077,7 @@ impl Session {
         span: Span,
     ) -> Result<QueryOutput, SqlError> {
         if !self.caller_is_super_or_admin() {
-            return Err(SqlError::super_privilege_required(Some(span)));
+            return Err(SqlError::system_variables_admin_required(Some(span)));
         }
         let rt = self.runtime_config.as_ref().ok_or_else(|| {
             SqlError::new(
@@ -7578,90 +7291,6 @@ impl Session {
     }
 
     // Stage 7: account / grant / metadata / cancellation executors.
-    fn exec_create_user(
-        &self,
-        if_not_exists: bool,
-        user: &UserSpec<'_>,
-        password: &str,
-        password_span: Span,
-        require_tls: &crate::ast::RequireTls,
-    ) -> Result<QueryOutput, SqlError> {
-        let Some(ref store) = self.account_store else {
-            return Err(SqlError::unsupported(
-                "User management requires server AccountStore",
-                Some(user.span),
-            ));
-        };
-        store.create_user_with_require_tls(
-            user.username.as_ref(),
-            user.host.as_deref(),
-            password,
-            require_tls,
-            if_not_exists,
-            Some(user.span),
-            Some(password_span),
-        )?;
-        Ok(QueryOutput::Exec {
-            matched_rows: 0,
-            changed_rows: 0,
-            affected_rows: 0,
-        })
-    }
-
-    fn exec_alter_user(
-        &self,
-        if_exists: bool,
-        user: &UserSpec<'_>,
-        password: Option<&str>,
-        password_span: Option<Span>,
-        require_tls: Option<&crate::ast::RequireTls>,
-    ) -> Result<QueryOutput, SqlError> {
-        let Some(ref store) = self.account_store else {
-            return Err(SqlError::unsupported(
-                "User management requires server AccountStore",
-                Some(user.span),
-            ));
-        };
-        store.alter_user_options(
-            user.username.as_ref(),
-            user.host.as_deref(),
-            password,
-            require_tls,
-            if_exists,
-            Some(user.span),
-            password_span,
-        )?;
-        Ok(QueryOutput::Exec {
-            matched_rows: 0,
-            changed_rows: 0,
-            affected_rows: 0,
-        })
-    }
-
-    fn exec_drop_user(
-        &self,
-        if_exists: bool,
-        user: &UserSpec<'_>,
-    ) -> Result<QueryOutput, SqlError> {
-        let Some(ref store) = self.account_store else {
-            return Err(SqlError::unsupported(
-                "User management requires server AccountStore",
-                Some(user.span),
-            ));
-        };
-        store.drop_user(
-            user.username.as_ref(),
-            user.host.as_deref(),
-            if_exists,
-            Some(user.span),
-        )?;
-        Ok(QueryOutput::Exec {
-            matched_rows: 0,
-            changed_rows: 0,
-            affected_rows: 0,
-        })
-    }
-
     /// `SHUTDOWN`: the server answers, then stops.
     fn exec_shutdown(&self) -> Result<QueryOutput, SqlError> {
         let Some(registry) = &self.cancel_registry else {
@@ -7679,129 +7308,6 @@ impl Session {
             matched_rows: 0,
             changed_rows: 0,
             affected_rows: 0,
-        })
-    }
-
-    fn exec_grant(
-        &self,
-        privileges: &[PrivilegeKind],
-        target: &GrantTarget<'_>,
-        user: &UserSpec<'_>,
-        with_grant_option: bool,
-    ) -> Result<QueryOutput, SqlError> {
-        let Some(ref store) = self.account_store else {
-            return Err(SqlError::unsupported(
-                "GRANT requires server AccountStore",
-                Some(user.span),
-            ));
-        };
-        if target.database.is_none() && target.table.is_some() && self.config.database.is_none() {
-            return Err(SqlError::no_database_selected(Some(target.span)));
-        }
-        let (db, tbl) = Self::resolve_grant_scope(target, self.config.database.as_deref());
-        let is_global = db.is_none() && tbl.is_none();
-        let mask = Privilege::from_kinds_for_scope(
-            privileges,
-            with_grant_option,
-            is_global,
-            "GRANT",
-            Some(target.span),
-        )?;
-        store.grant(
-            user.username.as_ref(),
-            user.host.as_deref(),
-            db,
-            tbl,
-            mask,
-            Some(user.span),
-        )?;
-        Ok(QueryOutput::Exec {
-            matched_rows: 0,
-            changed_rows: 0,
-            affected_rows: 0,
-        })
-    }
-
-    fn exec_revoke(
-        &self,
-        privileges: &[PrivilegeKind],
-        target: &GrantTarget<'_>,
-        user: &UserSpec<'_>,
-    ) -> Result<QueryOutput, SqlError> {
-        let Some(ref store) = self.account_store else {
-            return Err(SqlError::unsupported(
-                "REVOKE requires server AccountStore",
-                Some(user.span),
-            ));
-        };
-        if target.database.is_none() && target.table.is_some() && self.config.database.is_none() {
-            return Err(SqlError::no_database_selected(Some(target.span)));
-        }
-        let (db, tbl) = Self::resolve_grant_scope(target, self.config.database.as_deref());
-        let is_global = db.is_none() && tbl.is_none();
-        let mask = Privilege::from_kinds_for_scope(
-            privileges,
-            false,
-            is_global,
-            "REVOKE",
-            Some(target.span),
-        )?;
-        store.revoke(
-            user.username.as_ref(),
-            user.host.as_deref(),
-            db,
-            tbl,
-            mask,
-            Some(user.span),
-        )?;
-        Ok(QueryOutput::Exec {
-            matched_rows: 0,
-            changed_rows: 0,
-            affected_rows: 0,
-        })
-    }
-
-    fn exec_show_grants(&self, for_user: Option<&UserSpec<'_>>) -> Result<QueryOutput, SqlError> {
-        if let Some(ref store) = self.account_store {
-            let (uname, uhost, span) = match for_user {
-                Some(spec) => (
-                    spec.username.as_ref(),
-                    spec.host.as_deref(),
-                    Some(spec.span),
-                ),
-                None => (
-                    self.config.current_user.as_deref().unwrap_or("root"),
-                    Some(self.config.current_host.as_str()),
-                    None,
-                ),
-            };
-            let (header, lines) = store.show_grants(uname, uhost, span)?;
-            let rows = lines.into_iter().map(|s| vec![Value::Text(s)]).collect();
-            return Ok(QueryOutput::Rows {
-                columns: vec![ColumnMeta::new(
-                    header,
-                    "",
-                    ColumnType::Varchar(512),
-                    true,
-                    false,
-                )],
-                rows,
-            });
-        }
-        let user_display = self.config.current_user_display();
-        Ok(QueryOutput::Rows {
-            columns: vec![ColumnMeta::new(
-                format!("Grants for {user_display}"),
-                "",
-                ColumnType::Varchar(512),
-                true,
-                false,
-            )],
-            rows: vec![vec![Value::Text(format!(
-                "GRANT ALL PRIVILEGES ON *.* TO '{}'@'{}' WITH GRANT OPTION",
-                self.config.current_user.as_deref().unwrap_or("root"),
-                self.config.current_host
-            ))]],
         })
     }
 
@@ -8012,6 +7518,26 @@ impl Session {
             (Some(store), Some(user)) => store.has_super_or_admin(user, &self.config.current_host),
             _ => true,
         }
+    }
+
+    fn caller_sees_all_threads(&self) -> bool {
+        match (&self.account_store, self.config.current_user.as_deref()) {
+            (Some(store), Some(user)) => store.sees_all_threads(user, &self.config.current_host),
+            _ => true,
+        }
+    }
+
+    /// Whether the caller may end the thread of another account.
+    fn caller_may_kill(&self, connection_id: u32) -> bool {
+        let (Some(store), Some(user)) = (&self.account_store, self.config.current_user.as_deref())
+        else {
+            return true;
+        };
+        let owner =
+            (self.cancel_registry.as_ref()).and_then(|registry| registry.account_of(connection_id));
+        owner.is_some_and(|(name, host)| {
+            store.may_kill_threads_of(user, &self.config.current_host, (&name, &host))
+        })
     }
 
     fn caller_has_super(&self) -> bool {
@@ -8259,7 +7785,7 @@ impl Session {
     }
 
     fn exec_show_processlist(&self, full: bool) -> QueryOutput {
-        let caller_is_admin = self.caller_is_super_or_admin();
+        let caller_is_admin = self.caller_sees_all_threads();
         let entries: Vec<ProcessInfo> = if let Some(ref registry) = self.cancel_registry {
             registry.snapshot_processlist(
                 self.config.current_user.as_deref(),
@@ -8366,7 +7892,7 @@ impl Session {
         let Some(ref registry) = self.cancel_registry else {
             return Err(SqlError::unknown_thread_id(target_id));
         };
-        let caller_is_admin = self.caller_is_super_or_admin();
+        let caller_is_admin = self.caller_may_kill(target_id);
         if kill_connection {
             registry.kill_connection(
                 target_id,
@@ -8734,6 +8260,10 @@ impl Session {
                 }
             }
         };
+        let db = table.schema_name().or(self.config.database.as_deref());
+        let rights = db
+            .filter(|db| !is_reserved_database_name(db))
+            .and_then(|db| self.rights_on(db, &schema.name));
         let mut rows = Vec::with_capacity(schema.columns.len());
         for (col_idx, col) in schema.columns.iter().enumerate() {
             if let Some(pat) = like
@@ -8741,6 +8271,13 @@ impl Session {
             {
                 continue;
             }
+            let privileges = match &rights {
+                Some(rights) => match rights.of_column(&col.name) {
+                    Some(privileges) => privileges,
+                    None => continue,
+                },
+                None => "select,insert,update,references".to_owned(),
+            };
             let field = Value::Text(col.name.clone());
             let col_type = Value::Text(format_mysql_column_def_type(col));
             let null_flag = Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned());
@@ -8761,7 +8298,7 @@ impl Session {
                     key_flag,
                     default_val,
                     extra,
-                    Value::Text("select,insert,update,references".to_owned()),
+                    Value::Text(privileges),
                     Value::Text(col.comment().to_owned()),
                 ]);
             } else {
@@ -10570,7 +10107,7 @@ impl Session {
             | Statement::ShowVariables { .. }
             | Statement::ShowStatus { .. }
             | Statement::ShowProcesslist { .. }
-            | Statement::ShowGrants { .. }
+            | Statement::Account(_)
             | Statement::ShowDatabases { .. }
             | Statement::ShowTables { .. }
             | Statement::ShowTableStatus { .. }
@@ -10599,11 +10136,6 @@ impl Session {
             | Statement::EmptyComment
             | Statement::CreateDatabase { .. }
             | Statement::AlterDatabase { .. }
-            | Statement::CreateUser { .. }
-            | Statement::AlterUser { .. }
-            | Statement::DropUser { .. }
-            | Statement::Grant { .. }
-            | Statement::Revoke { .. }
             | Statement::ResetPersist { .. }
             | Statement::BackupDatabase { .. } => {}
         }
@@ -10852,34 +10384,6 @@ impl Session {
                 true,
                 Some(item.table.span()),
             )?;
-        }
-
-        // Enforce base-table privileges for expanded views so an unauthorized user cannot lock
-        // underlying base tables they lack SELECT (or SELECT + UPDATE for WRITE) access to.
-        if let (Some(store), Some(user)) =
-            (&self.account_store, self.config.current_user.as_deref())
-        {
-            let host = self.config.current_host.as_str();
-            for ((db_lower, exact_name), (mode, _)) in &base_tables {
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(db_lower),
-                    Some(exact_name),
-                    Privilege::SELECT,
-                    "SELECT",
-                )?;
-                if mode.is_write() {
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(db_lower),
-                        Some(exact_name),
-                        Privilege::UPDATE,
-                        "UPDATE",
-                    )?;
-                }
-            }
         }
 
         // As in MySQL, the tables that foreign keys reach are locked with these. A statement
@@ -14598,24 +14102,11 @@ impl Session {
                 .schema_name()
                 .or(self.config.database.as_deref())
                 .ok_or_else(|| SqlError::no_database_selected(Some(stmt.table.span())))?;
-            store.check_privilege(
-                user,
-                host,
-                Some(req_db),
-                Some(stmt.table.table_name()),
-                Privilege::INSERT,
-                "INSERT",
-            )?;
+            let mut needed = Privilege::INSERT;
             if stmt.duplicate_mode == LoadDataDuplicateMode::Replace {
-                store.check_privilege(
-                    user,
-                    host,
-                    Some(req_db),
-                    Some(stmt.table.table_name()),
-                    Privilege::DELETE,
-                    "DELETE",
-                )?;
+                needed |= Privilege::DELETE;
             }
+            store.check_table(user, host, (req_db, stmt.table.table_name()), needed)?;
         }
 
         // 2. Options (path non-empty/NUL-free, charset, single-char ENCLOSED/ESCAPED BY).
@@ -16473,13 +15964,11 @@ fn build_in_memory_info_schema_opt_with_stats(
     }
     let empty_colls = BTreeMap::new();
     let eff_colls = db_collations.unwrap_or(&empty_colls);
-    Some(build_information_schema_tables(
-        &dbs,
-        eff_colls,
-        &infos,
-        &v_infos,
-        &trigger_infos,
-    ))
+    let built = build_information_schema_tables(&dbs, eff_colls, &infos, &v_infos, &trigger_infos);
+    Some(match user_filter {
+        Some(uf) => uf.hide_details(built),
+        None => built,
+    })
 }
 
 fn build_persistent_info_schema_opt(
@@ -16550,13 +16039,11 @@ fn build_persistent_info_schema_opt(
         Some(ov) => ov.staged_database_collations.as_ref(),
         None => store.database_collations_map(),
     };
-    Ok(Some(build_information_schema_tables(
-        &dbs,
-        db_colls,
-        &infos,
-        &v_infos,
-        &trigger_infos,
-    )))
+    let built = build_information_schema_tables(&dbs, db_colls, &infos, &v_infos, &trigger_infos);
+    Ok(Some(match user_filter {
+        Some(uf) => uf.hide_details(built),
+        None => built,
+    }))
 }
 
 impl<'a> UserTableFilter<'a> {
@@ -23230,10 +22717,13 @@ fn validate_fk_against_schemas(
                 uf.host,
                 Some(db),
                 Some(tbl),
-                Privilege::SELECT,
+                Privilege::REFERENCES,
                 "REFERENCES",
             )
-            .map_err(|_| SqlError::command_denied("REFERENCES", user, ref_name))?;
+            .map_err(|_| {
+                let named = format!("{raw_parent_db}.{ref_name}");
+                acct.command_denied("REFERENCES", user, uf.host, &named)
+            })?;
         }
         Ok(())
     };
@@ -41576,26 +41066,17 @@ fn resolve_multi_update_targets(
     if let Some(uf) = user_filter
         && let (Some(acct), Some(user)) = (uf.account_store, uf.user)
     {
-        let mut checked: HashSet<(Option<&str>, &str)> = HashSet::new();
-        for &(slot_idx, _) in &targets {
+        for &(slot_idx, col_idx) in &targets {
             let bt = &scope.tables[slot_idx];
             let base_db = bt.db_name.as_deref().or(ctx.config.database.as_deref());
             let base_tbl = bt.schema.name.as_str();
-            if checked.insert((base_db, base_tbl)) {
-                if let Some(d) = base_db
-                    && is_reserved_database_name(d)
-                {
-                    return Err(SqlError::db_access_denied(user, uf.host, d, None));
-                }
-                acct.check_privilege(
-                    user,
-                    uf.host,
-                    base_db,
-                    Some(base_tbl),
-                    Privilege::UPDATE,
-                    "UPDATE",
-                )?;
+            if let Some(d) = base_db
+                && is_reserved_database_name(d)
+            {
+                return Err(SqlError::db_access_denied(user, uf.host, d, None));
             }
+            let base = (base_db.unwrap_or_default(), base_tbl);
+            acct.check_column_update(user, uf.host, base, &bt.schema.columns[col_idx].name)?;
         }
     }
     Ok(targets)
@@ -45315,8 +44796,8 @@ impl Session {
         let definer = match &ct.definer {
             None | Some(TriggerDefiner::CurrentUser) => TriggerDef::format_definer(&user, &host),
             Some(TriggerDefiner::User(spec)) => {
-                let dh = spec.host.as_deref().unwrap_or(DEFAULT_ACCOUNT_HOST);
-                TriggerDef::format_definer(spec.username.as_ref(), dh)
+                let (name, host) = self.account_name(spec);
+                TriggerDef::format_definer(name, host)
             }
         };
         let sql_mode = self.config.effective_sql_mode();

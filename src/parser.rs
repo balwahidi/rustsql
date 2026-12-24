@@ -7,17 +7,17 @@ use crate::ast::{
     BinaryOp, CastType, CheckConstraintAst, ColumnDefAst, ColumnRefAst, CreateIndexStmt,
     CreateTableStmt, CreateTriggerStmt, CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt,
     DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode,
-    GeneratedColAst, GrantTarget, Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode,
-    InsertSource, InsertStmt, IntervalUnit, IntoFile, JoinClause, JoinType, JsonTable,
-    JsonTableColumn, JsonTableOn, JsonTableValue, LimitClause, LimitParam, LoadDataDuplicateMode,
-    LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    GeneratedColAst, Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource,
+    InsertStmt, IntervalUnit, IntoFile, JoinClause, JoinType, JsonTable, JsonTableColumn,
+    JsonTableOn, JsonTableValue, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt,
+    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
+    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
     SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
     SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, ShowKind, SortDirection, StatFunc,
     Statement, SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef,
     TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
-    TriggerTiming, UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound,
-    WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
+    TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
+    WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{
     GeneratedStorage, IndexExtra, IndexKind, OnDeleteAction, legacy_charset,
@@ -29,6 +29,7 @@ use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
 use crate::types::{ColumnType, LOB_LONG, LOB_MEDIUM, LOB_PLAIN, LOB_TINY, lob_class_for};
 
+mod accounts;
 mod ddl;
 use ddl::{
     ASCII_DEPRECATED, BINARY_DEPRECATED, NATIONAL_DEPRECATED, NumberModifiers, TableElements,
@@ -555,7 +556,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("CREATE") => self.parse_create(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("ALTER") => self.parse_alter(),
-            TokenKind::Word(w) if w.eq_ignore_ascii_case("RENAME") => self.parse_rename_tables(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("RENAME") => {
+                if self.next_is_user()? {
+                    return self.parse_rename_user();
+                }
+                self.parse_rename_tables()
+            }
             TokenKind::Word(w)
                 if ["CHECK", "OPTIMIZE", "REPAIR", "CHECKSUM"]
                     .iter()
@@ -573,6 +579,9 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("UPDATE") => self.parse_update(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("DELETE") => self.parse_delete(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("SET") => {
+                if let Some(stmt) = self.parse_set_password()? {
+                    return Ok(stmt);
+                }
                 self.parse_set().map(Statement::Set)
             }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("SHOW") => self.parse_show(),
@@ -5159,6 +5168,8 @@ impl<'a> Parser<'a> {
             } else if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
                 let db = self.parse_ident()?;
                 Ok(Statement::ShowCreateDatabase(db))
+            } else if self.consume_kw("USER")? {
+                self.parse_show_create_user()
             } else {
                 self.expect_kw("TABLE")?;
                 let table = self.parse_qualified_table()?;
@@ -5241,13 +5252,7 @@ impl<'a> Parser<'a> {
             }
             Ok(Statement::ShowIndexes { table })
         } else if self.consume_kw("GRANTS")? {
-            // Stage 7:
-            let for_user = if self.consume_kw("FOR")? {
-                Some(self.parse_user_spec()?)
-            } else {
-                None
-            };
-            Ok(Statement::ShowGrants { for_user })
+            self.parse_show_grants()
         } else if self.is_kw("VARIABLES")
             || self.is_kw("SESSION")
             || self.is_kw("GLOBAL")
@@ -5292,33 +5297,6 @@ impl<'a> Parser<'a> {
     }
 
     // Stage 7: account / grant / cancellation parsers.
-    fn parse_user_part(&mut self, expected: &str) -> Result<(Cow<'a, str>, Span), SqlError> {
-        match &self.current.kind {
-            TokenKind::StrLit(_) => {
-                let tok = self.advance()?;
-                let TokenKind::StrLit(s) = tok.kind else {
-                    unreachable!();
-                };
-                Ok((s, tok.span))
-            }
-            TokenKind::QuotedIdent(_) => {
-                let tok = self.advance()?;
-                let TokenKind::QuotedIdent(s) = tok.kind else {
-                    unreachable!();
-                };
-                Ok((s, tok.span))
-            }
-            TokenKind::Word(_) => {
-                let tok = self.advance()?;
-                let TokenKind::Word(w) = tok.kind else {
-                    unreachable!();
-                };
-                Ok((Cow::Borrowed(w), tok.span))
-            }
-            _ => Err(self.unexpected_token(expected)),
-        }
-    }
-
     /// The rest of `SHOW [FULL] TRIGGERS`.
     fn parse_show_triggers(&mut self) -> Result<Statement<'a>, SqlError> {
         let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
@@ -5335,331 +5313,6 @@ impl<'a> Parser<'a> {
             database,
             like,
             where_clause: where_clause.map(Box::new),
-        })
-    }
-
-    fn parse_user_spec(&mut self) -> Result<UserSpec<'a>, SqlError> {
-        let (username, start_span) = self.parse_user_part("username")?;
-        if username.is_empty() {
-            return Err(SqlError::syntax(
-                "Username must not be empty",
-                Some(start_span),
-            ));
-        }
-        let mut end = start_span.end;
-        let host = if matches!(self.current.kind, TokenKind::At) {
-            self.advance()?;
-            let (h, h_span) = self.parse_user_part("host")?;
-            if h.is_empty() {
-                return Err(SqlError::syntax("Host must not be empty", Some(h_span)));
-            }
-            end = h_span.end;
-            Some(h)
-        } else {
-            None
-        };
-        Ok(UserSpec {
-            username,
-            host,
-            span: Span::new(start_span.start, end, start_span.line, start_span.column),
-        })
-    }
-
-    fn parse_identified_by_password(&mut self) -> Result<(Cow<'a, str>, Span), SqlError> {
-        self.expect_kw("IDENTIFIED")?;
-        if self.consume_kw("WITH")? {
-            let _ = self.parse_word_or_str("authentication plugin name")?;
-        }
-        self.expect_kw("BY")?;
-        let tok = self.expect_kind("password string literal", |k| {
-            matches!(k, TokenKind::StrLit(_))
-        })?;
-        let TokenKind::StrLit(pw) = tok.kind else {
-            unreachable!();
-        };
-        Ok((pw, tok.span))
-    }
-
-    fn parse_require_dn_clauses(
-        &mut self,
-        allow_initial_and: bool,
-    ) -> Result<(Option<String>, Option<String>), SqlError> {
-        let mut issuer: Option<String> = None;
-        let mut subject: Option<String> = None;
-        let mut need_clause = false;
-        let mut first = true;
-        loop {
-            if self.consume_kw("AND")? {
-                if need_clause || (first && !allow_initial_and) {
-                    return Err(self.unexpected_token("ISSUER or SUBJECT"));
-                }
-                need_clause = true;
-            }
-            first = false;
-            if self.consume_kw("ISSUER")? {
-                if issuer.is_some() {
-                    return Err(SqlError::syntax(
-                        "Duplicate ISSUER clause in REQUIRE specification",
-                        Some(self.current.span),
-                    ));
-                }
-                let tok = self.expect_kind("issuer DN string literal", |k| {
-                    matches!(k, TokenKind::StrLit(_))
-                })?;
-                let TokenKind::StrLit(s) = tok.kind else {
-                    unreachable!();
-                };
-                crate::auth::validate_dn_string(&s, "REQUIRE ISSUER")
-                    .map_err(|msg| SqlError::syntax(msg, Some(tok.span)))?;
-                issuer = Some(s.into_owned());
-                need_clause = false;
-            } else if self.consume_kw("SUBJECT")? {
-                if subject.is_some() {
-                    return Err(SqlError::syntax(
-                        "Duplicate SUBJECT clause in REQUIRE specification",
-                        Some(self.current.span),
-                    ));
-                }
-                let tok = self.expect_kind("subject DN string literal", |k| {
-                    matches!(k, TokenKind::StrLit(_))
-                })?;
-                let TokenKind::StrLit(s) = tok.kind else {
-                    unreachable!();
-                };
-                crate::auth::validate_dn_string(&s, "REQUIRE SUBJECT")
-                    .map_err(|msg| SqlError::syntax(msg, Some(tok.span)))?;
-                subject = Some(s.into_owned());
-                need_clause = false;
-            } else if need_clause {
-                return Err(self.unexpected_token("ISSUER or SUBJECT"));
-            } else {
-                break;
-            }
-        }
-        Ok((issuer, subject))
-    }
-
-    fn parse_optional_require_tls(&mut self) -> Result<Option<crate::ast::RequireTls>, SqlError> {
-        if !self.consume_kw("REQUIRE")? {
-            return Ok(None);
-        }
-        if self.consume_kw("NONE")? {
-            return Ok(Some(crate::ast::RequireTls::None));
-        }
-        if self.consume_kw("SSL")? {
-            return Ok(Some(crate::ast::RequireTls::Ssl));
-        }
-        if self.consume_kw("X509")? {
-            let (issuer, subject) = self.parse_require_dn_clauses(true)?;
-            return Ok(Some(crate::ast::RequireTls::X509 { issuer, subject }));
-        }
-        if self.is_kw("ISSUER") || self.is_kw("SUBJECT") {
-            let (issuer, subject) = self.parse_require_dn_clauses(false)?;
-            return Ok(Some(crate::ast::RequireTls::X509 { issuer, subject }));
-        }
-        Err(self.unexpected_token("NONE, SSL, X509, ISSUER, or SUBJECT"))
-    }
-
-    fn parse_create_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
-        self.expect_kw("USER")?;
-        let if_not_exists = if self.consume_kw("IF")? {
-            self.expect_kw("NOT")?;
-            self.expect_kw("EXISTS")?;
-            true
-        } else {
-            false
-        };
-        let user = self.parse_user_spec()?;
-        let (password, password_span) = self.parse_identified_by_password()?;
-        let require_tls = self
-            .parse_optional_require_tls()?
-            .unwrap_or(crate::ast::RequireTls::None);
-        Ok(Statement::CreateUser {
-            if_not_exists,
-            user,
-            password,
-            password_span,
-            require_tls,
-        })
-    }
-
-    fn parse_alter_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
-        self.expect_kw("USER")?;
-        let if_exists = if self.consume_kw("IF")? {
-            self.expect_kw("EXISTS")?;
-            true
-        } else {
-            false
-        };
-        let user = self.parse_user_spec()?;
-        let (password, password_span) = if self.is_kw("IDENTIFIED") {
-            let (pw, sp) = self.parse_identified_by_password()?;
-            (Some(pw), Some(sp))
-        } else {
-            (None, None)
-        };
-        let require_tls = self.parse_optional_require_tls()?;
-        if password.is_none() && require_tls.is_none() {
-            return Err(self.unexpected_token("IDENTIFIED or REQUIRE"));
-        }
-        Ok(Statement::AlterUser {
-            if_exists,
-            user,
-            password,
-            password_span,
-            require_tls,
-        })
-    }
-
-    fn parse_drop_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
-        self.expect_kw("USER")?;
-        let if_exists = if self.consume_kw("IF")? {
-            self.expect_kw("EXISTS")?;
-            true
-        } else {
-            false
-        };
-        let user = self.parse_user_spec()?;
-        Ok(Statement::DropUser { if_exists, user })
-    }
-
-    fn parse_privilege_list(&mut self) -> Result<Vec<PrivilegeKind>, SqlError> {
-        let mut privs = Vec::new();
-        loop {
-            let p = if self.consume_kw("ALL")? {
-                let _ = self.consume_kw("PRIVILEGES")?;
-                PrivilegeKind::All
-            } else if self.consume_kw("SELECT")? {
-                PrivilegeKind::Select
-            } else if self.consume_kw("INSERT")? {
-                PrivilegeKind::Insert
-            } else if self.consume_kw("UPDATE")? {
-                PrivilegeKind::Update
-            } else if self.consume_kw("DELETE")? {
-                PrivilegeKind::Delete
-            } else if self.consume_kw("CREATE")? {
-                PrivilegeKind::Create
-            } else if self.consume_kw("ALTER")? {
-                PrivilegeKind::Alter
-            } else if self.consume_kw("DROP")? {
-                PrivilegeKind::Drop
-            } else if self.consume_kw("INDEX")? {
-                PrivilegeKind::Index
-            } else if self.consume_kw("USAGE")? {
-                PrivilegeKind::Usage
-            } else if self.consume_kw("SUPER")? {
-                PrivilegeKind::Super
-            } else if self.consume_kw("SHUTDOWN")? {
-                PrivilegeKind::Shutdown
-            } else if self.consume_kw("TRIGGER")? {
-                PrivilegeKind::Trigger
-            } else if self.consume_kw("REPLICATION")? {
-                if self.consume_kw("SLAVE")? {
-                    PrivilegeKind::ReplicationSlave
-                } else if self.consume_kw("CLIENT")? {
-                    PrivilegeKind::ReplicationClient
-                } else {
-                    return Err(self.unexpected_token("SLAVE or CLIENT"));
-                }
-            } else if self.consume_kw("GRANT")? {
-                self.expect_kw("OPTION")?;
-                PrivilegeKind::GrantOption
-            } else {
-                return Err(self.unexpected_token(
-                    "privilege name (ALL, SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, USAGE, SUPER, REPLICATION SLAVE, REPLICATION CLIENT)",
-                ));
-            };
-            privs.push(p);
-            if matches!(self.current.kind, TokenKind::Comma) {
-                self.advance()?;
-            } else {
-                break;
-            }
-        }
-        Ok(privs)
-    }
-
-    fn parse_grant_target(&mut self) -> Result<GrantTarget<'a>, SqlError> {
-        if matches!(self.current.kind, TokenKind::Star) {
-            let start = self.advance()?.span;
-            self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
-            let star2 = self.expect_kind("'*'", |k| matches!(k, TokenKind::Star))?;
-            return Ok(GrantTarget {
-                database: None,
-                table: None,
-                span: Span::new(start.start, star2.span.end, start.line, start.column),
-            });
-        }
-        let first = self.parse_ident()?;
-        if matches!(self.current.kind, TokenKind::Dot) {
-            self.advance()?;
-            if matches!(self.current.kind, TokenKind::Star) {
-                let star = self.advance()?;
-                Ok(GrantTarget {
-                    database: Some(first.name),
-                    table: None,
-                    span: Span::new(
-                        first.span.start,
-                        star.span.end,
-                        first.span.line,
-                        first.span.column,
-                    ),
-                })
-            } else {
-                let tbl = self.parse_ident()?;
-                Ok(GrantTarget {
-                    database: Some(first.name),
-                    table: Some(tbl.name),
-                    span: Span::new(
-                        first.span.start,
-                        tbl.span.end,
-                        first.span.line,
-                        first.span.column,
-                    ),
-                })
-            }
-        } else {
-            Ok(GrantTarget {
-                database: None,
-                table: Some(first.name),
-                span: first.span,
-            })
-        }
-    }
-
-    fn parse_grant(&mut self) -> Result<Statement<'a>, SqlError> {
-        self.expect_kw("GRANT")?;
-        let privileges = self.parse_privilege_list()?;
-        self.expect_kw("ON")?;
-        let target = self.parse_grant_target()?;
-        self.expect_kw("TO")?;
-        let user = self.parse_user_spec()?;
-        let with_grant_option = if self.consume_kw("WITH")? {
-            self.expect_kw("GRANT")?;
-            self.expect_kw("OPTION")?;
-            true
-        } else {
-            false
-        };
-        Ok(Statement::Grant {
-            privileges,
-            target,
-            user,
-            with_grant_option,
-        })
-    }
-
-    fn parse_revoke(&mut self) -> Result<Statement<'a>, SqlError> {
-        self.expect_kw("REVOKE")?;
-        let privileges = self.parse_privilege_list()?;
-        self.expect_kw("ON")?;
-        let target = self.parse_grant_target()?;
-        self.expect_kw("FROM")?;
-        let user = self.parse_user_spec()?;
-        Ok(Statement::Revoke {
-            privileges,
-            target,
-            user,
         })
     }
 

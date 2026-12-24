@@ -1211,7 +1211,6 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowTableStatus { .. }
         | Statement::Use(_)
         | Statement::EmptyComment
-        | Statement::ShowGrants { .. }
         | Statement::ShowTables { .. }
         | Statement::ShowProcesslist { .. }
         | Statement::ShowExtra { .. }
@@ -1221,6 +1220,7 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
             ..
         } => true,
         Statement::TableMaintenance { .. } => false,
+        Statement::Account(stmt) => !stmt.changes_accounts(),
         Statement::Prepare { .. }
         | Statement::Execute { .. }
         | Statement::Deallocate { .. }
@@ -1257,11 +1257,6 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ReleaseSavepoint(_)
         | Statement::LockTables(_)
         | Statement::UnlockTables
-        | Statement::CreateUser { .. }
-        | Statement::AlterUser { .. }
-        | Statement::DropUser { .. }
-        | Statement::Grant { .. }
-        | Statement::Revoke { .. }
         | Statement::KillQuery { .. }
         | Statement::KillConnection { .. }
         | Statement::BackupDatabase { .. }

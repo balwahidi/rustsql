@@ -53,7 +53,11 @@ impl<'s, 'a> Reads<'s, 'a> {
 
 impl Session {
     pub(super) fn check_stmt_privileges(&mut self, stmt: &Statement<'_>) -> Result<(), SqlError> {
+        self.check_password_is_set(stmt)?;
         self.check_object_privileges(stmt)?;
+        if self.has_column_privileges() {
+            self.check_columns(stmt)?;
+        }
         self.check_dml_reads(stmt)
     }
 
@@ -79,6 +83,10 @@ impl Session {
         // The condition of the view is read too.
         if !matches!(stmt, Statement::Insert(_)) {
             through_view.clone()?;
+        }
+        if !may_select && self.has_column_privileges() {
+            // Each column has been checked.
+            return Ok(());
         }
         let Some(reads) = Reads::of(stmt) else {
             return Ok(());

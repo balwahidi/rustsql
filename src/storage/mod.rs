@@ -1,4 +1,5 @@
 pub mod btree;
+mod build_format;
 mod check_table;
 mod column_extras;
 pub mod format;
@@ -13,6 +14,7 @@ mod table_extras;
 pub mod tx;
 pub mod wal;
 
+pub(crate) use build_format::BuildFormat;
 use index_rebuild::INDEX_KEY_REVISION;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -7658,6 +7660,11 @@ fn decode_catalog_ext_tlvs(
         let plen = u32::from_le_bytes([plen_b[0], plen_b[1], plen_b[2], plen_b[3]]) as usize;
         let payload = read_from!(bytes, pos, plen)?;
         let mut tp = 0usize;
+        if tag & !build_format::CATALOG_SECTIONS != 0 {
+            return Err(corrupt(format!(
+                "unknown catalog TLV section tag 0x{tag:04x}"
+            )));
+        }
         match tag {
             CATALOG_EXT_GENERATED_COLUMNS => {
                 let cnt_b = read_from!(payload, &mut tp, 4)?;
