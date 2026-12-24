@@ -46,11 +46,13 @@ use crate::user_vars::UserVars;
 mod accounts;
 mod alter_plan;
 mod alter_syntax;
+mod bulk_load;
 mod column_access;
 mod column_extra;
 mod constraint_names;
 mod create_like;
 mod ctas;
+mod ctas_types;
 mod key_lengths;
 mod maintenance;
 mod metadata_access;
@@ -59,6 +61,7 @@ use column_extra::stamp_on_update;
 mod dml_forms;
 mod dml_reads;
 mod dml_syntax;
+mod load_rows;
 pub(crate) use alter_plan::{
     check_algorithm_and_lock, check_dependencies, implicit_default, in_session_zone, number_rows,
     plan_alter, stored_backfill,
@@ -79,6 +82,7 @@ mod upsert_rows;
 mod used_tables;
 mod view_access;
 mod view_names;
+mod view_writes;
 pub(crate) use alter_syntax::{Reshape, reshape};
 use constraint_names::{check_constraint_names, check_renamed_constraints, name_foreign_keys};
 pub(crate) use key_lengths::limit_index;
@@ -142,7 +146,7 @@ use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
     WriteBufferSavepoint, is_synthetic_heap_key, synthetic_heap_seq,
 };
-use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
+use crate::storage::tx::{OverlaySavepoint, StagedCommitTicket, TxOverlay, WalCoordinator};
 use crate::storage::{
     KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, WireTextRowBatch,
     build_secondary_index_key_for_def, encode_index_prefix_for_def, encode_raw_pk,
@@ -6045,7 +6049,7 @@ impl Session {
         };
         // Values are computed before rows are written, so these warnings come first.
         if let Some(info) = &mut self.last_info {
-            dml_syntax::count_warnings_in_info(info, end.warnings.len());
+            dml_syntax::count_warnings_in_info(info, end.warning_count);
         }
         self.last_warnings.splice(
             0..0,
@@ -6287,7 +6291,10 @@ impl Session {
                 res
             }
             Statement::MultiUpdate(mu) => {
-                let res = self.multi_table_change(stmt, |s| s.exec_multi_update_stmt(mu, params));
+                let res = self.multi_table_change(stmt, |s| {
+                    let of_tables = s.multi_update_of_tables(mu, params)?;
+                    s.exec_multi_update_stmt(of_tables.as_ref().unwrap_or(mu), params)
+                });
                 if let Ok(QueryOutput::Exec {
                     matched_rows,
                     changed_rows,
@@ -6301,9 +6308,10 @@ impl Session {
                 res
             }
             Statement::Delete(d) => self.exec_delete_stmt(d, params),
-            Statement::MultiDelete(md) => {
-                self.multi_table_change(stmt, |s| s.exec_multi_delete_stmt(md, params))
-            }
+            Statement::MultiDelete(md) => self.multi_table_change(stmt, |s| {
+                let of_tables = s.multi_delete_of_tables(md, params)?;
+                s.exec_multi_delete_stmt(of_tables.as_ref().unwrap_or(md), params)
+            }),
             Statement::Set(s) => self.exec_set(s, params),
             Statement::ShowWarnings => unreachable!(),
             Statement::ShowCreateTable(target) => self.exec_show_create_table(target),
@@ -14141,15 +14149,6 @@ impl Session {
         res
     }
 
-    /// Block N1: parses and executes wire-streamed `LOAD DATA LOCAL INFILE` payload bytes.
-    pub fn execute_load_data_bytes(
-        &mut self,
-        stmt: &LoadDataStmt<'_>,
-        payload: &[u8],
-    ) -> Result<QueryOutput, SqlError> {
-        self.execute_load_data_until(stmt, payload, self.compute_deadline())
-    }
-
     fn with_load_deadline(
         &mut self,
         deadline: Option<Instant>,
@@ -14161,10 +14160,12 @@ impl Session {
         result
     }
 
+    /// Loads the file that a client sent, unless receiving it ended with `file_error`.
     pub(crate) fn execute_load_data_until(
         &mut self,
         stmt: &LoadDataStmt<'_>,
-        payload: &[u8],
+        file: &mut dyn std::io::Read,
+        file_error: Option<SqlError>,
         deadline: Option<Instant>,
     ) -> Result<QueryOutput, SqlError> {
         self.sync_live_runtime_config();
@@ -14179,6 +14180,9 @@ impl Session {
             self.config.functions.set_strict_writes(true);
         }
         let res = self.with_stmt_env(client_rules::load_flags(), |this| {
+            if let Some(error) = file_error {
+                return Err(error);
+            }
             // Block R3: re-check read_only/super_read_only after upload completes.
             if let Some(opt) = this.read_only_block_option()
                 && !this.is_temporary(&stmt.table)
@@ -14195,9 +14199,7 @@ impl Session {
             }
             let mut table_lock = this.acquire_load_data_table_lock(stmt)?;
             let plan = this.validate_load_data_plan(stmt)?;
-            let result = this.with_load_deadline(deadline, |s| {
-                s.execute_load_data_bytes_inner(stmt, payload, &plan)
-            });
+            let result = this.with_load_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
             if result.is_ok() {
                 table_lock.retain_writes(this.active_tx.as_mut());
             }
@@ -14233,15 +14235,9 @@ impl Session {
             return Err(SqlError::super_privilege_required(None));
         }
         let secure_dir = self.secure_import_dir()?;
-        let max_bytes = self
-            .runtime_config
-            .as_ref()
-            .map_or(crate::load_data::DEFAULT_MAX_LOAD_DATA_BYTES, |r| {
-                r.max_load_data_bytes()
-            });
         let plan = self.validate_load_data_plan(stmt)?;
-        let bytes = crate::load_data::read_secure_file(&stmt.file_name, secure_dir, max_bytes)?;
-        self.execute_load_data_bytes_inner(stmt, &bytes, &plan)
+        let mut file = crate::load_data::open_secure_file(&stmt.file_name, secure_dir)?;
+        self.execute_load(stmt, &mut file, &plan)
     }
 
     fn validate_load_data_plan(
@@ -14282,10 +14278,11 @@ impl Session {
         if stmt.targets.is_empty() {
             for (idx, col) in schema.visible_columns() {
                 if col.is_generated() {
+                    target_slots.push(LoadDataSlot::Generated);
                     continue;
                 }
+                target_slots.push(LoadDataSlot::ColSlot(insert_col_indices.len()));
                 insert_col_indices.push(idx);
-                target_slots.push(LoadDataSlot::ColSlot(target_slots.len()));
             }
         } else {
             for target in &stmt.targets {
@@ -14299,18 +14296,15 @@ impl Session {
                                     Some(ident.span),
                                 )
                             })?;
-                        if col_def.is_generated() {
-                            return Err(SqlError::generated_col_value_not_allowed(
-                                &col_def.name,
-                                &schema.name,
-                                Some(ident.span),
-                            ));
-                        }
                         if !seen_target_cols.insert(col_idx) {
                             return Err(SqlError::duplicate_insert_column(
                                 ident.name.as_ref(),
                                 Some(ident.span),
                             ));
+                        }
+                        if col_def.is_generated() {
+                            target_slots.push(LoadDataSlot::Generated);
+                            continue;
                         }
                         let slot = insert_col_indices.len();
                         insert_col_indices.push(col_idx);
@@ -14328,7 +14322,7 @@ impl Session {
         let mut eval_ctx = self.make_eval_ctx();
         eval_ctx.dml_target_db = Some(target_db.as_str());
         for assign in &stmt.set_assignments {
-            let (col_idx, col_def) =
+            let (col_idx, _) =
                 schema
                     .find_column(assign.column.name.as_ref())
                     .ok_or_else(|| {
@@ -14338,13 +14332,6 @@ impl Session {
                             Some(assign.column.span),
                         )
                     })?;
-            if col_def.is_generated() && !matches!(assign.value.kind, ExprKind::DefaultVal) {
-                return Err(SqlError::generated_col_value_not_allowed(
-                    &col_def.name,
-                    &schema.name,
-                    Some(assign.value.span),
-                ));
-            }
             if !seen_set_cols.insert(col_idx) {
                 return Err(SqlError::duplicate_insert_column(
                     assign.column.name.as_ref(),
@@ -14401,242 +14388,6 @@ impl Session {
             set_slots,
             insert_mode,
         })
-    }
-
-    fn execute_load_data_bytes_inner(
-        &mut self,
-        stmt: &LoadDataStmt<'_>,
-        bytes: &[u8],
-        plan: &ValidatedLoadDataPlan,
-    ) -> Result<QueryOutput, SqlError> {
-        type BuiltLoadRows = (u64, Vec<Vec<Value>>, Vec<WarningEntry>);
-        let target = if self.is_temporary(&stmt.table) {
-            None
-        } else {
-            self.resolve_dml_target_and_triggers(&stmt.table)?
-        };
-        if let Some(target) = &target {
-            self.check_trigger_table_not_active(
-                &target.db,
-                &target.schema.name,
-                Some(stmt.table.span()),
-            )?;
-        }
-        let target = target.filter(|target| {
-            target.triggers.has_insert()
-                || (plan.insert_mode == InsertMode::Replace && target.triggers.has_delete())
-        });
-        let now_utc_us = self.config.now_us();
-        let mut load_input = target
-            .as_ref()
-            .map(|_| LoadTriggerInput {
-                stmt,
-                plan,
-                now_utc_us,
-                names: plan
-                    .target_slots
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        LoadDataSlot::UserVar(name) => Some(name.clone()),
-                        LoadDataSlot::ColSlot(_) => None,
-                    })
-                    .collect(),
-                rows: Vec::new(),
-            })
-            .filter(|input| !input.names.is_empty() || !plan.set_slots.is_empty());
-        // `LOCAL` without `REPLACE` is the same as `IGNORE`.
-        if plan.insert_mode == InsertMode::Ignore {
-            self.config.functions.ignore_errors();
-        }
-        // User variables keep what they were given, also if the statement fails.
-        let build_res: Result<BuiltLoadRows, SqlError> = (|| {
-            let mut materialized_rows: Vec<Vec<Value>> = Vec::new();
-            let mut warnings: Vec<WarningEntry> = Vec::new();
-            let mut decoded_bytes: usize = 0;
-            let num_insert_cols = plan.insert_col_indices.len();
-            let mut ctx = self.make_eval_ctx();
-            ctx.dml_target_db = Some(&plan.target_db);
-            ctx.now_utc_us = now_utc_us;
-            let defaults_only = plan.set_slots.is_empty()
-                && plan
-                    .target_slots
-                    .iter()
-                    .all(|s| matches!(s, LoadDataSlot::UserVar(_)));
-            let cancel_flag = self.cancel_flag.clone();
-            let total_records = crate::load_data::for_each_load_data_row(
-                bytes,
-                &plan.parse_opts,
-                cancel_flag.as_deref(),
-                crate::load_data::MAX_LOAD_DATA_FIELDS_PER_ROW,
-                crate::load_data::MAX_LOAD_DATA_ROWS,
-                |row_offset, fields| {
-                    ctx.check_cancelled()?;
-                    let row_num = row_offset as usize + 1;
-                    let mut row_vals = vec![Value::Null; num_insert_cols];
-
-                    if fields.len() != plan.target_slots.len() {
-                        let (code, message) = if fields.len() < plan.target_slots.len() {
-                            (
-                                1261,
-                                format!("Row {row_num} doesn't contain data for all columns"),
-                            )
-                        } else {
-                            (
-                                1262,
-                                format!(
-                                    "Row {row_num} was truncated; it contained more data than there were input columns"
-                                ),
-                            )
-                        };
-                        if plan.insert_mode != InsertMode::Ignore && self.config.strict_mode {
-                            return Err(SqlError::new(
-                                ErrorCategory::TypeError,
-                                code,
-                                "01000",
-                                message,
-                                None,
-                            ));
-                        }
-                        warnings.push(WarningEntry {
-                            level: "Warning",
-                            code,
-                            message,
-                        });
-                    }
-
-                    if defaults_only {
-                        for idx in 0..row_vals.len() {
-                            row_vals[idx] = resolve_load_insert_default_value(
-                                &plan.schema,
-                                idx,
-                                &row_vals,
-                                row_num,
-                                ctx,
-                            )?;
-                        }
-                    }
-                    for (slot_idx, slot) in plan.target_slots.iter().enumerate() {
-                        let val = if slot_idx < fields.len() {
-                            match std::mem::replace(
-                                &mut fields[slot_idx],
-                                crate::load_data::LoadField::Null,
-                            ) {
-                                crate::load_data::LoadField::Null => Value::Null,
-                                crate::load_data::LoadField::Text(s) => Value::Text(s),
-                                crate::load_data::LoadField::Bytes(b) => {
-                                    Value::Bytes(b.into_boxed_slice())
-                                }
-                            }
-                        } else if let LoadDataSlot::ColSlot(col_slot) = slot {
-                            let col_idx = plan.insert_col_indices[*col_slot];
-                            if plan.schema.columns[col_idx].default_expr().is_some() {
-                                Value::Null
-                            } else {
-                                resolve_load_insert_default_value(
-                                    &plan.schema,
-                                    col_idx,
-                                    &row_vals,
-                                    row_num,
-                                    ctx,
-                                )?
-                            }
-                        } else {
-                            Value::Null
-                        };
-                        match slot {
-                            LoadDataSlot::ColSlot(col_slot) => {
-                                let col = &plan.schema.columns[plan.insert_col_indices[*col_slot]];
-                                row_vals[*col_slot] = load_field_for_column(val, col)?;
-                            }
-                            LoadDataSlot::UserVar(var_key) => {
-                                ctx.set_user_var(var_key, val, None)?;
-                            }
-                        }
-                    }
-
-                    if load_input.is_none() {
-                        apply_load_assignments(stmt, plan, &mut row_vals, row_num, ctx)?;
-                    }
-
-                    let row_vars = load_input.as_ref().map(|input| {
-                        let vars = self.user_vars.borrow();
-                        input
-                            .names
-                            .iter()
-                            .map(|name| vars.get(name).cloned().unwrap_or(Value::Null))
-                            .collect::<Vec<_>>()
-                    });
-                    add_load_payload_bytes(
-                        &mut decoded_bytes,
-                        row_vals.iter().chain(row_vars.iter().flatten()),
-                    )?;
-
-                    materialized_rows.push(row_vals);
-                    if let (Some(input), Some(vars)) = (&mut load_input, row_vars) {
-                        input.rows.push(vars);
-                    }
-                    Ok(())
-                },
-            )?;
-            Ok((total_records, materialized_rows, warnings))
-        })();
-
-        let (total_records, materialized_rows, load_warnings) = build_res?;
-
-        if total_records == 0 {
-            self.last_ok_insert_id = 0;
-            self.last_info = Some("Records: 0  Deleted: 0  Skipped: 0  Warnings: 0".to_owned());
-            return Ok(QueryOutput::Exec {
-                matched_rows: 0,
-                changed_rows: 0,
-                affected_rows: 0,
-            });
-        }
-
-        let columns: Vec<Ident<'_>> = plan
-            .insert_col_indices
-            .iter()
-            .map(|&idx| Ident {
-                name: Cow::Owned(plan.schema.columns[idx].name.clone()),
-                quoted: false,
-                span: stmt.table.span(),
-            })
-            .collect();
-        let col_count = columns.len();
-        let synth_insert = InsertStmt {
-            row_columns: Vec::new(),
-            delayed: false,
-            mode: plan.insert_mode,
-            table: stmt.table.clone(),
-            columns,
-            source: InsertSource::Values(Vec::new()),
-            row_alias: None,
-            on_duplicate: Vec::new(),
-        };
-
-        let materialized = Some((col_count, materialized_rows));
-        let outcome = if let Some(target) = target {
-            self.exec_insert_with_triggers(&synth_insert, &[], materialized, load_input, target)
-        } else {
-            self.exec_insert_outcome_inner(&synth_insert, &[], materialized, true)
-        };
-        let outcome = outcome?;
-
-        let affected_rows = match outcome.output {
-            QueryOutput::Exec { affected_rows, .. } => affected_rows,
-            _ => unreachable!("INSERT outcome is always QueryOutput::Exec"),
-        };
-        let (deleted, skipped) = match plan.insert_mode {
-            InsertMode::Replace => (affected_rows.saturating_sub(total_records), 0),
-            InsertMode::Ignore => (0, total_records.saturating_sub(affected_rows)),
-            InsertMode::Normal => (0, 0),
-        };
-        let total_warnings = load_warnings.len() + outcome.warnings.len();
-        self.last_warnings.extend(load_warnings);
-        self.last_info = Some(format!(
-            "Records: {total_records}  Deleted: {deleted}  Skipped: {skipped}  Warnings: {total_warnings}"
-        ));
-        Ok(outcome.output)
     }
 
     fn exec_update_stmt(
@@ -14916,11 +14667,21 @@ impl Session {
         )
     }
 
-    fn validate_multi_update_prepare(
+    /// Runs `run` with the names in a multi-table `UPDATE` or `DELETE` resolved.
+    fn with_multi_dml_scope<T>(
         &mut self,
-        stmt: &MultiUpdateStmt<'_>,
+        from: &TableRef<'_>,
+        joins: &[JoinClause<'_>],
+        assignments: &[Assignment<'_>],
+        where_clause: Option<&Expr<'_>>,
         params: &[Value],
-    ) -> Result<(), SqlError> {
+        run: impl FnOnce(
+            QueryScope,
+            &QueryStore<'_>,
+            EvalCtx<'_>,
+            UserTableFilter<'_>,
+        ) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
             config: &self.config,
@@ -14939,12 +14700,7 @@ impl Session {
             text_rows: None,
             trigger_rows: self.active_trigger_ctx.as_ref(),
         };
-        let needs = self.multi_dml_virtual_schema_needs(
-            &stmt.from,
-            &stmt.joins,
-            &stmt.assignments,
-            stmt.where_clause.as_ref(),
-        );
+        let needs = self.multi_dml_virtual_schema_needs(from, joins, assignments, where_clause);
         let perf_schema_denied = !self.caller_is_super_or_admin();
         let perf_tables = (needs.perf && !perf_schema_denied)
             .then(crate::perf_schema::build_performance_schema_empty_tables);
@@ -14955,24 +14711,10 @@ impl Session {
             perf_tables.as_ref(),
             perf_schema_denied,
         );
-        let run = |qs: &QueryStore<'_>| -> Result<(), SqlError> {
-            let scope = validate_multi_table_join_scope(
-                qs,
-                &stmt.from,
-                &stmt.joins,
-                stmt.where_clause.as_ref(),
-                ctx,
-                params,
-            )?;
-            let _ = resolve_multi_update_targets(
-                &scope,
-                &stmt.assignments,
-                qs,
-                ctx,
-                params,
-                Some(user_filter),
-            )?;
-            Ok(())
+        let run = |qs: &QueryStore<'_>| -> Result<T, SqlError> {
+            let scope =
+                validate_multi_table_join_scope(qs, from, joins, where_clause, ctx, params)?;
+            run(scope, qs, ctx, user_filter)
         };
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
@@ -15051,138 +14793,58 @@ impl Session {
         }
     }
 
+    fn validate_multi_update_prepare(
+        &mut self,
+        stmt: &MultiUpdateStmt<'_>,
+        params: &[Value],
+    ) -> Result<(), SqlError> {
+        let of_tables = self.multi_update_of_tables(stmt, params)?;
+        let stmt = of_tables.as_ref().unwrap_or(stmt);
+        self.with_multi_dml_scope(
+            &stmt.from,
+            &stmt.joins,
+            &stmt.assignments,
+            stmt.where_clause.as_ref(),
+            params,
+            |scope, qs, ctx, user_filter| {
+                resolve_multi_update_targets(
+                    &scope,
+                    &stmt.assignments,
+                    qs,
+                    ctx,
+                    params,
+                    Some(user_filter),
+                )
+                .map(drop)
+            },
+        )
+    }
+
     fn validate_multi_delete_prepare(
         &mut self,
         stmt: &MultiDeleteStmt<'_>,
         params: &[Value],
     ) -> Result<(), SqlError> {
-        let deadline = self.compute_deadline();
-        let ctx = EvalCtx {
-            config: &self.config,
-            autocommit: self.autocommit,
-            cancel_flag: self.cancel_flag.as_deref(),
-            deadline,
-            last_insert_id: self.last_insert_id,
-            now_utc_us: self.config.now_us(),
-            active_views: &[],
-            string_wire_params: &self.active_string_wire_params,
-            user_vars: Some(&self.user_vars),
-            dml_target_db: None,
-            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
-            database_collation: self.active_database_collation(),
-            spill_arena: None,
-            text_rows: None,
-            trigger_rows: self.active_trigger_ctx.as_ref(),
-        };
-        let needs = self.multi_dml_virtual_schema_needs(
+        let of_tables = self.multi_delete_of_tables(stmt, params)?;
+        let stmt = of_tables.as_ref().unwrap_or(stmt);
+        self.with_multi_dml_scope(
             &stmt.from,
             &stmt.joins,
             &[],
             stmt.where_clause.as_ref(),
-        );
-        let perf_schema_denied = !self.caller_is_super_or_admin();
-        let perf_tables = (needs.perf && !perf_schema_denied)
-            .then(crate::perf_schema::build_performance_schema_empty_tables);
-        let user_filter = UserTableFilter::new(
-            self.account_store.as_ref(),
-            &self.config,
-            needs.info,
-            perf_tables.as_ref(),
-            perf_schema_denied,
-        );
-        let run = |qs: &QueryStore<'_>| -> Result<(), SqlError> {
-            let scope = validate_multi_table_join_scope(
-                qs,
-                &stmt.from,
-                &stmt.joins,
-                stmt.where_clause.as_ref(),
-                ctx,
-                params,
-            )?;
-            let _ = resolve_multi_delete_targets(
-                &scope,
-                &stmt.from,
-                &stmt.joins,
-                &stmt.targets,
-                ctx.config.database.as_deref(),
-            )?;
-            Ok(())
-        };
-        match &mut self.catalog {
-            CatalogBackend::Shared(sc) => {
-                let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
-                let mut cat = sc.open_read_view();
-                with_catalog_query_store(
-                    &mut cat,
-                    None,
-                    needs.info,
-                    Some(user_filter),
-                    Some(ctx),
-                    |qs| run(qs),
+            params,
+            |scope, _, ctx, _| {
+                let active_db = ctx.config.database.as_deref();
+                resolve_multi_delete_targets(
+                    &scope,
+                    &stmt.from,
+                    &stmt.joins,
+                    &stmt.targets,
+                    active_db,
                 )
-            }
-            CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
-                Some(ActiveTxState::InMemory { tables, .. }) => {
-                    let (_, views, dbs_set, default_db) =
-                        cat.in_memory_all_parts().expect("in-memory catalog");
-                    let info_tables = build_in_memory_info_schema_opt_with_stats(
-                        needs.info,
-                        tables,
-                        Some(views),
-                        dbs_set,
-                        cat.in_memory_database_collations(),
-                        default_db,
-                        Some(ctx),
-                        Some(user_filter),
-                        true,
-                        cat.in_memory_table_stats(),
-                    );
-                    let qs = QueryStore::InMemory {
-                        tables,
-                        views: Some(views),
-                        databases: dbs_set,
-                        default_db,
-                        snapshot: None,
-                        virtual_schemas: make_virtual_schemas(
-                            info_tables.as_ref(),
-                            Some(user_filter),
-                        ),
-                        table_stats: None,
-                    };
-                    run(&qs)
-                }
-                Some(ActiveTxState::Persistent { overlay }) => {
-                    let store = cat.persistent_store_mut().expect("persistent catalog");
-                    let info_tables = build_persistent_info_schema_opt(
-                        needs.info,
-                        store,
-                        Some(overlay),
-                        Some(ctx),
-                        Some(user_filter),
-                        true,
-                    )?;
-                    let qs = QueryStore::Persistent {
-                        store,
-                        overlay: Some(overlay),
-                        snapshot: None,
-                        virtual_schemas: make_virtual_schemas(
-                            info_tables.as_ref(),
-                            Some(user_filter),
-                        ),
-                    };
-                    run(&qs)
-                }
-                _ => with_catalog_query_store(
-                    cat,
-                    None,
-                    needs.info,
-                    Some(user_filter),
-                    Some(ctx),
-                    |qs| run(qs),
-                ),
+                .map(drop)
             },
-        }
+        )
     }
 
     fn exec_multi_update_stmt(
@@ -17279,6 +16941,8 @@ struct StatementKindFlags {
 enum LoadDataSlot {
     ColSlot(usize),
     UserVar(String),
+    /// A generated column, whose value in the file does not matter.
+    Generated,
 }
 
 struct LoadTriggerInput<'a, 'sql> {
@@ -17368,7 +17032,7 @@ fn apply_load_assignments(
     }
     for (assign, &(col_idx, col_slot)) in stmt.set_assignments.iter().zip(&plan.set_slots) {
         let col = &plan.schema.columns[col_idx];
-        if col.is_generated() && matches!(assign.value.kind, ExprKind::DefaultVal) {
+        if col.is_generated() {
             continue;
         }
         let value = if matches!(assign.value.kind, ExprKind::DefaultVal) {
@@ -17393,36 +17057,6 @@ fn apply_load_assignments(
         row[col_idx] = load_expression_value(&value, col, row_num, ctx)?;
         row_vals[col_slot] = value;
     }
-    Ok(())
-}
-
-fn add_load_payload_bytes<'a>(
-    total: &mut usize,
-    values: impl IntoIterator<Item = &'a Value>,
-) -> Result<(), SqlError> {
-    let bytes = values.into_iter().fold(*total, |bytes, value| {
-        let payload = match value {
-            Value::Text(s) => s.len(),
-            Value::Json(s) => s.len(),
-            Value::Enum { label, .. } | Value::Set { label, .. } => label.len(),
-            Value::Bytes(b) => b.len(),
-            _ => 0,
-        };
-        bytes
-            .saturating_add(std::mem::size_of::<Value>())
-            .saturating_add(payload)
-    });
-    const LIMIT: usize = crate::load_data::MAX_LOAD_DATA_DECODED_BYTES;
-    if bytes > LIMIT {
-        return Err(SqlError::new(
-            ErrorCategory::LimitExceeded,
-            1153,
-            "42000",
-            format!("LOAD DATA decoded payload exceeds maximum of {LIMIT} bytes"),
-            None,
-        ));
-    }
-    *total = bytes;
     Ok(())
 }
 
@@ -23984,6 +23618,8 @@ fn coerce_for_alter_column(
 }
 
 pub(crate) type ModifyPlanResult = (TableSchema, Vec<Vec<Value>>, u64, Option<(String, String)>);
+/// The latest version of some rows by key, or `None` for those that are gone.
+type LatestRows = BTreeMap<Vec<u8>, Option<Vec<Value>>>;
 type RowDelta = (Vec<Value>, Vec<Value>);
 type TableRowUpdates = BTreeMap<Vec<u8>, RowDelta>;
 type FkCascadeUpdateMap = BTreeMap<String, TableRowUpdates>;
@@ -29499,9 +29135,10 @@ fn stage_and_validate_insert_rows(
                     }
                 }
             }
+            let rows_before = ctx.config.functions.take_rows_before();
             for (row_offset, vals) in rows.into_iter().enumerate() {
                 ctx.check_cancelled()?;
-                let row_num = row_offset + 1;
+                let row_num = rows_before + row_offset + 1;
                 if vals.len() != target_indices.len() {
                     return Err(SqlError::column_count_mismatch(row_num));
                 }
@@ -33784,6 +33421,16 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
         }
     }; // L2 and L1.5 released!
 
+    finish_concurrent_commit(tx, sc, commit_seq, maybe_ticket)
+}
+
+/// Ends a transaction whose commit was handed to the log, unless it had no effect.
+fn finish_concurrent_commit(
+    mut tx: ConcurrentTx,
+    sc: &SharedCatalog,
+    commit_seq: u64,
+    maybe_ticket: Option<StagedCommitTicket>,
+) -> Result<(), SqlError> {
     // Early Lock Release (ELR): release per-row locks right after FIFO WAL enqueue and BEFORE
     // blocking on `wal.sync_data()`! The next holders wait for this commit before they read.
     tx.lock_token.release_after_commit(commit_seq);
@@ -36142,8 +35789,9 @@ impl DmlRowSource<'_> {
         &self,
         tx: &ConcurrentTx,
         sc: &SharedCatalog,
-        latest: &BTreeMap<Vec<u8>, Option<Vec<Value>>>,
+        latest: &LatestRows,
         stop_after: Option<usize>,
+        order_by: &[OrderByItem<'_>],
     ) -> Result<(Vec<KeyedRow>, u64), SqlError> {
         let ranges = self.where_clause.and_then(|w| {
             plan_dml_row_ranges(
@@ -36156,6 +35804,10 @@ impl DmlRowSource<'_> {
                 self.params,
             )
         });
+        let is_in_order = order_by.is_empty()
+            || ranges.as_ref().is_none_or(|found| found.idx_pos.is_none())
+                && self.is_order_of_keys(order_by);
+        let stop_after = stop_after.filter(|_| is_in_order);
         tx.await_seen_commits(sc);
         let mut view = sc.open_read_view();
         if self.has_subquery {
@@ -36281,7 +35933,8 @@ impl DmlRowSource<'_> {
                         .map(|r| r.row)
                         .filter(|(ck, _)| !is_split || taken.insert(ck.clone()))
                         .collect();
-                    let matched = self.filter(tx, sc, &mut view, &mut cache, rows)?;
+                    let wanted = stop_after.map(|limit| (limit - found, latest));
+                    let matched = self.filter(tx, sc, &mut view, &mut cache, rows, wanted)?;
                     found += matched
                         .iter()
                         .filter(|(ck, _)| !latest.contains_key(ck))
@@ -36330,10 +35983,21 @@ impl DmlRowSource<'_> {
                 .into_iter()
                 .filter_map(|(ck, row)| row.map(|row| (ck, row))),
         );
-        let mut out = self.filter(tx, sc, &mut view, &mut cache, rows)?;
+        let mut out = self.filter(tx, sc, &mut view, &mut cache, rows, None)?;
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
         Ok((out, seen_at))
+    }
+
+    /// Whether `order_by` names the first columns of the primary key.
+    fn is_order_of_keys(&self, order_by: &[OrderByItem<'_>]) -> bool {
+        let keys = self.schema.pk_cols();
+        order_by.len() <= keys.len() && order_by.iter().zip(keys).all(|(item, &key)| {
+            let name = &self.schema.columns[key].name;
+            item.direction == crate::ast::SortDirection::Asc
+                && matches!(&item.expr.kind, ExprKind::Column { schema: None, table: None, column }
+                        if column.name.eq_ignore_ascii_case(name))
+        })
     }
 
     /// The place of a row in index `idx_pos`, or `None` for the order of canonical keys.
@@ -36489,7 +36153,8 @@ impl DmlRowSource<'_> {
         Ok((rows, true))
     }
 
-    /// Keeps the rows that match the `WHERE` clause.
+    /// Keeps the rows that match the `WHERE` clause, up to the last one that `wanted` asks for: so
+    /// many rows that are not in the map.
     fn filter(
         &self,
         tx: &ConcurrentTx,
@@ -36497,7 +36162,15 @@ impl DmlRowSource<'_> {
         view: &mut SharedReadView<'_>,
         cache: &mut DmlSubqueryCache,
         mut rows: Vec<KeyedRow>,
+        wanted: Option<(usize, &LatestRows)>,
     ) -> Result<Vec<KeyedRow>, SqlError> {
+        let mut found = 0;
+        let mut is_last = |ck: &Vec<u8>| {
+            wanted.is_some_and(|(wanted, others)| {
+                found += usize::from(!others.contains_key(ck));
+                found >= wanted
+            })
+        };
         let Some(w) = self.where_clause else {
             return Ok(rows);
         };
@@ -36505,7 +36178,15 @@ impl DmlRowSource<'_> {
             return Ok(rows);
         }
         if !self.has_subquery {
-            retain_matching_rows(w, self.schema, self.alias, &mut rows, self.ctx, self.params)?;
+            retain_matching_rows(
+                w,
+                self.schema,
+                self.alias,
+                &mut rows,
+                self.ctx,
+                self.params,
+                is_last,
+            )?;
             return Ok(rows);
         }
         self.with_query_store(tx, sc, view, |qs, w| {
@@ -36521,7 +36202,11 @@ impl DmlRowSource<'_> {
                     self.params,
                     cache,
                 )? {
+                    let is_last = is_last(&ck);
                     out.push((ck, row));
+                    if is_last {
+                        break;
+                    }
                 }
             }
             Ok(out)
@@ -36641,7 +36326,6 @@ impl DmlRowSource<'_> {
             return Ok(Vec::new());
         }
         let mut locked: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let stop_after = order_by.is_empty().then_some(limit);
         loop {
             let latest: BTreeMap<_, _> = if locked.is_empty() {
                 BTreeMap::new()
@@ -36650,7 +36334,7 @@ impl DmlRowSource<'_> {
                     .into_iter()
                     .collect()
             };
-            let (mut selected, seen_at) = self.find(tx, sc, &latest, stop_after)?;
+            let (mut selected, seen_at) = self.find(tx, sc, &latest, Some(limit), order_by)?;
             if order_by.is_empty() {
                 // Prefer rows that are locked already, so that no more than needed get locked.
                 selected.sort_by_key(|(ck, _)| !locked.contains(ck));
@@ -36720,7 +36404,7 @@ impl DmlRowSource<'_> {
             return self.select_and_lock_limited(tx, sc, order_by, limit, lock_mode, lock_timeout);
         }
 
-        let (candidates, seen_at) = self.find(tx, sc, &BTreeMap::new(), None)?;
+        let (candidates, seen_at) = self.find(tx, sc, &BTreeMap::new(), None, &[])?;
         let mut memory = crate::memory::charge();
         let bytes = |(ck, row): &KeyedRow| ck.len() + estimate_row_bytes(row);
         memory.add(candidates.iter().map(bytes).sum())?;
@@ -36747,7 +36431,7 @@ impl DmlRowSource<'_> {
             }
             let mut view = sc.open_read_view();
             let mut cache = DmlSubqueryCache::new();
-            rows.extend(self.filter(tx, sc, &mut view, &mut cache, changed)?);
+            rows.extend(self.filter(tx, sc, &mut view, &mut cache, changed, None)?);
             rows.sort_by(|a, b| a.0.cmp(&b.0));
         }
         sort_and_limit_dml_rows_with_alias(
@@ -37504,6 +37188,7 @@ fn lock_key_rank(k: &LockKey) -> (u8, u32, u32, &[u8]) {
             index_id,
             key,
         } => (1, *table_id, *index_id, key.as_slice()),
+        LockKey::NewKeys { table_id } => (2, *table_id, 0, &[]),
         LockKey::Table { table_id } => (0, *table_id, 0, &[]),
     }
 }
@@ -39847,11 +39532,12 @@ fn evaluate_multi_update_rows(
     qs: &mut QueryStore<'_>,
     scope: &QueryScope,
     jrows: &[crate::exec::KeyedJoinRow],
-    assignments: &[Assignment<'_>],
+    stmt: &MultiUpdateStmt<'_>,
     targets: &[(usize, usize)],
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(PendingTableUpdates, u64, u64), SqlError> {
+    let assignments = &stmt.assignments;
     let strict_mode = ctx.config.strict_mode;
     let mut pending: PendingTableUpdates = BTreeMap::new();
     let mut sq_cache = DmlSubqueryCache::new();
@@ -39978,6 +39664,7 @@ fn evaluate_multi_update_rows(
                 }
             }
             check_index_parts(&bt.schema, &slot_new, ctx.config)?;
+            view_writes::check_new_row(qs, &stmt.view_checks, bt, &slot_new, ctx)?;
             matched_rows += 1;
             if slot_new != before_slot {
                 changed_rows += 1;
@@ -41332,15 +41019,7 @@ fn exec_multi_update_in_memory(
         )?;
         let targets =
             resolve_multi_update_targets(&scope, &stmt.assignments, &qs, ctx, params, user_filter)?;
-        evaluate_multi_update_rows(
-            &mut qs,
-            &scope,
-            &jrows,
-            &stmt.assignments,
-            &targets,
-            ctx,
-            params,
-        )?
+        evaluate_multi_update_rows(&mut qs, &scope, &jrows, stmt, &targets, ctx, params)?
     };
 
     let pending = temp_tables::update_temporary_rows(pending, ctx)?;
@@ -41508,15 +41187,7 @@ fn exec_multi_update_persistent(
         )?;
         let targets =
             resolve_multi_update_targets(&scope, &stmt.assignments, &qs, ctx, params, user_filter)?;
-        evaluate_multi_update_rows(
-            &mut qs,
-            &scope,
-            &jrows,
-            &stmt.assignments,
-            &targets,
-            ctx,
-            params,
-        )?
+        evaluate_multi_update_rows(&mut qs, &scope, &jrows, stmt, &targets, ctx, params)?
     };
 
     let pending = temp_tables::update_temporary_rows(pending, ctx)?;
@@ -41762,13 +41433,7 @@ fn exec_multi_update_concurrent(
                     }
 
                     let (pending, matched_rows, changed_rows) = evaluate_multi_update_rows(
-                        qs,
-                        &scope,
-                        &jrows,
-                        &stmt.assignments,
-                        &targets,
-                        ctx,
-                        params,
+                        qs, &scope, &jrows, stmt, &targets, ctx, params,
                     )?;
                     Ok(MultiUpdateProbe::Ready(pending, matched_rows, changed_rows))
                 },
@@ -45776,27 +45441,31 @@ impl Session {
                 let mut first_auto_id: Option<u64> = None;
                 let mut ok_insert_id = 0u64;
                 let mut warnings = Vec::new();
-                let mut prepared_bytes = 0;
                 let records = raw_rows.len() as u64;
+                let rows_before = sess.config.functions.take_rows_before();
                 for (idx, mut vals) in raw_rows.into_iter().enumerate() {
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
-                        add_load_payload_bytes(&mut prepared_bytes, &row)?;
                         let mut ctx = sess.make_eval_ctx();
                         for (name, value) in input.names.iter().zip(row) {
                             ctx.set_user_var(name, value, None)?;
                         }
                         ctx.now_utc_us = input.now_utc_us;
                         ctx.dml_target_db = Some(&input.plan.target_db);
-                        apply_load_assignments(input.stmt, input.plan, &mut vals, idx + 1, ctx)?;
-                        add_load_payload_bytes(&mut prepared_bytes, &vals)?;
+                        apply_load_assignments(
+                            input.stmt,
+                            input.plan,
+                            &mut vals,
+                            rows_before + idx + 1,
+                            ctx,
+                        )?;
                     }
                     let (mut new_row, mut omitted_no_default) = sess
                         .build_initial_trigger_insert_row(
                             &schema,
                             &target_indices,
                             vals,
-                            idx + 1,
+                            rows_before + idx + 1,
                         )?;
                     if !trigs.before_insert.is_empty() {
                         let (nr_opt, om_opt) = sess.fire_triggers_with_omitted(
@@ -45909,7 +45578,7 @@ impl Session {
                                 upsert.as_mut().expect("an upsert has assignments"),
                                 &old_row,
                                 &probe_row,
-                                idx + 1,
+                                rows_before + idx + 1,
                                 params,
                                 !trigs.before_update.is_empty(),
                             )?;
@@ -47393,7 +47062,7 @@ impl Session {
                         old_ck,
                         old_row.clone(),
                         new_row,
-                        &[],
+                        &view_writes::checks_of_table(&stmt.view_checks, &tdb, &schema.name),
                     )?;
                     matched_rows = matched_rows.saturating_add(1);
                     if chg {

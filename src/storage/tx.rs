@@ -19,7 +19,7 @@ use crate::storage::format::{
 use crate::storage::pager::{PageAccess, PageRef, Pager};
 use crate::storage::replwal;
 use crate::storage::wal::{
-    WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
+    WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
     encode_checkpoint_with_timeline_frame, encode_commit_timed_with_timeline_frame,
     encode_fpi_frame, encode_page_delta, encode_page_delta_frame, inspect_wal_bytes,
     parse_commit_timed_payload, scan_wal_frame,
@@ -29,8 +29,8 @@ use crate::storage::wal::{
 pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = DEFAULT_MAX_TRANSACTION_BYTES / PAGE_SIZE;
 
 /// How much one transaction may change (`1 GiB`, `--max-transaction-bytes`): this much in pages,
-/// and half of it in buffered rows. All of it is held in memory until the commit, several times
-/// over while the commit is written.
+/// and half of it in buffered rows. All of it is held in memory until the commit is in the
+/// log, but not a second time while it is written.
 pub const DEFAULT_MAX_TRANSACTION_BYTES: usize = 1 << 30;
 
 /// The largest value `--max-transaction-bytes` takes. A replica and a point-in-time restore read
@@ -811,10 +811,66 @@ pub enum WalPublishAction {
     },
 }
 
+/// A part of what a commit appends to the log.
+enum LogPiece {
+    Frames(Vec<u8>),
+    /// A whole page, whose frame is made when it is written.
+    Page {
+        lsn: u64,
+        page_id: u32,
+        image: PageRef,
+    },
+}
+
+/// More than this goes to the log in several writes.
+const APPEND_BYTES: usize = 4 << 20;
+const FPI_FRAME_BYTES: usize = WAL_FRAME_OVERHEAD + PAGE_SIZE;
+
+/// Appends the commits, which have `total` bytes, and returns the new length of the log.
+fn append_commits(
+    wal: &mut dyn WalStore,
+    commits: &[PendingCommit],
+    total: usize,
+) -> Result<u64, StorageError> {
+    if let [commit] = commits
+        && let [LogPiece::Frames(frames)] = commit.log.as_slice()
+    {
+        return wal.append(frames);
+    }
+    let mut buffer = Vec::with_capacity(total.min(APPEND_BYTES + FPI_FRAME_BYTES));
+    for commit in commits {
+        for piece in &commit.log {
+            match piece {
+                LogPiece::Frames(frames) => buffer.extend_from_slice(frames),
+                LogPiece::Page {
+                    lsn,
+                    page_id,
+                    image,
+                } => encode_fpi_frame(
+                    &mut buffer,
+                    commit.wal_generation,
+                    *lsn,
+                    commit.tx_id,
+                    *page_id,
+                    image,
+                ),
+            }
+            if buffer.len() >= APPEND_BYTES {
+                wal.append(&buffer)?;
+                buffer.clear();
+            }
+        }
+    }
+    wal.append(&buffer)
+}
+
 struct PendingCommit {
+    tx_id: u64,
+    wal_generation: u64,
     ticket_id: u64,
     commit_lsn: u64,
-    wal_bytes: Vec<u8>,
+    log: Vec<LogPiece>,
+    log_bytes: usize,
     fpi_frames: u64,
     delta_frames: u64,
 }
@@ -2314,14 +2370,11 @@ impl WalCoordinator {
         st.next_lsn = commit_lsn + 1;
         let wal_gen = st.wal_generation;
 
-        // Growing by doubling would need three times the size for a moment, too much for a large
-        // commit.
-        let approx_bytes = if page_frame_count > 64 {
-            page_frame_count * (PAGE_SIZE + 64)
-        } else {
-            page_frame_count * 256 + 64
-        };
-        let mut wal_bytes = Vec::with_capacity(approx_bytes);
+        // The whole pages of a large commit are not copied before they are written.
+        let copies_pages = page_frame_count * PAGE_SIZE <= APPEND_BYTES;
+        let mut log = Vec::new();
+        let mut log_bytes = 0;
+        let mut wal_bytes = Vec::with_capacity(page_frame_count.min(64) * 256 + 64);
         let mut cur_lsn = first_lsn;
         let mut fpi_frames = 0u64;
         let mut delta_frames = 0u64;
@@ -2344,18 +2397,28 @@ impl WalCoordinator {
         // Stamp commit_lsn + CRC32 FIRST on every dirty page, then diff against prior WAL image!
         for (pid, page) in &mut dirty_pages {
             stamp_page_lsn_and_checksum(Arc::make_mut(page), commit_lsn);
-            if let Some(prev_img) = prev_image_for(*pid) {
-                let delta = encode_page_delta(prev_img, page.as_ref());
-                if delta.len() < PAGE_SIZE / 2 {
-                    encode_page_delta_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, &delta);
-                    delta_frames += 1;
-                } else {
-                    encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
-                    fpi_frames += 1;
-                }
+            let delta = prev_image_for(*pid)
+                .map(|prev| encode_page_delta(prev, page.as_ref()))
+                .filter(|delta| delta.len() < PAGE_SIZE / 2);
+            if let Some(delta) = delta {
+                encode_page_delta_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, &delta);
+                delta_frames += 1;
             } else {
-                encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
                 fpi_frames += 1;
+                if copies_pages {
+                    encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
+                } else {
+                    if !wal_bytes.is_empty() {
+                        log_bytes += wal_bytes.len();
+                        log.push(LogPiece::Frames(std::mem::take(&mut wal_bytes)));
+                    }
+                    log_bytes += FPI_FRAME_BYTES;
+                    log.push(LogPiece::Page {
+                        lsn: cur_lsn,
+                        page_id: *pid,
+                        image: Arc::clone(page),
+                    });
+                }
             }
             cur_lsn += 1;
         }
@@ -2373,12 +2436,16 @@ impl WalCoordinator {
             st.timeline_id,
         );
 
-        let wal_len_added = wal_bytes.len();
-        st.pending_bytes += wal_len_added;
+        log_bytes += wal_bytes.len();
+        log.push(LogPiece::Frames(wal_bytes));
+        st.pending_bytes += log_bytes;
         st.pending.push(PendingCommit {
+            tx_id,
+            wal_generation: wal_gen,
             ticket_id,
             commit_lsn,
-            wal_bytes,
+            log,
+            log_bytes,
             fpi_frames,
             delta_frames,
         });
@@ -2619,18 +2686,8 @@ impl WalCoordinator {
         let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
         let batch_fpi_frames: u64 = batch.iter().map(|c| c.fpi_frames).sum();
         let batch_delta_frames: u64 = batch.iter().map(|c| c.delta_frames).sum();
-        let total_wal_bytes: usize = batch.iter().map(|c| c.wal_bytes.len()).sum();
+        let total_wal_bytes: usize = batch.iter().map(|c| c.log_bytes).sum();
         drop(st); // Release L3 BEFORE WAL I/O (L4).
-
-        let combined = if batch.len() == 1 {
-            batch.into_iter().next().unwrap().wal_bytes
-        } else {
-            let mut buf = Vec::with_capacity(total_wal_bytes);
-            for item in batch {
-                buf.extend_from_slice(&item.wal_bytes);
-            }
-            buf
-        };
 
         // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
         let io_start = Instant::now();
@@ -2639,7 +2696,7 @@ impl WalCoordinator {
             let wal = io.store.as_mut();
             match wal.len() {
                 Err(e) => WalIoOutcome::Uncertain(e.to_string()),
-                Ok(pre_len) => match wal.append(&combined) {
+                Ok(pre_len) => match append_commits(wal, &batch, total_wal_bytes) {
                     Err(append_err) => {
                         let rollback_ok = wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
                         if rollback_ok {
@@ -2655,7 +2712,7 @@ impl WalCoordinator {
                             io.synced_wal_len = new_len;
                             WalIoOutcome::Synced {
                                 new_wal_len: new_len,
-                                written_bytes: combined.len() as u64,
+                                written_bytes: total_wal_bytes as u64,
                             }
                         }
                         Err(sync_err) => WalIoOutcome::Uncertain(sync_err.to_string()),
@@ -2663,6 +2720,7 @@ impl WalCoordinator {
                 },
             }
         }; // Release L4 BEFORE acquiring L2 or L3!
+        drop(batch);
         let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         let ewma_io_us = raw_io_us.clamp(20, 5_000);
 

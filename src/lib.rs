@@ -32,6 +32,7 @@ mod row_stream;
 pub mod runtime_config;
 pub mod server;
 pub mod session;
+mod sorted_runs;
 pub mod spill;
 pub mod stats;
 mod stmt_env;

@@ -433,27 +433,25 @@ fn generated_columns_errors_and_dml_enforcement() {
         Value::Int(14)
     );
 
-    // LOAD DATA: omitting generated col works; explicit target or SET fails with 3105.
+    // LOAD DATA: without a column list the file has a value for the generated column too, and that
+    // one does not matter, nor does one in SET.
     let csv_path = import_dir.path().join("gen_load.csv");
+    let load = "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ','";
     fs::write(&csv_path, "3,11\n").unwrap();
-    exec_ok(
-        &mut s,
-        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ','",
-    );
-    assert_eq!(
-        query_scalar(&mut s, "SELECT b FROM g WHERE id = 3"),
-        Value::Int(22)
-    );
-    assert_err_code(
-        &mut s,
-        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ',' (id, a, b)",
-        3105,
-    );
-    assert_err_code(
-        &mut s,
-        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ',' (id, a) SET b = 99",
-        3105,
-    );
+    assert_err_code(&mut s, load, 1261);
+    for (id, line, columns) in [
+        (3, "3,11\n", " (id, a)"),
+        (4, "4,11,5\n", ""),
+        (5, "5,11,5\n", " (id, a, b)"),
+        (6, "6,11\n", " (id, a) SET b = 99"),
+    ] {
+        fs::write(&csv_path, line).unwrap();
+        exec_ok(&mut s, &format!("{load}{columns}"));
+        assert_eq!(
+            query_scalar(&mut s, &format!("SELECT b FROM g WHERE id = {id}")),
+            Value::Int(22)
+        );
+    }
 
     // 3108: DROP COLUMN with dependent generated column.
     assert_err_code(&mut s, "ALTER TABLE g DROP COLUMN a", 3108);

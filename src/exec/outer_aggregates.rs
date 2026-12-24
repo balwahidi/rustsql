@@ -77,6 +77,18 @@ impl QueryScope {
         self.aggregates.grouped.get()
     }
 
+    /// Whether a subquery in what `validate` validates has an aggregate of this query.
+    pub(super) fn aggregates_in<E>(
+        &self,
+        validate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let before = self.aggregates.in_subquery.replace(false);
+        let result = validate();
+        let found = self.aggregates_in_subquery();
+        self.aggregates.in_subquery.set(before || found);
+        result.map(|()| found)
+    }
+
     fn has_column(&self, column: &Expr<'_>) -> bool {
         let ExprKind::Column {
             schema,

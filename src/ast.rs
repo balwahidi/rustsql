@@ -1217,6 +1217,18 @@ pub struct UpdateStmt<'a> {
     pub limit: Option<LimitParam>,
 }
 
+/// What a view with `CHECK OPTION` demands of a row that a multi-table `UPDATE` writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewCheck<'a> {
+    /// The view's name in the statement.
+    pub alias: String,
+    /// The database and the name of the view's table.
+    pub table: (String, String),
+    pub database: String,
+    pub view: String,
+    pub condition: Expr<'a>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiUpdateStmt<'a> {
     pub ignore: bool,
@@ -1224,6 +1236,8 @@ pub struct MultiUpdateStmt<'a> {
     pub joins: Vec<JoinClause<'a>>,
     pub assignments: Vec<Assignment<'a>>,
     pub where_clause: Option<Expr<'a>>,
+    /// `WITH CHECK OPTION` of the views that this statement was written with.
+    pub view_checks: Vec<ViewCheck<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2657,6 +2671,17 @@ impl MultiUpdateStmt<'_> {
                 .map(Assignment::into_owned)
                 .collect(),
             where_clause: self.where_clause.map(Expr::into_owned),
+            view_checks: self
+                .view_checks
+                .into_iter()
+                .map(|check| ViewCheck {
+                    alias: check.alias,
+                    table: check.table,
+                    database: check.database,
+                    view: check.view,
+                    condition: check.condition.into_owned(),
+                })
+                .collect(),
         }
     }
 }

@@ -1054,6 +1054,10 @@ enum Node<'e> {
     TimeNumber(Box<Node<'e>>, u8),
     /// The integers of a `ZEROFILL` column as strings with this many digits.
     ZeroFilled(Box<Node<'e>>, u8),
+    /// An operand whose string is read as a number.
+    Number(&'e Expr<'e>, Box<Node<'e>>),
+    /// An `IF` or `CASE` whose number depends on the chosen branch.
+    InterpretedNumber(&'e Expr<'e>),
     Interpreted(&'e Expr<'e>),
 }
 
@@ -1279,6 +1283,8 @@ enum Pred<'e> {
     Const(TriBool),
     Not(Box<Pred<'e>>),
     And(Box<Pred<'e>>, Box<Pred<'e>>),
+    /// Like `And`, for a condition where `NULL` is the same as false.
+    All(RowFilter<'e>),
     /// One of them is true.
     Any(Vec<Pred<'e>>),
     /// The same, looked up by the value of a column.
@@ -1479,11 +1485,16 @@ impl<'e> Node<'e> {
             } => Ok(time_as_text(node.eval(row, env)?, *fsp, *is_binary)),
             Self::TimeNumber(node, fsp) => Ok(exact_time::number(node.eval(row, env)?, *fsp)),
             Self::ZeroFilled(node, width) => Ok(zerofill::fill(node.eval(row, env)?, *width)),
+            Self::Number(expr, node) => Ok(convert::operand_number(expr, node.eval(row, env)?)),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
                 TriBool::Unknown => EvalValue::Null,
             }),
+            Self::InterpretedNumber(expr) => {
+                choices::Row::of_group(Some(env.scope), row.decoded()?, env.ctx, env.params)
+                    .number(expr, None)
+            }
             Self::Interpreted(expr) => eval_expr_with_upsert(
                 expr,
                 Some(env.scope),
@@ -1522,6 +1533,7 @@ impl Pred<'_> {
                 TriBool::False => TriBool::False,
                 left => left.and(right.eval(row, env)?),
             },
+            Self::All(filter) => TriBool::from_bool(filter.matches(row, env)?),
             Self::Any(preds) => cases::eval_any(preds.iter(), row, env)?,
             Self::Cases(cases) => cases.eval(row, env)?,
             Self::IsNull(node) => {
@@ -1659,6 +1671,15 @@ impl Pred<'_> {
     }
 }
 
+/// The node of a value whose string may be a number of its own, see [`convert::own_number`].
+fn own_number_node<'e>(expr: &'e Expr<'e>, node: Node<'e>) -> Node<'e> {
+    match node {
+        Node::Const(value) => Node::Const(convert::operand_number(expr, value)),
+        node if convert::is_own_number(expr) => Node::Number(expr, Box::new(node)),
+        node => node,
+    }
+}
+
 /// Whether an operand of a comparison is computed for each row. A comparison of columns and
 /// constants is compiled only if their values say how they compare; what an expression gives is
 /// only known for each row, and some values need more (see [`mixes_kinds`]).
@@ -1674,6 +1695,7 @@ fn mixes_kinds(left: &EvalValue<'_>, right: &EvalValue<'_>) -> bool {
     !matches!(left, EvalValue::Null)
         && !matches!(right, EvalValue::Null)
         && (is_temporal(left) != is_temporal(right)
+            || matches!(left, EvalValue::Text(_)) != matches!(right, EvalValue::Text(_))
             || is_year_or_binary(left)
             || is_year_or_binary(right))
 }
@@ -1810,7 +1832,7 @@ pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Exp
     }
 }
 
-fn is_temporal_type(col: ColumnType) -> bool {
+pub(super) fn is_temporal_type(col: ColumnType) -> bool {
     matches!(
         col,
         ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
@@ -1870,6 +1892,8 @@ pub(super) struct Compiler<'c> {
     columns: RefCell<BTreeSet<usize>>,
     /// Some expression has been left to the interpreter, which reads other columns.
     interprets: std::cell::Cell<bool>,
+    /// The expression at hand is a condition, not a value.
+    in_condition: std::cell::Cell<bool>,
 }
 
 impl<'c> Compiler<'c> {
@@ -1881,6 +1905,7 @@ impl<'c> Compiler<'c> {
             windows: HashMap::new(),
             columns: RefCell::default(),
             interprets: std::cell::Cell::new(false),
+            in_condition: std::cell::Cell::new(false),
         }
     }
 
@@ -1908,12 +1933,76 @@ impl<'c> Compiler<'c> {
             RowColFilter::IsNull(c) => Pred::IsNull(self.column(c)),
             RowColFilter::IsNotNull(c) => Pred::Not(Box::new(Pred::IsNull(self.column(c)))),
         });
-        null_check
-            .map(Some)
-            .into_iter()
-            .chain(terms.iter().map(|term| self.pred(term)))
-            .collect::<Option<_>>()
-            .map(RowFilter)
+        let mut terms = terms.to_vec();
+        self.conditions().sort_terms(&mut terms);
+        self.in_condition.set(true);
+        let preds = self.conditions_of(terms, TriBool::False);
+        self.in_condition.set(false);
+        let mut all: Vec<Pred<'e>> = null_check.into_iter().collect();
+        all.extend(preds?);
+        Some(RowFilter(all))
+    }
+
+    /// The terms of an `AND` or `OR` up to a constant one that decides it: `end`, or `NULL` for an
+    /// `AND`.
+    fn conditions_of<'e>(&self, terms: Vec<&'e Expr<'e>>, end: TriBool) -> Option<Vec<Pred<'e>>> {
+        let mut preds = Vec::with_capacity(terms.len());
+        for term in terms {
+            let pred = self.condition(term)?;
+            let decides = matches!(pred, Pred::Const(value)
+                if value == end || end == TriBool::False && value == TriBool::Unknown);
+            preds.push(pred);
+            if decides {
+                break;
+            }
+        }
+        Some(preds)
+    }
+
+    fn conditions(&self) -> Conditions<'_, '_> {
+        Conditions {
+            scope: Some(self.env.scope),
+            aliases: None,
+            ctx: self.env.ctx,
+            params: self.env.params,
+            context: "where clause",
+        }
+    }
+
+    /// A predicate that is only looked at for being true.
+    fn condition<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
+        let ExprKind::Binary {
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            ..
+        } = &expr.kind
+        else {
+            return self.pred(expr);
+        };
+        let mut terms = Vec::new();
+        flatten_chain(expr, *op, &mut terms);
+        if *op == BinaryOp::And {
+            self.conditions().sort_terms(&mut terms);
+        } else {
+            terms.sort_by_key(|term| !expr_is_deterministic_const(term));
+        }
+        Some(if *op == BinaryOp::And {
+            Pred::All(RowFilter(self.conditions_of(terms, TriBool::False)?))
+        } else {
+            cases::any_of(self.conditions_of(terms, TriBool::True)?)
+        })
+    }
+
+    /// The operands of an `AND` or `OR` in the order that they are evaluated in.
+    fn in_order<'e>(
+        &self,
+        left: &'e Expr<'e>,
+        right: &'e Expr<'e>,
+    ) -> (&'e Expr<'e>, &'e Expr<'e>) {
+        if self.in_condition.get() {
+            conditions::constant_first(left, right)
+        } else {
+            (left, right)
+        }
     }
 
     /// The outer side of a correlated subquery's key term.
@@ -1968,6 +2057,47 @@ impl<'c> Compiler<'c> {
         Node::Interpreted(expr)
     }
 
+    /// The node of an operand that is computed with. `is_general` leaves out the form for integers.
+    fn number_node<'e>(&self, expr: &'e Expr<'e>, is_general: bool) -> Option<Node<'e>> {
+        if self.depends_on_use(expr) {
+            return self.needs_only_the_row(expr).then(|| {
+                self.interprets.set(true);
+                Node::InterpretedNumber(expr)
+            });
+        }
+        let node = if is_general {
+            self.general_node(expr)?
+        } else {
+            self.node(expr)?
+        };
+        Some(self.numeric_node(expr, node))
+    }
+
+    /// Whether an expression gives another number than its value does.
+    fn depends_on_use(&self, expr: &Expr<'_>) -> bool {
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        choices::depends_on_use(
+            expr,
+            Some(self.env.scope),
+            outer.as_ref(),
+            self.env.ctx,
+            self.env.params,
+        )
+    }
+
+    /// Whether an operand gives something else than its value next to `other`.
+    fn is_read_beside(&self, expr: &Expr<'_>, other: &Expr<'_>) -> bool {
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        choices::is_read_beside(
+            expr,
+            other,
+            Some(self.env.scope),
+            outer.as_ref(),
+            self.env.ctx,
+            self.env.params,
+        )
+    }
+
     fn interpreted_pred<'e>(&self, expr: &'e Expr<'e>) -> Pred<'e> {
         self.interprets.set(true);
         Pred::Interpreted(expr)
@@ -1996,8 +2126,12 @@ impl<'c> Compiler<'c> {
                     // Needs the index, not only the row.
                     | ExprKind::MatchAgainst { .. }
                 )
-        }) && collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new())
-            .is_ok()
+        }) && self.has_columns_of(expr)
+    }
+
+    /// Whether the query's tables have all columns of `expr`.
+    fn has_columns_of(&self, expr: &Expr<'_>) -> bool {
+        collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new()).is_ok()
     }
 
     fn node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {
@@ -2138,8 +2272,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(self.numeric_node(left, self.general_node(left)?)),
-                right: Box::new(self.numeric_node(right, self.general_node(right)?)),
+                left: Box::new(self.number_node(left, true)?),
+                right: Box::new(self.number_node(right, true)?),
                 span: expr.span,
             }),
             ExprKind::Binary {
@@ -2148,8 +2282,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Divide {
                 op: *op,
-                left: Box::new(self.numeric_node(left, self.node(left)?)),
-                right: Box::new(self.numeric_node(right, self.node(right)?)),
+                left: Box::new(self.number_node(left, false)?),
+                right: Box::new(self.number_node(right, false)?),
                 span: expr.span,
             }),
             ExprKind::Collate { expr: operand, .. }
@@ -2158,6 +2292,22 @@ impl<'c> Compiler<'c> {
             | ExprKind::UnaryNeg(operand)
             | ExprKind::UnaryBinary(operand)
             | ExprKind::Cast { expr: operand, .. } => {
+                let computes = matches!(
+                    &expr.kind,
+                    ExprKind::UnaryNeg(_)
+                        | ExprKind::Cast {
+                            target: CastType::Signed
+                                | CastType::Unsigned
+                                | CastType::Decimal { .. }
+                                | CastType::Double,
+                            ..
+                        }
+                );
+                if computes && self.depends_on_use(operand) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted(expr));
+                }
                 let mut node = self.node(operand)?;
                 if reads_a_string(expr) {
                     node = self.string_operand(operand, node, false);
@@ -2179,7 +2329,7 @@ impl<'c> Compiler<'c> {
                     op: Operator::from_name(name)?,
                     args: args
                         .iter()
-                        .map(|a| self.general_node(a))
+                        .map(|a| self.number_node(a, true))
                         .collect::<Option<_>>()?,
                     span: expr.span,
                 })
@@ -2216,7 +2366,7 @@ impl<'c> Compiler<'c> {
                         .iter()
                         .map(|(when, then)| {
                             let when = if can_be_json(when) {
-                                Pred::BranchTruth(self.node(when)?, when.span)
+                                Pred::BranchTruth(self.number_node(when, false)?, when.span)
                             } else {
                                 self.pred(when)?
                             };
@@ -2301,7 +2451,7 @@ impl<'c> Compiler<'c> {
     }
 
     /// `node`, which computes `expr`, as an operand of arithmetic or of a sum.
-    fn numeric_node<'e>(&self, expr: &Expr<'_>, node: Node<'e>) -> Node<'e> {
+    fn numeric_node<'e>(&self, expr: &'e Expr<'e>, node: Node<'e>) -> Node<'e> {
         let is_number = match &node {
             Node::Column(_) => self.column_type(&node).is_some_and(|t| {
                 !matches!(
@@ -2327,11 +2477,8 @@ impl<'c> Compiler<'c> {
             self.env.params,
             0,
         );
-        match node {
-            Node::Const(value) => Node::Const(convert::literal_number(
-                expr,
-                exact_time::number(value, fsp),
-            )),
+        match own_number_node(expr, node) {
+            Node::Const(value) => Node::Const(exact_time::number(value, fsp)),
             // Without digits, the value is the same number later.
             node if fsp == 0 => node,
             node => Node::TimeNumber(Box::new(node), fsp),
@@ -2351,7 +2498,18 @@ impl<'c> Compiler<'c> {
     fn func_call<'e>(&self, span: Span, name: &'e str, exprs: &'e [Expr<'e>]) -> Option<Node<'e>> {
         let func = resolve_scalar_func(name)?;
         func.validate_arity(name, exprs.len(), span).ok()?;
-        let args = exprs.iter().map(|e| self.node(e)).collect::<Option<_>>()?;
+        let computes = functions::reads_numbers(name);
+        let args = exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let is_number = computes || i == 0 && matches!(func, ScalarFunc::If);
+                match is_number && self.depends_on_use(e) {
+                    true => self.number_node(e, false),
+                    false => self.node(e),
+                }
+            })
+            .collect::<Option<_>>()?;
         Some(self.call_node(FuncCall {
             func,
             name,
@@ -2368,8 +2526,11 @@ impl<'c> Compiler<'c> {
         if !self.windows.is_empty() && expr_any(expr, &|k| matches!(k, ExprKind::Window { .. })) {
             return None;
         }
+        if self.depends_on_use(expr) {
+            return Some(Pred::Truth(self.number_node(expr, false)?, expr.span));
+        }
         if let Some(value) = self.constant(expr) {
-            let value = convert::literal_number(expr, value);
+            let value = convert::operand_number(expr, value);
             return eval_truth(&value, self.env.ctx, expr.span)
                 .ok()
                 .map(Pred::Const);
@@ -2387,10 +2548,13 @@ impl<'c> Compiler<'c> {
                 op: BinaryOp::And,
                 left,
                 right,
-            } => Some(Pred::And(
-                Box::new(self.pred(left)?),
-                Box::new(self.pred(right)?),
-            )),
+            } => {
+                let (left, right) = self.in_order(left, right);
+                Some(Pred::And(
+                    Box::new(self.pred(left)?),
+                    Box::new(self.pred(right)?),
+                ))
+            }
             ExprKind::Binary {
                 op: BinaryOp::Or, ..
             } => {
@@ -2403,14 +2567,24 @@ impl<'c> Compiler<'c> {
                             op: BinaryOp::Or,
                             left,
                             right,
-                        } => rest.extend([&**right, &**left]),
+                        } => {
+                            let (left, right) = self.in_order(left, right);
+                            rest.extend([right, left]);
+                        }
                         _ => all.push(self.pred(e)?),
                     }
                 }
                 Some(cases::any_of(all))
             }
             ExprKind::IsNull { expr: e, negated } => {
-                Some(negate(Pred::IsNull(self.node(e)?), *negated))
+                let is_null = match conditions::nullable_parts(e) {
+                    [Some(left), Some(right)] => Pred::Any(vec![
+                        Pred::IsNull(self.node(left)?),
+                        Pred::IsNull(self.node(right)?),
+                    ]),
+                    _ => Pred::IsNull(self.node(e)?),
+                };
+                Some(negate(is_null, *negated))
             }
             ExprKind::Binary {
                 op:
@@ -2426,7 +2600,9 @@ impl<'c> Compiler<'c> {
             } => {
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
-                if self.is_column_pair_to_interpret(&l, &r)
+                if self.is_read_beside(left, right)
+                    || self.is_read_beside(right, left)
+                    || self.is_column_pair_to_interpret(&l, &r)
                     || self.is_result_to_interpret(left, &l, &r)
                     || self.is_result_to_interpret(right, &r, &l)
                     || self.is_invalid_date(&l, &r)
@@ -2468,6 +2644,9 @@ impl<'c> Compiler<'c> {
                         matches!(node, Node::Const(EvalValue::Null))
                             && !is_null_of_no_type(e, self.env.params)
                     })
+                    || [value_expr, low_expr, high_expr]
+                        .iter()
+                        .any(|e| self.depends_on_use(e))
                 {
                     return self
                         .needs_only_the_row(expr)
@@ -2519,6 +2698,11 @@ impl<'c> Compiler<'c> {
                 list,
                 negated,
             } => {
+                if self.depends_on_use(value) {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
                 let node = self.node(value)?;
                 let collation =
                     in_list_collation(value, list, expr.span, &mut |e| self.operand_collation(e))
@@ -2541,7 +2725,13 @@ impl<'c> Compiler<'c> {
                             .needs_only_the_row(expr)
                             .then(|| self.interpreted_pred(expr));
                     }
-                    self.convert_constant(item, &mut constant, &node);
+                    // Without other constants beside them, numbers are read as dates without a time.
+                    if self.column_type(&node) != Some(ColumnType::Date)
+                        || !convert::is_plain_number(self.constant(item).as_ref()?)
+                        || are_number_literals(list)
+                    {
+                        self.convert_constant(item, &mut constant, &node);
+                    }
                     let Node::Const(constant) = constant else {
                         return None;
                     };
@@ -2621,7 +2811,7 @@ impl<'c> Compiler<'c> {
             // `node` calls back for the kinds above, so none of them may end up here.
             _ => match self.node(expr)? {
                 Node::Interpreted(_) => Some(self.interpreted_pred(expr)),
-                node => Some(Pred::Truth(node, expr.span)),
+                node => Some(Pred::Truth(own_number_node(expr, node), expr.span)),
             },
         }
     }
@@ -2758,8 +2948,11 @@ impl<'c> Compiler<'c> {
         matches!(
             self.column_type(other),
             Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
-        ) && matches!(constant, Node::Const(EvalValue::Text(text))
-            if convert::parse_moment(text).is_none())
+        ) && match constant {
+            Node::Const(EvalValue::Text(text)) => convert::compared_moment(text).is_none(),
+            Node::Const(value) => convert::is_no_moment(value),
+            _ => false,
+        }
     }
 
     /// Whether a parameter next to a date column is no date, which the interpreter handles.
@@ -2982,6 +3175,18 @@ impl<'e> GroupPlan<'e> {
                             return None;
                         }
                         let collation = compiler.operand_collation(arg).ok()?;
+                        if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::Stat(_))
+                            && compiler.depends_on_use(arg)
+                        {
+                            let node = compiler.number_node(arg, false)?;
+                            return Some(Aggregate {
+                                func: *func,
+                                distinct: *distinct,
+                                arg: Some(node),
+                                collation: collation.collation,
+                                expr,
+                            });
+                        }
                         let mut node = compiler.node(arg)?;
                         if matches!(func, AggFunc::Sum | AggFunc::Avg) {
                             node = compiler.numeric_node(arg, node);
@@ -3585,6 +3790,8 @@ pub(super) struct TableFilter<'e> {
     needed: Option<u64>,
     width: usize,
     starts: std::cell::RefCell<Vec<u32>>,
+    /// Rows that have been found to match since they were last counted.
+    passed: std::cell::Cell<usize>,
 }
 
 impl<'e> TableFilter<'e> {
@@ -3600,6 +3807,7 @@ impl<'e> TableFilter<'e> {
             needed,
             width: compiler.width(),
             starts: std::cell::RefCell::default(),
+            passed: std::cell::Cell::default(),
         })
     }
 
@@ -3611,9 +3819,17 @@ impl<'e> TableFilter<'e> {
     /// [`Self::matches`] then reports why.
     pub(super) fn may_match(&self, bytes: &[u8], columns: &[ColumnDef]) -> bool {
         let mut starts = self.starts.borrow_mut();
-        RowRef::encoded(bytes, columns, self.needed, self.width, &mut starts)
-            .and_then(|row| self.filter.matches(&row, &self.env))
-            .unwrap_or(true)
+        let matches = RowRef::encoded(bytes, columns, self.needed, self.width, &mut starts)
+            .and_then(|row| self.filter.matches(&row, &self.env));
+        self.passed
+            .set(self.passed.get() + usize::from(matches == Ok(true)));
+        matches.unwrap_or(true)
+    }
+
+    /// Whether [`Self::may_match`] has found since the last call that `rows` rows match. They need
+    /// not be looked at again, which would repeat their warnings.
+    pub(super) fn have_passed(&self, rows: usize) -> bool {
+        self.passed.replace(0) == rows
     }
 }
 

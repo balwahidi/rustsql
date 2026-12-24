@@ -2,7 +2,7 @@ use std::collections::hash_map::{DefaultHasher, Entry};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::error::SqlError;
@@ -246,7 +246,7 @@ pub struct MetadataLocks {
 }
 
 impl MetadataLocks {
-    fn lock(&self) -> std::sync::MutexGuard<'_, MetadataLockState> {
+    fn lock(&self) -> MutexGuard<'_, MetadataLockState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -510,6 +510,10 @@ pub enum LockKey {
     /// A whole table: `Shared` for a statement that writes what it read in all of its rows,
     /// `IntentExclusive` for everyone who locks a row of it exclusively or adds one.
     Table { table_id: u32 },
+    /// The keys of a table that nobody has locked: while a transaction holds this exclusively, no
+    /// other gets a lock on a row or a unique key that it does not hold yet. See
+    /// [`RowLockManager::claim_table`].
+    NewKeys { table_id: u32 },
 }
 
 /// Row lock compatibility mode (`FOR SHARE` / `LOCK IN SHARE MODE` vs `FOR UPDATE` / DML).
@@ -526,7 +530,7 @@ impl LockKey {
     pub fn table_of_row(&self) -> Option<u32> {
         match *self {
             Self::PrimaryRow { table_id, .. } | Self::UniqueKey { table_id, .. } => Some(table_id),
-            Self::Table { .. } => None,
+            Self::Table { .. } | Self::NewKeys { .. } => None,
         }
     }
 }
@@ -724,6 +728,8 @@ struct LockManagerState {
     reference_keys: HashMap<u64, HashSet<LockKey>>,
     waiting_for: HashMap<u64, LockKey>,
     waiter_slots: HashMap<u64, Arc<WaiterSlot>>,
+    /// Who holds [`LockKey::NewKeys`] of a table exclusively.
+    claimed_tables: HashMap<u32, u64>,
     deadlocks_detected: u64,
     lock_wait_timeouts: u64,
     total_lock_waits: u64,
@@ -743,6 +749,15 @@ impl LockManagerState {
             .get(key)
             .and_then(|entry| entry.holders.get(&tx_id))
             .is_some_and(|held| held.covers(mode))
+    }
+
+    /// Whether another transaction's claim of the table keeps `tx_id` from a new lock on `key`.
+    fn is_claimed_by_other(&self, tx_id: u64, key: &LockKey) -> bool {
+        !self.claimed_tables.is_empty()
+            && (key.table_of_row())
+                .and_then(|table_id| self.claimed_tables.get(&table_id))
+                .is_some_and(|&holder| holder != tx_id)
+            && !self.holds(tx_id, key, LockMode::Shared)
     }
 
     fn forget_reference(&mut self, tx_id: u64, key: &LockKey) {
@@ -800,7 +815,9 @@ fn lock_key_display(key: &LockKey) -> (u32, String) {
             let _ = write!(s, "idx={index_id}:");
             (*table_id, key.as_slice(), s)
         }
-        LockKey::Table { table_id } => (*table_id, &[][..], String::new()),
+        LockKey::Table { table_id } | LockKey::NewKeys { table_id } => {
+            (*table_id, &[][..], String::new())
+        }
     };
 
     let rem = MAX_DISPLAY_LEN.saturating_sub(out.len());
@@ -837,6 +854,8 @@ pub struct RowLockManager {
     max_locks_per_tx: usize,
     /// By hash of the key: the newest commit that gave up a lock on it before being published.
     released_by: Box<[AtomicU64]>,
+    /// The newest such commit that had claimed a whole table.
+    claim_released_by: AtomicU64,
 }
 
 /// Keys that share a slot only cost a wait that was not needed.
@@ -859,6 +878,7 @@ impl RowLockManager {
             next_tx_id: AtomicU64::new(1),
             max_locks_per_tx: max_locks_per_tx.max(1),
             released_by: (0..RELEASE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            claim_released_by: AtomicU64::new(0),
         }
     }
 
@@ -871,7 +891,42 @@ impl RowLockManager {
     /// Sequence of the newest commit that held a lock on `key` and gave it up while its log
     /// records were not synced yet. Ask while holding the lock on `key`.
     pub fn released_by_commit(&self, key: &LockKey) -> u64 {
-        self.release_slot(key).load(Ordering::Acquire)
+        let claim = self.claim_released_by.load(Ordering::Acquire);
+        self.release_slot(key).load(Ordering::Acquire).max(claim)
+    }
+
+    /// Keeps other transactions from new locks on the rows and unique keys of a table, until
+    /// `tx_id` ends or [`Self::release_claim`]. Returns the keys that others have locked already.
+    ///
+    /// It stands for locks on rows that are too many to lock one by one. Others that need a new
+    /// lock wait meanwhile, so the caller must not wait for a row lock before it gives this up.
+    pub fn claim_table(
+        &self,
+        tx_id: u64,
+        table_id: u32,
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Vec<LockKey>, SqlError> {
+        let claim = LockKey::NewKeys { table_id };
+        self.acquire_mode_cancellable(tx_id, claim, LockMode::Exclusive, timeout, cancel_flag)?;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.claimed_tables.insert(table_id, tx_id);
+        Ok(st
+            .locks
+            .iter()
+            .filter(|(key, entry)| {
+                key.table_of_row() == Some(table_id)
+                    && entry.holders.iter().any(|(&id, _)| id != tx_id)
+            })
+            .map(|(key, _)| key.clone())
+            .collect())
+    }
+
+    pub fn release_claim(&self, tx_id: u64, table_id: u32) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.claimed_tables.remove(&table_id);
+        drop(st);
+        self.release_key(tx_id, &LockKey::NewKeys { table_id });
     }
 
     /// Allocates a strictly monotonic transaction ID used for chronological youngest-victim selection.
@@ -921,7 +976,7 @@ impl RowLockManager {
                     tx_id,
                     table_id,
                     pk_display: pk_display.clone(),
-                    of_table: matches!(key, LockKey::Table { .. }),
+                    of_table: key.table_of_row().is_none(),
                     mode,
                     status: "GRANTED",
                 });
@@ -934,7 +989,7 @@ impl RowLockManager {
                     tx_id: waiter.tx_id,
                     table_id,
                     pk_display: pk_display.clone(),
-                    of_table: matches!(key, LockKey::Table { .. }),
+                    of_table: key.table_of_row().is_none(),
                     mode: waiter.mode,
                     status: "WAITING",
                 });
@@ -1013,6 +1068,12 @@ impl RowLockManager {
         st.holds(tx_id, key, mode)
     }
 
+    /// How many locks `tx_id` holds.
+    pub fn held_locks(&self, tx_id: u64) -> usize {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.held_by.get(&tx_id).map_or(0, Vec::len)
+    }
+
     /// Whether a transaction other than `tx_id` holds `key` exclusively.
     pub fn write_locked_by_other(&self, tx_id: u64, key: &LockKey) -> bool {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1067,6 +1128,9 @@ impl RowLockManager {
     ) -> Result<TryLockResult, SqlError> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
+        if st.is_claimed_by_other(tx_id, &key) {
+            return Ok(TryLockResult::Contended);
+        }
         if let Some(entry) = st.locks.get_mut(&key) {
             if let Some(&cur_mode) = entry.holders.get(&tx_id) {
                 if cur_mode.covers(mode) {
@@ -1157,6 +1221,59 @@ impl RowLockManager {
         timeout: Duration,
         cancel_flag: Option<&AtomicBool>,
     ) -> (Result<AcquireResult, SqlError>, u64) {
+        let mut key = key;
+        let mut waited_us = 0;
+        loop {
+            key = match self.acquire_unless_claimed(tx_id, key, mode, timeout, cancel_flag) {
+                Ok((result, us)) => return (result, waited_us + us),
+                Err(key) => key,
+            };
+            // Waits like any other lock, so that a deadlock is found.
+            let table_id = key.table_of_row().expect("only rows are claimed");
+            let claim = LockKey::NewKeys { table_id };
+            let Ok((result, us)) = self.acquire_unless_claimed(
+                tx_id,
+                claim.clone(),
+                LockMode::Shared,
+                timeout,
+                cancel_flag,
+            ) else {
+                unreachable!("a claim is not subject to itself")
+            };
+            waited_us += us;
+            if let Err(error) = result {
+                return (Err(error), waited_us);
+            }
+            self.release_key(tx_id, &claim);
+        }
+    }
+
+    /// Gives `key` back if the table is claimed by another transaction.
+    #[allow(clippy::type_complexity)]
+    fn acquire_unless_claimed(
+        &self,
+        tx_id: u64,
+        key: LockKey,
+        mode: LockMode,
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(Result<AcquireResult, SqlError>, u64), LockKey> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.is_claimed_by_other(tx_id, &key) {
+            return Err(key);
+        }
+        Ok(self.acquire_unclaimed(st, tx_id, key, mode, timeout, cancel_flag))
+    }
+
+    fn acquire_unclaimed(
+        &self,
+        st: MutexGuard<'_, LockManagerState>,
+        tx_id: u64,
+        key: LockKey,
+        mode: LockMode,
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> (Result<AcquireResult, SqlError>, u64) {
         if let Some(flag) = cancel_flag
             && flag.load(Ordering::Relaxed)
         {
@@ -1165,7 +1282,7 @@ impl RowLockManager {
 
         let mut mode = mode;
         let (slot, is_upgrade, to_notify) = {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = st;
 
             let mut is_upgrade = false;
             if let Some(entry) = st.locks.get_mut(&key) {
@@ -1472,9 +1589,12 @@ impl RowLockManager {
             st.waiter_slots.remove(&tx_id);
             st.reference_keys.remove(&tx_id);
 
+            st.claimed_tables.retain(|_, holder| *holder != tx_id);
             if let Some(keys) = st.held_by.remove(&tx_id) {
                 for key in keys {
-                    if commit_seq > 0 {
+                    if commit_seq > 0 && matches!(key, LockKey::NewKeys { .. }) {
+                        (self.claim_released_by).fetch_max(commit_seq, Ordering::AcqRel);
+                    } else if commit_seq > 0 {
                         self.release_slot(&key)
                             .fetch_max(commit_seq, Ordering::AcqRel);
                     }
@@ -2177,6 +2297,46 @@ mod tests {
         mgr.release_all(tx2);
         assert_eq!(mgr.metrics().active_locks, 0);
         assert_eq!(mgr.metrics().active_waiters, 0);
+    }
+
+    #[test]
+    fn a_claimed_table_gives_no_new_locks_to_others() {
+        let mgr = Arc::new(RowLockManager::new());
+        let (claimer, other) = (mgr.alloc_tx_id(), mgr.alloc_tx_id());
+        let long = Duration::from_secs(20);
+        assert!(mgr.acquire(other, pk(1), long).unwrap());
+        assert_eq!(mgr.claim_table(claimer, 1, long, None).unwrap(), [pk(1)]);
+        // What it holds stays, also for more.
+        assert!(!mgr.acquire(other, pk(1), long).unwrap());
+        let try_lock = |key| mgr.try_acquire_lock(other, key, LockMode::Shared).unwrap();
+        assert_eq!(try_lock(pk(2)), TryLockResult::Contended);
+        let elsewhere = LockKey::PrimaryRow {
+            table_id: 2,
+            key: vec![1],
+        };
+        assert_eq!(try_lock(elsewhere), TryLockResult::NewlyAcquired);
+        let short = Duration::from_millis(30);
+        assert_eq!(mgr.acquire(other, pk(2), short).unwrap_err().errno, 1205);
+
+        let waiter = {
+            let mgr = Arc::clone(&mgr);
+            std::thread::spawn(move || {
+                let result = mgr.acquire(other, pk(2), long);
+                mgr.release_all(other);
+                result
+            })
+        };
+        while mgr.metrics().active_waiters == 0 {
+            std::thread::yield_now();
+        }
+        // Whoever has to wait for the other one then is a deadlock.
+        assert_eq!(mgr.acquire(claimer, pk(1), long).ok(), Some(true));
+        assert_eq!(waiter.join().unwrap().unwrap_err().errno, 1213);
+        mgr.release_all_after_commit(claimer, 7);
+        assert_eq!(mgr.released_by_commit(&pk(3)), 7);
+        assert!(mgr.acquire(other, pk(3), short).unwrap());
+        mgr.release_all(other);
+        assert_eq!(mgr.metrics().active_locks, 0);
     }
 
     #[test]

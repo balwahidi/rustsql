@@ -886,6 +886,8 @@ pub struct PersistentStore {
     staged: VecDeque<StagedTx>,
     staged_pages: HashMap<u32, PageRef>,
     staged_epoch: u64,
+    /// How many commits were staged since the store was opened.
+    staged_commits: u64,
     wal: Arc<WalCoordinator>,
     write_gate: Arc<WriteGate>,
     halted_error: Option<String>,
@@ -1365,6 +1367,7 @@ impl PersistentStore {
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
+            staged_commits: 0,
             wal,
             write_gate,
             halted_error: None,
@@ -1410,6 +1413,7 @@ impl PersistentStore {
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: self.staged_epoch,
+            staged_commits: self.staged_commits,
             wal: Arc::clone(&self.wal),
             write_gate: Arc::clone(&self.write_gate),
             halted_error: None,
@@ -1471,6 +1475,7 @@ impl PersistentStore {
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
+            staged_commits: 0,
             wal,
             write_gate,
             halted_error: None,
@@ -1590,6 +1595,12 @@ impl PersistentStore {
 
     pub fn staged_epoch(&self) -> u64 {
         self.staged_epoch
+    }
+
+    /// How many commits were staged since the store was opened. An overlay is only good for as long
+    /// as this stays the same.
+    pub fn staged_commits(&self) -> u64 {
+        self.staged_commits
     }
 
     pub fn has_staged_commits(&self) -> bool {
@@ -5874,6 +5885,7 @@ impl PersistentStore {
             self.fpi_logged_pages.insert(*pid);
             self.staged_pages.insert(*pid, Arc::clone(img));
         }
+        self.staged_commits += 1;
         self.staged.push_back(StagedTx {
             commit_lsn: enq.commit_lsn,
             dirty_pages: enq.stamped_pages,
