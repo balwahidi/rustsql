@@ -1917,6 +1917,11 @@ fn review_pending_write_must_not_publish_under_peer_read_lock() {
 fn review_fresh_ipv6_bootstrap_login() {
     let dir = TempDirGuard::new("review_ipv6_bootstrap");
     let addr = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    if let Err(err) = std::net::TcpListener::bind((addr, 0)) {
+        // Containers are often built without IPv6; the server cannot listen on it either.
+        eprintln!("not run: this machine has no IPv6 loopback: {err}");
+        return;
+    }
     let mut server = LoopbackServer::bind(
         ServerConfig::new(0, "root", "pw", "appdb")
             .with_data_dir(dir.path())

@@ -360,6 +360,8 @@ impl Stage7Client {
         deprecate_eof: bool,
     ) -> Result<Self, (u16, String, String)> {
         let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // `write_packet` writes twice; on Linux the delayed ACK would add 40 ms to every request.
+        tcp.set_nodelay(true).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -409,6 +411,7 @@ impl Stage7Client {
         deprecate_eof: bool,
     ) -> Result<Self, String> {
         let mut tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+        tcp.set_nodelay(true).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(10)))
             .unwrap();
