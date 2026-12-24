@@ -13,12 +13,47 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
 - Upgrade a primary and its replicas together.
 - `CREATE SQL SECURITY INVOKER VIEW` was accepted but had no effect: such views read their tables with the rights of the administrator. They are now checked against the caller's rights. **Views created before the upgrade have lost the clause; create them again.**
+- **Accounts:** an account that relied on `GRANT OPTION` alone to give away rights it does not hold, or that wrote to tables whose rows its statements read without having `SELECT` on them, now gets an error as in MySQL.
+- A database without its log is refused, unless the log is not needed or a WAL archive is configured. Restore a backup instead of copying `rustsql.db` alone.
+
+### Added
+- **Replication, point-in-time recovery and hot backup:** asynchronous replicas (`--replica-of`, `replica-init`, `replica-promote`), a WAL archive with `restore --target-time | --target-lsn | --target-tx`, and `BACKUP DATABASE TO` while the server runs.
+- **Network:** `--bind-address` with TLS required beyond the loopback interface unless plaintext is allowed on purpose, IPv6, client certificates, and hosts in account names.
+- **SQL:** triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
+- **Import:** files written by MySQL 8.4 `mysqldump` load with `rustsql import` and through the `mysql` client.
+- **Operation:** Prometheus metrics, a slow-query log, statement digests, an event log on stderr, `CHECK TABLE`, `SHUTDOWN` and optimizer statistics (`ANALYZE TABLE`).
+- `tools/compare`: scripts that run the same statements, random queries, crashes and benchmarks on RustSQL and MySQL 8.4 and compare the results.
+
+### Security
+- Data files, logs, spill files and backups of the data can be read by the server's account only.
+- A client has ten seconds to log in. Passwords in `PREPARE ... FROM` do not show in the process list.
+- `GRANT` and `REVOKE` need the rights that they give or take, and statements that read a table to write another need `SELECT` on it.
+- `SQL SECURITY INVOKER` views check the rights of the caller.
 
 ### Fixed
+Durability:
+- The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start. Damage followed by a later commit is still refused.
+- The log is replaced in one step, so that a crash at that moment cannot lose it. An interrupted restore is refused instead of opened.
+- A broken foreign key in the data no longer stops every backup of the server; it is reported.
+
+Transactions:
+- `UPDATE`, `DELETE` and the statements of triggers read the latest rows under `REPEATABLE READ`, as in MySQL, so that no update of another transaction is lost.
+- A transaction that gets a lock from one that is committing sees all of that commit.
+
+Results. Several thousand expressions and random queries were compared with MySQL 8.4.10; among the errors found and fixed:
+- `UPDATE` and `DELETE` with `key = 'A' COLLATE utf8mb4_bin` changed rows with other letter cases.
+- Expressions over the columns of an outer query used the connection's collation instead of the column's.
+- `NOT IN` and `NOT BETWEEN` over values of different types, comparisons of binary strings, `ENUM`, `SET`, `TIME` and `BIT`, and `COALESCE`, `IF` and `CASE` over a number and a date.
+- `SELECT @n := @n + 1 ... ORDER BY` numbers the rows in the order of the result.
+- `LIMIT` with `ORDER BY` on some indexes, binary keys of nine bytes, and `TIMESTAMP` values of rows that are not committed yet.
+- Types and labels of nested set operations, `ROLLUP`, `LAG` and `LEAD`; aggregates of an outer query; `YEAR` in prepared statements; results for `latin1` clients; string functions over binary strings.
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.
-- The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start.
 - A `DATETIME(n)` or `TIME(n)` stored in a string column has all `n` fraction digits, as in MySQL, not six or none.
 - Times can be stored in number columns (`20240102030405`), which gave error 1366.
+- `CREATE TABLE ... SELECT` and `INSERT` give omitted columns the types and defaults that MySQL gives them.
+
+### Changed
+- Much faster, measured against MySQL 8.4 with `tools/compare/perf2.cjs`: grouping, `DISTINCT`, `UNION`, hash joins, window functions, `GROUP_CONCAT`, rows found through an index, and changes of many rows. A plain `SELECT` over an unencrypted connection sends its rows while it runs instead of collecting them first.
 
 ## `[0.1.0-rc]` — Stages 1–10 Milestone Summary
 
