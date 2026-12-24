@@ -1149,9 +1149,12 @@ pub enum AlterTableAction<'a> {
     },
     AlterColumnDefault {
         name: Ident<'a>,
-        /// `None` for `DROP DEFAULT`.
+        /// A literal; neither for `DROP DEFAULT`.
         default: Option<Expr<'a>>,
+        default_expr: Option<Box<DefaultExprAst<'a>>>,
     },
+    /// Checks what the `DEFAULT (expr)` of the columns read, after the other actions.
+    CheckDefaults,
     SetColumnVisibility {
         name: Ident<'a>,
         visible: bool,
@@ -2376,6 +2379,15 @@ pub struct DefaultExprAst<'a> {
     pub sql: Cow<'a, str>,
 }
 
+impl DefaultExprAst<'_> {
+    pub fn into_owned(self) -> DefaultExprAst<'static> {
+        DefaultExprAst {
+            expr: self.expr.into_owned(),
+            sql: Cow::Owned(self.sql.into_owned()),
+        }
+    }
+}
+
 impl ColumnDefAst<'_> {
     pub fn into_owned(self) -> ColumnDefAst<'static> {
         ColumnDefAst {
@@ -2390,12 +2402,7 @@ impl ColumnDefAst<'_> {
             default_current_timestamp: self.default_current_timestamp,
             default_current_timestamp_fsp: self.default_current_timestamp_fsp,
             default_value: self.default_value.map(Expr::into_owned),
-            default_expr: self.default_expr.map(|d| {
-                Box::new(DefaultExprAst {
-                    expr: d.expr.into_owned(),
-                    sql: Cow::Owned(d.sql.into_owned()),
-                })
-            }),
+            default_expr: self.default_expr.map(|d| Box::new(d.into_owned())),
             on_update_now: self.on_update_now,
             comment: self.comment,
             references: self.references.map(InlineForeignKeyAst::into_owned),
@@ -2489,10 +2496,16 @@ impl AlterTableAction<'_> {
                 name: name.into_owned(),
                 visible,
             },
-            Self::AlterColumnDefault { name, default } => AlterTableAction::AlterColumnDefault {
+            Self::AlterColumnDefault {
+                name,
+                default,
+                default_expr,
+            } => AlterTableAction::AlterColumnDefault {
                 name: name.into_owned(),
                 default: default.map(Expr::into_owned),
+                default_expr: default_expr.map(|default| Box::new(default.into_owned())),
             },
+            Self::CheckDefaults => AlterTableAction::CheckDefaults,
             Self::AddPrimaryKey {
                 columns,
                 span,

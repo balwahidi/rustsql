@@ -2,6 +2,7 @@
 #![allow(dead_code)] // Each test file uses some of these.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use rustsql::{Catalog, QueryOutput, Session, SessionConfig, SharedCatalog};
@@ -23,7 +24,20 @@ impl Drop for TempDir {
     }
 }
 
+/// With `DDL_SQL_LOG=<file>` the statements go to that file too, to run them on MySQL.
+fn log(sql: &str) {
+    if let Some(path) = std::env::var_os("DDL_SQL_LOG") {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{sql}\n--;;").unwrap();
+    }
+}
+
 pub fn run(s: &mut Session, sql: &str) -> QueryOutput {
+    log(sql);
     s.execute_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
@@ -50,6 +64,7 @@ pub fn affected(s: &mut Session, sql: &str) -> u64 {
 }
 
 pub fn error(s: &mut Session, sql: &str) -> (u16, String) {
+    log(sql);
     match s.execute_one(sql) {
         Ok(_) => panic!("{sql}: no error"),
         Err(e) => (e.errno, e.message),
@@ -71,7 +86,9 @@ pub fn session(catalog: &SharedCatalog) -> Session {
 /// Runs a test on a server session, on a file that one session owns, and in memory.
 pub fn on_each_backend(name: &str, test: impl Fn(&mut Session)) {
     let dir = TempDir::new(name);
+    log("--backend 1");
     test(&mut session(&shared(&dir)));
+    log("--backend 2");
     let dir = TempDir::new(&format!("{name}_owned"));
     test(&mut Session::with_owned_catalog(
         SessionConfig::default(),

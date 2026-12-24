@@ -48,13 +48,13 @@ mod create_like;
 mod ctas;
 mod maintenance;
 pub(crate) use column_extra::column_extra;
-use column_extra::{default_expr_value, stamp_on_update};
+use column_extra::stamp_on_update;
 mod dml_forms;
 mod dml_reads;
 mod dml_syntax;
 pub(crate) use alter_plan::{
-    check_algorithm_and_lock, implicit_default, in_session_zone, number_rows, plan_alter,
-    stored_backfill,
+    check_algorithm_and_lock, check_dependencies, implicit_default, in_session_zone, number_rows,
+    plan_alter, stored_backfill,
 };
 mod lock_alias;
 mod temp_tables;
@@ -69,14 +69,14 @@ use crate::exec::{
     EvalValue, KeyRange, QueryScope, QueryStore, RowSettings, SnapshotReadCtx, StatementOutcome,
     TextRows, TriggerRowCtx, VirtualSchemas, assign_query_rows, assigned_value,
     canonicalize_check_constraint_sql, check_constraint_references_column, check_index_parts,
-    classify_param_shapes, client_rows, coerce_dml, coerce_for_column, compute_added_column,
-    compute_altered_columns, compute_generated_columns, compute_inserted_columns,
-    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
-    eval_scalar_expr_with_store, eval_scoped_expr, eval_single_table_expr,
-    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
-    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
-    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
-    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    classify_param_shapes, client_rows, coerce_dml, coerce_for_column, compute_altered_columns,
+    compute_generated_columns, compute_inserted_columns, eval_check_constraints,
+    eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
+    eval_scoped_expr, eval_single_table_expr, eval_single_table_expr_with_alias,
+    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
+    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
+    execute_explain_with_options, execute_query_body, execute_select,
+    execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, plan_dml_row_ranges, preview_generated_columns,
@@ -90,6 +90,10 @@ use crate::exec::{
     validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
     validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
     validate_stored_check_constraint_expr, validate_upsert_expr,
+};
+use crate::exec::{
+    check_added_default, check_default_exprs, check_not_read_by_default, default_expr_value,
+    expr_references_column, fill_added_column, fill_default_exprs,
 };
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -12173,6 +12177,7 @@ impl Session {
         }
         if let Some(ctas) = &ctas {
             ctas.finish(&mut base_schema);
+            check_default_exprs(&base_schema, self.make_eval_ctx())?;
         }
         let table_name = base_schema.name.clone();
         let strict_mode = self.config.strict_mode;
@@ -14615,8 +14620,10 @@ impl Session {
         self.last_info = None;
         // `IGNORE` and the warnings of coercion are kept per statement.
         self.config.functions.begin_statement(self.last_insert_id);
-        // Without `REPLACE`, a bad argument of a function is a warning, as in MySQL.
-        if self.config.strict_mode && stmt.duplicate_mode == LoadDataDuplicateMode::Replace {
+        // `LOCAL` without `REPLACE` is `IGNORE`: bad values are warnings, as in MySQL.
+        if stmt.duplicate_mode != LoadDataDuplicateMode::Replace {
+            self.config.functions.ignore_errors();
+        } else if self.config.strict_mode {
             self.config.functions.set_strict_writes(true);
         }
         let res = self.with_stmt_env(client_rules::load_flags(), |this| {
@@ -14964,9 +14971,14 @@ impl Session {
                     }
 
                     if defaults_only {
-                        for (idx, value) in row_vals.iter_mut().enumerate() {
-                            *value =
-                                resolve_load_insert_default_value(&plan.schema, idx, now_utc_us)?;
+                        for idx in 0..row_vals.len() {
+                            row_vals[idx] = resolve_load_insert_default_value(
+                                &plan.schema,
+                                idx,
+                                &row_vals,
+                                row_num,
+                                ctx,
+                            )?;
                         }
                     }
                     for (slot_idx, slot) in plan.target_slots.iter().enumerate() {
@@ -14983,7 +14995,17 @@ impl Session {
                             }
                         } else if let LoadDataSlot::ColSlot(col_slot) = slot {
                             let col_idx = plan.insert_col_indices[*col_slot];
-                            resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
+                            if plan.schema.columns[col_idx].default_expr().is_some() {
+                                Value::Null
+                            } else {
+                                resolve_load_insert_default_value(
+                                    &plan.schema,
+                                    col_idx,
+                                    &row_vals,
+                                    row_num,
+                                    ctx,
+                                )?
+                            }
                         } else {
                             Value::Null
                         };
@@ -17842,7 +17864,6 @@ fn apply_load_assignments(
     if plan.set_slots.is_empty() {
         return Ok(());
     }
-    let now_utc_us = ctx.now_utc_us;
     let file_columns = plan
         .target_slots
         .iter()
@@ -17865,7 +17886,7 @@ fn apply_load_assignments(
         .skip(file_columns)
     {
         if plan.schema.columns[idx].default_current_timestamp {
-            row[idx] = resolve_load_insert_default_value(&plan.schema, idx, now_utc_us)?;
+            row[idx] = resolve_load_insert_default_value(&plan.schema, idx, &row, row_num, ctx)?;
             row_vals[pos] = row[idx].clone();
         }
     }
@@ -17882,7 +17903,7 @@ fn apply_load_assignments(
             continue;
         }
         let value = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-            resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
+            resolve_load_insert_default_value(&plan.schema, col_idx, &row, row_num, ctx)?
         } else {
             let result = eval_single_table_expr(
                 &assign.value,
@@ -17954,24 +17975,24 @@ fn load_expression_value(
     value
 }
 
+/// The default of a column that `LOAD DATA` stores; a `DEFAULT (expr)` reads `row`.
 fn resolve_load_insert_default_value(
     schema: &TableSchema,
     col_idx: usize,
-    now_utc_us: i64,
+    row: &[Value],
+    row_num: usize,
+    ctx: EvalCtx<'_>,
 ) -> Result<Value, SqlError> {
     let col = &schema.columns[col_idx];
     if col.auto_increment || col.is_generated() {
         Ok(Value::Null)
     } else if col.default_current_timestamp {
         Ok(Value::DateTime(truncate_datetime_us_to_fsp(
-            now_utc_us,
+            ctx.now_utc_us,
             col.default_current_timestamp_fsp,
         )))
-    } else if col.default_expr().is_some() {
-        Err(SqlError::unsupported(
-            "LOAD DATA cannot fill a column that has a DEFAULT expression",
-            None,
-        ))
+    } else if let Some(value) = default_expr_value(schema, col_idx, row, ctx)? {
+        coerce_dml(value, col, row_num, ctx.config.strict_mode, ctx)
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(def.clone())
     } else if !col.not_null {
@@ -17985,9 +18006,11 @@ fn resolve_load_insert_default_value(
     }
 }
 
+/// The value of `DEFAULT` in `VALUES`; a `DEFAULT (expr)` reads the columns from `row`.
 fn resolve_insert_default_eval_value(
     schema: &TableSchema,
     col_idx: usize,
+    row: &[Value],
     ctx: EvalCtx<'_>,
 ) -> Result<EvalValue<'static>, SqlError> {
     let col = &schema.columns[col_idx];
@@ -18000,7 +18023,7 @@ fn resolve_insert_default_eval_value(
             ctx.now_utc_us,
             col.default_current_timestamp_fsp,
         )))
-    } else if let Some(value) = default_expr_value(col, ctx)? {
+    } else if let Some(value) = default_expr_value(schema, col_idx, row, ctx)? {
         Ok(value)
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(sql_value_to_eval_value(def.clone()))
@@ -18021,9 +18044,12 @@ fn resolve_insert_default_eval_value(
     }
 }
 
+/// The value of `DEFAULT` in `SET`; a `DEFAULT (expr)` reads `row`, the row as it is so far.
 fn resolve_update_default_value(
     schema: &TableSchema,
     col_idx: usize,
+    row: &[Value],
+    row_num: usize,
     ctx: EvalCtx<'_>,
 ) -> Result<Value, SqlError> {
     let col = &schema.columns[col_idx];
@@ -18045,8 +18071,8 @@ fn resolve_update_default_value(
             ctx.now_utc_us,
             col.default_current_timestamp_fsp,
         )))
-    } else if let Some(value) = default_expr_value(col, ctx)? {
-        coerce_for_column(value, col, 1, ctx.config.strict_mode)
+    } else if let Some(value) = default_expr_value(schema, col_idx, row, ctx)? {
+        coerce_dml(value, col, row_num, ctx.config.strict_mode, ctx)
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(def.clone())
     } else if !col.not_null {
@@ -23871,6 +23897,7 @@ fn validate_create_table_local<'a>(
 
     // Validate all generated columns (determinism, AUTO_INCREMENT, forward/self/cycle deps).
     validate_all_generated_columns(&schema, Some(stmt.table.span()))?;
+    check_default_exprs(&schema, ctx)?;
 
     // Table-level `[UNIQUE] INDEX|KEY [<name>] (<key_parts...>)` definitions.
     for tidx in &stmt.table_indexes {
@@ -25631,6 +25658,7 @@ fn exec_alter_table_action_persistent(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::CheckDefaults
             | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
@@ -25710,6 +25738,11 @@ fn exec_alter_table_action_persistent(
                     }),
                 };
                 inherit_charset(&mut col_def, col_ast, &schema);
+                // Each row gets its own value.
+                let is_computed = col_def.is_generated() || col_def.default_expr().is_some();
+                if let Some(default) = &col_ast.default_expr {
+                    check_added_default(default)?;
+                }
                 validate_generated_col_ast(col_ast)?;
                 if col_def.is_generated() {
                     let mut tmp = schema.clone();
@@ -25736,21 +25769,12 @@ fn exec_alter_table_action_persistent(
                 let row_count = store
                     .table_entry_count_in_tx(Some(&*overlay), &storage_key)
                     .map_err(SqlError::from)?;
-                if row_count > 0 && col_def.default_expr().is_some() {
-                    return Err(SqlError::unsupported(
-                        "ADD COLUMN with a DEFAULT expression needs an empty table",
-                        Some(col_ast.name.span),
-                    ));
-                }
                 let backfill = if col_def.default_current_timestamp {
                     Value::DateTime(truncate_datetime_us_to_fsp(
                         ctx.now_utc_us,
                         col_def.default_current_timestamp_fsp,
                     ))
-                } else if row_count > 0
-                    && col_def.not_null
-                    && !col_def.is_generated()
-                    && default_val.is_none()
+                } else if row_count > 0 && col_def.not_null && !is_computed && default_val.is_none()
                 {
                     implicit_default(&col_def)?
                 } else {
@@ -25759,8 +25783,7 @@ fn exec_alter_table_action_persistent(
                 let backfill = stored_backfill(ctx, &col_def, backfill);
                 let unique_index = if col_ast.unique {
                     let idx_name = allocate_auto_index_name(&col_def.name, &schema.indexes);
-                    if !col_def.is_generated() && row_count > 1 && !matches!(backfill, Value::Null)
-                    {
+                    if !is_computed && row_count > 1 && !matches!(backfill, Value::Null) {
                         return Err(SqlError::duplicate_key(
                             &schema.name,
                             &idx_name,
@@ -25811,7 +25834,7 @@ fn exec_alter_table_action_persistent(
                     )?;
                     if ctx.config.foreign_key_checks
                         && row_count > 0
-                        && !col_def.is_generated()
+                        && !is_computed
                         && !matches!(backfill, Value::Null)
                     {
                         let parent_db = fk.ref_db.as_deref().unwrap_or(&target_db);
@@ -25875,7 +25898,7 @@ fn exec_alter_table_action_persistent(
                         tmp_schema.check_constraints.push(def.clone());
                         new_checks.push(def);
                     }
-                    if row_count > 0 && !col_def.is_generated() {
+                    if row_count > 0 && !is_computed {
                         let existing = store
                             .scan_rows_in_tx(Some(&*overlay), &storage_key)
                             .map_err(SqlError::from)?;
@@ -25888,7 +25911,7 @@ fn exec_alter_table_action_persistent(
                     }
                 }
 
-                let added_rows = if col_def.is_generated() && row_count > 0 {
+                let added_rows = if is_computed && row_count > 0 {
                     let col_idx = schema.columns.len();
                     let col_name_owned = col_def.name.clone();
                     let mut new_schema = schema.clone();
@@ -25902,7 +25925,7 @@ fn exec_alter_table_action_persistent(
                         .scan_rows_in_tx(Some(&*overlay), &storage_key)
                         .map_err(SqlError::from)?;
                     let mut rebuilt_rows = Vec::with_capacity(existing.len());
-                    for (_, row) in existing {
+                    for (rows_done, (_, row)) in existing.into_iter().enumerate() {
                         rebuilt_rows.push(in_session_zone(
                             ctx,
                             &schema,
@@ -25910,7 +25933,7 @@ fn exec_alter_table_action_persistent(
                             row,
                             |row| {
                                 row.push(Value::Null);
-                                compute_added_column(&new_schema, row, ctx.config)?;
+                                fill_added_column(&new_schema, row, rows_done + 1, ctx)?;
                                 eval_check_constraints(&new_schema, row, ctx, None)
                             },
                         )?);
@@ -26718,6 +26741,7 @@ fn exec_alter_table_action_in_memory(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
+            | AlterTableAction::CheckDefaults
             | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddPrimaryKey { .. }
             | AlterTableAction::RenameIndex { .. } => {
@@ -26785,6 +26809,11 @@ fn exec_alter_table_action_in_memory(
                     }),
                 };
                 inherit_charset(&mut col_def, col_ast, &schema);
+                // Each row gets its own value.
+                let is_computed = col_def.is_generated() || col_def.default_expr().is_some();
+                if let Some(default) = &col_ast.default_expr {
+                    check_added_default(default)?;
+                }
                 validate_generated_col_ast(col_ast)?;
                 if col_def.is_generated() {
                     let mut tmp = schema.clone();
@@ -26809,21 +26838,12 @@ fn exec_alter_table_action_in_memory(
                 // No default and `DEFAULT NULL` are stored alike, as a dump writes both the same way.
                 .filter(|value| !matches!(value, Value::Null));
                 let row_count = tables.get(&storage_key).expect("table exists").row_count() as u64;
-                if row_count > 0 && col_def.default_expr().is_some() {
-                    return Err(SqlError::unsupported(
-                        "ADD COLUMN with a DEFAULT expression needs an empty table",
-                        Some(col_ast.name.span),
-                    ));
-                }
                 let backfill = if col_def.default_current_timestamp {
                     Value::DateTime(truncate_datetime_us_to_fsp(
                         ctx.now_utc_us,
                         col_def.default_current_timestamp_fsp,
                     ))
-                } else if row_count > 0
-                    && col_def.not_null
-                    && !col_def.is_generated()
-                    && default_val.is_none()
+                } else if row_count > 0 && col_def.not_null && !is_computed && default_val.is_none()
                 {
                     implicit_default(&col_def)?
                 } else {
@@ -26832,8 +26852,7 @@ fn exec_alter_table_action_in_memory(
                 let backfill = stored_backfill(ctx, &col_def, backfill);
                 let unique_index = if col_ast.unique {
                     let idx_name = allocate_auto_index_name(&col_def.name, &schema.indexes);
-                    if !col_def.is_generated() && row_count > 1 && !matches!(backfill, Value::Null)
-                    {
+                    if !is_computed && row_count > 1 && !matches!(backfill, Value::Null) {
                         return Err(SqlError::duplicate_key(
                             &schema.name,
                             &idx_name,
@@ -26879,7 +26898,7 @@ fn exec_alter_table_action_in_memory(
                     let parent_db = fk.ref_db.as_deref().unwrap_or(&target_db);
                     if ctx.config.foreign_key_checks
                         && row_count > 0
-                        && !col_def.is_generated()
+                        && !is_computed
                         && !matches!(backfill, Value::Null)
                         && !parent_has_tuple_in_memory(
                             tables,
@@ -26939,7 +26958,7 @@ fn exec_alter_table_action_in_memory(
                         tmp_schema.check_constraints.push(def.clone());
                         new_checks.push(def);
                     }
-                    if row_count > 0 && !col_def.is_generated() {
+                    if row_count > 0 && !is_computed {
                         let tbl = tables.get(&storage_key).expect("table exists");
                         for row in tbl.rows.values() {
                             let mut r = row.clone();
@@ -26950,7 +26969,7 @@ fn exec_alter_table_action_in_memory(
                         }
                     }
                 }
-                if col_def.is_generated() && row_count > 0 {
+                if is_computed && row_count > 0 {
                     let col_idx = schema.columns.len();
                     let col_name_owned = col_def.name.clone();
                     let mut new_schema = schema.clone();
@@ -26963,11 +26982,11 @@ fn exec_alter_table_action_in_memory(
                     let mut rebuilt_rows = {
                         let tbl = tables.get(&storage_key).expect("table exists");
                         let mut rows = Vec::with_capacity(tbl.rows.len());
-                        for row in tbl.rows.values() {
+                        for (rows_done, row) in tbl.rows.values().enumerate() {
                             let row = row.clone();
                             rows.push(in_session_zone(ctx, &schema, &new_schema, row, |row| {
                                 row.push(Value::Null);
-                                compute_added_column(&new_schema, row, ctx.config)?;
+                                fill_added_column(&new_schema, row, rows_done + 1, ctx)?;
                                 eval_check_constraints(&new_schema, row, ctx, None)
                             })?);
                         }
@@ -30086,7 +30105,7 @@ fn compute_upsert_updated_row(
             continue;
         }
         let coerced = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-            resolve_update_default_value(schema, col_idx, ctx)?
+            resolve_update_default_value(schema, col_idx, &updated_row, row_num, ctx)?
         } else {
             let eval_val = eval_upsert_expr(
                 &assign.value,
@@ -30171,14 +30190,6 @@ fn stage_one_insert_row<'a>(
             }
         })
         .collect();
-    for (idx, column) in schema.columns.iter().enumerate() {
-        if column.default_expr().is_some()
-            && !target_indices.contains(&idx)
-            && let Some(value) = default_expr_value(column, ctx)?
-        {
-            row[idx] = coerce_dml(value, column, row_num, strict_mode, ctx)?;
-        }
-    }
     if ctx.config.functions.ignores_errors() {
         // `IGNORE` gives a required column that is not named its zero value.
         for (idx, col) in schema.columns.iter().enumerate() {
@@ -30274,6 +30285,7 @@ fn stage_one_insert_row<'a>(
         }
     }
 
+    fill_default_exprs(schema, &mut row, |idx| col_present[idx], row_num, ctx)?;
     if schema.has_generated_column() {
         compute_inserted_columns(schema, &mut row, ctx.config)?;
     }
@@ -30387,7 +30399,7 @@ fn stage_and_validate_insert_rows(
                     }
                 }
                 let row_num = row_offset + 1;
-                let read = dml_syntax::row_reads_columns(exprs)
+                let read = dml_syntax::row_reads_columns(schema, target_indices, exprs)
                     .then(|| {
                         dml_syntax::eval_row_reading_columns(
                             schema,
@@ -30406,7 +30418,7 @@ fn stage_and_validate_insert_rows(
                         } else if let Some(read) = &read {
                             Ok(read[i].clone())
                         } else if matches!(expr.kind, ExprKind::DefaultVal) {
-                            resolve_insert_default_eval_value(schema, col_idx, ctx)
+                            resolve_insert_default_eval_value(schema, col_idx, &[], ctx)
                         } else {
                             let value = eval_single_table_expr(
                                 expr,
@@ -33666,7 +33678,7 @@ fn apply_set_assignments(
             continue;
         }
         row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-            resolve_update_default_value(schema, col_idx, ctx)?
+            resolve_update_default_value(schema, col_idx, row, row_num, ctx)?
         } else {
             let value = match subquery.as_mut() {
                 Some(subquery) if expr_has_subquery(&assign.value) => sql_value_to_eval_value(
@@ -41907,7 +41919,7 @@ fn evaluate_multi_update_rows(
                 }
                 row_num += 1;
                 let coerced = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                    resolve_update_default_value(&bt.schema, col_idx, ctx)?
+                    resolve_update_default_value(&bt.schema, col_idx, &slot_new, row_num, ctx)?
                 } else {
                     let eval_val = eval_multi_table_expr_with_cache(
                         qs,
@@ -46492,12 +46504,9 @@ impl Session {
                 row.push(Value::DateTime(ts));
             } else if let Some(def_val) = schema.column_default(cidx) {
                 row.push(def_val.clone());
-            } else if !present[cidx]
-                && let Some(value) = default_expr_value(col, ctx)?
-            {
-                row.push(coerce_dml(value, col, row_num, strict_mode, ctx)?);
             } else {
-                if col.not_null && !present[cidx] && !col.auto_increment {
+                let is_required = col.not_null && !col.auto_increment;
+                if is_required && !present[cidx] && col.default_expr().is_none() {
                     omitted_no_default[cidx] = true;
                 }
                 row.push(Value::Null);
@@ -46527,6 +46536,10 @@ impl Session {
                 }
             }
         }
+        // As for a given `NULL`, the trigger can still replace it.
+        let kept = ctx.config.functions.keep_nulls();
+        fill_default_exprs(schema, &mut row, |cidx| present[cidx], row_num, ctx)?;
+        drop(kept);
         Ok((row, omitted_no_default))
     }
 
@@ -47647,11 +47660,18 @@ impl Session {
                             if exprs.len() != target_indices.len() {
                                 return Err(SqlError::column_count_mismatch(r_idx + 1));
                             }
-                            if dml_syntax::row_reads_columns(exprs)
-                                && !target_indices
-                                    .iter()
-                                    .any(|&c| schema.columns[c].is_generated())
-                            {
+                            for (&cidx, e) in target_indices.iter().zip(exprs.iter()) {
+                                if schema.columns[cidx].is_generated()
+                                    && !matches!(e.kind, ExprKind::DefaultVal)
+                                {
+                                    return Err(SqlError::generated_col_value_not_allowed(
+                                        &schema.columns[cidx].name,
+                                        &schema.name,
+                                        Some(e.span),
+                                    ));
+                                }
+                            }
+                            if dml_syntax::row_reads_columns(&schema, &target_indices, exprs) {
                                 let kept = (!trigs.before_insert.is_empty())
                                     .then(|| sess.config.functions.keep_nulls());
                                 let row = dml_syntax::eval_row_reading_columns(
@@ -47668,20 +47688,12 @@ impl Session {
                             }
                             let mut r = Vec::with_capacity(exprs.len());
                             for (&cidx, e) in target_indices.iter().zip(exprs.iter()) {
-                                if schema.columns[cidx].is_generated()
-                                    && !matches!(e.kind, ExprKind::DefaultVal)
-                                {
-                                    return Err(SqlError::generated_col_value_not_allowed(
-                                        &schema.columns[cidx].name,
-                                        &schema.name,
-                                        Some(e.span),
-                                    ));
-                                }
                                 if schema.columns[cidx].is_generated() {
                                     r.push(Value::Null);
                                 } else if matches!(e.kind, ExprKind::DefaultVal) {
                                     let ctx = sess.make_eval_ctx();
-                                    let ev = resolve_insert_default_eval_value(&schema, cidx, ctx)?;
+                                    let ev =
+                                        resolve_insert_default_eval_value(&schema, cidx, &[], ctx)?;
                                     r.push(eval_val_to_value(ev));
                                 } else {
                                     r.push(sess.eval_expr_standalone(
@@ -47914,7 +47926,13 @@ impl Session {
                                 }
                                 upd_row[cidx] = if matches!(assign.value.kind, ExprKind::DefaultVal)
                                 {
-                                    resolve_update_default_value(&schema, cidx, u_ctx)?
+                                    resolve_update_default_value(
+                                        &schema,
+                                        cidx,
+                                        &upd_row,
+                                        idx + 1,
+                                        u_ctx,
+                                    )?
                                 } else {
                                     let ev = eval_upsert_expr(
                                         &assign.value,
@@ -49132,7 +49150,13 @@ impl Session {
                                 }
                                 entry.4[col_idx] =
                                     if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                                        resolve_update_default_value(&entry.1, col_idx, ctx)?
+                                        resolve_update_default_value(
+                                            &entry.1,
+                                            col_idx,
+                                            &entry.4,
+                                            row_idx + 1,
+                                            ctx,
+                                        )?
                                     } else {
                                         let ev = eval_multi_table_expr_with_cache(
                                             &mut qs,
@@ -49288,7 +49312,13 @@ impl Session {
                                 }
                                 entry.4[col_idx] =
                                     if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                                        resolve_update_default_value(&entry.1, col_idx, ctx)?
+                                        resolve_update_default_value(
+                                            &entry.1,
+                                            col_idx,
+                                            &entry.4,
+                                            row_idx + 1,
+                                            ctx,
+                                        )?
                                     } else {
                                         let ev = eval_multi_table_expr_with_cache(
                                             &mut qs,
@@ -49503,7 +49533,11 @@ impl Session {
                                                 ExprKind::DefaultVal
                                             ) {
                                                 resolve_update_default_value(
-                                                    &entry.2, col_idx, ctx,
+                                                    &entry.2,
+                                                    col_idx,
+                                                    &entry.5,
+                                                    row_idx + 1,
+                                                    ctx,
                                                 )?
                                             } else {
                                                 let ev = eval_multi_table_expr_with_cache(

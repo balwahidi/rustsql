@@ -138,6 +138,15 @@ impl ColumnDef {
         }
     }
 
+    pub(crate) fn set_default_expr(&mut self, expr: Option<String>) {
+        if self.default_expr() != expr.as_deref() {
+            self.extra.get_or_insert_default().default_expr = expr;
+            if self.extra.as_deref() == Some(&ColumnExtra::default()) {
+                self.extra = None;
+            }
+        }
+    }
+
     pub fn on_update_now(&self) -> bool {
         self.extra.as_ref().is_some_and(|e| e.on_update_now)
     }

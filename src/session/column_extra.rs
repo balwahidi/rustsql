@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::catalog::ColumnExtra;
-use crate::exec::{check_default_expr, expr_reads_columns};
+use crate::exec::check_default_expr;
 
 /// Checks the clauses of `column` and returns what the catalog has to keep of them.
 pub(crate) fn column_extra(
@@ -30,17 +30,12 @@ pub(crate) fn column_extra(
             return Err(SqlError::invalid_default(name, span));
         }
         check_default_expr(&default.expr, name)?;
-        if expr_reads_columns(&default.expr) {
-            return Err(SqlError::unsupported(
-                "DEFAULT expressions that read other columns are not supported",
-                span,
-            ));
-        }
-        validate_single_table_expr(&default.expr, None, ctx, &[], "default value expression")?;
     }
     let extra = ColumnExtra {
         on_update_now: column.on_update_now.is_some(),
-        default_expr: column.default_expr.as_ref().map(|d| d.sql.to_string()),
+        default_expr: column.default_expr.as_ref().map(|default| {
+            canonicalize_check_constraint_sql(&default.sql, ctx.config.no_backslash_escapes)
+        }),
         comment: column.comment.clone(),
         float_scale: column.float_scale,
         legacy_collation: column.legacy_collation,
@@ -48,20 +43,6 @@ pub(crate) fn column_extra(
         invisible: column.invisible,
     };
     Ok((extra != ColumnExtra::default()).then(|| Box::new(extra)))
-}
-
-/// The value of the column's `DEFAULT (expr)` for one row, if it has one.
-pub(super) fn default_expr_value(
-    column: &ColumnDef,
-    ctx: EvalCtx<'_>,
-) -> Result<Option<EvalValue<'static>>, SqlError> {
-    let Some(sql) = column.default_expr() else {
-        return Ok(None);
-    };
-    let expr = crate::parser::parse_expr_standalone(sql, ctx.config)?;
-    let value = eval_single_table_expr_with_alias(&expr, None, None, None, ctx, &[], "default")?;
-    let value = assigned_value(&expr, value, column, None, None, ctx, &[]);
-    Ok(Some(value.into_owned()))
 }
 
 /// Sets the `ON UPDATE CURRENT_TIMESTAMP` columns of a row that an update has changed, except

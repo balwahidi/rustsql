@@ -3,6 +3,7 @@ mod cast_number;
 mod column_rules;
 mod convert;
 mod correlated;
+mod default_exprs;
 mod first_rows;
 mod functions;
 mod hints;
@@ -117,6 +118,10 @@ use crate::types::{
 use self::other_tables::{FoundTable, key_elsewhere};
 use self::result_type::{CommonType, Digits, as_result_type, common_type, is_converted};
 mod join_pipeline;
+pub(crate) use self::default_exprs::{
+    check_added_default, check_default_expr, check_default_exprs, check_not_read_by_default,
+    default_expr_value, default_reads_columns, fill_added_column, fill_default_exprs,
+};
 pub(crate) use self::stored_exprs::{
     RowSettings, check_index_parts, compute_added_column, compute_altered_columns,
     compute_generated_columns, compute_inserted_columns, eval_index_expr_value, index_row,
@@ -36542,7 +36547,11 @@ pub(crate) fn validate_deterministic_expr(
                 let Some(schema) = schema else {
                     return Ok(());
                 };
-                if let Some(s) = q_schema {
+                // MySQL does not look at the table that a `DEFAULT` names.
+                let checks_table = !matches!(ctx_kind, DeterministicExprContext::Default(_));
+                if let Some(s) = q_schema
+                    && checks_table
+                {
                     let tname = table.as_ref().map_or("", |t| t.name.as_ref());
                     return Err(ctx_kind.unknown_column(
                         &format!("{}.{}.{}", s.name, tname, column.name),
@@ -36550,6 +36559,7 @@ pub(crate) fn validate_deterministic_expr(
                     ));
                 }
                 if let Some(t) = table
+                    && checks_table
                     && !t.name.eq_ignore_ascii_case(&schema.name)
                 {
                     return Err(ctx_kind
@@ -36663,12 +36673,6 @@ pub(crate) fn validate_deterministic_expr(
     let mut refs = Vec::new();
     walk(expr, schema, ctx_kind, &mut refs)?;
     Ok(refs)
-}
-
-/// Refuses what a `DEFAULT (expr)` of `column` may not contain.
-pub(crate) fn check_default_expr(expr: &Expr<'_>, column: &str) -> Result<(), SqlError> {
-    validate_deterministic_expr(expr, None, &DeterministicExprContext::Default(column))?;
-    Ok(())
 }
 
 /// Returns deduplicated column indices referenced by `expr_sql` in `schema`.
@@ -37828,7 +37832,16 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
     // expression. The last token is the end of the text, so the comments before it go too.
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut previous_end = 0;
-    for tok in &tokens {
+    // The table that a column is qualified with is left out, as the table may be renamed.
+    let mut unqualified = 0;
+    let is_name = |i: usize| {
+        let kind = tokens.get(i).map(|token| &token.kind);
+        matches!(kind, Some(TokenKind::Word(_) | TokenKind::QuotedIdent(_)))
+    };
+    for (i, tok) in tokens.iter().enumerate() {
+        if i < unqualified {
+            continue;
+        }
         if expr_sql
             .get(previous_end..tok.span.start)
             .is_some_and(|gap| !gap.trim().is_empty())
@@ -37836,6 +37849,25 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
             replacements.push((previous_end, tok.span.start, " ".to_owned()));
         }
         previous_end = tok.span.end;
+        let mut last = i;
+        while is_name(last)
+            && matches!(tokens.get(last + 1), Some(dot) if matches!(dot.kind, TokenKind::Dot))
+            && is_name(last + 2)
+        {
+            last += 2;
+        }
+        if last > i {
+            let column = tokens[last].span;
+            // A name after a dot may be a reserved word.
+            let name = match &tokens[last].kind {
+                TokenKind::Word(name) => format!("`{name}`"),
+                _ => expr_sql[column.start..column.end].to_owned(),
+            };
+            replacements.push((tok.span.start, column.end, name));
+            previous_end = column.end;
+            unqualified = last + 1;
+            continue;
+        }
         if let TokenKind::StrLit(decoded) = &tok.kind {
             replacements.push((
                 tok.span.start,
@@ -39019,7 +39051,7 @@ pub fn eval_view_check_options_with_store(
     Ok(())
 }
 
-fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
+pub(crate) fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
     match &expr.kind {
         ExprKind::Column { column, .. } => column.name.eq_ignore_ascii_case(col_name),
         ExprKind::NullLit

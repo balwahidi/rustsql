@@ -1,16 +1,26 @@
-//! The catalog TLV section for `INVISIBLE` columns and `NOT ENFORCED` checks. An older build has to
-//! refuse it: it would insert into other columns and refuse rows that the table can hold.
+//! The catalog TLV section for `INVISIBLE` columns and defaults that read other columns. An older
+//! build has to refuse it: it would insert into other columns and could not compute the default.
 
 use std::collections::BTreeMap;
 
 use super::table_extras::{Reader, put_text};
 use super::{CatalogEntry, StorageError};
 use crate::catalog::{ColumnDef, TableSchema};
+use crate::exec::default_reads_columns;
 
 const INVISIBLE: u8 = 1;
+/// Written for older builds only: the expression itself says what it reads.
+const DEFAULT_READS_COLUMNS: u8 = 2;
 
 fn column_flags(column: &ColumnDef) -> u8 {
-    if column.is_invisible() { INVISIBLE } else { 0 }
+    let mut flags = 0;
+    if column.is_invisible() {
+        flags |= INVISIBLE;
+    }
+    if default_reads_columns(column) {
+        flags |= DEFAULT_READS_COLUMNS;
+    }
+    flags
 }
 
 /// The columns with flags, by position.
@@ -62,7 +72,7 @@ pub(super) fn decode(
         let column = entries
             .get_mut(&key)
             .and_then(|entry| entry.schema.columns.get_mut(index))
-            .filter(|_| flags & !INVISIBLE == 0)
+            .filter(|_| flags & !(INVISIBLE | DEFAULT_READS_COLUMNS) == 0)
             .ok_or_else(|| reader.corrupt())?;
         column.set_invisible(flags & INVISIBLE != 0);
     }

@@ -2,7 +2,9 @@
 //! subqueries in `VALUES` and `SET`, and `VALUES` that read other columns of the new row.
 
 use super::*;
-use crate::exec::{NullRule, eval_dml_set_subquery, expr_reads_columns, table_scope};
+use crate::exec::{
+    NullRule, default_reads_columns, eval_dml_set_subquery, expr_reads_columns, table_scope,
+};
 
 /// Whether a `SET` list contains a subquery.
 pub(super) fn assignments_have_subquery(assignments: &[Assignment<'_>]) -> bool {
@@ -185,8 +187,13 @@ pub(super) fn eval_row_reading_columns(
         .collect();
     let mut out = Vec::with_capacity(exprs.len());
     for (&col_idx, expr) in target_indices.iter().zip(exprs) {
+        // Only `DEFAULT` may name it, and it is computed from the whole row.
+        if schema.columns[col_idx].is_generated() {
+            out.push(EvalValue::Null);
+            continue;
+        }
         let value = if matches!(expr.kind, ExprKind::DefaultVal) {
-            resolve_insert_default_eval_value(schema, col_idx, ctx)?
+            resolve_insert_default_eval_value(schema, col_idx, &row, ctx)?
         } else {
             let value =
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;
@@ -196,10 +203,6 @@ pub(super) fn eval_row_reading_columns(
             crate::exec::to_store(expr, value).into_owned()
         };
         let col = &schema.columns[col_idx];
-        if col.is_generated() {
-            out.push(value);
-            continue;
-        }
         if col.auto_increment && matches!(value, EvalValue::Null) {
             row[col_idx] = make_zero_int_for_col(col.col_type);
             out.push(value);
@@ -246,9 +249,20 @@ pub(super) fn settle_nulls(
     Ok(())
 }
 
-/// Whether any expression of a `VALUES` row names a column.
-pub(super) fn row_reads_columns(exprs: &[Expr<'_>]) -> bool {
-    exprs.iter().any(expr_reads_columns)
+/// Whether any expression of a `VALUES` row names a column, or is the `DEFAULT` of a column whose
+/// expression reads others.
+pub(super) fn row_reads_columns(
+    schema: &TableSchema,
+    target_indices: &[usize],
+    exprs: &[Expr<'_>],
+) -> bool {
+    target_indices.iter().zip(exprs).any(|(&index, expr)| {
+        if matches!(expr.kind, ExprKind::DefaultVal) {
+            default_reads_columns(&schema.columns[index])
+        } else {
+            expr_reads_columns(expr)
+        }
+    })
 }
 
 /// Adds `more` to the `Warnings:` count of an info text.
