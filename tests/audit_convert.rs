@@ -217,3 +217,22 @@ fn dates_and_times_are_stored_from_the_formats_mysql_reads() {
         ("SELECT i FROM t WHERE d = 'abc'", "E1525"),
     ]);
 }
+
+#[test]
+fn a_string_column_joins_a_number_column_by_value() {
+    check(&[
+        ("CREATE TABLE a (id INT)", "OK"),
+        ("CREATE TABLE b (s VARCHAR(10))", "OK"),
+        ("INSERT INTO a VALUES (1), (2), (3), (NULL)", "OK"),
+        (
+            "INSERT INTO b VALUES ('1'), ('01'), ('1.0'), (' 2'), ('2.5'), ('x'), (NULL)",
+            "OK",
+        ),
+        ("SELECT COUNT(*) FROM a JOIN b ON a.id = b.s", "4"),
+        ("SELECT COUNT(*) FROM b, a WHERE a.id = b.s", "4"),
+        (
+            "SELECT a.id, COUNT(b.s) FROM a LEFT JOIN b ON b.s = a.id GROUP BY a.id ORDER BY a.id",
+            "N,0;1,3;2,1;3,0",
+        ),
+    ]);
+}
