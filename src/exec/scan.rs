@@ -1057,7 +1057,7 @@ enum Node<'e> {
     /// An operand whose string is read as a number.
     Number(&'e Expr<'e>, Box<Node<'e>>),
     /// An `IF` or `CASE` whose number depends on the chosen branch.
-    InterpretedNumber(&'e Expr<'e>),
+    InterpretedNumber(&'e Expr<'e>, choices::Use),
     Interpreted(&'e Expr<'e>),
 }
 
@@ -1491,9 +1491,9 @@ impl<'e> Node<'e> {
                 TriBool::False => EvalValue::Bool(false),
                 TriBool::Unknown => EvalValue::Null,
             }),
-            Self::InterpretedNumber(expr) => {
+            Self::InterpretedNumber(expr, what_for) => {
                 choices::Row::of_group(Some(env.scope), row.decoded()?, env.ctx, env.params)
-                    .number(expr, None)
+                    .number_for(*what_for, expr, None)
             }
             Self::Interpreted(expr) => eval_expr_with_upsert(
                 expr,
@@ -2057,12 +2057,18 @@ impl<'c> Compiler<'c> {
         Node::Interpreted(expr)
     }
 
-    /// The node of an operand that is computed with. `is_general` leaves out the form for integers.
-    fn number_node<'e>(&self, expr: &'e Expr<'e>, is_general: bool) -> Option<Node<'e>> {
+    /// The node of an expression where a number is expected. `is_general` leaves out the form for
+    /// integers.
+    fn number_node<'e>(
+        &self,
+        expr: &'e Expr<'e>,
+        what_for: choices::Use,
+        is_general: bool,
+    ) -> Option<Node<'e>> {
         if self.depends_on_use(expr) {
             return self.needs_only_the_row(expr).then(|| {
                 self.interprets.set(true);
-                Node::InterpretedNumber(expr)
+                Node::InterpretedNumber(expr, what_for)
             });
         }
         let node = if is_general {
@@ -2070,7 +2076,10 @@ impl<'c> Compiler<'c> {
         } else {
             self.node(expr)?
         };
-        Some(self.numeric_node(expr, node))
+        Some(match what_for {
+            choices::Use::Compute => self.numeric_node(expr, node),
+            choices::Use::Read => own_number_node(expr, node),
+        })
     }
 
     /// Whether an expression gives another number than its value does.
@@ -2272,8 +2281,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(self.number_node(left, true)?),
-                right: Box::new(self.number_node(right, true)?),
+                left: Box::new(self.number_node(left, choices::Use::Compute, true)?),
+                right: Box::new(self.number_node(right, choices::Use::Compute, true)?),
                 span: expr.span,
             }),
             ExprKind::Binary {
@@ -2282,8 +2291,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Divide {
                 op: *op,
-                left: Box::new(self.number_node(left, false)?),
-                right: Box::new(self.number_node(right, false)?),
+                left: Box::new(self.number_node(left, choices::Use::Compute, false)?),
+                right: Box::new(self.number_node(right, choices::Use::Compute, false)?),
                 span: expr.span,
             }),
             ExprKind::Collate { expr: operand, .. }
@@ -2329,7 +2338,7 @@ impl<'c> Compiler<'c> {
                     op: Operator::from_name(name)?,
                     args: args
                         .iter()
-                        .map(|a| self.number_node(a, true))
+                        .map(|a| self.number_node(a, choices::Use::Compute, true))
                         .collect::<Option<_>>()?,
                     span: expr.span,
                 })
@@ -2366,7 +2375,10 @@ impl<'c> Compiler<'c> {
                         .iter()
                         .map(|(when, then)| {
                             let when = if can_be_json(when) {
-                                Pred::BranchTruth(self.number_node(when, false)?, when.span)
+                                Pred::BranchTruth(
+                                    self.number_node(when, choices::Use::Read, false)?,
+                                    when.span,
+                                )
                             } else {
                                 self.pred(when)?
                             };
@@ -2505,7 +2517,7 @@ impl<'c> Compiler<'c> {
             .map(|(i, e)| {
                 let is_number = computes || i == 0 && matches!(func, ScalarFunc::If);
                 match is_number && self.depends_on_use(e) {
-                    true => self.number_node(e, false),
+                    true => self.number_node(e, choices::Use::Read, false),
                     false => self.node(e),
                 }
             })
@@ -2527,7 +2539,10 @@ impl<'c> Compiler<'c> {
             return None;
         }
         if self.depends_on_use(expr) {
-            return Some(Pred::Truth(self.number_node(expr, false)?, expr.span));
+            return Some(Pred::Truth(
+                self.number_node(expr, choices::Use::Read, false)?,
+                expr.span,
+            ));
         }
         if let Some(value) = self.constant(expr) {
             let value = convert::operand_number(expr, value);
@@ -3178,7 +3193,7 @@ impl<'e> GroupPlan<'e> {
                         if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::Stat(_))
                             && compiler.depends_on_use(arg)
                         {
-                            let node = compiler.number_node(arg, false)?;
+                            let node = compiler.number_node(arg, choices::Use::Compute, false)?;
                             return Some(Aggregate {
                                 func: *func,
                                 distinct: *distinct,

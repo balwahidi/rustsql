@@ -1239,8 +1239,14 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
             if extra.invisible {
                 h.update(b"INVISIBLE");
             }
+            if extra.default_is_moment {
+                h.update(b"MOMENT");
+            }
+            if extra.no_default {
+                h.update(b"NO DEFAULT");
+            }
         }
-        match schema.column_default(idx) {
+        match schema.stored_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
                 h.update([1u8]);
@@ -1361,8 +1367,14 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             if extra.invisible {
                 h.update(b"INVISIBLE");
             }
+            if extra.default_is_moment {
+                h.update(b"MOMENT");
+            }
+            if extra.no_default {
+                h.update(b"NO DEFAULT");
+            }
         }
-        match schema.column_default(idx) {
+        match schema.stored_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
                 h.update([1u8]);

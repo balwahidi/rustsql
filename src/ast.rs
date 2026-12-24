@@ -1168,6 +1168,8 @@ pub struct CreateIndexStmt<'a> {
 pub struct DropIndexStmt<'a> {
     pub name: Ident<'a>,
     pub table: QualifiedTable<'a>,
+    pub algorithm: AlterAlgorithm,
+    pub lock: AlterLock,
 }
 
 /// Source of rows for an `INSERT INTO` statement: `VALUES (...)` or a query (`SELECT`/`UNION`/`WITH`).
@@ -2587,6 +2589,8 @@ impl DropIndexStmt<'_> {
         DropIndexStmt {
             name: self.name.into_owned(),
             table: self.table.into_owned(),
+            algorithm: self.algorithm,
+            lock: self.lock,
         }
     }
 }

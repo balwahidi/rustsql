@@ -1,8 +1,8 @@
-//! The order in which the actions of one `ALTER TABLE` are applied, what MySQL would copy for
-//! them, and `ALGORITHM` / `LOCK`.
+//! The order in which the actions of one `ALTER TABLE` are applied, and what they may not do.
 
+use super::alter_copy::Work;
 use super::*;
-use crate::ast::{AlterAlgorithm, AlterLock, AlterOption, CheckConstraintAst};
+use crate::ast::CheckConstraintAst;
 use crate::stmt_env;
 
 pub(crate) struct AlterPlan<'a> {
@@ -11,212 +11,8 @@ pub(crate) struct AlterPlan<'a> {
     pub copies: bool,
 }
 
-/// Why MySQL would copy the table.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CopyReason {
-    No,
-    ColumnType,
-    /// Only a copy can compute a `DEFAULT (expr)` for the rows.
-    AddedDefault,
-    AddedCheck,
-    Other,
-}
-
 fn same(a: &Ident<'_>, b: &str) -> bool {
     a.name.eq_ignore_ascii_case(b)
-}
-
-/// Whether changing `old` into `new` leaves the stored values as they are.
-fn changes_in_place(old: &ColumnDef, new: &ColumnDefAst<'_>) -> bool {
-    if new.collation.is_some_and(|c| c != old.collation) {
-        return false;
-    }
-    // Fewer fraction digits round the times.
-    if new.temporal_fsp < old.temporal_fsp {
-        return false;
-    }
-    match (old.col_type, new.col_type) {
-        // Longer strings keep their length prefix below 256 bytes, or already have two bytes.
-        (ColumnType::Varchar(a), ColumnType::Varchar(b)) => {
-            b >= a && ((b * 4 <= 255) || (a * 4 > 255))
-        }
-        (ColumnType::Enum, ColumnType::Enum) | (ColumnType::Set, ColumnType::Set) => {
-            new.enum_values.starts_with(&old.enum_values)
-        }
-        (a, b) => a == b,
-    }
-}
-
-/// Why `MODIFY` or `CHANGE` copies the table, if it does.
-fn changed_column(old: &ColumnDef, new: &ColumnDefAst<'_>) -> Option<CopyReason> {
-    if !changes_in_place(old, new) {
-        return Some(CopyReason::ColumnType);
-    }
-    has_enforced(new).then_some(CopyReason::AddedCheck)
-}
-
-fn copy_reason(
-    schema: &TableSchema,
-    actions: &[AlterTableAction<'_>],
-    foreign_key_checks: bool,
-) -> CopyReason {
-    let adds_primary_key = actions.iter().any(|a| {
-        matches!(a, AlterTableAction::AddPrimaryKey { .. })
-            || matches!(a, AlterTableAction::AddColumn(c) if c.primary_key)
-    });
-    let mut reason = CopyReason::No;
-    for action in actions {
-        let found = match action {
-            AlterTableAction::ModifyColumn(new) => schema
-                .find_column(new.name.name.as_ref())
-                .and_then(|(_, old)| changed_column(old, new)),
-            AlterTableAction::ChangeColumn { old_name, new_col } => schema
-                .find_column(old_name.name.as_ref())
-                .and_then(|(_, old)| changed_column(old, new_col)),
-            AlterTableAction::DropPrimaryKey(_) if !adds_primary_key => Some(CopyReason::Other),
-            AlterTableAction::AddColumn(new) if new.default_expr.is_some() => {
-                Some(CopyReason::AddedDefault)
-            }
-            AlterTableAction::AddColumn(new) if has_enforced(new) => Some(CopyReason::AddedCheck),
-            AlterTableAction::AddCheck(check) if check.enforced => Some(CopyReason::AddedCheck),
-            AlterTableAction::AlterCheck {
-                name,
-                enforced: true,
-                ..
-            } if schema
-                .find_check_constraint(&name.name)
-                .is_some_and(|(_, check)| !check.enforced) =>
-            {
-                Some(CopyReason::AddedCheck)
-            }
-            AlterTableAction::Option(AlterOption::OrderBy(_)) => Some(CopyReason::Other),
-            AlterTableAction::Option(AlterOption::Algorithm(AlterAlgorithm::Copy)) => {
-                Some(CopyReason::Other)
-            }
-            AlterTableAction::AddForeignKey(_) if foreign_key_checks => Some(CopyReason::Other),
-            AlterTableAction::ConvertToCharset { collation, .. } => schema
-                .columns
-                .iter()
-                .enumerate()
-                .any(|(i, c)| {
-                    c.col_type.is_text_like()
-                        && c.collation != *collation
-                        && (schema.pk_cols().contains(&i)
-                            || schema.indexes.iter().any(|ix| ix.columns.contains(&i)))
-                })
-                .then_some(CopyReason::Other),
-            _ => None,
-        };
-        match found {
-            Some(CopyReason::ColumnType) => return CopyReason::ColumnType,
-            Some(CopyReason::Other)
-                if matches!(reason, CopyReason::AddedDefault | CopyReason::AddedCheck) => {}
-            Some(other) => reason = other,
-            None => {}
-        }
-    }
-    reason
-}
-
-/// Refuses an `ALGORITHM` or `LOCK` that MySQL would refuse for `actions`.
-pub(crate) fn check_algorithm_and_lock(
-    actions: &[AlterTableAction<'_>],
-    copy: CopyReason,
-) -> Result<(), SqlError> {
-    let mut algorithm = AlterAlgorithm::Default;
-    let mut lock = AlterLock::Default;
-    let mut adds_index = false;
-    for action in actions {
-        match action {
-            AlterTableAction::Option(AlterOption::Algorithm(value)) => algorithm = *value,
-            AlterTableAction::Option(AlterOption::Lock(value)) => lock = *value,
-            AlterTableAction::AddIndex { .. }
-            | AlterTableAction::AddPrimaryKey { .. }
-            | AlterTableAction::DropIndex(_)
-            | AlterTableAction::DropPrimaryKey(_)
-            | AlterTableAction::AddForeignKey(_)
-            | AlterTableAction::ConvertToCharset { .. }
-            | AlterTableAction::Option(AlterOption::Rebuild) => adds_index = true,
-            _ => {}
-        }
-    }
-    let refused = |code: u16, message: String| {
-        Err(SqlError::new(
-            ErrorCategory::Unsupported,
-            code,
-            "0A000",
-            message,
-            None,
-        ))
-    };
-    if algorithm == AlterAlgorithm::Instant && lock != AlterLock::Default {
-        return Err(SqlError::new(
-            ErrorCategory::Unsupported,
-            1221,
-            "HY000",
-            "Incorrect usage of ALGORITHM=INSTANT and LOCK=NONE/SHARED/EXCLUSIVE",
-            None,
-        ));
-    }
-    match (algorithm, copy) {
-        (AlterAlgorithm::Instant, CopyReason::ColumnType) => {
-            return refused(
-                1846,
-                "ALGORITHM=INSTANT is not supported. Reason: Need to rebuild the table to change column type. Try ALGORITHM=COPY/INPLACE.".to_owned(),
-            );
-        }
-        (AlterAlgorithm::Instant, CopyReason::AddedCheck) => {
-            return refused(
-                1845,
-                "ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY."
-                    .to_owned(),
-            );
-        }
-        (AlterAlgorithm::Instant, _) if adds_index || copy != CopyReason::No => {
-            return refused(
-                1845,
-                "ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE."
-                    .to_owned(),
-            );
-        }
-        (AlterAlgorithm::Inplace, CopyReason::ColumnType) => {
-            return refused(
-                1846,
-                "ALGORITHM=INPLACE is not supported. Reason: Cannot change column type INPLACE. Try ALGORITHM=COPY.".to_owned(),
-            );
-        }
-        (AlterAlgorithm::Inplace, CopyReason::AddedDefault | CopyReason::AddedCheck) => {
-            return refused(
-                1845,
-                "ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY."
-                    .to_owned(),
-            );
-        }
-        _ => {}
-    }
-    if lock == AlterLock::None
-        && (copy == CopyReason::AddedCheck || algorithm == AlterAlgorithm::Copy)
-    {
-        return refused(
-            1846,
-            "LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED."
-                .to_owned(),
-        );
-    }
-    if lock == AlterLock::None && copy == CopyReason::AddedDefault {
-        return refused(
-            1845,
-            "LOCK=NONE is not supported for this operation. Try LOCK=SHARED.".to_owned(),
-        );
-    }
-    if lock == AlterLock::None && copy == CopyReason::ColumnType {
-        return refused(
-            1846,
-            "LOCK=NONE is not supported. Reason: Cannot change column type INPLACE. Try LOCK=SHARED."
-                .to_owned(),
-        );
-    }
-    Ok(())
 }
 
 /// The new name of a column that `action` renames from `old`.
@@ -520,11 +316,6 @@ pub(crate) fn check_dependencies(
     Ok(())
 }
 
-/// Whether the definition of a column brings a check that the rows have to satisfy.
-fn has_enforced(new: &ColumnDefAst<'_>) -> bool {
-    new.checks.iter().any(|check| check.enforced)
-}
-
 /// Gives every constraint that `actions` add a name, in the order in which they are written, makes
 /// the checks of column definitions actions of their own and drops those of dropped columns.
 fn plan_constraints<'a>(schema: &TableSchema, actions: &mut Vec<AlterTableAction<'a>>) {
@@ -717,15 +508,14 @@ fn drop_readers_first(schema: &TableSchema, actions: &mut [AlterTableAction<'_>]
 pub(crate) fn plan_alter<'a>(
     schema: &TableSchema,
     actions: &[AlterTableAction<'a>],
-    foreign_key_checks: bool,
+    config: &SessionConfig,
 ) -> Result<AlterPlan<'a>, SqlError> {
     let resolved = actions
         .iter()
         .map(|action| resolve_constraint(schema, action))
         .collect::<Result<Vec<_>, _>>()?;
     let actions = resolved.as_slice();
-    let copy = copy_reason(schema, actions, foreign_key_checks);
-    check_algorithm_and_lock(actions, copy)?;
+    let copies = Work::of(schema, actions, config)?.check(actions)?;
     check_visible_after(schema, actions)?;
     check_dependencies(schema, actions)?;
     let mut actions = split_added_columns(schema, actions)?;
@@ -796,7 +586,7 @@ pub(crate) fn plan_alter<'a>(
     groups.sort_by_key(|(phase, _)| *phase);
     Ok(AlterPlan {
         actions: groups.into_iter().flat_map(|(_, group)| group).collect(),
-        copies: copy != CopyReason::No,
+        copies,
     })
 }
 

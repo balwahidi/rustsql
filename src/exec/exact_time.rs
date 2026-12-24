@@ -41,6 +41,50 @@ pub(super) fn number(value: EvalValue<'_>, fsp: u8) -> EvalValue<'_> {
         .map_or(EvalValue::Null, EvalValue::Decimal)
 }
 
+/// The number of a date or time with at least `fsp` fraction digits.
+pub(super) fn with_digits(value: EvalValue<'_>, fsp: u8) -> EvalValue<'_> {
+    let number = match &value {
+        EvalValue::Decimal(d) => Some(*d),
+        EvalValue::Int(n) => Some(DecimalVal::from_i128(*n)),
+        EvalValue::Date(_) => match convert::temporal_number(&value) {
+            EvalValue::Int(n) => Some(DecimalVal::from_i128(n)),
+            _ => None,
+        },
+        _ => None,
+    };
+    number
+        .filter(|n| n.scale() < fsp)
+        .and_then(|n| n.rescale(MAX_DECIMAL_PRECISION, fsp).ok())
+        .map_or(value, EvalValue::Decimal)
+}
+
+pub(super) fn is_time(value: &EvalValue<'_>) -> bool {
+    matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_))
+}
+
+/// How many fraction digits the type of `expr`, a date or time, has.
+pub(super) fn fraction_digits(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: Option<&SubqueryExecCtx<'_, '_>>,
+) -> u8 {
+    let outer = subq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
+    infer_expr_temporal_fsp(
+        expr,
+        scope,
+        aliases,
+        subq.map(|sq| &*sq.store),
+        outer.as_ref(),
+        subq.and_then(|sq| sq.ctes),
+        Some(ctx),
+        params,
+        subq.map_or(0, |sq| sq.depth),
+    )
+}
+
 /// The operand `value` of arithmetic or of a sum, which `expr` gave.
 #[inline]
 pub(super) fn operand<'a>(
@@ -52,21 +96,9 @@ pub(super) fn operand<'a>(
     params: &[Value],
     subq: &Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> EvalValue<'a> {
-    if !matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)) {
+    if !is_time(&value) {
         return value;
     }
-    let subq = subq.as_deref();
-    let outer = subq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
-    let fsp = infer_expr_temporal_fsp(
-        expr,
-        scope,
-        aliases,
-        subq.map(|sq| &*sq.store),
-        outer.as_ref(),
-        subq.and_then(|sq| sq.ctes),
-        Some(ctx),
-        params,
-        subq.map_or(0, |sq| sq.depth),
-    );
-    number(value, fsp)
+    let digits = fraction_digits(expr, scope, aliases, ctx, params, subq.as_deref());
+    number(value, digits)
 }

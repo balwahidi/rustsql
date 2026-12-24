@@ -1,7 +1,7 @@
-//! The catalog TLV section for `INVISIBLE` columns, defaults that read other columns, long index
-//! keys and `NOT ENFORCED` checks. An older build has to refuse it: it would insert into other
-//! columns, could not compute the default, could not read the keys and would refuse rows that the
-//! table can hold.
+//! The catalog TLV section for `INVISIBLE` columns, defaults of `TIMESTAMP` columns, defaults that
+//! read other columns, long index keys and `NOT ENFORCED` checks. An older build has to refuse it: it
+//! would insert into other columns, store another default or none, could not read the keys and would
+//! refuse rows that the table can hold.
 
 use std::collections::BTreeMap;
 
@@ -15,10 +15,12 @@ use crate::types::ColumnType;
 const INVISIBLE: u8 = 1;
 /// Written for older builds only: the expression itself says what it reads.
 const DEFAULT_READS_COLUMNS: u8 = 2;
+const DEFAULT_IS_MOMENT: u8 = 4;
+const NO_DEFAULT: u8 = 8;
 /// Also for older builds only, on the first column: a key of the table can be longer than the
 /// [`OLD_MAX_KEY_BYTES`] that they read.
 const LONG_KEYS: u8 = 16;
-const KNOWN: u8 = INVISIBLE | DEFAULT_READS_COLUMNS | LONG_KEYS;
+const KNOWN: u8 = INVISIBLE | DEFAULT_READS_COLUMNS | DEFAULT_IS_MOMENT | NO_DEFAULT | LONG_KEYS;
 const OLD_MAX_KEY_BYTES: usize = 1536;
 
 fn column_flags(column: &ColumnDef) -> u8 {
@@ -28,6 +30,12 @@ fn column_flags(column: &ColumnDef) -> u8 {
     }
     if default_reads_columns(column) {
         flags |= DEFAULT_READS_COLUMNS;
+    }
+    if column.default_is_moment() {
+        flags |= DEFAULT_IS_MOMENT;
+    }
+    if column.has_no_default() {
+        flags |= NO_DEFAULT;
     }
     flags
 }
@@ -146,6 +154,8 @@ pub(super) fn decode(
             .filter(|_| flags & !KNOWN == 0)
             .ok_or_else(|| reader.corrupt())?;
         column.set_invisible(flags & INVISIBLE != 0);
+        column.set_default_is_moment(flags & DEFAULT_IS_MOMENT != 0);
+        column.set_no_default(flags & NO_DEFAULT != 0);
     }
     for _ in 0..reader.number(4)? {
         let key = reader.text()?;

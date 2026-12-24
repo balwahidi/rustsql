@@ -38,6 +38,15 @@ pub fn legacy_charset(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The most bytes of a character in the character set of a legacy collation.
+pub fn legacy_max_bytes(collation: &str) -> u32 {
+    if collation.starts_with("utf8mb3") {
+        3
+    } else {
+        1
+    }
+}
+
 /// Whether `c` exists in the character set of the legacy collation `collation`. MySQL's `latin1`
 /// is Windows code page 1252.
 pub fn charset_has(collation: &str, c: char) -> bool {

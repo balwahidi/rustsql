@@ -56,7 +56,7 @@ impl StmtEnv {
 
 thread_local! {
     static ENV: Cell<StmtEnv> = const { Cell::new(StmtEnv::DEFAULT) };
-    static WARNINGS: RefCell<Vec<(u16, String)>> = const { RefCell::new(Vec::new()) };
+    static WARNINGS: RefCell<Vec<(&'static str, u16, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Restores the previous environment of the thread when dropped.
@@ -84,11 +84,28 @@ pub fn tz_offset_us() -> i64 {
 }
 
 pub fn warn(code: u16, message: impl Into<String>) {
+    raise("Warning", code, message.into());
+}
+
+/// A warning of level `Note`.
+pub fn note(code: u16, message: impl Into<String>) {
+    raise("Note", code, message.into());
+}
+
+fn raise(level: &'static str, code: u16, message: String) {
     WARNINGS.with_borrow_mut(|w| {
         if w.len() < MAX_WARNINGS {
-            w.push((code, message.into()));
+            w.push((level, code, message));
         }
     });
+}
+
+/// A warning that a statement gives once, whatever the number of its rows.
+pub fn warn_once(code: u16, message: String) {
+    let known = |w: &(&'static str, u16, String)| w.1 == code && w.2 == message;
+    if !WARNINGS.with_borrow(|warnings| warnings.iter().any(known)) {
+        warn(code, message);
+    }
 }
 
 /// How many warnings the statement has given so far.
@@ -101,7 +118,8 @@ pub fn keep_warnings(count: usize) {
     WARNINGS.with_borrow_mut(|w| w.truncate(count));
 }
 
-pub fn take_warnings() -> Vec<(u16, String)> {
+/// The level, code and text of each warning.
+pub fn take_warnings() -> Vec<(&'static str, u16, String)> {
     WARNINGS.with_borrow_mut(std::mem::take)
 }
 

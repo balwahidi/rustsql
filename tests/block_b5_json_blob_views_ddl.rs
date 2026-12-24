@@ -508,11 +508,12 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
             "backend={backend}"
         );
 
-        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with 1406
+        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with
+        // 1265, and not with 1406 as in an INSERT
         let err_trunc = s
             .execute_one("ALTER TABLE users MODIFY COLUMN code VARCHAR(1);")
             .unwrap_err();
-        assert_eq!(err_trunc.errno, 1406, "backend={backend}");
+        assert_eq!(err_trunc.errno, 1265, "backend={backend}");
         assert_eq!(
             select_rows(s, "SELECT code FROM users WHERE code = 'a1';"),
             vec![vec![Value::Text("a1".into())]],

@@ -30,6 +30,9 @@ pub(crate) fn coerce_loosely(
     row_num: usize,
     error: SqlError,
 ) -> Result<Value, SqlError> {
+    if col.col_type == ColumnType::Json {
+        return Err(error);
+    }
     let numeric = !col.col_type.is_text_like();
     // A number followed by other text is truncated; anything else is an incorrect value.
     let truncated = matches!(&val, EvalValue::Text(t) if leading_number(t) != "0");

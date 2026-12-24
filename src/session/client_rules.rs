@@ -109,15 +109,16 @@ impl Session {
     }
 
     pub(super) fn collect_env_warnings(&mut self) {
-        self.last_warnings.extend(
-            stmt_env::take_warnings()
-                .into_iter()
-                .map(|(code, message)| WarningEntry {
-                    level: "Warning",
-                    code,
-                    message,
-                }),
-        );
+        self.last_warnings
+            .extend(
+                stmt_env::take_warnings()
+                    .into_iter()
+                    .map(|(level, code, message)| WarningEntry {
+                        level,
+                        code,
+                        message,
+                    }),
+            );
     }
 
     /// Applies the transaction characteristics in force and refuses writes in a `READ ONLY`

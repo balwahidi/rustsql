@@ -13,7 +13,7 @@ use crate::types::{ColumnType, MICROS_PER_DAY, Value, format_datetime, parse_yea
 
 /// `10000-01-01 00:00:00`, the first moment that no `DATETIME` holds.
 const END_OF_TIME_US: i64 = 253_402_300_800_000_000;
-/// `2038-01-19 03:14:07.999999`, the last `TIMESTAMP`.
+/// `2038-01-19 03:14:07.999999`, the last `TIMESTAMP`, in UTC.
 const TIMESTAMP_MAX_US: i64 = 2_147_483_647_999_999;
 
 /// `us` with the fraction digits of the column.
@@ -144,7 +144,7 @@ pub(super) fn moment(
     }
     if col.col_type == ColumnType::Timestamp
         && strict
-        && !(1_000_000..=TIMESTAMP_MAX_US).contains(&us)
+        && !(1_000_000..=TIMESTAMP_MAX_US).contains(&us.saturating_sub(stmt_env::tz_offset_us()))
     {
         return Err(SqlError::new(
             ErrorCategory::TypeError,

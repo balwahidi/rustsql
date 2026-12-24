@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,187 tests in 85 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 1,197 tests in 86 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -87,9 +87,6 @@ report and notes on how the code works are in `docs/audit/`.
   `DATETIME`, MySQL a `DATE`; two equal warnings of one row are given once.
 - A time in a user variable or parameter has no type, so a string column gets six digits or none of its
   fraction. Generated string columns and indexes keep that form too, because their keys depend on it.
-- The default of a `TIMESTAMP` column is a time in the zone of whoever inserts; MySQL keeps the moment.
-- A `TIME` column cannot be changed to `DATETIME` (MySQL adds the current date). `ALTER TABLE` often
-  reports 0 affected rows where MySQL counts all.
 - `UPDATE IGNORE` with a `BEFORE` trigger that sets a `NOT NULL` column to `NULL` gives an error.
 - Warnings of statements inside a trigger are shown after the statement that fired it.
 - Parameters in comparisons, `VALUES` and `LIMIT` are described as strings to a prepared statement.

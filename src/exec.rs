@@ -5,7 +5,7 @@ mod choices;
 mod column_rules;
 mod conditions;
 mod constants;
-mod convert;
+pub(crate) mod convert;
 mod correlated;
 mod decimal_type;
 mod default_exprs;
@@ -14,7 +14,7 @@ mod exact_time;
 mod first_rows;
 mod functions;
 mod hints;
-mod ignore;
+pub(crate) mod ignore;
 mod json_table;
 mod json_value;
 pub(crate) mod lock_clauses;
@@ -41,7 +41,7 @@ mod zerofill;
 pub use written_tables::NamedColumn;
 
 use self::conditions::Conditions;
-pub(crate) use self::ignore::{coerce_dml, ignored_default};
+pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
 pub use self::param_types::ParamType;
 pub(crate) use self::param_types::bind_param_types;
@@ -5388,6 +5388,7 @@ pub fn coerce_for_column(
     row_num: usize,
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
+    let val = convert::for_time_column(val, col, row_num, strict_mode);
     if strict_mode {
         return coerce_column_value(val, col, row_num, true);
     }
@@ -11646,7 +11647,6 @@ fn infer_expr_type(
                         nn = nn && dnn;
                     }
                     let out = match ct {
-                        ColumnType::Time => ColumnType::BigInt,
                         _ if functions::read_as_double(&args[0], ct) => ColumnType::Double,
                         _ if is_approximate_type(ct) => ColumnType::Double,
                         ColumnType::Decimal { precision, scale } => {
@@ -14825,7 +14825,7 @@ fn member_text<'v>(value: &'v Value, scope: Option<&QueryScope>) -> EvalValue<'v
     }
 }
 
-fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
+pub(crate) fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
     match val {
         Value::Null => EvalValue::Null,
         Value::TinyInt(v) => EvalValue::Int(i128::from(*v)),
@@ -15577,27 +15577,12 @@ fn eval_scalar_func_loosely<'a>(
                     .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
                     as i32,
             };
-            let x_val = match x_val {
-                EvalValue::Time(_) => x_val,
-                v => functions::numeric_argument(&args[0], v, ctx),
-            };
-            let x_val = match x_val {
+            let x_val = match functions::numeric_argument(&args[0], x_val, ctx) {
                 EvalValue::Year(y) => EvalValue::UInt(u64::from(y)),
                 EvalValue::Bit { value, .. } => EvalValue::UInt(value),
                 EvalValue::Enum { idx, .. } => EvalValue::Int(i128::from(idx)),
                 EvalValue::Set { bits, .. } => EvalValue::Int(i128::from(bits)),
                 EvalValue::Float32(f) => EvalValue::Float(f64::from(f)),
-                EvalValue::Time(us) => {
-                    let (neg, hh, mm, ss, micro) = time_to_parts(us);
-                    let mag = i128::from(hh) * 10_000 + i128::from(mm) * 100 + i128::from(ss);
-                    let signed = if neg { -mag } else { mag };
-                    let s_mic = if neg {
-                        -i128::from(micro)
-                    } else {
-                        i128::from(micro)
-                    };
-                    EvalValue::Decimal(DecimalVal::new(signed * 1_000_000 + s_mic, 6))
-                }
                 other => other,
             };
             match x_val {
@@ -16563,8 +16548,8 @@ fn eval_expr_with_upsert<'a>(
                 context,
                 upsert,
             };
-            let l = row.number(left, subq.as_deref_mut())?;
-            let r = row.number(right, subq)?;
+            let l = row.number_for(choices::Use::Compute, left, subq.as_deref_mut())?;
+            let r = row.number_for(choices::Use::Compute, right, subq)?;
             match op {
                 BinaryOp::Div => eval_division(l, r, ctx, expr.span),
                 BinaryOp::Mod => eval_modulo(l, r, ctx, expr.span),

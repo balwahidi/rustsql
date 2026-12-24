@@ -3,21 +3,20 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use crate::ast::{
-    AggFunc, AlterAlgorithm, AlterLock, AlterOption, AlterTableAction, AlterTableStmt, Assignment,
-    BinaryOp, CastType, CheckConstraintAst, ColumnDefAst, ColumnRefAst, CreateIndexStmt,
-    CreateTableStmt, CreateTriggerStmt, CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt,
-    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode,
-    GeneratedColAst, Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource,
-    InsertStmt, IntervalUnit, IntoFile, JoinClause, JoinType, JsonTable, JsonTableColumn,
-    JsonTableOn, JsonTableValue, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt,
-    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, ShowKind, SortDirection, StatFunc,
-    Statement, SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableLocks, TableRef,
-    TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
-    TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnit, WindowFunc, WindowSpec,
+    AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
+    ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt,
+    CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt, DropIndexStmt, ExplainFormat,
+    ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode, GeneratedColAst, Ident,
+    IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
+    IntoFile, JoinClause, JoinType, JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue,
+    LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, QualifiedTable, QueryBody, SelectLockClause,
+    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment,
+    SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt,
+    ShowKind, SortDirection, StatFunc, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
+    TableLockItem, TableLocks, TableRef, TableSource, TriggerDefiner, TriggerEvent, TriggerOrder,
+    TriggerSetTarget, TriggerStmt, TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame,
+    WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{
     GeneratedStorage, IndexExtra, IndexKind, OnDeleteAction, legacy_charset,
@@ -1419,7 +1418,13 @@ impl<'a> Parser<'a> {
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
         let table = self.parse_qualified_table()?;
-        Ok(Statement::DropIndex(DropIndexStmt { name, table }))
+        let (algorithm, lock) = self.parse_algorithm_and_lock()?;
+        Ok(Statement::DropIndex(DropIndexStmt {
+            name,
+            table,
+            algorithm,
+            lock,
+        }))
     }
 
     fn parse_alter(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -2001,15 +2006,7 @@ impl<'a> Parser<'a> {
         let table = self.parse_qualified_table()?;
         let mut key = self.parse_key_definition()?;
         key.extra.using = key.extra.using.or(before);
-        let mut algorithm = AlterAlgorithm::Default;
-        let mut lock = AlterLock::Default;
-        while let Some(option) = self.parse_algorithm_or_lock()? {
-            match option {
-                AlterOption::Algorithm(value) => algorithm = value,
-                AlterOption::Lock(value) => lock = value,
-                _ => {}
-            }
-        }
+        let (algorithm, lock) = self.parse_algorithm_and_lock()?;
         Ok(CreateIndexStmt {
             name,
             table,
