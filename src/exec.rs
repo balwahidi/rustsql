@@ -107,7 +107,7 @@ use crate::types::{
     truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
-use self::result_type::{CommonType, Digits, as_result_type, is_not_text};
+use self::result_type::{CommonType, Digits, as_result_type, common_type, is_not_text};
 mod join_pipeline;
 pub(crate) use self::stored_exprs::{
     compute_generated_columns, eval_index_expr_value, index_row,
@@ -10320,6 +10320,22 @@ fn infer_common_type(
         }
         non_null_types.push(ct);
     }
+    // Beside a `DECIMAL`, an integer literal needs only the digits it has.
+    if non_null_types
+        .iter()
+        .any(|t| matches!(t, ColumnType::Decimal { .. }))
+    {
+        let typed = exprs.iter().filter(|e| !is_untyped_null_expr(e, params));
+        for (ct, e) in non_null_types.iter_mut().zip(typed) {
+            if let ExprKind::IntLit(n) = &e.kind {
+                let precision = n.unsigned_abs().checked_ilog10().unwrap_or(0) as u8 + 1;
+                *ct = ColumnType::Decimal {
+                    precision,
+                    scale: 0,
+                };
+            }
+        }
+    }
     Ok((
         merge_column_types(&non_null_types),
         all_not_null,
@@ -11817,6 +11833,28 @@ fn infer_expr_temporal_fsp(
         } => args.first().map_or(0, |a| {
             infer_expr_temporal_fsp(a, scope, aliases, store, outer, ctes, ctx, params, depth)
         }),
+        ExprKind::Window { func, args, .. } => {
+            let values = match func {
+                WindowFunc::Lag | WindowFunc::Lead => args.len(),
+                WindowFunc::FirstValue
+                | WindowFunc::LastValue
+                | WindowFunc::NthValue
+                | WindowFunc::Min
+                | WindowFunc::Max => 1,
+                _ => 0,
+            };
+            // The second argument is a position, not a value.
+            args[..values.min(args.len())]
+                .iter()
+                .step_by(2)
+                .map(|a| {
+                    infer_expr_temporal_fsp(
+                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                    )
+                })
+                .max()
+                .unwrap_or(0)
+        }
         _ => 0,
     }
 }
@@ -30495,6 +30533,30 @@ fn evaluate_windows<'a>(
             (0..n).collect()
         };
 
+        // `LAG` and `LEAD` with a default have the type that both values have in common.
+        let common_type = match (func, args.get(2)) {
+            (WindowFunc::Lag | WindowFunc::Lead, Some(default)) => {
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: outer_ctx,
+                    ctes: active_ctes,
+                    depth,
+                    cache: subq_cache,
+                    uncorrelated,
+                };
+                common_type(
+                    [&args[0], default].into_iter(),
+                    Digits::OfType,
+                    scope,
+                    win_aliases,
+                    ctx,
+                    params,
+                    &mut Some(&mut sq),
+                )?
+            }
+            _ => CommonType::AsIs,
+        };
+
         // 3. Evaluate the window function for each partition.
         let same_partition = |&a: &usize, &b: &usize| {
             let (a, b) = (&keys_of(a)[..parts], &keys_of(b)[..parts]);
@@ -30675,6 +30737,12 @@ fn evaluate_windows<'a>(
                             )?
                         } else {
                             Value::Null
+                        };
+                        let val = match common_type {
+                            CommonType::AsIs => val,
+                            common => common
+                                .convert(value_to_eval(&val))
+                                .to_sql_value(args[0].span)?,
                         };
                         out_vals[cur_row_idx] = materialized_value(val);
                     }

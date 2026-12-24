@@ -190,3 +190,87 @@ fn right_join_on_a_subquery_that_matches_nothing_extends_every_row() {
         ],
     );
 }
+
+#[test]
+fn lag_and_lead_with_a_default_have_one_type() {
+    // The results are those of MySQL 8.4.10.
+    let mut s = session(&[
+        "CREATE TABLE w (id INT PRIMARY KEY, i INT, d DECIMAL(10,2), f DOUBLE, s VARCHAR(5), \
+         dt DATE, dt3 DATETIME(3), t2 TIME(2))",
+        "INSERT INTO w VALUES (1, 1, 1.50, 0.5, 'q', '2024-01-01', '2024-01-01 10:00:00.123', \
+         '10:00:00.25'), (2, 2, 2.50, 1.5, 'r', '2024-02-01', '2024-02-01 10:00:00.456', \
+         '11:00:00'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ]);
+    let cases: &[(&str, &[&str])] = &[
+        ("LAG(i, 1, 1.5)", &["1.5", "1.0", "2.0"]),
+        ("LAG(i + 1, 1, 1.5)", &["1.5", "2.0", "3.0"]),
+        ("LEAD(d, 2, 0)", &["NULL", "0.00", "0.00"]),
+        ("LAG(d, 1, 1.23456)", &["1.23456", "1.50000", "2.50000"]),
+        (
+            "CONCAT(LAG(d, 1, 0) OVER (ORDER BY id))",
+            &["0.00", "1.50", "2.50"],
+        ),
+        (
+            "LAG(i, 1, 1.5) OVER (ORDER BY id) + 1",
+            &["2.5", "2.0", "3.0"],
+        ),
+        ("LAG(i, 1, NULL)", &["NULL", "1", "2"]),
+        ("LAG(i, 1, 'q')", &["q", "1", "2"]),
+        ("LAG(d, 1, f)", &["0.5", "1.5", "2.5"]),
+        ("LAG(COUNT(*), 1, 0.5)", &["0.5", "1.0", "1.0"]),
+    ];
+    for (expr, expected) in cases {
+        let over = if expr.contains("OVER") {
+            String::new()
+        } else {
+            " OVER (ORDER BY id)".to_owned()
+        };
+        let group = if expr.contains("COUNT") {
+            " GROUP BY id"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT {expr}{over} FROM w{group} ORDER BY id");
+        check(&mut s, &[(&sql, expected)]);
+    }
+    // The fraction digits a client gets.
+    for (expr, decimals) in [
+        ("LAG(dt, 1, dt3)", 3),
+        ("FIRST_VALUE(t2)", 2),
+        ("MAX(t2)", 2),
+        ("LAG(t2)", 2),
+    ] {
+        let sql = format!("SELECT {expr} OVER (ORDER BY id) FROM w");
+        let QueryOutput::Rows { columns, .. } = s.execute_one(&sql).unwrap() else {
+            panic!("{sql}: expected rows");
+        };
+        assert_eq!(columns[0].decimals, decimals, "{sql}");
+    }
+    s.execute_one(
+        "CREATE TABLE cc AS SELECT id, LAG(d, 1, 0) OVER (ORDER BY id) a, \
+         LAG(i, 1, 1.5) OVER (ORDER BY id) b, FIRST_VALUE(t2) OVER (ORDER BY id) c, \
+         LAG(dt, 1, dt3) OVER (ORDER BY id) e, COALESCE(d, 1000000000000) f FROM w",
+    )
+    .unwrap();
+    check(
+        &mut s,
+        &[
+            (
+                "SELECT column_type FROM information_schema.columns WHERE table_name = 'cc' \
+                 ORDER BY ordinal_position",
+                &[
+                    "int",
+                    "decimal(10,2)",
+                    "decimal(11,1)",
+                    "time(2)",
+                    "datetime(3)",
+                    "decimal(15,2)",
+                ],
+            ),
+            (
+                "SELECT id, a, b, f FROM cc WHERE id = 2",
+                &["2|1.50|1.0|2.50"],
+            ),
+        ],
+    );
+}
