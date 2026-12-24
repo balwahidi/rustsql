@@ -230,11 +230,16 @@ fn collation_sort_key_matches_cmp_str_and_semantics() {
 
     // LIKE & LOCATE.
     assert!(Collation::Utf8mb40900AiCi.like_match("Café au Lait", "CAFE%LAIT", None));
-    assert!(Collation::Utf8mb40900AiCi.like_match("Straße", "STRASSE", None));
+    assert!(!Collation::Utf8mb40900AiCi.like_match("Straße", "STRASSE", None));
     assert!(!Collation::Utf8mb4Bin.like_match("Café", "cafe", None));
     assert_eq!(
-        Collation::Utf8mb40900AiCi.locate_char_pos("héllo wörld", "WOR", 1),
+        Collation::Utf8mb40900AiCi.locate_char_pos("héllo wörld", "WÖR", 1),
         7
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AiCi.locate_char_pos("héllo wörld", "WOR", 1),
+        0,
+        "MySQL compares pieces with as many bytes as the needle"
     );
 
     // Coercibility resolution.
@@ -491,9 +496,16 @@ fn run_collation_sql_suite(session: &mut Session) {
     assert_eq!(
         query_scalar(
             session,
-            "SELECT LOCATE('WOR', 'héllo wörld' COLLATE utf8mb4_0900_ai_ci)"
+            "SELECT LOCATE('WÖR', 'héllo wörld' COLLATE utf8mb4_0900_ai_ci)"
         ),
         Value::BigInt(7)
+    );
+    assert_eq!(
+        query_scalar(
+            session,
+            "SELECT LOCATE('WOR', 'héllo wörld' COLLATE utf8mb4_0900_ai_ci)"
+        ),
+        Value::BigInt(0)
     );
     assert_eq!(
         query_scalar(
@@ -2065,16 +2077,24 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
     // [A-7]: locate_char_pos large input + combining-mark needle
     let big = "a".repeat(20_000) + "é" + &"b".repeat(100);
     assert_eq!(
-        Collation::Utf8mb40900AiCi.locate_char_pos(&big, "e\u{0301}", 1),
+        Collation::Utf8mb40900AiCi.locate_char_pos(&big, "é", 1),
         20_001
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AiCi.locate_char_pos(&big, "e\u{0301}", 1),
+        0
     );
     assert_eq!(
         Collation::Utf8mb40900AiCi.locate_char_pos("abc", "\u{0301}", 1),
-        1
+        0
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AsCs.locate_char_pos(&big, "é", 1),
+        20_001
     );
     assert_eq!(
         Collation::Utf8mb40900AsCs.locate_char_pos(&big, "e\u{0301}", 1),
-        20_001
+        0
     );
     assert_eq!(
         Collation::Utf8mb40900AsCs.locate_char_pos("abc", "\u{0301}", 1),

@@ -478,9 +478,6 @@ impl IndexDef {
 
     /// The SQL of each key part.
     fn key_part_sql(&self, schema: &TableSchema) -> Vec<String> {
-        fn quote_ident(name: &str) -> String {
-            format!("`{}`", name.replace('`', "``"))
-        }
         if self.key_parts.is_empty() {
             return self
                 .columns
@@ -812,32 +809,31 @@ impl TriggerDef {
         (definer.to_owned(), "127.0.0.1".to_owned())
     }
 
+    /// The definer as `SHOW TRIGGERS` and `INFORMATION_SCHEMA` print it: `user@host`.
+    pub fn definer_account(&self) -> String {
+        let (user, host) = Self::parse_definer(&self.definer);
+        format!("{user}@{host}")
+    }
+
+    /// When the trigger was created, in the time zone of the session and to 1/100 second.
+    pub fn created(&self) -> Value {
+        const HUNDREDTH: i64 = 10_000;
+        let local = self.created_utc_us + crate::stmt_env::tz_offset_us();
+        Value::DateTime((local + HUNDREDTH / 2).div_euclid(HUNDREDTH) * HUNDREDTH)
+    }
+
     /// Renders canonical `CREATE DEFINER=... TRIGGER ...` DDL.
     pub fn render_create_trigger_ddl(&self) -> String {
-        fn quote_ident(name: &str) -> String {
-            format!("`{}`", name.replace('`', "``"))
-        }
         let body_sep = if sql_ends_with_line_comment(&self.body_sql) {
             "\n"
         } else {
             ""
         };
-        let definer = if self
-            .sql_mode
-            .split(',')
-            .any(|mode| mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
-        {
-            let (user, host) = Self::parse_definer(&self.definer);
-            format!(
-                "'{}'@'{}'",
-                user.replace('\'', "''"),
-                host.replace('\'', "''")
-            )
-        } else {
-            self.definer.clone()
-        };
+        let (user, host) = Self::parse_definer(&self.definer);
         format!(
-            "CREATE DEFINER={definer} TRIGGER {} {} {} ON {} FOR EACH ROW {}{body_sep}",
+            "CREATE DEFINER={}@{} TRIGGER {} {} {} ON {} FOR EACH ROW {}{body_sep}",
+            quote_ident(&user),
+            quote_ident(&host),
             quote_ident(&self.name),
             self.timing.as_sql_str(),
             self.event.as_sql_str(),
@@ -1019,6 +1015,10 @@ pub fn rename_table_triggers_in_map(
     }
 }
 
+fn quote_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
 /// Definition of a SQL `VIEW` persisted in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewDef {
@@ -1034,15 +1034,29 @@ pub struct ViewDef {
 }
 
 impl ViewDef {
+    /// The statement for a dump. It names no definer, so any account can load it.
     pub fn render_create_view_ddl(&self) -> String {
-        fn quote_ident(name: &str) -> String {
-            format!("`{}`", name.replace('`', "``"))
-        }
-        let algorithm = if self.temptable {
+        self.create_view(if self.temptable {
             "ALGORITHM=TEMPTABLE "
         } else {
             ""
-        };
+        })
+    }
+
+    /// The statement as `SHOW CREATE VIEW` prints it. A view reads its tables with the rights of
+    /// the server's administrator, whoever created it.
+    pub fn show_create_view_ddl(&self) -> String {
+        self.create_view(&format!(
+            "ALGORITHM={} DEFINER=`root`@`localhost` SQL SECURITY DEFINER ",
+            if self.temptable {
+                "TEMPTABLE"
+            } else {
+                "UNDEFINED"
+            }
+        ))
+    }
+
+    fn create_view(&self, options: &str) -> String {
         let check_suffix = match self.check_option {
             crate::ast::ViewCheckOption::None => "",
             crate::ast::ViewCheckOption::Local => "WITH LOCAL CHECK OPTION",
@@ -1058,7 +1072,7 @@ impl ViewDef {
         };
         if self.columns.is_empty() {
             format!(
-                "CREATE {algorithm}VIEW {} AS {}{check_sep}{check_suffix}",
+                "CREATE {options}VIEW {} AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
@@ -1068,9 +1082,9 @@ impl ViewDef {
                 .iter()
                 .map(|c| quote_ident(c))
                 .collect::<Vec<_>>()
-                .join(", ");
+                .join(",");
             format!(
-                "CREATE {algorithm}VIEW {} ({cols}) AS {}{check_sep}{check_suffix}",
+                "CREATE {options}VIEW {} ({cols}) AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
@@ -1435,10 +1449,6 @@ impl TableSchema {
         include_secondary_indexes: bool,
         next_auto_inc: Option<u64>,
     ) -> String {
-        fn quote_ident(name: &str) -> String {
-            format!("`{}`", name.replace('`', "``"))
-        }
-
         let mut lines: Vec<String> = Vec::with_capacity(
             self.columns.len()
                 + self.indexes.len()
@@ -1495,10 +1505,7 @@ impl TableSchema {
                     Some(val) => format!(" DEFAULT {}", default_literal(val)),
                     None if col.not_null
                         || col.auto_increment
-                        || matches!(
-                            col.col_type,
-                            ColumnType::Text | ColumnType::Blob | ColumnType::Json
-                        ) =>
+                        || matches!(col.col_type, ColumnType::Text | ColumnType::Blob) =>
                     {
                         String::new()
                     }

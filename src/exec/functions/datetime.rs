@@ -1203,6 +1203,10 @@ fn from_days<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, S
     let Some(n) = int_value(call, 0)? else {
         return Ok(EvalValue::Null);
     };
+    if n >= 3_652_500 {
+        // The zero date in MySQL.
+        return Ok(EvalValue::Null);
+    }
     if n > 3_652_424 {
         call.warn(1441, "Datetime function: from_days field overflow".into());
         return Ok(EvalValue::Null);
@@ -1448,9 +1452,7 @@ fn clamped_time<'a>(call: &Call<'_, '_, '_, '_, '_>, micros: i64) -> EvalValue<'
 fn reads_as_datetime(v: &EvalValue<'_>) -> Option<Parsed> {
     match v {
         EvalValue::Date(_) | EvalValue::DateTime(_) => None,
-        EvalValue::Text(s) => {
-            temporal::parse_datetime(s).filter(|p| p.has_time && p.micros().is_some())
-        }
+        EvalValue::Text(s) => temporal::parse_date_with_time(s).filter(|p| p.micros().is_some()),
         _ => None,
     }
 }
@@ -1675,26 +1677,10 @@ pub(in crate::exec) fn cast_time<'a>(
     us.map_or(EvalValue::Null, |us| EvalValue::Time(round_to(us, fsp)))
 }
 
-/// The precision written in `NOW(3)` or `CAST(x AS TIME(2))`.
-pub(in crate::exec) fn written_precision(expr: &Expr<'_>) -> Option<u8> {
-    match &expr.kind {
-        ExprKind::Cast {
-            target: CastType::Time(fsp) | CastType::DateTime(fsp),
-            ..
-        } => Some(*fsp),
-        ExprKind::FuncCall { name, args } => {
-            let current = FUNCTIONS
-                .iter()
-                .filter(|f| f.names.iter().any(|n| name.eq_ignore_ascii_case(n)))
-                .any(|f| std::ptr::fn_addr_eq(f.eval, now as Eval));
-            match args.first().map(|a| &a.kind) {
-                Some(ExprKind::IntLit(n)) if current => u8::try_from(*n).ok(),
-                None if current => Some(0),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+pub(in crate::exec) fn is_time_function(name: &str) -> bool {
+    FUNCTIONS
+        .iter()
+        .any(|f| f.names.iter().any(|n| name.eq_ignore_ascii_case(n)))
 }
 
 /// The text of a temporal value with exactly `fsp` fractional digits.
@@ -1711,8 +1697,6 @@ pub(in crate::exec) fn with_precision(mut text: String, fsp: u8) -> String {
     }
     text
 }
-
-type Eval = for<'c, 'a> fn(&mut Call<'c, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError>;
 
 // ---------------------------------------------------------------------------
 // Result types

@@ -504,8 +504,11 @@ fn block_b1_union_and_cast_convert_semantics() {
         ]]
     );
 
-    // Strict mode invalid cast (1292) & out-of-range UNSIGNED (1264).
-    assert_err_code(&mut s, "SELECT CAST('not_a_number' AS SIGNED)", 1292);
+    // A string that is no number is 0 with a warning, as in MySQL 8.4.
+    assert_eq!(
+        query_scalar(&mut s, "SELECT CAST('not_a_number' AS SIGNED)"),
+        Value::BigInt(0)
+    );
     // As in MySQL 8.4, a date that cannot be read is NULL with a warning, and a negative integer
     // is read as its two's complement.
     assert_eq!(

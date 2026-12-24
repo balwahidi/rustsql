@@ -90,6 +90,7 @@ fn kind_of(args: &[ArgType<'_, '_>]) -> Kind {
 fn extremum_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
     let not_null = args.iter().all(|a| a.not_null);
     let chars = args.iter().map(ArgType::chars).max().unwrap_or(0);
+    let fsp = args.iter().map(|a| a.fsp).max().unwrap_or(0);
     let new = |col| ResultType::new(col, not_null);
     Ok(match kind_of(args) {
         Kind::Integer { unsigned: false } => new(ColumnType::BigInt).len(chars),
@@ -97,8 +98,8 @@ fn extremum_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
         Kind::Decimal { precision, scale } => new(ColumnType::Decimal { precision, scale }),
         Kind::Double => ResultType::double(not_null),
         Kind::Date => new(ColumnType::Date),
-        Kind::DateTime => new(ColumnType::DateTime),
-        Kind::Time => new(ColumnType::Time),
+        Kind::DateTime => new(ColumnType::DateTime).decimals(fsp),
+        Kind::Time => new(ColumnType::Time).decimals(fsp),
         Kind::Text { binary: false } => new(ColumnType::Varchar(chars)),
         Kind::Text { binary: true } => new(ColumnType::VarBinary(chars)),
     })

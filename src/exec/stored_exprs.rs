@@ -103,9 +103,42 @@ fn eval(
     label: &str,
 ) -> Result<EvalValue<'static>, SqlError> {
     let expr = parsed(sql)?;
-    let config = config();
-    let ctx = EvalCtx {
-        config: &config,
+    let _guard = stmt_env::enter(StmtEnv {
+        stored_expression: true,
+        ..stmt_env::get()
+    });
+    let value = eval_expr_inner(
+        &expr,
+        Some(scope),
+        EvalSource::Row(row),
+        None,
+        context(&config()),
+        &[],
+        label,
+    )?;
+    Ok(value.into_owned())
+}
+
+/// Evaluates for a row that is written: with `strict`, a value that is read only in part is an
+/// error. Otherwise the session gets the warnings.
+fn eval_for_write(
+    scope: &QueryScope,
+    row: &[Value],
+    sql: &str,
+    label: &str,
+    strict: bool,
+) -> (Result<EvalValue<'static>, SqlError>, Vec<(u16, String)>) {
+    let functions = &config().functions;
+    functions.take_warnings();
+    functions.set_strict_writes(strict);
+    let value = eval(scope, row, sql, label);
+    functions.set_strict_writes(false);
+    (value, functions.take_warnings())
+}
+
+fn context(config: &SessionConfig) -> EvalCtx<'_> {
+    EvalCtx {
+        config,
         autocommit: true,
         cancel_flag: None,
         deadline: None,
@@ -121,17 +154,11 @@ fn eval(
         spill_arena: None,
         trigger_rows: None,
         text_rows: None,
-    };
-    let value = eval_expr_inner(
-        &expr,
-        Some(scope),
-        EvalSource::Row(row),
-        None,
-        ctx,
-        &[],
-        label,
-    )?;
-    Ok(value.into_owned())
+    }
+}
+
+fn is_strict(config: &SessionConfig) -> bool {
+    config.strict_mode && !config.functions.ignores_errors()
 }
 
 /// Evaluates a functional index expression against a table row and coerces to `inferred_type`.
@@ -178,26 +205,135 @@ pub(crate) fn eval_index_expr_value(
     coerce_for_column(raw, &synth, 1, true)
 }
 
-/// Computes all generated columns (`VIRTUAL` and `STORED`) in ascending column order so later
-/// generated columns observe earlier computed generated columns.
+/// Where the row comes from whose generated columns are computed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Inserted,
+    /// A column that keeps its value gives neither an error nor a warning: the statement does not
+    /// have to change what it depends on.
+    Updated,
+    /// The same for `ALTER TABLE`, which does not look at the values of a `VIRTUAL` column.
+    Altered,
+    /// `ALTER TABLE` adds the last column; the others are as they were.
+    Added,
+}
+
+/// Computes all generated columns (`VIRTUAL` and `STORED`) of an updated row in ascending column
+/// order so later generated columns observe earlier computed generated columns.
 pub(crate) fn compute_generated_columns(
     schema: &TableSchema,
     row: &mut [Value],
-    strict_mode: bool,
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    compute(schema, row, config, Origin::Updated)
+}
+
+pub(crate) fn compute_inserted_columns(
+    schema: &TableSchema,
+    row: &mut [Value],
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    compute(schema, row, config, Origin::Inserted)
+}
+
+pub(crate) fn compute_altered_columns(
+    schema: &TableSchema,
+    row: &mut [Value],
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    compute(schema, row, config, Origin::Altered)
+}
+
+pub(crate) fn compute_added_column(
+    schema: &TableSchema,
+    row: &mut [Value],
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    compute(schema, row, config, Origin::Added)
+}
+
+fn compute(
+    schema: &TableSchema,
+    row: &mut [Value],
+    config: &SessionConfig,
+    origin: Origin,
 ) -> Result<(), SqlError> {
     if !schema.has_generated_column() {
         return Ok(());
     }
+    let label = "generated column function";
     let scope = scope_of(schema);
     for (i, col) in schema.columns.iter().enumerate() {
-        if let Some(generated) = &col.generated {
-            let raw = eval(
-                &scope,
-                row,
-                &generated.expr_sql,
-                "generated column function",
-            )?;
-            row[i] = coerce_for_column(raw, col, 1, strict_mode)?;
+        let Some(generated) = &col.generated else {
+            continue;
+        };
+        if origin == Origin::Added && i + 1 < schema.columns.len() {
+            continue;
+        }
+        let sql = &generated.expr_sql;
+        let store = |raw| coerce_dml(raw, col, 1, config.strict_mode, context(config));
+        let unseen = col.is_virtual() && matches!(origin, Origin::Altered | Origin::Added);
+        let strict = is_strict(config) && !unseen;
+        let (raw, warnings) = eval_for_write(&scope, row, sql, label, strict);
+        let (value, error) = match raw {
+            Ok(raw) => (store(raw)?, None),
+            Err(error) => {
+                let value = eval(&scope, row, sql, label).and_then(store)?;
+                (value, Some(error))
+            }
+        };
+        let kept = matches!(origin, Origin::Updated | Origin::Altered) && value == row[i];
+        if !unseen && !kept {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            for (code, message) in warnings {
+                config.functions.warn(code, message);
+            }
+        }
+        row[i] = value;
+    }
+    Ok(())
+}
+
+/// The same for a row that another call writes, which gives the warnings.
+pub(crate) fn preview_generated_columns(
+    schema: &TableSchema,
+    row: &mut [Value],
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    let seen = config.functions.warning_count();
+    let result = compute_generated_columns(schema, row, config);
+    config.functions.truncate_warnings(seen);
+    result
+}
+
+/// Whether the functional indexes can hold the row: a value that the expression reads only in part
+/// is an error in strict mode and a warning otherwise. A row that is already there can be deleted.
+pub(crate) fn check_index_parts(
+    schema: &TableSchema,
+    row: &[Value],
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    for index in &schema.indexes {
+        if index.is_plain_col_index() || index.is_fulltext() {
+            continue;
+        }
+        for part in &index.key_parts {
+            let IndexKeyPart::Expr { expr_sql, .. } = part else {
+                continue;
+            };
+            let (value, _) =
+                eval_for_write(&scope_of(schema), row, expr_sql, "functional index", true);
+            if let Err(error) = value
+                && matches!(error.errno, 1264 | 1292 | 3155 | 3156)
+            {
+                let error = SqlError::functional_index_truncated(&index.name);
+                if is_strict(config) {
+                    return Err(error);
+                }
+                config.functions.warn(error.errno, error.message);
+            }
         }
     }
     Ok(())
@@ -285,6 +421,47 @@ pub(super) fn index_varies(schema: &TableSchema, index: &IndexDef) -> bool {
             }
             IndexKeyPart::Expr { expr_sql, .. } => varies(schema, expr_sql, env),
         })
+}
+
+/// Whether a key of the index is made from the text of a time with a fraction. Keys keep the form
+/// that they always had, `05.120000` and `05` for a `DATETIME(3)`, so that the indexes of existing
+/// databases stay valid. A query computes `05.120` and `05.000` and cannot look for them there.
+pub(super) fn index_prints_times(schema: &TableSchema, index: &IndexDef) -> bool {
+    let has_fraction = |c: &ColumnDef| c.temporal_fsp > 0;
+    index.key_parts.iter().any(|part| match part {
+        IndexKeyPart::Column { .. } => false,
+        IndexKeyPart::Expr { expr_sql, .. } => {
+            schema.columns.iter().any(has_fraction)
+                && parsed(expr_sql).map_or(true, |expr| prints_times(&expr, &scope_of(schema)))
+        }
+    })
+}
+
+fn prints_times(expr: &Expr<'_>, scope: &QueryScope) -> bool {
+    let config = config();
+    let ctx = context(&config);
+    let is_time = |e: &Expr<'_>| {
+        infer_expr_type(e, Some(scope), None, None, None, ctx, &[], 0).is_ok_and(|(t, _)| {
+            matches!(
+                t,
+                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+            )
+        })
+    };
+    let has_fraction = |e: &Expr<'_>| {
+        infer_expr_temporal_fsp(e, Some(scope), None, None, None, None, Some(ctx), &[], 0) > 0
+    };
+    let reads_text = match &expr.kind {
+        ExprKind::FuncCall { name, .. } => !functions::datetime::is_time_function(name),
+        ExprKind::Case { .. } | ExprKind::Like { .. } | ExprKind::Regexp { .. } => true,
+        _ => reads_a_string(expr),
+    };
+    let reads_text = reads_text && !is_time(expr);
+    let mut found = false;
+    scan::for_each_operand(expr, &mut |e| {
+        found = found || (reads_text && is_time(e) && has_fraction(e)) || prints_times(e, scope);
+    });
+    found
 }
 
 /// For an index that [varies](index_varies), `row` as the index sees it, and the settings to

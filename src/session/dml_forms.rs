@@ -13,6 +13,7 @@ pub(super) struct SqlPrepared {
     /// Where its unqualified tables are looked up.
     prepare_db: Option<String>,
     num_params: usize,
+    param_types: Vec<Option<crate::exec::ParamType>>,
     /// Its share of the server's `Prepared_stmt_count`.
     _slot: Option<crate::binary_proto::PreparedStmtSlot>,
 }
@@ -112,6 +113,7 @@ impl Session {
             _ => {}
         }
         let (num_params, _) = self.prepare_statement(&sql)?;
+        let param_types = self.config.functions.take_param_types();
         let slot = match (&self.observability, &self.runtime_config) {
             (Some(observability), Some(config)) => Some(
                 observability
@@ -126,6 +128,7 @@ impl Session {
                 sql,
                 prepare_db: self.config.database.clone(),
                 num_params,
+                param_types,
                 _slot: slot,
             },
         );
@@ -145,7 +148,7 @@ impl Session {
             return Err(incorrect_execute_arguments());
         }
         let (sql, prepare_db) = (prepared.sql.clone(), prepared.prepare_db.clone());
-        let params: Vec<Value> = {
+        let mut params: Vec<Value> = {
             let vars = self.user_vars.borrow();
             using
                 .iter()
@@ -156,6 +159,7 @@ impl Session {
                 })
                 .collect()
         };
+        crate::exec::bind_param_types(&prepared.param_types, &mut params);
         let strings: Vec<bool> = params
             .iter()
             .map(|value| matches!(value, Value::Text(_)))

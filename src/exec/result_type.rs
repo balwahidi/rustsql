@@ -1,4 +1,5 @@
-//! The one result type of `CASE`, `IF`, `IFNULL` and `COALESCE`.
+//! The one result type of `CASE`, `IF`, `IFNULL` and `COALESCE`, and of `LAG` and `LEAD` with a
+//! default.
 //!
 //! These give the value of one of their branches, converted to the type that all branches have in
 //! common. Without the conversion, `COALESCE(int_column, double_column) / 3` would be a `DECIMAL`
@@ -74,6 +75,25 @@ impl CommonType {
             ColumnType::DateTime => Self::DateTime,
             _ => Self::AsIs,
         })
+    }
+
+    /// The same with `text`, which gives a temporal value as a string.
+    pub(super) fn convert_with<'a>(
+        self,
+        value: EvalValue<'a>,
+        text: impl FnOnce(EvalValue<'a>) -> EvalValue<'a>,
+    ) -> EvalValue<'a> {
+        match (self, value) {
+            (Self::Text(collation), v @ (EvalValue::DateTime(_) | EvalValue::Time(_))) => {
+                match text(v) {
+                    EvalValue::Text(s) if collation == Collation::Binary => {
+                        EvalValue::Bytes(Cow::Owned(s.into_owned().into_bytes()))
+                    }
+                    v => as_text_result(v, collation),
+                }
+            }
+            (common, v) => common.convert(v),
+        }
     }
 
     pub(super) fn convert(self, value: EvalValue<'_>) -> EvalValue<'_> {
@@ -166,10 +186,12 @@ fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
     }
 }
 
-/// Converts the value of one of the `branches` to the result type of the whole expression.
+/// Converts `val`, the value of `chosen`, to the result type of the whole expression, which gives one
+/// of the `branches`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
     val: EvalValue<'a>,
+    chosen: &Expr<'_>,
     branches: impl Iterator<Item = &'x Expr<'e>> + Clone,
     digits: Digits,
     scope: Option<&QueryScope>,
@@ -181,16 +203,32 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
     if !is_not_text(&val) {
         return Ok(val);
     }
+    let result = common_type(branches, digits, scope, aliases, ctx, params, subq)?;
+    Ok(result.convert_with(val, |v| {
+        subq_string_operand(chosen, v, scope, aliases, ctx, params, subq)
+    }))
+}
+
+/// The type that all `branches` have in common, whatever they contain.
+pub(super) fn common_type<'e: 'x, 'x>(
+    branches: impl Iterator<Item = &'x Expr<'e>> + Clone,
+    digits: Digits,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
+) -> Result<CommonType, SqlError> {
     let collation = text_result_collation(branches.clone(), &mut |e| {
         operand_collation(e, scope, aliases, ctx, params, subq)
     })?;
     if let Some(collation) = collation {
-        return Ok(as_text_result(val, collation));
+        return Ok(CommonType::Text(collation));
     }
     let known = subq.as_deref().map(|sq| (&*sq.store, sq.ctes, sq.depth));
     let outer = subq.as_deref().and_then(|sq| sq.outer);
     let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
-    let result = CommonType::of(
+    CommonType::of(
         branches,
         digits,
         scope,
@@ -199,6 +237,5 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
         ctx,
         params,
         &mut |_| Ok(numeric),
-    )?;
-    Ok(result.convert(val))
+    )
 }

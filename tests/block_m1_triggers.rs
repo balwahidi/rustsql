@@ -999,9 +999,9 @@ fn m1_definer_privileges_show_and_info_schema_filtering() {
     exec_ok(&mut root, "REVOKE TRIGGER ON app.orders FROM 'trig_u'@'%'");
     assert!(query_rows(&mut trig, "SHOW TRIGGERS FROM app").is_empty());
 
-    // SHOW CREATE TRIGGER & SHOW TRIGGERS column counts (6 and 11).
+    // SHOW CREATE TRIGGER & SHOW TRIGGERS column counts (7 and 11).
     let (sc_cols, sc_rows) = query_cols_and_rows(&mut root, "SHOW CREATE TRIGGER ai_orders");
-    assert_eq!(sc_cols.len(), 6, "{sc_cols:?}");
+    assert_eq!(sc_cols.len(), 7, "{sc_cols:?}");
     assert_eq!(sc_rows.len(), 1);
     let (st_cols, st_rows) =
         query_cols_and_rows(&mut root, "SHOW TRIGGERS FROM app WHERE `Table` = 'orders'");

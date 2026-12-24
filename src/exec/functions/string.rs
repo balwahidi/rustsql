@@ -238,12 +238,11 @@ fn export_set(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>,
 }
 
 fn insert(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {
-    let (Some(s), Some(pos), Some(len), Some(new)) = (
-        call.string(0)?,
-        call.int_arg(1)?,
-        call.int_arg(2)?,
-        call.string(3)?,
-    ) else {
+    let Some(s) = call.string(0)? else {
+        return Ok(EvalValue::Null);
+    };
+    let (Some(pos), Some(len), Some(new)) = (call.int_arg(1)?, call.int_arg(2)?, call.string(3)?)
+    else {
         return Ok(EvalValue::Null);
     };
     let bounds = s.boundaries();

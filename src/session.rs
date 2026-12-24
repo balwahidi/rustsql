@@ -62,8 +62,9 @@ use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
     EvalValue, KeyRange, QueryScope, QueryStore, RowSettings, SnapshotReadCtx, StatementOutcome,
     TextRows, TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
-    check_constraint_references_column, classify_param_shapes, client_rows, coerce_dml,
-    coerce_for_column, compute_generated_columns, eval_check_constraints,
+    check_constraint_references_column, check_index_parts, classify_param_shapes, client_rows,
+    coerce_dml, coerce_for_column, compute_added_column, compute_altered_columns,
+    compute_generated_columns, compute_inserted_columns, eval_check_constraints,
     eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
     eval_scoped_expr, eval_single_table_expr, eval_single_table_expr_with_alias,
     eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
@@ -72,16 +73,16 @@ use crate::exec::{
     execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
-    materialize_virtual_columns_storage, plan_dml_row_ranges, project_locked_rows,
-    retain_matching_rows, rewrite_check_constraint_column, rewrite_check_constraint_table,
-    rows_are_in_stored_form, single_table_scope, sort_keyed_join_rows_for_select, sql_like_match,
-    try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
-    validate_deterministic_expr, validate_multi_table_expr_with_store,
-    validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
-    validate_single_table_expr, validate_single_table_expr_with_alias,
-    validate_single_table_where_collecting_outer_spans, validate_single_table_where_with_store,
-    validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr,
-    validate_upsert_expr,
+    materialize_virtual_columns_storage, plan_dml_row_ranges, preview_generated_columns,
+    project_locked_rows, retain_matching_rows, rewrite_check_constraint_column,
+    rewrite_check_constraint_table, rows_are_in_stored_form, single_table_scope,
+    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
+    try_extract_dml_point_pk, validate_check_constraint_expr, validate_deterministic_expr,
+    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
+    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
+    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
+    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
+    validate_stored_check_constraint_expr, validate_upsert_expr,
 };
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -3427,7 +3428,10 @@ impl Session {
                 ));
             }
             self.check_stmt_privileges(&stmt)?;
-            self.validate_prepared_stmt(&stmt, num_params)
+            let functions = self.config.functions.clone();
+            functions.collect_param_types(num_params, || {
+                self.validate_prepared_stmt(&stmt, num_params)
+            })
         })();
 
         match res {
@@ -6332,18 +6336,21 @@ impl Session {
             return Err(err);
         }
 
-        if self.config.strict_mode
-            && matches!(
-                stmt,
-                Statement::Insert(_)
-                    | Statement::Update(_)
-                    | Statement::Delete(_)
-                    | Statement::MultiUpdate(_)
-                    | Statement::MultiDelete(_)
-            )
-        {
+        let writes_rows = match stmt {
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::MultiUpdate(_)
+            | Statement::MultiDelete(_)
+            | Statement::LoadData(_) => true,
+            Statement::CreateTable(c) => c.source.is_some(),
+            _ => false,
+        };
+        if self.config.strict_mode && writes_rows {
             self.config.functions.set_strict_writes(true);
         }
+        let null_rule = dml_syntax::null_rule(stmt, self.config.strict_mode);
+        self.config.functions.set_null_rule(null_rule);
         let is_table_ddl = matches!(
             stmt,
             Statement::CreateTable(_)
@@ -8318,7 +8325,7 @@ impl Session {
 
     fn exec_show_create_view(&self, target: &QualifiedTable<'_>) -> Result<QueryOutput, SqlError> {
         if let Some((_, view)) = self.lookup_view_def_qualified(target)? {
-            let ddl = view.render_create_view_ddl();
+            let ddl = view.show_create_view_ddl();
             return Ok(QueryOutput::Rows {
                 columns: vec![
                     ColumnMeta::new("View", "", ColumnType::Varchar(64), true, false),
@@ -14231,13 +14238,10 @@ impl Session {
                 || (stmt.mode == InsertMode::Replace && resolved.triggers.has_delete())
                 || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update());
             if needs_trigs {
-                return self.exec_insert_with_triggers(
-                    stmt,
-                    params,
-                    pre_materialized,
-                    None,
-                    resolved,
-                );
+                let outcome =
+                    self.exec_insert_with_triggers(stmt, params, pre_materialized, None, resolved)?;
+                self.report_insert(stmt, &outcome);
+                return Ok(outcome);
             }
         }
         let strict_mode = self.config.strict_mode;
@@ -14438,6 +14442,10 @@ impl Session {
         self.last_info = None;
         // `IGNORE` and the warnings of coercion are kept per statement.
         self.config.functions.begin_statement(self.last_insert_id);
+        // Without `REPLACE`, a bad argument of a function is a warning, as in MySQL.
+        if self.config.strict_mode && stmt.duplicate_mode == LoadDataDuplicateMode::Replace {
+            self.config.functions.set_strict_writes(true);
+        }
         let res = (|| {
             // Block R3: re-check read_only/super_read_only after upload completes.
             if let Some(opt) = self.read_only_block_option() {
@@ -17007,6 +17015,7 @@ fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
     } else {
         match schema.column_default(col_idx) {
             None | Some(Value::Null) => Value::Null,
+            Some(bits @ Value::Bit { .. }) => Value::Text(crate::catalog::format_sql_literal(bits)),
             Some(val) => Value::Text(val.to_string()),
         }
     }
@@ -17671,12 +17680,8 @@ fn apply_load_assignments(
     for slot in &plan.target_slots {
         if let LoadDataSlot::ColSlot(pos) = slot {
             let idx = plan.insert_col_indices[*pos];
-            row[idx] = load_expression_value(
-                &row_vals[*pos],
-                &plan.schema.columns[idx],
-                row_num,
-                ctx.config.strict_mode,
-            )?;
+            row[idx] =
+                load_expression_value(&row_vals[*pos], &plan.schema.columns[idx], row_num, ctx)?;
         }
     }
     for (assign, &(col_idx, col_slot)) in stmt.set_assignments.iter().zip(&plan.set_slots) {
@@ -17703,7 +17708,7 @@ fn apply_load_assignments(
                 value
             }
         };
-        row[col_idx] = load_expression_value(&value, col, row_num, ctx.config.strict_mode)?;
+        row[col_idx] = load_expression_value(&value, col, row_num, ctx)?;
         row_vals[col_slot] = value;
     }
     Ok(())
@@ -17743,12 +17748,18 @@ fn load_expression_value(
     value: &Value,
     col: &ColumnDef,
     row: usize,
-    strict: bool,
+    ctx: EvalCtx<'_>,
 ) -> Result<Value, SqlError> {
     if matches!(value, Value::Null) {
         return Ok(Value::Null);
     }
-    coerce_for_column(sql_value_to_eval_value(value.clone()), col, row, strict)
+    let functions = &ctx.config.functions;
+    let seen = functions.warning_count();
+    let value = sql_value_to_eval_value(value.clone());
+    let value = coerce_dml(value, col, row, ctx.config.strict_mode, ctx);
+    // Storing the row gives the warnings.
+    functions.truncate_warnings(seen);
+    value
 }
 
 fn resolve_load_insert_default_value(
@@ -22312,45 +22323,51 @@ fn build_information_schema_tables(
             Value::Null,
             Value::Text("OLD".to_owned()),
             Value::Text("NEW".to_owned()),
-            Value::DateTime(t.created_utc_us),
+            t.created(),
             Value::Text(t.sql_mode.clone()),
-            Value::Text(t.definer.clone()),
+            Value::Text(t.definer_account()),
             Value::Text(t.character_set_client.clone()),
             Value::Text(t.collation_connection.clone()),
             Value::Text(t.database_collation.clone()),
         ]);
     }
-    out.insert(
-        "TRIGGERS".to_owned(),
-        make_virtual_table(
-            "TRIGGERS",
-            &[
-                ("TRIGGER_CATALOG", ColumnType::Varchar(64), true),
-                ("TRIGGER_SCHEMA", ColumnType::Varchar(64), true),
-                ("TRIGGER_NAME", ColumnType::Varchar(64), true),
-                ("EVENT_MANIPULATION", ColumnType::Varchar(6), true),
-                ("EVENT_OBJECT_CATALOG", ColumnType::Varchar(64), true),
-                ("EVENT_OBJECT_SCHEMA", ColumnType::Varchar(64), true),
-                ("EVENT_OBJECT_TABLE", ColumnType::Varchar(64), true),
-                ("ACTION_ORDER", ColumnType::BigInt, true),
-                ("ACTION_CONDITION", ColumnType::Text, false),
-                ("ACTION_STATEMENT", ColumnType::Text, true),
-                ("ACTION_ORIENTATION", ColumnType::Varchar(3), true),
-                ("ACTION_TIMING", ColumnType::Varchar(6), true),
-                ("ACTION_REFERENCE_OLD_TABLE", ColumnType::Varchar(64), false),
-                ("ACTION_REFERENCE_NEW_TABLE", ColumnType::Varchar(64), false),
-                ("ACTION_REFERENCE_OLD_ROW", ColumnType::Varchar(3), true),
-                ("ACTION_REFERENCE_NEW_ROW", ColumnType::Varchar(3), true),
-                ("CREATED", ColumnType::DateTime, true),
-                ("SQL_MODE", ColumnType::Text, true),
-                ("DEFINER", ColumnType::Varchar(288), true),
-                ("CHARACTER_SET_CLIENT", ColumnType::Varchar(64), true),
-                ("COLLATION_CONNECTION", ColumnType::Varchar(64), true),
-                ("DATABASE_COLLATION", ColumnType::Varchar(64), true),
-            ],
-            trigger_rows,
-        ),
+    let mut triggers = make_virtual_table(
+        "TRIGGERS",
+        &[
+            ("TRIGGER_CATALOG", ColumnType::Varchar(64), true),
+            ("TRIGGER_SCHEMA", ColumnType::Varchar(64), true),
+            ("TRIGGER_NAME", ColumnType::Varchar(64), true),
+            ("EVENT_MANIPULATION", ColumnType::Varchar(6), true),
+            ("EVENT_OBJECT_CATALOG", ColumnType::Varchar(64), true),
+            ("EVENT_OBJECT_SCHEMA", ColumnType::Varchar(64), true),
+            ("EVENT_OBJECT_TABLE", ColumnType::Varchar(64), true),
+            ("ACTION_ORDER", ColumnType::BigInt, true),
+            ("ACTION_CONDITION", ColumnType::Text, false),
+            ("ACTION_STATEMENT", ColumnType::Text, true),
+            ("ACTION_ORIENTATION", ColumnType::Varchar(3), true),
+            ("ACTION_TIMING", ColumnType::Varchar(6), true),
+            ("ACTION_REFERENCE_OLD_TABLE", ColumnType::Varchar(64), false),
+            ("ACTION_REFERENCE_NEW_TABLE", ColumnType::Varchar(64), false),
+            ("ACTION_REFERENCE_OLD_ROW", ColumnType::Varchar(3), true),
+            ("ACTION_REFERENCE_NEW_ROW", ColumnType::Varchar(3), true),
+            ("CREATED", ColumnType::DateTime, true),
+            ("SQL_MODE", ColumnType::Text, true),
+            ("DEFINER", ColumnType::Varchar(288), true),
+            ("CHARACTER_SET_CLIENT", ColumnType::Varchar(64), true),
+            ("COLLATION_CONNECTION", ColumnType::Varchar(64), true),
+            ("DATABASE_COLLATION", ColumnType::Varchar(64), true),
+        ],
+        trigger_rows,
     );
+    if let Some(created) = triggers
+        .schema
+        .columns
+        .iter_mut()
+        .find(|c| c.name == "CREATED")
+    {
+        created.temporal_fsp = 2;
+    }
+    out.insert("TRIGGERS".to_owned(), triggers);
 
     out
 }
@@ -22651,10 +22668,12 @@ fn estimate_table_locator_bytes(schema: &TableSchema) -> usize {
 
 pub(crate) fn validate_index_key_parts(
     schema: &TableSchema,
+    name: Option<&Ident<'_>>,
     key_parts_ast: &[IndexKeyPartAst<'_>],
     kind: IndexKind,
     no_backslash_escapes: bool,
 ) -> Result<(Vec<IndexKeyPart>, Vec<usize>), SqlError> {
+    let name = name.map_or("functional_index", |n| n.name.as_ref());
     let mut parts = Vec::with_capacity(key_parts_ast.len());
     let mut col_indices = Vec::new();
     let mut has_prefix_or_expr = false;
@@ -22750,8 +22769,8 @@ pub(crate) fn validate_index_key_parts(
                 has_prefix_or_expr = true;
                 let _refs = validate_deterministic_expr(
                     expr,
-                    schema,
-                    &DeterministicExprContext::FunctionalIndex,
+                    Some(schema),
+                    &DeterministicExprContext::FunctionalIndex(name),
                 )?;
                 let (inferred_type, collation) = infer_functional_index_expr_type(schema, expr)?;
                 byte_budget =
@@ -22860,26 +22879,12 @@ pub(crate) fn validate_all_generated_columns(
         let expr = crate::parser::parse_expr_standalone(&g.expr_sql, &cfg)?;
         let col_deps = validate_deterministic_expr(
             &expr,
-            schema,
+            Some(schema),
             &DeterministicExprContext::GeneratedCol(&col.name),
         )?;
         for &d in &col_deps {
-            if d == idx {
-                return Err(SqlError::generated_col_dependency(
-                    &col.name,
-                    "cannot refer to itself",
-                    span,
-                ));
-            }
-            if d > idx && schema.columns[d].is_generated() {
-                return Err(SqlError::generated_col_dependency(
-                    &col.name,
-                    &format!(
-                        "cannot refer to generated column '{}' defined later",
-                        schema.columns[d].name
-                    ),
-                    span,
-                ));
+            if d == idx || (d > idx && schema.columns[d].is_generated()) {
+                return Err(SqlError::generated_col_defined_later(span));
             }
         }
         deps[idx] = col_deps;
@@ -22890,20 +22895,15 @@ pub(crate) fn validate_all_generated_columns(
         u: usize,
         deps: &[Vec<usize>],
         state: &mut [u8],
-        schema: &TableSchema,
         span: Option<Span>,
     ) -> Result<(), SqlError> {
         state[u] = 1;
         for &v in &deps[u] {
             if state[v] == 1 {
-                return Err(SqlError::generated_col_dependency(
-                    &schema.columns[u].name,
-                    "contains a cyclic dependency",
-                    span,
-                ));
+                return Err(SqlError::generated_col_defined_later(span));
             }
             if state[v] == 0 {
-                dfs(v, deps, state, schema, span)?;
+                dfs(v, deps, state, span)?;
             }
         }
         state[u] = 2;
@@ -22911,7 +22911,7 @@ pub(crate) fn validate_all_generated_columns(
     }
     for i in 0..schema.columns.len() {
         if state[i] == 0 && schema.columns[i].is_generated() {
-            dfs(i, &deps, &mut state, schema, span)?;
+            dfs(i, &deps, &mut state, span)?;
         }
     }
     let pk_cols = schema.pk_cols();
@@ -23684,6 +23684,7 @@ fn validate_create_table_local<'a>(
     for tidx in &stmt.table_indexes {
         let (key_parts, col_indices) = validate_index_key_parts(
             &schema,
+            tidx.name.as_ref(),
             &tidx.key_parts,
             tidx.kind,
             ctx.config.no_backslash_escapes,
@@ -23810,8 +23811,13 @@ fn build_validated_index_def(
     if idx_name.eq_ignore_ascii_case("PRIMARY") || schema.find_index(idx_name).is_some() {
         return Err(SqlError::duplicate_key_name(idx_name, Some(stmt.name.span)));
     }
-    let (key_parts, cols) =
-        validate_index_key_parts(schema, &stmt.key_parts, stmt.kind, no_backslash_escapes)?;
+    let (key_parts, cols) = validate_index_key_parts(
+        schema,
+        Some(&stmt.name),
+        &stmt.key_parts,
+        stmt.kind,
+        no_backslash_escapes,
+    )?;
     Ok(IndexDef {
         name: idx_name.to_owned(),
         columns: cols,
@@ -23954,7 +23960,7 @@ fn build_index_def_for_alter(
     no_backslash_escapes: bool,
 ) -> Result<IndexDef, SqlError> {
     let (key_parts, cols) =
-        validate_index_key_parts(schema, key_parts_ast, kind, no_backslash_escapes)?;
+        validate_index_key_parts(schema, name, key_parts_ast, kind, no_backslash_escapes)?;
     let idx_name = match name {
         Some(ident) => {
             if ident.name.eq_ignore_ascii_case("PRIMARY")
@@ -24041,8 +24047,8 @@ fn validate_drop_column_safety(
     for chk in &schema.check_constraints {
         if check_constraint_references_column(&chk.expr_sql, &col_def.name) {
             return Err(SqlError::check_constraint_uses_column(
-                &col_def.name,
                 &chk.name,
+                &col_def.name,
                 Some(col_ident.span),
             ));
         }
@@ -24057,7 +24063,6 @@ fn validate_drop_column_safety(
         {
             return Err(SqlError::generated_col_drop_dep(
                 &col_def.name,
-                &other_col.name,
                 Some(col_ident.span),
             ));
         }
@@ -24070,7 +24075,6 @@ fn validate_drop_column_safety(
             {
                 return Err(SqlError::drop_column_used_by_functional_index(
                     &col_def.name,
-                    &idx.name,
                     Some(col_ident.span),
                 ));
             }
@@ -24954,8 +24958,8 @@ pub(crate) fn plan_modify_or_change_column(
                         let expr = crate::parser::parse_expr_standalone(expr_sql, &parse_cfg)?;
                         let _refs = validate_deterministic_expr(
                             &expr,
-                            &new_schema,
-                            &DeterministicExprContext::FunctionalIndex,
+                            Some(&new_schema),
+                            &DeterministicExprContext::FunctionalIndex(&idx.name),
                         )?;
                         let (new_ty, new_coll) =
                             infer_functional_index_expr_type(&new_schema, &expr)?;
@@ -25006,7 +25010,7 @@ pub(crate) fn plan_modify_or_change_column(
             })?;
         }
         if new_schema.has_generated_column() {
-            compute_generated_columns(&new_schema, &mut row, ctx.config.strict_mode)?;
+            compute_altered_columns(&new_schema, &mut row, ctx.config)?;
         }
         eval_check_constraints(&new_schema, &row, ctx, None)?;
         if new_col_def.auto_increment
@@ -25692,7 +25696,7 @@ fn exec_alter_table_action_persistent(
                     let mut rebuilt_rows = Vec::with_capacity(existing.len());
                     for (_, mut row) in existing {
                         row.push(Value::Null);
-                        compute_generated_columns(&new_schema, &mut row, ctx.config.strict_mode)?;
+                        compute_added_column(&new_schema, &mut row, ctx.config)?;
                         eval_check_constraints(&new_schema, &row, ctx, None)?;
                         rebuilt_rows.push(row);
                     }
@@ -26741,7 +26745,7 @@ fn exec_alter_table_action_in_memory(
                         for row in tbl.rows.values() {
                             let mut r = row.clone();
                             r.push(Value::Null);
-                            compute_generated_columns(&new_schema, &mut r, ctx.config.strict_mode)?;
+                            compute_added_column(&new_schema, &mut r, ctx.config)?;
                             eval_check_constraints(&new_schema, &r, ctx, None)?;
                             rows.push(r);
                         }
@@ -27858,11 +27862,7 @@ fn plan_update_with_fks_in_memory(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(
-                                    child_schema,
-                                    &mut next_row,
-                                    ctx.config.strict_mode,
-                                )?;
+                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid = (child_table.layout_mode == TableLayoutMode::RowId)
                                     .then_some(1u64);
@@ -28252,11 +28252,7 @@ fn plan_update_with_fks_persistent(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(
-                                    child_schema,
-                                    &mut next_row,
-                                    ctx.config.strict_mode,
-                                )?;
+                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid =
                                     (*child_layout == TableLayoutMode::RowId).then_some(1u64);
@@ -28672,7 +28668,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, nrow, ctx.config.strict_mode)?;
+                compute_generated_columns(&tbl.schema, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -28848,7 +28844,7 @@ fn plan_multi_delete_with_fks_in_memory(
                                     compute_generated_columns(
                                         gc_schema,
                                         &mut next_row,
-                                        ctx.config.strict_mode,
+                                        ctx.config,
                                     )?;
                                 }
                                 matched_updates.push((ck, orig_crow, cur_row, next_row));
@@ -28890,7 +28886,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, &mut new_row, ctx.config.strict_mode)?;
+                compute_generated_columns(&tbl.schema, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(&tbl.schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(&tbl.schema, &old_row).map_err(SqlError::from)?;
@@ -29148,7 +29144,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -29340,7 +29336,7 @@ fn plan_multi_delete_with_fks_persistent(
                                     compute_generated_columns(
                                         gc_schema,
                                         &mut next_row,
-                                        ctx.config.strict_mode,
+                                        ctx.config,
                                     )?;
                                 }
                                 matched_updates.push((ck, orig_crow, cur_row, next_row));
@@ -29388,7 +29384,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
@@ -29894,8 +29890,9 @@ fn compute_upsert_updated_row(
         ctx,
     );
     if schema.has_generated_column() {
-        compute_generated_columns(schema, &mut updated_row, strict_mode)?;
+        compute_generated_columns(schema, &mut updated_row, ctx.config)?;
     }
+    check_index_parts(schema, &updated_row, ctx.config)?;
     // Validate secondary index key sizes on updated_row upfront before mutating anything.
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for idx in &schema.indexes {
@@ -30052,8 +30049,9 @@ fn stage_one_insert_row<'a>(
     }
 
     if schema.has_generated_column() {
-        compute_generated_columns(schema, &mut row, strict_mode)?;
+        compute_inserted_columns(schema, &mut row, ctx.config)?;
     }
+    check_index_parts(schema, &row, ctx.config)?;
 
     let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
     let maybe_pk = if pending_auto_inc && ai_in_pk {
@@ -30272,6 +30270,14 @@ fn warning_from_error(err: SqlError) -> WarningEntry {
         code: err.errno,
         message: err.message,
     }
+}
+
+/// The `AUTO_INCREMENT` value of a row, 0 without one.
+fn auto_id_in_row(schema: &TableSchema, row: &[Value]) -> u64 {
+    schema
+        .auto_increment_index()
+        .and_then(|idx| row[idx].as_u64())
+        .unwrap_or(0)
 }
 
 fn compute_insert_ids(schema: &TableSchema, staged: &[StagedInsertEntry]) -> InsertIds {
@@ -33434,8 +33440,9 @@ fn apply_set_assignments(
         stamp_on_update(schema, &before, row, |c| target_cols.contains(&c), ctx);
     }
     if schema.has_generated_column() {
-        compute_generated_columns(schema, row, ctx.config.strict_mode)?;
+        compute_generated_columns(schema, row, ctx.config)?;
     }
+    check_index_parts(schema, row, ctx.config)?;
     Ok(())
 }
 
@@ -38973,7 +38980,7 @@ fn plan_and_lock_update_fks_concurrent(
                                         compute_generated_columns(
                                             child_schema,
                                             &mut next_row,
-                                            ctx.config.strict_mode,
+                                            ctx.config,
                                         )?;
                                         eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                         let dummy_rid = (*child_layout == TableLayoutMode::RowId)
@@ -39561,7 +39568,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -39766,7 +39773,7 @@ fn plan_multi_delete_with_fks_concurrent(
                                     compute_generated_columns(
                                         gc_schema,
                                         &mut next_row,
-                                        ctx.config.strict_mode,
+                                        ctx.config,
                                     )?;
                                 }
                                 matched_updates.push((ck, orig_crow, cur_row, next_row));
@@ -39810,7 +39817,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config.strict_mode)?;
+                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             if tbl_schema.has_pk() {
@@ -41670,8 +41677,15 @@ fn evaluate_multi_update_rows(
                 }
                 slot_new[col_idx] = coerced;
             }
+            stamp_on_update(
+                &bt.schema,
+                &before_slot,
+                &mut slot_new,
+                |c| targets.contains(&(slot_idx, c)),
+                ctx,
+            );
             if bt.schema.has_generated_column() {
-                compute_generated_columns(&bt.schema, &mut slot_new, strict_mode)?;
+                compute_generated_columns(&bt.schema, &mut slot_new, ctx.config)?;
                 for (other_idx, other_bt) in scope.tables.iter().enumerate() {
                     if other_bt.table_name == bt.table_name
                         && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
@@ -41681,14 +41695,7 @@ fn evaluate_multi_update_rows(
                     }
                 }
             }
-
-            stamp_on_update(
-                &bt.schema,
-                &before_slot,
-                &mut slot_new,
-                |c| targets.contains(&(slot_idx, c)),
-                ctx,
-            );
+            check_index_parts(&bt.schema, &slot_new, ctx.config)?;
             matched_rows += 1;
             if slot_new != before_slot {
                 changed_rows += 1;
@@ -41841,7 +41848,7 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(&child_schema, &mut new_row, ctx.config.strict_mode)?;
+                    compute_generated_columns(&child_schema, &mut new_row, ctx.config)?;
                     eval_check_constraints(&child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(&child_schema, &old_row).map_err(SqlError::from)?;
@@ -42165,7 +42172,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(child_schema, &mut new_row, ctx.config.strict_mode)?;
+                    compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
                     eval_check_constraints(child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(child_schema, &old_row).map_err(SqlError::from)?;
@@ -42566,11 +42573,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                 if new_row == old_row {
                                     continue;
                                 }
-                                compute_generated_columns(
-                                    child_schema,
-                                    &mut new_row,
-                                    ctx.config.strict_mode,
-                                )?;
+                                compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
                                 eval_check_constraints(child_schema, &new_row, ctx, None)?;
                                 let new_ck = if child_schema.has_pk() {
                                     encode_raw_pk(child_schema, &new_row)
@@ -44292,7 +44295,7 @@ fn show_triggers_columns() -> Vec<ColumnMeta> {
         ColumnMeta::new("Table", "", ColumnType::Varchar(64), true, false),
         ColumnMeta::new("Statement", "", ColumnType::Text, true, false),
         ColumnMeta::new("Timing", "", ColumnType::Varchar(6), true, false),
-        ColumnMeta::new("Created", "", ColumnType::DateTime, true, false),
+        ColumnMeta::new("Created", "", ColumnType::DateTime, true, false).with_decimals(2),
         ColumnMeta::new("sql_mode", "", ColumnType::Text, true, false),
         ColumnMeta::new("Definer", "", ColumnType::Varchar(288), true, false),
         ColumnMeta::new(
@@ -44345,6 +44348,7 @@ fn show_create_trigger_columns() -> Vec<ColumnMeta> {
             true,
             false,
         ),
+        ColumnMeta::new("Created", "", ColumnType::DateTime, true, false).with_decimals(2),
     ]
 }
 
@@ -45176,15 +45180,7 @@ impl Session {
                 TriggerDef::format_definer(spec.username.as_ref(), dh)
             }
         };
-        let mut modes = Vec::new();
-        if self.config.strict_mode {
-            modes.push("STRICT_TRANS_TABLES");
-        }
-        modes.push("NO_ENGINE_SUBSTITUTION");
-        if self.config.no_backslash_escapes {
-            modes.push("NO_BACKSLASH_ESCAPES");
-        }
-        let sql_mode = modes.join(",");
+        let sql_mode = self.config.effective_sql_mode();
         let created_utc_us = self.config.now_us();
         let collation_connection = self.config.collation_connection.clone();
         let order_owned: Option<(bool, String)> = match &ct.order {
@@ -45490,6 +45486,7 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         let (_, trig) = self.resolve_trigger_def_qualified(target)?;
         let ddl = trig.render_create_trigger_ddl();
+        let created = trig.created();
         Ok(QueryOutput::Rows {
             columns: show_create_trigger_columns(),
             rows: vec![vec![
@@ -45499,6 +45496,7 @@ impl Session {
                 Value::Text(trig.character_set_client),
                 Value::Text(trig.collation_connection),
                 Value::Text(trig.database_collation),
+                created,
             ]],
         })
     }
@@ -45569,15 +45567,16 @@ impl Session {
         let mut rows: Vec<Vec<Value>> = trigs
             .into_iter()
             .map(|t| {
+                let (created, definer) = (t.created(), t.definer_account());
                 vec![
                     Value::Text(t.name),
                     Value::Text(t.event.as_sql_str().to_owned()),
                     Value::Text(t.table_name),
                     Value::Text(t.body_sql),
                     Value::Text(t.timing.as_sql_str().to_owned()),
-                    Value::DateTime(t.created_utc_us),
+                    created,
                     Value::Text(t.sql_mode),
-                    Value::Text(t.definer),
+                    Value::Text(definer),
                     Value::Text(t.character_set_client),
                     Value::Text(t.collation_connection),
                     Value::Text(t.database_collation),
@@ -45828,13 +45827,13 @@ impl Session {
         let prev_user = self.config.current_user.clone();
         let prev_host = self.config.current_host.clone();
         let prev_db = self.config.database.clone();
-        let prev_strict = self.config.strict_mode;
-        let prev_no_bs = self.config.no_backslash_escapes;
+        let prev_modes = self.config.saved_sql_modes();
         let prev_collation = self.config.collation_connection.clone();
         let prev_last_insert_id = self.last_insert_id;
         let prev_last_ok_insert_id = self.last_ok_insert_id;
         let prev_trigger_ctx = self.active_trigger_ctx.take();
         let prev_omitted = self.trigger_stack.active_omitted.take();
+        let prev_rules = self.config.functions.write_rules();
         self.trigger_stack.active_omitted = omitted_no_default;
         self.trigger_stack.depth += 1;
 
@@ -45855,10 +45854,13 @@ impl Session {
                     self.config
                         .collation_connection
                         .clone_from(&trig.collation_connection);
-                    self.config.strict_mode = trig.sql_mode.contains("STRICT_TRANS_TABLES")
-                        || trig.sql_mode.contains("STRICT_ALL_TABLES");
-                    self.config.no_backslash_escapes =
-                        trig.sql_mode.contains("NO_BACKSLASH_ESCAPES");
+                    self.config.set_stored_sql_modes(&trig.sql_mode);
+                    let env = self.config.stmt_env(true);
+                    let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
+                        zero_div_warn: env.zero_div_warn,
+                        zero_div_error: env.zero_div_error,
+                        ..crate::stmt_env::get()
+                    });
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
                     // A BEFORE trigger reads the generated columns of the row as it now stands.
                     // A value that cannot be computed yet is left to the write itself.
@@ -45867,9 +45869,7 @@ impl Session {
                         && let Some(row) = new_row.as_mut()
                     {
                         let mut computed = row.clone();
-                        if compute_generated_columns(schema, &mut computed, self.config.strict_mode)
-                            .is_ok()
-                        {
+                        if preview_generated_columns(schema, &mut computed, &self.config).is_ok() {
                             *row = computed;
                         }
                     }
@@ -45904,9 +45904,9 @@ impl Session {
         self.config.current_user = prev_user;
         self.config.current_host = prev_host;
         self.config.database = prev_db;
-        self.config.strict_mode = prev_strict;
-        self.config.no_backslash_escapes = prev_no_bs;
+        self.config.restore_sql_modes(prev_modes);
         self.config.collation_connection = prev_collation;
+        self.config.functions.set_write_rules(prev_rules);
         self.last_insert_id = prev_last_insert_id;
         self.last_ok_insert_id = prev_last_ok_insert_id;
         self.active_trigger_ctx = prev_trigger_ctx;
@@ -45919,6 +45919,10 @@ impl Session {
 
     fn exec_trigger_stmts(&mut self, stmts: &[TriggerStmt<'_>]) -> Result<(), SqlError> {
         for s in stmts {
+            // The mode the trigger was created with counts, and an `IGNORE` of another statement
+            // does not.
+            let rules = (self.config.strict_mode, false);
+            self.config.functions.set_write_rules(rules);
             match s {
                 TriggerStmt::Set(items) => {
                     for it in items {
@@ -45988,12 +45992,17 @@ impl Session {
                                 }
                                 self.check_trigger_expr_privileges(value)?;
                                 let raw = self.eval_trigger_scalar_expr(value, "field list")?;
-                                let coerced = coerce_for_column(
-                                    value_to_eval_val(raw),
-                                    col_def,
-                                    1,
-                                    self.config.strict_mode,
-                                )?;
+                                // The write itself refuses a `NULL` that is still there then.
+                                let coerced = if matches!(raw, Value::Null) {
+                                    Value::Null
+                                } else {
+                                    coerce_for_column(
+                                        value_to_eval_val(raw),
+                                        col_def,
+                                        1,
+                                        self.config.strict_mode,
+                                    )?
+                                };
                                 if let Some(ref mut c) = self.active_trigger_ctx
                                     && let Some(ref mut nr) = c.new_row
                                 {
@@ -46101,24 +46110,24 @@ impl Session {
                 TriggerStmt::Dml(dml) => {
                     self.check_stmt_privileges(dml)?;
                     let mut table_locks = self.acquire_stmt_table_locks(dml)?;
-                    match dml.as_ref() {
+                    let null_rule = dml_syntax::null_rule(dml, self.config.strict_mode);
+                    let outer_rule = self.config.functions.set_null_rule(null_rule);
+                    let done = match dml.as_ref() {
                         Statement::Insert(ins) => {
-                            let _ = self.exec_insert_outcome(ins, &[], None)?;
+                            self.exec_insert_outcome(ins, &[], None).map(|_| ())
                         }
-                        Statement::Update(u) => {
-                            let _ = self.exec_update_stmt(u, &[])?;
-                        }
+                        Statement::Update(u) => self.exec_update_stmt(u, &[]).map(|_| ()),
                         Statement::MultiUpdate(mu) => {
-                            let _ = self.exec_multi_update_stmt(mu, &[])?;
+                            self.exec_multi_update_stmt(mu, &[]).map(|_| ())
                         }
-                        Statement::Delete(d) => {
-                            let _ = self.exec_delete_stmt(d, &[])?;
-                        }
+                        Statement::Delete(d) => self.exec_delete_stmt(d, &[]).map(|_| ()),
                         Statement::MultiDelete(md) => {
-                            let _ = self.exec_multi_delete_stmt(md, &[])?;
+                            self.exec_multi_delete_stmt(md, &[]).map(|_| ())
                         }
-                        _ => return Err(SqlError::commit_not_allowed_in_trigger(None)),
-                    }
+                        _ => Err(SqlError::commit_not_allowed_in_trigger(None)),
+                    };
+                    self.config.functions.set_null_rule(outer_rule);
+                    done?;
                     table_locks.retain_writes(self.active_tx.as_mut());
                 }
             }
@@ -46158,6 +46167,7 @@ impl Session {
         schema: &TableSchema,
         target_indices: &[usize],
         vals: Vec<Value>,
+        row_num: usize,
     ) -> Result<(Vec<Value>, Vec<bool>), SqlError> {
         let ctx = self.make_eval_ctx();
         let strict_mode = self.config.strict_mode;
@@ -46181,8 +46191,12 @@ impl Session {
                     col.default_current_timestamp_fsp,
                 );
                 row.push(Value::DateTime(ts));
-            } else if let Some(Some(def_val)) = schema.column_defaults.get(cidx) {
+            } else if let Some(def_val) = schema.column_default(cidx) {
                 row.push(def_val.clone());
+            } else if !present[cidx]
+                && let Some(value) = default_expr_value(col, ctx)?
+            {
+                row.push(coerce_dml(value, col, row_num, strict_mode, ctx)?);
             } else {
                 if col.not_null && !present[cidx] && !col.auto_increment {
                     omitted_no_default[cidx] = true;
@@ -46203,7 +46217,7 @@ impl Session {
                 }
             } else {
                 let ev = value_to_eval_val(raw_val);
-                let coerced = coerce_for_column(ev, col, 1, strict_mode)?;
+                let coerced = coerce_dml(ev, col, row_num, strict_mode, ctx)?;
                 if Some(cidx) == ai_col
                     && !ctx.config.no_auto_value_on_zero
                     && value_is_zero_or_null(&coerced)
@@ -46693,10 +46707,10 @@ impl Session {
         mut new_row: Vec<Value>,
         view_checks: &[(String, String, Expr<'static>)],
     ) -> Result<(bool, Vec<Value>), SqlError> {
-        let strict_mode = self.config.strict_mode;
         if schema.has_generated_column() {
-            compute_generated_columns(schema, &mut new_row, strict_mode)?;
+            compute_generated_columns(schema, &mut new_row, &self.config)?;
         }
+        check_index_parts(schema, &new_row, &self.config)?;
         for (cidx, col) in schema.columns.iter().enumerate() {
             if col.not_null && !col.is_generated() && matches!(new_row[cidx], Value::Null) {
                 return Err(SqlError::cannot_be_null(&col.name));
@@ -47252,18 +47266,17 @@ impl Session {
         {
             new_row[ai_col] = make_auto_inc_value_for_col(schema.columns[ai_col].col_type, gen_id);
         }
-        if !self.config.strict_mode {
-            for (idx, col) in schema.columns.iter().enumerate() {
-                if omitted_no_default.get(idx).copied().unwrap_or(false)
-                    && matches!(new_row[idx], Value::Null)
-                {
-                    new_row[idx] = ignored_default(col)
-                        .ok_or_else(|| SqlError::missing_required_field(&col.name))?;
-                }
+        // What the write above stored in them, for the `AFTER` triggers.
+        for (idx, col) in schema.columns.iter().enumerate() {
+            if omitted_no_default.get(idx).copied().unwrap_or(false)
+                && matches!(new_row[idx], Value::Null)
+            {
+                new_row[idx] = ignored_default(col)
+                    .ok_or_else(|| SqlError::missing_required_field(&col.name))?;
             }
         }
         if schema.has_generated_column() {
-            compute_generated_columns(schema, &mut new_row, self.config.strict_mode)?;
+            preview_generated_columns(schema, &mut new_row, &self.config)?;
         }
         if let Some(sp) = row_sp
             && let Err(e) =
@@ -47323,6 +47336,25 @@ impl Session {
                         for (r_idx, exprs) in expr_rows.iter().enumerate() {
                             if exprs.len() != target_indices.len() {
                                 return Err(SqlError::column_count_mismatch(r_idx + 1));
+                            }
+                            if dml_syntax::row_reads_columns(exprs)
+                                && !target_indices
+                                    .iter()
+                                    .any(|&c| schema.columns[c].is_generated())
+                            {
+                                let kept = (!trigs.before_insert.is_empty())
+                                    .then(|| sess.config.functions.keep_nulls());
+                                let row = dml_syntax::eval_row_reading_columns(
+                                    &schema,
+                                    &target_indices,
+                                    exprs,
+                                    r_idx + 1,
+                                    sess.make_eval_ctx(),
+                                    params,
+                                )?;
+                                drop(kept);
+                                out.push(row.into_iter().map(eval_val_to_value).collect());
+                                continue;
                             }
                             let mut r = Vec::with_capacity(exprs.len());
                             for (&cidx, e) in target_indices.iter().zip(exprs.iter()) {
@@ -47403,6 +47435,7 @@ impl Session {
                 let mut ok_insert_id = 0u64;
                 let mut warnings = Vec::new();
                 let mut prepared_bytes = 0;
+                let records = raw_rows.len() as u64;
                 for (idx, mut vals) in raw_rows.into_iter().enumerate() {
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
@@ -47426,8 +47459,13 @@ impl Session {
                         apply_load_assignments(input.stmt, input.plan, &mut vals, idx + 1, ctx)?;
                         add_load_payload_bytes(&mut prepared_bytes, &vals)?;
                     }
-                    let (mut new_row, mut omitted_no_default) =
-                        sess.build_initial_trigger_insert_row(&schema, &target_indices, vals)?;
+                    let (mut new_row, mut omitted_no_default) = sess
+                        .build_initial_trigger_insert_row(
+                            &schema,
+                            &target_indices,
+                            vals,
+                            idx + 1,
+                        )?;
                     if !trigs.before_insert.is_empty() {
                         let (nr_opt, om_opt) = sess.fire_triggers_with_omitted(
                             &target_db,
@@ -47442,13 +47480,14 @@ impl Session {
                         new_row = nr_opt.expect("INSERT trigger keeps new_row");
                         omitted_no_default = om_opt.expect("BEFORE INSERT keeps omitted mask");
                     }
+                    let ai_col = schema.auto_increment_index();
+                    dml_syntax::settle_nulls(&schema, &mut new_row, sess.make_eval_ctx(), |c| {
+                        Some(c) == ai_col || omitted_no_default[c]
+                    })?;
                     let mut probe_row = new_row.clone();
                     if schema.has_generated_column()
-                        && let Err(e) = compute_generated_columns(
-                            &schema,
-                            &mut probe_row,
-                            sess.config.strict_mode,
-                        )
+                        && let Err(e) =
+                            preview_generated_columns(&schema, &mut probe_row, &sess.config)
                     {
                         if eff_stmt.mode == InsertMode::Ignore && is_ignorable_dml_constraint(&e) {
                             warnings.push(warning_from_error(e));
@@ -47540,6 +47579,8 @@ impl Session {
                                 dml_target_db: Some(&target_db),
                                 ..sess.make_eval_ctx()
                             };
+                            let kept = (!trigs.before_update.is_empty())
+                                .then(|| u_ctx.config.functions.keep_nulls());
                             for assign in &eff_stmt.on_duplicate {
                                 let (cidx, col_def) = schema
                                     .find_column(assign.column.name.as_ref())
@@ -47568,9 +47609,11 @@ impl Session {
                                         u_ctx,
                                         params,
                                     )?;
-                                    coerce_for_column(ev, col_def, 1, sess.config.strict_mode)?
+                                    let strict = u_ctx.config.strict_mode;
+                                    coerce_dml(ev, col_def, idx + 1, strict, u_ctx)?
                                 };
                             }
+                            drop(kept);
                             // As without triggers, `ON UPDATE` values are set before they run.
                             stamp_on_update(
                                 &schema,
@@ -47596,6 +47639,8 @@ impl Session {
                                         Some(upd_row),
                                     )?
                                     .expect("UPDATE trigger keeps new_row");
+                                let ctx = sess.make_eval_ctx();
+                                dml_syntax::settle_nulls(&schema, &mut upd_row, ctx, |_| false)?;
                             }
                             if eff_stmt.mode == InsertMode::Ignore {
                                 let row_sp = capture_savepoint_snapshot(
@@ -47619,6 +47664,9 @@ impl Session {
                                             affected_rows = affected_rows.saturating_add(2);
                                         } else {
                                             affected_rows = affected_rows.saturating_add(1);
+                                        }
+                                        if first_auto_id.is_none() {
+                                            ok_insert_id = auto_id_in_row(&schema, &final_upd);
                                         }
                                         if !trigs.after_update.is_empty() {
                                             let _ = sess.fire_triggers(
@@ -47656,6 +47704,9 @@ impl Session {
                                     affected_rows = affected_rows.saturating_add(2);
                                 } else {
                                     affected_rows = affected_rows.saturating_add(1);
+                                }
+                                if first_auto_id.is_none() {
+                                    ok_insert_id = auto_id_in_row(&schema, &final_upd);
                                 }
                                 if !trigs.after_update.is_empty() {
                                     let _ = sess.fire_triggers(
@@ -47826,6 +47877,7 @@ impl Session {
                     sess.last_insert_id = first_id;
                 }
                 sess.last_ok_insert_id = ok_insert_id;
+                sess.config.functions.set_records(records);
                 sess.last_warnings.extend(warnings.clone());
                 Ok(InsertOutcome {
                     output: QueryOutput::Exec {
@@ -48384,17 +48436,20 @@ impl Session {
                         dml_target_db: Some(&target_db),
                         ..sess.make_eval_ctx()
                     };
+                    let kept = (!trigs.before_update.is_empty())
+                        .then(|| row_ctx.config.functions.keep_nulls());
                     apply_set_assignments(
                         &schema,
                         &single_table_scope(&schema, alias, row_ctx),
                         &target_cols,
                         &eff_stmt.assignments,
                         &mut new_row,
-                        1,
+                        matched_rows as usize + 1,
                         row_ctx,
                         params,
                         None,
                     )?;
+                    drop(kept);
                     if !trigs.before_update.is_empty() {
                         new_row = sess
                             .fire_triggers(
@@ -48407,6 +48462,8 @@ impl Session {
                                 Some(new_row),
                             )?
                             .expect("UPDATE trigger keeps new_row");
+                        let ctx = sess.make_eval_ctx();
+                        dml_syntax::settle_nulls(&schema, &mut new_row, ctx, |_| false)?;
                     }
                     let (chg, final_new) = sess.update_single_row_in_active_tx(
                         &target_db,
@@ -48617,6 +48674,8 @@ impl Session {
                 trigger_rows: sess.active_trigger_ctx.as_ref(),
                 text_rows: None,
             };
+            let kept = ctx.config.functions.keep_nulls();
+            let warnings_before = ctx.config.functions.warning_count();
             let (planned_rows, active_keys) = match &mut sess.catalog {
                 CatalogBackend::Owned(cat) => {
                     let eff_default = cat.effective_default_db().to_owned();
@@ -48693,7 +48752,7 @@ impl Session {
                             keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
                         }
                         let mut sq_cache = DmlSubqueryCache::new();
-                        for jr in &jrows {
+                        for (row_idx, jr) in jrows.iter().enumerate() {
                             for (assign_idx, &(slot_idx, col_idx)) in targets.iter().enumerate() {
                                 let Some(ref ck) = jr.keys[slot_idx] else {
                                     continue;
@@ -48739,11 +48798,12 @@ impl Session {
                                             "field list",
                                             &mut sq_cache,
                                         )?;
-                                        coerce_for_column(
+                                        coerce_dml(
                                             ev,
                                             &entry.1.columns[col_idx],
-                                            1,
-                                            sess.config.strict_mode,
+                                            row_idx + 1,
+                                            ctx.config.strict_mode,
+                                            ctx,
                                         )?
                                     };
                             }
@@ -48839,7 +48899,7 @@ impl Session {
                             keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
                         }
                         let mut sq_cache = DmlSubqueryCache::new();
-                        for jr in &jrows {
+                        for (row_idx, jr) in jrows.iter().enumerate() {
                             for (assign_idx, &(slot_idx, col_idx)) in targets.iter().enumerate() {
                                 let Some(ref ck) = jr.keys[slot_idx] else {
                                     continue;
@@ -48885,11 +48945,12 @@ impl Session {
                                             "field list",
                                             &mut sq_cache,
                                         )?;
-                                        coerce_for_column(
+                                        coerce_dml(
                                             ev,
                                             &entry.1.columns[col_idx],
-                                            1,
-                                            sess.config.strict_mode,
+                                            row_idx + 1,
+                                            ctx.config.strict_mode,
+                                            ctx,
                                         )?
                                     };
                             }
@@ -48915,6 +48976,7 @@ impl Session {
                     };
                     let mut locked_modes: HashMap<(u32, Vec<u8>), LockMode> = HashMap::new();
                     loop {
+                        ctx.config.functions.truncate_warnings(warnings_before);
                         tx.await_seen_commits(&sc);
                         let (rows, keys, non_target_verify, missing) = {
                             let mut cat = sc.lock();
@@ -49031,7 +49093,7 @@ impl Session {
                                         ));
                                     }
                                     let mut sq_cache = DmlSubqueryCache::new();
-                                    for jr in &jrows {
+                                    for (row_idx, jr) in jrows.iter().enumerate() {
                                         for (assign_idx, &(slot_idx, col_idx)) in
                                             targets.iter().enumerate()
                                         {
@@ -49087,11 +49149,12 @@ impl Session {
                                                     "field list",
                                                     &mut sq_cache,
                                                 )?;
-                                                coerce_for_column(
+                                                coerce_dml(
                                                     ev,
                                                     &entry.2.columns[col_idx],
-                                                    1,
-                                                    sess.config.strict_mode,
+                                                    row_idx + 1,
+                                                    ctx.config.strict_mode,
+                                                    ctx,
                                                 )?
                                             };
                                         }
@@ -49225,6 +49288,7 @@ impl Session {
             for (d, t) in &active_keys {
                 sess.check_trigger_table_not_active(d, t, None)?;
             }
+            drop(kept);
             sess.with_active_trigger_tables(active_keys, |sess| {
                 let mut matched_rows = 0u64;
                 let mut changed_rows = 0u64;
@@ -49263,6 +49327,8 @@ impl Session {
                                 Some(new_row),
                             )?
                             .expect("UPDATE trigger keeps new_row");
+                        let ctx = sess.make_eval_ctx();
+                        dml_syntax::settle_nulls(&schema, &mut new_row, ctx, |_| false)?;
                     }
                     let (chg, final_new) = sess.update_single_row_in_active_tx(
                         &tdb,

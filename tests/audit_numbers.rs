@@ -423,3 +423,433 @@ fn integers_above_i64_are_unsigned() {
         assert_eq!(errno(&mut s, sql), 1690, "{sql}");
     }
 }
+
+/// Prepares `sql` and executes it with `values`, which are SQL literals.
+fn execute(session: &mut Session, sql: &str, values: &[&str]) -> Vec<String> {
+    exec_ok(
+        session,
+        &format!("PREPARE p FROM '{}'", sql.replace('\'', "''")),
+    );
+    execute_again(session, values)
+}
+
+fn execute_again(session: &mut Session, values: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    for (i, value) in values.iter().enumerate() {
+        exec_ok(session, &format!("SET @p{i} = {value}"));
+        names.push(format!("@p{i}"));
+    }
+    let sql = format!("EXECUTE p USING {}", names.join(", "));
+    match session.execute_one(&sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect(),
+        Ok(QueryOutput::Exec { .. }) => Vec::new(),
+        Err(err) => panic!("{sql}: {err}"),
+    }
+}
+
+/// MySQL gives a parameter a type when it prepares the statement and reads a bound string as
+/// that type, so the arithmetic is exact. It prints such results with 30 fraction digits; here
+/// they keep the digits of the operands, and the values are the same.
+#[test]
+fn a_string_bound_to_a_parameter_is_read_as_the_type_of_its_place() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, d DECIMAL(10,2), \
+         big DECIMAL(30,2), f DOUBLE, s VARCHAR(20))",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO t VALUES (1, 5, 7, 2.50, 12345678901234567890.12, 1.5, '3.5')",
+    );
+    for (sql, values, expected) in [
+        // Half-way cases are rounded as decimals, not as doubles.
+        (
+            "SELECT (? + ?) - ROUND(?, ?)",
+            &["'1.00'", "10", "'5.25'", "1"][..],
+            "5.70",
+        ),
+        (
+            "SELECT COALESCE(ROUND(?, ?), d) FROM t",
+            &["'2.50'", "0"],
+            "3.00",
+        ),
+        (
+            "SELECT TRUNCATE(?, ?), ROUND(?)",
+            &["'1.29'", "1", "'2.5'"],
+            "1.2|3",
+        ),
+        // More digits than a double has.
+        (
+            "SELECT big + ?, ? + big FROM t",
+            &["'0.01'", "'1'"],
+            "12345678901234567890.13|12345678901234567891.12",
+        ),
+        (
+            "SELECT b + ?, u + ? FROM t",
+            &["'9007199254740993'", "'18446744073709551600'"],
+            "9007199254740998|18446744073709551607",
+        ),
+        (
+            "SELECT b * ?, b - ? FROM t",
+            &["'1.5'", "'0.25'"],
+            "7.5|4.75",
+        ),
+        (
+            "SELECT ? / 3, ? / id FROM t",
+            &["'1.10'", "'1.10'"],
+            "0.366666666|1.100000000",
+        ),
+        (
+            "SELECT ? MOD 3, MOD(?, 2), ? DIV 2 FROM t",
+            &["'2.50'", "'2.50'", "'5'"],
+            "2.50|0.50|2",
+        ),
+        (
+            "SELECT SUM(d) + COUNT(*) * ?, SUM(d * ?) FROM t",
+            &["'1.10'", "'1.10'"],
+            "3.60|2.7500",
+        ),
+        (
+            "SELECT GREATEST(d, ?), CASE WHEN id THEN ? ELSE d END FROM t",
+            &["'2.75'", "'1.5'"],
+            "2.75|1.5",
+        ),
+        (
+            "SELECT id FROM t WHERE d = ? + 0 AND ? + 0 < big",
+            &["'2.5'", "'0.01'"],
+            "1",
+        ),
+        // A number that is bound keeps its own type.
+        ("SELECT b + ?, d + ? FROM t", &["1.5e0", "1.5e0"], "6.5|4"),
+        ("SELECT b + ?, d + ? FROM t", &["2", "2"], "7|4.50"),
+        // These places give no exact type: MySQL computes with doubles or takes the text.
+        (
+            "SELECT ? + ?, ABS(?), ? + s, ? + f FROM t",
+            &["'1.10'", "'1.10'", "'1.10'", "'1.10'", "'1.10'"],
+            "2.2|1.1|4.6|2.6",
+        ),
+        (
+            "SELECT CONCAT(?), ?, IFNULL(s, ?) FROM t",
+            &["'1.10'", "'1.10'", "'1.10'"],
+            "1.10|1.10|3.5",
+        ),
+    ] {
+        assert_eq!(execute(&mut s, sql, values), [expected], "{sql} {values:?}");
+    }
+    // The type belongs to the statement: every execution uses it.
+    execute(
+        &mut s,
+        "SELECT COALESCE(ROUND(?, ?), d) FROM t",
+        &["1.50", "0"],
+    );
+    assert_eq!(execute_again(&mut s, &["'2.50'", "0"]), ["3.00"]);
+    assert_eq!(execute_again(&mut s, &["'5.25'", "1"]), ["5.30"]);
+    // Statements that write.
+    execute(
+        &mut s,
+        "UPDATE t SET big = big - ?, d = d + ?, s = CONCAT(s, ?) WHERE id = ?",
+        &["'0.01'", "'0.01'", "'1.00'", "'1'"],
+    );
+    execute(
+        &mut s,
+        "INSERT INTO t (id, b, d) VALUES (? + 1, ? * 2, ? - 1)",
+        &["1", "'9007199254740993'", "'1.10'"],
+    );
+    execute(
+        &mut s,
+        "INSERT INTO t (id, big) VALUES (?, 1) ON DUPLICATE KEY UPDATE big = big + ?",
+        &["1", "'0.02'"],
+    );
+    execute(&mut s, "DELETE FROM t WHERE big = ? + 1", &["'1'"]);
+    assert_eq!(
+        rows(&mut s, "SELECT id, b, d, big, s FROM t"),
+        [
+            "1|5|2.51|12345678901234567890.13|3.51.00",
+            "2|18014398509481986|0.10|NULL|NULL"
+        ]
+    );
+}
+
+fn warnings(session: &Session) -> Vec<String> {
+    session
+        .last_warnings()
+        .iter()
+        .map(|w| format!("{} {}", w.code, w.message))
+        .collect()
+}
+
+#[test]
+fn a_cast_reads_the_number_at_the_start_of_a_string() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(40), b VARBINARY(20), j JSON)",
+    );
+    exec_ok(
+        &mut s,
+        r#"INSERT INTO t VALUES (1, '12abc', '12x', '"12abc"'), (2, '', '', '""'),
+           (3, ' 7 ', ' 7', '"7"'), (4, 'abc', 'abc', '[1]'), (5, '-3.7x', '-3.7', '-3.7'),
+           (6, '1e3', '1e3', '1e3'), (7, '99999999999999999999', '9', 'true'),
+           (8, '18446744073709551615', '1', '18446744073709551615'), (9, NULL, NULL, NULL)"#,
+    );
+    for (sql, expected) in [
+        ("CAST(v AS SIGNED)", "12 0 7 0 -3 1 -1 -1 NULL"),
+        (
+            "CAST(v AS UNSIGNED)",
+            "12 0 7 0 18446744073709551613 1 18446744073709551615 18446744073709551615 NULL",
+        ),
+        (
+            "CAST(v AS DECIMAL(10,2))",
+            "12.00 0.00 7.00 0.00 -3.70 1000.00 99999999.99 99999999.99 NULL",
+        ),
+        (
+            "CAST(v AS DOUBLE)",
+            "12 0 7 0 -3.7 1000 1e20 1.8446744073709552e19 NULL",
+        ),
+        // A binary string is text, only a literal such as 0x41 is a number.
+        ("CAST(b AS SIGNED)", "12 0 7 0 -3 1 9 1 NULL"),
+        (
+            "CAST(b AS DECIMAL(6,1))",
+            "12.0 0.0 7.0 0.0 -3.7 1000.0 9.0 1.0 NULL",
+        ),
+        ("CAST(j AS SIGNED)", "12 0 7 0 -4 1000 1 -1 NULL"),
+        (
+            "CAST(j AS DOUBLE)",
+            "12 0 7 0 -3.7 1000 1 1.8446744073709552e19 NULL",
+        ),
+    ] {
+        let sql = format!("SELECT {sql} FROM t ORDER BY id");
+        assert_eq!(rows(&mut s, &sql).join(" "), expected, "{sql}");
+    }
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT v FROM t WHERE id < 6 ORDER BY CAST(v AS SIGNED), id"
+        ),
+        ["-3.7x", "", "abc", " 7 ", "12abc"]
+    );
+    for (sql, expected, warned) in [
+        (
+            "SELECT CAST('5x' AS SIGNED)",
+            "5",
+            vec!["1292 Truncated incorrect INTEGER value: '5x'"],
+        ),
+        (
+            "SELECT CAST('' AS DECIMAL(5,2))",
+            "0.00",
+            vec!["1292 Truncated incorrect DECIMAL value: ''"],
+        ),
+        ("SELECT CAST('' AS DOUBLE)", "0", vec![]),
+        (
+            "SELECT CAST('x' AS DOUBLE)",
+            "0",
+            vec!["1292 Truncated incorrect DOUBLE value: 'x'"],
+        ),
+        (
+            "SELECT CAST('-1' AS UNSIGNED)",
+            "18446744073709551615",
+            vec!["1105 Cast to unsigned converted negative integer to its positive complement"],
+        ),
+        (
+            "SELECT CAST(0x41 AS SIGNED), CAST(x'35' AS DOUBLE)",
+            "65|53",
+            vec![],
+        ),
+        ("SELECT CAST(UNHEX('3132') AS SIGNED)", "12", vec![]),
+        // Numbers that do not fit give the nearest one that does.
+        ("SELECT CAST(18446744073709551615 AS SIGNED)", "-1", vec![]),
+        (
+            "SELECT CAST(1e20 AS SIGNED), CAST(-1.5 AS UNSIGNED)",
+            "9223372036854775807|18446744073709551614",
+            vec![],
+        ),
+        (
+            "SELECT CAST(-99999999999999999999 AS SIGNED)",
+            "-9223372036854775808",
+            vec!["1292 Truncated incorrect DECIMAL value: '-99999999999999999999'"],
+        ),
+        (
+            "SELECT CAST(-1234.5 AS DECIMAL(5,2))",
+            "-999.99",
+            vec!["1264 Out of range value for column '' at row 1"],
+        ),
+        // A time is the number with the digits of its parts.
+        (
+            "SELECT CAST(TIME'-10:11:12.6' AS SIGNED), CAST(TIME'10:59:59.6' AS SIGNED), \
+             CAST(TIME'-10:11:12.6' AS DOUBLE), CAST(TIME'-00:00:12.6' AS DECIMAL(9,1))",
+            "-101113|110000|-101112.6|-12.6",
+            vec![],
+        ),
+        (
+            "SELECT CAST(j AS SIGNED) FROM t WHERE id = 1",
+            "12",
+            vec!["3156 Invalid JSON value for CAST to INTEGER from column j at row 1"],
+        ),
+    ] {
+        assert_eq!(one(&mut s, sql), expected, "{sql}");
+        assert_eq!(warnings(&s), warned, "{sql}");
+    }
+    // The result of a computation is an error, a value that is only passed on is not.
+    exec_ok(&mut s, "CREATE TABLE f (f DOUBLE)");
+    exec_ok(&mut s, "INSERT INTO f VALUES (1e20)");
+    for (operand, fits) in [
+        ("1e20", true),
+        ("f", true),
+        ("IF(1, f, 2)", true),
+        ("CASE WHEN 1 THEN f END", true),
+        ("(SELECT f)", true),
+        ("-f", false),
+        ("f + 0", false),
+        ("ROUND(f)", false),
+        ("COALESCE(f, 1)", false),
+        ("CAST(f AS DOUBLE)", false),
+        ("SUM(f)", false),
+        ("AVG(f)", false),
+    ] {
+        for target in ["SIGNED", "UNSIGNED"] {
+            let sql = format!("SELECT CAST({operand} AS {target}) FROM f");
+            if fits {
+                assert_eq!(one(&mut s, &sql), "9223372036854775807", "{sql}");
+            } else {
+                assert_eq!(errno(&mut s, &sql), 1690, "{sql}");
+            }
+        }
+    }
+    // A statement that writes in strict mode fails instead.
+    exec_ok(&mut s, "CREATE TABLE n (a INT, d DECIMAL(5,2))");
+    for (sql, code) in [
+        ("INSERT INTO n (a) VALUES (CAST('12abc' AS SIGNED))", 1292),
+        (
+            "INSERT INTO n (a) SELECT CAST(v AS SIGNED) FROM t WHERE id = 2",
+            1292,
+        ),
+        (
+            "INSERT INTO n (a) SELECT CAST(j AS SIGNED) FROM t WHERE id = 1",
+            3156,
+        ),
+        (
+            "INSERT INTO n (d) VALUES (CAST(1234.5 AS DECIMAL(5,2)))",
+            1264,
+        ),
+        ("UPDATE t SET v = 'z' WHERE CAST(v AS SIGNED) = 12", 1292),
+        ("DELETE FROM t WHERE CAST(v AS SIGNED) = 0", 1292),
+    ] {
+        assert_eq!(errno(&mut s, sql), code, "{sql}");
+    }
+    assert_eq!(
+        one(&mut s, "SELECT COUNT(*) FROM t WHERE v <> 'z' OR v IS NULL"),
+        "9"
+    );
+    exec_ok(
+        &mut s,
+        "INSERT IGNORE INTO n VALUES (CAST('12abc' AS SIGNED), CAST(1234.5 AS DECIMAL(5,2)))",
+    );
+    assert_eq!(rows(&mut s, "SELECT * FROM n"), ["12|999.99"]);
+    // JSON_VALUE treats all of this as an error.
+    assert_eq!(
+        one(
+            &mut s,
+            r#"SELECT JSON_VALUE('["12.5"]', '$[0]' RETURNING SIGNED DEFAULT 77 ON ERROR),
+               JSON_VALUE('[-1]', '$[0]' RETURNING UNSIGNED DEFAULT 77 ON ERROR),
+               JSON_VALUE('[1e20]', '$[0]' RETURNING SIGNED DEFAULT 77 ON ERROR),
+               JSON_VALUE('["12"]', '$[0]' RETURNING SIGNED DEFAULT 77 ON ERROR)"#
+        ),
+        "77|77|77|12"
+    );
+}
+
+#[test]
+fn a_stored_expression_fails_in_strict_mode_on_a_string_read_in_part() {
+    let mut s = Session::new();
+    for sql in [
+        "CREATE TABLE a (id INT PRIMARY KEY, v VARCHAR(20), x INT, g INT AS (CAST(v AS SIGNED)) STORED)",
+        "CREATE TABLE b (id INT PRIMARY KEY, v VARCHAR(20), x INT, g INT AS (v + 0) VIRTUAL)",
+        "CREATE TABLE k (id INT PRIMARY KEY, v VARCHAR(20), x INT, KEY k ((CAST(v AS SIGNED))))",
+        "CREATE TABLE o (id INT PRIMARY KEY, v INT, g TINYINT AS (v * 100) STORED)",
+        "CREATE TABLE n (id INT PRIMARY KEY, v VARCHAR(20), g INT AS (v) STORED NOT NULL)",
+    ] {
+        exec_ok(&mut s, sql);
+    }
+    let integer = "1292 Truncated incorrect INTEGER value: '6x'";
+    let double = "1292 Truncated incorrect DOUBLE value: '6x'";
+    let index = "3751 Data truncated for functional index 'k' at row 1";
+    for (table, code, warning) in [
+        ("a", 1292, integer),
+        ("b", 1292, double),
+        ("k", 3751, index),
+    ] {
+        let insert = format!("INTO {table} (id, v) VALUES (2, '6x')");
+        assert_eq!(errno(&mut s, &format!("INSERT {insert}")), code, "{table}");
+        exec_ok(&mut s, &format!("INSERT IGNORE {insert}"));
+        assert_eq!(warnings(&s), [warning], "{table}");
+        let update = format!("UPDATE {table} SET v = '7x'");
+        assert_eq!(errno(&mut s, &update), code, "{table}");
+        exec_ok(&mut s, &format!("UPDATE {table} SET v = '7'"));
+        exec_ok(&mut s, "SET sql_mode = ''");
+        exec_ok(
+            &mut s,
+            &format!("INSERT INTO {table} (id, v) VALUES (3, '6x')"),
+        );
+        assert_eq!(warnings(&s), [warning], "{table}");
+        exec_ok(&mut s, "SET sql_mode = DEFAULT");
+    }
+    // The row that is there does not stop a change of another column.
+    exec_ok(&mut s, "UPDATE a SET x = 1");
+    assert_eq!(rows(&mut s, "SELECT * FROM a"), ["2|7|1|7", "3|6x|1|6"]);
+    assert_eq!(
+        rows(&mut s, "SELECT * FROM b"),
+        ["2|7|NULL|7", "3|6x|NULL|6"]
+    );
+    assert_eq!(
+        one(&mut s, "SELECT id FROM k WHERE CAST(v AS SIGNED) = 6"),
+        "3"
+    );
+    exec_ok(&mut s, "DELETE FROM k WHERE id = 3");
+    assert_eq!(rows(&mut s, "SELECT id FROM k"), ["2"]);
+
+    // A new row fails also when the value is NULL, and `ALTER TABLE` leaves virtual columns alone.
+    exec_ok(
+        &mut s,
+        "CREATE TABLE d (id INT PRIMARY KEY, v VARCHAR(20), g DATE AS (DATE(v)) STORED)",
+    );
+    assert_eq!(
+        errno(&mut s, "INSERT INTO d (id, v) VALUES (1, 'abc')"),
+        1292
+    );
+    exec_ok(&mut s, "INSERT IGNORE INTO d (id, v) VALUES (1, 'abc')");
+    assert_eq!(warnings(&s), ["1292 Incorrect datetime value: 'abc'"]);
+    exec_ok(&mut s, "ALTER TABLE a ADD COLUMN h INT AS (v + 0) VIRTUAL");
+    let stored = "ALTER TABLE a ADD COLUMN i INT AS (CAST(v AS SIGNED)) STORED";
+    assert_eq!(errno(&mut s, stored), 1292);
+    assert_eq!(rows(&mut s, "SELECT * FROM a"), ["2|7|1|7|7", "3|6x|1|6|6"]);
+
+    // `IGNORE` stores the nearest value in a generated column too.
+    assert_eq!(errno(&mut s, "INSERT INTO o (id, v) VALUES (1, 50)"), 1264);
+    exec_ok(
+        &mut s,
+        "INSERT IGNORE INTO o (id, v) VALUES (1, 50), (2, 1)",
+    );
+    assert_eq!(
+        warnings(&s),
+        ["1264 Out of range value for column 'g' at row 1"]
+    );
+    exec_ok(&mut s, "UPDATE IGNORE o SET v = -60 WHERE id = 2");
+    assert_eq!(rows(&mut s, "SELECT * FROM o"), ["1|50|127", "2|-60|-128"]);
+    exec_ok(&mut s, "INSERT IGNORE INTO n (id, v) VALUES (1, '3bcd')");
+    assert_eq!(
+        warnings(&s),
+        ["1265 Data truncated for column 'g' at row 1"]
+    );
+    exec_ok(&mut s, "INSERT IGNORE INTO n (id, v) VALUES (2, NULL)");
+    assert_eq!(warnings(&s), ["1048 Column 'g' cannot be null"]);
+    assert_eq!(rows(&mut s, "SELECT * FROM n"), ["1|3bcd|3", "2|NULL|0"]);
+}

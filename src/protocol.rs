@@ -18,6 +18,7 @@ use crate::binary_proto::{
 use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
 use crate::error::SqlError;
+use crate::exec::bind_param_types;
 use crate::log;
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
@@ -3299,6 +3300,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         } else {
                             match session.prepare_statement(sql) {
                                 Ok((num_params, cols)) => {
+                                    let param_types = session.config().functions.take_param_types();
                                     let prepare_db = session.config().database.clone();
                                     match prepared_stmts.insert_with_db(
                                         sql.to_owned(),
@@ -3314,18 +3316,20 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                                 .config()
                                                 .character_set_results
                                                 .eq_ignore_ascii_case("binary");
-                                            write_stmt_prepare_response(
+                                            let sent = write_stmt_prepare_response(
                                                 &mut out_buf,
                                                 reply_seq,
                                                 stmt_id,
                                                 num_params,
+                                                &param_types,
                                                 &cols,
                                                 current_db,
                                                 deprecate_eof,
                                                 status,
                                                 binary_results,
-                                            )
-                                            .map(|_| ())
+                                            );
+                                            prepared_stmts.set_param_types(stmt_id, param_types);
+                                            sent.map(|_| ())
                                         }
                                         Err(err) => {
                                             ctx.observability.record_command_error();
@@ -3389,6 +3393,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             }
                         }
                     }
+                    bind_param_types(&decoded.param_types, &mut decoded.params);
                     let no_backslash_escapes = session.config().no_backslash_escapes;
                     cancel_guard.set_command_with_mode(
                         "Execute",
