@@ -1,17 +1,20 @@
 //! Hashing for the executor's in-memory tables.
 //!
 //! The standard library's hasher costs more than the rest of a table lookup for the short keys the
-//! executor uses. This one multiplies and folds eight bytes at a time. Its seed is random for each
-//! process, so stored data cannot be chosen to make keys collide.
+//! executor uses. This one multiplies and folds eight bytes at a time. Each table has a seed of its
+//! own, drawn from random numbers that the process keeps to itself, so stored data cannot be chosen
+//! to make keys collide, and what one table gives away does not help with another.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type FastMap<K, V> = HashMap<K, V, FastState>;
 pub type FastSet<K> = HashSet<K, FastState>;
 
+/// The seed of one table; [`Default`] gives a new one each time.
 #[derive(Debug, Clone, Copy)]
 pub struct FastState {
     seed: u64,
@@ -20,14 +23,14 @@ pub struct FastState {
 
 impl Default for FastState {
     fn default() -> Self {
-        static STATE: OnceLock<FastState> = OnceLock::new();
-        *STATE.get_or_init(|| {
-            let random = RandomState::new();
-            FastState {
-                seed: random.hash_one(0u8),
-                multiplier: random.hash_one(1u8) | 1,
-            }
-        })
+        static RANDOM: OnceLock<RandomState> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let random = RANDOM.get_or_init(RandomState::new);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        FastState {
+            seed: random.hash_one((number, 0u8)),
+            multiplier: random.hash_one((number, 1u8)) | 1,
+        }
     }
 }
 
@@ -121,6 +124,12 @@ mod tests {
         }
         assert!(low.iter().all(|&n| (128..=512).contains(&n)), "{low:?}");
         assert!(high.iter().all(|&n| (256..=1024).contains(&n)), "{high:?}");
+    }
+
+    #[test]
+    fn each_table_hashes_differently() {
+        let hashes: HashSet<u64> = (0..100).map(|_| FastState::default().hash_one(7)).collect();
+        assert_eq!(hashes.len(), 100);
     }
 
     #[test]

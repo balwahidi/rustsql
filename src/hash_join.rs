@@ -6,11 +6,11 @@
 //! domain.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
 use crate::collation::{Coercibility, Collation};
+use crate::fast_hash::{FastMap, FastState};
 use crate::types::{ColumnType, DecimalVal, MICROS_PER_DAY, Value, normalize_f64};
 
 /// Lossless, error-free SQL equality domain shared by both sides of an equi-join key.
@@ -345,19 +345,19 @@ impl RowIndexBucket {
 
 #[derive(Debug, Clone)]
 enum InnerMap {
-    Int(HashMap<i128, RowIndexBucket>),
-    Int2(HashMap<(i128, i128), RowIndexBucket>),
-    Decimal(HashMap<(i128, u8), RowIndexBucket>),
-    Float(HashMap<u64, RowIndexBucket>),
-    Text(HashMap<Vec<u8>, RowIndexBucket>),
-    Bytes(HashMap<Vec<u8>, RowIndexBucket>),
-    Temporal(HashMap<i64, RowIndexBucket>),
-    Time(HashMap<i64, RowIndexBucket>),
-    Generic(HashMap<HashJoinKey, RowIndexBucket>),
+    Int(FastMap<i128, RowIndexBucket>),
+    Int2(FastMap<(i128, i128), RowIndexBucket>),
+    Decimal(FastMap<(i128, u8), RowIndexBucket>),
+    Float(FastMap<u64, RowIndexBucket>),
+    Text(FastMap<Vec<u8>, RowIndexBucket>),
+    Bytes(FastMap<Vec<u8>, RowIndexBucket>),
+    Temporal(FastMap<i64, RowIndexBucket>),
+    Time(FastMap<i64, RowIndexBucket>),
+    Generic(FastMap<HashJoinKey, RowIndexBucket>),
 }
 
 #[inline]
-fn insert_bucket<K: Eq + Hash>(map: &mut HashMap<K, RowIndexBucket>, key: K, row_idx: usize) {
+fn insert_bucket<K: Eq + Hash>(map: &mut FastMap<K, RowIndexBucket>, key: K, row_idx: usize) {
     match map.entry(key) {
         Entry::Occupied(mut entry) => entry.get_mut().push(row_idx),
         Entry::Vacant(entry) => {
@@ -485,23 +485,25 @@ pub struct HashJoinTable {
     indexed_rows: usize,
 }
 
+fn fast_map<K>(capacity: usize) -> FastMap<K, RowIndexBucket> {
+    FastMap::with_capacity_and_hasher(capacity, FastState::default())
+}
+
 impl HashJoinTable {
     /// Creates an empty [`HashJoinTable`] pre-sized for `capacity` distinct keys
     /// and specialized for `domains`.
     pub fn with_domains(domains: &[HashJoinDomain], capacity: usize) -> Self {
         let inner = match domains {
-            [HashJoinDomain::Int] => InnerMap::Int(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Int, HashJoinDomain::Int] => {
-                InnerMap::Int2(HashMap::with_capacity(capacity))
-            }
-            [HashJoinDomain::Decimal] => InnerMap::Decimal(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Float] => InnerMap::Float(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Text(_)] => InnerMap::Text(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Bytes] => InnerMap::Bytes(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Temporal] => InnerMap::Temporal(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Time] => InnerMap::Time(HashMap::with_capacity(capacity)),
-            [] => InnerMap::Generic(HashMap::new()),
-            _ => InnerMap::Generic(HashMap::with_capacity(capacity)),
+            [HashJoinDomain::Int] => InnerMap::Int(fast_map(capacity)),
+            [HashJoinDomain::Int, HashJoinDomain::Int] => InnerMap::Int2(fast_map(capacity)),
+            [HashJoinDomain::Decimal] => InnerMap::Decimal(fast_map(capacity)),
+            [HashJoinDomain::Float] => InnerMap::Float(fast_map(capacity)),
+            [HashJoinDomain::Text(_)] => InnerMap::Text(fast_map(capacity)),
+            [HashJoinDomain::Bytes] => InnerMap::Bytes(fast_map(capacity)),
+            [HashJoinDomain::Temporal] => InnerMap::Temporal(fast_map(capacity)),
+            [HashJoinDomain::Time] => InnerMap::Time(fast_map(capacity)),
+            [] => InnerMap::Generic(FastMap::default()),
+            _ => InnerMap::Generic(fast_map(capacity)),
         };
         Self {
             inner,
@@ -1348,7 +1350,7 @@ mod tests {
 
         // Also exercise single-key Generic fallback path directly.
         let mut generic_single = HashJoinTable {
-            inner: InnerMap::Generic(HashMap::with_capacity(4)),
+            inner: InnerMap::Generic(FastMap::default()),
             build_rows: 0,
             indexed_rows: 0,
         };

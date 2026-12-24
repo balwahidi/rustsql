@@ -16,6 +16,7 @@ use super::ordered::IndexCursor;
 use super::scan::RowRef;
 use super::scan::batches::{TableRead, TableRows, write_columns};
 use super::*;
+use crate::fast_hash::FastMap;
 use crate::hash_join::canonicalize_hash_key_from_slice;
 use crate::spill::GracePartitions;
 
@@ -206,7 +207,7 @@ struct PkOp<'p> {
     exact: bool,
     probes: u32,
     /// Rows already fetched, by key, so a long probe side does not walk the tree for each.
-    cache: HashMap<Vec<u8>, Option<Vec<Value>>>,
+    cache: FastMap<Vec<u8>, Option<Vec<Value>>>,
     cache_bytes: usize,
 }
 
@@ -1869,7 +1870,7 @@ pub(super) fn run_join<'q>(
                         outer_col: *outer_col_global,
                         exact,
                         probes: 0,
-                        cache: HashMap::new(),
+                        cache: FastMap::default(),
                         cache_bytes: 0,
                     }))
                 }

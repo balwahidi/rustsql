@@ -463,12 +463,14 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         let many: Vec<EvalValue<'_>>;
         let values: &[EvalValue<'_>] = if let Some(few) = few.get_mut(..items.len()) {
             for (value, item) in few.iter_mut().zip(items) {
-                *value = item.eval(row, env)?;
+                *value = with_all_digits(item.eval(row, env)?);
             }
             few
         } else {
             let values = items.iter().map(|item| item.eval(row, env));
-            many = values.collect::<Result<_, _>>()?;
+            many = values
+                .map(|value| value.map(with_all_digits))
+                .collect::<Result<_, _>>()?;
             &many
         };
         match seen.insert(values)? {
@@ -514,7 +516,7 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
                 .collect::<Result<_, _>>()?;
             &many
         };
-        if unique.find(values)?.is_some() {
+        if !unique.is_new(values)? {
             return Ok(Added::More);
         }
         let items = plan.items.iter().zip(values);
@@ -525,7 +527,7 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         // The row and its key.
         self.charge.add(bytes.saturating_mul(2))?;
         self.bytes += bytes;
-        unique.add(stored)?;
+        unique.push(stored);
         if plan
             .output
             .max_distinct_bytes
@@ -692,6 +694,14 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
             }
         }
         Ok(projected)
+    }
+}
+
+/// A value as the temporary table for a `DISTINCT` prints it.
+fn with_all_digits(value: EvalValue<'_>) -> EvalValue<'_> {
+    match value {
+        EvalValue::Decimal(d) => EvalValue::Decimal(d.with_all_digits()),
+        value => value,
     }
 }
 

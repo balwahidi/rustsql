@@ -2094,6 +2094,28 @@ impl std::ops::Deref for HeldRows {
     }
 }
 
+/// How many warnings a statement had given at some point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Warnings {
+    functions: usize,
+    others: usize,
+}
+
+impl Warnings {
+    fn so_far(ctx: EvalCtx<'_>) -> Self {
+        Self {
+            functions: ctx.config.functions.warning_count(),
+            others: crate::stmt_env::warning_count(),
+        }
+    }
+
+    /// Forgets those that came after, as what gave them is done once more in another way.
+    fn forget_later(self, ctx: EvalCtx<'_>) {
+        ctx.config.functions.truncate_warnings(self.functions);
+        crate::stmt_env::keep_warnings(self.others);
+    }
+}
+
 /// A charge on the memory limit of the statement that `ctx` belongs to.
 fn memory_charge(ctx: EvalCtx<'_>) -> Charge {
     Charge::new(ctx.spill_arena.map_or_else(
@@ -27014,7 +27036,7 @@ fn execute_select_inner(
         });
     }
     let mut joined_rows = JoinedRows::MayReduce;
-    let warnings = crate::stmt_env::warning_count();
+    let warnings = Warnings::so_far(ctx);
     loop {
         let found = execute_select_once(
             store,
@@ -27032,7 +27054,7 @@ fn execute_select_inner(
             return Ok(found);
         }
         joined_rows = JoinedRows::Keep;
-        crate::stmt_env::keep_warnings(warnings);
+        warnings.forget_later(ctx);
         if let Some(telemetry) = telemetry.as_deref_mut() {
             *telemetry = QueryExecTelemetry::default();
         }
@@ -27882,7 +27904,7 @@ fn execute_select_once(
             combined_rows = match scanned.rows {
                 scan::ScannedRows::Rows(rows) => rows,
                 scan::ScannedRows::Groups(groups) => {
-                    folded = Some(groups);
+                    folded = Some(*groups);
                     Vec::new()
                 }
                 scan::ScannedRows::Projected(rows) => {
@@ -28331,16 +28353,17 @@ fn execute_select_once(
             });
         }
 
-        // Numbers of the groups that `HAVING` keeps, for finding their aggregates.
-        let mut kept_numbers: Option<Vec<usize>> = None;
-        let mut surviving_groups: scan::GroupRows = if let Some(ref h) = stmt.having {
+        if let Some(ref h) = stmt.having {
             let t_hav = collect_timing.then(Instant::now);
-            let numbers = kept_numbers.insert(Vec::new());
-            for grp_idx in 0..groups.len() {
+            let warnings = Warnings::so_far(ctx);
+            let mut kept = Vec::new();
+            let mut grp_idx = 0;
+            while grp_idx < groups.len() {
                 if (grp_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let src = EvalSource::group(groups.get(grp_idx), aggregates, grp_idx);
+                let number = groups.number(grp_idx);
+                let src = EvalSource::group(groups.get(grp_idx), aggregates, number);
                 let mut sq = SubqueryExecCtx {
                     store,
                     outer: outer_ctx,
@@ -28349,7 +28372,7 @@ fn execute_select_once(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                if eval_bool_with_upsert(
+                let passes = eval_bool_with_upsert(
                     h,
                     Some(&plan.scope),
                     src,
@@ -28359,28 +28382,38 @@ fn execute_select_once(
                     "having clause",
                     None,
                     Some(&mut sq),
-                )?
-                .is_true()
-                {
-                    numbers.push(grp_idx);
+                );
+                if !groups.is_sorted() && (passes.is_err() || Warnings::so_far(ctx) != warnings) {
+                    // What is said about the groups has to come in their order.
+                    warnings.forget_later(ctx);
+                    groups.sort();
+                    kept.clear();
+                    grp_idx = 0;
+                    continue;
                 }
+                if passes?.is_true() {
+                    kept.push(grp_idx);
+                }
+                grp_idx += 1;
             }
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_hav) {
                 tel.having_filter = Some(OpTiming::from_elapsed(
                     start.elapsed(),
-                    numbers.len() as u64,
+                    kept.len() as u64,
                     1,
                 ));
             }
-            groups.keep(numbers);
-            groups
-        } else {
-            groups
-        };
-        for (group, warning) in aggregates.map_or(&[][..], |a| &a.cut_texts) {
-            let is_kept = |numbers: &Vec<usize>| numbers.binary_search(group).is_ok();
-            if kept_numbers.as_ref().is_none_or(is_kept) {
-                crate::stmt_env::warn(1260, warning.as_str());
+            groups.keep(&kept);
+        }
+        groups.sort();
+        let mut surviving_groups = groups;
+        if let Some(aggregates) = aggregates.filter(|a| !a.cut_texts.is_empty()) {
+            let kept = (0..surviving_groups.len()).map(|group| surviving_groups.number(group));
+            let kept: HashSet<usize> = kept.collect();
+            for (group, warning) in &aggregates.cut_texts {
+                if kept.contains(group) {
+                    crate::stmt_env::warn(1260, warning.as_str());
+                }
             }
         }
 
@@ -28428,6 +28461,7 @@ fn execute_select_once(
         rows_with_keys.reserve(surviving_groups.len());
         for iter_idx in 0..surviving_groups.len() {
             let grp_idx = win_order.map_or(iter_idx, |p| p[iter_idx]);
+            let number = surviving_groups.number(grp_idx);
             let group_rows = surviving_groups.get(grp_idx);
             // Stage 7:
             if (iter_idx & 0xFF) == 0 {
@@ -28442,7 +28476,6 @@ fn execute_select_once(
                     },
                 }
             } else {
-                let number = kept_numbers.as_ref().map_or(grp_idx, |kept| kept[grp_idx]);
                 EvalSource::group(group_rows, aggregates, number)
             };
 

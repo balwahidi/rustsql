@@ -87,8 +87,7 @@ pub fn warning_count() -> usize {
     WARNINGS.with_borrow(Vec::len)
 }
 
-/// Forgets all warnings but the first `count`: what gave the others is done once more in another
-/// way.
+/// Forgets all warnings but the first `count`.
 pub fn keep_warnings(count: usize) {
     WARNINGS.with_borrow_mut(|w| w.truncate(count));
 }

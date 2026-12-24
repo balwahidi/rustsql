@@ -317,6 +317,9 @@ fn group_concat_gives_the_same_texts() {
         }
     }
     for call in [
+        "GROUP_CONCAT(IF(i % 2, i, de) ORDER BY id)",
+        "GROUP_CONCAT(DISTINCT IF(i % 2, i, de) ORDER BY IF(i % 2, i, de))",
+        "GROUP_CONCAT(DISTINCT de / 3 ORDER BY de / 3)",
         "GROUP_CONCAT(vc, i ORDER BY id)",
         "GROUP_CONCAT(DISTINCT vc, i ORDER BY vc, i)",
         "GROUP_CONCAT(DISTINCT g, i ORDER BY i, g)",
@@ -452,6 +455,16 @@ const FUNCTIONS: &[&str] = &[
     "NTH_VALUE(#, 2)",
 ];
 
+/// Values that take the type of several branches, and quotients with digits that are not shown.
+const BRANCHES: [&str; 6] = [
+    "IF(i % 2, i, de)",
+    "CASE WHEN i % 3 = 0 THEN g ELSE de END, i % 2",
+    "IFNULL(de, i), COALESCE(i, de)",
+    "IF(i % 2, i, db), IF(i % 3, g, vc)",
+    "de / 3, i / 7",
+    "IF(i % 2, i, de), 1, 2, 3, IF(i % 2, i, de / 3)",
+];
+
 /// What windows are over; all orders are total or say nothing about rows that are equal.
 const WINDOWS: &[&str] = &[
     "ORDER BY i, id",
@@ -506,6 +519,21 @@ fn window_functions_give_the_same_values() {
                      LAG({column}, 3, {column}) OVER ({window})"
                 ),
                 "t ORDER BY id LIMIT 200",
+            ));
+        }
+    }
+    for column in ["IF(i % 2, i, de)", "de / 3", "IF(i % 3, g, vc)"] {
+        for window in &WINDOWS[..4] {
+            queries.push(pair(
+                format!(
+                    "id, MAX({column}) OVER ({window}), LAG({column}) OVER ({window}), \
+                     FIRST_VALUE({column}) OVER ({window})"
+                ),
+                "t ORDER BY id",
+            ));
+            queries.push(pair(
+                format!("DISTINCT g, MAX({column}) OVER ({window}) AS w"),
+                "t ORDER BY g, w LIMIT 30",
             ));
         }
     }
@@ -635,6 +663,14 @@ fn distinct_rows_are_the_same() {
             &format!("x.{column}, y.g"),
             "u AS x JOIN t AS y ON y.k = x.k".to_owned(),
         );
+    }
+    for items in BRANCHES {
+        add(items, "t".to_owned());
+        add(items, "t LIMIT 5".to_owned());
+        add(items, format!("t ORDER BY {items}"));
+        add(items, format!("t ORDER BY {items} LIMIT 2, 6"));
+        add(items, format!("t GROUP BY {items}, k"));
+        add(items, "u JOIN t USING (k, i, g, de, db)".to_owned());
     }
     compare(&queries);
 
@@ -861,5 +897,89 @@ fn an_abandoned_attempt_leaves_no_warnings() {
         let warnings = texts(&mut s, "SHOW WARNINGS");
         let divisions = warnings.iter().filter(|w| w.contains("|1365|")).count();
         assert_eq!(divisions, 5, "{sql}: {warnings:?}");
+    }
+    // Warnings about strings, of which there are four.
+    for sql in [
+        "SELECT js, SUM(CONCAT('1x', id)) FROM w WHERE id > 1 GROUP BY js",
+        "SELECT 0 + CONCAT('1x', id), js FROM w WHERE id > 1 ORDER BY js",
+        "SELECT DISTINCT 0 + CONCAT('1x', w.id), js FROM one JOIN w ON w.g = one.g WHERE w.id > 1",
+        "SELECT g, SUM(CONCAT('1x', id)), GROUP_CONCAT(id ORDER BY js, id) FROM w WHERE id > 1 \
+         GROUP BY g",
+    ] {
+        rows(&mut s, sql);
+        let warnings = texts(&mut s, "SHOW WARNINGS");
+        let mut expected: Vec<String> = (2..=5)
+            .map(|id| format!("Warning|1292|Truncated incorrect DOUBLE value: '1x{id}'"))
+            .collect();
+        expected.retain(|w| !warnings.contains(w));
+        assert_eq!(
+            (warnings.len(), expected),
+            (4, vec![]),
+            "{sql}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn having_keeps_the_same_groups_in_the_same_order() {
+    let mut queries = Vec::new();
+    for column in EACH.iter().filter(|c| **c != "js") {
+        for having in [
+            "COUNT(*) > 2",
+            "n > 3 AND m IS NOT NULL",
+            "MAX(i) > 30 OR MIN(id) < 40",
+            "n < 0",
+            "n / (n - 2) > 1",
+            "(SELECT COUNT(*) FROM u WHERE u.g = m) > 6",
+        ] {
+            for rest in ["", " ORDER BY n DESC LIMIT 7", " ORDER BY m DESC, 1"] {
+                queries.push(pair(
+                    format!("{column}, COUNT(*) AS n, MIN(g) AS m"),
+                    format!("t GROUP BY {column}, i % 4 HAVING {having}{rest}"),
+                ));
+            }
+        }
+        queries.push(pair(
+            format!("{column}, GROUP_CONCAT(id ORDER BY id) AS ids"),
+            format!("t GROUP BY {column} HAVING COUNT(*) > 40 OR ids LIKE '1%'"),
+        ));
+        queries.push(pair(
+            format!("x.{column}, COUNT(y.id) AS n, x.id"),
+            format!("u AS x LEFT JOIN t AS y ON y.k = x.k GROUP BY x.id HAVING n > 5 AND x.{column} IS NOT NULL"),
+        ));
+    }
+    compare(&queries);
+
+    // Rows without an order come as the general path gives them: in that of the groups.
+    let dir = TempDir::new();
+    let mut s = session(&SharedCatalog::open(&dir.0).unwrap());
+    load(&mut s, 400);
+    exec(&mut s, "SET sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO'");
+    // Each group that has the problem says so once.
+    for (sql, problems) in [
+        (
+            "SELECT vb, COUNT(*) AS n@ FROM t GROUP BY vb HAVING n > 3",
+            "SELECT 0",
+        ),
+        (
+            "SELECT i, COUNT(*) AS n@ FROM t GROUP BY i HAVING 1 / (i % 2) IS NULL",
+            "SELECT COUNT(DISTINCT i) FROM t WHERE i % 2 = 0",
+        ),
+        (
+            "SELECT vb, 1@ FROM t GROUP BY vb HAVING CONCAT(vb, 'x') + 0 < 5",
+            "SELECT COUNT(DISTINCT vb) FROM t",
+        ),
+    ] {
+        let count = texts(&mut s, problems)[0].parse::<usize>().unwrap();
+        let mut found = Vec::new();
+        for assign in ["", ", @groups_test := 1"] {
+            let mut rows = rows(&mut s, &sql.replace('@', assign));
+            rows.iter_mut().for_each(|row| row.truncate(2));
+            let mut warnings = texts(&mut s, "SHOW WARNINGS");
+            warnings.retain(|w| !w.contains("1287"));
+            assert_eq!(warnings.len(), count, "{sql}: {warnings:?}");
+            found.push((rows, warnings));
+        }
+        assert_eq!(found[0], found[1], "{sql}");
     }
 }

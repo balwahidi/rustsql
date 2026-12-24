@@ -12,7 +12,7 @@ pub(super) mod batches;
 mod cases;
 mod concat;
 mod group_rows;
-mod key_table;
+pub(super) mod key_table;
 mod known_values;
 mod membership;
 pub(super) mod projection;
@@ -2341,6 +2341,8 @@ pub(super) struct GroupPlan<'e> {
     concats: Vec<Concat<'e>>,
     /// Bytes that the texts of a `GROUP_CONCAT` may take here. The general path takes more to disk.
     max_text_bytes: Option<usize>,
+    /// Whether groups can be dropped before they are sorted.
+    sorts_late: bool,
 }
 
 impl<'e> GroupPlan<'e> {
@@ -2451,6 +2453,7 @@ impl<'e> GroupPlan<'e> {
             keys,
             aggregates,
             concats,
+            sorts_late: stmt.having.as_ref().is_some_and(|h| !expr_is_volatile(h)),
             max_text_bytes: compiler.env.ctx.spill_arena.map(|_| {
                 let config = compiler.env.ctx.config;
                 config.tmp_table_size.min(config.max_heap_table_size)
@@ -2707,7 +2710,7 @@ pub(super) struct Groups<'p, 'e> {
     memory: Charge,
 }
 
-/// Groups with their aggregates computed, sorted by group key.
+/// Groups with their aggregates computed. They are found under the number of the group.
 pub(super) struct GroupedRows {
     /// The first row of each group; the only group of a query without `GROUP BY` can have none.
     pub(super) first_rows: GroupRows,
@@ -2896,12 +2899,7 @@ impl<'p, 'e> Groups<'p, 'e> {
 
     pub(super) fn finish(mut self, ctx: EvalCtx<'_>) -> Result<GroupedRows, SqlError> {
         let grouped = !self.plan.keys.is_empty();
-        let order = if grouped {
-            self.numbers.sorted()
-        } else {
-            (0..self.first_rows.len() as u32).collect()
-        };
-        drop(self.numbers);
+        let count = if grouped { self.first_rows.len() } else { 1 };
         let mut accumulators: Vec<Option<Accumulator>> =
             self.accumulators.into_iter().map(Some).collect();
         let aggregates = &self.plan.aggregates;
@@ -2927,34 +2925,45 @@ impl<'p, 'e> Groups<'p, 'e> {
                 };
                 value.to_sql_value(span)
             };
-            let column = if grouped {
-                order
-                    .iter()
-                    .map(|&group| result(group as usize))
-                    .collect::<Result<_, _>>()?
-            } else {
-                vec![result(0)?]
-            };
+            let column = (0..count).map(&mut result).collect::<Result<_, _>>()?;
             values.insert(expr_ptr_key(aggregate.expr), column);
         }
+        drop(accumulators);
+        let sorts_late = grouped && self.plan.sorts_late && self.texts.is_empty();
+        let order = match grouped {
+            true if sorts_late => Vec::new(),
+            true => std::mem::take(&mut self.numbers).sorted(),
+            false => vec![0],
+        };
         let mut cut_texts = Vec::new();
         for (concat, texts) in self.plan.concats.iter().zip(self.texts) {
-            let mut joined = texts.finish(if grouped { &order } else { &[0] }, ctx)?;
+            let mut joined = texts.finish(&order, ctx)?;
             self.memory.add(estimate_row_bytes(&joined.values))?;
             cut_texts.append(&mut joined.cut);
-            values.insert(expr_ptr_key(concat.expr), joined.values);
+            let mut column = vec![Value::Null; count];
+            for (&group, value) in order.iter().zip(joined.values) {
+                column[group as usize] = value;
+            }
+            values.insert(expr_ptr_key(concat.expr), column);
         }
         // Their warnings come in the order of the groups.
-        cut_texts.sort_by_key(|&(group, _)| group);
-        let mut rows = GroupRows::first(self.first_rows, order);
-        if !grouped {
-            // One group, which can be without a row.
-            let row = rows.all().iter().flatten().cloned().collect();
-            rows = GroupRows::All(vec![row]);
+        cut_texts.sort_by_key(|&(place, _)| place);
+        for (group, _) in &mut cut_texts {
+            *group = order[*group] as usize;
         }
+        let first_rows = if sorts_late {
+            GroupRows::unsorted(self.first_rows, self.numbers)
+        } else if grouped {
+            GroupRows::first(self.first_rows, order)
+        } else {
+            // One group, which can be without a row.
+            let order = (0..self.first_rows.len() as u32).collect();
+            let mut rows = GroupRows::first(self.first_rows, order);
+            GroupRows::All(vec![rows.all().iter().flatten().cloned().collect()])
+        };
         Ok(GroupedRows {
             memory: self.memory,
-            first_rows: rows,
+            first_rows,
             aggregates: WindowResults {
                 values,
                 last_order: None,
@@ -2968,7 +2977,7 @@ impl<'p, 'e> Groups<'p, 'e> {
 /// The rows of a table that pass a filter, or the groups they form.
 pub(super) enum ScannedRows {
     Rows(Vec<Vec<Value>>),
-    Groups(GroupedRows),
+    Groups(Box<GroupedRows>),
     /// The result of the query.
     Projected(Projected),
 }
@@ -3149,7 +3158,7 @@ pub(super) fn scan_base_table<'e>(
         && unchecked.is_empty()
         && let Some(plan) = GroupPlan::new(&compiler, stmt, items)
     {
-        let warnings = stmt_env::warning_count();
+        let warnings = Warnings::so_far(env.ctx);
         let mut groups = Groups::new(&plan, env.ctx);
         let mut supported = true;
         let (mut read, mut kept) = (0, 0);
@@ -3163,22 +3172,22 @@ pub(super) fn scan_base_table<'e>(
         })?;
         if scanned && supported {
             return Ok(Some(Scanned {
-                rows: ScannedRows::Groups(groups.finish(env.ctx)?),
+                rows: ScannedRows::Groups(Box::new(groups.finish(env.ctx)?)),
                 unchecked,
                 read,
                 kept,
                 unprojectable: false,
             }));
         }
-        stmt_env::keep_warnings(warnings);
+        warnings.forget_later(env.ctx);
     }
     let output = output.filter(|_| unchecked.is_empty());
     if let Some(output) = output {
-        let warnings = stmt_env::warning_count();
+        let warnings = Warnings::so_far(env.ctx);
         if let Some(scanned) = scan.project(sq.store, &compiler, &filter, output)? {
             return Ok(Some(scanned));
         }
-        stmt_env::keep_warnings(warnings);
+        warnings.forget_later(env.ctx);
     }
     if filter.0.len() == usize::from(pushed_filter.is_some()) {
         // Every row is needed as it is.
@@ -3202,7 +3211,7 @@ pub(super) fn project_rows(
     plan: &Projection<'_>,
     env: &Env<'_>,
 ) -> Result<Option<Projected>, SqlError> {
-    let warnings = stmt_env::warning_count();
+    let warnings = Warnings::so_far(env.ctx);
     let mut result = ProjectedRows::new(plan, env.ctx);
     for (i, row) in rows.iter().enumerate() {
         if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
@@ -3212,14 +3221,14 @@ pub(super) fn project_rows(
             Added::More => {}
             Added::Enough => break,
             Added::Unsupported => {
-                stmt_env::keep_warnings(warnings);
+                warnings.forget_later(env.ctx);
                 return Ok(None);
             }
         }
     }
     let projected = result.finish(env)?;
     if projected.is_none() {
-        stmt_env::keep_warnings(warnings);
+        warnings.forget_later(env.ctx);
     }
     Ok(projected)
 }
@@ -3230,14 +3239,14 @@ pub(super) fn group_rows(
     plan: &GroupPlan<'_>,
     env: &Env<'_>,
 ) -> Result<Option<GroupedRows>, SqlError> {
-    let warnings = stmt_env::warning_count();
+    let warnings = Warnings::so_far(env.ctx);
     let mut groups = Groups::new(plan, env.ctx);
     for (i, row) in rows.iter().enumerate() {
         if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
             env.ctx.check_cancelled()?;
         }
         if !groups.add(&RowRef::values(row), env)? {
-            stmt_env::keep_warnings(warnings);
+            warnings.forget_later(env.ctx);
             return Ok(None);
         }
     }
