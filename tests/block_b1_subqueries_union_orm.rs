@@ -735,10 +735,6 @@ fn block_b1_orm_introspection_and_privileges() {
         &mut root,
         "CREATE USER 'reader'@'127.0.0.1' IDENTIFIED BY 'readpw'",
     );
-    exec_ok(
-        &mut root,
-        "GRANT SELECT, UPDATE ON appdb.public_items TO 'reader'@'127.0.0.1'",
-    );
 
     exec_ok(
         &mut root,
@@ -765,6 +761,10 @@ fn block_b1_orm_introspection_and_privileges() {
             vault_id INT NOT NULL,
             CONSTRAINT fk_note_vault FOREIGN KEY (vault_id) REFERENCES secret_vault (id) ON DELETE CASCADE
         )",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT, UPDATE ON appdb.public_items TO 'reader'@'127.0.0.1'",
     );
     exec_ok(
         &mut root,

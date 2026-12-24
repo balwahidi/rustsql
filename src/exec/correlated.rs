@@ -808,7 +808,7 @@ impl CorrelatedQuery {
             && !stmt.order_by.is_empty()
             && rows.len() > 1
         {
-            let specs = order_specs(&stmt.order_by, Some(&self.scope), None, ctx)?;
+            let specs = order_specs(&stmt.order_by, Some(&self.scope), None, None, ctx)?;
             let mut keyed = Vec::with_capacity(rows.len());
             for row in rows.iter() {
                 let mut keys = Vec::with_capacity(specs.len());

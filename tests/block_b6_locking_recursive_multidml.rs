@@ -966,11 +966,11 @@ fn block_b6_multi_table_dml_all_backends_and_privileges() {
         query_scalar(&mut worker, "SELECT v FROM t_rw WHERE id = 1"),
         Value::Int(15)
     );
-    // Denied (1142): UPDATE t_ro (only SELECT granted)
+    // Denied (1143, as in MySQL): UPDATE t_ro (only SELECT granted)
     assert_err_code(
         &mut worker,
         "UPDATE t_rw a JOIN t_ro b ON a.id = b.id SET b.v = 0",
-        1142,
+        1143,
     );
     // Denied (1142): reading t_secret without SELECT
     assert_err_code(

@@ -211,7 +211,7 @@ impl Session {
             }
             Some(SetScope::Global) => {
                 if !self.caller_is_super_or_admin() {
-                    return Err(SqlError::super_privilege_required(Some(span)));
+                    return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
                 if let Some((level, alias)) = isolation {
                     let name = alias.unwrap_or(level.sysvar_str());

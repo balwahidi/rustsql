@@ -173,6 +173,31 @@ fn write_slot(page: &mut [u8; PAGE_SIZE], idx: usize, offset: u16, len: u16) {
     page[pos + 2..pos + 4].copy_from_slice(&len.to_le_bytes());
 }
 
+/// The key of a leaf cell. The rest of the cell is checked by [`parse_leaf_cell`], for the one cell
+/// that a search ends at.
+#[inline]
+fn leaf_cell_key(cell: &[u8], page_id: u32) -> Result<&[u8], StorageError> {
+    if let Some(&[a, b, CELL_FLAG_INLINE, ..]) = cell.first_chunk::<6>()
+        && let Some(key) = cell.get(6..6 + usize::from(u16::from_le_bytes([a, b])))
+    {
+        return Ok(key);
+    }
+    parse_leaf_cell(cell, page_id).map(|cell| cell.key)
+}
+
+/// Compares two keys. The first eight bytes decide most comparisons.
+#[inline]
+fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
+    if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
+        let (x, y) = (u64::from_be_bytes(*x), u64::from_be_bytes(*y));
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    a.cmp(b)
+}
+
+#[inline]
 fn parse_leaf_cell(cell: &[u8], page_id: u32) -> Result<LeafCellRef<'_>, StorageError> {
     if cell.len() < 6 {
         return Err(StorageError::CorruptPage {
@@ -455,8 +480,7 @@ fn search_leaf(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let (off, len) = read_slot(page, page_id, count, fe, mid)?;
-        let cell = parse_leaf_cell(&page[off..off + len], page_id)?;
-        match cell.key.cmp(target_key) {
+        match compare_keys(leaf_cell_key(&page[off..off + len], page_id)?, target_key) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return Ok(Ok(mid)),
@@ -526,11 +550,12 @@ fn find_cell_in_leaf_range<'a>(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let (off, len) = read_slot(page, page_id, count, free_end, mid)?;
-        let cell = parse_leaf_cell(&page[off..off + len], page_id)?;
-        match cell.key.cmp(key) {
+        let cell = &page[off..off + len];
+        match compare_keys(leaf_cell_key(cell, page_id)?, key) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => {
+                let cell = parse_leaf_cell(cell, page_id)?;
                 return Ok(match cell.overflow {
                     None => LeafCellMatch::Inline(cell.inline_val),
                     Some((total_len, head)) => LeafCellMatch::Overflow {
@@ -572,7 +597,7 @@ fn search_internal_branch_with_header(
         let mid = lo + (hi - lo) / 2;
         let (off, len) = read_slot(page, page_id, count, fe, mid)?;
         let cell = parse_internal_cell(&page[off..off + len], page_id)?;
-        if cell.key <= target_key {
+        if compare_keys(cell.key, target_key).is_le() {
             lo = mid + 1;
         } else {
             hi = mid;

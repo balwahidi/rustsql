@@ -2001,8 +2001,10 @@ fn test_auth_failure_and_max_connections_metrics() {
         "pre-auth failure (1045) must NOT increment aborted_clients_total"
     );
 
-    // fill both connection slots; third must be rejected fast at accept
+    // Fill both connection slots. As in MySQL the next one is kept for an administrator; the one
+    // after it must be rejected fast at accept.
     let c2 = WireClient::connect(port, "admin", "AdminSecret#1", Some("obsdb")).expect("c2");
+    let spare = WireClient::connect(port, "admin", "AdminSecret#1", Some("obsdb")).expect("spare");
     let mut raw = TcpStream::connect(("127.0.0.1", port)).expect("third connect tcp");
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     // server may accept-then-close or refuse the handshake — either way no full login
@@ -2013,18 +2015,26 @@ fn test_auth_failure_and_max_connections_metrics() {
     };
     assert!(
         rejected_cleanly,
-        "third connection must be rejected with 1040 or closed"
+        "the connection after the spare one must be rejected with 1040 or closed"
+    );
+    spare.quit();
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            let (_, b) = http_get(metrics_addr, "/metrics");
+            metric_value(&b, "rustsql_connections_active") == Some(2.0)
+        }),
+        "the spare connection did not drain after COM_QUIT"
     );
 
     let rows = rows_as_strings(c1.query("SHOW GLOBAL STATUS LIKE 'Max_used_connections'"));
     let muc: u64 = rows[0][1].as_ref().unwrap().parse().unwrap();
-    assert_eq!(muc, 2, "Max_used_connections == 2");
+    assert_eq!(muc, 3, "both slots and the spare one, as in MySQL");
 
     let (_, body) = http_get(metrics_addr, "/metrics");
     assert!(metric_value(&body, "rustsql_connections_rejected_total") >= Some(1.0));
     assert_eq!(
         metric_value(&body, "rustsql_connections_max_used"),
-        Some(2.0)
+        Some(3.0)
     );
     assert_eq!(metric_value(&body, "rustsql_connections_active"), Some(2.0));
     assert_eq!(

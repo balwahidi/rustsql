@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{TriggerDef, ViewDef};
@@ -844,7 +845,27 @@ struct GroupState {
     /// Block O: wall-clock instant of the first uncheckpointed WAL write since last checkpoint.
     first_uncheckpointed_at: Option<Instant>,
     completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
+    /// Tickets of commits in progress that nobody waits for any more; their outcome is not kept.
+    abandoned_tickets: HashSet<u64>,
     metrics: WalMetrics,
+}
+
+impl GroupState {
+    /// Leaves the outcome of a commit for the thread that waits for it.
+    fn settle(&mut self, ticket_id: u64, outcome: Result<CommitResult, StorageError>) {
+        if !self.abandoned_tickets.remove(&ticket_id) {
+            self.completed_tickets.insert(ticket_id, outcome);
+        }
+    }
+}
+
+/// What a panic said, for the log and for the sessions whose commits it stopped.
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown reason")
 }
 
 /// Logical end-of-backup fence captured atomically under `L2 -> L3`.
@@ -1311,11 +1332,16 @@ pub struct StagedCommitTicket {
     pub ticket_id: u64,
     pub commit_lsn: u64,
     pub wal: Arc<WalCoordinator>,
+    /// The outcome was handed out, so nothing about this ticket is left in the coordinator.
+    settled: bool,
 }
 
 impl Drop for StagedCommitTicket {
     fn drop(&mut self) {
         self.wal.in_flight_committers.fetch_sub(1, Ordering::AcqRel);
+        if !self.settled {
+            self.wal.abandon_ticket(self.ticket_id);
+        }
     }
 }
 
@@ -1438,6 +1464,7 @@ impl WalCoordinator {
                 last_sync_us: 150,
                 last_commit_ts_us: None,
                 completed_tickets: HashMap::new(),
+                abandoned_tickets: HashSet::new(),
                 metrics,
             }),
             cvar: Condvar::new(),
@@ -2365,6 +2392,7 @@ impl WalCoordinator {
                 ticket_id,
                 commit_lsn,
                 wal: Arc::clone(self),
+                settled: false,
             },
             tx_id,
             commit_lsn,
@@ -2382,12 +2410,10 @@ impl WalCoordinator {
         st.abort_epoch = st.abort_epoch.wrapping_add(1);
         st.pending_checkpoint_new_gen = None;
         for tid in ticket_ids {
-            st.completed_tickets
-                .insert(tid, Err(StorageError::DiskFull(reason.clone())));
+            st.settle(tid, Err(StorageError::DiskFull(reason.clone())));
         }
         for dep in std::mem::take(&mut st.pending) {
-            st.completed_tickets
-                .insert(dep.ticket_id, Err(StorageError::DiskFull(reason.clone())));
+            st.settle(dep.ticket_id, Err(StorageError::DiskFull(reason.clone())));
         }
         st.pending_bytes = 0;
         self.pending_len.store(0, Ordering::Release);
@@ -2406,12 +2432,10 @@ impl WalCoordinator {
             st.pending_checkpoint_new_gen = None;
             self.halted.store(true, Ordering::Release);
             for tid in ticket_ids {
-                st.completed_tickets
-                    .insert(tid, Err(StorageError::WalHalted(reason.clone())));
+                st.settle(tid, Err(StorageError::WalHalted(reason.clone())));
             }
             for rem in std::mem::take(&mut st.pending) {
-                st.completed_tickets
-                    .insert(rem.ticket_id, Err(StorageError::WalHalted(reason.clone())));
+                st.settle(rem.ticket_id, Err(StorageError::WalHalted(reason.clone())));
             }
             st.pending_bytes = 0;
             self.pending_len.store(0, Ordering::Release);
@@ -2428,279 +2452,308 @@ impl WalCoordinator {
     /// MUST be called with ZERO locks (`WriteGate`, `StoreState`, `GroupState`, `WalIo`) held!
     pub fn wait_or_lead<F>(
         &self,
-        ticket: StagedCommitTicket,
+        mut ticket: StagedCommitTicket,
         mut apply_action: F,
     ) -> Result<CommitResult, StorageError>
     where
         F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
     {
-        let my_ticket_id = ticket.ticket_id;
-        let my_commit_lsn = ticket.commit_lsn;
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-
         loop {
-            if let Some(outcome) = st.completed_tickets.remove(&my_ticket_id) {
-                return outcome;
-            }
-            if let Some(ref halted) = st.halted_error {
-                return Err(StorageError::WalHalted(halted.clone()));
-            }
-
-            if !st.flushing && !st.pending.is_empty() {
-                // Promote self to Group Leader!
-                st.flushing = true;
-
-                // Solo-writer fast path (0 µs wait when no other writers are active/recently active).
-                let active_now = self.total_active_writers();
-                let now = Instant::now();
-                if active_now > 1 {
-                    st.last_multi_at = Some(now);
-                }
-                let should_coalesce = active_now > 1
-                    || st.last_multi_at.is_some_and(|t| {
-                        now.saturating_duration_since(t) < Duration::from_millis(5)
-                    });
-                if should_coalesce {
-                    let initial_pending = st.pending.len();
-                    let est_sync_us = st.last_sync_us;
-                    let wait_cap = if initial_pending >= 2 {
-                        // Commits already naturally piggybacked while the previous leader was
-                        // inside `sync_data()`: use a shorter coalesce cap proportional to sync
-                        // I/O, scaling slightly higher under heavy fan-in (>= 16 writers).
-                        let cap_us = if active_now >= 16 {
-                            (est_sync_us / 3).clamp(30, 90)
-                        } else {
-                            (est_sync_us / 4).clamp(15, 50)
-                        };
-                        Duration::from_micros(cap_us).min(GROUP_COMMIT_WAIT_CAP)
-                    } else {
-                        Duration::from_micros((est_sync_us / 2).clamp(25, 110))
-                            .min(GROUP_COMMIT_WAIT_CAP)
-                    };
-                    let deadline = now + wait_cap;
-                    // Release GroupState lock ONCE during the sub-ms coalesce window so incoming
-                    // writers can call `enqueue_commit` with zero lock contention against leader!
-                    // Exit early once arrivals go quiescent for `GROUP_COMMIT_IDLE_GAP` and no
-                    // additional writers are queued on `WriteGate` or outside `st.pending`.
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(outcome) = st.completed_tickets.remove(&ticket.ticket_id) {
                     drop(st);
-                    let mut last_pending = initial_pending;
-                    let mut last_arrival = now;
-                    let mut spin_iters: u32 = 0;
-                    while last_pending < MAX_GROUP_BATCH_TXS
-                        && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
-                    {
-                        let cur_pending = self.pending_len.load(Ordering::Acquire);
-                        // Instant flush: if at least 2 writers are already batched and every
-                        // active writer/committer is accounted for in `st.pending`, don't wait
-                        // even `GROUP_COMMIT_IDLE_GAP` — launch `sync_data()` immediately!
-                        if cur_pending >= 2
-                            && self.write_gate.queued_or_active() == 0
-                            && cur_pending >= self.total_active_writers()
-                        {
-                            break;
-                        }
-                        let cur_now = Instant::now();
-                        if cur_now >= deadline {
-                            break;
-                        }
-                        if cur_pending != last_pending {
-                            last_pending = cur_pending;
-                            last_arrival = cur_now;
-                        } else if cur_now.saturating_duration_since(last_arrival)
-                            >= GROUP_COMMIT_IDLE_GAP
-                            && self.write_gate.queued_or_active() == 0
-                            && cur_pending >= self.in_flight_committers.load(Ordering::Acquire)
-                        {
-                            break;
-                        }
-                        for _ in 0..64 {
-                            std::hint::spin_loop();
-                        }
-                        spin_iters = spin_iters.wrapping_add(1);
-                        // Avoid `sched_yield()` during short sub-50 µs coalesce windows so Linux
-                        // CFS does not deschedule the Group Leader for multi-ms slices right before
-                        // `fdatasync()`. Only yield infrequently on longer (> 50 µs) coalesce caps.
-                        if wait_cap > Duration::from_micros(50) && spin_iters.is_multiple_of(64) {
-                            std::thread::yield_now();
-                        }
-                    }
-                    st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    ticket.settled = true;
+                    return outcome;
                 }
+                if let Some(ref halted) = st.halted_error {
+                    let err = StorageError::WalHalted(halted.clone());
+                    drop(st);
+                    return Err(err);
+                }
+                if !st.flushing && !st.pending.is_empty() {
+                    break;
+                }
+                // Follower: sleep until leader publishes our batch or promotes a new leader.
+                st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+            self.lead_batch(st, &mut apply_action);
+        }
+    }
 
-                let batch = std::mem::take(&mut st.pending);
-                st.pending_bytes = 0;
-                self.pending_len.store(0, Ordering::Release);
-                self.pending_bytes_atomic.store(0, Ordering::Release);
-                let batch_len = batch.len();
-                let batch_max_lsn = batch[batch_len - 1].commit_lsn;
-                let ticket_ids: Vec<u64> = batch.iter().map(|c| c.ticket_id).collect();
-                let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
-                let batch_fpi_frames: u64 = batch.iter().map(|c| c.fpi_frames).sum();
-                let batch_delta_frames: u64 = batch.iter().map(|c| c.delta_frames).sum();
-                let total_wal_bytes: usize = batch.iter().map(|c| c.wal_bytes.len()).sum();
-                drop(st); // Release L3 BEFORE WAL I/O (L4).
+    /// Forgets a commit whose thread went away without asking for the outcome.
+    fn abandon_ticket(&self, ticket_id: u64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let in_progress = st.flushing || st.pending.iter().any(|c| c.ticket_id == ticket_id);
+        if st.completed_tickets.remove(&ticket_id).is_none() && in_progress {
+            st.abandoned_tickets.insert(ticket_id);
+        }
+    }
 
-                let combined = if batch.len() == 1 {
-                    batch.into_iter().next().unwrap().wal_bytes
+    /// Writes, syncs and publishes the pending commits as their Group Leader. Every one of them has
+    /// its outcome when this returns, also after a panic: the others wait for nothing else.
+    fn lead_batch<'a, F>(&'a self, mut st: MutexGuard<'a, GroupState>, apply_action: &mut F)
+    where
+        F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
+    {
+        st.flushing = true;
+        let mut batch_tickets: Vec<u64> = Vec::new();
+        let led = catch_unwind(AssertUnwindSafe(|| {
+            self.flush_batch(st, &mut batch_tickets, &mut *apply_action);
+        }));
+        let Err(panic) = led else { return };
+        // The commits may or may not be in the log, and may be published in part.
+        let reason = format!(
+            "the thread that wrote the log panicked: {}",
+            panic_text(panic.as_ref())
+        );
+        self.halted.store(true, Ordering::Release);
+        let halted = catch_unwind(AssertUnwindSafe(|| {
+            apply_action(WalPublishAction::Halt {
+                ticket_ids: batch_tickets.clone(),
+                reason: reason.clone(),
+            })
+        }));
+        if !matches!(halted, Ok(Ok(_))) {
+            self.complete_halt(batch_tickets, reason);
+        }
+    }
+
+    fn flush_batch<'a, F>(
+        &'a self,
+        mut st: MutexGuard<'a, GroupState>,
+        batch_tickets: &mut Vec<u64>,
+        apply_action: &mut F,
+    ) where
+        F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
+    {
+        // Solo-writer fast path (0 µs wait when no other writers are active/recently active).
+        let active_now = self.total_active_writers();
+        let now = Instant::now();
+        if active_now > 1 {
+            st.last_multi_at = Some(now);
+        }
+        let should_coalesce = active_now > 1
+            || st
+                .last_multi_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(5));
+        if should_coalesce {
+            let initial_pending = st.pending.len();
+            let est_sync_us = st.last_sync_us;
+            let wait_cap = if initial_pending >= 2 {
+                // Commits already naturally piggybacked while the previous leader was
+                // inside `sync_data()`: use a shorter coalesce cap proportional to sync
+                // I/O, scaling slightly higher under heavy fan-in (>= 16 writers).
+                let cap_us = if active_now >= 16 {
+                    (est_sync_us / 3).clamp(30, 90)
                 } else {
-                    let mut buf = Vec::with_capacity(total_wal_bytes);
-                    for item in batch {
-                        buf.extend_from_slice(&item.wal_bytes);
-                    }
-                    buf
+                    (est_sync_us / 4).clamp(15, 50)
                 };
-
-                // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
-                let io_start = Instant::now();
-                let io_outcome = {
-                    let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-                    let wal = io.store.as_mut();
-                    match wal.len() {
-                        Err(e) => WalIoOutcome::Uncertain(e.to_string()),
-                        Ok(pre_len) => match wal.append(&combined) {
-                            Err(append_err) => {
-                                let rollback_ok =
-                                    wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
-                                if rollback_ok {
-                                    WalIoOutcome::CleanAppendFailure(append_err.to_string())
-                                } else {
-                                    WalIoOutcome::Uncertain(format!(
-                                        "WAL append failed ({append_err}) and truncate rollback failed"
-                                    ))
-                                }
-                            }
-                            Ok(new_len) => match wal.sync_data() {
-                                Ok(()) => {
-                                    io.synced_wal_len = new_len;
-                                    WalIoOutcome::Synced {
-                                        new_wal_len: new_len,
-                                        written_bytes: combined.len() as u64,
-                                    }
-                                }
-                                Err(sync_err) => WalIoOutcome::Uncertain(sync_err.to_string()),
-                            },
-                        },
-                    }
-                }; // Release L4 BEFORE acquiring L2 or L3!
-                let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                let ewma_io_us = raw_io_us.clamp(20, 5_000);
-
-                match io_outcome {
-                    WalIoOutcome::Synced {
-                        new_wal_len,
-                        written_bytes,
-                    } => match apply_action(WalPublishAction::Publish { commit_lsns }) {
-                        Ok(dirty_pressure) => {
-                            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            st.last_sync_us = (st.last_sync_us * 3 + ewma_io_us) / 4;
-                            st.synced_lsn = batch_max_lsn;
-                            st.wal_len = new_wal_len;
-                            if st.wal_len > WAL_HEADER_SIZE as u64 {
-                                st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
-                            }
-                            st.metrics.commits += batch_len as u64;
-                            st.metrics.sync_calls += 1;
-                            st.metrics.last_sync_us = raw_io_us;
-                            st.metrics.total_sync_us =
-                                st.metrics.total_sync_us.saturating_add(raw_io_us);
-                            st.metrics.group_batches += 1;
-                            st.metrics.wal_bytes_written += written_bytes;
-                            st.metrics.wal_fpi_frames += batch_fpi_frames;
-                            st.metrics.wal_delta_frames += batch_delta_frames;
-                            st.uncheckpointed_page_frames = st
-                                .uncheckpointed_page_frames
-                                .saturating_add(batch_fpi_frames + batch_delta_frames);
-                            let cp_threshold = self.checkpoint_wal_bytes.load(Ordering::Acquire);
-                            let logical_recovery_bytes = st
-                                .uncheckpointed_page_frames
-                                .saturating_mul(PAGE_SIZE as u64);
-                            let needs_cp = new_wal_len >= cp_threshold
-                                || logical_recovery_bytes >= cp_threshold
-                                || dirty_pressure;
-                            for (idx, tid) in ticket_ids.into_iter().enumerate() {
-                                let trigger_cp = needs_cp && idx == 0;
-                                let lsn = if tid == my_ticket_id {
-                                    my_commit_lsn
-                                } else {
-                                    batch_max_lsn
-                                };
-                                st.completed_tickets.insert(
-                                    tid,
-                                    Ok(CommitResult {
-                                        commit_lsn: lsn,
-                                        needs_checkpoint: trigger_cp,
-                                    }),
-                                );
-                            }
-                            st.flushing = false;
-                            self.cvar.notify_all();
-                            let outcome = st
-                                .completed_tickets
-                                .remove(&my_ticket_id)
-                                .expect("leader ticket was drained in batch");
-                            drop(st);
-                            self.notify_repl_waiters();
-                            return outcome;
-                        }
-                        Err(pub_err) => {
-                            let msg = format!("post-sync publish failure: {pub_err}");
-                            let _ = apply_action(WalPublishAction::Halt {
-                                ticket_ids,
-                                reason: msg.clone(),
-                            });
-                            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            return st
-                                .completed_tickets
-                                .remove(&my_ticket_id)
-                                .unwrap_or(Err(StorageError::WalHalted(msg)));
-                        }
-                    },
-                    WalIoOutcome::CleanAppendFailure(reason) => {
-                        // Atomically clears StoreState::staged AND resets GroupState (L2 -> L3).
-                        let _ = apply_action(WalPublishAction::AbortDiskFull {
-                            ticket_ids,
-                            reason: reason.clone(),
-                        });
-                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        return st
-                            .completed_tickets
-                            .remove(&my_ticket_id)
-                            .unwrap_or(Err(StorageError::DiskFull(reason)));
-                    }
-                    WalIoOutcome::Uncertain(reason) => {
-                        // Atomically halts StoreState AND GroupState (L2 -> L3).
-                        let _ = apply_action(WalPublishAction::Halt {
-                            ticket_ids,
-                            reason: reason.clone(),
-                        });
-                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        return st
-                            .completed_tickets
-                            .remove(&my_ticket_id)
-                            .unwrap_or(Err(StorageError::WalHalted(reason)));
-                    }
+                Duration::from_micros(cap_us).min(GROUP_COMMIT_WAIT_CAP)
+            } else {
+                Duration::from_micros((est_sync_us / 2).clamp(25, 110)).min(GROUP_COMMIT_WAIT_CAP)
+            };
+            let deadline = now + wait_cap;
+            // Release GroupState lock ONCE during the sub-ms coalesce window so incoming
+            // writers can call `enqueue_commit` with zero lock contention against leader!
+            // Exit early once arrivals go quiescent for `GROUP_COMMIT_IDLE_GAP` and no
+            // additional writers are queued on `WriteGate` or outside `st.pending`.
+            drop(st);
+            let mut last_pending = initial_pending;
+            let mut last_arrival = now;
+            let mut spin_iters: u32 = 0;
+            while last_pending < MAX_GROUP_BATCH_TXS
+                && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
+            {
+                let cur_pending = self.pending_len.load(Ordering::Acquire);
+                // Instant flush: if at least 2 writers are already batched and every
+                // active writer/committer is accounted for in `st.pending`, don't wait
+                // even `GROUP_COMMIT_IDLE_GAP` — launch `sync_data()` immediately!
+                if cur_pending >= 2
+                    && self.write_gate.queued_or_active() == 0
+                    && cur_pending >= self.total_active_writers()
+                {
+                    break;
+                }
+                let cur_now = Instant::now();
+                if cur_now >= deadline {
+                    break;
+                }
+                if cur_pending != last_pending {
+                    last_pending = cur_pending;
+                    last_arrival = cur_now;
+                } else if cur_now.saturating_duration_since(last_arrival) >= GROUP_COMMIT_IDLE_GAP
+                    && self.write_gate.queued_or_active() == 0
+                    && cur_pending >= self.in_flight_committers.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+                spin_iters = spin_iters.wrapping_add(1);
+                // Avoid `sched_yield()` during short sub-50 µs coalesce windows so Linux
+                // CFS does not deschedule the Group Leader for multi-ms slices right before
+                // `fdatasync()`. Only yield infrequently on longer (> 50 µs) coalesce caps.
+                if wait_cap > Duration::from_micros(50) && spin_iters.is_multiple_of(64) {
+                    std::thread::yield_now();
                 }
             }
+            st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
 
-            // Follower: sleep until leader publishes our batch or promotes a new leader.
-            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        if st.pending.is_empty() {
+            // A halt took the commits meanwhile.
+            st.flushing = false;
+            self.cvar.notify_all();
+            return;
+        }
+        let batch = std::mem::take(&mut st.pending);
+        st.pending_bytes = 0;
+        self.pending_len.store(0, Ordering::Release);
+        self.pending_bytes_atomic.store(0, Ordering::Release);
+        let batch_len = batch.len();
+        let batch_max_lsn = batch[batch_len - 1].commit_lsn;
+        let ticket_ids: Vec<u64> = batch.iter().map(|c| c.ticket_id).collect();
+        batch_tickets.clone_from(&ticket_ids);
+        let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
+        let batch_fpi_frames: u64 = batch.iter().map(|c| c.fpi_frames).sum();
+        let batch_delta_frames: u64 = batch.iter().map(|c| c.delta_frames).sum();
+        let total_wal_bytes: usize = batch.iter().map(|c| c.wal_bytes.len()).sum();
+        drop(st); // Release L3 BEFORE WAL I/O (L4).
+
+        let combined = if batch.len() == 1 {
+            batch.into_iter().next().unwrap().wal_bytes
+        } else {
+            let mut buf = Vec::with_capacity(total_wal_bytes);
+            for item in batch {
+                buf.extend_from_slice(&item.wal_bytes);
+            }
+            buf
+        };
+
+        // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
+        let io_start = Instant::now();
+        let io_outcome = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            let wal = io.store.as_mut();
+            match wal.len() {
+                Err(e) => WalIoOutcome::Uncertain(e.to_string()),
+                Ok(pre_len) => match wal.append(&combined) {
+                    Err(append_err) => {
+                        let rollback_ok = wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
+                        if rollback_ok {
+                            WalIoOutcome::CleanAppendFailure(append_err.to_string())
+                        } else {
+                            WalIoOutcome::Uncertain(format!(
+                                "WAL append failed ({append_err}) and truncate rollback failed"
+                            ))
+                        }
+                    }
+                    Ok(new_len) => match wal.sync_data() {
+                        Ok(()) => {
+                            io.synced_wal_len = new_len;
+                            WalIoOutcome::Synced {
+                                new_wal_len: new_len,
+                                written_bytes: combined.len() as u64,
+                            }
+                        }
+                        Err(sync_err) => WalIoOutcome::Uncertain(sync_err.to_string()),
+                    },
+                },
+            }
+        }; // Release L4 BEFORE acquiring L2 or L3!
+        let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let ewma_io_us = raw_io_us.clamp(20, 5_000);
+
+        match io_outcome {
+            WalIoOutcome::Synced {
+                new_wal_len,
+                written_bytes,
+            } => match apply_action(WalPublishAction::Publish {
+                commit_lsns: commit_lsns.clone(),
+            }) {
+                Ok(dirty_pressure) => {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.last_sync_us = (st.last_sync_us * 3 + ewma_io_us) / 4;
+                    st.synced_lsn = batch_max_lsn;
+                    st.wal_len = new_wal_len;
+                    if st.wal_len > WAL_HEADER_SIZE as u64 {
+                        st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
+                    }
+                    st.metrics.commits += batch_len as u64;
+                    st.metrics.sync_calls += 1;
+                    st.metrics.last_sync_us = raw_io_us;
+                    st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(raw_io_us);
+                    st.metrics.group_batches += 1;
+                    st.metrics.wal_bytes_written += written_bytes;
+                    st.metrics.wal_fpi_frames += batch_fpi_frames;
+                    st.metrics.wal_delta_frames += batch_delta_frames;
+                    st.uncheckpointed_page_frames = st
+                        .uncheckpointed_page_frames
+                        .saturating_add(batch_fpi_frames + batch_delta_frames);
+                    let cp_threshold = self.checkpoint_wal_bytes.load(Ordering::Acquire);
+                    let logical_recovery_bytes = st
+                        .uncheckpointed_page_frames
+                        .saturating_mul(PAGE_SIZE as u64);
+                    let needs_cp = new_wal_len >= cp_threshold
+                        || logical_recovery_bytes >= cp_threshold
+                        || dirty_pressure;
+                    for (idx, (tid, commit_lsn)) in
+                        ticket_ids.into_iter().zip(commit_lsns).enumerate()
+                    {
+                        st.settle(
+                            tid,
+                            Ok(CommitResult {
+                                commit_lsn,
+                                needs_checkpoint: needs_cp && idx == 0,
+                            }),
+                        );
+                    }
+                    st.flushing = false;
+                    self.cvar.notify_all();
+                    drop(st);
+                    self.notify_repl_waiters();
+                }
+                Err(pub_err) => {
+                    let _ = apply_action(WalPublishAction::Halt {
+                        ticket_ids,
+                        reason: format!("post-sync publish failure: {pub_err}"),
+                    });
+                }
+            },
+            WalIoOutcome::CleanAppendFailure(reason) => {
+                // Atomically clears StoreState::staged AND resets GroupState (L2 -> L3).
+                let _ = apply_action(WalPublishAction::AbortDiskFull { ticket_ids, reason });
+            }
+            WalIoOutcome::Uncertain(reason) => {
+                // Atomically halts StoreState AND GroupState (L2 -> L3).
+                let _ = apply_action(WalPublishAction::Halt { ticket_ids, reason });
+            }
         }
     }
 
     /// Waits until all previously staged commits have been synced and published (caller MUST hold
-    /// `WriteGate` L1 so no new commits can stage concurrently).
-    pub fn wait_until_quiescent(&self) -> Result<(), StorageError> {
+    /// `WriteGate` L1 so no new commits can stage concurrently). Writes them itself when no other
+    /// thread does, so that a commit whose thread is gone cannot stop it.
+    pub fn wait_until_quiescent<F>(&self, mut apply_action: F) -> Result<(), StorageError>
+    where
+        F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
+    {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while st.flushing || !st.pending.is_empty() {
+        loop {
             if let Some(ref halted) = st.halted_error {
                 return Err(StorageError::WalHalted(halted.clone()));
             }
-            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+            if st.flushing {
+                st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+            } else if !st.pending.is_empty() {
+                self.lead_batch(st, &mut apply_action);
+                st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            } else {
+                return Ok(());
+            }
         }
-        if let Some(ref halted) = st.halted_error {
-            return Err(StorageError::WalHalted(halted.clone()));
-        }
-        Ok(())
     }
 
     /// Appends a `Checkpoint(checkpoint_lsn)` frame at `cp_frame_lsn` and calls `wal.sync_data()`
@@ -3128,6 +3181,40 @@ mod tests {
             0,
             100_000,
         )
+    }
+
+    /// A commit whose thread does not ask for the outcome leaves nothing behind.
+    #[test]
+    fn dropped_tickets_leave_no_outcome_behind() {
+        let mut mem = MemWalStore::new();
+        mem.reset(&WalHeader::new(1).encode()).unwrap();
+        let wal = WalCoordinator::new(
+            Box::new(mem),
+            Arc::new(WriteGate::new()),
+            1,
+            1,
+            1,
+            0,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        );
+        let wal = Arc::new(wal);
+        let enqueue = || {
+            let mut page = Box::new([0u8; PAGE_SIZE]);
+            PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
+            wal.enqueue_commit(vec![(1, page.into())], None, None, |_| None)
+                .unwrap()
+                .ticket
+        };
+        let (dropped, waited, late) = (enqueue(), enqueue(), enqueue());
+        drop(dropped);
+        wal.wait_or_lead(waited, |_| Ok(false)).unwrap();
+        // This one was synced with the others, and goes away afterwards.
+        drop(late);
+        let state = wal.state.lock().unwrap();
+        assert!(state.pending.is_empty());
+        assert!(state.completed_tickets.is_empty());
+        assert!(state.abandoned_tickets.is_empty());
     }
 
     /// Runs of sorted inserts, upserts and deletes, which share the leaf of the key before and change

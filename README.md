@@ -10,7 +10,7 @@ A single-node relational SQL database written in safe Rust (`#![forbid(unsafe_co
 
 Every major storage, durability, and concurrency choice was selected through isolated head-to-head lab experiments before engine integration:
 
-- **Safe, minimal-dependency binary (`#![forbid(unsafe_code)]`):** Compiles to a single Cargo package with audited pure-Rust dependencies (`crc32fast`, `getrandom`, `rustls`, `rustls-pemfile`, `rustls-pki-types`, `sha2`, `subtle`).
+- **Safe, minimal-dependency binary (`#![forbid(unsafe_code)]`):** Compiles to a single Cargo package with audited pure-Rust dependencies (`crc32fast`, `getrandom`, `rustls`, `rustls-pemfile`, `rustls-pki-types`, `sha2`, `subtle`, and `signal-hook` on Unix).
 - **8 KiB Slotted-Page Mutable B+ Tree (`RSQLDB01`, `FORMAT_VERSION = 1`):**
   - IEEE CRC32 per-page checksums, overflow page chains for values above `2,000 B` (`128 B` inline prefix), bounded CLOCK page cache (`4,096` pages / `32 MiB` default, allocated lazily on touch), and on-disk free-list reclamation.
   - Rightmost-append leaf splitting (`85/15` selected in Gate B; `90/10` implemented in `src/storage/btree.rs`) achieves **`87.06%`** sequential leaf fill and **`1.272x`** space amplification factor (`-42%+` vs. symmetric `50/50` splitting) with zero regression on random inserts.
@@ -98,7 +98,7 @@ mysql --protocol=TCP --host=127.0.0.1 --port=3307 --user=app --database=app_db -
 
 `serve` logs its events (start, recovery, sign-in failures, storage errors, replication, shutdown) to stderr; `--log-level off|error|warn|info` selects how much.
 
-To stop the server cleanly, run `SHUTDOWN` (or `mysqladmin shutdown`), or create the file `rustsql.stop` in the data directory. `Ctrl+C` and `SIGTERM` end it like a crash; see [RECOVERY.md](RECOVERY.md).
+To stop the server cleanly, run `SHUTDOWN` (or `mysqladmin shutdown`), create the file `rustsql.stop` in the data directory, or, except on Windows, send it `SIGTERM` or press `Ctrl+C`; see [RECOVERY.md](RECOVERY.md).
 
 ### Administration & Recovery CLI (Stage 8 Tooling)
 

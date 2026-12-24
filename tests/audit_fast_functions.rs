@@ -1012,3 +1012,52 @@ fn like_and_find_in_set_do_not_expand_characters() {
         ["0", "2", "1", "2", "0", "2", "1", "2", "0", "0"]
     );
 }
+
+/// `STR_TO_DATE` takes a whole word for the name of a month or day, and the start of a name if no
+/// other name starts so. The expected values are those of MySQL 8.4.10.
+#[test]
+fn str_to_date_reads_whole_words_as_names() {
+    let mut s = Session::new();
+    s.execute_one("CREATE TABLE n (id INT PRIMARY KEY, t VARCHAR(20), u VARCHAR(20))")
+        .unwrap();
+    s.execute_one(
+        "INSERT INTO n VALUES (1, 'March', 'Monday'), (2, 'Mar', 'Mon'), (3, 'Marx', 'Mondays'), \
+         (4, 'may', 'S'), (5, 'Maybe', 'F'), (6, 'F', 'T'), (7, 'Ma', 'th'), (8, 'Sept', 'wED'), \
+         (9, 'Maré', 'Moné'), (10, 'Mar_', 'Mon_'), (11, 'J', ''), (12, 'dec', '-')",
+    )
+    .unwrap();
+    let mut read = |text: &str, format: &str| -> Vec<String> {
+        let sql = format!("SELECT STR_TO_DATE({text}, '{format}') FROM n ORDER BY id");
+        rows(&mut s, &sql).concat()
+    };
+    let months = |found: [u32; 12]| {
+        found
+            .map(|m| match m {
+                0 => "NULL".to_owned(),
+                m => format!("2024-{m:02}-04"),
+            })
+            .to_vec()
+    };
+    for text in [
+        "CONCAT('4 ', t, ' 2024')",
+        "CONCAT('4 ', SUBSTRING(t, 1), ' 2024')",
+    ] {
+        assert_eq!(
+            read(text, "%d %M %Y"),
+            months([3, 3, 0, 5, 0, 2, 0, 9, 0, 0, 0, 12])
+        );
+        assert_eq!(
+            read(text, "%d %b %Y"),
+            months([0, 3, 0, 5, 0, 2, 0, 0, 0, 0, 0, 12])
+        );
+    }
+    let day = "CONCAT(u, ' 4 3 2024')";
+    assert_eq!(
+        read(day, "%W %d %m %Y"),
+        months([3, 3, 0, 0, 3, 0, 3, 3, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        read(day, "%a %d %m %Y"),
+        months([0, 3, 0, 0, 3, 0, 3, 3, 0, 0, 0, 0])
+    );
+}

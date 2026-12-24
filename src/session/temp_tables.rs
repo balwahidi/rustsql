@@ -544,6 +544,51 @@ impl Grants<'_> {
             .check_privilege(user, host, db, table, required, command)
     }
 
+    pub(super) fn check_table(
+        &self,
+        user: &str,
+        host: &str,
+        (db, table): (&str, &str),
+        needed: Privilege,
+    ) -> Result<(), SqlError> {
+        if self.is_temporary(Some(db), Some(table)) {
+            return Ok(());
+        }
+        (self.accounts).check_table(user, host, (db, table), needed)
+    }
+
+    pub(super) fn check_column_update(
+        &self,
+        user: &str,
+        host: &str,
+        (db, table): (&str, &str),
+        column: &str,
+    ) -> Result<(), SqlError> {
+        if self.is_temporary(Some(db), Some(table)) {
+            return Ok(());
+        }
+        (self.accounts).check_column_update(user, host, (db, table), column)
+    }
+
+    pub(super) fn may_lock_rows(&self, user: &str, host: &str, (db, table): (&str, &str)) -> bool {
+        self.is_temporary(Some(db), Some(table))
+            || self.accounts.may_lock_rows(user, host, (db, table))
+    }
+
+    pub(super) fn may_lock_table(
+        &self,
+        user: &str,
+        host: &str,
+        (db, table): (&str, &str),
+        write: bool,
+        span: Option<Span>,
+    ) -> Result<bool, SqlError> {
+        if self.is_temporary(Some(db), Some(table)) {
+            return Ok(true);
+        }
+        (self.accounts).may_lock_table(user, host, (db, table), write, span)
+    }
+
     pub(super) fn has_privilege(
         &self,
         user: &str,

@@ -329,7 +329,16 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
     pub(super) fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
         match self.compiled {
             Some(compiled) => compiled.collation(i),
-            None => infer_expr_collation(&self.args[i], self.scope, self.aliases, self.ctx),
+            None => {
+                let outer = self.subq.as_deref().and_then(|sq| sq.outer);
+                correlated_collation(
+                    &self.args[i],
+                    self.scope,
+                    self.aliases,
+                    outer.map(OuterScope::Ctx).as_ref(),
+                    self.ctx,
+                )
+            }
         }
     }
 
@@ -444,7 +453,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
     pub(super) fn arg_types(&self) -> Result<Vec<ArgType<'a, 'a>>, SqlError> {
         let subq = self.subq.as_deref();
         let outer = subq.and_then(|sq| sq.outer);
-        let mut types = arg_types(
+        arg_types(
             self.args,
             self.scope,
             subq.map(|sq| &*sq.store),
@@ -453,13 +462,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
             self.ctx,
             self.params,
             subq.map_or(0, |sq| sq.depth),
-        )?;
-        for t in &mut types {
-            if let Some(c) = outer_column_collation(t.expr, self.scope, outer, self.ctx)? {
-                t.collation = c;
-            }
-        }
-        Ok(types)
+        )
     }
 
     /// All argument values, or `None` if one is `NULL`.
