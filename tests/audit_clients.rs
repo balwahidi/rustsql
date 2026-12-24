@@ -357,7 +357,10 @@ fn names_among_other_assignments() {
         &["SET NAMES latin1, @@SESSION.sql_auto_is_null = 0, @@SESSION.wait_timeout = 2147483"],
     );
     check(&mut s, "SELECT @@character_set_client", &["latin1"]);
-    run(&mut s, &["SET sql_notes = 1, NAMES utf8mb4 COLLATE utf8mb4_bin"]);
+    run(
+        &mut s,
+        &["SET sql_notes = 1, NAMES utf8mb4 COLLATE utf8mb4_bin"],
+    );
     check(&mut s, "SELECT @@collation_connection", &["utf8mb4_bin"]);
     run(&mut s, &["CREATE TABLE b (f BOOLEAN)"]);
     check(&mut s, "SHOW COLUMNS FROM b", &["f,tinyint(1),YES,,NULL,"]);
