@@ -479,3 +479,27 @@ fn a_long_chain_of_triggers_ends_in_an_error() {
         .join()
         .unwrap();
 }
+
+// A table reached twice by one transaction was locked twice and released once, so later DDL on it
+// waited for ever. A view and its base table in one trigger statement or join did it.
+#[test]
+fn a_table_reached_twice_is_released_after_commit() {
+    on_both_catalogs(|sc| {
+        let mut a = session(sc);
+        all(
+            &mut a,
+            &[
+                "CREATE TABLE p (id INT PRIMARY KEY)",
+                "CREATE TABLE q (id INT PRIMARY KEY)",
+                "CREATE VIEW v AS SELECT p.id FROM p JOIN q ON q.id = p.id",
+                "CREATE VIEW vp AS SELECT id FROM p",
+                "SET SESSION lock_wait_timeout = 2",
+                "SELECT * FROM q JOIN v ON v.id = q.id",
+                "ALTER TABLE q ADD COLUMN x INT",
+                "CREATE TRIGGER t BEFORE INSERT ON p FOR EACH ROW SET @x = 1",
+                "INSERT INTO vp VALUES (5)",
+                "ALTER TABLE p ADD COLUMN x INT",
+            ],
+        );
+    });
+}

@@ -1449,8 +1449,11 @@ impl SessionSchemaCache {
             match &mut all {
                 None => all = Some(names),
                 Some(all) => {
-                    if names.iter().any(|n| !all.contains(n)) {
-                        Arc::make_mut(all).extend(names.iter().cloned());
+                    // Each name once: a name locked twice here would be released only once.
+                    for name in names.iter() {
+                        if !all.contains(name) {
+                            Arc::make_mut(all).push(name.clone());
+                        }
                     }
                 }
             }
@@ -45084,27 +45087,18 @@ impl Session {
                 };
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
-                let lm = if let Some(st) = cat.persistent_store() {
-                    st.get_entry(storage_key).map(|e| e.layout_mode)
-                } else {
-                    cat.in_memory_tables()
-                        .and_then(|m| m.get(storage_key).map(|t| t.layout_mode))
-                }
-                .unwrap_or(TableLayoutMode::Clustered);
-                let all_rows = scan_latest_canonical_rows(
-                    &mut cat,
-                    storage_key,
-                    schema,
-                    lm,
-                    table_id,
-                    &tx.write_buf,
-                )?;
-                let by_ck: HashMap<Vec<u8>, Vec<Value>> = all_rows.into_iter().collect();
                 if let Some(pk_bytes) = maybe_pk
-                    && let Some(row) = by_ck.get(pk_bytes)
+                    && let Some(row) = get_latest_row_overlaid(
+                        &mut cat,
+                        tx,
+                        table_id,
+                        storage_key,
+                        schema,
+                        pk_bytes,
+                    )?
                     && seen_keys.insert(pk_bytes.clone())
                 {
-                    conflicts.push((pk_bytes.clone(), row.clone()));
+                    conflicts.push((pk_bytes.clone(), row));
                 }
                 let empty_excl: HashSet<&[u8]> = HashSet::new();
                 for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -45126,9 +45120,16 @@ impl Session {
                             &empty_excl,
                         )?
                         && seen_keys.insert(ck.clone())
-                        && let Some(row) = by_ck.get(&ck)
+                        && let Some(row) = get_latest_row_overlaid(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            storage_key,
+                            schema,
+                            &ck,
+                        )?
                     {
-                        conflicts.push((ck, row.clone()));
+                        conflicts.push((ck, row));
                     }
                 }
             }
