@@ -297,7 +297,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1267` | `HY000` | Illegal mix of collations for operation |
 | `1273` | `HY000` | Unknown or unsupported collation |
 | `1288` | `HY000` | Target table or view is not updatable |
-| `1292` | `22007` | Incorrect `DATE` / `DATETIME` / `TIMESTAMP` or `CAST` value |
+| `1292` | `22007` | Incorrect `DATE` / `DATETIME` / `TIMESTAMP` value. In a `SELECT`, `CAST('2x' AS SIGNED)` gives `2` with this as a warning, as in MySQL |
 | `1305` | `42000` | `SAVEPOINT <name> does not exist` |
 | `1317` | `70100` | `Query execution was interrupted` (`KILL QUERY` / `KILL CONNECTION` / `--max-execution-time-ms`) |
 | `1347` | `HY000` | Wrong object type (e.g., view where `BASE TABLE` expected) |

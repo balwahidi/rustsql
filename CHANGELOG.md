@@ -4,6 +4,15 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 
 ---
 
+## Unreleased
+
+### Upgrading
+- Expressions with `LOCATE`, `INSTR`, `POSITION`, `LIKE`, `IF`/`CASE` and times now give MySQL's results. Indexes on expressions and `VIRTUAL` columns made by an older version are therefore built again once, at the first start (or when a replica is promoted). That start takes longer on large tables, and older versions cannot open the database afterwards. Databases without such indexes are not changed.
+- If new keys of a unique index are equal, both rows are kept and the log names the index.
+- `STORED` generated columns keep the values that the older version computed until the row is updated.
+- Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
+- Upgrade a primary and its replicas together.
+
 ## `[0.1.0-rc]` — Stages 1–10 Milestone Summary
 
 ### Phase 0 — Evidence-Gated Architecture Lab (Waves A, Gate B, Gate C)

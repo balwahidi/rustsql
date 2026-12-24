@@ -164,7 +164,7 @@ fn hot_backup_basic_api_and_sql_verify_restore() {
 
     // 1. Hot backup via LoopbackServer::hot_backup with uncheckpointed WAL commits!
     let rpt1 = server.hot_backup(&bkp1).expect("server.hot_backup");
-    assert_eq!(rpt1.manifest.format_version, 3);
+    assert_eq!(rpt1.manifest.format_version, 4);
     assert!(!rpt1.manifest.verified);
     assert!(rpt1.manifest.backup_lsn.is_some());
     assert!(rpt1.manifest.wal_generation.is_some());

@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 961 tests in 64 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 988 tests in 64 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -50,20 +50,17 @@ report and notes on how the code works are in `docs/audit/`.
 - **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
   An account that can write to one table could stop all backups of the server before. `rustsql check`
   still fails for them.
+- **Computed index keys** (decided by the owner): when a fix gives an expression another result, raise
+  `INDEX_KEY_REVISION` in `src/storage/index_rebuild.rs`. The indexes on expressions and `VIRTUAL`
+  columns of older databases are then built again once, when the database is first opened for writing or
+  a replica is promoted. The revision is catalog section `0x0040`, which exists only in databases with
+  such an index; older builds refuse to open these from then on. `STORED` columns keep their old values.
 
 ## Known problems
 
 - **Security:** `CREATE SQL SECURITY INVOKER VIEW` is accepted, but the view reads its tables with the
   rights of the administrator, as if it said `DEFINER` (`parse_create_view_body` in `src/parser.rs`).
   Keeping the clause needs a new field in the catalog.
-- `LAG` and `LEAD` with a default print the digits of the value, not of the common type of both
-  (`LAG(int_column, 1, 1.5)` gives `1`, MySQL gives `1.0`).
-- `SHOW TRIGGERS` quotes the definer and prints six fraction digits in `Created`, `SHOW CREATE VIEW`
-  leaves out `ALGORITHM`, `DEFINER` and `SQL SECURITY`, and `SHOW CREATE TABLE` leaves out
-  `DEFAULT NULL` for a `JSON` column.
-- A disallowed function in a generated column gives errno 3102; MySQL gives 3763 for functions, 3772
-  for variables, 1111 for aggregates and 3593 for window functions.
-- A trigger's `INSERT` path evaluates `VALUES` without the columns set earlier in the row.
 - `SELECT` on a view is enough for `SHOW CREATE VIEW` and `EXPLAIN`; MySQL refuses with 1142 and 1345.
 - A command that starts with a wrong sequence id is accepted (MySQL: 1156).
 - `rustsql backup` makes its directory with mode 0755 and its manifest with 0644, and
@@ -71,9 +68,6 @@ report and notes on how the code works are in `docs/audit/`.
 - If saving a change of the accounts fails, it stays in memory (found by reading, not reproduced).
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-- `LOCATE('é', 'aE')` gives 2; MySQL gives 0, because it compares parts of the same length in bytes.
-- `CAST('2x' AS SIGNED)` (also `UNSIGNED`, `DECIMAL`, `DOUBLE`) gives error 1292 in strict mode; MySQL
-  gives 2 and a warning.
 - `VARBINARY` columns used as numbers (`MOD(x, 3)`) are read as hexadecimal literals, not as strings.
 - `GROUP_CONCAT` damages binary strings that are not valid UTF-8. A computed binary string that is valid
   UTF-8 counts and changes case as characters (`UPPER(CONCAT(x, s))`).
@@ -93,6 +87,24 @@ report and notes on how the code works are in `docs/audit/`.
 - `stage4 group_commit_multi_writer...` and one test in stage 6 expect fewer than 0.5 syncs per commit.
   They depend on the speed of the disk and fail on a quiet machine, before and after the last merges.
 
+- `STR_TO_DATE` with a format that is constant but not a literal (`CONCAT('%Y-%m-%d')`) gives a
+  `DATETIME`, MySQL a `DATE`; two equal warnings of one row are given once.
+- A `DATETIME(n)` or `TIME(n)` column written directly into a string column has six digits or none.
+- `GRANT SHOW VIEW` and `GRANT CREATE VIEW` give 1064. A `CHECK` on an `AUTO_INCREMENT` column (3818),
+  a `CHECK` that is not a condition (3812) and renaming a column that a functional index uses (3837) are
+  accepted or give other errors.
+- `UPDATE IGNORE` with a `BEFORE` trigger that sets a `NOT NULL` column to `NULL` gives an error.
+- `DEFAULT (expr)` cannot read other columns, and is `NULL` in `VALUES` with a `BEFORE INSERT` trigger.
+- Warnings of statements inside a trigger are shown after the statement that fired it.
+- Parameters in comparisons, `VALUES` and `LIMIT` are described as strings to a prepared statement.
+- `IF(c, datetime, time)` and a `UNION` of both give the text of each, not a common `DATETIME`.
+- `group_concat_max_len` is 67,108,864 by default (MySQL: 1,024). `MIN(e) + 0` of an
+  `ENUM` gives the member's number; MySQL reads the text as a number and gives 0.
+- Duplicate-key messages (1062) of prefix and expression indexes name the expression, not the value.
+- A replica that is newer than its primary reads computed indexes with the old keys until it is
+  promoted, and a replica that is older stops when its primary has such an index. Upgrade both together.
+- `rustsql check` does not compare index keys with the rows; `CHECK TABLE` does.
+
 ## Not a problem
 
 - `perf2.cjs` can print `RESULTS DIFFER` for `g by month` and `g rollup`: MySQL describes some integer
@@ -104,8 +116,7 @@ report and notes on how the code works are in `docs/audit/`.
 - Indexes and virtual columns over a `TIMESTAMP`: MySQL 8.4 does accept them (only `UNIX_TIMESTAMP` is
   refused), writes the keys in the session's time zone and ends with a corrupt index. Here the keys are
   computed in UTC with the default settings, and a session for which they would differ does not read
-  that index (`src/exec/stored_exprs.rs`). An index that an older build filled from sessions with
-  different time zones has to be rebuilt once.
+  that index (`src/exec/stored_exprs.rs`).
 - `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)`: the rows were right. MySQL 8.4.2 and 8.4.10 are wrong here
   unless `optimizer_switch='semijoin=off'`; all differences found by the random comparison went away
   with it. `tests/audit_result_types.rs` pins the correct rows. Run the comparison with semi-joins
@@ -118,9 +129,9 @@ Ratios to MySQL 8.4.10 on the same machine with `tools/compare/perf2.cjs`, 100,0
 
 | Query | Time |
 |---|---|
-| `STR_TO_DATE` with month names | 1.2-1.5x |
+| `STR_TO_DATE` with month names | 1.2-1.7x |
 | a CTE that is read once (`q cte`) | 1.2-1.3x |
-| `UNION` that removes duplicates | 1.1-1.3x |
+| `UNION` that removes duplicates | 1.1-1.7x |
 | update of 1,000 rows | 1.0-1.4x on new tables, 1.5x on larger ones |
 | range of an index with another filter | 1.2x |
 | join of a few rows by key (`j point`) | 1.1-1.2x |
