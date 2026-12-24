@@ -409,16 +409,24 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 
     /// The types of the arguments, for an `eval` that must treat them as `result` does.
     pub(super) fn arg_types(&self) -> Result<Vec<ArgType<'a, 'a>>, SqlError> {
-        arg_types(
+        let subq = self.subq.as_deref();
+        let outer = subq.and_then(|sq| sq.outer);
+        let mut types = arg_types(
             self.args,
             self.scope,
-            None,
-            None,
-            None,
+            subq.map(|sq| &*sq.store),
+            outer.map(OuterScope::Ctx).as_ref(),
+            subq.and_then(|sq| sq.ctes),
             self.ctx,
             self.params,
-            0,
-        )
+            subq.map_or(0, |sq| sq.depth),
+        )?;
+        for t in &mut types {
+            if let Some(c) = outer_column_collation(t.expr, self.scope, outer, self.ctx)? {
+                t.collation = c;
+            }
+        }
+        Ok(types)
     }
 
     /// All argument values, or `None` if one is `NULL`.

@@ -596,3 +596,103 @@ fn nested_set_operations_use_the_types_of_the_whole_chain() {
         ),
     ]);
 }
+
+#[test]
+fn functions_find_the_columns_of_an_outer_query() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10), h DATETIME, tm TIME, c VARCHAR(10) COLLATE utf8mb4_bin)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 1, 'xay', '2024-01-01 00:00:00', '10:00:00', 'A'), (2, 2, 'b', NULL, '00:00:00', 'a'), (3, NULL, '', '2023-05-06 07:08:09', NULL, NULL)",
+            "OK 3",
+        ),
+        (
+            "SELECT m.id FROM t m WHERE EXISTS (SELECT 1 FROM t s WHERE GREATEST(s.a, m.a) = 2) ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT m.id, d.q FROM t m LEFT JOIN LATERAL (SELECT LEAST(1, m.a) AS q) d ON 1 ORDER BY 1",
+            "1|1;2|1;3|NULL",
+        ),
+        (
+            "SELECT m.id, (SELECT GREATEST(1, m.tm)), (SELECT LEAST(m.b, m.c) FROM t s WHERE s.id = m.id) FROM t m ORDER BY id",
+            "1|10:00:00|A;2|1|a;3|NULL|NULL",
+        ),
+        (
+            "SELECT m.id, (SELECT UNIX_TIMESTAMP(m.h) > 0), (SELECT MAX(UNIX_TIMESTAMP(m.h) - UNIX_TIMESTAMP(s.h)) FROM t s) FROM t m ORDER BY id",
+            "1|1|20710311;2|NULL|NULL;3|1|0",
+        ),
+        (
+            "SELECT m.id, (SELECT REGEXP_REPLACE(m.b, 'a', '-')), (SELECT REGEXP_SUBSTR(m.b, '[ab]') FROM t s WHERE s.id = 1) FROM t m ORDER BY id",
+            "1|x-y|a;2|b|b;3||NULL",
+        ),
+        (
+            "SELECT m.id, (SELECT COLLATION(m.c)), (SELECT COLLATION(m.b)), (SELECT CHARSET(m.c)) FROM t m ORDER BY id",
+            "1|utf8mb4_bin|utf8mb4_0900_ai_ci|utf8mb4;2|utf8mb4_bin|utf8mb4_0900_ai_ci|utf8mb4;3|utf8mb4_bin|utf8mb4_0900_ai_ci|utf8mb4",
+        ),
+        (
+            "SELECT m.id, GREATEST(1, (SELECT MAX(a) FROM t)), LEAST('x', (SELECT MIN(b) FROM t)) FROM t m ORDER BY id",
+            "1|2|;2|2|;3|2|",
+        ),
+        (
+            "SELECT m.id, (SELECT HEX(WEIGHT_STRING(m.c))), (SELECT INTERVAL(m.a, 1, 2)) FROM t m ORDER BY id",
+            "1|000041|1;2|000061|2;3|NULL|-1",
+        ),
+        (
+            "SELECT m.id, (SELECT COUNT(*) FROM t s WHERE LEAST(m.b, s.b) = s.b) FROM t m ORDER BY id",
+            "1|3;2|2;3|1",
+        ),
+        (
+            "SELECT m.id, (SELECT COUNT(*) FROM t s WHERE GREATEST(m.c, 'a') = 'A') FROM t m ORDER BY id",
+            "1|0;2|0;3|0",
+        ),
+        (
+            "WITH c AS (SELECT 5 AS n) SELECT id, GREATEST(a, (SELECT n FROM c)) FROM t ORDER BY id",
+            "1|5;2|5;3|NULL",
+        ),
+    ]);
+}
+
+#[test]
+fn rollup_keeps_an_expression_that_is_still_a_key() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10), g DECIMAL(6,2))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 1, '5', 1.00), (2, 2, 'a', 2.50), (3, NULL, '', NULL), (4, 1, NULL, 10.00)",
+            "OK 4",
+        ),
+        (
+            "SELECT a, (g * 1) k, g, COUNT(*) FROM t GROUP BY a, (g * 1), g WITH ROLLUP",
+            "NULL|NULL|NULL|1;NULL|NULL|NULL|1;NULL|NULL|NULL|1;1|1.00|1.00|1;1|1.00|NULL|1;1|10.00|10.00|1;1|10.00|NULL|1;1|NULL|NULL|2;2|2.50|2.50|1;2|2.50|NULL|1;2|NULL|NULL|1;NULL|NULL|NULL|4",
+        ),
+        (
+            "SELECT -a k, a, COUNT(*) FROM t GROUP BY -a, a WITH ROLLUP",
+            "NULL|NULL|1;NULL|NULL|1;-2|2|1;-2|NULL|1;-1|1|2;-1|NULL|2;NULL|NULL|4",
+        ),
+        (
+            "SELECT a + 1 k, a, COUNT(*) FROM t GROUP BY a + 1, a WITH ROLLUP HAVING k IS NOT NULL",
+            "2|1|2;2|NULL|2;3|2|1;3|NULL|1",
+        ),
+        (
+            "SELECT IFNULL(b, 'x') k, b, COUNT(*) FROM t GROUP BY IFNULL(b, 'x'), b WITH ROLLUP HAVING GROUPING(b) = 1",
+            "|NULL|1;5|NULL|1;a|NULL|1;x|NULL|1;NULL|NULL|4",
+        ),
+        (
+            "SELECT a + 1 k, COUNT(*) FROM t GROUP BY a + 1, a WITH ROLLUP ORDER BY a + 1, COUNT(*)",
+            "NULL|1;NULL|1;NULL|4;2|2;2|2;3|1;3|1",
+        ),
+        (
+            "SELECT a, a + 1, COUNT(*) FROM t GROUP BY a, a + 1 WITH ROLLUP",
+            "NULL|NULL|1;NULL|NULL|1;1|2|2;1|NULL|2;2|3|1;2|NULL|1;NULL|NULL|4",
+        ),
+        (
+            "SELECT a, a, COUNT(*) FROM t GROUP BY a, a WITH ROLLUP",
+            "NULL|NULL|1;NULL|NULL|1;1|1|2;1|1|2;2|2|1;2|2|1;NULL|NULL|4",
+        ),
+    ]);
+}
