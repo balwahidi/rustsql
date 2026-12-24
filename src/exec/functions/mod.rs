@@ -27,7 +27,7 @@ mod string;
 
 pub use locks::UserLocks;
 pub use state::SessionFunctions;
-pub(crate) use state::StatementOutcome;
+pub(crate) use state::{NullRule, StatementOutcome};
 pub(super) use string::{encode_base64, over_max_packet};
 
 /// What type inference knows about one argument.

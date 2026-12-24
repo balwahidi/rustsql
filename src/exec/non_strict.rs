@@ -5,7 +5,7 @@ use super::{EvalValue, coerce_column_value};
 use crate::catalog::ColumnDef;
 use crate::error::SqlError;
 use crate::stmt_env;
-use crate::types::Value;
+use crate::types::{ColumnType, Value};
 
 /// The number a string starts with, which is what MySQL keeps of one that is not a number.
 fn leading_number(text: &str) -> &str {
@@ -47,6 +47,10 @@ pub(crate) fn coerce_loosely(
         }
     };
     let (code, message) = match error.errno {
+        1406 if matches!(col.col_type, ColumnType::Bit(_)) => {
+            let error = SqlError::out_of_range(&col.name, row_num);
+            (error.errno, error.message)
+        }
         1366 | 1292 if !truncated => (error.errno, error.message),
         1406 | 1265 | 1366 | 1292 => (
             1265,

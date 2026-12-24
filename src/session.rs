@@ -6267,6 +6267,8 @@ impl Session {
         {
             self.config.functions.set_strict_writes(true);
         }
+        let null_rule = dml_syntax::null_rule(stmt, self.config.strict_mode);
+        self.config.functions.set_null_rule(null_rule);
         let is_table_ddl = matches!(
             stmt,
             Statement::CreateTable(_)
@@ -14147,13 +14149,10 @@ impl Session {
                 || (stmt.mode == InsertMode::Replace && resolved.triggers.has_delete())
                 || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update());
             if needs_trigs {
-                return self.exec_insert_with_triggers(
-                    stmt,
-                    params,
-                    pre_materialized,
-                    None,
-                    resolved,
-                );
+                let outcome =
+                    self.exec_insert_with_triggers(stmt, params, pre_materialized, None, resolved)?;
+                self.report_insert(stmt, &outcome);
+                return Ok(outcome);
             }
         }
         let strict_mode = self.config.strict_mode;
@@ -30161,6 +30160,14 @@ fn warning_from_error(err: SqlError) -> WarningEntry {
     }
 }
 
+/// The `AUTO_INCREMENT` value of a row, 0 without one.
+fn auto_id_in_row(schema: &TableSchema, row: &[Value]) -> u64 {
+    schema
+        .auto_increment_index()
+        .and_then(|idx| row[idx].as_u64())
+        .unwrap_or(0)
+}
+
 fn compute_insert_ids(schema: &TableSchema, staged: &[StagedInsertEntry]) -> InsertIds {
     let first_auto_id = staged.iter().find_map(|s| s.auto_generated_id);
     let ok_insert_id = if let Some(id) = first_auto_id {
@@ -45631,12 +45638,17 @@ impl Session {
                                 }
                                 self.check_trigger_expr_privileges(value)?;
                                 let raw = self.eval_trigger_scalar_expr(value, "field list")?;
-                                let coerced = coerce_for_column(
-                                    value_to_eval_val(raw),
-                                    col_def,
-                                    1,
-                                    self.config.strict_mode,
-                                )?;
+                                // The write itself refuses a `NULL` that is still there then.
+                                let coerced = if matches!(raw, Value::Null) {
+                                    Value::Null
+                                } else {
+                                    coerce_for_column(
+                                        value_to_eval_val(raw),
+                                        col_def,
+                                        1,
+                                        self.config.strict_mode,
+                                    )?
+                                };
                                 if let Some(ref mut c) = self.active_trigger_ctx
                                     && let Some(ref mut nr) = c.new_row
                                 {
@@ -45744,24 +45756,24 @@ impl Session {
                 TriggerStmt::Dml(dml) => {
                     self.check_stmt_privileges(dml)?;
                     let mut table_locks = self.acquire_stmt_table_locks(dml)?;
-                    match dml.as_ref() {
+                    let null_rule = dml_syntax::null_rule(dml, self.config.strict_mode);
+                    let outer_rule = self.config.functions.set_null_rule(null_rule);
+                    let done = match dml.as_ref() {
                         Statement::Insert(ins) => {
-                            let _ = self.exec_insert_outcome(ins, &[], None)?;
+                            self.exec_insert_outcome(ins, &[], None).map(|_| ())
                         }
-                        Statement::Update(u) => {
-                            let _ = self.exec_update_stmt(u, &[])?;
-                        }
+                        Statement::Update(u) => self.exec_update_stmt(u, &[]).map(|_| ()),
                         Statement::MultiUpdate(mu) => {
-                            let _ = self.exec_multi_update_stmt(mu, &[])?;
+                            self.exec_multi_update_stmt(mu, &[]).map(|_| ())
                         }
-                        Statement::Delete(d) => {
-                            let _ = self.exec_delete_stmt(d, &[])?;
-                        }
+                        Statement::Delete(d) => self.exec_delete_stmt(d, &[]).map(|_| ()),
                         Statement::MultiDelete(md) => {
-                            let _ = self.exec_multi_delete_stmt(md, &[])?;
+                            self.exec_multi_delete_stmt(md, &[]).map(|_| ())
                         }
-                        _ => return Err(SqlError::commit_not_allowed_in_trigger(None)),
-                    }
+                        _ => Err(SqlError::commit_not_allowed_in_trigger(None)),
+                    };
+                    self.config.functions.set_null_rule(outer_rule);
+                    done?;
                     table_locks.retain_writes(self.active_tx.as_mut());
                 }
             }
@@ -45801,6 +45813,7 @@ impl Session {
         schema: &TableSchema,
         target_indices: &[usize],
         vals: Vec<Value>,
+        row_num: usize,
     ) -> Result<(Vec<Value>, Vec<bool>), SqlError> {
         let ctx = self.make_eval_ctx();
         let strict_mode = self.config.strict_mode;
@@ -45824,8 +45837,12 @@ impl Session {
                     col.default_current_timestamp_fsp,
                 );
                 row.push(Value::DateTime(ts));
-            } else if let Some(Some(def_val)) = schema.column_defaults.get(cidx) {
+            } else if let Some(def_val) = schema.column_default(cidx) {
                 row.push(def_val.clone());
+            } else if !present[cidx]
+                && let Some(value) = default_expr_value(col, ctx)?
+            {
+                row.push(coerce_dml(value, col, row_num, strict_mode, ctx)?);
             } else {
                 if col.not_null && !present[cidx] && !col.auto_increment {
                     omitted_no_default[cidx] = true;
@@ -45846,7 +45863,7 @@ impl Session {
                 }
             } else {
                 let ev = value_to_eval_val(raw_val);
-                let coerced = coerce_for_column(ev, col, 1, strict_mode)?;
+                let coerced = coerce_dml(ev, col, row_num, strict_mode, ctx)?;
                 if Some(cidx) == ai_col
                     && !ctx.config.no_auto_value_on_zero
                     && value_is_zero_or_null(&coerced)
@@ -46910,14 +46927,13 @@ impl Session {
         {
             new_row[ai_col] = make_auto_inc_value_for_col(schema.columns[ai_col].col_type, gen_id);
         }
-        if !self.config.strict_mode {
-            for (idx, col) in schema.columns.iter().enumerate() {
-                if omitted_no_default.get(idx).copied().unwrap_or(false)
-                    && matches!(new_row[idx], Value::Null)
-                {
-                    new_row[idx] = ignored_default(col)
-                        .ok_or_else(|| SqlError::missing_required_field(&col.name))?;
-                }
+        // What the write above stored in them, for the `AFTER` triggers.
+        for (idx, col) in schema.columns.iter().enumerate() {
+            if omitted_no_default.get(idx).copied().unwrap_or(false)
+                && matches!(new_row[idx], Value::Null)
+            {
+                new_row[idx] = ignored_default(col)
+                    .ok_or_else(|| SqlError::missing_required_field(&col.name))?;
             }
         }
         if schema.has_generated_column() {
@@ -46981,6 +46997,25 @@ impl Session {
                         for (r_idx, exprs) in expr_rows.iter().enumerate() {
                             if exprs.len() != target_indices.len() {
                                 return Err(SqlError::column_count_mismatch(r_idx + 1));
+                            }
+                            if dml_syntax::row_reads_columns(exprs)
+                                && !target_indices
+                                    .iter()
+                                    .any(|&c| schema.columns[c].is_generated())
+                            {
+                                let kept = (!trigs.before_insert.is_empty())
+                                    .then(|| sess.config.functions.keep_nulls());
+                                let row = dml_syntax::eval_row_reading_columns(
+                                    &schema,
+                                    &target_indices,
+                                    exprs,
+                                    r_idx + 1,
+                                    sess.make_eval_ctx(),
+                                    params,
+                                )?;
+                                drop(kept);
+                                out.push(row.into_iter().map(eval_val_to_value).collect());
+                                continue;
                             }
                             let mut r = Vec::with_capacity(exprs.len());
                             for (&cidx, e) in target_indices.iter().zip(exprs.iter()) {
@@ -47061,6 +47096,7 @@ impl Session {
                 let mut ok_insert_id = 0u64;
                 let mut warnings = Vec::new();
                 let mut prepared_bytes = 0;
+                let records = raw_rows.len() as u64;
                 for (idx, mut vals) in raw_rows.into_iter().enumerate() {
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
@@ -47084,8 +47120,13 @@ impl Session {
                         apply_load_assignments(input.stmt, input.plan, &mut vals, idx + 1, ctx)?;
                         add_load_payload_bytes(&mut prepared_bytes, &vals)?;
                     }
-                    let (mut new_row, mut omitted_no_default) =
-                        sess.build_initial_trigger_insert_row(&schema, &target_indices, vals)?;
+                    let (mut new_row, mut omitted_no_default) = sess
+                        .build_initial_trigger_insert_row(
+                            &schema,
+                            &target_indices,
+                            vals,
+                            idx + 1,
+                        )?;
                     if !trigs.before_insert.is_empty() {
                         let (nr_opt, om_opt) = sess.fire_triggers_with_omitted(
                             &target_db,
@@ -47100,6 +47141,10 @@ impl Session {
                         new_row = nr_opt.expect("INSERT trigger keeps new_row");
                         omitted_no_default = om_opt.expect("BEFORE INSERT keeps omitted mask");
                     }
+                    let ai_col = schema.auto_increment_index();
+                    dml_syntax::settle_nulls(&schema, &mut new_row, sess.make_eval_ctx(), |c| {
+                        Some(c) == ai_col || omitted_no_default[c]
+                    })?;
                     let mut probe_row = new_row.clone();
                     if schema.has_generated_column()
                         && let Err(e) = compute_generated_columns(
@@ -47198,6 +47243,8 @@ impl Session {
                                 dml_target_db: Some(&target_db),
                                 ..sess.make_eval_ctx()
                             };
+                            let kept = (!trigs.before_update.is_empty())
+                                .then(|| u_ctx.config.functions.keep_nulls());
                             for assign in &eff_stmt.on_duplicate {
                                 let (cidx, col_def) = schema
                                     .find_column(assign.column.name.as_ref())
@@ -47226,9 +47273,11 @@ impl Session {
                                         u_ctx,
                                         params,
                                     )?;
-                                    coerce_for_column(ev, col_def, 1, sess.config.strict_mode)?
+                                    let strict = u_ctx.config.strict_mode;
+                                    coerce_dml(ev, col_def, idx + 1, strict, u_ctx)?
                                 };
                             }
+                            drop(kept);
                             // As without triggers, `ON UPDATE` values are set before they run.
                             stamp_on_update(
                                 &schema,
@@ -47254,6 +47303,8 @@ impl Session {
                                         Some(upd_row),
                                     )?
                                     .expect("UPDATE trigger keeps new_row");
+                                let ctx = sess.make_eval_ctx();
+                                dml_syntax::settle_nulls(&schema, &mut upd_row, ctx, |_| false)?;
                             }
                             if eff_stmt.mode == InsertMode::Ignore {
                                 let row_sp = capture_savepoint_snapshot(
@@ -47277,6 +47328,9 @@ impl Session {
                                             affected_rows = affected_rows.saturating_add(2);
                                         } else {
                                             affected_rows = affected_rows.saturating_add(1);
+                                        }
+                                        if first_auto_id.is_none() {
+                                            ok_insert_id = auto_id_in_row(&schema, &final_upd);
                                         }
                                         if !trigs.after_update.is_empty() {
                                             let _ = sess.fire_triggers(
@@ -47314,6 +47368,9 @@ impl Session {
                                     affected_rows = affected_rows.saturating_add(2);
                                 } else {
                                     affected_rows = affected_rows.saturating_add(1);
+                                }
+                                if first_auto_id.is_none() {
+                                    ok_insert_id = auto_id_in_row(&schema, &final_upd);
                                 }
                                 if !trigs.after_update.is_empty() {
                                     let _ = sess.fire_triggers(
@@ -47484,6 +47541,7 @@ impl Session {
                     sess.last_insert_id = first_id;
                 }
                 sess.last_ok_insert_id = ok_insert_id;
+                sess.config.functions.set_records(records);
                 sess.last_warnings.extend(warnings.clone());
                 Ok(InsertOutcome {
                     output: QueryOutput::Exec {
@@ -48078,17 +48136,20 @@ impl Session {
                         dml_target_db: Some(&target_db),
                         ..sess.make_eval_ctx()
                     };
+                    let kept = (!trigs.before_update.is_empty())
+                        .then(|| row_ctx.config.functions.keep_nulls());
                     apply_set_assignments(
                         &schema,
                         alias,
                         &target_cols,
                         &eff_stmt.assignments,
                         &mut new_row,
-                        1,
+                        matched_rows as usize + 1,
                         row_ctx,
                         params,
                         None,
                     )?;
+                    drop(kept);
                     if !trigs.before_update.is_empty() {
                         new_row = sess
                             .fire_triggers(
@@ -48101,6 +48162,8 @@ impl Session {
                                 Some(new_row),
                             )?
                             .expect("UPDATE trigger keeps new_row");
+                        let ctx = sess.make_eval_ctx();
+                        dml_syntax::settle_nulls(&schema, &mut new_row, ctx, |_| false)?;
                     }
                     let (chg, final_new) = sess.update_single_row_in_active_tx(
                         &target_db,
@@ -48311,6 +48374,8 @@ impl Session {
                 trigger_rows: sess.active_trigger_ctx.as_ref(),
                 text_rows: None,
             };
+            let kept = ctx.config.functions.keep_nulls();
+            let warnings_before = ctx.config.functions.warning_count();
             let (planned_rows, active_keys) = match &mut sess.catalog {
                 CatalogBackend::Owned(cat) => {
                     let eff_default = cat.effective_default_db().to_owned();
@@ -48387,7 +48452,7 @@ impl Session {
                             keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
                         }
                         let mut sq_cache = DmlSubqueryCache::new();
-                        for jr in &jrows {
+                        for (row_idx, jr) in jrows.iter().enumerate() {
                             for (assign_idx, &(slot_idx, col_idx)) in targets.iter().enumerate() {
                                 let Some(ref ck) = jr.keys[slot_idx] else {
                                     continue;
@@ -48433,11 +48498,12 @@ impl Session {
                                             "field list",
                                             &mut sq_cache,
                                         )?;
-                                        coerce_for_column(
+                                        coerce_dml(
                                             ev,
                                             &entry.1.columns[col_idx],
-                                            1,
-                                            sess.config.strict_mode,
+                                            row_idx + 1,
+                                            ctx.config.strict_mode,
+                                            ctx,
                                         )?
                                     };
                             }
@@ -48533,7 +48599,7 @@ impl Session {
                             keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
                         }
                         let mut sq_cache = DmlSubqueryCache::new();
-                        for jr in &jrows {
+                        for (row_idx, jr) in jrows.iter().enumerate() {
                             for (assign_idx, &(slot_idx, col_idx)) in targets.iter().enumerate() {
                                 let Some(ref ck) = jr.keys[slot_idx] else {
                                     continue;
@@ -48579,11 +48645,12 @@ impl Session {
                                             "field list",
                                             &mut sq_cache,
                                         )?;
-                                        coerce_for_column(
+                                        coerce_dml(
                                             ev,
                                             &entry.1.columns[col_idx],
-                                            1,
-                                            sess.config.strict_mode,
+                                            row_idx + 1,
+                                            ctx.config.strict_mode,
+                                            ctx,
                                         )?
                                     };
                             }
@@ -48609,6 +48676,7 @@ impl Session {
                     };
                     let mut locked_modes: HashMap<(u32, Vec<u8>), LockMode> = HashMap::new();
                     loop {
+                        ctx.config.functions.truncate_warnings(warnings_before);
                         let (rows, keys, non_target_verify, missing) = {
                             let mut cat = sc.lock();
                             tx.observe_staged_epoch(&cat);
@@ -48740,7 +48808,7 @@ impl Session {
                                         ));
                                     }
                                     let mut sq_cache = DmlSubqueryCache::new();
-                                    for jr in &jrows {
+                                    for (row_idx, jr) in jrows.iter().enumerate() {
                                         for (assign_idx, &(slot_idx, col_idx)) in
                                             targets.iter().enumerate()
                                         {
@@ -48796,11 +48864,12 @@ impl Session {
                                                     "field list",
                                                     &mut sq_cache,
                                                 )?;
-                                                coerce_for_column(
+                                                coerce_dml(
                                                     ev,
                                                     &entry.2.columns[col_idx],
-                                                    1,
-                                                    sess.config.strict_mode,
+                                                    row_idx + 1,
+                                                    ctx.config.strict_mode,
+                                                    ctx,
                                                 )?
                                             };
                                         }
@@ -48936,6 +49005,7 @@ impl Session {
             for (d, t) in &active_keys {
                 sess.check_trigger_table_not_active(d, t, None)?;
             }
+            drop(kept);
             sess.with_active_trigger_tables(active_keys, |sess| {
                 let mut matched_rows = 0u64;
                 let mut changed_rows = 0u64;
@@ -48974,6 +49044,8 @@ impl Session {
                                 Some(new_row),
                             )?
                             .expect("UPDATE trigger keeps new_row");
+                        let ctx = sess.make_eval_ctx();
+                        dml_syntax::settle_nulls(&schema, &mut new_row, ctx, |_| false)?;
                     }
                     let (chg, final_new) = sess.update_single_row_in_active_tx(
                         &tdb,

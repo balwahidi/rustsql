@@ -72,6 +72,7 @@ struct Data {
     records: u64,
     /// The statement writes rows in strict mode: a value read only in part is an error.
     strict_writes: bool,
+    null_rule: NullRule,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
     /// The host the client connected from, for `USER()`.
@@ -111,6 +112,28 @@ impl Drop for Inner {
 
 #[derive(Clone, Default)]
 pub struct SessionFunctions(Arc<Inner>);
+
+/// What a `NULL` for a `NOT NULL` column does in the statement that runs. By default it fails.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NullRule {
+    /// The column gets its implicit default, with a warning.
+    pub(crate) stores_default: bool,
+    /// An `INSERT` warns once for each column, an `UPDATE` once for each row.
+    pub(crate) warns_once: bool,
+    /// See [`SessionFunctions::keep_nulls`].
+    pub(crate) kept: bool,
+}
+
+pub(crate) struct KeptNulls {
+    functions: SessionFunctions,
+    before: NullRule,
+}
+
+impl Drop for KeptNulls {
+    fn drop(&mut self) {
+        self.functions.set_null_rule(self.before);
+    }
+}
 
 impl std::fmt::Debug for SessionFunctions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -185,6 +208,7 @@ impl SessionFunctions {
             data.records = 0;
             data.row_params.clear();
             data.strict_writes = false;
+            data.null_rule = NullRule::default();
             data.seeded.clear();
             data.keep_found_rows = false;
         }
@@ -284,6 +308,37 @@ impl SessionFunctions {
         // `IGNORE` turns these errors into warnings.
         let data = self.data();
         data.strict_writes && !data.ignores_errors
+    }
+
+    /// Returns the rule of the statement around this one.
+    pub(crate) fn set_null_rule(&self, rule: NullRule) -> NullRule {
+        std::mem::replace(&mut self.data().null_rule, rule)
+    }
+
+    pub(crate) fn null_rule(&self) -> NullRule {
+        self.data().null_rule
+    }
+
+    /// Until the result is dropped, `NULL` stays in `NOT NULL` columns: a `BEFORE` trigger sees
+    /// it and may still replace it.
+    pub(crate) fn keep_nulls(&self) -> KeptNulls {
+        let rule = self.null_rule();
+        KeptNulls {
+            functions: self.clone(),
+            before: self.set_null_rule(NullRule { kept: true, ..rule }),
+        }
+    }
+
+    /// Warns that a `NOT NULL` column was given `NULL` and stores its implicit default.
+    pub(crate) fn warn_null(&self, code: u16, message: String) {
+        let mut data = self.data();
+        let known = |w: &(u16, String)| w.0 == code && w.1 == message;
+        if data.null_rule.warns_once && data.warnings.iter().any(known) {
+            return;
+        }
+        if data.warnings.len() < MAX_WARNINGS {
+            data.warnings.push((code, message));
+        }
     }
 
     pub(crate) fn warn(&self, code: u16, message: String) {

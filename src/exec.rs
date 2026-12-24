@@ -24,8 +24,8 @@ use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
 use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows, matched_rows};
-pub(crate) use functions::StatementOutcome;
 pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
+pub(crate) use functions::{NullRule, StatementOutcome};
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
 
@@ -4275,13 +4275,34 @@ fn coerce_eval_to_i128_int(
     }
 }
 
+/// `ENUM` and `SET` take the whole part of a number as a member's position.
+fn whole_member_number(val: EvalValue<'_>) -> EvalValue<'_> {
+    let number = match &val {
+        EvalValue::Decimal(_) => eval_as_f64(&val).map(f64::trunc),
+        EvalValue::Float(f) => Some(f.trunc()),
+        EvalValue::Float32(f) => Some(f64::from(f.trunc())),
+        _ => None,
+    };
+    number.map_or(val, |n| EvalValue::Int(n as i128))
+}
+
 fn coerce_enum_value(
     val: EvalValue<'_>,
     col: &ColumnDef,
     row_num: usize,
+    strict_mode: bool,
 ) -> Result<Value, SqlError> {
     let members = &col.enum_values;
-    match val {
+    let unknown = || {
+        if strict_mode {
+            return Err(SqlError::data_truncated(&col.name, row_num));
+        }
+        Ok(Value::Enum {
+            idx: 0,
+            label: Box::from(""),
+        })
+    };
+    match whole_member_number(val) {
         EvalValue::Int(n) => {
             if n >= 1 && n <= members.len() as i128 {
                 let idx = n as u16;
@@ -4290,7 +4311,7 @@ fn coerce_enum_value(
                     label: members[(idx - 1) as usize].clone().into_boxed_str(),
                 })
             } else {
-                Err(SqlError::data_truncated(&col.name, row_num))
+                unknown()
             }
         }
         EvalValue::UInt(u) => {
@@ -4301,9 +4322,14 @@ fn coerce_enum_value(
                     label: members[(idx - 1) as usize].clone().into_boxed_str(),
                 })
             } else {
-                Err(SqlError::data_truncated(&col.name, row_num))
+                unknown()
             }
         }
+        // The value of a member that was unknown moves between columns without an error.
+        EvalValue::Enum { idx: 0, label } => Ok(Value::Enum {
+            idx: 0,
+            label: label.into(),
+        }),
         EvalValue::Enum { label, .. } | EvalValue::Text(label) | EvalValue::Json(label) => {
             let trimmed = label.trim_end_matches(' ');
             if let Some((pos, m)) = members.iter().enumerate().find(|(_, m)| {
@@ -4314,7 +4340,7 @@ fn coerce_enum_value(
                     label: m.clone().into_boxed_str(),
                 })
             } else {
-                Err(SqlError::data_truncated(&col.name, row_num))
+                unknown()
             }
         }
         EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
@@ -4330,10 +4356,10 @@ fn coerce_enum_value(
                     label: m.clone().into_boxed_str(),
                 })
             } else {
-                Err(SqlError::data_truncated(&col.name, row_num))
+                unknown()
             }
         }
-        _ => Err(SqlError::data_truncated(&col.name, row_num)),
+        _ => unknown(),
     }
 }
 
@@ -4354,6 +4380,7 @@ fn coerce_set_value(
     val: EvalValue<'_>,
     col: &ColumnDef,
     row_num: usize,
+    strict_mode: bool,
 ) -> Result<Value, SqlError> {
     let members = &col.enum_values;
     let valid_mask: u64 = if members.len() >= 64 {
@@ -4361,24 +4388,25 @@ fn coerce_set_value(
     } else {
         (1u64 << members.len()) - 1
     };
-    match val {
+    match whole_member_number(val) {
         EvalValue::Int(n) => {
-            if n < 0 || n > i128::from(valid_mask) {
+            if strict_mode && (n < 0 || n > i128::from(valid_mask)) {
                 return Err(SqlError::data_truncated(&col.name, row_num));
             }
-            let bits = n as u64;
+            let bits = n as u64 & valid_mask;
             Ok(Value::Set {
                 bits,
                 label: format_set_bits(bits, members),
             })
         }
         EvalValue::UInt(u) => {
-            if u > valid_mask {
+            if strict_mode && u > valid_mask {
                 return Err(SqlError::data_truncated(&col.name, row_num));
             }
+            let bits = u & valid_mask;
             Ok(Value::Set {
-                bits: u,
-                label: format_set_bits(u, members),
+                bits,
+                label: format_set_bits(bits, members),
             })
         }
         EvalValue::Text(s) | EvalValue::Json(s) | EvalValue::Set { label: s, .. } => {
@@ -4397,7 +4425,7 @@ fn coerce_set_value(
                     if pos < 64 {
                         bits |= 1u64 << pos;
                     }
-                } else {
+                } else if strict_mode {
                     return Err(SqlError::data_truncated(&col.name, row_num));
                 }
             }
@@ -4421,6 +4449,12 @@ fn coerce_bit_value(
         u64::MAX
     } else {
         (1u64 << width) - 1
+    };
+    let val = match val {
+        EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
+            EvalValue::Int(coerce_eval_to_i128_int(&val, col, row_num)?)
+        }
+        val => val,
     };
     let raw_u64 = match val {
         EvalValue::Bit { value, .. } => value,
@@ -4925,6 +4959,10 @@ fn coerce_to_column_type(
         ColumnType::Year => {
             let yr = match val {
                 EvalValue::Year(y) => Ok(y),
+                EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
+                    let n = coerce_eval_to_i128_int(&val, col, row_num)?;
+                    parse_year_i64(i64::try_from(n).unwrap_or(-1)).map_err(|_| ())
+                }
                 EvalValue::Int(n) => parse_year_i64(i64::try_from(n).unwrap_or(-1)).map_err(|_| ()),
                 EvalValue::UInt(u) => {
                     parse_year_i64(i64::try_from(u).unwrap_or(-1)).map_err(|_| ())
@@ -4950,12 +4988,13 @@ fn coerce_to_column_type(
             };
             match yr {
                 Ok(y) => Ok(Value::Year(y)),
+                Err(()) if !strict_mode => Ok(Value::Year(0)),
                 Err(()) => Err(SqlError::out_of_range(&col.name, row_num)),
             }
         }
         ColumnType::Bit(width) => coerce_bit_value(val, width, col, row_num, strict_mode),
-        ColumnType::Enum => coerce_enum_value(val, col, row_num),
-        ColumnType::Set => coerce_set_value(val, col, row_num),
+        ColumnType::Enum => coerce_enum_value(val, col, row_num, strict_mode),
+        ColumnType::Set => coerce_set_value(val, col, row_num, strict_mode),
         ColumnType::Date => match convert::stored_moment(&val) {
             Some(us) => Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32)),
             None => Err(incorrect_temporal("date", &val, col, row_num)),

@@ -425,3 +425,416 @@ fn load_data_ignore_clips_bad_values() {
         assert!(warnings.contains(code), "{code}: {warnings}");
     }
 }
+
+/// The messages of the last statement's warnings, as `code message`.
+fn messages(s: &Session) -> Vec<String> {
+    s.last_warnings()
+        .iter()
+        .map(|w| format!("{} {}", w.code, w.message))
+        .collect()
+}
+
+#[test]
+fn values_read_the_columns_set_earlier_in_the_row() {
+    // The results are those of MySQL 8.4.10, with and without a trigger on the table.
+    for trigger in [false, true] {
+        let mut s = new_session();
+        check(
+            &mut s,
+            &[
+                (
+                    "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT DEFAULT 5, b INT, \
+                     c VARCHAR(20) DEFAULT 'dd', d INT NOT NULL DEFAULT 7, e INT NOT NULL)",
+                    "0/0/",
+                ),
+                ("CREATE TABLE lg (x VARCHAR(100))", "0/0/"),
+            ],
+        );
+        if trigger {
+            let sql = "CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW INSERT INTO lg VALUES \
+                       (CONCAT_WS('/', NEW.id, NEW.a, NEW.b, NEW.c, NEW.d, NEW.e))";
+            check(&mut s, &[(sql, "0/0/")]);
+        }
+        check(
+            &mut s,
+            &[
+                ("INSERT INTO t SET a = 1, b = a + 1, e = 3", "1/1/"),
+                ("INSERT INTO t SET b = a + 1, a = 1, e = 3", "1/2/"),
+                (
+                    "INSERT INTO t (b, e) VALUES (a * 2, b + 1), (d, a), (e, d)",
+                    "3/3/Records: 3  Duplicates: 0  Warnings: 0",
+                ),
+                (
+                    "INSERT INTO t (a, c, e) VALUES (1, CONCAT(c, 'x'), 1)",
+                    "1/6/",
+                ),
+                ("INSERT INTO t (a, b, e) VALUES (NULL, a, 1)", "1/7/"),
+                ("INSERT INTO t (a, b, e) VALUES (id, id + 1, 1)", "1/8/"),
+                ("INSERT INTO t (id, a, e) VALUES (50, id, 1)", "1/50/"),
+                ("INSERT INTO t (id, a, e) VALUES (NULL, id, 1)", "1/51/"),
+                (
+                    "INSERT INTO t (a, b, e) VALUES (DEFAULT, DEFAULT(a) + 1, 1)",
+                    "1/52/",
+                ),
+                ("INSERT INTO t (a, b, e) VALUES (2.6, t.a + 1, 1)", "1/53/"),
+                ("INSERT INTO t (a, b, e) VALUES (1, zz, 1)", "E1054"),
+                (
+                    "REPLACE INTO t SET id = 1, a = 19, b = a + 1, e = 1",
+                    "2/1/",
+                ),
+                (
+                    "INSERT INTO t (id, a, b, e) VALUES (1, 77, a + 1, 1) \
+                     ON DUPLICATE KEY UPDATE a = VALUES(b), b = a + 1",
+                    "2/1/",
+                ),
+                (
+                    "INSERT IGNORE INTO t (id, a, b, e) VALUES (1, 77, a + 1, 1), \
+                     (100, 78, a + 1, a)",
+                    "1/100/Records: 2  Duplicates: 1  Warnings: 1",
+                ),
+                (
+                    "INSERT INTO t (a, b, e) VALUES ((SELECT 4), a + 1, 1)",
+                    "1/101/",
+                ),
+                (
+                    "SELECT * FROM t ORDER BY id",
+                    "1,78,79,dd,7,1;2,1,6,dd,7,3;3,5,10,dd,7,11;4,5,7,dd,7,5;5,5,0,dd,7,7;\
+                     6,1,NULL,ddx,7,1;7,NULL,NULL,dd,7,1;8,0,1,dd,7,1;50,50,NULL,dd,7,1;\
+                     51,0,NULL,dd,7,1;52,5,6,dd,7,1;53,3,4,dd,7,1;100,78,79,dd,7,78;\
+                     101,4,5,dd,7,1",
+                ),
+            ],
+        );
+        if trigger {
+            check(
+                &mut s,
+                &[(
+                    "SELECT * FROM lg",
+                    "0/1/2/dd/7/3;0/1/6/dd/7/3;0/5/10/dd/7/11;0/5/7/dd/7/5;0/5/0/dd/7/7;\
+                     0/1/ddx/7/1;0/dd/7/1;0/0/1/dd/7/1;50/50/dd/7/1;0/0/dd/7/1;0/5/6/dd/7/1;\
+                     0/3/4/dd/7/1;1/19/20/dd/7/1;1/77/78/dd/7/1;1/77/78/dd/7/1;100/78/79/dd/7/78;\
+                     0/4/5/dd/7/1",
+                )],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_trigger_changes_neither_defaults_nor_ignored_errors() {
+    for trigger in [false, true] {
+        let mut s = new_session();
+        check(
+            &mut s,
+            &[
+                (
+                    "CREATE TABLE d (id INT AUTO_INCREMENT PRIMARY KEY, n INT NOT NULL, \
+                     s VARCHAR(10) NOT NULL, en ENUM('x','y') NOT NULL, ex INT DEFAULT (1+2), \
+                     bt BIT(4) NOT NULL, t VARCHAR(40), u VARCHAR(40))",
+                    "0/0/",
+                ),
+                ("CREATE TABLE lg (x VARCHAR(100))", "0/0/"),
+            ],
+        );
+        if trigger {
+            for time in ["BEFORE", "AFTER"] {
+                let sql = format!(
+                    "CREATE TRIGGER {time}_i {time} INSERT ON d FOR EACH ROW INSERT INTO lg VALUES \
+                     (CONCAT_WS('/', IFNULL(NEW.n, '~'), IFNULL(NEW.s, '~'), IFNULL(NEW.en, '~'), \
+                     IFNULL(NEW.ex, '~'), IFNULL(NEW.bt + 0, '~'), NEW.t))"
+                );
+                check(&mut s, &[(&sql, "0/0/")]);
+            }
+        }
+        check(
+            &mut s,
+            &[
+                ("INSERT INTO d (n, s, bt) VALUES (1, 'a', 1)", "1/1/"),
+                ("INSERT INTO d (n, s) VALUES (1, 'a')", "E1364"),
+                ("INSERT INTO d (n, s, bt) VALUES (1, NULL, 1)", "E1048"),
+                (
+                    "INSERT IGNORE INTO d (n, s, bt, en, t, u) \
+                     VALUES ('4x', 'abcdefghijklmn', 99, 'q', n, s)",
+                    "1/2/",
+                ),
+            ],
+        );
+        assert_eq!(
+            messages(&s),
+            [
+                "1265 Data truncated for column 'n' at row 1",
+                "1265 Data truncated for column 's' at row 1",
+                "1406 Data too long for column 'bt' at row 1",
+                "1265 Data truncated for column 'en' at row 1",
+            ]
+        );
+        check(
+            &mut s,
+            &[("INSERT IGNORE INTO d (n, s) VALUES (1, NULL)", "1/3/")],
+        );
+        let mut found = messages(&s);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "1048 Column 's' cannot be null",
+                "1364 Field 'bt' doesn't have a default value",
+            ]
+        );
+        check(
+            &mut s,
+            &[
+                ("SET SESSION sql_mode = ''", "0/0/"),
+                (
+                    "INSERT INTO d (n, s, bt, t) VALUES ('3x', 'a', 1, n)",
+                    "1/4/",
+                ),
+            ],
+        );
+        assert_eq!(
+            messages(&s),
+            ["1265 Data truncated for column 'n' at row 1"]
+        );
+        check(
+            &mut s,
+            &[
+                ("INSERT INTO d (n, s, bt) VALUES (1, NULL, 1)", "E1048"),
+                (
+                    "INSERT INTO d (n, s, bt) VALUES (1, NULL, 1), (2, NULL, 1)",
+                    "2/5/Records: 2  Duplicates: 0  Warnings: 1",
+                ),
+                (
+                    "INSERT INTO d (n, s, bt) SELECT 9, NULL, 1",
+                    "1/7/Records: 1  Duplicates: 0  Warnings: 1",
+                ),
+                (
+                    "SELECT id, n, s, en, ex, bt + 0, t, u FROM d ORDER BY id",
+                    "1,1,a,x,3,1,NULL,NULL;2,4,abcdefghij,,3,15,4,abcdefghij;3,1,,x,3,0,NULL,NULL;\
+                     4,3,a,x,3,1,3,NULL;5,1,,x,3,1,NULL,NULL;6,2,,x,3,1,NULL,NULL;\
+                     7,9,,x,3,1,NULL,NULL",
+                ),
+            ],
+        );
+        if trigger {
+            check(
+                &mut s,
+                &[(
+                    "SELECT * FROM lg",
+                    "1/a/~/3/1;1/a/x/3/1;4/abcdefghij//3/15/4;4/abcdefghij//3/15/4;\
+                     1/~/~/3/~;1//x/3/0;3/a/~/3/1/3;3/a/x/3/1/3;1/~/~/3/1;1//x/3/1;\
+                     2/~/~/3/1;2//x/3/1;9/~/~/3/1;9//x/3/1",
+                )],
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_members_and_years_are_stored_as_the_empty_value() {
+    // The results are those of MySQL 8.4.10.
+    let mut s = new_session();
+    check(
+        &mut s,
+        &[
+            (
+                "CREATE TABLE e1 (id INT PRIMARY KEY, e ENUM('a','b'), s SET('x','y'), b BIT(4), \
+                 y YEAR)",
+                "0/0/",
+            ),
+            (
+                "CREATE TABLE e2 (id INT PRIMARY KEY, e ENUM('b','c'))",
+                "0/0/",
+            ),
+            ("INSERT INTO e1 (id, e) VALUES (1, 'q')", "E1265"),
+            ("INSERT INTO e1 (id, s) VALUES (1, 'x,q')", "E1265"),
+            ("INSERT INTO e1 (id, y) VALUES (1, 1800)", "E1264"),
+        ],
+    );
+    for (mode, id, bit) in [
+        ("IGNORE ", 1, "1406 Data too long for column 'b' at row 1"),
+        ("", 2, "1264 Out of range value for column 'b' at row 1"),
+    ] {
+        let insert = format!("INSERT {mode}INTO e1 VALUES ({id}, 'q', 'x,q,y', 99, 1800)");
+        check(&mut s, &[(&insert, "1/0/")]);
+        assert_eq!(
+            messages(&s),
+            [
+                "1265 Data truncated for column 'e' at row 1",
+                "1265 Data truncated for column 's' at row 1",
+                bit,
+                "1264 Out of range value for column 'y' at row 1",
+            ]
+        );
+        check(&mut s, &[("SET SESSION sql_mode = ''", "0/0/")]);
+    }
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO e1 VALUES (3, 7, 6, -1, 0)", "1/0/"),
+            ("INSERT INTO e1 VALUES (4, 1.5, 2.5, 1.5, 2001.4)", "1/0/"),
+            ("SET SESSION sql_mode = DEFAULT", "0/0/"),
+            // Only the column's own value moves without an error.
+            (
+                "INSERT INTO e2 SELECT id, e FROM e1 WHERE id = 1",
+                "1/0/Records: 1  Duplicates: 0  Warnings: 0",
+            ),
+            (
+                "INSERT INTO e2 SELECT id, CONCAT(e) FROM e1 WHERE id = 2",
+                "E1265",
+            ),
+            (
+                "UPDATE e1 SET e = e, id = id + 20",
+                "4/0/Rows matched: 4  Changed: 4  Warnings: 0",
+            ),
+            (
+                "SELECT id, e, e + 0, s, s + 0, b + 0, y FROM e1",
+                "21,,0,x,y,3,15,0000;22,,0,x,y,3,15,0000;23,,0,y,2,15,0000;24,a,1,y,2,2,2001",
+            ),
+            ("SELECT id, e, e + 0 FROM e2", "1,,0"),
+        ],
+    );
+}
+
+#[test]
+fn an_upsert_with_a_trigger_reports_the_row_it_updated() {
+    // The results are those of MySQL 8.4.10, which reports them the same without the trigger.
+    for trigger in [false, true] {
+        let mut s = new_session();
+        check(
+            &mut s,
+            &[
+                (
+                    "CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, u INT UNIQUE, n INT)",
+                    "0/0/",
+                ),
+                ("CREATE TABLE lg (x INT)", "0/0/"),
+            ],
+        );
+        if trigger {
+            let sql = "CREATE TRIGGER t1 BEFORE INSERT ON a FOR EACH ROW \
+                       INSERT INTO lg VALUES (NEW.u)";
+            check(&mut s, &[(sql, "0/0/")]);
+        }
+        check(
+            &mut s,
+            &[
+                (
+                    "INSERT INTO a (u, n) VALUES (1, 1), (2, 2), (3, 3)",
+                    "3/1/Records: 3  Duplicates: 0  Warnings: 0",
+                ),
+                (
+                    "INSERT INTO a (u, n) VALUES (2, 2) ON DUPLICATE KEY UPDATE n = 7",
+                    "2/2/",
+                ),
+                (
+                    "INSERT INTO a (u, n) VALUES (2, 2) ON DUPLICATE KEY UPDATE n = VALUES(n)",
+                    "2/2/",
+                ),
+            ],
+        );
+        assert!(messages(&s)[0].starts_with("1287 "), "{:?}", messages(&s));
+        check(
+            &mut s,
+            &[
+                (
+                    "INSERT INTO a (u, n) VALUES (1, 5), (3, 2) ON DUPLICATE KEY UPDATE n = 11",
+                    "4/3/Records: 2  Duplicates: 2  Warnings: 0",
+                ),
+                ("INSERT INTO a (u) VALUES (1), (9)", "E1062"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_before_trigger_sees_null_and_may_replace_it() {
+    // The results are those of MySQL 8.4.10.
+    let mut s = new_session();
+    check(
+        &mut s,
+        &[
+            (
+                "CREATE TABLE d (id INT PRIMARY KEY, n INT NOT NULL, s VARCHAR(3) NOT NULL, x INT)",
+                "0/0/",
+            ),
+            ("CREATE TABLE d2 (id INT PRIMARY KEY, k INT)", "0/0/"),
+            ("CREATE TABLE lg (w VARCHAR(80))", "0/0/"),
+            ("INSERT INTO d VALUES (1, 1, 'a', 1)", "1/0/"),
+            ("INSERT INTO d VALUES (2, 2, 'b', 2)", "1/0/"),
+            ("INSERT INTO d2 VALUES (1, 1)", "1/0/"),
+            ("INSERT INTO d2 VALUES (2, 2)", "1/0/"),
+            (
+                "CREATE TRIGGER bu BEFORE UPDATE ON d FOR EACH ROW BEGIN \
+                 INSERT INTO lg VALUES (CONCAT_WS('/', IFNULL(NEW.n, '~'), NEW.s, NEW.x)); \
+                 IF NEW.n IS NULL AND NEW.x = 77 THEN SET NEW.n = 5; END IF; \
+                 IF NEW.x = 78 THEN SET NEW.n = NULL; END IF; \
+                 IF NEW.x = 79 THEN SET NEW.n = NULL, NEW.n = 6; END IF; END",
+                "0/0/",
+            ),
+            ("UPDATE d SET n = NULL WHERE id = 1", "E1048"),
+            (
+                "UPDATE d SET n = NULL, x = 77 WHERE id = 1",
+                "1/0/Rows matched: 1  Changed: 1  Warnings: 0",
+            ),
+            ("UPDATE d SET x = 78 WHERE id = 1", "E1048"),
+            (
+                "UPDATE d SET x = 79 WHERE id = 1",
+                "1/0/Rows matched: 1  Changed: 1  Warnings: 0",
+            ),
+            (
+                "UPDATE d JOIN d2 ON d.id = d2.id SET d.n = NULL, x = 77",
+                "2/0/Rows matched: 2  Changed: 2  Warnings: 0",
+            ),
+            (
+                "UPDATE IGNORE d JOIN d2 ON d.id = d2.id SET d.n = '8x', d.s = 'uvwxyz', x = 1",
+                "2/0/Rows matched: 2  Changed: 2  Warnings: 4",
+            ),
+        ],
+    );
+    assert_eq!(
+        messages(&s),
+        [
+            "1265 Data truncated for column 'n' at row 1",
+            "1265 Data truncated for column 's' at row 1",
+            "1265 Data truncated for column 'n' at row 2",
+            "1265 Data truncated for column 's' at row 2",
+        ]
+    );
+    check(
+        &mut s,
+        &[
+            (
+                "UPDATE d JOIN d2 ON d.id = d2.id SET d.n = NULL, x = 1",
+                "E1048",
+            ),
+            ("SELECT * FROM d", "1,8,uvw,1;2,8,uvw,1"),
+            (
+                "SELECT * FROM lg",
+                "~/a/77;5/a/79;~/a/77;~/b/77;8/uvw/1;8/uvw/1",
+            ),
+            ("SET SESSION sql_mode = ''", "0/0/"),
+            (
+                "UPDATE d SET n = NULL, x = 3 WHERE id = 1",
+                "1/0/Rows matched: 1  Changed: 1  Warnings: 1",
+            ),
+            (
+                "UPDATE d JOIN d2 ON d.id = d2.id SET d.n = NULL, x = 4",
+                "2/0/Rows matched: 2  Changed: 2  Warnings: 2",
+            ),
+            (
+                "INSERT INTO d VALUES (1, 1, 'a', 1) ON DUPLICATE KEY UPDATE n = NULL",
+                "E1048",
+            ),
+            ("SELECT * FROM d", "1,0,uvw,4;2,0,uvw,4"),
+            ("DROP TRIGGER bu", "0/0/"),
+            (
+                "UPDATE d JOIN d2 ON d.id = d2.id SET d.n = NULL, x = 5",
+                "2/0/Rows matched: 2  Changed: 2  Warnings: 2",
+            ),
+            (
+                "UPDATE d SET n = NULL, x = 6",
+                "2/0/Rows matched: 2  Changed: 2  Warnings: 2",
+            ),
+        ],
+    );
+}
