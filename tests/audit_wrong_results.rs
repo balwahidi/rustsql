@@ -1511,3 +1511,53 @@ fn between_a_null_that_is_a_number_compares_numbers() {
         ),
     ]);
 }
+
+#[test]
+fn lag_and_lead_give_the_type_of_the_value_and_the_default() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, i INT, s VARCHAR(5), d DATE, h DATETIME, y YEAR, c DECIMAL(6,2), f DOUBLE, en ENUM('b','a'))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,1,NULL,'b','2024-01-01','2024-01-01 10:00:00',2001,1.50,1.5,'a'),(2,1,NULL,'a',NULL,NULL,NULL,2,NULL,'b'),(3,2,5,'3','2023-01-01','2023-01-01 00:00:00',1999,NULL,3,NULL),(4,2,NULL,'7','2020-02-02',NULL,2020,-1,0.25,'a')",
+            "OK 4",
+        ),
+        (
+            "SELECT id, LAG(c, 1, -9) OVER (ORDER BY id), LEAD(c, 2, 0) OVER (ORDER BY id), LEAD(i, 1, 1.5) OVER (ORDER BY id), LAG(s, 1, 0) OVER (ORDER BY id) FROM t",
+            "1|-9.00|NULL|NULL|0;2|1.50|-1.00|5.0|b;3|2.00|0.00|NULL|a;4|NULL|0.00|1.5|3",
+        ),
+        (
+            "SELECT id, LAG(i, 1, 'x') OVER (ORDER BY id), LEAD(y, 1, 0) OVER (ORDER BY id), LEAD(c, 1, 1e0) OVER (ORDER BY id), LAG(a, 1, 2.50) OVER (ORDER BY id) FROM t",
+            "1|x|NULL|2|2.50;2|NULL|1999|NULL|1.00;3|NULL|2020|-1|1.00;4|5|0|1|2.00",
+        ),
+        (
+            "SELECT id, LAG(c, 1, -9) OVER (ORDER BY id) + 0, LAG(c, 1, 9.999) OVER (ORDER BY id), CONCAT(LAG(a, 1, 1.5) OVER (ORDER BY id)) FROM t",
+            "1|-9.00|9.999|1.5;2|1.50|1.500|1.0;3|2.00|2.000|1.0;4|NULL|NULL|2.0",
+        ),
+        (
+            "SELECT id, LAG(d, 1, h) OVER (ORDER BY id), LAG(h, 1, d) OVER (ORDER BY id), LAG(d, 1, 5) OVER (ORDER BY id), LAG(a, 1, d) OVER (ORDER BY id) FROM t",
+            "1|2024-01-01 10:00:00|2024-01-01 00:00:00|5|2024-01-01;2|2024-01-01 00:00:00|2024-01-01 10:00:00|2024-01-01|1;3|NULL|NULL|NULL|1;4|2023-01-01 00:00:00|2023-01-01 00:00:00|2023-01-01|2",
+        ),
+        (
+            "SELECT id, LAG(en, 1, 'z') OVER (ORDER BY id), LAG(en, 1, 5) OVER (ORDER BY id), LAG(a, 1, en) OVER (ORDER BY id), LEAD(f, 1, 2) OVER (ORDER BY id) FROM t",
+            "1|z|5|a|NULL;2|a|a|1|3;3|b|b|1|0.25;4|NULL|NULL|2|2",
+        ),
+        (
+            "SELECT id, LAG(a, 1, 0.5) OVER (ORDER BY id) / 3, LAG(a, 1, 1e0) OVER (ORDER BY id) / 3, LAG(a, 1, NULL) OVER (ORDER BY id) / 3 FROM t",
+            "1|0.16667|0.3333333333333333|NULL;2|0.33333|0.3333333333333333|0.3333;3|0.33333|0.3333333333333333|0.3333;4|0.66667|0.6666666666666666|0.6667",
+        ),
+        (
+            "SELECT id, x < '10' FROM (SELECT id, LAG(id * 5, 1, 'q') OVER (ORDER BY id) x FROM t) q ORDER BY id",
+            "1|0;2|0;3|0;4|0",
+        ),
+        (
+            "SELECT a, LAG(SUM(c), 1, 0) OVER (ORDER BY a), LEAD(AVG(a), 1, 0) OVER (ORDER BY a) FROM t GROUP BY a ORDER BY a",
+            "1|0.00|2.0000;2|3.50|0.0000",
+        ),
+        (
+            "SELECT id, LAG(c, 1, 0) OVER w, LAG(c, 1, 0) OVER w - c FROM t WINDOW w AS (PARTITION BY a ORDER BY id) ORDER BY id",
+            "1|0.00|-1.50;2|1.50|-0.50;3|0.00|NULL;4|NULL|NULL",
+        ),
+    ]);
+}

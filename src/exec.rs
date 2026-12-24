@@ -30879,6 +30879,28 @@ fn evaluate_windows<'a>(
                     }
                 }
                 WindowFunc::Lag | WindowFunc::Lead => {
+                    // The value and the default have one type.
+                    let common = if args.len() > 2 {
+                        let mut sq = SubqueryExecCtx {
+                            store,
+                            outer: outer_ctx,
+                            ctes: active_ctes,
+                            depth,
+                            cache: subq_cache,
+                            uncorrelated,
+                        };
+                        Some(result_type::common_type(
+                            args.iter().step_by(2),
+                            Digits::OfType,
+                            scope,
+                            win_aliases,
+                            ctx,
+                            params,
+                            &mut Some(&mut sq),
+                        )?)
+                    } else {
+                        None
+                    };
                     for i in 0..len {
                         if (i & 0xFF) == 0 {
                             ctx.check_cancelled()?;
@@ -30967,6 +30989,12 @@ fn evaluate_windows<'a>(
                             )?
                         } else {
                             Value::Null
+                        };
+                        let val = match common {
+                            Some(common) => common
+                                .convert(value_to_eval(&val))
+                                .to_sql_value(win_expr.span)?,
+                            None => val,
                         };
                         out_vals[cur_row_idx] = materialized_value(val);
                     }

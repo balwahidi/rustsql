@@ -196,16 +196,30 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
     if !is_converted(&val) {
         return Ok(val);
     }
+    let result = common_type(branches, digits, scope, aliases, ctx, params, subq)?;
+    Ok(result.convert(val))
+}
+
+/// The type that the `branches` have in common.
+pub(super) fn common_type<'e: 'x, 'x>(
+    branches: impl Iterator<Item = &'x Expr<'e>> + Clone,
+    digits: Digits,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
+) -> Result<CommonType, SqlError> {
     let collation = text_result_collation(branches.clone(), &mut |e| {
         operand_collation(e, scope, aliases, ctx, params, subq)
     })?;
     if let Some(collation) = collation {
-        return Ok(as_text_result(val, collation));
+        return Ok(CommonType::Text(collation));
     }
     let known = subq.as_deref().map(|sq| (&*sq.store, sq.ctes, sq.depth));
     let outer = subq.as_deref().and_then(|sq| sq.outer);
     let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
-    let result = CommonType::of(
+    CommonType::of(
         branches,
         digits,
         scope,
@@ -214,6 +228,5 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
         ctx,
         params,
         &mut |_| Ok(numeric),
-    )?;
-    Ok(result.convert(val))
+    )
 }
