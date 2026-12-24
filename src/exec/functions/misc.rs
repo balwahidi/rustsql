@@ -435,6 +435,82 @@ const TEXT: Function = Function {
 };
 
 pub(super) const FUNCTIONS: &[Function] = &[
+    // This server is never a replica that could be waited for.
+    Function {
+        names: &["SOURCE_POS_WAIT"],
+        min_args: 2,
+        max_args: 4,
+        volatile: |_| true,
+        check_ok: false,
+        eval: |_| Ok(EvalValue::Null),
+        ..Function::PURE
+    },
+    // Without the `validate_password` component every password scores 0.
+    Function {
+        names: &["VALIDATE_PASSWORD_STRENGTH"],
+        min_args: 1,
+        max_args: 1,
+        eval: |call| {
+            Ok(match call.value(0)? {
+                EvalValue::Null => EvalValue::Null,
+                _ => EvalValue::Int(0),
+            })
+        },
+        ..Function::PURE
+    },
+    // Text in a character set that UTF-8 text can stand for: what it cannot hold becomes `?`.
+    Function {
+        names: &["CHARSET LOSSY"],
+        min_args: 2,
+        max_args: 2,
+        collation: CollationRule::Text(|i| i == 0),
+        result: |args| {
+            Ok(text_result(
+                false,
+                u64::from(args[0].chars()),
+                args[0].not_null,
+            ))
+        },
+        eval: |call| {
+            let v = call.value(0)?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(v);
+            }
+            let limit = match &call.args[1].kind {
+                ExprKind::StrLit(cs) if cs.eq_ignore_ascii_case("ascii") => '\x7f',
+                ExprKind::StrLit(cs) if cs.eq_ignore_ascii_case("latin1") => '\u{ff}',
+                _ => '\u{ffff}',
+            };
+            let text: String = match &v {
+                // `CHAR(233 USING latin1)`: the bytes are in that character set.
+                EvalValue::Bytes(b) if limit == '\u{ff}' => {
+                    b.iter().map(|&b| char::from(b)).collect()
+                }
+                v => call.text_of(0, v),
+            };
+            Ok(EvalValue::Text(Cow::Owned(
+                text.chars()
+                    .map(|c| if c > limit { '?' } else { c })
+                    .collect(),
+            )))
+        },
+        ..Function::PURE
+    },
+    Function {
+        names: &["ANY_VALUE"],
+        min_args: 1,
+        max_args: 1,
+        collation: CollationRule::Text(|_| true),
+        result: |args| {
+            let mut t = ResultType::new(args[0].col, args[0].not_null);
+            if args[0].fsp > 0 {
+                t = t.decimals(args[0].fsp);
+            }
+            Ok(t)
+        },
+        eval: |call| call.value(0),
+        ..Function::PURE
+    },
     Function {
         names: &["UUID"],
         min_args: 0,

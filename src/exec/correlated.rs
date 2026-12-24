@@ -625,6 +625,7 @@ impl CorrelatedQuery {
             group_by: Vec::new(),
             rollup: false,
             into: Vec::new(),
+            json_table: None,
             having: None,
             order_by: Vec::new(),
             limit: None,

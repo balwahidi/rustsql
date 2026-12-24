@@ -466,7 +466,7 @@ pub enum CastType {
     Binary(Option<u32>),
     Double,
     Date,
-    DateTime,
+    DateTime(u8),
     Time(u8),
     Json,
     Year,
@@ -650,6 +650,41 @@ pub struct SelectStmt<'a> {
     pub rollup: bool,
     /// The user variables of `INTO @a, @b`.
     pub into: Vec<Cow<'a, str>>,
+    /// Set for `JSON_TABLE`: the rows come from the document that is the one projection.
+    pub json_table: Option<Box<JsonTable>>,
+}
+
+/// `JSON_TABLE(doc, path COLUMNS (..))` without the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonTable {
+    pub path: String,
+    pub columns: Vec<JsonTableColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonTableColumn {
+    Ordinality(String),
+    Value(String, JsonTableValue),
+    Nested(String, Vec<JsonTableColumn>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonTableValue {
+    pub col_type: ColumnType,
+    pub fsp: u8,
+    /// The members of an `ENUM` or `SET`.
+    pub members: Vec<String>,
+    pub path: String,
+    pub exists: bool,
+    pub on_empty: JsonTableOn,
+    pub on_error: JsonTableOn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonTableOn {
+    Null,
+    Error,
+    Default(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -924,6 +959,50 @@ pub enum AggFunc {
     Avg,
     JsonArrayAgg,
     JsonObjectAgg,
+    Stat(StatFunc),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatFunc {
+    StdPop,
+    StdSamp,
+    VarPop,
+    VarSamp,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+impl StatFunc {
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            ("STD", Self::StdPop),
+            ("STDDEV", Self::StdPop),
+            ("STDDEV_POP", Self::StdPop),
+            ("STDDEV_SAMP", Self::StdSamp),
+            ("VARIANCE", Self::VarPop),
+            ("VAR_POP", Self::VarPop),
+            ("VAR_SAMP", Self::VarSamp),
+            ("BIT_AND", Self::BitAnd),
+            ("BIT_OR", Self::BitOr),
+            ("BIT_XOR", Self::BitXor),
+        ]
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, f)| f)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::StdPop => "std",
+            Self::StdSamp => "stddev_samp",
+            Self::VarPop => "variance",
+            Self::VarSamp => "var_samp",
+            Self::BitAnd => "bit_and",
+            Self::BitOr => "bit_or",
+            Self::BitXor => "bit_xor",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -941,6 +1020,12 @@ pub enum WindowFunc {
     Avg,
     Min,
     Max,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    NthValue,
+    /// An aggregate without a variant of its own.
+    Agg(AggFunc),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,6 +1081,115 @@ pub enum IntervalUnit {
     Month,
     Quarter,
     Year,
+    YearMonth,
+    DayHour,
+    DayMinute,
+    DaySecond,
+    DayMicrosecond,
+    HourMinute,
+    HourSecond,
+    HourMicrosecond,
+    MinuteSecond,
+    MinuteMicrosecond,
+    SecondMicrosecond,
+}
+
+impl IntervalUnit {
+    const NAMES: [(&'static str, Self); 20] = [
+        ("MICROSECOND", Self::Microsecond),
+        ("SECOND", Self::Second),
+        ("MINUTE", Self::Minute),
+        ("HOUR", Self::Hour),
+        ("DAY", Self::Day),
+        ("WEEK", Self::Week),
+        ("MONTH", Self::Month),
+        ("QUARTER", Self::Quarter),
+        ("YEAR", Self::Year),
+        ("YEAR_MONTH", Self::YearMonth),
+        ("DAY_HOUR", Self::DayHour),
+        ("DAY_MINUTE", Self::DayMinute),
+        ("DAY_SECOND", Self::DaySecond),
+        ("DAY_MICROSECOND", Self::DayMicrosecond),
+        ("HOUR_MINUTE", Self::HourMinute),
+        ("HOUR_SECOND", Self::HourSecond),
+        ("HOUR_MICROSECOND", Self::HourMicrosecond),
+        ("MINUTE_SECOND", Self::MinuteSecond),
+        ("MINUTE_MICROSECOND", Self::MinuteMicrosecond),
+        ("SECOND_MICROSECOND", Self::SecondMicrosecond),
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, unit)| unit)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|&&(_, unit)| unit == self)
+            .map_or("", |&(name, _)| name)
+    }
+
+    /// The single units a unit is made of, from the largest.
+    pub fn parts(self) -> &'static [Self] {
+        const ALL: [IntervalUnit; 5] = [
+            IntervalUnit::Day,
+            IntervalUnit::Hour,
+            IntervalUnit::Minute,
+            IntervalUnit::Second,
+            IntervalUnit::Microsecond,
+        ];
+        match self {
+            Self::YearMonth => &[Self::Year, Self::Month],
+            Self::DayHour => &[Self::Day, Self::Hour],
+            Self::DayMinute => &[Self::Day, Self::Hour, Self::Minute],
+            Self::DaySecond => &[Self::Day, Self::Hour, Self::Minute, Self::Second],
+            Self::DayMicrosecond => &ALL,
+            Self::HourMinute => &[Self::Hour, Self::Minute],
+            Self::HourSecond => &[Self::Hour, Self::Minute, Self::Second],
+            Self::HourMicrosecond => &[Self::Hour, Self::Minute, Self::Second, Self::Microsecond],
+            Self::MinuteSecond => &[Self::Minute, Self::Second],
+            Self::MinuteMicrosecond => &[Self::Minute, Self::Second, Self::Microsecond],
+            Self::SecondMicrosecond => &[Self::Second, Self::Microsecond],
+            _ => &[],
+        }
+    }
+
+    /// The number of values an amount of this unit has.
+    pub fn fields(self) -> usize {
+        self.parts().len().max(1)
+    }
+
+    fn any_part(self, test: fn(Self) -> bool) -> bool {
+        match self.parts() {
+            [] => test(self),
+            parts => parts.iter().any(|&p| test(p)),
+        }
+    }
+
+    pub fn has_date_field(self) -> bool {
+        self.any_part(|u| {
+            matches!(
+                u,
+                Self::Day | Self::Week | Self::Month | Self::Quarter | Self::Year
+            )
+        })
+    }
+
+    pub fn has_time_field(self) -> bool {
+        self.any_part(|u| {
+            matches!(
+                u,
+                Self::Hour | Self::Minute | Self::Second | Self::Microsecond
+            )
+        })
+    }
+
+    pub fn ends_in_microseconds(self) -> bool {
+        self.parts().last() == Some(&Self::Microsecond)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1511,6 +1705,7 @@ impl SelectStmt<'_> {
             group_by: self.group_by.into_iter().map(Expr::into_owned).collect(),
             rollup: self.rollup,
             into: self.into.into_iter().map(cow_into_owned).collect(),
+            json_table: self.json_table,
             having: self.having.map(Expr::into_owned),
             order_by: self
                 .order_by

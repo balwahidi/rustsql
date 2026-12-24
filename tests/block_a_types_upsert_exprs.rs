@@ -1093,12 +1093,9 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
         Value::Text("ok".to_owned())
     );
     // Prove the untaken branch would error if evaluated, then prove CASE short-circuits it.
-    assert!(s.execute_one("SELECT YEAR('not-a-date')").is_err());
+    assert!(s.execute_one("SELECT EXP(1000)").is_err());
     assert_eq!(
-        query_scalar(
-            &mut s,
-            "SELECT CASE WHEN TRUE THEN 1 ELSE YEAR('not-a-date') END"
-        ),
+        query_scalar(&mut s, "SELECT CASE WHEN TRUE THEN 1 ELSE EXP(1000) END"),
         Value::BigInt(1)
     );
     assert_eq!(

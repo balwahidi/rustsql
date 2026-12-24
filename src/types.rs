@@ -835,69 +835,35 @@ fn parse_ascii_digits(s: &[u8]) -> Option<u32> {
     Some(acc)
 }
 
-/// Parses `"YYYY-MM-DD"` (strict Gregorian calendar validation).
+/// Parses a date as MySQL reads one (`2024-1-2`, `20240102`); nothing may follow it.
 pub fn parse_date_str(raw: &str) -> Result<i32, &'static str> {
-    let s = raw.trim();
-    let b = s.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return Err("expected YYYY-MM-DD date");
+    match crate::temporal::parse_datetime(raw) {
+        Some(p) if !p.has_time && !p.truncated => p
+            .micros()
+            .map(|us| us.div_euclid(MICROS_PER_DAY) as i32)
+            .ok_or("calendar date out of range"),
+        _ => Err("expected YYYY-MM-DD date"),
     }
-    let y = parse_ascii_digits(&b[0..4]).ok_or("invalid year")? as i32;
-    let m = parse_ascii_digits(&b[5..7]).ok_or("invalid month")? as u8;
-    let d = parse_ascii_digits(&b[8..10]).ok_or("invalid day")? as u8;
-    ymd_to_days(y, m, d).ok_or("calendar date out of range")
 }
 
-/// Parses `"YYYY-MM-DD"`, `"YYYY-MM-DD HH:MM:SS"`, or `"YYYY-MM-DDTHH:MM:SS[.ffffff]"`.
+/// Parses a date or a date and time as MySQL reads them, with an optional `Z` after a time.
 pub fn parse_datetime_str(raw: &str) -> Result<i64, &'static str> {
     let s = raw.trim();
-    let b = s.as_bytes();
-    if b.len() == 10 {
-        let days = parse_date_str(s)?;
-        return Ok(i64::from(days) * MICROS_PER_DAY);
+    let (s, zulu) = match s.strip_suffix('Z') {
+        Some(rest) => (rest, true),
+        None => (s, false),
+    };
+    if s.ends_with('.') {
+        return Err("empty fractional seconds");
     }
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || (b[10] != b' ' && b[10] != b'T')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return Err("expected YYYY-MM-DD HH:MM:SS datetime");
+    let p = crate::temporal::parse_datetime(s).ok_or("expected YYYY-MM-DD HH:MM:SS datetime")?;
+    if p.truncated || (zulu && !p.has_time) {
+        return Err("invalid trailing datetime characters");
     }
-    let y = parse_ascii_digits(&b[0..4]).ok_or("invalid year")? as i32;
-    let m = parse_ascii_digits(&b[5..7]).ok_or("invalid month")? as u8;
-    let d = parse_ascii_digits(&b[8..10]).ok_or("invalid day")? as u8;
-    let hh = parse_ascii_digits(&b[11..13]).ok_or("invalid hour")? as u8;
-    let mm = parse_ascii_digits(&b[14..16]).ok_or("invalid minute")? as u8;
-    let ss = parse_ascii_digits(&b[17..19]).ok_or("invalid second")? as u8;
-
-    let mut micros = 0u32;
-    if b.len() > 19 {
-        let rest = &b[19..];
-        let frac = if rest.first() == Some(&b'.') {
-            let trimmed = rest.strip_suffix(b"Z").unwrap_or(rest);
-            let frac = &trimmed[1..];
-            if frac.is_empty() {
-                return Err("empty fractional seconds");
-            }
-            frac
-        } else if rest == b"Z" {
-            &b""[..]
-        } else {
-            return Err("invalid trailing datetime characters");
-        };
-        if !frac.is_empty() {
-            if frac.len() > 6 {
-                return Err("fractional seconds exceed 6 digits");
-            }
-            let raw_f = parse_ascii_digits(frac).ok_or("invalid fractional seconds")?;
-            let mult = 10u32.pow((6 - frac.len()) as u32);
-            micros = raw_f * mult;
-        }
+    if zulu && s.split_once('.').is_some_and(|(_, f)| f.len() > 6) {
+        return Err("fractional seconds exceed 6 digits");
     }
-
-    ymdhms_us_to_datetime(y, m, d, hh, mm, ss, micros).ok_or("datetime out of range")
+    p.micros().ok_or("datetime out of range")
 }
 
 pub fn format_date(days: i32) -> String {

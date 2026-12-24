@@ -7,14 +7,14 @@ use crate::ast::{
     ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DefaultExprAst,
     DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
     GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
-    JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt,
-    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
-    SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
-    UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnit, WindowFunc, WindowSpec,
+    JoinClause, JoinType, JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue, LimitClause,
+    LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
+    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
+    SetAssignment, SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery,
+    SetScope, SetStmt, SortDirection, StatFunc, Statement, SubqueryQuantifier, SysVarScope,
+    TableIndexAst, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption,
+    WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
 use crate::collation::Collation;
@@ -2259,6 +2259,7 @@ impl<'a> Parser<'a> {
             lock,
             rollup,
             into,
+            json_table: None,
         })
     }
 
@@ -2652,6 +2653,11 @@ impl<'a> Parser<'a> {
             });
         }
         let first = self.parse_ident()?;
+        if first.name.eq_ignore_ascii_case("JSON_TABLE")
+            && matches!(self.current.kind, TokenKind::LParen)
+        {
+            return self.parse_json_table(first.span);
+        }
         let (source, mut end) = if matches!(self.current.kind, TokenKind::Dot) {
             self.advance()?;
             let name = self.parse_ident()?;
@@ -2683,6 +2689,113 @@ impl<'a> Parser<'a> {
             lateral: false,
             span: Span::new(first.span.start, end, first.span.line, first.span.column),
         })
+    }
+
+    /// `JSON_TABLE(doc, path COLUMNS (..)) [AS] alias`: a lateral derived table that selects the
+    /// document; see `JsonTable`.
+    #[inline(never)]
+    fn parse_json_table(&mut self, start: Span) -> Result<TableRef<'a>, SqlError> {
+        self.advance()?;
+        let document = self.parse_expr()?;
+        self.expect_kind("','", |k| matches!(k, TokenKind::Comma))?;
+        let path = self.parse_json_table_string()?;
+        let columns = self.parse_json_table_columns(0)?;
+        let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        let alias = self.try_parse_optional_alias()?;
+        let Some(end) = alias.as_ref().map(|a| a.span.end) else {
+            return Err(SqlError::derived_table_must_have_alias(Some(close.span)));
+        };
+        let span = Span::new(start.start, end, start.line, start.column);
+        let mut select = queries::bare_select(vec![SelectProjectionItem::Expr {
+            expr: document,
+            alias: None,
+            raw_text: Cow::Borrowed("json_table"),
+        }]);
+        select.json_table = Some(Box::new(JsonTable { path, columns }));
+        Ok(TableRef {
+            source: TableSource::Derived(Box::new(QueryBody::Select(Box::new(select)))),
+            alias,
+            lateral: true,
+            span,
+        })
+    }
+
+    fn parse_json_table_string(&mut self) -> Result<String, SqlError> {
+        let e = self.parse_primary()?;
+        match e.kind {
+            ExprKind::StrLit(s) => Ok(s.into_owned()),
+            _ => Err(SqlError::syntax("Expected a string literal", Some(e.span))),
+        }
+    }
+
+    fn parse_json_table_columns(&mut self, depth: usize) -> Result<Vec<JsonTableColumn>, SqlError> {
+        self.expect_kw("COLUMNS")?;
+        let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+        if depth > 32 {
+            return Err(SqlError::syntax(
+                "NESTED PATH is nested too deeply",
+                Some(open.span),
+            ));
+        }
+        let mut columns = Vec::new();
+        loop {
+            let nested = self.is_kw("NESTED");
+            let name = self.parse_ident()?;
+            if nested && (self.is_kw("PATH") || matches!(self.current.kind, TokenKind::StrLit(_))) {
+                self.consume_kw("PATH")?;
+                let path = self.parse_json_table_string()?;
+                let inner = self.parse_json_table_columns(depth + 1)?;
+                columns.push(JsonTableColumn::Nested(path, inner));
+            } else if self.consume_kw("FOR")? {
+                self.expect_kw("ORDINALITY")?;
+                columns.push(JsonTableColumn::Ordinality(name.name.into_owned()));
+            } else {
+                let (col_type, fsp, _, _, members) = self.parse_column_type()?;
+                if self.consume_kw("COLLATE")? {
+                    self.parse_word_or_str("collation name")?;
+                }
+                let exists = self.consume_kw("EXISTS")?;
+                self.expect_kw("PATH")?;
+                let path = self.parse_json_table_string()?;
+                let mut on = [JsonTableOn::Null, JsonTableOn::Null];
+                while !matches!(self.current.kind, TokenKind::Comma | TokenKind::RParen) {
+                    let action = if self.consume_kw("NULL")? {
+                        JsonTableOn::Null
+                    } else if self.consume_kw("ERROR")? {
+                        JsonTableOn::Error
+                    } else {
+                        self.expect_kw("DEFAULT")?;
+                        JsonTableOn::Default(self.parse_json_table_string()?)
+                    };
+                    self.expect_kw("ON")?;
+                    if self.consume_kw("EMPTY")? {
+                        on[0] = action;
+                    } else {
+                        self.expect_kw("ERROR")?;
+                        on[1] = action;
+                    }
+                }
+                let [on_empty, on_error] = on;
+                columns.push(JsonTableColumn::Value(
+                    name.name.into_owned(),
+                    JsonTableValue {
+                        col_type,
+                        fsp,
+                        members,
+                        path,
+                        exists,
+                        on_empty,
+                        on_error,
+                    },
+                ));
+            }
+            if !matches!(self.current.kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance()?;
+        }
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        Ok(columns)
     }
 
     fn parse_usize_lit(&mut self, label: &str) -> Result<usize, SqlError> {
@@ -5801,8 +5914,54 @@ impl<'a> Parser<'a> {
         if self.is_kw("REGEXP") || self.is_kw("RLIKE") {
             return self.parse_regexp(lhs, false);
         }
+        for (first, second) in [("SOUNDS", "LIKE"), ("MEMBER", "OF")] {
+            if self.is_kw(first)
+                && matches!(self.peek()?.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case(second))
+            {
+                return self.parse_word_operator(lhs, first == "SOUNDS");
+            }
+        }
 
         Ok(lhs)
+    }
+
+    /// `a SOUNDS LIKE b` or `a MEMBER OF (b)`, from the first word.
+    fn parse_word_operator(&mut self, lhs: Expr<'a>, sounds: bool) -> Result<Expr<'a>, SqlError> {
+        self.advance()?;
+        self.advance()?;
+        let lhs_height = self.height;
+        let rhs = if sounds {
+            self.parse_bit_or()?
+        } else {
+            let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+            self.enter_nesting(open.span)?;
+            let array = self.parse_expr()?;
+            self.leave_nesting();
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            array
+        };
+        self.grow(lhs_height.max(self.height))?;
+        let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
+        let call = |name: &'static str, args, span| Expr {
+            kind: ExprKind::FuncCall {
+                name: Cow::Borrowed(name),
+                args,
+            },
+            span,
+        };
+        if !sounds {
+            return Ok(call("MEMBER OF", vec![lhs, rhs], span));
+        }
+        self.grow(self.height)?;
+        let (left_span, right_span) = (lhs.span, rhs.span);
+        Ok(Expr {
+            kind: ExprKind::Binary {
+                op: BinaryOp::Eq,
+                left: Box::new(call("SOUNDEX", vec![lhs], left_span)),
+                right: Box::new(call("SOUNDEX", vec![rhs], right_span)),
+            },
+            span,
+        })
     }
 
     /// What follows a comparison operator.
@@ -6028,29 +6187,9 @@ impl<'a> Parser<'a> {
         let TokenKind::Word(u) = unit_tok.kind else {
             unreachable!();
         };
-        let unit = if u.eq_ignore_ascii_case("MICROSECOND") {
-            IntervalUnit::Microsecond
-        } else if u.eq_ignore_ascii_case("SECOND") {
-            IntervalUnit::Second
-        } else if u.eq_ignore_ascii_case("MINUTE") {
-            IntervalUnit::Minute
-        } else if u.eq_ignore_ascii_case("HOUR") {
-            IntervalUnit::Hour
-        } else if u.eq_ignore_ascii_case("DAY") {
-            IntervalUnit::Day
-        } else if u.eq_ignore_ascii_case("WEEK") {
-            IntervalUnit::Week
-        } else if u.eq_ignore_ascii_case("MONTH") {
-            IntervalUnit::Month
-        } else if u.eq_ignore_ascii_case("QUARTER") {
-            IntervalUnit::Quarter
-        } else if u.eq_ignore_ascii_case("YEAR") {
-            IntervalUnit::Year
-        } else {
-            return Err(SqlError::unsupported(
-                format!(
-                    "Unsupported INTERVAL unit '{u}'; supported: MICROSECOND, SECOND, MINUTE, HOUR, DAY, WEEK, MONTH, QUARTER, YEAR"
-                ),
+        let Some(unit) = IntervalUnit::from_name(u) else {
+            return Err(SqlError::syntax(
+                format!("Unknown INTERVAL unit '{u}'"),
                 Some(unit_tok.span),
             ));
         };
@@ -6327,7 +6466,37 @@ impl<'a> Parser<'a> {
             args.extend(first);
             return Ok((side.unwrap_or("TRIM BOTH"), args));
         }
+        if is("EXTRACT") {
+            args.push(self.parse_unit_name()?);
+            self.expect_kw("FROM")?;
+            args.push(self.parse_expr()?);
+            return Ok((fname, args));
+        }
+        if is("TIMESTAMPADD") || is("TIMESTAMPDIFF") {
+            args.push(self.parse_unit_name()?);
+            self.expect_kind("','", |k| matches!(k, TokenKind::Comma))?;
+            args.push(self.parse_expr()?);
+            return self.parse_more_args(fname, args);
+        }
+        if is("GET_FORMAT") {
+            let (kind, span) = self.parse_word_or_str("DATE, TIME or DATETIME")?;
+            let kind = ["DATE", "TIME", "DATETIME", "TIMESTAMP"]
+                .into_iter()
+                .find(|k| kind.eq_ignore_ascii_case(k))
+                .ok_or_else(|| SqlError::syntax("Unknown GET_FORMAT type", Some(span)))?;
+            args.push(Expr {
+                kind: ExprKind::StrLit(Cow::Borrowed(kind)),
+                span,
+            });
+            return self.parse_more_args(fname, args);
+        }
+        if is("JSON_VALUE") {
+            return self.parse_json_value(fname);
+        }
         args.push(self.parse_expr()?);
+        if is("WEIGHT_STRING") && self.consume_kw("AS")? {
+            return self.parse_weight_length(args);
+        }
         if (is("SUBSTR") || is("SUBSTRING") || is("MID")) && self.consume_kw("FROM")? {
             args.push(self.parse_expr()?);
             if self.consume_kw("FOR")? {
@@ -6342,6 +6511,20 @@ impl<'a> Parser<'a> {
             let utf8 = ["utf8mb4", "utf8mb3", "utf8"]
                 .iter()
                 .any(|n| cs.eq_ignore_ascii_case(n));
+            if is_single_byte_charset(&cs) {
+                let bytes = Expr {
+                    kind: ExprKind::FuncCall {
+                        name: Cow::Borrowed("CHAR BINARY"),
+                        args,
+                    },
+                    span: cs_span,
+                };
+                let cs = Expr {
+                    kind: ExprKind::StrLit(cs),
+                    span: cs_span,
+                };
+                return Ok(("CHARSET LOSSY", vec![bytes, cs]));
+            }
             if !binary && !utf8 {
                 return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
             }
@@ -6352,6 +6535,139 @@ impl<'a> Parser<'a> {
             };
             return Ok((name, args));
         }
+        Ok((name, args))
+    }
+
+    /// The unit of `EXTRACT` or `TIMESTAMPADD`, with or without `SQL_TSI_`, as a literal.
+    fn parse_unit_name(&mut self) -> Result<Expr<'a>, SqlError> {
+        let (word, span) = self.parse_word_or_str("interval unit")?;
+        let bare = word
+            .get(8..)
+            .filter(|_| word[..8].eq_ignore_ascii_case("SQL_TSI_"))
+            .unwrap_or(&word);
+        let unit = IntervalUnit::from_name(bare)
+            .ok_or_else(|| SqlError::syntax("Unknown INTERVAL unit", Some(span)))?;
+        Ok(Expr {
+            kind: ExprKind::StrLit(Cow::Borrowed(unit.name())),
+            span,
+        })
+    }
+
+    /// `INTERVAL(n, n1, ...)`, or `INTERVAL amount unit + date` with the interval first.
+    #[inline(never)]
+    fn parse_interval_first(&mut self) -> Result<Expr<'a>, SqlError> {
+        let keyword = self.current.span;
+        let parenthesised = matches!(self.peek()?.kind, TokenKind::LParen);
+        let (amount, unit) = if parenthesised {
+            self.advance()?;
+            self.advance()?;
+            self.enter_nesting(keyword)?;
+            let first = self.parse_expr()?;
+            if matches!(self.current.kind, TokenKind::Comma) {
+                let (_, args) = self.parse_more_args("INTERVAL", vec![first])?;
+                self.leave_nesting();
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                self.grow(self.height)?;
+                return Ok(Expr {
+                    kind: ExprKind::FuncCall {
+                        name: Cow::Borrowed("INTERVAL"),
+                        args,
+                    },
+                    span: Span::new(keyword.start, close.span.end, keyword.line, keyword.column),
+                });
+            }
+            self.leave_nesting();
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            let (word, span) = self.parse_word_or_str("interval unit")?;
+            let unit = IntervalUnit::from_name(&word)
+                .ok_or_else(|| SqlError::syntax("Unknown INTERVAL unit", Some(span)))?;
+            (first, unit)
+        } else {
+            let (amount, unit, _) = self.parse_interval_clause()?;
+            (amount, unit)
+        };
+        let amount_height = self.height;
+        self.expect_kind("'+'", |k| matches!(k, TokenKind::Plus))?;
+        self.enter_nesting(keyword)?;
+        let base = self.parse_multiplicative()?;
+        self.leave_nesting();
+        self.grow(amount_height.max(self.height))?;
+        let span = Span::new(keyword.start, base.span.end, keyword.line, keyword.column);
+        Ok(Expr {
+            kind: ExprKind::DateAddSub {
+                base: Box::new(base),
+                amount: Box::new(amount),
+                unit,
+                add: true,
+            },
+            span,
+        })
+    }
+
+    /// `JSON_VALUE(doc, path [RETURNING type] [.. ON EMPTY] [.. ON ERROR])` as the five
+    /// arguments the function takes: the type is carried by a cast of `NULL`.
+    #[inline(never)]
+    fn parse_json_value(&mut self, fname: &'a str) -> Result<(&'a str, Vec<Expr<'a>>), SqlError> {
+        let doc = self.parse_expr()?;
+        self.expect_kind("','", |k| matches!(k, TokenKind::Comma))?;
+        let path = self.parse_expr()?;
+        let span = path.span;
+        let literal = |kind| Expr { kind, span };
+        let target = if self.consume_kw("RETURNING")? {
+            self.parse_cast_type()?
+        } else {
+            CastType::Char(None)
+        };
+        let carrier = literal(ExprKind::Cast {
+            expr: Box::new(literal(ExprKind::NullLit)),
+            target,
+        });
+        let mut on = [literal(ExprKind::NullLit), literal(ExprKind::NullLit)];
+        let mut next = 0;
+        while !matches!(self.current.kind, TokenKind::RParen) {
+            let value = if self.consume_kw("NULL")? {
+                literal(ExprKind::NullLit)
+            } else if self.consume_kw("ERROR")? {
+                literal(ExprKind::FuncCall {
+                    name: Cow::Borrowed(crate::exec::JSON_VALUE_RAISE),
+                    args: Vec::new(),
+                })
+            } else {
+                self.expect_kw("DEFAULT")?;
+                self.parse_primary()?
+            };
+            self.expect_kw("ON")?;
+            let which = if next == 0 && self.consume_kw("EMPTY")? {
+                0
+            } else {
+                self.expect_kw("ERROR")?;
+                1
+            };
+            if which < next {
+                return Err(self.unexpected_token("')'"));
+            }
+            on[which] = value;
+            next = which + 1;
+        }
+        let [on_empty, on_error] = on;
+        Ok((fname, vec![doc, path, carrier, on_empty, on_error]))
+    }
+
+    /// `WEIGHT_STRING(e AS CHAR(n))` and `AS BINARY(n)`.
+    #[inline(never)]
+    fn parse_weight_length(
+        &mut self,
+        mut args: Vec<Expr<'a>>,
+    ) -> Result<(&'a str, Vec<Expr<'a>>), SqlError> {
+        let name = if self.consume_kw("BINARY")? {
+            "WEIGHT_STRING BINARY"
+        } else {
+            self.expect_kw("CHAR")?;
+            "WEIGHT_STRING CHAR"
+        };
+        self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+        args.push(self.parse_expr()?);
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
         Ok((name, args))
     }
 
@@ -6442,12 +6758,20 @@ impl<'a> Parser<'a> {
                 ),
             });
         }
-        // Zero-arg temporal niladic functions: CURRENT_TIMESTAMP[(0..=6)] and CURRENT_DATE[()].
-        if self.is_kw("CURRENT_TIMESTAMP")
-            || self.is_kw("CURRENT_DATE")
-            || self.is_kw("CURRENT_TIME")
-        {
-            let has_fsp = self.is_kw("CURRENT_TIMESTAMP") || self.is_kw("CURRENT_TIME");
+        if self.is_kw("INTERVAL") {
+            return self.parse_interval_first();
+        }
+        // Temporal functions that need no parentheses: CURRENT_TIMESTAMP[(0..=6)] and the like.
+        const WITH_PRECISION: [&str; 6] = [
+            "CURRENT_TIMESTAMP",
+            "CURRENT_TIME",
+            "LOCALTIME",
+            "LOCALTIMESTAMP",
+            "UTC_TIME",
+            "UTC_TIMESTAMP",
+        ];
+        let has_fsp = WITH_PRECISION.iter().any(|name| self.is_kw(name));
+        if has_fsp || self.is_kw("CURRENT_DATE") || self.is_kw("UTC_DATE") {
             let tok = self.advance()?;
             let TokenKind::Word(name) = tok.kind else {
                 unreachable!();
@@ -6549,6 +6873,16 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr()?;
                 if !is_cast && self.consume_kw("USING")? {
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    if is_single_byte_charset(&cs) || cs.eq_ignore_ascii_case("utf8mb3") {
+                        let cs = Expr {
+                            kind: ExprKind::StrLit(cs),
+                            span: cs_span,
+                        };
+                        return Ok(ExprKind::FuncCall {
+                            name: Cow::Borrowed("CHARSET LOSSY"),
+                            args: vec![expr, cs],
+                        });
+                    }
                     let charset_binary = if cs.eq_ignore_ascii_case("binary") {
                         true
                     } else if cs.eq_ignore_ascii_case("utf8mb4") || cs.eq_ignore_ascii_case("utf8")
@@ -6688,6 +7022,13 @@ impl<'a> Parser<'a> {
             self.leave_nesting();
             let (distinct, exprs, order_by, separator) = inner_res?;
             let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            if self.at_over_clause()? {
+                return Err(SqlError::unsupported(
+                    "This version of RustSQL doesn't yet support 'group_concat as window function'"
+                        .to_owned(),
+                    Some(fn_tok.span),
+                ));
+            }
             return Ok(Expr {
                 kind: ExprKind::GroupConcat {
                     distinct,
@@ -6721,6 +7062,14 @@ impl<'a> Parser<'a> {
                 Some((WindowFunc::FirstValue, 1, 1, "FIRST_VALUE"))
             } else if w.eq_ignore_ascii_case("LAST_VALUE") {
                 Some((WindowFunc::LastValue, 1, 1, "LAST_VALUE"))
+            } else if w.eq_ignore_ascii_case("PERCENT_RANK") {
+                Some((WindowFunc::PercentRank, 0, 0, "PERCENT_RANK"))
+            } else if w.eq_ignore_ascii_case("CUME_DIST") {
+                Some((WindowFunc::CumeDist, 0, 0, "CUME_DIST"))
+            } else if w.eq_ignore_ascii_case("NTILE") {
+                Some((WindowFunc::Ntile, 1, 1, "NTILE"))
+            } else if w.eq_ignore_ascii_case("NTH_VALUE") {
+                Some((WindowFunc::NthValue, 2, 2, "NTH_VALUE"))
             } else {
                 None
             };
@@ -6753,6 +7102,7 @@ impl<'a> Parser<'a> {
                         Some(fn_tok.span),
                     ));
                 }
+                self.parse_null_treatment(wfunc, fn_tok.span)?;
                 let (over, end_span) = self.parse_over_clause(label, fn_tok.span)?;
                 return Ok(Expr {
                     kind: ExprKind::Window {
@@ -6804,21 +7154,30 @@ impl<'a> Parser<'a> {
                 self.leave_nesting();
                 let args = args_res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                let func = if is_object {
+                    AggFunc::JsonObjectAgg
+                } else {
+                    AggFunc::JsonArrayAgg
+                };
                 if self.at_over_clause()? {
-                    return Err(SqlError::unsupported(
-                        format!(
-                            "This version of RustSQL doesn't yet support '{fname}(...) OVER (...)'"
+                    let (over, end_span) = self.parse_over_clause(fname, fn_tok.span)?;
+                    return Ok(Expr {
+                        kind: ExprKind::Window {
+                            func: WindowFunc::Agg(func),
+                            args,
+                            over,
+                        },
+                        span: Span::new(
+                            fn_tok.span.start,
+                            end_span.end,
+                            fn_tok.span.line,
+                            fn_tok.span.column,
                         ),
-                        Some(fn_tok.span),
-                    ));
+                    });
                 }
                 return Ok(Expr {
                     kind: ExprKind::Aggregate {
-                        func: if is_object {
-                            AggFunc::JsonObjectAgg
-                        } else {
-                            AggFunc::JsonArrayAgg
-                        },
+                        func,
                         distinct: false,
                         args,
                     },
@@ -6842,7 +7201,7 @@ impl<'a> Parser<'a> {
             } else if w.eq_ignore_ascii_case("AVG") {
                 Some("AVG")
             } else {
-                None
+                StatFunc::from_name(w).map(StatFunc::name)
             };
             if let Some(fname) = func_kind {
                 let fn_tok = self.advance()?;
@@ -6854,7 +7213,8 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     Ok((AggFunc::CountStar, false, Vec::new()))
                 } else {
-                    let distinct = self.consume_kw("DISTINCT")?;
+                    let stat = StatFunc::from_name(fname);
+                    let distinct = stat.is_none() && self.consume_kw("DISTINCT")?;
                     let mut arg = self.parse_expr()?;
                     if distinct && fname == "COUNT" && matches!(self.current.kind, TokenKind::Comma)
                     {
@@ -6881,7 +7241,7 @@ impl<'a> Parser<'a> {
                         "MIN" => AggFunc::Min,
                         "MAX" => AggFunc::Max,
                         "AVG" => AggFunc::Avg,
-                        _ => unreachable!(),
+                        _ => AggFunc::Stat(stat.expect("an aggregate name")),
                     };
                     Ok((func, distinct, vec![arg]))
                 };
@@ -6905,7 +7265,7 @@ impl<'a> Parser<'a> {
                         AggFunc::Avg => WindowFunc::Avg,
                         AggFunc::Min => WindowFunc::Min,
                         AggFunc::Max => WindowFunc::Max,
-                        AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => unreachable!(),
+                        other => WindowFunc::Agg(other),
                     };
                     return Ok(Expr {
                         kind: ExprKind::Window {
@@ -7230,6 +7590,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `RESPECT NULLS` and `FROM FIRST`, which are what happens anyway. MySQL does not have the
+    /// other choices either.
+    #[inline(never)]
+    fn parse_null_treatment(&mut self, func: WindowFunc, span: Span) -> Result<(), SqlError> {
+        let refuse = |what: &str| {
+            Err(SqlError::unsupported(
+                format!("This version of RustSQL doesn't yet support '{what}'"),
+                Some(span),
+            ))
+        };
+        if func == WindowFunc::NthValue && self.consume_kw("FROM")? {
+            if self.consume_kw("LAST")? {
+                return refuse("FROM LAST");
+            }
+            self.expect_kw("FIRST")?;
+        }
+        if matches!(
+            func,
+            WindowFunc::Lag
+                | WindowFunc::Lead
+                | WindowFunc::FirstValue
+                | WindowFunc::LastValue
+                | WindowFunc::NthValue
+        ) {
+            if self.consume_kw("IGNORE")? {
+                return refuse("IGNORE NULLS");
+            }
+            if self.consume_kw("RESPECT")? {
+                self.expect_kw("NULLS")?;
+            }
+        }
+        Ok(())
+    }
+
     fn parse_over_clause(
         &mut self,
         func_name: &str,
@@ -7493,6 +7887,7 @@ impl<'a> Parser<'a> {
         } else if self.consume_kw("DATE")? {
             Ok(CastType::Date)
         } else if self.consume_kw("DATETIME")? {
+            let mut precision = 0;
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 let tok = self.expect_kind("DATETIME fractional precision", |k| {
@@ -7507,9 +7902,10 @@ impl<'a> Parser<'a> {
                         Some(tok.span),
                     ));
                 }
+                precision = fsp as u8;
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok(CastType::DateTime)
+            Ok(CastType::DateTime(precision))
         } else if self.consume_kw("JSON")? {
             Ok(CastType::Json)
         } else {
@@ -7518,6 +7914,11 @@ impl<'a> Parser<'a> {
             ))
         }
     }
+}
+
+/// A character set other than UTF-8 that text can be converted to with `?` for what it lacks.
+fn is_single_byte_charset(name: &str) -> bool {
+    name.eq_ignore_ascii_case("latin1") || name.eq_ignore_ascii_case("ascii")
 }
 
 #[cfg(test)]

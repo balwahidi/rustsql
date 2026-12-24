@@ -1912,9 +1912,20 @@ impl<'e> GroupPlan<'e> {
                 let (arg, collation) = match (func, args.as_slice()) {
                     (AggFunc::CountStar, _) => (None, Collation::Utf8mb4Bin),
                     (
-                        AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max,
+                        AggFunc::Count
+                        | AggFunc::Sum
+                        | AggFunc::Avg
+                        | AggFunc::Min
+                        | AggFunc::Max
+                        | AggFunc::Stat(_),
                         [arg],
                     ) => {
+                        // A bit aggregate of binary strings has a result of their length.
+                        if matches!(func, AggFunc::Stat(_))
+                            && binary_width(arg, Some(compiler.env.scope)).is_some()
+                        {
+                            return None;
+                        }
                         let collation = compiler.operand_collation(arg).ok()?;
                         (Some(compiler.node(arg)?), collation.collation)
                     }
@@ -1957,6 +1968,7 @@ enum Accumulator {
     Avg(SumAcc, u64),
     /// The smallest or largest value.
     Extreme(Option<Value>),
+    Stat(Option<aggregates::Stat>),
 }
 
 /// Kinds of values that are only equal to values of the same kind when they are keys. A column of
@@ -2161,6 +2173,7 @@ impl<'p, 'e> Groups<'p, 'e> {
                 AggFunc::Sum => Accumulator::Sum(SumAcc::Empty),
                 AggFunc::Avg => Accumulator::Avg(SumAcc::Empty, 0),
                 AggFunc::Min | AggFunc::Max => Accumulator::Extreme(None),
+                AggFunc::Stat(_) => Accumulator::Stat(None),
                 _ => Accumulator::Count(0),
             }));
     }
@@ -2253,6 +2266,15 @@ impl<'p, 'e> Groups<'p, 'e> {
                         *n += 1;
                     }
                 }
+                Accumulator::Stat(total) => {
+                    let (AggFunc::Stat(stat), ExprKind::Aggregate { args, .. }) =
+                        (aggregate.func, &aggregate.expr.kind)
+                    else {
+                        return Ok(false);
+                    };
+                    let row = aggregates::state(stat, &args[0], &value, env.ctx);
+                    aggregates::add(stat, total, row, aggregate.expr.span)?;
+                }
                 Accumulator::Extreme(best) => {
                     let wanted = if aggregate.func == AggFunc::Min {
                         Ordering::Less
@@ -2306,6 +2328,12 @@ impl<'p, 'e> Groups<'p, 'e> {
                     Some(Accumulator::Sum(sum)) => sum.finalize_sum_eval(),
                     Some(Accumulator::Avg(sum, n)) => sum.finalize_avg_eval(n, span)?,
                     Some(Accumulator::Extreme(best)) => return Ok(best.unwrap_or(Value::Null)),
+                    Some(Accumulator::Stat(total)) => {
+                        let AggFunc::Stat(stat) = aggregate.func else {
+                            return Ok(Value::Null);
+                        };
+                        aggregates::finish(stat, total.as_ref(), None)
+                    }
                     None => EvalValue::Null,
                 };
                 value.to_sql_value(span)

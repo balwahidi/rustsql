@@ -30,6 +30,7 @@ pub mod session;
 pub mod spill;
 pub mod stats;
 pub mod storage;
+pub mod temporal;
 pub mod types;
 
 pub use admin::{
