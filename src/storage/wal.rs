@@ -1704,6 +1704,10 @@ pub fn recover_with_expected_timeline(
 
                 // Check C: Distinguish clean torn tail from unexpected corrupt full frame.
                 if torn_last {
+                    crate::log::write(
+                        crate::log::LogLevel::Warn,
+                        "recovery: the last commit in the log is incomplete, as a power failure leaves it, and is dropped",
+                    );
                     break;
                 }
                 match failure {

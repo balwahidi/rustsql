@@ -27527,9 +27527,7 @@ fn execute_union_inner(
     }
 
     let merged_cols = if stmt.branches.is_empty() {
-        all_branch_cols
-            .pop()
-            .expect("query wrapper has one operand")
+        all_branch_cols[0].clone()
     } else {
         merge_union_column_metas(&all_branch_cols, stmt.nested)?
     };
