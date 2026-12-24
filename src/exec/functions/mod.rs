@@ -300,7 +300,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
     /// The value of an argument that is a number: a hexadecimal literal is the number of its bytes.
     pub(super) fn number(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
         let value = self.value(i)?;
-        Ok(convert::literal_number(&self.args[i], value))
+        Ok(convert::operand_number(&self.args[i], value))
     }
 
     /// The value of argument `i` for a function that reads it as a string.
@@ -541,6 +541,7 @@ pub(super) fn numeric_argument<'a>(
         EvalValue::Bytes(ref b) if is_number_literal(arg) => {
             EvalValue::UInt(bytes_to_u64_be(b).unwrap_or(0))
         }
+        EvalValue::Text(_) if convert::is_own_number(arg) => convert::own_number(arg, v),
         EvalValue::Text(_)
         | EvalValue::Json(_)
         | EvalValue::Bytes(_)

@@ -21,6 +21,9 @@ const MICROS_PER_DAY: i64 = 86_400_000_000;
 /// Reports a value that could only be read in part. A statement that writes rows in strict mode
 /// fails instead, so that it cannot change rows that a lenient reading would select.
 pub(super) fn truncated(ctx: EvalCtx<'_>, message: String, span: Span) -> Result<(), SqlError> {
+    if ctx.config.functions.repeats_constant(span, &message) {
+        return Ok(());
+    }
     ctx.config.functions.warn(1292, message);
     ctx.config.functions.check_failure(span)
 }
@@ -181,6 +184,93 @@ pub(super) fn literal_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalV
     }
 }
 
+/// Whether MySQL reads what an expression gives as a number without a warning, also if it is a
+/// string that only starts with one.
+pub(super) fn is_read_quietly(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate {
+            func: crate::ast::AggFunc::Min | crate::ast::AggFunc::Max,
+            ..
+        } => true,
+        ExprKind::FuncCall { name, .. } => ["COALESCE", "IFNULL", "GREATEST", "LEAST", "ANY_VALUE"]
+            .iter()
+            .any(|quiet| name.eq_ignore_ascii_case(quiet)),
+        ExprKind::ScalarSubquery(query) => match &**query {
+            QueryBody::Select(stmt) => matches!(
+                stmt.projection.as_slice(),
+                [SelectProjectionItem::Expr { expr, .. }] if is_read_quietly(expr)
+            ),
+            QueryBody::Union(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// The value of an operand where a number is expected: see [`literal_number`], and a string that
+/// is read without a warning.
+pub(super) fn operand_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
+    match value {
+        EvalValue::Text(text) if is_computed_time(expr) => number_of_time(&text),
+        EvalValue::Text(text) if is_read_quietly(expr) => {
+            EvalValue::Float(number_prefix(&text).value)
+        }
+        other => literal_number(expr, other),
+    }
+}
+
+/// [`operand_number`] of the strings that it has a rule for.
+pub(super) fn own_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
+    match value {
+        EvalValue::Text(_) if is_own_number(expr) => operand_number(expr, value),
+        value => value,
+    }
+}
+
+/// Whether a string that an expression gives is a number to [`operand_number`], and not to
+/// [`truncated`], which would report it.
+pub(super) fn is_own_number(expr: &Expr<'_>) -> bool {
+    is_read_quietly(expr) || is_computed_time(expr)
+}
+
+/// Whether an expression adds to a date or time. Of a string it gives a string, which as a number
+/// is still the date or time.
+fn is_computed_time(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::DateAddSub { .. } => true,
+        ExprKind::FuncCall { name, .. } => ["ADDTIME", "SUBTIME"]
+            .iter()
+            .any(|time| name.eq_ignore_ascii_case(time)),
+        ExprKind::ScalarSubquery(query) => match &**query {
+            QueryBody::Select(stmt) => matches!(
+                stmt.projection.as_slice(),
+                [SelectProjectionItem::Expr { expr, .. }] if is_computed_time(expr)
+            ),
+            QueryBody::Union(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// The number that the digits of a date or time spell, as the `DOUBLE` that a string becomes.
+fn number_of_time(text: &str) -> EvalValue<'static> {
+    let time = match parse_time_str(text) {
+        Ok(time) if !text.contains('-') || text.starts_with('-') => EvalValue::Time(time),
+        _ => match parse_moment(text) {
+            Some(moment) if text.contains(':') => EvalValue::DateTime(moment.micros),
+            Some(moment) => EvalValue::Date(moment.micros.div_euclid(MICROS_PER_DAY) as i32),
+            None => return EvalValue::Float(number_prefix(text).value),
+        },
+    };
+    double(&temporal_number(&time)).map_or(EvalValue::Null, EvalValue::Float)
+}
+
+/// [`operand_number`] if the operand is compared with a number.
+pub(super) fn read_quietly(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
+    if is_plain_number(other) {
+        *value = own_number(expr, std::mem::replace(value, EvalValue::Null));
+    }
+}
+
 /// A string read as `DOUBLE`, with MySQL's warning.
 pub(super) fn double_of_text(text: &str, ctx: EvalCtx<'_>, span: Span) -> Result<f64, SqlError> {
     let prefix = number_prefix(text);
@@ -205,13 +295,32 @@ pub(super) struct Moment {
     pub truncated: bool,
 }
 
-fn moment(parts: [u32; 6], year_digits: usize, micros: u32) -> Option<i64> {
+/// What a date is read for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// Its value.
+    Value,
+    /// Its place among other dates, which one with a zero month or day also has.
+    Place,
+}
+
+fn moment(parts: [u32; 6], year_digits: usize, micros: u32, reading: Reading) -> Option<i64> {
     let [mut year, month, day, hour, minute, second] = parts;
     if year_digits <= 2 {
         year += if year < 70 { 2000 } else { 1900 };
     }
     if year > 9999 || hour > 23 || minute > 59 || second > 59 {
         return None;
+    }
+    if reading == Reading::Place && month <= 12 && day <= 31 {
+        if year == 0 {
+            return Some(i64::MIN);
+        }
+        if month == 0 || day == 0 {
+            // Just before the first day of the month, or of the year.
+            let first = ymd_to_days(year as i32, month.max(1) as u8, 1)?;
+            return Some(i64::from(first) * MICROS_PER_DAY - 1);
+        }
     }
     ymd_to_days(year as i32, month as u8, day as u8)?;
     let base = ymdhms_us_to_datetime(
@@ -250,6 +359,15 @@ fn number_at(bytes: &[u8], at: usize, len: usize) -> u32 {
 /// Reads a date, or a date and time, in MySQL's relaxed formats: any punctuation between the
 /// parts, or none, and a two-digit year.
 pub(super) fn parse_moment(raw: &str) -> Option<Moment> {
+    read_moment(raw, Reading::Value)
+}
+
+/// [`parse_moment`] for a string that is compared with a date.
+pub(super) fn compared_moment(raw: &str) -> Option<Moment> {
+    read_moment(raw, Reading::Place)
+}
+
+fn read_moment(raw: &str, reading: Reading) -> Option<Moment> {
     let text = raw.trim_start().trim_end_matches(' ');
     let b = text.as_bytes();
     let mut parts = [0u32; 6];
@@ -332,7 +450,7 @@ pub(super) fn parse_moment(raw: &str) -> Option<Moment> {
             }
         }
     }
-    let mut value = moment(parts, year_digits, micros)?;
+    let mut value = moment(parts, year_digits, micros, reading)?;
     let mut rest = &b[at..];
     // A time zone, `+hh:mm`, gives the time in UTC, which is read on the session's clock.
     if has_time
@@ -361,6 +479,10 @@ pub(super) fn parse_moment(raw: &str) -> Option<Moment> {
 /// A number as a date (`YYYYMMDD`, `YYMMDD`) or a date and time (`YYYYMMDDhhmmss`). `None` if it
 /// is neither.
 pub(super) fn moment_of_number(n: i128, micros: u32) -> Option<i64> {
+    read_moment_number(n, micros, Reading::Value)
+}
+
+fn read_moment_number(n: i128, micros: u32, reading: Reading) -> Option<i64> {
     let n = u64::try_from(n).ok()?;
     let (date, time, long) = match n {
         101..=991_231 => (n, 0, false),
@@ -378,7 +500,7 @@ pub(super) fn moment_of_number(n: i128, micros: u32) -> Option<i64> {
         time % 100,
     ]
     .map(|v| v as u32);
-    moment(parts, if long { 4 } else { 2 }, micros)
+    moment(parts, if long { 4 } else { 2 }, micros, reading)
 }
 
 /// A number as a `TIME`: `hhmmss`, or the time of a date and time.
@@ -513,6 +635,36 @@ fn text_next_to_temporal<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
     }
 }
 
+/// The place among dates of what a number stands for.
+fn moment_at(number: &EvalValue<'_>) -> Option<i64> {
+    moment_from(number, Reading::Place)
+}
+
+/// The date that a number stands for.
+fn exact_moment(number: &EvalValue<'_>) -> Option<i64> {
+    moment_from(number, Reading::Value)
+}
+
+fn moment_from(number: &EvalValue<'_>, reading: Reading) -> Option<i64> {
+    let n = double(number)?;
+    let whole = match number {
+        EvalValue::Decimal(d) => d.unscaled() / 10i128.pow(u32::from(d.scale())),
+        EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
+        v => exact_integer(v).unwrap_or(0),
+    };
+    let fraction = if n > 0.0 {
+        (n.fract() * 1e6).round() as u32
+    } else {
+        0
+    };
+    read_moment_number(whole, fraction.min(999_999), reading)
+}
+
+/// Whether a value is a number that is no date. `0` is the zero date, which is before every date.
+pub(super) fn is_no_moment(value: &EvalValue<'_>) -> bool {
+    is_plain_number(value) && double(value) != Some(0.0) && moment_at(value).is_none()
+}
+
 /// A date or date and time against a string or a number. What is no date sorts before all dates.
 fn moment_other(
     micros: i64,
@@ -523,7 +675,7 @@ fn moment_other(
 ) -> Result<Option<Ordering>, SqlError> {
     let kind = if date { "date" } else { "datetime" };
     if let Some(text) = text_next_to_temporal(other) {
-        let parsed = parse_moment(&text);
+        let parsed = compared_moment(&text);
         if parsed.as_ref().is_none_or(|m| m.truncated) {
             truncated(ctx, format!("Incorrect {kind} value: '{text}'"), span)?;
         }
@@ -534,25 +686,14 @@ fn moment_other(
     if let EvalValue::Time(time) = other {
         return Ok(Some(micros.cmp(&today(*time, ctx))));
     }
-    let Some(n) = double(other) else {
+    if double(other).is_none() {
         return Ok(None);
-    };
-    let whole = match other {
-        EvalValue::Decimal(d) => d.unscaled() / 10i128.pow(u32::from(d.scale())),
-        EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
-        v => exact_integer(v).unwrap_or(0),
-    };
-    let fraction = if n > 0.0 {
-        (n.fract() * 1e6).round() as u32
-    } else {
-        0
-    };
-    let parsed = moment_of_number(whole, fraction.min(999_999));
-    // `0` is the zero date, which is before every date.
-    if parsed.is_none() && whole != 0 {
-        truncated(ctx, format!("Incorrect {kind} value: '{whole}'"), span)?;
     }
-    Ok(Some(parsed.map_or(Ordering::Greater, |m| micros.cmp(&m))))
+    // A number that is no date is only reported where it is a constant.
+    Ok(Some(match moment_at(other) {
+        Some(moment) => micros.cmp(&moment),
+        None => Ordering::Greater,
+    }))
 }
 
 fn time_other(
@@ -787,12 +928,17 @@ fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'stati
                     None => (None, false),
                 };
             }
-            match value {
-                EvalValue::Int(n) => match moment_of_number(*n, 0) {
-                    Some(micros) => (Some(EvalValue::DateTime(micros)), true),
-                    None => (None, false),
-                },
-                _ => none,
+            if !is_plain_number(value) || double(value) == Some(0.0) {
+                return none;
+            }
+            match exact_moment(value) {
+                // As a `DATE` it has no time.
+                Some(micros) if col == ColumnType::Date => {
+                    let day = micros.div_euclid(MICROS_PER_DAY) * MICROS_PER_DAY;
+                    (Some(EvalValue::DateTime(day)), true)
+                }
+                Some(micros) => (Some(EvalValue::DateTime(micros)), true),
+                None => (None, false),
             }
         }
         ColumnType::Time => {
@@ -904,7 +1050,7 @@ pub(super) fn invalid_temporal(
         _ => return Ok(()),
     };
     match string_of(constant) {
-        Some(text) if parse_moment(&text).is_none() => Err(SqlError::new(
+        Some(text) if compared_moment(&text).is_none() => Err(SqlError::new(
             ErrorCategory::TypeError,
             1525,
             "HY000",
@@ -1011,7 +1157,7 @@ pub(super) fn between_operands<'a>(
             (BetweenAs::Moments, EvalValue::Time(time)) => EvalValue::DateTime(today(time, ctx)),
             (BetweenAs::Moments, value) => {
                 let text = text_next_to_temporal(&value).unwrap_or_default();
-                let moment = parse_moment(&text);
+                let moment = compared_moment(&text);
                 if moment.as_ref().is_none_or(|m| m.truncated) {
                     truncated(ctx, format!("Incorrect datetime value: '{text}'"), span)?;
                 }
@@ -1091,6 +1237,22 @@ pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_
     }
 }
 
+/// A number that is compared with a `DATE` column is a date without a time.
+pub(super) fn beside_date(value: &mut EvalValue<'_>) {
+    if is_plain_number(value)
+        && let (Some(day), _) = converted(ColumnType::Date, value)
+    {
+        *value = day;
+    }
+}
+
+/// Next to a constant number that is no date, a date is a number.
+pub(super) fn beside_no_date(date: &mut EvalValue<'_>, constant: &EvalValue<'_>) {
+    if matches!(date, EvalValue::Date(_) | EvalValue::DateTime(_)) && is_no_moment(constant) {
+        *date = temporal_number(date);
+    }
+}
+
 /// What a comparison makes of one operand because of the other one: a hexadecimal literal next to
 /// a number is a number, and a constant next to a `YEAR` is read as a year.
 pub(super) fn beside<'a>(
@@ -1099,6 +1261,7 @@ pub(super) fn beside<'a>(
     value: &mut EvalValue<'a>,
     other: &EvalValue<'_>,
 ) {
+    read_quietly(expr, value, other);
     if is_number(other)
         && matches!(value, EvalValue::Bytes(_))
         && !matches!(other, EvalValue::Enum { .. } | EvalValue::Set { .. })

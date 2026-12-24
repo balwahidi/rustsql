@@ -1242,6 +1242,7 @@ fn read_matching(
             .as_ref()
             .is_none_or(|filter| filter.may_match(bytes, columns))
     };
+    let known_warnings = q.ctx.config.functions.warning_count();
     let test: Option<RowTest<'_>> = (filter.is_some() && !plan.exact).then_some(&may_match);
     let mut wanted = count;
     let mut examined = 0u64;
@@ -1252,21 +1253,21 @@ fn read_matching(
         q.ctx.check_cancelled()?;
         let Rows { rows, read, last } = cursor.next_rows(store, Some(chunk), test)?;
         examined += read;
+        let have_passed = filter
+            .as_ref()
+            .is_some_and(|filter| filter.have_passed(rows.len()));
         for row in rows {
             let matches = match (&filter, &q.stmt.where_clause) {
+                (Some(_), _) if have_passed => true,
                 (Some(filter), _) => filter.matches(&row)?,
-                (None, Some(w)) => eval_bool_with_upsert(
-                    w,
-                    Some(&q.plan.scope),
-                    EvalSource::Row(&row),
-                    None,
-                    q.ctx,
-                    q.params,
-                    "where clause",
-                    None,
-                    None,
-                )?
-                .is_true(),
+                (None, Some(w)) => conditions::Conditions {
+                    scope: Some(&q.plan.scope),
+                    aliases: None,
+                    ctx: q.ctx,
+                    params: q.params,
+                    context: "where clause",
+                }
+                .are_met(w, EvalSource::Row(&row), None)?,
                 (None, None) => true,
             };
             if !matches {
@@ -1302,6 +1303,7 @@ fn read_matching(
                 }
             };
             if examined > budget {
+                q.ctx.config.functions.truncate_warnings(known_warnings);
                 return Ok(None);
             }
         }
