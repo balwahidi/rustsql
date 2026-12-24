@@ -155,6 +155,8 @@ pub enum StorageError {
     WalHalted(String),
     DiskFull(String),
     QueryCancelled,
+    /// The query holds more than it may.
+    OutOfMemory(String),
 }
 
 impl fmt::Display for StorageError {
@@ -229,6 +231,7 @@ impl fmt::Display for StorageError {
                 )
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
+            Self::OutOfMemory(message) => f.write_str(message),
             Self::QueryCancelled => write!(f, "Query execution was interrupted"),
         }
     }
@@ -256,6 +259,7 @@ impl From<StorageError> for SqlError {
                 SqlError::new(ErrorCategory::Storage, 1197, "HY000", err.to_string(), None)
             }
             StorageError::QueryCancelled => SqlError::query_interrupted(),
+            StorageError::OutOfMemory(message) => crate::memory::out_of_memory(message),
             other => SqlError::storage(other.to_string()),
         }
     }

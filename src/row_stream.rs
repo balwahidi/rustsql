@@ -1,17 +1,25 @@
 //! Rows of a result that leave for the client while the query is still running.
 //!
 //! The query may hold locks, so writing never waits: what the socket does not take at once stays
-//! here, and the connection sends it after the query. A client that is slow costs memory, as much as
-//! the rest of the result, but never holds up another one.
+//! here, and the connection sends it after the query. A client that is slow costs memory, and then
+//! disk space, as much as the rest of the result, but never holds up another one.
 
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
+use crate::error::SqlError;
+use crate::spill::SpillQueue;
 use crate::types::ColumnMeta;
 
 /// Bytes that are worth a system call.
 const CHUNK_BYTES: usize = 64 * 1024;
+
+/// Most bytes that wait in memory. More of them go to disk.
+const MAX_WAITING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What is written to disk, or read from it, at once.
+const DISK_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// What a connection has agreed on about results.
 #[derive(Debug, Clone)]
@@ -25,11 +33,19 @@ pub struct ResultFormat {
 /// The way of a result to a client.
 #[derive(Debug)]
 pub struct RowStream {
-    socket: Arc<TcpStream>,
+    /// `None` if nothing can be sent before the query ends.
+    socket: Option<Arc<TcpStream>>,
     format: ResultFormat,
-    /// Packets, of which the first `sent` bytes are gone.
-    out: Vec<u8>,
+    /// Packets that are sent first, of which `sent` bytes are gone.
+    front: Vec<u8>,
     sent: usize,
+    /// Packets that are sent after `front`.
+    disk: Option<SpillQueue>,
+    max_disk_bytes: u64,
+    /// How many bytes wait in memory before others go to disk.
+    max_waiting: usize,
+    /// Packets that are sent last.
+    out: Vec<u8>,
     /// How many bytes have to wait before the next attempt to send them.
     next_attempt: usize,
     seq: u8,
@@ -40,12 +56,23 @@ pub struct RowStream {
 }
 
 impl RowStream {
-    pub fn new(socket: Arc<TcpStream>, format: ResultFormat, seq: u8) -> Self {
+    /// For a query that may use `max_bytes` of memory, and `max_disk_bytes` of disk space.
+    pub fn new(
+        socket: Option<Arc<TcpStream>>,
+        format: ResultFormat,
+        seq: u8,
+        max_bytes: u64,
+        max_disk_bytes: u64,
+    ) -> Self {
         Self {
             socket,
             format,
-            out: Vec::new(),
+            front: Vec::new(),
             sent: 0,
+            disk: None,
+            max_disk_bytes,
+            max_waiting: (max_bytes / 4).min(MAX_WAITING_BYTES) as usize,
+            out: Vec::new(),
             next_attempt: CHUNK_BYTES,
             seq,
             rows: 0,
@@ -56,11 +83,11 @@ impl RowStream {
     }
 
     /// Writes one row. `write` appends its values; if that fails, there is nothing of the row.
-    pub(crate) fn row<E>(
+    pub(crate) fn row(
         &mut self,
         columns: &[ColumnMeta],
-        write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
-    ) -> Result<(), E> {
+        write: impl FnOnce(&mut Vec<u8>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
         if !self.has_begun {
             self.has_begun = true;
             self.out.reserve(4096);
@@ -89,17 +116,54 @@ impl RowStream {
         if self.pending() >= self.next_attempt {
             self.send();
         }
+        if self.pending() > self.max_waiting || self.disk.is_some() {
+            self.move_to_disk()?;
+        }
+        Ok(())
+    }
+
+    /// Makes room in memory for the next rows.
+    fn move_to_disk(&mut self) -> Result<(), SqlError> {
+        let Some(disk) = &mut self.disk else {
+            // What has come first stays in memory.
+            if self.sent == self.front.len() {
+                self.front = std::mem::take(&mut self.out);
+                self.sent = 0;
+            }
+            self.disk = Some(SpillQueue::new(self.max_disk_bytes)?);
+            return Ok(());
+        };
+        if self.out.len() >= DISK_CHUNK_BYTES {
+            disk.push(&self.out)?;
+            self.out.clear();
+            self.out.shrink_to(DISK_CHUNK_BYTES);
+            self.send();
+        }
         Ok(())
     }
 
     /// Sends what the socket takes without waiting.
     fn send(&mut self) {
-        if self.is_broken || self.socket.set_nonblocking(true).is_err() {
+        let Some(socket) = self.socket.clone() else {
+            self.next_attempt = usize::MAX;
+            return;
+        };
+        if self.is_broken || socket.set_nonblocking(true).is_err() {
             self.is_broken = true;
             return;
         }
-        while self.sent < self.out.len() {
-            match (&*self.socket).write(&self.out[self.sent..]) {
+        loop {
+            if self.sent == self.front.len() {
+                match self.next_front() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => {
+                        self.is_broken = true;
+                        break;
+                    }
+                }
+            }
+            match (&*socket).write(&self.front[self.sent..]) {
                 Ok(0) => self.is_broken = true,
                 Ok(n) => {
                     self.sent += n;
@@ -112,20 +176,31 @@ impl RowStream {
             break;
         }
         // The connection expects its reads and writes to wait.
-        self.is_broken |= self.socket.set_nonblocking(false).is_err();
-        if self.sent == self.out.len() {
-            self.out.clear();
-            self.sent = 0;
-        } else if self.sent > self.out.len() / 2 {
-            self.out.drain(..self.sent);
-            self.sent = 0;
-        }
+        self.is_broken |= socket.set_nonblocking(false).is_err();
         self.next_attempt = self.pending() + CHUNK_BYTES;
     }
 
-    /// Bytes that have not been sent.
+    /// Puts the next bytes that wait into `front`, which is all gone. Returns whether there are any.
+    fn next_front(&mut self) -> io::Result<bool> {
+        self.front.clear();
+        self.sent = 0;
+        match &mut self.disk {
+            Some(disk) if disk.len() > 0 => {
+                self.front.shrink_to(DISK_CHUNK_BYTES);
+                disk.pop(DISK_CHUNK_BYTES, &mut self.front)?;
+            }
+            _ => {
+                // Rows wait in memory again.
+                self.disk = None;
+                std::mem::swap(&mut self.front, &mut self.out);
+            }
+        }
+        Ok(!self.front.is_empty())
+    }
+
+    /// Bytes in memory that have not been sent.
     pub(crate) fn pending(&self) -> usize {
-        self.out.len() - self.sent
+        self.front.len() - self.sent + self.out.len()
     }
 
     /// Whether the client can no longer be reached, so that the rest of the rows is of no use.
@@ -146,10 +221,22 @@ impl RowStream {
         self.bytes_sent
     }
 
-    /// The bytes that are left to send, and the number of the packet that has to follow.
-    pub fn into_rest(mut self) -> (Vec<u8>, u8) {
-        self.out.drain(..self.sent);
-        (self.out, self.seq)
+    /// Sends the rest, except for a last part that is returned with the number of the packet that
+    /// has to follow it.
+    pub fn finish(
+        mut self,
+        mut send: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<(Vec<u8>, u8)> {
+        while self.disk.is_some() {
+            send(&self.front[self.sent..])?;
+            self.next_front()?;
+        }
+        if self.out.is_empty() {
+            self.front.drain(..self.sent);
+            return Ok((self.front, self.seq));
+        }
+        send(&self.front[self.sent..])?;
+        Ok((self.out, self.seq))
     }
 }
 
@@ -163,6 +250,17 @@ mod tests {
     /// A client that does not read must not hold up the query, and must get every byte in the end.
     #[test]
     fn a_slow_client_does_not_block_and_loses_nothing() {
+        run_slow_client(12_000, true, |_| 0);
+        run_slow_client(40_000, true, |_| 0);
+        run_slow_client(40_000, false, |_| 0);
+        // It catches up in between, so that rows wait in memory again, and then falls behind.
+        run_slow_client(90_000, true, |i| if i == 50_000 { usize::MAX } else { 0 });
+        run_slow_client(60_000, true, |i| if i > 30_000 { 900 } else { 0 });
+        run_slow_client(10, false, |_| 0);
+    }
+
+    /// `reads` says how many bytes the client takes after a row.
+    fn run_slow_client(rows: u32, has_socket: bool, reads: impl Fn(u32) -> usize) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let server = Arc::new(listener.accept().unwrap().0);
@@ -173,7 +271,10 @@ mod tests {
             binary_results: false,
         };
         let columns = [ColumnMeta::new("a", "t", ColumnType::Int, false, false)];
-        let mut stream = RowStream::new(Arc::clone(&server), format.clone(), 1);
+        let socket = has_socket.then(|| Arc::clone(&server));
+        let mut stream = RowStream::new(socket, format.clone(), 1, u64::MAX, 1 << 30);
+        let mut received = Vec::new();
+        let mut most_waiting = 0;
         let mut expected = Vec::new();
         let mut seq = crate::protocol::write_result_head(
             &mut expected,
@@ -185,9 +286,9 @@ mod tests {
             format.binary_results,
         );
         // Far more than the buffers of a socket hold.
-        for i in 0..40_000u32 {
+        for i in 0..rows {
             let row = [i.to_le_bytes(); 256].concat();
-            let write = |out: &mut Vec<u8>| -> Result<(), ()> {
+            let write = |out: &mut Vec<u8>| -> Result<(), SqlError> {
                 out.extend_from_slice(&row);
                 Ok(())
             };
@@ -198,23 +299,32 @@ mod tests {
             if i % 1000 == 0 {
                 let failed = stream.row(&columns, |out| {
                     out.push(1);
-                    Err(())
+                    Err(SqlError::query_interrupted())
                 });
-                assert_eq!(failed, Err(()));
+                assert_eq!(failed.unwrap_err().errno, 1317);
+            }
+            most_waiting = stream.pending().max(most_waiting);
+            let (start, sent) = (received.len(), stream.bytes_sent() as usize);
+            let wanted = reads(i).min(sent - start);
+            while received.len() - start < wanted {
+                let mut buffer = vec![0; (start + wanted - received.len()).min(1 << 16)];
+                let n = client.read(&mut buffer).unwrap();
+                received.extend_from_slice(&buffer[..n]);
             }
         }
-        assert_eq!(stream.rows(), 40_000);
-        assert!(stream.bytes_sent() > 0, "nothing was sent early");
+        assert_eq!(stream.rows(), u64::from(rows));
+        assert_eq!(stream.bytes_sent() > 0, has_socket);
         assert!(stream.pending() > 0, "the client was not slow enough");
+        assert!(most_waiting < MAX_WAITING_BYTES as usize + 2 * DISK_CHUNK_BYTES);
+        assert_eq!(stream.disk.is_some(), rows > 20_000);
         assert!(!stream.is_broken());
         let reader = std::thread::spawn(move || {
-            let mut all = Vec::new();
-            client.read_to_end(&mut all).unwrap();
-            all
+            client.read_to_end(&mut received).unwrap();
+            received
         });
-        let (rest, next) = stream.into_rest();
+        // Writes wait again.
+        let (rest, next) = (stream.finish(|bytes| (&*server).write_all(bytes))).unwrap();
         assert_eq!(next, seq);
-        // Writes wait again, so the rest arrives in one call.
         (&*server).write_all(&rest).unwrap();
         server.shutdown(std::net::Shutdown::Write).unwrap();
         assert!(reader.join().unwrap() == expected);

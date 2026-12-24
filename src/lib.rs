@@ -19,6 +19,7 @@ pub mod json;
 pub mod lexer;
 pub mod load_data;
 mod log;
+pub mod memory;
 pub mod metrics_http;
 pub mod observability;
 pub mod parser;

@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use crate::catalog::TableSchema;
 use crate::error::SqlError;
 use crate::exec::RowSettings;
+use crate::memory::Charge;
 use crate::stmt_env;
 use crate::storage::format::{StorageError, decode_u64_key};
 use crate::storage::lock_mgr::{LockKey, RowLockManager};
@@ -879,6 +880,7 @@ pub struct TxWriteBuffer {
     replaced_bytes: usize,
     /// The rows are values of the session, seen with these settings.
     settings: RowSettings,
+    memory: Charge,
 }
 
 /// Largest total size of the replaced rows that a transaction keeps, to not read them again.
@@ -903,6 +905,7 @@ impl TxWriteBuffer {
             journal_users: Arc::new(()),
             indexes: Mutex::new(HashMap::new()),
             replaced_bytes: 0,
+            memory: crate::memory::server_charge(),
             settings: RowSettings::of(stmt_env::get()),
         }
     }
@@ -1358,6 +1361,7 @@ impl TxWriteBuffer {
         } else {
             0
         };
+        self.memory.grow_to(projected.saturating_add(kept))?;
         if projected.saturating_add(kept) > self.max_bytes {
             return Err(SqlError::from(StorageError::TransactionTooLarge {
                 dirty_pages: projected.div_ceil(8192),
