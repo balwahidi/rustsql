@@ -696,3 +696,138 @@ fn rollup_keeps_an_expression_that_is_still_a_key() {
         ),
     ]);
 }
+
+#[test]
+fn casts_wrap_or_stop_at_the_limits() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, u BIGINT UNSIGNED, d DECIMAL(30,2), f DOUBLE, s VARCHAR(30))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 18446744073709551615, 99999999999999999999.00, 1e30, '99999999999999999999'), (2, 9223372036854775808, -99999999999999999999.00, -1e30, '-99999999999999999999'), (3, 5, 9223372036854775808.00, 9.3e18, '18446744073709551615'), (4, 0, 18446744073709551616.00, -5.5, '9223372036854775808'), (5, 1, -5.50, 2e19, '12')",
+            "OK 5",
+        ),
+        (
+            "SELECT id, CAST(u AS SIGNED) FROM t",
+            "1|-1;2|-9223372036854775808;3|5;4|0;5|1",
+        ),
+        (
+            "SELECT id, CAST(d AS SIGNED) FROM t",
+            "1|9223372036854775807;2|-9223372036854775808;3|9223372036854775807;4|9223372036854775807;5|-6",
+        ),
+        (
+            "SELECT id, CAST(f AS SIGNED) FROM t",
+            "1|9223372036854775807;2|-9223372036854775808;3|9223372036854775807;4|-6;5|9223372036854775807",
+        ),
+        (
+            "SELECT id, CAST(s AS SIGNED) FROM t",
+            "1|-1;2|-9223372036854775808;3|-1;4|-9223372036854775808;5|12",
+        ),
+        (
+            "SELECT id, CAST(u AS UNSIGNED) FROM t",
+            "1|18446744073709551615;2|9223372036854775808;3|5;4|0;5|1",
+        ),
+        (
+            "SELECT id, CAST(d AS UNSIGNED) FROM t",
+            "1|18446744073709551615;2|9223372036854775808;3|9223372036854775808;4|18446744073709551615;5|18446744073709551610",
+        ),
+        (
+            "SELECT id, CAST(f AS UNSIGNED) FROM t",
+            "1|9223372036854775807;2|9223372036854775808;3|9223372036854775807;4|18446744073709551610;5|9223372036854775807",
+        ),
+        (
+            "SELECT id, CAST(s AS UNSIGNED) FROM t",
+            "1|18446744073709551615;2|9223372036854775808;3|18446744073709551615;4|9223372036854775808;5|12",
+        ),
+        (
+            "SELECT CAST(0xffffffffffffffff AS SIGNED), CAST(b'1111' AS SIGNED), CAST(CONV('ffffffffffffffff', 16, 10) AS SIGNED), CAST(~0 AS SIGNED)",
+            "-1|15|-1|-1",
+        ),
+        (
+            "SELECT CAST(9223372036854775807 + 0.5 AS SIGNED), CAST(-9223372036854775808 AS UNSIGNED), CAST(-1.5 AS UNSIGNED), CAST(-1.5e0 AS UNSIGNED), CAST('-1' AS UNSIGNED), CAST(TIME'-01:00:00' AS UNSIGNED)",
+            "9223372036854775807|9223372036854775808|18446744073709551614|18446744073709551614|18446744073709551615|18446744073709541616",
+        ),
+        (
+            "UPDATE t SET s = '1' WHERE id = 1 AND CAST(u AS SIGNED) = -1",
+            "OK 1",
+        ),
+        ("UPDATE t SET s = CAST(d AS SIGNED) WHERE id = 2", "E1292"),
+        ("UPDATE t SET s = CAST(f AS SIGNED) WHERE id = 2", "E1292"),
+        (
+            "SELECT CAST(d AS DECIMAL(5,2)), CAST(f AS DECIMAL(5,2)), CAST(u AS DECIMAL(5,2)) FROM t",
+            "999.99|999.99|999.99;-999.99|-999.99|999.99;999.99|999.99|5.00;999.99|-5.50|0.00;-5.50|999.99|1.00",
+        ),
+        (
+            "SELECT CAST('123456' AS DECIMAL(5,2)), CAST('-1e60' AS DECIMAL(5,2)), CAST(1e60 AS DECIMAL(10,0)), CAST(-12.345 AS DECIMAL(3,2))",
+            "999.99|-999.99|9999999999|-9.99",
+        ),
+        (
+            "SELECT id FROM t WHERE CAST(u AS SIGNED) < 0 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT CAST(9223372036854775808 AS SIGNED)",
+            "-9223372036854775808",
+        ),
+        ("SHOW WARNINGS", ""),
+        ("SELECT CAST('18446744073709551615' AS SIGNED)", "-1"),
+        (
+            "SHOW WARNINGS",
+            "Warning|1105|Cast to signed converted positive out-of-range integer to its negative complement",
+        ),
+        ("SELECT CAST('-1' AS UNSIGNED)", "18446744073709551615"),
+        (
+            "SHOW WARNINGS",
+            "Warning|1105|Cast to unsigned converted negative integer to its positive complement",
+        ),
+        ("SELECT CAST('12.5' AS SIGNED)", "12"),
+        (
+            "SHOW WARNINGS",
+            "Warning|1292|Truncated incorrect INTEGER value: '12.5'",
+        ),
+        ("SELECT CAST(' 7 ' AS SIGNED)", "7"),
+        ("SHOW WARNINGS", ""),
+        ("SELECT CAST(1e30 AS SIGNED)", "9223372036854775807"),
+        (
+            "SELECT CAST(99999999999999999999.5 AS SIGNED)",
+            "9223372036854775807",
+        ),
+        (
+            "SHOW WARNINGS",
+            "Warning|1292|Truncated incorrect DECIMAL value: '99999999999999999999.5'",
+        ),
+        (
+            "SELECT CAST('99999999999999999999999999999999999999999999999' AS UNSIGNED)",
+            "18446744073709551615",
+        ),
+        (
+            "SHOW WARNINGS",
+            "Warning|1292|Truncated incorrect INTEGER value: '99999999999999999999999999999999999999999999999'",
+        ),
+        (
+            "UPDATE t SET f = 1 WHERE id = 5 AND CAST('12.5' AS SIGNED) = 12",
+            "E1292",
+        ),
+        (
+            "UPDATE t SET f = 1 WHERE id = 5 AND CAST(u AS SIGNED) = 1",
+            "OK 1",
+        ),
+        (
+            "UPDATE t SET s = CAST(d AS DECIMAL(5,2)) WHERE id = 3",
+            "E1264",
+        ),
+        (
+            r#"SELECT JSON_VALUE('{"a": 99999999999999999999}', '$.a' RETURNING SIGNED), JSON_VALUE('{"a": 18446744073709551615}', '$.a' RETURNING SIGNED), JSON_VALUE('{"a": -1}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{"a": 12345}', '$.a' RETURNING DECIMAL(4,2)), JSON_VALUE('{"a": 12.5}', '$.a' RETURNING SIGNED), JSON_VALUE('{"a": "12.5"}', '$.a' RETURNING SIGNED), JSON_VALUE('{"a": "7"}', '$.a' RETURNING SIGNED)"#,
+            "NULL|NULL|NULL|NULL|12|NULL|7",
+        ),
+        (
+            r#"SELECT CAST(JSON_EXTRACT('{"a": 18446744073709551615}', '$.a') AS SIGNED), CAST(JSON_EXTRACT('[1e30]', '$[0]') AS SIGNED)"#,
+            "-1|9223372036854775807",
+        ),
+        (
+            r#"SELECT CAST(JSON_EXTRACT('{"a": 18446744073709551615}', '$.a') AS UNSIGNED), CAST(CAST(1.25 AS JSON) AS SIGNED), CAST(CAST(1.25 AS JSON) AS DECIMAL(5,1)), CAST(CAST(true AS JSON) AS SIGNED), CAST(JSON_EXTRACT('["7"]', '$[0]') AS SIGNED), CAST(JSON_EXTRACT('["7.5"]', '$[0]') AS DECIMAL(4,1))"#,
+            "18446744073709551615|1|1.3|1|7|7.5",
+        ),
+    ]);
+}

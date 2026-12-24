@@ -548,7 +548,18 @@ fn returned<'a>(
             {
                 return Err(());
             }
-            eval_cast_value(scalar, to, ctx, span).map_err(|_| ())
+            let negative = eval_as_f64(&scalar).is_some_and(|f| f < 0.0);
+            let before = ctx.config.functions.warning_count();
+            let out = eval_cast_value(scalar, to, ctx, span).map_err(|_| ())?;
+            let bad = ctx.config.functions.warning_count() != before;
+            ctx.config.functions.truncate_warnings(before);
+            // An integer with the sign bit set is another number in the other type.
+            let wrapped = match out {
+                EvalValue::Int(n) => !negative && n < 0,
+                EvalValue::UInt(_) => negative,
+                _ => false,
+            };
+            if bad || wrapped { Err(()) } else { Ok(out) }
         }
         CastType::Date | CastType::DateTime(_) | CastType::Time(_) => {
             let before = ctx.config.functions.warning_count();
