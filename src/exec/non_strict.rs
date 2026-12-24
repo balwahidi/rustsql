@@ -46,6 +46,8 @@ pub(crate) fn coerce_loosely(
     error: SqlError,
 ) -> Result<Value, SqlError> {
     let numeric = !col.col_type.is_text_like();
+    // A number followed by other text is truncated; anything else is an incorrect value.
+    let truncated = matches!(&val, EvalValue::Text(t) if leading_number(t) != "0");
     let stored = match coerce_column_value(val.clone(), col, row_num, false) {
         Ok(stored) => stored,
         Err(still) => {
@@ -60,7 +62,8 @@ pub(crate) fn coerce_loosely(
         }
     };
     let (code, message) = match error.errno {
-        1406 | 1265 => (
+        1366 | 1292 if !truncated => (error.errno, error.message),
+        1406 | 1265 | 1366 | 1292 => (
             1265,
             format!("Data truncated for column '{}' at row {row_num}", col.name),
         ),

@@ -300,3 +300,65 @@ fn show_statements_of_gui_tools() {
         1
     );
 }
+
+#[test]
+fn only_full_group_by_checks_dependencies() {
+    let mut s = Session::new();
+    run(
+        &mut s,
+        &[
+            "CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(10), v INT)",
+            "INSERT INTO p VALUES (1, 'a', 10), (2, 'a', 20)",
+        ],
+    );
+    check(&mut s, "SELECT name, v FROM p GROUP BY name", &["a,10"]);
+    run(&mut s, &["SET sql_mode = 'ONLY_FULL_GROUP_BY'"]);
+    assert_eq!(errno(&mut s, "SELECT name, v FROM p GROUP BY name"), 1055);
+    assert_eq!(errno(&mut s, "SELECT name, COUNT(*) FROM p"), 1140);
+    assert_eq!(
+        errno(&mut s, "SELECT DISTINCT name FROM p ORDER BY v"),
+        3065
+    );
+    for sql in [
+        "SELECT id, name, v FROM p GROUP BY id",
+        "SELECT name AS n, SUM(v) FROM p GROUP BY n ORDER BY n",
+        "SELECT v + 1, COUNT(*) FROM p GROUP BY v + 1",
+        "SELECT name, v FROM p WHERE v = 10 GROUP BY name",
+        "SELECT DISTINCT name FROM p ORDER BY name",
+    ] {
+        rows(&mut s, sql);
+    }
+}
+
+#[test]
+fn non_strict_mode_clips_and_warns() {
+    let mut s = Session::new();
+    run(
+        &mut s,
+        &[
+            "CREATE TABLE q (id INT PRIMARY KEY, a INT NOT NULL, b VARCHAR(3) NOT NULL, c TINYINT)",
+            "SET sql_mode = ''",
+            "INSERT INTO q (id, c) VALUES (1, 1000)",
+        ],
+    );
+    let mut codes = warnings(&s);
+    codes.sort_unstable();
+    assert_eq!(codes, [1264, 1364, 1364]);
+    run(&mut s, &["INSERT INTO q VALUES (2, '12abc', 'toolong', 1)"]);
+    assert_eq!(warnings(&s), [1265, 1265]);
+    check(&mut s, "SELECT * FROM q", &["1,0,,127", "2,12,too,1"]);
+}
+
+#[test]
+fn names_among_other_assignments() {
+    let mut s = Session::new();
+    run(
+        &mut s,
+        &["SET NAMES latin1, @@SESSION.sql_auto_is_null = 0, @@SESSION.wait_timeout = 2147483"],
+    );
+    check(&mut s, "SELECT @@character_set_client", &["latin1"]);
+    run(&mut s, &["SET sql_notes = 1, NAMES utf8mb4 COLLATE utf8mb4_bin"]);
+    check(&mut s, "SELECT @@collation_connection", &["utf8mb4_bin"]);
+    run(&mut s, &["CREATE TABLE b (f BOOLEAN)"]);
+    check(&mut s, "SHOW COLUMNS FROM b", &["f,tinyint(1),YES,,NULL,"]);
+}

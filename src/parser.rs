@@ -209,6 +209,33 @@ struct Parser<'a> {
     window_names_used: bool,
 }
 
+/// `NAMES charset [COLLATE collation]` among other assignments of one `SET`.
+fn names_assignments<'a>(
+    charset: Cow<'a, str>,
+    collation: Option<Cow<'a, str>>,
+    span: Span,
+) -> Vec<SetAssignment<'a>> {
+    let item = |name: &'static str, value: Cow<'a, str>| SetAssignment {
+        target: SetAssignmentTarget::SysVar {
+            name: Cow::Borrowed(name),
+            scope: SetScope::Session,
+        },
+        value: if value.eq_ignore_ascii_case("DEFAULT") {
+            SetAssignmentValue::Default
+        } else {
+            SetAssignmentValue::Ident(value)
+        },
+        span,
+    };
+    let mut out = vec![
+        item("character_set_client", charset.clone()),
+        item("character_set_results", charset.clone()),
+        item("character_set_connection", charset),
+    ];
+    out.extend(collation.map(|c| item("collation_connection", c)));
+    out
+}
+
 impl<'a> Parser<'a> {
     /// A parser for SQL kept in the catalog, whose meaning does not depend on the session.
     fn stored(sql: &'a str, config: &SessionConfig) -> Result<Self, SqlError> {
@@ -3446,7 +3473,8 @@ impl<'a> Parser<'a> {
             });
             Ok((ty, 0, dw, zerofill, Vec::new()))
         } else if self.consume_kw("BOOLEAN")? || self.consume_kw("BOOL")? {
-            Ok((ColumnType::TinyInt, 0, None, false, Vec::new()))
+            // `BOOLEAN` is `TINYINT(1)`, which clients read as a boolean.
+            Ok((ColumnType::TinyInt, 0, Some(1), false, Vec::new()))
         } else if self.consume_kw("FLOAT")? || (self.real_as_float && self.consume_kw("REAL")?) {
             let mut ty = ColumnType::Float;
             if matches!(self.current.kind, TokenKind::LParen) {
@@ -4243,12 +4271,18 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            return Ok(SetStmt::Names {
-                charset,
-                collation,
-                span: cs_span,
-                character_set: false,
-            });
+            if !matches!(self.current.kind, TokenKind::Comma) {
+                return Ok(SetStmt::Names {
+                    charset,
+                    collation,
+                    span: cs_span,
+                    character_set: false,
+                });
+            }
+            self.advance()?;
+            let mut assignments = names_assignments(charset, collation, cs_span);
+            self.parse_set_assignments(&mut assignments)?;
+            return Ok(SetStmt::Assignments(assignments));
         }
 
         if self.is_kw("CHARACTER")
@@ -4287,19 +4321,40 @@ impl<'a> Parser<'a> {
         }
 
         let mut assignments = Vec::with_capacity(2);
+        self.parse_set_assignments(&mut assignments)?;
+        Ok(SetStmt::Assignments(assignments))
+    }
+
+    fn parse_set_assignments(
+        &mut self,
+        assignments: &mut Vec<SetAssignment<'a>>,
+    ) -> Result<(), SqlError> {
         // MySQL 8.4: `GLOBAL` / `PERSIST` / `PERSIST_ONLY` / `SESSION` / `LOCAL` keyword scope
         // carries forward to subsequent unqualified bare system-variable assignments until
         // overridden by another scope keyword.
         let mut default_scope = SetScope::Session;
         loop {
-            assignments.push(self.parse_set_assignment_item(&mut default_scope)?);
+            if self.is_kw("NAMES")
+                && !matches!(self.peek()?.kind, TokenKind::Eq | TokenKind::ColonEq)
+            {
+                let span = self.current.span;
+                self.advance()?;
+                let (charset, _) = self.parse_word_or_str("character set name")?;
+                let collation = if self.consume_kw("COLLATE")? {
+                    Some(self.parse_word_or_str("collation name")?.0)
+                } else {
+                    None
+                };
+                assignments.extend(names_assignments(charset, collation, span));
+            } else {
+                assignments.push(self.parse_set_assignment_item(&mut default_scope)?);
+            }
             if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
             } else {
-                break;
+                return Ok(());
             }
         }
-        Ok(SetStmt::Assignments(assignments))
     }
 
     fn parse_set_transaction(&mut self) -> Result<SetStmt<'a>, SqlError> {

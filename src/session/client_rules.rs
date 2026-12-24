@@ -1,6 +1,7 @@
 //! The session rules that clients set up with `SET` and `START TRANSACTION`: transaction
 //! characteristics, `sql_select_limit`, safe updates and the statement environment.
 
+use super::sysvars;
 use super::{
     CatalogBackend, IsolationLevel, Session, StatementKindFlags, WarningEntry, parse_isolation,
 };
@@ -33,10 +34,13 @@ fn client_error(errno: u16, sqlstate: &'static str, message: &str) -> SqlError {
 
 /// The statements that start a transaction, or are one by themselves.
 fn starts_transaction(stmt: &Statement<'_>) -> bool {
+    // A query without a table starts no transaction.
+    if let Statement::Select(s) = stmt {
+        return s.from.is_some();
+    }
     matches!(
         stmt,
-        Statement::Select(_)
-            | Statement::Union(_)
+        Statement::Union(_)
             | Statement::Insert(_)
             | Statement::Update(_)
             | Statement::MultiUpdate(_)
@@ -104,6 +108,9 @@ impl Session {
     /// Applies the transaction characteristics in force and refuses writes in a `READ ONLY`
     /// transaction.
     pub(super) fn apply_tx_rules(&mut self, stmt: &Statement<'_>) -> Result<(), SqlError> {
+        if self.config.has_mode(sysvars::MODE_ONLY_FULL_GROUP_BY) {
+            self.check_full_group_by(stmt)?;
+        }
         let idle = self.active_tx.is_none();
         if idle && let Some((level, alias)) = self.tx_options.restore_isolation.take() {
             self.config.set_isolation(level, alias);
@@ -133,7 +140,11 @@ impl Session {
                 }
             }
         }
-        let read_only = if writes_rows(stmt) {
+        let locks_for_write = matches!(
+            stmt,
+            Statement::Select(s) if s.lock.is_some_and(|l| l.mode == SelectLockMode::Update)
+        );
+        let read_only = if writes_rows(stmt) || (locks_for_write && !idle) {
             self.tx_options.read_only
         } else if Self::is_mutating_stmt(stmt) || matches!(stmt, Statement::LockTables(_)) {
             // A data definition statement commits first, so only the session's mode counts.

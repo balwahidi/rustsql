@@ -1,8 +1,10 @@
 //! `SHOW` statements that list things with no storage of their own, and `SHOW ... WHERE`.
 
-use super::Session;
+use std::collections::BTreeMap;
+
+use super::{Session, make_virtual_table};
 use crate::ast::{Expr, ShowKind, Statement};
-use crate::catalog::{ColumnDef, TableSchema};
+use crate::catalog::{ColumnDef, Table, TableSchema};
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, SqlError};
 use crate::exec::eval_single_table_where;
@@ -266,4 +268,198 @@ impl Session {
             rows: kept,
         })
     }
+}
+
+/// The `INFORMATION_SCHEMA` tables that GUI tools read and that describe nothing RustSQL
+/// stores: fixed lists, and empty tables for features it does not have.
+pub(super) fn add_static_information_schema(out: &mut BTreeMap<String, Table>) {
+    let mut add = |name: &str, columns: &[&str], rows: &[&[&str]]| {
+        let columns: Vec<(&str, ColumnType, bool)> = columns
+            .iter()
+            .map(|c| (*c, ColumnType::Varchar(256), false))
+            .collect();
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let mut row: Vec<Value> =
+                    row.iter().map(|v| Value::Text((*v).to_owned())).collect();
+                row.resize(columns.len(), Value::Null);
+                row
+            })
+            .collect();
+        out.insert(name.to_owned(), make_virtual_table(name, &columns, rows));
+    };
+    add(
+        "ENGINES",
+        &[
+            "ENGINE",
+            "SUPPORT",
+            "COMMENT",
+            "TRANSACTIONS",
+            "XA",
+            "SAVEPOINTS",
+        ],
+        &[&[
+            "RustSQL",
+            "DEFAULT",
+            "Supports transactions, row-level locking, and foreign keys",
+            "YES",
+            "NO",
+            "YES",
+        ]],
+    );
+    add(
+        "PLUGINS",
+        &[
+            "PLUGIN_NAME",
+            "PLUGIN_VERSION",
+            "PLUGIN_STATUS",
+            "PLUGIN_TYPE",
+        ],
+        &[
+            &["mysql_native_password", "1.0", "ACTIVE", "AUTHENTICATION"],
+            &["caching_sha2_password", "1.0", "ACTIVE", "AUTHENTICATION"],
+            &["RustSQL", "1.0", "ACTIVE", "STORAGE ENGINE"],
+        ],
+    );
+    let collations: Vec<[&str; 2]> = crate::collation::ALL_COLLATIONS
+        .iter()
+        .map(|c| [c.name(), c.charset_name()])
+        .collect();
+    let collations: Vec<&[&str]> = collations.iter().map(|c| c.as_slice()).collect();
+    add(
+        "COLLATION_CHARACTER_SET_APPLICABILITY",
+        &["COLLATION_NAME", "CHARACTER_SET_NAME"],
+        &collations,
+    );
+    add(
+        "EVENTS",
+        &[
+            "EVENT_CATALOG",
+            "EVENT_SCHEMA",
+            "EVENT_NAME",
+            "DEFINER",
+            "TIME_ZONE",
+            "EVENT_BODY",
+            "EVENT_DEFINITION",
+            "EVENT_TYPE",
+            "EXECUTE_AT",
+            "INTERVAL_VALUE",
+            "INTERVAL_FIELD",
+            "SQL_MODE",
+            "STARTS",
+            "ENDS",
+            "STATUS",
+            "ON_COMPLETION",
+            "CREATED",
+            "LAST_ALTERED",
+            "LAST_EXECUTED",
+            "EVENT_COMMENT",
+            "ORIGINATOR",
+            "CHARACTER_SET_CLIENT",
+            "COLLATION_CONNECTION",
+            "DATABASE_COLLATION",
+        ],
+        &[],
+    );
+    add(
+        "PARAMETERS",
+        &[
+            "SPECIFIC_CATALOG",
+            "SPECIFIC_SCHEMA",
+            "SPECIFIC_NAME",
+            "ORDINAL_POSITION",
+            "PARAMETER_MODE",
+            "PARAMETER_NAME",
+            "DATA_TYPE",
+            "CHARACTER_MAXIMUM_LENGTH",
+            "CHARACTER_OCTET_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+            "CHARACTER_SET_NAME",
+            "COLLATION_NAME",
+            "DTD_IDENTIFIER",
+            "ROUTINE_TYPE",
+        ],
+        &[],
+    );
+    add(
+        "PARTITIONS",
+        &[
+            "TABLE_CATALOG",
+            "TABLE_SCHEMA",
+            "TABLE_NAME",
+            "PARTITION_NAME",
+            "SUBPARTITION_NAME",
+            "PARTITION_ORDINAL_POSITION",
+            "SUBPARTITION_ORDINAL_POSITION",
+            "PARTITION_METHOD",
+            "SUBPARTITION_METHOD",
+            "PARTITION_EXPRESSION",
+            "SUBPARTITION_EXPRESSION",
+            "PARTITION_DESCRIPTION",
+            "TABLE_ROWS",
+        ],
+        &[],
+    );
+    add(
+        "USER_PRIVILEGES",
+        &["GRANTEE", "TABLE_CATALOG", "PRIVILEGE_TYPE", "IS_GRANTABLE"],
+        &[],
+    );
+    add(
+        "SCHEMA_PRIVILEGES",
+        &[
+            "GRANTEE",
+            "TABLE_CATALOG",
+            "TABLE_SCHEMA",
+            "PRIVILEGE_TYPE",
+            "IS_GRANTABLE",
+        ],
+        &[],
+    );
+    add(
+        "TABLE_PRIVILEGES",
+        &[
+            "GRANTEE",
+            "TABLE_CATALOG",
+            "TABLE_SCHEMA",
+            "TABLE_NAME",
+            "PRIVILEGE_TYPE",
+            "IS_GRANTABLE",
+        ],
+        &[],
+    );
+    add(
+        "COLUMN_PRIVILEGES",
+        &[
+            "GRANTEE",
+            "TABLE_CATALOG",
+            "TABLE_SCHEMA",
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "PRIVILEGE_TYPE",
+            "IS_GRANTABLE",
+        ],
+        &[],
+    );
+    // `mysqldump` reads it for every table. There are no histograms.
+    add(
+        "COLUMN_STATISTICS",
+        &["SCHEMA_NAME", "TABLE_NAME", "COLUMN_NAME", "HISTOGRAM"],
+        &[],
+    );
+    add(
+        "VIEW_TABLE_USAGE",
+        &[
+            "VIEW_CATALOG",
+            "VIEW_SCHEMA",
+            "VIEW_NAME",
+            "TABLE_CATALOG",
+            "TABLE_SCHEMA",
+            "TABLE_NAME",
+        ],
+        &[],
+    );
 }

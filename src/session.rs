@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 mod client_rules;
 mod client_show;
+mod full_group_by;
 pub(crate) mod sysvars;
 
 use std::cell::RefCell;
@@ -1713,6 +1714,8 @@ pub struct Session {
     plan_cache: PreparedPlanCache,
     tx_options: client_rules::TxOptions,
     handshake_collation: Option<u8>,
+    /// Protocol version and cipher of an encrypted connection.
+    tls: Option<(String, String)>,
 }
 
 const MAX_PREPARED_PLAN_CACHE_ENTRIES: usize = 256;
@@ -1833,6 +1836,7 @@ impl Session {
             plan_cache: PreparedPlanCache::default(),
             tx_options: Default::default(),
             handshake_collation: None,
+            tls: None,
         }
     }
 
@@ -1879,6 +1883,7 @@ impl Session {
             plan_cache: PreparedPlanCache::default(),
             tx_options: Default::default(),
             handshake_collation: None,
+            tls: None,
         }
     }
 
@@ -1954,6 +1959,7 @@ impl Session {
             plan_cache: PreparedPlanCache::default(),
             tx_options: Default::default(),
             handshake_collation: None,
+            tls: None,
         };
         session.autocommit = autocommit;
         session
@@ -2650,6 +2656,7 @@ impl Session {
             && s.into.is_empty()
             && self.results_charset().is_none()
             && !self.config.is_serializable()
+            && !self.config.has_mode(sysvars::MODE_ONLY_FULL_GROUP_BY)
             && self.select_limit().is_none()
             && is_wire_text_select_candidate(s, self.config.database.as_deref())
             && let CatalogBackend::Shared(sc_ref) = &self.catalog
@@ -5568,6 +5575,19 @@ impl Session {
         self.handshake_collation = Some(id);
     }
 
+    pub(crate) fn set_tls(&mut self, tls: Option<(String, String)>) {
+        self.tls = tls;
+    }
+
+    /// `Ssl_cipher` and `Ssl_version`, empty on a connection without TLS.
+    fn add_tls_status(&self, rows: &mut Vec<(&'static str, String)>) {
+        let (version, cipher) = self.tls.clone().unwrap_or_default();
+        for (name, value) in [("Ssl_cipher", cipher), ("Ssl_version", version)] {
+            let at = rows.partition_point(|(other, _)| *other < name);
+            rows.insert(at, (name, value));
+        }
+    }
+
     /// The session's `wait_timeout`, if it or the server set one.
     pub(crate) fn wait_timeout(&self) -> Option<Duration> {
         let secs = self.config.vars.get("wait_timeout")?.parse().ok()?;
@@ -8023,6 +8043,7 @@ impl Session {
             shared_cat,
             owned_cat,
         );
+        self.add_tls_status(&mut rows);
         if let Some(pat) = like {
             let pat_lc = pat.to_ascii_lowercase();
             rows.retain(|(name, _)| sql_like_match(&name.to_ascii_lowercase(), &pat_lc, '\\'));
@@ -18954,6 +18975,7 @@ fn build_information_schema_tables(
             Vec::new(),
         ),
     );
+    client_show::add_static_information_schema(&mut out);
 
     out
 }
@@ -25265,6 +25287,24 @@ fn stage_one_insert_row<'a>(
             && let Some(value) = default_expr_value(column, ctx)?
         {
             row[idx] = coerce_for_column(value, column, row_num, strict_mode)?;
+        }
+    }
+    // Without strict mode an omitted `NOT NULL` column takes its type's implicit default.
+    if !strict_mode {
+        for (idx, column) in schema.columns.iter().enumerate() {
+            if column.not_null
+                && !column.auto_increment
+                && column.default_expr().is_none()
+                && matches!(row[idx], Value::Null)
+                && !target_indices.contains(&idx)
+            {
+                let missing = SqlError::missing_required_field(&column.name);
+                let Some(value) = crate::exec::implicit_default(column) else {
+                    return Err(missing);
+                };
+                row[idx] = coerce_for_column(value, column, row_num, strict_mode)?;
+                crate::stmt_env::warn(missing.errno, missing.message);
+            }
         }
     }
     let mut auto_generated_id: Option<u64> = None;

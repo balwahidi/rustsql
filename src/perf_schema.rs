@@ -24,16 +24,28 @@ pub const INFO_SCHEMA_TABLES: &[&str] = &[
     "CHARACTER_SETS",
     "CHECK_CONSTRAINTS",
     "COLLATIONS",
+    "COLLATION_CHARACTER_SET_APPLICABILITY",
     "COLUMNS",
+    "COLUMN_PRIVILEGES",
+    "COLUMN_STATISTICS",
+    "ENGINES",
+    "EVENTS",
     "FILES",
     "KEY_COLUMN_USAGE",
+    "PARAMETERS",
+    "PARTITIONS",
+    "PLUGINS",
     "REFERENTIAL_CONSTRAINTS",
     "ROUTINES",
     "SCHEMATA",
+    "SCHEMA_PRIVILEGES",
     "STATISTICS",
     "TABLES",
     "TABLE_CONSTRAINTS",
+    "TABLE_PRIVILEGES",
+    "USER_PRIVILEGES",
     "VIEWS",
+    "VIEW_TABLE_USAGE",
 ];
 
 /// Canonical alphabetically sorted list of `performance_schema` virtual tables.
@@ -934,7 +946,7 @@ mod tests {
 
     #[test]
     fn canonical_table_lists_are_sorted_and_complete() {
-        assert_eq!(INFO_SCHEMA_TABLES.len(), 13);
+        assert_eq!(INFO_SCHEMA_TABLES.len(), 25);
         assert!(INFO_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
         assert_eq!(PERF_SCHEMA_TABLES.len(), 7);

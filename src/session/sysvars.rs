@@ -215,6 +215,12 @@ pub(crate) const VARIABLES: &[Var] = &[
     v("sql_warnings", Both, Bool, "0"),
     v("super_read_only", Global, Field, "0"),
     v("system_time_zone", Const, Text, "UTC"),
+    v(
+        "terminology_use_previous",
+        Both,
+        Enum(&["NONE", "BEFORE_8_0_26", "BEFORE_8_2_0"]),
+        "NONE",
+    ),
     v("time_zone", Both, Field, "+00:00"),
     v("timestamp", Session, Field, "0"),
     v("tls_version", Global, Pinned, "TLSv1.2,TLSv1.3"),
@@ -705,6 +711,9 @@ fn stored_value(var: &Var, val: &ResolvedSetVal, span: Span) -> Result<Option<St
             let Some(n) = integer_of(val) else {
                 return Err(SqlError::incorrect_value_type(name, Some(span)));
             };
+            if name == "group_concat_max_len" && n < i128::from(min) {
+                return Err(wrong_value(name, val, span));
+            }
             let clamped = n.clamp(i128::from(min), i128::from(max));
             if clamped != n {
                 stmt_env::warn(1292, format!("Truncated incorrect {name} value: '{n}'"));
@@ -1059,4 +1068,14 @@ pub(crate) fn typed(var: &Var, text: String) -> (ColumnType, Value) {
     }
     let len = text.chars().count().max(64) as u32;
     (ColumnType::Varchar(len), Value::Text(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_is_sorted_for_lookup() {
+        assert!(VARIABLES.windows(2).all(|w| w[0].name < w[1].name));
+    }
 }
