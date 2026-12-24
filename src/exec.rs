@@ -110,7 +110,7 @@ use crate::types::{
 use self::result_type::{CommonType, Digits, as_result_type, is_not_text};
 mod join_pipeline;
 pub(crate) use self::stored_exprs::{
-    compute_generated_columns, eval_index_expr_value, index_row,
+    RowSettings, compute_generated_columns, eval_index_expr_value, index_row,
     materialize_virtual_columns_storage, row_to_storage, rows_are_in_stored_form, session_row,
 };
 use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};

@@ -324,6 +324,47 @@ fn varying_columns(schema: &TableSchema) -> Option<u64> {
     (mask != 0).then_some(mask)
 }
 
+/// The settings that decide which values a session sees in stored rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowSettings {
+    tz_offset_us: i64,
+    div_increment: u8,
+    week_format: u8,
+}
+
+impl RowSettings {
+    pub(crate) fn of(env: StmtEnv) -> Self {
+        Self {
+            tz_offset_us: env.tz_offset_us,
+            div_increment: env.div_increment,
+            week_format: env.week_format,
+        }
+    }
+
+    /// Puts them in force until the guard is dropped.
+    pub(crate) fn enter(self) -> EnvGuard {
+        stmt_env::enter(StmtEnv {
+            tz_offset_us: self.tz_offset_us,
+            div_increment: self.div_increment,
+            week_format: self.week_format,
+            ..stmt_env::get()
+        })
+    }
+
+    /// The values of `row`, seen with these settings, as the running statement sees them.
+    pub(crate) fn convert(
+        self,
+        schema: &TableSchema,
+        row: &[Value],
+    ) -> Result<Vec<Value>, StorageError> {
+        let mut row = row.to_vec();
+        let guard = self.enter();
+        row_to_storage(schema, &mut row)?;
+        drop(guard);
+        session_row(Some(schema), row)
+    }
+}
+
 /// Whether [`row_to_storage`] leaves the rows of this table as they are.
 pub(crate) fn rows_are_in_stored_form(schema: &TableSchema) -> bool {
     stmt_env::stored_bytes_are_session_values(&schema.columns) && varying_columns(schema).is_none()

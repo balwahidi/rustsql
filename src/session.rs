@@ -59,8 +59,8 @@ pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
-    EvalValue, KeyRange, QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, TextRows,
-    TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
+    EvalValue, KeyRange, QueryScope, QueryStore, RowSettings, SnapshotReadCtx, StatementOutcome,
+    TextRows, TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
     check_constraint_references_column, classify_param_shapes, client_rows, coerce_dml,
     coerce_for_column, compute_generated_columns, eval_check_constraints,
     eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
@@ -2733,14 +2733,12 @@ impl Session {
         if has_buffered_writes && let Some(opt) = self.read_only_block_option() {
             return Err(SqlError::option_prevents_statement(opt));
         }
+        // The buffered rows hold session values, whatever statement ends the transaction.
+        let _env = RowSettings::of(self.config.stmt_env(false)).enter();
+        self.convert_buffered_rows()?;
         let Some(tx) = self.active_tx.take() else {
             return Ok(());
         };
-        // The buffered rows hold session values, whatever statement ends the transaction.
-        let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
-            tz_offset_us: self.config.tz_offset_us(),
-            ..crate::stmt_env::get()
-        });
         match tx.state {
             ActiveTxState::ReadOnly => Ok(()),
             ActiveTxState::InMemory { tables, has_writes } => {
@@ -2768,6 +2766,29 @@ impl Session {
                 commit_concurrent_tx(*ctx, sc)
             }
         }
+    }
+
+    /// The rows that the transaction has not committed yet are values of the session. They follow
+    /// when its time zone or another setting that they depend on has changed since.
+    fn convert_buffered_rows(&mut self) -> Result<(), SqlError> {
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return Ok(());
+        };
+        let Some(ActiveTxState::Concurrent(tx)) = self.active_tx.as_mut().map(|tx| &mut tx.state)
+        else {
+            return Ok(());
+        };
+        if !tx.write_buf.has_other_settings() {
+            return Ok(());
+        }
+        let cat = sc.lock();
+        // Tables in memory only know the default time zone.
+        let Some(store) = cat.persistent_store() else {
+            return Ok(());
+        };
+        tx.write_buf
+            .follow_settings(|table_id| store.schema_of_table_id(table_id))
+            .map_err(SqlError::from)
     }
 
     fn ensure_tx_overlay(&mut self) -> Result<(), SqlError> {

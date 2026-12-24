@@ -1620,6 +1620,13 @@ impl PersistentStore {
         self.entries.get(name)
     }
 
+    pub(crate) fn schema_of_table_id(&self, table_id: u32) -> Option<&TableSchema> {
+        let mut entries = self.entries.values();
+        entries
+            .find(|entry| entry.table_id == table_id)
+            .map(|entry| &entry.schema)
+    }
+
     pub fn get_entry_in_tx<'a>(
         &'a self,
         overlay: Option<&'a TxOverlay>,

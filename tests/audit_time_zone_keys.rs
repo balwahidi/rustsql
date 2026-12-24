@@ -256,3 +256,113 @@ fn keys_do_not_depend_on_division_digits_or_the_week_format() {
     let check = rows(&mut a, "CHECK TABLE t");
     assert!(check[0].ends_with("|check|status|OK"), "{check:?}");
 }
+
+/// Changes that a transaction has not committed yet are values of the session, and stay the same
+/// points in time when its time zone changes. They were stored as if they were in the new one.
+#[test]
+fn uncommitted_changes_follow_the_time_zone() {
+    const BY_TS: &str = "SELECT id, ts FROM t WHERE ts > '2024-01-01 00:00:00' ORDER BY ts, id";
+    let dir = TempDir::new();
+    let catalog = SharedCatalog::open(&dir.0).unwrap();
+    let s = &mut session(&catalog);
+    let is_sound = |s: &mut Session| {
+        let check = rows(s, "CHECK TABLE t");
+        assert!(check[0].ends_with("|check|status|OK"), "{check:?}");
+        assert_eq!(
+            rows(s, "SELECT COUNT(*) FROM t WHERE ts > '2024-01-01'"),
+            ["3"]
+        );
+    };
+    run(
+        s,
+        &[
+            "SET time_zone = '+00:00'",
+            "CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP NULL, v INT, \
+             h INT AS (HOUR(ts)) VIRTUAL, KEY (ts), KEY (v))",
+            "INSERT INTO t (id, ts, v) VALUES (1, '2024-01-01 10:00:00', 1), \
+             (2, '2024-01-01 11:00:00', 2)",
+            "BEGIN",
+            "UPDATE t SET ts = ts + INTERVAL 1 HOUR, v = v + 10",
+            "INSERT INTO t (id, ts, v) VALUES (3, '2024-01-01 13:00:00', 13)",
+            "SET time_zone = '+05:00'",
+        ],
+    );
+    let moved = [
+        "1|2024-01-01 16:00:00",
+        "2|2024-01-01 17:00:00",
+        "3|2024-01-01 18:00:00",
+    ];
+    assert_eq!(rows(s, BY_TS), moved);
+    assert_eq!(rows(s, "SELECT h FROM t ORDER BY id"), ["16", "17", "18"]);
+    run(s, &["COMMIT"]);
+    assert_eq!(rows(s, BY_TS), moved);
+    is_sound(s);
+
+    // Back to a savepoint of the time zone before, and one more change of the same rows.
+    run(
+        s,
+        &[
+            "BEGIN",
+            "UPDATE t SET ts = ts + INTERVAL 1 HOUR WHERE id < 3",
+            "SAVEPOINT a",
+            "UPDATE t SET ts = ts + INTERVAL 1 HOUR WHERE id > 1",
+            "SET time_zone = '+00:00'",
+            "ROLLBACK TO a",
+            "UPDATE t SET ts = ts + INTERVAL 1 HOUR, v = 0 WHERE id = 2",
+            "COMMIT",
+        ],
+    );
+    let moved = [
+        "1|2024-01-01 12:00:00",
+        "3|2024-01-01 13:00:00",
+        "2|2024-01-01 14:00:00",
+    ];
+    assert_eq!(rows(s, BY_TS), moved);
+    is_sound(s);
+
+    // Ended by a statement that keeps stored values as they are, and by `SET` itself.
+    run(
+        s,
+        &[
+            "BEGIN",
+            "UPDATE t SET ts = ts + INTERVAL 1 HOUR WHERE id = 1",
+            "SET time_zone = '+05:00'",
+            "ALTER TABLE t ADD COLUMN n INT",
+            "SET autocommit = 0",
+            "UPDATE t SET ts = ts + INTERVAL 1 HOUR WHERE id = 3",
+            "SET time_zone = '+00:00', autocommit = 1",
+        ],
+    );
+    let moved = [
+        "1|2024-01-01 13:00:00",
+        "2|2024-01-01 14:00:00",
+        "3|2024-01-01 14:00:00",
+    ];
+    assert_eq!(rows(s, BY_TS), moved);
+    is_sound(s);
+}
+
+/// The same for virtual columns that depend on other settings.
+#[test]
+fn uncommitted_changes_follow_the_settings_of_virtual_columns() {
+    let dir = TempDir::new();
+    let catalog = SharedCatalog::open(&dir.0).unwrap();
+    let s = &mut session(&catalog);
+    run(
+        s,
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, w INT AS (WEEK(d)) VIRTUAL, KEY (w))",
+            "BEGIN",
+            "SET default_week_format = 3",
+            "INSERT INTO t (id, d) VALUES (1, '2024-01-01'), (2, '2024-12-30')",
+            "SET default_week_format = 0",
+        ],
+    );
+    assert_eq!(rows(s, "SELECT id, w FROM t ORDER BY id"), ["1|0", "2|52"]);
+    run(s, &["COMMIT"]);
+    assert_eq!(rows(s, "SELECT id FROM t WHERE w = 52"), ["2"]);
+    let check = rows(s, "CHECK TABLE t");
+    assert!(check[0].ends_with("|check|status|OK"), "{check:?}");
+    run(s, &["DELETE FROM t"]);
+    assert_eq!(rows(s, "SELECT COUNT(*) FROM t WHERE w >= 0"), ["0"]);
+}

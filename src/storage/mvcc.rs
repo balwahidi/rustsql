@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::catalog::TableSchema;
 use crate::error::SqlError;
+use crate::exec::RowSettings;
+use crate::stmt_env;
 use crate::storage::format::{StorageError, decode_u64_key};
 use crate::storage::lock_mgr::{LockKey, RowLockManager};
 use crate::storage::{
@@ -809,6 +811,8 @@ pub struct TxWriteBuffer {
     journal_users: Arc<()>,
     /// Built when first asked for.
     indexes: Mutex<HashMap<IndexId, BufferedIndex>>,
+    /// The rows are values of the session, seen with these settings.
+    settings: RowSettings,
 }
 
 impl Default for TxWriteBuffer {
@@ -829,7 +833,69 @@ impl TxWriteBuffer {
             journal_bytes: 0,
             journal_users: Arc::new(()),
             indexes: Mutex::new(HashMap::new()),
+            settings: RowSettings::of(stmt_env::get()),
         }
+    }
+
+    /// Whether the rows were written with other settings than those of the running statement.
+    pub(crate) fn has_other_settings(&mut self) -> bool {
+        let current = RowSettings::of(stmt_env::get());
+        if self.tables.is_empty() && self.journal.is_empty() {
+            self.settings = current;
+        }
+        self.settings != current
+    }
+
+    /// Makes the rows what the running statement sees, as its settings are other ones than those
+    /// they were written with. On an error they stay as they were.
+    pub(crate) fn follow_settings<'a>(
+        &mut self,
+        schema_of: impl Fn(u32) -> Option<&'a TableSchema>,
+    ) -> Result<(), StorageError> {
+        let from = self.settings;
+        let convert = |table_id: u32, row: &[Value]| {
+            let schema = schema_of(table_id).ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table_id {table_id}"),
+            })?;
+            from.convert(schema, row)
+        };
+        let mut converted = Vec::new();
+        for (table_id, mutation) in self.mutations() {
+            if let RowMutation::Upsert { row, .. } = mutation {
+                converted.push(convert(table_id, row)?);
+            }
+        }
+
+        let buffered = self.tables.values_mut().flat_map(BTreeMap::values_mut);
+        let kept = self.journal.iter_mut().filter_map(|e| e.prev.as_mut());
+        let mut converted = converted.into_iter();
+        for mutation in buffered.chain(kept) {
+            if let RowMutation::Upsert { row, .. } = mutation
+                && let Some(new) = converted.next()
+            {
+                *row = new;
+            }
+        }
+        self.indexes
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.settings = RowSettings::of(stmt_env::get());
+        Ok(())
+    }
+
+    /// The buffered rows, then those that the journal keeps, with their tables.
+    fn mutations(&self) -> impl Iterator<Item = (u32, &RowMutation)> {
+        let buffered = self
+            .tables
+            .iter()
+            .flat_map(|(&t, rows)| rows.values().map(move |m| (t, m)));
+        let kept = self
+            .journal
+            .iter()
+            .filter_map(|e| Some((e.table_id, e.prev.as_ref()?)));
+        buffered.chain(kept)
     }
 
     pub fn is_empty(&self) -> bool {
