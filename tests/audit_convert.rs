@@ -236,3 +236,20 @@ fn a_string_column_joins_a_number_column_by_value() {
         ),
     ]);
 }
+
+#[test]
+fn a_parameter_next_to_a_date_that_is_no_date_matches_nothing() {
+    let (_dir, sc) = database();
+    let mut s = session(&sc, false);
+    answer(&mut s, "CREATE TABLE t (i INT, d DATE, KEY kd (d))");
+    answer(&mut s, "INSERT INTO t VALUES (1, '2024-03-15')");
+    for value in [Value::Text("abc".to_owned()), Value::Int(1)] {
+        for sql in ["SELECT i FROM t WHERE d = ?", "SELECT i FROM t WHERE d > ?"] {
+            let got = s.execute_with_params(sql, std::slice::from_ref(&value));
+            assert!(
+                matches!(&got, Ok(QueryOutput::Rows { rows, .. }) if rows.is_empty()),
+                "{sql} {value:?}: {got:?}"
+            );
+        }
+    }
+}

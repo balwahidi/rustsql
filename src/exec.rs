@@ -13743,6 +13743,8 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
             convert::beside_column(right.1, left.1);
         }
     }
+    null_if_no_date(left.0, left.1, right.1);
+    null_if_no_date(right.0, right.1, left.1);
     if matches!(left.1, EvalValue::Bytes(_) | EvalValue::Year(_))
         || matches!(right.1, EvalValue::Bytes(_) | EvalValue::Year(_))
     {
@@ -13750,6 +13752,16 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
         convert::beside(left.0, constant, left.1, right.1);
         let constant = !expr_has_any_column(right.0);
         convert::beside(right.0, constant, right.1, left.1);
+    }
+}
+
+/// A parameter next to a date takes its type: what is no date matches nothing.
+fn null_if_no_date(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
+    if matches!(expr.kind, ExprKind::Placeholder(_))
+        && matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
+        && convert::stored_moment(value).is_none()
+    {
+        *value = EvalValue::Null;
     }
 }
 

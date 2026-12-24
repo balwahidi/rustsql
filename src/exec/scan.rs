@@ -1584,6 +1584,8 @@ impl<'c> Compiler<'c> {
                 if self.is_column_pair_to_interpret(&l, &r)
                     || self.is_invalid_date(&l, &r)
                     || self.is_invalid_date(&r, &l)
+                    || self.is_no_date_parameter(left, &l, &r)
+                    || self.is_no_date_parameter(right, &r, &l)
                     || self.is_binary_next_to_number(&l, &r)
                     || self.is_binary_next_to_number(&r, &l)
                 {
@@ -1822,6 +1824,16 @@ impl<'c> Compiler<'c> {
             Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
         ) && matches!(constant, Node::Const(EvalValue::Text(text))
             if convert::parse_moment(text).is_none())
+    }
+
+    /// Whether a parameter next to a date column is no date, which the interpreter handles.
+    fn is_no_date_parameter(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
+        matches!(expr.kind, ExprKind::Placeholder(_))
+            && matches!(
+                self.column_type(other),
+                Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+            )
+            && matches!(value, Node::Const(v) if convert::stored_moment(v).is_none())
     }
 
     /// `column op constant` for integers.
