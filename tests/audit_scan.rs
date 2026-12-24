@@ -637,6 +637,151 @@ const CALLS: &[&str] = &[
     "ISNULL($)",
 ];
 
+/// Conditions with many constants, of which each row equals few.
+const LISTS: &[&str] = &[
+    "i + 0 IN (1, 5, 7, 9, 20)",
+    "i + 0 NOT IN (1, 5, 7, 9, 20)",
+    "i + 0 IN (1, 5, NULL, 9, 20)",
+    "i + 0 NOT IN (1, 5, NULL, 9, 20)",
+    "bu + 0 IN (0, 1, 5, 18446744073709551615, 9)",
+    "de IN (0, 1, 5, 7, 10)",
+    "i + 0 IN (0, 1.5, 5, 7, 10)",
+    "db IN (0, 1, 5, 7, 10)",
+    "vc IN ('ABC', 'E', 'x', 'y', '')",
+    "vc NOT IN ('ABC', 'E', 'x', 'y', NULL)",
+    "vb IN ('ABC', 'E', 'x', 'y', '')",
+    "LOWER(vb) IN ('abc', 'e', 'x', 'y', '')",
+    "en IN ('X', 'zz', 'q', 'r')",
+    "dt IN ('2024-01-01', '2024-02-29', '1999-12-31', '2000-01-01')",
+    "i = 1 OR i = 5 OR i = 7 OR i = 9 OR i = 20",
+    "NOT (i = 1 OR i = 5 OR i = 7 OR i = 9 OR i = 20)",
+    "(i = 1 AND ti > 0) OR (i = 5 AND ti < 5) OR (i = 7 AND vc > 'b') OR (vc = 'abc' AND i = 9)",
+    "NOT ((i = 1 AND ti > 0) OR (i = 5 AND ti < 5) OR (i = 7 AND ti = 1) OR (ti = 5 AND i = 5))",
+    "(i = 1 AND ti = 5) OR (i = 1 AND ti = 1) OR (i = 5 AND ti = 1) OR (i = 5 AND ti = 0) OR dt IS NULL",
+    "NOT ((i = 1 AND ti = 5) OR (i = 7 AND ti = 1) OR (i = 5 AND ti = 1) OR (i = 6 AND ti = 0) OR dt > '2000-01-01')",
+    "(ti = 1 AND i = 1) OR (ti = 1 AND i = 5) OR (ti = 1 AND i = 7) OR (ti = 1 AND i = 9) OR (ti = 5 AND i = 9)",
+    "vc = 'ABC' OR vc = 'E' OR vc = '10' OR vc = 'zz TOP' OR i = 5",
+    "vb = 'ABC' AND i > 5 OR vb = 'E' OR vb = '10' OR vb = 'zz top' AND ti = 1",
+    "NOT (vc = 'ABC' OR 'E' = vc OR vc = '10' AND i < 5 OR vc = '')",
+    "en = 'x' OR en = 'Y' OR en = 'zz' OR en = 'w'",
+    "i = 1 OR (i = 5 OR (i = 7 OR (i = 9 OR ti = 5)))",
+    "su = 0 OR su = 1 OR su = 65535 OR su = 5 OR su = -1",
+    "bu = 0 OR bu = 1 OR bu = 18446744073709551615 OR bu = 5 AND i > 5",
+    "i = 1 OR i = NULL OR i = 5 OR i = 7 OR i = 9",
+    "i = 1 OR i = 5 OR vc REGEXP 'b' OR i = 7 OR i = 9",
+    "i = 1 OR i > 5 OR i = 7 OR i = 9 OR i <> 3",
+    "CASE WHEN i = 1 OR i = 5 OR i = 7 OR i = 9 THEN ti ELSE su END > 1",
+];
+
+/// Conditions with operators and subqueries that have one value.
+const OPERATORS: &[&str] = &[
+    "i / 2 > 3",
+    "i / ti > 1",
+    "de / 3 > 0.5",
+    "db / 0 IS NULL",
+    "i % 3 = 1",
+    "i % ti = 1",
+    "de % 2 > 0.5",
+    "-i < -5",
+    "-de > 0",
+    "-bu < 0",
+    "+i = 5",
+    "BINARY vc = 'abc'",
+    "vc COLLATE utf8mb4_bin = 'ABC'",
+    "vb COLLATE utf8mb4_0900_ai_ci = 'ABC'",
+    "CAST(i AS CHAR) LIKE '1%'",
+    "CAST(ts AS DATE) = dt",
+    "CAST(de AS SIGNED) = 5",
+    "CAST(db AS CHAR) > '1'",
+    "CONVERT(vc USING utf8mb4) = 'abc'",
+    "CAST(i AS DECIMAL(10,2)) / 4 > 1.25",
+    "vc REGEXP '^[a-b].*C$'",
+    "vc NOT REGEXP '^[a-b].*C$'",
+    "vb REGEXP 'a'",
+    "i REGEXP '^1'",
+    "bn REGEXP 'a'",
+    "vc REGEXP NULL",
+    "vc REGEXP vb",
+    "en REGEXP 'z'",
+    "i > (SELECT AVG(i) FROM heap)",
+    "i > (SELECT AVG(i) FROM heap) / 2 AND ti < (SELECT MAX(ti) FROM heap)",
+    "i = (SELECT MIN(i) FROM heap WHERE i > 5)",
+    "i <> (SELECT i FROM heap WHERE id < 0)",
+    "NOT (i > (SELECT i FROM heap WHERE id < 0) AND ti = 1)",
+    "vc = (SELECT MAX(vc) FROM heap)",
+    "vb > (SELECT MIN(vc) FROM heap)",
+    "dt > (SELECT MIN(dt) FROM heap)",
+    "ts BETWEEN (SELECT MIN(ts) FROM heap) AND (SELECT MAX(dt) FROM heap)",
+    "en = (SELECT MAX(en) FROM heap)",
+    "CONCAT(vc, (SELECT MIN(vc) FROM heap)) > 'b'",
+    "CASE WHEN i > (SELECT AVG(i) FROM heap) THEN vc ELSE vb END > 'b'",
+    "IFNULL(i, (SELECT MAX(i) FROM heap)) > 5",
+    "i IN (5, (SELECT MAX(i) FROM heap), 7)",
+    "de > 1.2 * (SELECT AVG(de) FROM heap WHERE de > 0)",
+];
+
+fn condition_queries() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for condition in LISTS.iter().chain(OPERATORS) {
+        for table in ["t", "wide"] {
+            out.push((
+                "COUNT(*), SUM(id)".to_owned(),
+                format!("{table} WHERE {condition}"),
+            ));
+            out.push((
+                "id".to_owned(),
+                format!("{table} WHERE NOT ({condition}) ORDER BY id"),
+            ));
+        }
+        out.push((
+            format!("{condition} AS c, COUNT(*)"),
+            "t GROUP BY c".to_owned(),
+        ));
+    }
+    // Lists longer than anybody writes by hand, checked against a set of the same numbers.
+    let mut r = Random(41);
+    for columns in [["i", "ti"], ["ti", "su"]] {
+        let pairs: Vec<String> = (0..600)
+            .map(|_| {
+                let (a, b) = (r.below(40), r.below(8));
+                format!("({} = {a} AND {} = {b})", columns[0], columns[1])
+            })
+            .collect();
+        out.push((
+            "id".to_owned(),
+            format!("t WHERE {} ORDER BY id", pairs.join(" OR ")),
+        ));
+    }
+    out
+}
+
+#[test]
+fn many_constants_and_operators_give_the_same_results() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    let mut s = session(&sc);
+    load(&mut s);
+    check_all(&mut s, "conditions", &condition_queries());
+}
+
+/// A subquery that fails is an error only if a row needs its value.
+#[test]
+fn a_subquery_with_two_rows_fails_like_the_interpreter() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    let mut s = session(&sc);
+    load(&mut s);
+    let several = "(SELECT i FROM heap WHERE i IS NOT NULL)";
+    for (condition, errno) in [
+        (format!("i > {several}"), Some(1242)),
+        (format!("id < 0 AND i > {several}"), None),
+        (format!("id < 0 AND (i > {several} OR ti = 1)"), None),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
+        assert_eq!(s.execute_one(&sql).err().map(|e| e.errno), errno, "{sql}");
+    }
+}
+
 fn call_queries() -> Vec<(String, String)> {
     let columns: Vec<&str> = NAMES.split(", ").collect();
     let mut out = Vec::new();

@@ -9,10 +9,15 @@
 //! module leaves to the normal path.
 
 pub(super) mod batches;
+mod cases;
+mod known_values;
 mod membership;
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
 
+use self::cases::{Cases, InList};
+use self::known_values::KnownValues;
 use self::membership::{Candidate, Membership};
 use super::operators::Operator;
 use super::sort::FirstRows;
@@ -20,6 +25,7 @@ use super::text_rows::TextOutput;
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::regex::CompiledRegex;
 use crate::storage::format::{
     EncodedRow, INVALID_PAGE_ID, ValueRef, decode_row_projected, reconstruct_set_label,
 };
@@ -807,6 +813,16 @@ enum Node<'e> {
         right: Box<Node<'e>>,
         span: Span,
     },
+    /// `/` or `%`.
+    Divide {
+        op: BinaryOp,
+        left: Box<Node<'e>>,
+        right: Box<Node<'e>>,
+        span: Span,
+    },
+    /// An operator with one operand, such as `-` or `CAST`: the whole expression, its operand, and
+    /// the compiled operand.
+    Unary(&'e Expr<'e>, &'e Expr<'e>, Box<Node<'e>>),
     Case {
         whens: Vec<(Pred<'e>, Node<'e>)>,
         otherwise: Option<Box<Node<'e>>>,
@@ -924,7 +940,10 @@ enum Pred<'e> {
     Const(TriBool),
     Not(Box<Pred<'e>>),
     And(Box<Pred<'e>>, Box<Pred<'e>>),
-    Or(Box<Pred<'e>>, Box<Pred<'e>>),
+    /// One of them is true.
+    Any(Vec<Pred<'e>>),
+    /// The same, looked up by the value of a column.
+    Cases(Box<Cases<'e>>),
     IsNull(Node<'e>),
     /// An integer column is within `low..=high`.
     IntRange {
@@ -959,15 +978,17 @@ enum Pred<'e> {
         collation: Collation,
         span: Span,
     },
-    In {
-        value: Node<'e>,
-        list: Vec<EvalValue<'static>>,
-        collation: Collation,
-        span: Span,
-    },
+    In(Node<'e>, InList),
     Like {
         value: Node<'e>,
         pattern: LikePattern,
+        negated: bool,
+        /// For values that are not text.
+        expr: &'e Expr<'e>,
+    },
+    Regexp {
+        value: Node<'e>,
+        regex: Rc<CompiledRegex>,
         negated: bool,
         /// For values that are not text.
         expr: &'e Expr<'e>,
@@ -1014,6 +1035,21 @@ impl<'e> Node<'e> {
                 right,
                 span,
             } => eval_arithmetic(*op, left.eval(row, env)?, right.eval(row, env)?, *span),
+            Self::Divide {
+                op,
+                left,
+                right,
+                span,
+            } => {
+                let (left, right) = (left.eval(row, env)?, right.eval(row, env)?);
+                match op {
+                    BinaryOp::Div => eval_division(left, right, *span),
+                    _ => eval_mod_values(left, right, *span),
+                }
+            }
+            Self::Unary(expr, operand, node) => {
+                apply_to_operand(expr, operand, node.eval(row, env)?, env.ctx)
+            }
             Self::Case {
                 whens,
                 otherwise,
@@ -1106,10 +1142,8 @@ impl Pred<'_> {
                 TriBool::False => TriBool::False,
                 left => left.and(right.eval(row, env)?),
             },
-            Self::Or(left, right) => match left.eval(row, env)? {
-                TriBool::True => TriBool::True,
-                left => left.or(right.eval(row, env)?),
-            },
+            Self::Any(preds) => cases::eval_any(preds.iter(), row, env)?,
+            Self::Cases(cases) => cases.eval(row, env)?,
             Self::IsNull(node) => {
                 TriBool::from_bool(matches!(node.eval(row, env)?, EvalValue::Null))
             }
@@ -1169,28 +1203,7 @@ impl Pred<'_> {
                     |bound, op| compare_eval_values_collated(&value, bound, op, *collation, *span);
                 cmp(&low, BinaryOp::GtEq)?.and(cmp(&high, BinaryOp::LtEq)?)
             }
-            Self::In {
-                value,
-                list,
-                collation,
-                span,
-            } => {
-                let value = value.eval(row, env)?;
-                let mut found = TriBool::False;
-                for item in list {
-                    found = found.or(compare_eval_values_collated(
-                        &value,
-                        item,
-                        BinaryOp::Eq,
-                        *collation,
-                        *span,
-                    )?);
-                    if found == TriBool::True {
-                        break;
-                    }
-                }
-                found
-            }
+            Self::In(value, list) => list.has(&value.eval(row, env)?)?,
             Self::Like {
                 value,
                 pattern,
@@ -1199,6 +1212,16 @@ impl Pred<'_> {
             } => match value.eval(row, env)? {
                 EvalValue::Null => TriBool::Unknown,
                 EvalValue::Text(s) => TriBool::from_bool(pattern.matches(&s) != *negated),
+                _ => interpret_condition(expr, row, env)?,
+            },
+            Self::Regexp {
+                value,
+                regex,
+                negated,
+                expr,
+            } => match value.eval(row, env)? {
+                EvalValue::Null => TriBool::Unknown,
+                EvalValue::Text(s) => TriBool::from_bool(regex.is_match(&s) != *negated),
                 _ => interpret_condition(expr, row, env)?,
             },
             Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, *span)?,
@@ -1341,6 +1364,8 @@ pub(super) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) ->
 pub(super) struct Compiler<'c> {
     env: Env<'c>,
     width: std::cell::Cell<usize>,
+    /// Subqueries that have been run because their value is the same for every row.
+    subqueries: RefCell<HashMap<usize, (EvalValue<'static>, DerivedCollation)>>,
 }
 
 impl<'c> Compiler<'c> {
@@ -1348,6 +1373,7 @@ impl<'c> Compiler<'c> {
         Self {
             env,
             width: std::cell::Cell::new(0),
+            subqueries: RefCell::default(),
         }
     }
 
@@ -1559,6 +1585,30 @@ impl<'c> Compiler<'c> {
                 right: Box::new(self.general_node(right)?),
                 span: expr.span,
             }),
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Div | BinaryOp::Mod),
+                left,
+                right,
+            } => Some(Node::Divide {
+                op: *op,
+                left: Box::new(self.node(left)?),
+                right: Box::new(self.node(right)?),
+                span: expr.span,
+            }),
+            ExprKind::Collate { expr: operand, .. }
+            | ExprKind::ConvertUsing { expr: operand, .. }
+            | ExprKind::UnaryPos(operand)
+            | ExprKind::UnaryNeg(operand)
+            | ExprKind::UnaryBinary(operand)
+            | ExprKind::Cast { expr: operand, .. } => {
+                let node = Box::new(self.node(operand)?);
+                Some(Node::Unary(expr, operand, node))
+            }
+            ExprKind::ScalarSubquery(query) => {
+                let known = self.subqueries.borrow();
+                let (value, _) = known.get(&known_values::address(query))?;
+                Some(Node::Const(value.clone()))
+            }
             ExprKind::FuncCall { name, args }
                 if Operator::from_name(name).is_some_and(Operator::is_compiled)
                     && matches!(args.len(), 1 | 2) =>
@@ -1604,6 +1654,7 @@ impl<'c> Compiler<'c> {
             | ExprKind::Between { .. }
             | ExprKind::InList { .. }
             | ExprKind::Like { .. }
+            | ExprKind::Regexp { .. }
             | ExprKind::Binary {
                 op:
                     BinaryOp::And
@@ -1660,13 +1711,23 @@ impl<'c> Compiler<'c> {
                 Box::new(self.pred(right)?),
             )),
             ExprKind::Binary {
-                op: BinaryOp::Or,
-                left,
-                right,
-            } => Some(Pred::Or(
-                Box::new(self.pred(left)?),
-                Box::new(self.pred(right)?),
-            )),
+                op: BinaryOp::Or, ..
+            } => {
+                // A list of conditions can be a tree of any shape and depth.
+                let mut all = Vec::new();
+                let mut rest = vec![expr];
+                while let Some(e) = rest.pop() {
+                    match &e.kind {
+                        ExprKind::Binary {
+                            op: BinaryOp::Or,
+                            left,
+                            right,
+                        } => rest.extend([&**right, &**left]),
+                        _ => all.push(self.pred(e)?),
+                    }
+                }
+                Some(cases::any_of(all))
+            }
             ExprKind::IsNull { expr: e, negated } => {
                 Some(negate(Pred::IsNull(self.node(e)?), *negated))
             }
@@ -1684,8 +1745,8 @@ impl<'c> Compiler<'c> {
             } => {
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
-                self.convert_constant(&mut l, &r);
-                self.convert_constant(&mut r, &l);
+                self.convert_constant(left, &mut l, &r);
+                self.convert_constant(right, &mut r, &l);
                 Some(
                     self.int_range(*op, &l, &r)
                         .or_else(|| self.int_range(swap_sides(*op), &r, &l))
@@ -1700,9 +1761,10 @@ impl<'c> Compiler<'c> {
             } => {
                 let collation = self.collation(&[value, low, high], expr.span)?;
                 let value = self.node(value)?;
+                let (low_expr, high_expr) = (low, high);
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
-                self.convert_constant(&mut low, &value);
-                self.convert_constant(&mut high, &value);
+                self.convert_constant(low_expr, &mut low, &value);
+                self.convert_constant(high_expr, &mut high, &value);
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -1738,18 +1800,15 @@ impl<'c> Compiler<'c> {
                             .then_some(Pred::Interpreted(expr));
                     };
                     let mut constant = Node::Const(constant);
-                    self.convert_constant(&mut constant, &node);
+                    self.convert_constant(item, &mut constant, &node);
                     let Node::Const(constant) = constant else {
                         return None;
                     };
                     items.push(constant);
                 }
-                let pred = self.int_in(&node, &items).unwrap_or(Pred::In {
-                    value: node,
-                    list: items,
-                    collation,
-                    span: expr.span,
-                });
+                let pred = self
+                    .int_in(&node, &items)
+                    .unwrap_or_else(|| Pred::In(node, InList::new(items, collation, expr.span)));
                 Some(negate(pred, *negated))
             }
             ExprKind::Like {
@@ -1786,6 +1845,34 @@ impl<'c> Compiler<'c> {
                     expr,
                 })
             }
+            ExprKind::Regexp {
+                expr: value,
+                pattern,
+                negated,
+            } => {
+                if !self.needs_only_the_row(expr) {
+                    return None;
+                }
+                let collation = self.collation(&[value, pattern], expr.span)?;
+                let compiled = match self.constant(pattern) {
+                    Some(EvalValue::Text(pattern)) => {
+                        let span = Some(expr.span);
+                        RegexFlags::from_collation_and_match_type(collation.is_ci(), None, span)
+                            .and_then(|flags| crate::regex::compiled(&pattern, flags, false, span))
+                            .ok()
+                    }
+                    _ => None,
+                };
+                let Some(regex) = compiled else {
+                    return Some(Pred::Interpreted(expr));
+                };
+                Some(Pred::Regexp {
+                    value: self.node(value)?,
+                    regex,
+                    negated: *negated,
+                    expr,
+                })
+            }
             // `node` calls back for the kinds above, so none of them may end up here.
             _ => match self.node(expr)? {
                 Node::Interpreted(_) => Some(Pred::Interpreted(expr)),
@@ -1806,7 +1893,12 @@ impl<'c> Compiler<'c> {
         }
         derive_collation(expr, Some(scope), None, ctx, &mut |operand| match operand {
             RuntimeOperand::Param(idx) => numeric_param_collation(params, idx),
-            RuntimeOperand::Subquery(_) => None,
+            RuntimeOperand::Subquery(query) => {
+                let known = self.subqueries.borrow();
+                known
+                    .get(&known_values::address(query))
+                    .map(|&(_, collation)| collation)
+            }
         })
     }
 
@@ -1837,7 +1929,11 @@ impl<'c> Compiler<'c> {
 
     /// Converts a text constant once if every comparison with the column on the `other` side would
     /// convert it. What cannot be converted is left as it is, for the comparison to report.
-    fn convert_constant(&self, constant: &mut Node<'_>, other: &Node<'_>) {
+    fn convert_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+        // Only what is written in the statement is a constant to the comparison.
+        if matches!(expr.kind, ExprKind::ScalarSubquery(_)) {
+            return;
+        }
         let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
             return;
         };
@@ -2553,10 +2649,14 @@ pub(super) fn scan_base_table<'e>(
 
     let mut unchecked = Vec::new();
     let mut candidates = Vec::new();
+    let mut known_values = Vec::new();
     for term in with_subquery {
-        match Candidate::new(term, sq, &env) {
-            Some(candidate) => candidates.push((term, candidate)),
-            None => unchecked.push(term),
+        if let Some(known) = KnownValues::new(term, sq) {
+            known_values.push((term, known));
+        } else if let Some(candidate) = Candidate::new(term, sq, &env) {
+            candidates.push((term, candidate));
+        } else {
+            unchecked.push(term);
         }
     }
     let reads_all = matches!(
@@ -2565,7 +2665,7 @@ pub(super) fn scan_base_table<'e>(
             | AccessMethod::CoveringPkScan
             | AccessMethod::CoveringIndexScan { .. }
     );
-    if !candidates.is_empty() {
+    if !candidates.is_empty() || !known_values.is_empty() {
         let mut trial = FIRST_TRIAL_ROWS;
         loop {
             let found = scan.filtered(sq.store, &compiler, &filter, Some(trial), None)?;
@@ -2574,6 +2674,7 @@ pub(super) fn scan_base_table<'e>(
             };
             if rows.len() < trial {
                 unchecked.extend(candidates.iter().map(|(term, _)| *term));
+                unchecked.extend(known_values.iter().map(|(term, _)| *term));
                 return Ok(Some(Scanned {
                     kept: rows.len() as u64,
                     rows: ScannedRows::Rows(rows),
@@ -2597,6 +2698,12 @@ pub(super) fn scan_base_table<'e>(
                 break;
             }
             trial *= TRIAL_GROWTH;
+        }
+        for (term, known) in known_values {
+            match known.build(sq, &compiler)? {
+                Some(pred) => filter.0.push(pred),
+                None => unchecked.push(term),
+            }
         }
         for (term, candidate) in candidates {
             match candidate.build(sq, &compiler)? {

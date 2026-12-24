@@ -15931,27 +15931,6 @@ fn eval_expr_with_upsert<'a>(
             value: *value,
             width: *width,
         }),
-        ExprKind::Collate { expr: inner, .. } => eval_expr_with_upsert(
-            inner, scope, src, aliases, ctx, params, context, upsert, subq,
-        ),
-        ExprKind::ConvertUsing {
-            expr: inner,
-            charset_binary,
-        } => {
-            let val = eval_expr_with_upsert(
-                inner, scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
-            if matches!(val, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
-            if *charset_binary {
-                Ok(EvalValue::Bytes(Cow::Owned(
-                    eval_value_to_bytes(&val).into_owned(),
-                )))
-            } else {
-                Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&val))))
-            }
-        }
         ExprKind::SysVar { name, scope } => {
             let (_, val) = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok(val)
@@ -16135,106 +16114,16 @@ fn eval_expr_with_upsert<'a>(
                 Some(column.span),
             ))
         }
-        ExprKind::UnaryPos(inner) => {
-            match numeric_text(eval_expr_with_upsert(
-                inner, scope, src, aliases, ctx, params, context, upsert, subq,
-            )?) {
-                EvalValue::Int(n) => Ok(EvalValue::Int(n)),
-                EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
-                EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
-                EvalValue::Bit { value, .. } => Ok(EvalValue::UInt(value)),
-                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(i128::from(idx))),
-                EvalValue::Set { bits, .. } => Ok(EvalValue::UInt(bits)),
-                EvalValue::Float32(f) => Ok(EvalValue::Float(f64::from(f))),
-                EvalValue::Float(f) => Ok(EvalValue::Float(f)),
-                EvalValue::Decimal(d) => Ok(EvalValue::Decimal(d)),
-                EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
-                EvalValue::Bytes(b) => bytes_to_u64_be(&b)
-                    .map(|u| EvalValue::Int(i128::from(u)))
-                    .ok_or_else(|| {
-                        SqlError::scalar_out_of_range("Numeric value out of range", Some(expr.span))
-                    }),
-                EvalValue::Null => Ok(EvalValue::Null),
-                EvalValue::Date(_)
-                | EvalValue::DateTime(_)
-                | EvalValue::Time(_)
-                | EvalValue::Text(_)
-                | EvalValue::Json(_)
-                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
-                    "Unary '+' requires a numeric operand",
-                    Some(expr.span),
-                )),
-            }
-        }
-        ExprKind::UnaryNeg(inner) => {
-            match numeric_text(eval_expr_with_upsert(
-                inner, scope, src, aliases, ctx, params, context, upsert, subq,
-            )?) {
-                // Beyond `BIGINT` on either side the result is a `DECIMAL`, as in MySQL.
-                EvalValue::Int(n) => n
-                    .checked_neg()
-                    .map(|v| match i64::try_from(v) {
-                        Ok(_) => EvalValue::Int(v),
-                        Err(_) => EvalValue::Decimal(DecimalVal::from_i128(v)),
-                    })
-                    .ok_or_else(|| {
-                        SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
-                    }),
-                EvalValue::UInt(u) if u <= 1 << 63 => Ok(EvalValue::Int(-i128::from(u))),
-                EvalValue::UInt(u) => Ok(EvalValue::Decimal(DecimalVal::from_i128(-i128::from(u)))),
-                EvalValue::Year(y) => Ok(EvalValue::Int(-i128::from(y))),
-                EvalValue::Bit { value, .. } => Ok(EvalValue::Int(-i128::from(value))),
-                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(-i128::from(idx))),
-                EvalValue::Set { bits, .. } => Ok(EvalValue::Int(-i128::from(bits))),
-                EvalValue::Float32(f) => Ok(EvalValue::Float(normalize_f64(-f64::from(f)))),
-                EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(-f))),
-                EvalValue::Decimal(d) => d.checked_neg().map(EvalValue::Decimal).ok_or_else(|| {
-                    SqlError::scalar_out_of_range("Decimal negation overflow", Some(expr.span))
-                }),
-                EvalValue::Bool(b) => Ok(EvalValue::Int(-i128::from(b))),
-                EvalValue::Bytes(b) => bytes_to_u64_be(&b)
-                    .map(|u| EvalValue::Int(-i128::from(u)))
-                    .ok_or_else(|| {
-                        SqlError::scalar_out_of_range("Numeric value out of range", Some(expr.span))
-                    }),
-                EvalValue::Null => Ok(EvalValue::Null),
-                EvalValue::Date(_)
-                | EvalValue::DateTime(_)
-                | EvalValue::Time(_)
-                | EvalValue::Text(_)
-                | EvalValue::Json(_)
-                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
-                    "Unary '-' requires a numeric operand",
-                    Some(expr.span),
-                )),
-            }
-        }
-        ExprKind::UnaryBinary(inner) => {
-            match eval_expr_with_upsert(
-                inner, scope, src, aliases, ctx, params, context, upsert, subq,
-            )? {
-                EvalValue::Null => Ok(EvalValue::Null),
-                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Ok(EvalValue::Bytes(b)),
-                EvalValue::Text(Cow::Borrowed(s)) => {
-                    Ok(EvalValue::Bytes(Cow::Borrowed(s.as_bytes())))
-                }
-                EvalValue::Text(Cow::Owned(s)) => Ok(EvalValue::Bytes(Cow::Owned(s.into_bytes()))),
-                other => Ok(EvalValue::Bytes(Cow::Owned(
-                    eval_value_to_string(&other).into_bytes(),
-                ))),
-            }
-        }
-        ExprKind::Cast {
-            expr: inner,
-            target,
-        } => {
-            let mut val = eval_expr_with_upsert(
+        ExprKind::Collate { expr: inner, .. }
+        | ExprKind::ConvertUsing { expr: inner, .. }
+        | ExprKind::UnaryPos(inner)
+        | ExprKind::UnaryNeg(inner)
+        | ExprKind::UnaryBinary(inner)
+        | ExprKind::Cast { expr: inner, .. } => {
+            let value = eval_expr_with_upsert(
                 inner, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            if matches!(target, CastType::Char(_)) && matches!(val, EvalValue::Float(_)) {
-                val = EvalValue::Text(Cow::Owned(argument_text(inner, &val).into_owned()));
-            }
-            eval_cast_value(val, *target, ctx.config.strict_mode, expr.span)
+            apply_to_operand(expr, inner, value, ctx)
         }
         ExprKind::ScalarSubquery(query) => {
             let v = eval_scalar_subquery_val(query, expr.span, scope, src, ctx, params, subq)?;
@@ -16442,39 +16331,7 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                let (l, r) = (numeric_text(l), numeric_text(r));
-                if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
-                    return Ok(EvalValue::Null);
-                }
-                if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
-                    || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
-                {
-                    let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
-                        return Err(SqlError::type_error(
-                            "Division operator requires numeric operands",
-                            Some(expr.span),
-                        ));
-                    };
-                    if b == 0.0 {
-                        return Ok(EvalValue::Null);
-                    }
-                    return finite_double(a / b, expr.span);
-                }
-                if let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) {
-                    match a.checked_div(b) {
-                        Ok(None) => Ok(EvalValue::Null),
-                        Ok(Some(q)) => Ok(EvalValue::Decimal(q)),
-                        Err(msg) => Err(SqlError::scalar_out_of_range(
-                            format!("Decimal division overflow: {msg}"),
-                            Some(expr.span),
-                        )),
-                    }
-                } else {
-                    Err(SqlError::type_error(
-                        "Division operator requires numeric operands",
-                        Some(expr.span),
-                    ))
-                }
+                eval_division(l, r, expr.span)
             }
             BinaryOp::Mod => {
                 let l = eval_expr_with_upsert(
@@ -16607,6 +16464,157 @@ fn finite_double(v: f64, span: Span) -> Result<EvalValue<'static>, SqlError> {
 }
 
 /// `+`, `-` and `*` of two values.
+/// Applies `expr`, an operator with one operand such as `-` or `CAST`, to the value of `operand`.
+fn apply_to_operand<'a>(
+    expr: &Expr<'_>,
+    operand: &Expr<'_>,
+    value: EvalValue<'a>,
+    ctx: EvalCtx<'_>,
+) -> Result<EvalValue<'a>, SqlError> {
+    match &expr.kind {
+        ExprKind::ConvertUsing { charset_binary, .. } => {
+            if matches!(value, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            if *charset_binary {
+                Ok(EvalValue::Bytes(Cow::Owned(
+                    eval_value_to_bytes(&value).into_owned(),
+                )))
+            } else {
+                Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&value))))
+            }
+        }
+        ExprKind::UnaryPos(_) => match numeric_text(value) {
+            EvalValue::Int(n) => Ok(EvalValue::Int(n)),
+            EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
+            EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
+            EvalValue::Bit { value, .. } => Ok(EvalValue::UInt(value)),
+            EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(i128::from(idx))),
+            EvalValue::Set { bits, .. } => Ok(EvalValue::UInt(bits)),
+            EvalValue::Float32(f) => Ok(EvalValue::Float(f64::from(f))),
+            EvalValue::Float(f) => Ok(EvalValue::Float(f)),
+            EvalValue::Decimal(d) => Ok(EvalValue::Decimal(d)),
+            EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
+            EvalValue::Bytes(b) => bytes_to_u64_be(&b)
+                .map(|u| EvalValue::Int(i128::from(u)))
+                .ok_or_else(|| {
+                    SqlError::scalar_out_of_range("Numeric value out of range", Some(expr.span))
+                }),
+            EvalValue::Null => Ok(EvalValue::Null),
+            EvalValue::Date(_)
+            | EvalValue::DateTime(_)
+            | EvalValue::Time(_)
+            | EvalValue::Text(_)
+            | EvalValue::Json(_)
+            | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
+                "Unary '+' requires a numeric operand",
+                Some(expr.span),
+            )),
+        },
+        ExprKind::UnaryNeg(_) => {
+            match numeric_text(value) {
+                // Beyond `BIGINT` on either side the result is a `DECIMAL`, as in MySQL.
+                EvalValue::Int(n) => n
+                    .checked_neg()
+                    .map(|v| match i64::try_from(v) {
+                        Ok(_) => EvalValue::Int(v),
+                        Err(_) => EvalValue::Decimal(DecimalVal::from_i128(v)),
+                    })
+                    .ok_or_else(|| {
+                        SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
+                    }),
+                EvalValue::UInt(u) if u <= 1 << 63 => Ok(EvalValue::Int(-i128::from(u))),
+                EvalValue::UInt(u) => Ok(EvalValue::Decimal(DecimalVal::from_i128(-i128::from(u)))),
+                EvalValue::Year(y) => Ok(EvalValue::Int(-i128::from(y))),
+                EvalValue::Bit { value, .. } => Ok(EvalValue::Int(-i128::from(value))),
+                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(-i128::from(idx))),
+                EvalValue::Set { bits, .. } => Ok(EvalValue::Int(-i128::from(bits))),
+                EvalValue::Float32(f) => Ok(EvalValue::Float(normalize_f64(-f64::from(f)))),
+                EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(-f))),
+                EvalValue::Decimal(d) => d.checked_neg().map(EvalValue::Decimal).ok_or_else(|| {
+                    SqlError::scalar_out_of_range("Decimal negation overflow", Some(expr.span))
+                }),
+                EvalValue::Bool(b) => Ok(EvalValue::Int(-i128::from(b))),
+                EvalValue::Bytes(b) => bytes_to_u64_be(&b)
+                    .map(|u| EvalValue::Int(-i128::from(u)))
+                    .ok_or_else(|| {
+                        SqlError::scalar_out_of_range("Numeric value out of range", Some(expr.span))
+                    }),
+                EvalValue::Null => Ok(EvalValue::Null),
+                EvalValue::Date(_)
+                | EvalValue::DateTime(_)
+                | EvalValue::Time(_)
+                | EvalValue::Text(_)
+                | EvalValue::Json(_)
+                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
+                    "Unary '-' requires a numeric operand",
+                    Some(expr.span),
+                )),
+            }
+        }
+        ExprKind::UnaryBinary(_) => match value {
+            EvalValue::Null => Ok(EvalValue::Null),
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Ok(EvalValue::Bytes(b)),
+            EvalValue::Text(Cow::Borrowed(s)) => Ok(EvalValue::Bytes(Cow::Borrowed(s.as_bytes()))),
+            EvalValue::Text(Cow::Owned(s)) => Ok(EvalValue::Bytes(Cow::Owned(s.into_bytes()))),
+            other => Ok(EvalValue::Bytes(Cow::Owned(
+                eval_value_to_string(&other).into_bytes(),
+            ))),
+        },
+        ExprKind::Cast { target, .. } => {
+            let value =
+                if matches!(target, CastType::Char(_)) && matches!(value, EvalValue::Float(_)) {
+                    EvalValue::Text(Cow::Owned(argument_text(operand, &value).into_owned()))
+                } else {
+                    value
+                };
+            eval_cast_value(value, *target, ctx.config.strict_mode, expr.span)
+        }
+        // `COLLATE` changes how the value is compared, not the value.
+        _ => Ok(value),
+    }
+}
+
+fn eval_division<'a>(
+    l: EvalValue<'_>,
+    r: EvalValue<'_>,
+    span: Span,
+) -> Result<EvalValue<'a>, SqlError> {
+    let (l, r) = (numeric_text(l), numeric_text(r));
+    if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
+        return Ok(EvalValue::Null);
+    }
+    if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
+        || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
+    {
+        let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
+            return Err(SqlError::type_error(
+                "Division operator requires numeric operands",
+                Some(span),
+            ));
+        };
+        if b == 0.0 {
+            return Ok(EvalValue::Null);
+        }
+        return finite_double(a / b, span);
+    }
+    if let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) {
+        match a.checked_div(b) {
+            Ok(None) => Ok(EvalValue::Null),
+            Ok(Some(q)) => Ok(EvalValue::Decimal(q)),
+            Err(msg) => Err(SqlError::scalar_out_of_range(
+                format!("Decimal division overflow: {msg}"),
+                Some(span),
+            )),
+        }
+    } else {
+        Err(SqlError::type_error(
+            "Division operator requires numeric operands",
+            Some(span),
+        ))
+    }
+}
+
 fn eval_arithmetic(
     op: BinaryOp,
     l: EvalValue<'_>,
