@@ -256,9 +256,8 @@ pub(super) fn by_name(name: &str) -> Option<ScalarFunc> {
 pub(super) trait CompiledArgs<'a> {
     fn value(&self, i: usize) -> Result<EvalValue<'a>, SqlError>;
     fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError>;
-    /// The collation of a result that is one of the arguments from `first` on, if those are all
-    /// strings.
-    fn result_collation(&self, first: usize) -> Result<Option<Collation>, SqlError>;
+    /// The type of a result that is one of the arguments from `first` on.
+    fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError>;
 }
 
 /// One evaluation of a function call, for one row.
@@ -308,19 +307,18 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         &mut self,
         value: EvalValue<'a>,
         first: usize,
+        digits: Digits,
     ) -> Result<EvalValue<'a>, SqlError> {
         if let Some(compiled) = self.compiled {
             if !is_not_text(&value) {
                 return Ok(value);
             }
-            return Ok(match compiled.result_collation(first)? {
-                Some(collation) => as_text_result(value, collation),
-                None => value,
-            });
+            return Ok(compiled.result_type(first, digits)?.convert(value));
         }
         as_result_type(
             value,
             self.args[first..].iter(),
+            digits,
             self.scope,
             self.aliases,
             self.ctx,

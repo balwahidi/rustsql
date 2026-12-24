@@ -43,7 +43,7 @@ pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: 
         }
         EvalValue::Bool(b) => append_digits(out, false, u64::from(*b), 0, 1),
         EvalValue::Decimal(d) => {
-            let shown = d.rounded();
+            let shown = d.printed();
             let unscaled = shown.unscaled();
             match u64::try_from(unscaled.unsigned_abs()) {
                 Ok(digits) => {

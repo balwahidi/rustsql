@@ -1547,7 +1547,7 @@ fn block_b3_pr7_devin_review_regressions() {
         1264,
     );
 
-    // 3. Sliding MIN/MAX over CASE mixing Decimal and Double matches strict left-to-right order.
+    // 3. CASE mixing DECIMAL and DOUBLE is a DOUBLE in every row, so MIN/MAX compare doubles.
     exec_ok(
         &mut w,
         "CREATE TABLE mix_ext (id INT PRIMARY KEY, d DECIMAL(20, 0), f DOUBLE, use_f INT)",
@@ -1566,10 +1566,7 @@ fn block_b3_pr7_devin_review_regressions() {
                 OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
          FROM mix_ext ORDER BY id",
     );
-    assert_eq!(
-        mix_rows[2][1],
-        Value::Decimal(rustsql::DecimalVal::new(1_000_000_000_000_000_002, 0))
-    );
+    assert_eq!(mix_rows[2][1], Value::float(1e18));
 
     // 4. Unordered concurrent UPDATE ... LIMIT 1 with subquery predicate flipping
     //    true -> false -> true across lock waits must NOT permanently miss row 1!

@@ -102,7 +102,12 @@ impl UniqueRows {
     }
 
     /// Adds the row that was looked for last and not found.
-    pub(super) fn add(&mut self, row: Vec<Value>) -> Result<(), SqlError> {
+    pub(super) fn add(&mut self, mut row: Vec<Value>) -> Result<(), SqlError> {
+        for value in &mut row {
+            if let Value::Decimal(d) = value {
+                *d = d.with_all_digits();
+            }
+        }
         let number = u32::try_from(self.rows.len())
             .map_err(|_| SqlError::unsupported("More than 4 billion different rows", None))?;
         match &mut self.numbers {

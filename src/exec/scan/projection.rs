@@ -154,6 +154,7 @@ fn coalesced_columns(compiler: &Compiler<'_>, expr: &Expr<'_>) -> Option<Vec<usi
         return None;
     }
     let mut columns = Vec::with_capacity(args.len());
+    let mut types = Vec::with_capacity(args.len());
     let mut texts = 0;
     for arg in args {
         let node = compiler.node(arg)?;
@@ -167,6 +168,21 @@ fn coalesced_columns(compiler: &Compiler<'_>, expr: &Expr<'_>) -> Option<Vec<usi
             return None;
         };
         columns.push(column);
+        types.push(column_type);
+    }
+    // These are converted to the type they have in common.
+    let converts = |t: &ColumnType| {
+        matches!(
+            t,
+            ColumnType::Decimal { .. }
+                | ColumnType::Double
+                | ColumnType::Float
+                | ColumnType::DateTime
+                | ColumnType::Timestamp
+        )
+    };
+    if types.iter().any(converts) && types.iter().any(|t| *t != types[0]) {
+        return None;
     }
     (texts == 0 || texts == columns.len()).then_some(columns)
 }

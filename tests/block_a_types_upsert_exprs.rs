@@ -1096,7 +1096,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
     assert!(s.execute_one("SELECT EXP(1000)").is_err());
     assert_eq!(
         query_scalar(&mut s, "SELECT CASE WHEN TRUE THEN 1 ELSE EXP(1000) END"),
-        Value::BigInt(1)
+        Value::float(1.0)
     );
     assert_eq!(
         query_scalar(

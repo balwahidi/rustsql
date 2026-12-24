@@ -807,8 +807,7 @@ enum Node<'e> {
     Case {
         whens: Vec<(Pred<'e>, Node<'e>)>,
         otherwise: Option<Box<Node<'e>>>,
-        /// The collation of the results if they are all strings.
-        text: Option<Collation>,
+        result: CommonType,
     },
     Bool(Box<Pred<'e>>),
     /// An integer calculation, and its general form for the rows that it is not enough for.
@@ -830,9 +829,9 @@ struct FuncCall<'e> {
     exprs: &'e [Expr<'e>],
     span: Span,
     args: Vec<Node<'e>>,
-    /// The collations of the arguments and of the result, once a row has asked for them.
+    /// The collations of the arguments and the type of the result, once a row has asked for them.
     collations: Vec<OnceCell<DerivedCollation>>,
-    result: OnceCell<Option<Collation>>,
+    result: OnceCell<CommonType>,
 }
 
 /// The arguments of a call for one row.
@@ -872,14 +871,24 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
         })
     }
 
-    fn result_collation(&self, first: usize) -> Result<Option<Collation>, SqlError> {
+    fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError> {
+        let Env {
+            scope,
+            outer,
+            ctx,
+            params,
+        } = *self.env;
         once(&self.call.result, || {
-            text_result_collation(self.call.exprs[first..].iter(), &mut |e| {
-                let Env {
-                    scope, ctx, params, ..
-                } = *self.env;
-                operand_collation(e, Some(scope), None, ctx, params, &mut None)
-            })
+            CommonType::of(
+                self.call.exprs[first..].iter(),
+                digits,
+                Some(scope),
+                None,
+                outer,
+                ctx,
+                params,
+                &mut |e| operand_collation(e, Some(scope), None, ctx, params, &mut None),
+            )
         })
     }
 }
@@ -1043,7 +1052,7 @@ impl<'e> Node<'e> {
             Self::Case {
                 whens,
                 otherwise,
-                text,
+                result,
             } => {
                 let mut chosen = otherwise.as_deref();
                 for (condition, value) in whens {
@@ -1056,10 +1065,7 @@ impl<'e> Node<'e> {
                     Some(node) => node.eval(row, env)?,
                     None => EvalValue::Null,
                 };
-                Ok(match text {
-                    Some(collation) => as_text_result(value, *collation),
-                    None => value,
-                })
+                Ok(result.convert(value))
             }
             Self::Int(int, general) => match int.eval(row) {
                 Ok(Some(n)) => Ok(EvalValue::Int(n.into())),
@@ -1689,11 +1695,17 @@ impl<'c> Compiler<'c> {
                     Some(e) => Some(Box::new(self.node(e)?)),
                     None => None,
                 },
-                text: text_result_collation(
+                result: CommonType::of(
                     when_clauses
                         .iter()
                         .map(|(_, then)| then)
                         .chain(else_expr.as_deref()),
+                    Digits::OfBranch,
+                    Some(self.env.scope),
+                    None,
+                    self.env.outer,
+                    self.env.ctx,
+                    self.env.params,
                     &mut |e| self.operand_collation(e),
                 )
                 .ok()?,
@@ -2674,6 +2686,9 @@ impl<'p, 'e> Groups<'p, 'e> {
                     Some(Accumulator::Count(n)) => EvalValue::Int(i128::from(n)),
                     Some(Accumulator::Sum(sum)) => sum.finalize_sum_eval(),
                     Some(Accumulator::Avg(sum, n)) => sum.finalize_avg_eval(n, span)?,
+                    Some(Accumulator::Extreme(Some(Value::Decimal(d)))) => {
+                        return Ok(Value::Decimal(d.with_all_digits()));
+                    }
                     Some(Accumulator::Extreme(best)) => return Ok(best.unwrap_or(Value::Null)),
                     Some(Accumulator::Stat(total)) => {
                         let AggFunc::Stat(stat) = aggregate.func else {

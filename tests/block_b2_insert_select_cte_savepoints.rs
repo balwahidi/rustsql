@@ -729,8 +729,8 @@ fn block_b2_group_concat_and_scalar_temporal_functions() {
         Value::Text("t".into())
     );
     assert_eq!(
-        query_scalar(&mut s, "SELECT IF(0, 10 / 0, 42)"),
-        Value::BigInt(42)
+        query_scalar(&mut s, "SELECT IF(0, 10 / 0, 42)").to_string(),
+        "42"
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT IF(NULL, 't', 'f')"),

@@ -10,6 +10,7 @@ mod json_table;
 mod non_strict;
 mod operators;
 mod ordered;
+mod result_type;
 mod rollup;
 mod row_subquery;
 mod scan;
@@ -105,6 +106,7 @@ use crate::types::{
     truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
+use self::result_type::{CommonType, Digits, as_result_type, is_not_text};
 mod join_pipeline;
 use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};
 
@@ -3184,7 +3186,7 @@ impl GroupKey {
     fn with_collation(val: Value, collation: Collation) -> Self {
         // `GROUP BY` and `DISTINCT` compare quotients as they are shown, as MySQL does.
         let val = match val {
-            Value::Decimal(d) if d.has_hidden() => Value::Decimal(d.rounded()),
+            Value::Decimal(d) => Value::Decimal(d.materialized()),
             other => other,
         };
         Self { val, collation }
@@ -11092,12 +11094,13 @@ fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlE
             Ok(JsonValue::Double(normalize_f64(*f)))
         }
         EvalValue::Decimal(d) => {
+            let d = d.unpadded();
             if d.scale() == 0
                 && let Ok(i) = i64::try_from(d.unscaled())
             {
                 Ok(JsonValue::Int(i))
             } else {
-                Ok(JsonValue::Decimal(*d))
+                Ok(JsonValue::Decimal(d))
             }
         }
         EvalValue::Date(days) => Ok(JsonValue::String(format_date(*days))),
@@ -14186,86 +14189,6 @@ fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
     }
 }
 
-/// `CASE`, `IF`, `IFNULL` and `COALESCE` have one result type. Returns the collation of the first
-/// string among the `branches`, which makes all results strings.
-fn text_result_collation<'e: 'x, 'x>(
-    branches: impl Iterator<Item = &'x Expr<'e>>,
-    derive: &mut dyn FnMut(&Expr<'_>) -> Result<DerivedCollation, SqlError>,
-) -> Result<Option<Collation>, SqlError> {
-    for branch in branches {
-        // Literals that are not strings need no lookup, which the interpreter repeats per row.
-        // MySQL types a parameter from the other results, so it does not decide the type either.
-        if matches!(
-            branch.kind,
-            ExprKind::NullLit
-                | ExprKind::BoolLit(_)
-                | ExprKind::IntLit(_)
-                | ExprKind::DecLit(_)
-                | ExprKind::Placeholder(_)
-        ) {
-            continue;
-        }
-        let c = derive(branch)?;
-        if c.coercibility < Coercibility::Numeric {
-            return Ok(Some(c.collation));
-        }
-    }
-    Ok(None)
-}
-
-/// Whether a value has to be converted where the result is a string.
-fn is_not_text(val: &EvalValue<'_>) -> bool {
-    !matches!(
-        val,
-        EvalValue::Null
-            | EvalValue::Text(_)
-            | EvalValue::Bytes(_)
-            | EvalValue::RawStringBytes(_)
-            | EvalValue::Json(_)
-            | EvalValue::Bit { .. }
-    )
-}
-
-/// A number, date or `ENUM` / `SET` member as a string, so that it compares, sorts and groups with
-/// the other results of the same expression.
-fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
-    if !is_not_text(&val) {
-        return val;
-    }
-    let text = match val {
-        EvalValue::Bool(b) => u8::from(b).to_string(),
-        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => label.into_owned(),
-        other => eval_value_to_string(&other),
-    };
-    if collation == Collation::Binary {
-        EvalValue::Bytes(Cow::Owned(text.into_bytes()))
-    } else {
-        EvalValue::Text(Cow::Owned(text))
-    }
-}
-
-/// Converts the value of one of the `branches` to the result type of the whole expression.
-fn as_result_type<'a, 'e: 'x, 'x>(
-    val: EvalValue<'a>,
-    branches: impl Iterator<Item = &'x Expr<'e>>,
-    scope: Option<&QueryScope>,
-    aliases: Option<&AliasMap<'_>>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
-) -> Result<EvalValue<'a>, SqlError> {
-    if !is_not_text(&val) {
-        return Ok(val);
-    }
-    let collation = text_result_collation(branches, &mut |e| {
-        operand_collation(e, scope, aliases, ctx, params, subq)
-    })?;
-    Ok(match collation {
-        Some(collation) => as_text_result(val, collation),
-        None => val,
-    })
-}
-
 #[inline]
 fn eval_as_f64(val: &EvalValue<'_>) -> Option<f64> {
     match val {
@@ -14497,7 +14420,7 @@ fn eval_scalar_func<'a>(
             for i in 0..args.len() {
                 let v = call.value(i)?;
                 if !matches!(v, EvalValue::Null) {
-                    return call.result(v, 0);
+                    return call.result(v, 0, Digits::OfType);
                 }
             }
             Ok(EvalValue::Null)
@@ -14509,7 +14432,7 @@ fn eval_scalar_func<'a>(
             } else {
                 a
             };
-            call.result(val, 0)
+            call.result(val, 0, Digits::OfType)
         }
         ScalarFunc::NullIf => {
             let c0 = call.collation(0)?;
@@ -14555,7 +14478,7 @@ fn eval_scalar_func<'a>(
                 EvalValue::RawStringBytes(_) => false,
             };
             let val = call.value(if is_true { 1 } else { 2 })?;
-            call.result(val, 1)
+            call.result(val, 1, Digits::OfBranch)
         }
         ScalarFunc::Lower | ScalarFunc::Upper => {
             let v = call.value(0)?;
@@ -15953,7 +15876,16 @@ fn eval_expr_with_upsert<'a>(
                 .iter()
                 .map(|(_, then_expr)| then_expr)
                 .chain(else_expr.as_deref());
-            as_result_type(val, branches, scope, aliases, ctx, params, &mut subq)
+            as_result_type(
+                val,
+                branches,
+                Digits::OfBranch,
+                scope,
+                aliases,
+                ctx,
+                params,
+                &mut subq,
+            )
         }
         ExprKind::FuncCall { name, args } => {
             // Outside an upsert, the registry's `VALUES` gives `NULL`.
@@ -16897,6 +16829,7 @@ fn eval_aggregate(
             }
             Ok(match best {
                 None | Some(Value::Null) => EvalValue::Null,
+                Some(Value::Decimal(d)) => EvalValue::Decimal(d.with_all_digits()),
                 Some(v) => value_to_eval(&v).into_owned(),
             })
         }
@@ -17230,13 +17163,16 @@ fn eval_projected_with_subq<'a>(
                 let typed = as_result_type(
                     value_to_eval(&v),
                     args.iter(),
+                    Digits::OfType,
                     scope,
                     aliases,
                     ctx,
                     params,
                     &mut subq,
                 )?;
-                if matches!(typed, EvalValue::Text(_) | EvalValue::Bytes(_)) {
+                if matches!(typed, EvalValue::Decimal(_))
+                    || std::mem::discriminant(&typed) != std::mem::discriminant(&value_to_eval(&v))
+                {
                     return typed.to_sql_value(expr.span);
                 }
             }
@@ -26270,14 +26206,14 @@ pub fn client_rows(columns: Vec<ColumnMeta>, mut rows: Vec<Vec<Value>>) -> Query
 /// only the shown digits of a quotient.
 fn as_materialized(v: EvalValue<'_>) -> EvalValue<'_> {
     match v {
-        EvalValue::Decimal(d) if d.has_hidden() => EvalValue::Decimal(d.rounded()),
+        EvalValue::Decimal(d) => EvalValue::Decimal(d.materialized()),
         other => other,
     }
 }
 
 fn materialized_value(v: Value) -> Value {
     match v {
-        Value::Decimal(d) if d.has_hidden() => Value::Decimal(d.rounded()),
+        Value::Decimal(d) => Value::Decimal(d.materialized()),
         other => other,
     }
 }
@@ -28698,6 +28634,13 @@ fn execute_select_once(
         } else {
             Vec::new()
         };
+    if !stmt.group_by.is_empty() || stmt.distinct {
+        for value in rows_with_keys.iter_mut().flat_map(|(row, _)| row) {
+            if let Value::Decimal(d) = value {
+                *d = d.with_all_digits();
+            }
+        }
+    }
     let will_spill_distinct = stmt.distinct
         && ctx.spill_arena.is_some()
         && estimate_pairs_bytes(&rows_with_keys) > tmp_limit;

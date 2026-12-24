@@ -10,24 +10,11 @@ audit fixes, and the three commits of the cloud branch `main-i8o87i` (lost datab
 directories, `mysqldump` import). All of those branches are ancestors of this one, so nothing has to
 be fetched from them.
 
-**The merged code compiles, and `cargo fmt --check` and `cargo clippy --all-targets` are clean. The
-tests have not run on it.** Before the last five merges the full suite passed (751 tests); the merged
-branches passed most of their own tests on their own. The tree now has about 880 tests.
+## State of the tests
 
-## First steps
-
-1. Run the whole test suite: `cargo test --workspace --locked`. Expect failures where two branches
-   meet, and fix them before anything else. Most likely places:
-   - triggers together with the new statement forms: `INSERT ... VALUES (1, a + 1)`, `VALUES ... AS
-     v(x, y)`, `UPDATE IGNORE`, `DELETE IGNORE`, non-strict `sql_mode`, prepared `EXECUTE`;
-   - cross-session `LOCK TABLES` together with `CREATE TABLE ... SELECT`, `CHECK`/`OPTIMIZE TABLE`,
-     `SHOW ... WHERE` and `START TRANSACTION READ ONLY`;
-   - `ALTER TABLE` with several actions where one adds or changes a generated column;
-   - `SHOW CREATE TABLE` and `rustsql dump` of tables that have both index attributes (`DESC`,
-     `INVISIBLE`, comments) and prefix, functional or `FULLTEXT` keys;
-   - messages and column positions in tests: `EXPLAIN` has 12 columns, and the unsupported-feature
-     message now starts with "Stored routines and events".
-2. Run the ignored and long tests, then the comparison with MySQL 8.4, then the benchmarks.
+The full suite passes on Linux: 890 tests in 57 binaries, none ignored, debug build, 2026-12-24.
+`review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
+Windows have not been run since the merges, and neither has a release build of the tests.
 
 ## Decisions made while merging
 
@@ -59,13 +46,23 @@ branches passed most of their own tests on their own. The tree now has about 880
   session's time zone. Sessions with different `time_zone` values can compute different keys for one
   row, so an update or delete may miss the entry. Compute these in UTC, or reject such expressions as
   MySQL does for time-zone dependent ones.
-- `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)` may return a wrong result (seen once by the random
-  query comparison, not yet reduced).
+- `LAG` and `LEAD` with a default print the digits of the value, not of the common type of both
+  (`LAG(int_column, 1, 1.5)` gives `1`, MySQL gives `1.0`).
+- `SHOW TRIGGERS` quotes the definer and prints six fraction digits in `Created`, `SHOW CREATE VIEW`
+  leaves out `ALGORITHM`, `DEFINER` and `SQL SECURITY`, and `SHOW CREATE TABLE` leaves out
+  `DEFAULT NULL` for a `JSON` column.
 - Generated-column and index expressions are parsed again for every row
   (`compute_generated_columns`, `materialize_virtual_columns_storage`, `eval_index_expr_value`).
 - A trigger's `INSERT` path evaluates `VALUES` without the columns set earlier in the row.
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
+
+## Not a problem
+
+- `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)`: the rows were right. MySQL 8.4.2 is wrong here
+  unless `optimizer_switch='semijoin=off'`; all differences found by the random comparison went away
+  with it. `tests/audit_result_types.rs` pins the correct rows. Run the comparison with semi-joins
+  off, or it reports these again.
 
 ## Still slower than MySQL 8.4
 
@@ -106,7 +103,7 @@ details.
 - A security review of authentication, privileges, TLS and hostile input.
 - Limits on page memory, and the remaining places that hold the catalog lock for long.
 - `README.md` and `CHANGELOG.md` for the merged features.
-- Runs on Linux and macOS, and power-loss evidence.
+- Runs on macOS and Windows, and power-loss evidence.
 
 ## Needs the owner's decision
 

@@ -64,7 +64,13 @@ pub struct DecimalVal {
     bytes: [u8; 16],
     scale: u8,
     hidden: u8,
+    /// How many of the last digits are zeros that were added for the type of a `COALESCE`,
+    /// `IFNULL`, `IF` or `CASE`, plus [`QUIET`] if they are not printed.
+    padding: u8,
 }
+
+/// See [`DecimalVal::padded`].
+const QUIET: u8 = 0x80;
 
 impl DecimalVal {
     #[inline]
@@ -73,6 +79,7 @@ impl DecimalVal {
             bytes: unscaled.to_le_bytes(),
             scale,
             hidden: 0,
+            padding: 0,
         }
     }
 
@@ -83,6 +90,7 @@ impl DecimalVal {
             bytes: unscaled.to_le_bytes(),
             scale,
             hidden: scale.saturating_sub(shown),
+            padding: 0,
         }
     }
 
@@ -113,7 +121,66 @@ impl DecimalVal {
     /// stored in a string column or a user variable).
     #[inline]
     pub const fn unhidden(self) -> Self {
-        Self::new(self.unscaled(), self.scale)
+        Self { hidden: 0, ..self }
+    }
+
+    /// The same number as a result with `scale` fraction digits, as far as they fit. If `quiet`,
+    /// it is still printed with the digits it had, until it is [materialized](Self::materialized).
+    #[must_use]
+    pub fn padded(self, scale: u8, quiet: bool) -> Self {
+        if self.shown_scale() >= scale {
+            return self;
+        }
+        let more = scale.saturating_sub(self.scale);
+        match self.unscaled().checked_mul(pow10_i128(more)) {
+            Some(n) if self.hidden == 0 => Self {
+                padding: (self.padding & !QUIET) + more + if quiet { QUIET } else { 0 },
+                ..Self::new(n, self.scale + more)
+            },
+            Some(n) => Self::with_shown(n, self.scale + more, scale),
+            None => self,
+        }
+    }
+
+    /// The number without the digits that [`padded`](Self::padded) added.
+    #[must_use]
+    pub fn unpadded(self) -> Self {
+        let padding = self.padding & !QUIET;
+        if padding == 0 {
+            return self;
+        }
+        Self::new(self.unscaled() / pow10_i128(padding), self.scale - padding)
+    }
+
+    /// The number with exactly the digits that are printed.
+    #[inline]
+    #[must_use]
+    pub fn printed(self) -> Self {
+        if self.padding & QUIET != 0 {
+            self.unpadded()
+        } else {
+            self.materialized()
+        }
+    }
+
+    /// The same number, printed with the digits that [`padded`](Self::padded) added.
+    #[inline]
+    #[must_use]
+    pub const fn with_all_digits(self) -> Self {
+        Self {
+            padding: self.padding & !QUIET,
+            ..self
+        }
+    }
+
+    /// The number as a temporary table keeps it, with exactly the digits of its type.
+    #[inline]
+    #[must_use]
+    pub fn materialized(self) -> Self {
+        Self {
+            padding: 0,
+            ..self.rounded()
+        }
     }
 
     /// The result of an operation. As in MySQL, a computed zero keeps no hidden digits.
@@ -693,8 +760,8 @@ impl fmt::Debug for DecimalVal {
 
 impl fmt::Display for DecimalVal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.hidden != 0 {
-            return self.rounded().fmt(f);
+        if self.hidden != 0 || self.padding & QUIET != 0 {
+            return self.printed().fmt(f);
         }
         let raw = self.unscaled();
         if raw < 0 {
