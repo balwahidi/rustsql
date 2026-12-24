@@ -302,6 +302,20 @@ pub(super) struct Scan<'a> {
     pub(super) needed: Option<u64>,
 }
 
+/// `visit`, with the canonical key of every row noted if `noted`.
+fn noting<'f>(
+    table: &'f str,
+    noted: bool,
+    visit: &'f mut dyn FnMut(RowRef<'_>) -> Result<bool, SqlError>,
+) -> impl FnMut(RowRef<'_>) -> Result<bool, SqlError> + 'f {
+    move |row| {
+        if noted {
+            read_log::note_key(table, row.key);
+        }
+        visit(row)
+    }
+}
+
 /// A read of an index.
 struct IndexRead<'a> {
     idx_pos: usize,
@@ -402,6 +416,7 @@ impl Scan<'_> {
                     return Ok(false);
                 };
                 if changes.is_none()
+                    && !read_log::recording()
                     && let QueryStore::Persistent { store, overlay, .. } = store
                 {
                     let columns = &self.bt.schema.columns;
@@ -489,6 +504,12 @@ impl Scan<'_> {
         let schema = &self.bt.schema;
         let columns = &schema.columns;
         let key_columns = primary_key_columns(schema);
+        let mut noted = read_log::recording();
+        if noted && !read_log::has_row_keys(schema) {
+            read_log::note_whole(name);
+            noted = false;
+        }
+        let mut last_key = Vec::new();
         let mut starts = Vec::with_capacity(width);
         let mut merge = changes.map(|c| ChangeMerge::new(c, range));
         let mut stopped = false;
@@ -500,7 +521,7 @@ impl Scan<'_> {
                 let mut visit_entry = |key: &[u8], bytes: &[u8]| -> Result<bool, SqlError> {
                     if let Some(merge) = &mut merge {
                         let step = if in_key_order {
-                            merge.before(key, visit)?
+                            merge.before(key, &mut noting(name, noted, visit))?
                         } else {
                             let row = decode_row_projected(bytes, columns, key_columns, None)?;
                             merge.unordered(schema, &row.unwrap_or_default())?
@@ -509,6 +530,16 @@ impl Scan<'_> {
                             Step::Visit => {}
                             Step::Skip => return Ok(true),
                             Step::Stop => return Ok(false),
+                        }
+                    }
+                    if noted {
+                        last_key.clear();
+                        last_key.extend_from_slice(key);
+                        if in_key_order {
+                            read_log::note_key(name, key);
+                        } else {
+                            let row = decode_row_projected(bytes, columns, key_columns, None)?;
+                            read_log::note_row(name, schema, &row.unwrap_or_default())?;
                         }
                     }
                     let row = RowRef::encoded(bytes, columns, self.needed, width, &mut starts)?;
@@ -542,9 +573,15 @@ impl Scan<'_> {
                     for (key, row) in table.rows.range::<[u8], _>(bounds) {
                         let step = match merge.as_mut() {
                             None => Step::Visit,
-                            Some(merge) if in_key_order => merge.before(key, visit)?,
+                            Some(merge) if in_key_order => {
+                                merge.before(key, &mut noting(name, noted, visit))?
+                            }
                             Some(merge) => merge.unordered(schema, row)?,
                         };
+                        if noted && matches!(step, Step::Visit) {
+                            last_key.clone_from(key);
+                            read_log::note_row(name, schema, row)?;
+                        }
                         let go_on = match step {
                             Step::Visit => visit(RowRef::values(row).at(key))?,
                             Step::Skip => true,
@@ -558,7 +595,13 @@ impl Scan<'_> {
                 }
             }
         }
-        Ok(!stopped && merge.map_or(Ok(true), |m| m.rest(visit))?)
+        let went_on =
+            !stopped && merge.map_or(Ok(true), |m| m.rest(&mut noting(name, noted, visit)))?;
+        if noted && (!went_on || range.end.is_none()) {
+            let stopped_at = (!went_on).then_some(last_key.as_slice());
+            read_log::note_scan(name, range.start.as_deref(), stopped_at);
+        }
+        Ok(went_on)
     }
 
     /// The index that is read, instead of the table or to find rows of it.
@@ -1378,6 +1421,7 @@ impl<'e> Node<'e> {
                     upsert: None,
                     subq: None,
                     compiled: Some(&RowArgs { call, row, env }),
+                    memory: None,
                 },
             ),
             Self::Native(native, span) => {

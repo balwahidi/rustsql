@@ -742,6 +742,12 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         c_local.query_rows("SELECT name FROM items WHERE id = 0"),
         vec![vec![Some("Name".into())]]
     );
+    // With REPLACE a bad value is an error, which keeps the connection alive.
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'bad.tsv' REPLACE INTO TABLE items",
+        &[bad],
+    );
+    assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
     // An error that is left after the data is sent as one, and the connection goes on.
     c_local.query_ok(
         "CREATE TRIGGER refuse BEFORE INSERT ON items FOR EACH ROW SIGNAL SQLSTATE '45000'",

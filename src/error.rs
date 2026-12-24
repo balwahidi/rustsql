@@ -1346,6 +1346,16 @@ impl SqlError {
         )
     }
 
+    pub fn duplicate_foreign_key_name(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1826,
+            "HY000",
+            format!("Duplicate foreign key constraint name '{name}'"),
+            None,
+        )
+    }
+
     pub fn constraint_does_not_exist(name: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
