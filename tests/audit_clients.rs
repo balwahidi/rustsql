@@ -365,3 +365,25 @@ fn names_among_other_assignments() {
     run(&mut s, &["CREATE TABLE b (f BOOLEAN)"]);
     check(&mut s, "SHOW COLUMNS FROM b", &["f,tinyint(1),YES,,NULL,"]);
 }
+
+#[test]
+fn information_schema_columns_that_orms_select() {
+    let mut s = Session::new();
+    run(&mut s, &["CREATE TABLE t (id INT PRIMARY KEY, a INT)"]);
+    check(
+        &mut s,
+        "SELECT data_length + index_length, table_comment FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_name = 't'",
+        &["0,"],
+    );
+    check(
+        &mut s,
+        "SELECT generation_expression, srs_id FROM information_schema.columns \
+         WHERE table_schema = DATABASE() AND table_name = 't' AND column_name = 'a'",
+        &[",NULL"],
+    );
+    rows(
+        &mut s,
+        "SELECT column_name FROM information_schema.column_statistics",
+    );
+}
