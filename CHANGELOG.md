@@ -20,6 +20,9 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - **Replication, point-in-time recovery and hot backup:** asynchronous replicas (`--replica-of`, `replica-init`, `replica-promote`), a WAL archive with `restore --target-time | --target-lsn | --target-tx`, and `BACKUP DATABASE TO` while the server runs.
 - **Network:** `--bind-address` with TLS required beyond the loopback interface unless plaintext is allowed on purpose, IPv6, client certificates, and hosts in account names.
 - **SQL:** temporary tables, invisible columns, triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
+- **SQL that MySQL 8.4 has:** writing through views, subqueries in `ON DUPLICATE KEY UPDATE`, `FOR UPDATE OF`, `DEFAULT (expr)` over other columns, `CHECK ... NOT ENFORCED`, and index keys of up to 3,072 bytes.
+- **Accounts:** the privileges of MySQL 8.4 down to single columns, `SET PASSWORD`, expired passwords, locked accounts and `SHOW CREATE USER`.
+- **Limits:** the memory of one query and of all queries together (`--max-query-memory-bytes`, `--max-total-query-memory-bytes`). `LOAD DATA` reads files of any size without holding them in memory.
 - **Import:** files written by MySQL 8.4 `mysqldump` load with `rustsql import` and through the `mysql` client.
 - **Operation:** Prometheus metrics, a slow-query log, statement digests, an event log on stderr, `CHECK TABLE`, `SHUTDOWN` and optimizer statistics (`ANALYZE TABLE`).
 - `tools/compare`: scripts that run the same statements, random queries, crashes and benchmarks on RustSQL and MySQL 8.4 and compare the results.
@@ -38,6 +41,8 @@ Durability:
 
 Transactions:
 - `UPDATE`, `DELETE` and the statements of triggers read the latest rows under `REPEATABLE READ`, as in MySQL, so that no update of another transaction is lost.
+- Statements that read rows to write others lock what they read under `REPEATABLE READ` and `SERIALIZABLE`, and a write of a unique value that an open transaction is removing waits instead of failing.
+- `SIGTERM` and `Ctrl+C` stop the server cleanly on Unix.
 - A transaction that gets a lock from one that is committing sees all of that commit.
 
 Results. Several thousand expressions and random queries were compared with MySQL 8.4.10; among the errors found and fixed:
