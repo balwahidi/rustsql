@@ -49,6 +49,7 @@ mod column_extra;
 mod constraint_names;
 mod create_like;
 mod ctas;
+mod key_lengths;
 mod maintenance;
 mod metadata_access;
 pub(crate) use column_extra::column_extra;
@@ -78,6 +79,10 @@ mod view_access;
 mod view_names;
 pub(crate) use alter_syntax::{Reshape, reshape};
 use constraint_names::{check_constraint_names, check_renamed_constraints, name_foreign_keys};
+pub(crate) use key_lengths::limit_index;
+use key_lengths::{
+    check_primary_key, limit_added_unique, limit_all_keys, limit_keys_of_column, shorter_prefix,
+};
 
 use crate::exec::lock_clauses;
 use crate::exec::other_tables;
@@ -125,7 +130,7 @@ use crate::spill::{
     estimate_row_bytes,
 };
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
-use crate::storage::format::{MAX_KEY_BYTES, StorageError, decode_u64_key, next_prefix_key};
+use crate::storage::format::{StorageError, decode_u64_key, next_prefix_key};
 use crate::storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, MetadataWriteGuard,
     SchemaReadGuard, SchemaWriteGuard, TableLockKey, TableLockManager, TableLockMode,
@@ -139,7 +144,7 @@ use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
     KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, WireTextRowBatch,
     build_secondary_index_key_for_def, encode_index_prefix_for_def, encode_raw_pk,
-    encode_raw_pk_val, select_layout_mode, update_keeps_index_entry,
+    encode_raw_pk_val, update_keeps_index_entry,
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, lob_max_bytes, lob_type_name,
@@ -13549,7 +13554,7 @@ impl Session {
                         &overlay,
                         &target.storage_key,
                         stmt,
-                        self.config.no_backslash_escapes,
+                        &self.config,
                     )?;
                     let index_name = index.name.clone();
                     store
@@ -13580,12 +13585,7 @@ impl Session {
                         &host,
                         false,
                     )?;
-                    exec_create_index_in_memory(
-                        tables,
-                        &target.storage_key,
-                        stmt,
-                        self.config.no_backslash_escapes,
-                    )?;
+                    exec_create_index_in_memory(tables, &target.storage_key, stmt, &self.config)?;
                     cat.remove_in_memory_table_stats(&target.storage_key);
                     cat.bump_schema_version();
                 }
@@ -13631,7 +13631,7 @@ impl Session {
                             &overlay,
                             &target.storage_key,
                             stmt,
-                            self.config.no_backslash_escapes,
+                            &self.config,
                         )?;
                         let index_name = index.name.clone();
                         store
@@ -13665,7 +13665,7 @@ impl Session {
                             tables,
                             &target.storage_key,
                             stmt,
-                            self.config.no_backslash_escapes,
+                            &self.config,
                         )?;
                         cat.remove_in_memory_table_stats(&target.storage_key);
                         (target.storage_key, None)
@@ -22321,48 +22321,6 @@ fn validate_key_column_type(col: &ColumnDef, span: Option<Span>) -> Result<(), S
     }
 }
 
-fn estimate_index_col_bytes(col_type: ColumnType, prefix_len: Option<u32>) -> usize {
-    // Account conservatively for 1-byte NULL tag, escaping/sort-key growth, and 2-byte terminator.
-    match prefix_len {
-        None => match col_type {
-            ColumnType::Char(n) | ColumnType::Varchar(n) => 1usize
-                .saturating_add((n as usize).saturating_mul(4))
-                .saturating_add(2),
-            ColumnType::Binary(n) | ColumnType::VarBinary(n) => 1usize
-                .saturating_add((n as usize).saturating_mul(2))
-                .saturating_add(2),
-            ColumnType::Text => MAX_KEY_BYTES.saturating_add(1),
-            ColumnType::Decimal { .. } => 17,
-            _ => 9,
-        },
-        Some(n) => match col_type {
-            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => 1usize
-                .saturating_add((n as usize).saturating_mul(4))
-                .saturating_add(2),
-            ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob => 1usize
-                .saturating_add((n as usize).saturating_mul(2))
-                .saturating_add(2),
-            _ => 9,
-        },
-    }
-}
-
-fn estimate_table_locator_bytes(schema: &TableSchema) -> usize {
-    if select_layout_mode(schema) != TableLayoutMode::Clustered {
-        return 8;
-    }
-    let col = &schema.columns[schema.pk_cols()[0]];
-    let est = match col.col_type {
-        ColumnType::Char(n) | ColumnType::Varchar(n) => {
-            (n as usize).saturating_mul(4).saturating_add(2)
-        }
-        ColumnType::Binary(n) | ColumnType::VarBinary(n) => (n as usize).saturating_add(2),
-        ColumnType::Decimal { .. } => 16,
-        _ => 8,
-    };
-    est.max(8)
-}
-
 pub(crate) fn validate_index_key_parts(
     schema: &TableSchema,
     name: Option<&Ident<'_>>,
@@ -22373,14 +22331,10 @@ pub(crate) fn validate_index_key_parts(
     let name = name.map_or("functional_index", |n| n.name.as_ref());
     let mut parts = Vec::with_capacity(key_parts_ast.len());
     let mut col_indices = Vec::new();
-    let mut has_prefix_or_expr = false;
-    let mut byte_budget: usize = 0;
-    let mut first_span: Option<Span> = None;
 
     for part in key_parts_ast {
         match part {
             IndexKeyPartAst::Column { ident, prefix_len } => {
-                first_span.get_or_insert(ident.span);
                 let (pos, col_def) = schema.find_column(ident.name.as_ref()).ok_or_else(|| {
                     SqlError::unknown_column(ident.name.as_ref(), "key list", Some(ident.span))
                 })?;
@@ -22415,16 +22369,11 @@ pub(crate) fn validate_index_key_parts(
                     }
                 } else {
                     match prefix_len {
-                        None => {
-                            validate_key_column_type(col_def, Some(ident.span))?;
-                            byte_budget = byte_budget
-                                .saturating_add(estimate_index_col_bytes(col_def.col_type, None));
-                        }
+                        None => validate_key_column_type(col_def, Some(ident.span))?,
                         Some(0) => {
                             return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
                         }
                         Some(n) => {
-                            has_prefix_or_expr = true;
                             let n = *n;
                             let valid = match col_def.col_type {
                                 ColumnType::Char(max_n)
@@ -22437,17 +22386,13 @@ pub(crate) fn validate_index_key_parts(
                             if !valid {
                                 return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
                             }
-                            byte_budget = byte_budget.saturating_add(estimate_index_col_bytes(
-                                col_def.col_type,
-                                Some(n),
-                            ));
                         }
                     }
                 }
                 col_indices.push(pos);
                 parts.push(IndexKeyPart::Column {
                     col_idx: pos,
-                    prefix_len: *prefix_len,
+                    prefix_len: shorter_prefix(col_def, *prefix_len),
                 });
             }
             IndexKeyPartAst::Expr {
@@ -22455,7 +22400,6 @@ pub(crate) fn validate_index_key_parts(
                 expr_sql,
                 span,
             } => {
-                first_span.get_or_insert(*span);
                 if kind == IndexKind::Fulltext {
                     return Err(SqlError::incorrect_usage(
                         "FULLTEXT",
@@ -22463,15 +22407,12 @@ pub(crate) fn validate_index_key_parts(
                         Some(*span),
                     ));
                 }
-                has_prefix_or_expr = true;
                 let _refs = validate_deterministic_expr(
                     expr,
                     Some(schema),
                     &DeterministicExprContext::FunctionalIndex(name),
                 )?;
                 let (inferred_type, collation) = infer_functional_index_expr_type(schema, expr)?;
-                byte_budget =
-                    byte_budget.saturating_add(estimate_index_col_bytes(inferred_type, None));
                 let canonical_sql =
                     canonicalize_check_constraint_sql(expr_sql.as_ref(), no_backslash_escapes);
                 parts.push(IndexKeyPart::Expr {
@@ -22480,13 +22421,6 @@ pub(crate) fn validate_index_key_parts(
                     collation,
                 });
             }
-        }
-    }
-
-    if kind == IndexKind::BTree && has_prefix_or_expr {
-        let total_budget = byte_budget.saturating_add(estimate_table_locator_bytes(schema));
-        if total_budget > MAX_KEY_BYTES {
-            return Err(SqlError::key_too_long(MAX_KEY_BYTES, first_span));
         }
     }
 
@@ -23370,6 +23304,7 @@ fn validate_create_table_local<'a>(
         }
     }
     alter_plan::check_visible_column(&schema)?;
+    limit_all_keys(&mut schema, ctx.config, stmt.table.span())?;
     if !stmt.table_pk.is_empty() {
         set_checked_index_extra(&mut schema, "PRIMARY", &stmt.primary_extra)?;
     }
@@ -23409,14 +23344,17 @@ fn validate_create_table_local<'a>(
                 allocate_auto_index_name(base, &schema.indexes)
             }
         };
-        schema.indexes.push(IndexDef {
+        let mut index = IndexDef {
             name: idx_name.clone(),
             columns: col_indices,
             unique: tidx.unique,
             root_page_id: 0,
             kind: tidx.kind,
             key_parts,
-        });
+        };
+        let span = tidx.name.as_ref().map_or(stmt.table.span(), |n| n.span);
+        limit_index(&schema, &mut index, ctx.config, span)?;
+        schema.indexes.push(index);
         set_checked_index_extra(&mut schema, &idx_name, &tidx.extra)?;
     }
 
@@ -23466,7 +23404,7 @@ fn finalize_create_table_fks(
 fn build_validated_index_def(
     schema: &TableSchema,
     stmt: &CreateIndexStmt<'_>,
-    no_backslash_escapes: bool,
+    config: &SessionConfig,
 ) -> Result<IndexDef, SqlError> {
     let idx_name = stmt.name.name.as_ref();
     if idx_name.eq_ignore_ascii_case("PRIMARY") || schema.find_index(idx_name).is_some() {
@@ -23477,16 +23415,18 @@ fn build_validated_index_def(
         Some(&stmt.name),
         &stmt.key_parts,
         stmt.kind,
-        no_backslash_escapes,
+        config.no_backslash_escapes,
     )?;
-    Ok(IndexDef {
+    let mut index = IndexDef {
         name: idx_name.to_owned(),
         columns: cols,
         unique: stmt.unique,
         root_page_id: 0,
         kind: stmt.kind,
         key_parts,
-    })
+    };
+    limit_index(schema, &mut index, config, stmt.name.span)?;
+    Ok(index)
 }
 
 pub(crate) fn validate_unique_backfill_rows(
@@ -23516,14 +23456,14 @@ fn validate_and_check_create_index_persistent(
     overlay: &TxOverlay,
     storage_key: &str,
     stmt: &CreateIndexStmt<'_>,
-    no_backslash_escapes: bool,
+    config: &SessionConfig,
 ) -> Result<IndexDef, SqlError> {
     let schema = overlay
         .staged_entries
         .get(storage_key)
         .map(|e| e.schema.clone())
         .ok_or_else(|| SqlError::unknown_table(stmt.table.table_name(), Some(stmt.table.span())))?;
-    let index = build_validated_index_def(&schema, stmt, no_backslash_escapes)?;
+    let index = build_validated_index_def(&schema, stmt, config)?;
     if index.unique {
         let existing: Vec<Vec<Value>> = store
             .scan_rows_in_tx(Some(overlay), storage_key)
@@ -23540,12 +23480,12 @@ fn exec_create_index_in_memory(
     tables: &mut BTreeMap<String, Table>,
     storage_key: &str,
     stmt: &CreateIndexStmt<'_>,
-    no_backslash_escapes: bool,
+    config: &SessionConfig,
 ) -> Result<(), SqlError> {
     let table = tables
         .get(storage_key)
         .ok_or_else(|| SqlError::unknown_table(stmt.table.table_name(), Some(stmt.table.span())))?;
-    let index = build_validated_index_def(&table.schema, stmt, no_backslash_escapes)?;
+    let index = build_validated_index_def(&table.schema, stmt, config)?;
     if index.unique {
         let rows: Vec<Vec<Value>> = table.rows.values().cloned().collect();
         validate_unique_backfill_rows(&table.schema, &index, &rows)?;
@@ -23603,10 +23543,16 @@ fn build_index_def_for_alter(
     key_parts_ast: &[IndexKeyPartAst<'_>],
     unique: bool,
     kind: IndexKind,
-    no_backslash_escapes: bool,
+    span: Span,
+    config: &SessionConfig,
 ) -> Result<IndexDef, SqlError> {
-    let (key_parts, cols) =
-        validate_index_key_parts(schema, name, key_parts_ast, kind, no_backslash_escapes)?;
+    let (key_parts, cols) = validate_index_key_parts(
+        schema,
+        name,
+        key_parts_ast,
+        kind,
+        config.no_backslash_escapes,
+    )?;
     let idx_name = match name {
         Some(ident) => {
             if ident.name.eq_ignore_ascii_case("PRIMARY")
@@ -23626,14 +23572,16 @@ fn build_index_def_for_alter(
             allocate_auto_index_name(base, &schema.indexes)
         }
     };
-    Ok(IndexDef {
+    let mut index = IndexDef {
         name: idx_name,
         columns: cols,
         unique,
         root_page_id: 0,
         kind,
         key_parts,
-    })
+    };
+    limit_index(schema, &mut index, config, span)?;
+    Ok(index)
 }
 
 fn validate_drop_column_safety(
@@ -24224,46 +24172,23 @@ pub(crate) fn plan_modify_or_change_column(
         Some(new_col_ast.name.span),
     )?;
 
-    // Validate FULLTEXT and prefix indexes referencing `col_idx`.
+    // Validate FULLTEXT indexes referencing `col_idx`.
     for ix in &new_schema.indexes {
-        if ix.is_fulltext() {
-            if ix.columns.contains(&col_idx) {
-                if new_col_def.is_virtual() {
-                    return Err(SqlError::generated_col_unsupported(
-                        "FULLTEXT index on virtual generated column",
-                        Some(new_col_ast.name.span),
-                    ));
-                }
-                if !matches!(
-                    new_col_def.col_type,
-                    ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
-                ) {
-                    return Err(SqlError::fulltext_bad_column(
-                        &new_col_def.name,
-                        Some(new_col_ast.name.span),
-                    ));
-                }
+        if ix.is_fulltext() && ix.columns.contains(&col_idx) {
+            if new_col_def.is_virtual() {
+                return Err(SqlError::generated_col_unsupported(
+                    "FULLTEXT index on virtual generated column",
+                    Some(new_col_ast.name.span),
+                ));
             }
-            continue;
-        }
-        for part in &ix.key_parts {
-            if let IndexKeyPart::Column {
-                col_idx: c,
-                prefix_len: Some(n),
-            } = part
-                && *c == col_idx
-            {
-                let valid = match new_col_def.col_type {
-                    ColumnType::Char(max_n)
-                    | ColumnType::Varchar(max_n)
-                    | ColumnType::Binary(max_n)
-                    | ColumnType::VarBinary(max_n) => *n <= max_n,
-                    ColumnType::Text | ColumnType::Blob => true,
-                    _ => false,
-                };
-                if !valid {
-                    return Err(SqlError::wrong_sub_part_key(Some(new_col_ast.name.span)));
-                }
+            if !matches!(
+                new_col_def.col_type,
+                ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
+            ) {
+                return Err(SqlError::fulltext_bad_column(
+                    &new_col_def.name,
+                    Some(new_col_ast.name.span),
+                ));
             }
         }
     }
@@ -24526,56 +24451,28 @@ pub(crate) fn plan_modify_or_change_column(
             if idx.is_fulltext() {
                 continue;
             }
-            let mut has_expr_or_prefix = false;
-            let mut byte_budget: usize = 0;
             for part in &mut idx.key_parts {
-                match part {
-                    IndexKeyPart::Column {
-                        col_idx: c,
-                        prefix_len,
-                    } => {
-                        if prefix_len.is_some() {
-                            has_expr_or_prefix = true;
-                        }
-                        byte_budget = byte_budget.saturating_add(estimate_index_col_bytes(
-                            new_schema.columns[*c].col_type,
-                            *prefix_len,
-                        ));
-                    }
-                    IndexKeyPart::Expr {
-                        expr_sql,
-                        inferred_type,
-                        collation,
-                    } => {
-                        has_expr_or_prefix = true;
-                        let expr = crate::parser::parse_expr_standalone(expr_sql, &parse_cfg)?;
-                        let _refs = validate_deterministic_expr(
-                            &expr,
-                            Some(&new_schema),
-                            &DeterministicExprContext::FunctionalIndex(&idx.name),
-                        )?;
-                        let (new_ty, new_coll) =
-                            infer_functional_index_expr_type(&new_schema, &expr)?;
-                        *inferred_type = new_ty;
-                        *collation = new_coll;
-                        byte_budget =
-                            byte_budget.saturating_add(estimate_index_col_bytes(new_ty, None));
-                    }
-                }
-            }
-            if has_expr_or_prefix {
-                let total_budget =
-                    byte_budget.saturating_add(estimate_table_locator_bytes(&new_schema));
-                if total_budget > MAX_KEY_BYTES {
-                    return Err(SqlError::key_too_long(
-                        MAX_KEY_BYTES,
-                        Some(new_col_ast.name.span),
-                    ));
+                if let IndexKeyPart::Expr {
+                    expr_sql,
+                    inferred_type,
+                    collation,
+                } = part
+                {
+                    let expr = crate::parser::parse_expr_standalone(expr_sql, &parse_cfg)?;
+                    let _refs = validate_deterministic_expr(
+                        &expr,
+                        Some(&new_schema),
+                        &DeterministicExprContext::FunctionalIndex(&idx.name),
+                    )?;
+                    let (new_ty, new_coll) = infer_functional_index_expr_type(&new_schema, &expr)?;
+                    *inferred_type = new_ty;
+                    *collation = new_coll;
                 }
             }
         }
         new_schema.indexes = updated_indexes;
     }
+    limit_keys_of_column(&mut new_schema, col_idx, ctx.config, new_col_ast.name.span)?;
     for chk in &new_schema.check_constraints {
         validate_stored_check_constraint_expr(&chk.name, &chk.expr_sql, &new_schema, ctx)?;
     }
@@ -25136,6 +25033,7 @@ fn exec_alter_table_action_persistent(
                 )?;
                 if col_ast.unique {
                     validate_key_column_type(&col_def, Some(col_ast.name.span))?;
+                    limit_added_unique(&schema, &col_def, ctx.config, col_ast.name.span)?;
                 }
                 let default_val = match &col_ast.default_value {
                     Some(expr) => Some(evaluate_column_default(expr, &col_def, ctx)?),
@@ -25403,7 +25301,7 @@ fn exec_alter_table_action_persistent(
                 unique,
                 extra,
                 kind,
-                ..
+                span,
             } => {
                 let index = build_index_def_for_alter(
                     &schema,
@@ -25411,7 +25309,8 @@ fn exec_alter_table_action_persistent(
                     key_parts,
                     *unique,
                     *kind,
-                    ctx.config.no_backslash_escapes,
+                    *span,
+                    ctx.config,
                 )?;
                 let mut with_extra = schema.clone();
                 set_checked_index_extra(&mut with_extra, &index.name, extra)?;
@@ -25849,6 +25748,7 @@ fn exec_alter_table_action_persistent(
                         )?;
                     }
                 }
+                limit_all_keys(&mut new_schema, ctx.config, table_span)?;
                 if ctx.config.foreign_key_checks {
                     validate_convert_charset_fk_compat(
                         &target_db,
@@ -26113,6 +26013,7 @@ fn exec_alter_table_action_in_memory(
                 )?;
                 if col_ast.unique {
                     validate_key_column_type(&col_def, Some(col_ast.name.span))?;
+                    limit_added_unique(&schema, &col_def, ctx.config, col_ast.name.span)?;
                 }
                 let default_val = match &col_ast.default_value {
                     Some(expr) => Some(evaluate_column_default(expr, &col_def, ctx)?),
@@ -26406,7 +26307,7 @@ fn exec_alter_table_action_in_memory(
                 unique,
                 extra,
                 kind,
-                ..
+                span,
             } => {
                 let index = build_index_def_for_alter(
                     &schema,
@@ -26414,7 +26315,8 @@ fn exec_alter_table_action_in_memory(
                     key_parts,
                     *unique,
                     *kind,
-                    ctx.config.no_backslash_escapes,
+                    *span,
+                    ctx.config,
                 )?;
                 let mut with_extra = schema.clone();
                 set_checked_index_extra(&mut with_extra, &index.name, extra)?;
@@ -26794,6 +26696,7 @@ fn exec_alter_table_action_in_memory(
                         )?;
                     }
                 }
+                limit_all_keys(&mut new_schema, ctx.config, table_span)?;
                 if ctx.config.foreign_key_checks {
                     validate_convert_charset_fk_compat(
                         &target_db,

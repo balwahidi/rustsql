@@ -1877,8 +1877,9 @@ fn audit_r1_alter_modify_add_rename_view_load_and_sql_mode() {
             &mut s,
             "CREATE TABLE pfx_m (id INT PRIMARY KEY, s VARCHAR(32), KEY idx_s (s(10)))",
         );
-        assert_err_code(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s INT", 1089);
-        assert_err_code(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s VARCHAR(5)", 1089);
+        // The key has the whole column when the prefix is no longer shorter.
+        exec_ok(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s VARCHAR(5)");
+        exec_ok(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s INT");
 
         // #3: MODIFY refreshes functional index metadata on valid change.
         exec_ok(
@@ -2210,8 +2211,12 @@ fn audit_r1_functional_prefix_inmem_collation_inference_and_fulltext() {
         );
         assert_err_code(
             &mut s,
-            "CREATE TABLE bad_cast (id INT PRIMARY KEY, s VARCHAR(16), KEY ((CAST(s AS CHAR))))",
-            1071,
+            "CREATE TABLE bad_cast (id INT PRIMARY KEY, s TEXT, KEY ((CAST(s AS CHAR))))",
+            3757,
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE good_cast (id INT PRIMARY KEY, s VARCHAR(16), KEY ((CAST(s AS CHAR))))",
         );
     }
 
@@ -2264,7 +2269,7 @@ fn audit_r1_functional_prefix_inmem_collation_inference_and_fulltext() {
         exec_ok(
             &mut s,
             "CREATE TABLE wide_ft (
-                pk VARCHAR(1600) COLLATE utf8mb4_bin PRIMARY KEY,
+                pk VARCHAR(1600) CHARACTER SET latin1 COLLATE latin1_bin PRIMARY KEY,
                 body TEXT,
                 FULLTEXT KEY ft_w (body)
             )",

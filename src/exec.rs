@@ -37747,7 +37747,7 @@ pub(crate) fn infer_functional_index_expr_type(
                     Ok(mk(ColumnType::Text, default_coercible))
                 }
             }
-            ExprKind::Cast { expr: _, target } => match target {
+            ExprKind::Cast { expr: arg, target } => match target {
                 CastType::Signed => Ok(mk(ColumnType::BigInt, numeric)),
                 CastType::Unsigned => Ok(mk(ColumnType::BigIntUnsigned, numeric)),
                 CastType::Decimal { precision, scale } => Ok(mk(
@@ -37759,7 +37759,14 @@ pub(crate) fn infer_functional_index_expr_type(
                 )),
                 CastType::Year => Ok(mk(ColumnType::Year, numeric)),
                 CastType::Char(Some(n)) => Ok(mk(ColumnType::Varchar(*n), default_coercible)),
-                CastType::Char(None) => Ok(mk(ColumnType::Text, default_coercible)),
+                CastType::Char(None) => {
+                    let arg = infer(arg, schema)?;
+                    let ty = match bounded_char_width(arg.ty, arg.enum_width) {
+                        Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
+                        None => ColumnType::Text,
+                    };
+                    Ok(mk(ty, default_coercible))
+                }
                 CastType::Binary(Some(n)) => Ok(mk(
                     ColumnType::VarBinary(*n),
                     DerivedCollation {
@@ -37864,10 +37871,10 @@ pub(crate) fn infer_functional_index_expr_type(
                             .map(|a| infer(a, schema))
                             .transpose()?
                             .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
-                        // Unicode case folding can expand chars up to 3x (e.g., 'ß' -> 'SS', 'ﬃ' -> 'FFI').
+                        // Each character becomes one character.
                         let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
-                                ColumnType::Varchar(n.saturating_mul(3).clamp(1, 65_535))
+                                ColumnType::Varchar(n)
                             }
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
@@ -37880,11 +37887,64 @@ pub(crate) fn infer_functional_index_expr_type(
                             .map(|a| infer(a, schema))
                             .transpose()?
                             .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
-                        let out_t = match inf.ty {
-                            InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
+                        let count = match args.get(1).map(|a| &a.kind) {
+                            Some(ExprKind::IntLit(k)) => u32::try_from(*k).ok(),
+                            _ => None,
+                        };
+                        let text = bounded_char_width(inf.ty, inf.enum_width);
+                        let width = match upper.as_str() {
+                            "LPAD" | "RPAD" => count,
+                            "REPEAT" => text.zip(count).map(|(n, k)| n.saturating_mul(k)),
+                            _ => {
+                                let width_of = |i: usize| match args.get(i) {
+                                    Some(a) => infer(a, schema)
+                                        .map(|arg| bounded_char_width(arg.ty, arg.enum_width)),
+                                    None => Ok(None),
+                                };
+                                let (from, to) = (width_of(1)?, width_of(2)?);
+                                text.zip(from).zip(to).map(|((n, from), to)| {
+                                    let found = n.checked_div(from).unwrap_or(0);
+                                    n.saturating_add(found.saturating_mul(to.saturating_sub(from)))
+                                })
+                            }
+                        };
+                        let out_t = match (inf.ty, width) {
+                            (InferType::Concrete(bt), _) if is_binary_type(bt) => ColumnType::Blob,
+                            (_, Some(n)) => ColumnType::Varchar(n.clamp(1, 65_535)),
                             _ => ColumnType::Text,
                         };
                         Ok(mk(out_t, inf.coll))
+                    }
+                    "HEX" => {
+                        let inf = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                        let digits = match inf.ty {
+                            InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
+                                Some(n.saturating_mul(8))
+                            }
+                            InferType::Concrete(
+                                ColumnType::Binary(n) | ColumnType::VarBinary(n),
+                            ) => Some(n.saturating_mul(2)),
+                            _ => bounded_char_width(inf.ty, inf.enum_width)
+                                .map(|n| n.saturating_mul(2).max(16)),
+                        };
+                        let out_t = match digits {
+                            Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
+                            None => ColumnType::Text,
+                        };
+                        Ok(mk(out_t, default_coercible))
+                    }
+                    "MD5" | "SHA1" | "SHA2" | "JSON_TYPE" => {
+                        let length = match upper.as_str() {
+                            "MD5" => 32,
+                            "SHA1" => 40,
+                            "SHA2" => 128,
+                            _ => 17,
+                        };
+                        Ok(mk(ColumnType::Varchar(length), default_coercible))
                     }
                     "LEFT" | "RIGHT" | "SUBSTRING" | "SUBSTR" | "MID" => {
                         let inf = args
@@ -38068,8 +38128,7 @@ pub(crate) fn infer_functional_index_expr_type(
                         };
                         Ok(mk(out_t, numeric))
                     }
-                    "JSON_UNQUOTE" | "JSON_TYPE" | "HEX" | "MD5" | "SHA1" | "SHA2"
-                    | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
+                    "JSON_UNQUOTE" | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
                     "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
                     | "BIT_LENGTH" | "LOCATE" | "INSTR" | "POSITION" | "ASCII" | "ORD" | "SIGN"
                     | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"

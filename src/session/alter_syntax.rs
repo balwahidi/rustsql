@@ -107,6 +107,7 @@ fn add_primary_key(
         _ => None,
     };
     keyed.pk_columns = columns;
+    check_primary_key(&keyed, span)?;
     let mut seen = HashSet::with_capacity(rows.len());
     for row in &rows {
         if keyed.pk_columns.iter().any(|&c| row[c] == Value::Null) {

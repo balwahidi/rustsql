@@ -31,9 +31,14 @@ pub const SUPERBLOCK_MAGIC_OFFSET: usize = 32;
 pub const SUPERBLOCK_VERSION_OFFSET: usize = 40;
 pub const SUPERBLOCK_PAGE_SIZE_OFFSET: usize = 44;
 
-/// Maximum B+ tree key length in bytes (guarantees >= 5 internal keys or >= 2 max inline leaf
-/// cells per 8 KiB page so every node split always succeeds).
-pub const MAX_KEY_BYTES: usize = 1536;
+/// Maximum B+ tree key length in bytes. It is more than what the 3,072 bytes that MySQL allows for
+/// the columns of a key can become: a zero byte takes two, and the sort key of
+/// `utf8mb4_0900_as_cs` up to eight for one character.
+pub const MAX_KEY_BYTES: usize = 7168;
+
+/// As much of a key is in its cell; what a longer one has behind it goes to an overflow chain.
+/// Two of the largest cells fit in a page, so every node split always succeeds.
+pub const MAX_INLINE_KEY_BYTES: usize = 3900;
 
 /// Values larger than this threshold spill into `PageType::Overflow` page chains.
 pub const MAX_INLINE_VALUE_BYTES: usize = 2000;
