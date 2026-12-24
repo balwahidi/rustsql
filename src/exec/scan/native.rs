@@ -11,6 +11,8 @@ pub(super) enum Native<'e> {
         args: Vec<(Node<'e>, &'e Expr<'e>)>,
         /// Bytes that a result is expected to have.
         room: usize,
+        /// Whether the result is a binary string.
+        is_binary: bool,
     },
     /// `ROUND` of a column to a constant number of digits.
     Round {
@@ -79,6 +81,9 @@ impl Compiler<'_> {
                 };
                 Native::Concat {
                     room: call.args.iter().map(room).sum(),
+                    is_binary: is_binary_together(
+                        call.exprs.iter().map(|e| self.operand_collation(e)),
+                    ),
                     args: call.args.into_iter().zip(call.exprs).collect(),
                 }
             }
@@ -179,16 +184,20 @@ impl Native<'_> {
                 }
                 Ok(EvalValue::Null)
             }
-            Self::Concat { args, room } => {
-                let mut out = String::with_capacity(*room);
+            Self::Concat {
+                args,
+                room,
+                is_binary,
+            } => {
+                let mut out = Joined::Text(String::with_capacity(*room));
                 for (node, expr) in args {
-                    if !push_text(node, expr, row, env, &mut out)?
+                    if !push_argument(node, expr, row, env, &mut out, *is_binary)?
                         || functions::over_max_packet(env.ctx, "concat", out.len() as u128)
                     {
                         return Ok(EvalValue::Null);
                     }
                 }
-                Ok(EvalValue::Text(Cow::Owned(out)))
+                Ok(out.into_value())
             }
             Self::Substring {
                 value,
@@ -233,29 +242,35 @@ fn rounded(d: DecimalVal, digits: i32) -> Option<DecimalVal> {
     Some(DecimalVal::new(whole.into(), digits))
 }
 
-/// Appends the text of an argument of `CONCAT`. Returns `false` if it is `NULL`.
-fn push_text(
+/// Adds an argument of `CONCAT`. Returns `false` if it is `NULL`.
+fn push_argument(
     node: &Node<'_>,
     expr: &Expr<'_>,
     row: &RowRef<'_>,
     env: &Env<'_>,
-    out: &mut String,
+    out: &mut Joined,
+    is_binary: bool,
 ) -> Result<bool, SqlError> {
-    if let Node::Call(call) = node
+    if let (Node::Call(call), Joined::Text(text)) = (node, &mut *out)
         && let (ScalarFunc::Upper | ScalarFunc::Lower, [arg]) = (call.func, call.args.as_slice())
     {
         let value = arg.eval(row, env)?;
-        if matches!(value, EvalValue::Null) {
-            return Ok(false);
+        match value {
+            EvalValue::Null => return Ok(false),
+            EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => {
+                out.push_argument(expr, &value, || is_binary);
+            }
+            _ => {
+                let upper = matches!(call.func, ScalarFunc::Upper);
+                push_in_case(text, &eval_value_text(&value), upper);
+            }
         }
-        let upper = matches!(call.func, ScalarFunc::Upper);
-        push_in_case(out, &eval_value_text(&value), upper);
         return Ok(true);
     }
     let value = node.eval(row, env)?;
     if matches!(value, EvalValue::Null) {
         return Ok(false);
     }
-    out.push_str(&argument_text(expr, &value));
+    out.push_argument(expr, &value, || is_binary);
     Ok(true)
 }

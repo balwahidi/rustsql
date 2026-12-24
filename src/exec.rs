@@ -2013,6 +2013,107 @@ fn push_in_case(out: &mut String, s: &str, upper: bool) {
     }
 }
 
+/// The string made of the bytes of binary strings. A binary value would be a number to conditions
+/// and arithmetic, as a hexadecimal literal is, which such a string is not.
+fn binary_string(bytes: Vec<u8>) -> EvalValue<'static> {
+    match String::from_utf8(bytes) {
+        Ok(text) => EvalValue::Text(Cow::Owned(text)),
+        Err(err) => EvalValue::RawStringBytes(Cow::Owned(err.into_bytes())),
+    }
+}
+
+/// The bytes of a binary string.
+fn binary_bytes<'v>(v: &'v EvalValue<'_>) -> Option<&'v [u8]> {
+    match v {
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// The characters of an operand of a string function. If its string is binary, each byte of the
+/// operands is one.
+fn characters(v: &EvalValue<'_>, is_binary: bool) -> String {
+    if !is_binary {
+        return eval_value_to_string(v);
+    }
+    match binary_bytes(v) {
+        Some(b) => b.iter().copied().map(char::from).collect(),
+        None => eval_value_text(v).bytes().map(char::from).collect(),
+    }
+}
+
+/// The string that has these [`characters`].
+fn string_of_characters(s: String, is_binary: bool) -> EvalValue<'static> {
+    if is_binary {
+        binary_string(s.chars().map(|c| c as u8).collect())
+    } else {
+        EvalValue::Text(Cow::Owned(s))
+    }
+}
+
+/// What `CONCAT` puts together. It has the bytes of binary strings if the result is one.
+enum Joined {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Joined {
+    fn push(&mut self, text: &str) {
+        match self {
+            Self::Text(s) => s.push_str(text),
+            Self::Bytes(b) => b.extend_from_slice(text.as_bytes()),
+        }
+    }
+
+    /// Adds an argument. `is_binary` tells whether the result is a binary string.
+    fn push_argument(
+        &mut self,
+        expr: &Expr<'_>,
+        value: &EvalValue<'_>,
+        is_binary: impl FnOnce() -> bool,
+    ) {
+        match binary_bytes(value) {
+            Some(bytes) if std::str::from_utf8(bytes).is_err() && is_binary() => {
+                if let Self::Text(s) = self {
+                    *self = Self::Bytes(std::mem::take(s).into_bytes());
+                }
+                if let Self::Bytes(b) = self {
+                    b.extend_from_slice(bytes);
+                }
+            }
+            _ => self.push(&argument_text(expr, value)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Bytes(b) => b.len(),
+        }
+    }
+
+    fn into_value(self) -> EvalValue<'static> {
+        match self {
+            Self::Text(s) => EvalValue::Text(Cow::Owned(s)),
+            Self::Bytes(b) => binary_string(b),
+        }
+    }
+}
+
+/// Whether strings of these collations are a binary string together.
+fn is_binary_together(
+    collations: impl IntoIterator<Item = Result<DerivedCollation, SqlError>>,
+) -> bool {
+    let mut together = DerivedCollation::ignorable();
+    for collation in collations {
+        match collation.and_then(|c| aggregate_collations(together, c, None)) {
+            Ok(c) => together = c,
+            Err(_) => return false,
+        }
+    }
+    together.collation == Collation::Binary
+}
+
 /// A part of the string form of a value; `part` gives its place in bytes.
 fn part_of_text<'a>(
     v: EvalValue<'a>,
@@ -2020,6 +2121,10 @@ fn part_of_text<'a>(
 ) -> EvalValue<'a> {
     EvalValue::Text(match v {
         EvalValue::Text(Cow::Borrowed(s)) => Cow::Borrowed(&s[part(s)]),
+        EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => {
+            let s = characters(&v, true);
+            return string_of_characters(s[part(&s)].to_owned(), true);
+        }
         v => {
             let s = eval_value_text(&v);
             Cow::Owned(s[part(&s)].to_owned())
@@ -14569,7 +14674,9 @@ fn eval_scalar_func<'a>(
                     _ => true,
                 },
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
-                EvalValue::RawStringBytes(_) => false,
+                EvalValue::RawStringBytes(ref b) => {
+                    parse_leading_f64_mysql(&String::from_utf8_lossy(b)) != 0.0
+                }
             };
             let val = call.value(if is_true { 1 } else { 2 })?;
             call.result(val, 1, Digits::OfBranch)
@@ -14578,6 +14685,10 @@ fn eval_scalar_func<'a>(
             let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
+            }
+            if let Some(b) = binary_bytes(&v) {
+                // Bytes have no case.
+                return Ok(binary_string(b.to_vec()));
             }
             let s = eval_value_text(&v);
             let mut out = String::with_capacity(s.len());
@@ -14608,42 +14719,47 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(len as i128))
         }
         ScalarFunc::Concat => {
-            let mut out = String::new();
+            let mut out = Joined::Text(String::new());
             for (i, a) in args.iter().enumerate() {
                 let v = call.value(i)?;
                 if matches!(v, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
-                out.push_str(&argument_text(a, &v));
+                out.push_argument(a, &v, || {
+                    is_binary_together((0..args.len()).map(|i| call.collation(i)))
+                });
                 if functions::over_max_packet(ctx, "concat", out.len() as u128) {
                     return Ok(EvalValue::Null);
                 }
             }
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(out.into_value())
         }
         ScalarFunc::ConcatWs => {
             let sep = call.value(0)?;
             if matches!(sep, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let sep_str = eval_value_to_string(&sep);
-            let mut out = String::new();
+            let mut out = Joined::Text(String::new());
             let mut first = true;
             for (i, a) in args.iter().enumerate().skip(1) {
                 let v = call.value(i)?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
+                let is_binary = || is_binary_together((0..args.len()).map(|i| call.collation(i)));
                 if !first {
-                    out.push_str(&sep_str);
+                    match binary_bytes(&sep) {
+                        Some(_) => out.push_argument(&args[0], &sep, is_binary),
+                        None => out.push(&eval_value_text(&sep)),
+                    }
                 }
-                out.push_str(&argument_text(a, &v));
+                out.push_argument(a, &v, is_binary);
                 first = false;
                 if functions::over_max_packet(ctx, "concat_ws", out.len() as u128) {
                     return Ok(EvalValue::Null);
                 }
             }
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(out.into_value())
         }
         ScalarFunc::Substring => {
             let s_val = call.value(0)?;
@@ -14708,29 +14824,37 @@ fn eval_scalar_func<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&s_val);
-            let from = eval_value_to_string(&from_val);
-            let to = eval_value_to_string(&to_val);
+            let is_binary = binary_bytes(&s_val).is_some();
+            let s = characters(&s_val, is_binary);
+            let from = characters(&from_val, is_binary);
+            let to = characters(&to_val, is_binary);
             if from.is_empty() {
-                return Ok(EvalValue::Text(Cow::Owned(s)));
+                return Ok(string_of_characters(s, is_binary));
             }
+            let size = |s: &str| {
+                if is_binary {
+                    s.chars().count()
+                } else {
+                    s.len()
+                }
+            };
             // Only a longer replacement can grow the string past the limit.
-            if to.len() > from.len() {
-                let grown = (to.len() - from.len()) as u128 * s.matches(&from).count() as u128;
-                if functions::over_max_packet(ctx, "replace", s.len() as u128 + grown) {
+            if size(&to) > size(&from) {
+                let grown = (size(&to) - size(&from)) as u128 * s.matches(&from).count() as u128;
+                if functions::over_max_packet(ctx, "replace", size(&s) as u128 + grown) {
                     return Ok(EvalValue::Null);
                 }
             }
-            Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
+            Ok(string_of_characters(s.replace(&from, &to), is_binary))
         }
         ScalarFunc::Reverse => {
             let v = call.value(0)?;
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_text(&v);
-            let out: String = s.chars().rev().collect();
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            let is_binary = binary_bytes(&v).is_some();
+            let out = characters(&v, is_binary).chars().rev().collect();
+            Ok(string_of_characters(out, is_binary))
         }
         ScalarFunc::Lpad | ScalarFunc::Rpad => {
             let s_val = call.value(0)?;
@@ -14751,13 +14875,14 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
             let target_len = target_i128 as usize;
-            let s = eval_value_to_string(&s_val);
+            let is_binary = binary_bytes(&s_val).is_some();
+            let s = characters(&s_val, is_binary);
             let s_chars: Vec<char> = s.chars().collect();
             if s_chars.len() >= target_len {
                 let out: String = s_chars[..target_len].iter().collect();
-                return Ok(EvalValue::Text(Cow::Owned(out)));
+                return Ok(string_of_characters(out, is_binary));
             }
-            let pad = eval_value_to_string(&pad_val);
+            let pad = characters(&pad_val, is_binary);
             let pad_chars: Vec<char> = pad.chars().collect();
             if pad_chars.is_empty() {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
@@ -14771,7 +14896,7 @@ fn eval_scalar_func<'a>(
                 out.extend(s_chars.iter().copied());
                 out.extend(pad_chars.iter().cycle().take(pad_needed).copied());
             }
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(string_of_characters(out, is_binary))
         }
         ScalarFunc::Instr => {
             // As in MySQL, the string that is searched decides, whatever the other one has.
@@ -16282,12 +16407,17 @@ fn apply_to_operand<'a>(
             ))),
         },
         ExprKind::Cast { target, .. } => {
-            let value =
-                if matches!(target, CastType::Char(_)) && matches!(value, EvalValue::Float(_)) {
+            let value = match (value, target) {
+                (value @ EvalValue::Float(_), CastType::Char(_)) => {
                     EvalValue::Text(Cow::Owned(argument_text(operand, &value).into_owned()))
-                } else {
-                    value
-                };
+                }
+                (value, CastType::Char(_) | CastType::Binary(_)) => value,
+                // Everything else is read from a string.
+                (EvalValue::RawStringBytes(b), _) => {
+                    EvalValue::Text(Cow::Owned(String::from_utf8_lossy(&b).into_owned()))
+                }
+                (value, _) => value,
+            };
             eval_cast_value(value, *target, ctx, expr.span)
         }
         // `COLLATE` changes how the value is compared, not the value.

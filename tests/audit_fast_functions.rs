@@ -771,3 +771,86 @@ fn long_arrays_in_json_paths() {
         [["70001"]]
     );
 }
+
+#[test]
+fn string_functions_keep_the_bytes_of_binary_strings() {
+    let mut s = Session::new();
+    rows(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, x VARBINARY(20), s VARCHAR(20), n INT)",
+    );
+    rows(
+        &mut s,
+        "INSERT INTO t VALUES (1, x'FF00', 'Aé', 7), (2, x'4162', 'bÉ', -1), (3, x'C3A941', 'x', 0), (4, NULL, NULL, NULL)",
+    );
+    // The results are those of MySQL 8.4.10.
+    for (value, expected) in [
+        ("CONCAT(x)", "FF00 4162 C3A941 NULL"),
+        ("CONCAT(x, s)", "FF0041C3A9 416262C389 C3A94178 NULL"),
+        (
+            "CONCAT(s, x, n)",
+            "41C3A9FF0037 62C38941622D31 78C3A94130 NULL",
+        ),
+        ("CONCAT(x'FF', 'é')", "FFC3A9 FFC3A9 FFC3A9 FFC3A9"),
+        ("CONCAT(x'C3', x'A9')", "C3A9 C3A9 C3A9 C3A9"),
+        (
+            "CONCAT_WS(',', x, 'x', s)",
+            "FF002C782C41C3A9 41622C782C62C389 C3A9412C782C78 78",
+        ),
+        ("CONCAT_WS(x'FE', 'a', 'b')", "61FE62 61FE62 61FE62 61FE62"),
+        ("UPPER(x)", "FF00 4162 C3A941 NULL"),
+        ("LOWER(x)", "FF00 4162 C3A941 NULL"),
+        ("UPPER(x'6162')", "6162 6162 6162 6162"),
+        (
+            "CONCAT(UPPER(x), LOWER(s))",
+            "FF0061C3A9 416262C3A9 C3A94178 NULL",
+        ),
+        ("SUBSTRING(x, 1, 1)", "FF 41 C3 NULL"),
+        ("SUBSTRING(x, 2)", "00 62 A941 NULL"),
+        ("SUBSTRING(x'C3A9', 2)", "A9 A9 A9 A9"),
+        ("LEFT(x, 1)", "FF 41 C3 NULL"),
+        ("RIGHT(x, 1)", "00 62 41 NULL"),
+        ("TRIM(x)", "FF00 4162 C3A941 NULL"),
+        ("RTRIM(CONCAT(x, ' '))", "FF00 4162 C3A941 NULL"),
+        ("REVERSE(x)", "00FF 6241 41A9C3 NULL"),
+        ("REPLACE(x, x'00', x'01')", "FF01 4162 C3A941 NULL"),
+        ("REPLACE(x, 'b', 'é')", "FF00 41C3A9 C3A941 NULL"),
+        ("LPAD(x, 4, x'FE')", "FEFEFF00 FEFE4162 FEC3A941 NULL"),
+        ("RPAD(x, 4, 'z')", "FF007A7A 41627A7A C3A9417A NULL"),
+        ("LPAD(x, 1, 'z')", "FF 41 C3 NULL"),
+    ] {
+        for general in ["", ", @g := 1"] {
+            let sql = format!("SELECT HEX({value}){general} FROM t ORDER BY id");
+            let found: Vec<String> = rows(&mut s, &sql)
+                .into_iter()
+                .map(|mut row| std::mem::take(&mut row[0]))
+                .map(|hex| if hex.is_empty() { "-".to_owned() } else { hex })
+                .collect();
+            assert_eq!(found.join(" "), expected, "{sql}");
+        }
+        // The general form evaluates a condition without columns for each row, and so gives more
+        // warnings than the scan and MySQL.
+        let is_constant = value.contains("x'") && !value.contains("(x,");
+        if !is_constant {
+            assert_same_as_general(&mut s, value);
+        }
+    }
+    for (condition, expected) in [
+        ("CONCAT(x, '') = x'FF00'", "1"),
+        ("UPPER(x) = 'AB'", ""),
+        // Text that is made from a binary string is a number as other text is.
+        ("CONCAT(x'3132', '') + id = 14", "2"),
+        // So is what cannot be text.
+        ("CONCAT(x)", ""),
+        ("CONCAT(x'31FF', '') + id = 3", "2"),
+        ("IF(CONCAT(x'30FF', x), 1, 2) = id", "2"),
+    ] {
+        let found = rows(&mut s, &format!("SELECT id FROM t WHERE {condition}")).concat();
+        assert_eq!(found.join(" "), expected, "{condition}");
+    }
+    rows(&mut s, "SET sql_mode = ''");
+    assert_eq!(
+        rows(&mut s, "SELECT CAST(REVERSE(x'FF32') AS SIGNED)"),
+        [["2"]]
+    );
+}
