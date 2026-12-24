@@ -40,6 +40,11 @@ report and notes on how the code works are in `docs/audit/`.
     and spilling still works on a file system without locks.
   - `rustsql import` checks values strictly whatever `sql_mode` the file sets, and gives the session
     its old mode back even when it fails. Dumps switch foreign key checks off once, in their header.
+- **Early lock release**: a transaction gives up its locks before its commit is synced. The next holder
+  waits for it with `wait_published` before it reads. Never call that with the catalog lock held.
+- Statements that write read the latest rows under REPEATABLE READ, triggers included, as in MySQL; only
+  a plain `SELECT` reads the snapshot.
+- The log is replaced through `rustsql.wal.new` and a rename. A database without its log is refused.
 - **Lock order** is unchanged: backup, metadata locks, schema lock, row locks, checkpoint gate, write
   gate, catalog, then MVCC and WAL. Never take the catalog lock twice on one thread.
 - **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
@@ -73,6 +78,15 @@ report and notes on how the code works are in `docs/audit/`.
   `d BETWEEN COALESCE(y, y) AND '2025-01-01'` with a `YEAR` column `y` gives 0, MySQL 1.
 - `JSON_TABLE`: 14 unusual conversions to `DATE`, `TIME` and `ENUM` differ, and a `DECIMAL` in the document
   is rounded as a `DOUBLE`.
+
+- `INSERT ... SELECT` takes no locks on the rows it reads under REPEATABLE READ or SERIALIZABLE (MySQL
+  does), so a row changed between a copy and a delete can still be lost.
+- A write of a unique value that an open transaction is removing gives 1062 at once; MySQL waits.
+- A missing `rustsql.auth` starts silently without the accounts that were created. A missing log is
+  refused, but not with a WAL archive; nor is a clean log of an earlier generation (needs a format change).
+- A panic in the thread that syncs a group commit would hang all commits (found by reading).
+- `stage4 group_commit_multi_writer...` and one test in stage 6 expect fewer than 0.5 syncs per commit.
+  They depend on the speed of the disk and fail on a quiet machine, before and after the last merges.
 
 ## Not a problem
 
@@ -132,6 +146,11 @@ details.
 
 ## Needs the owner's decision
 
+- A power failure during the last commit can leave a hole in the log with intact parts of that commit after
+  it. The server then refuses to start, although the commit was never acknowledged. Commit `3a2475e` drops
+  such a commit and starts, but a disk that later lost a sector of an acknowledged last commit leaves the
+  same bytes, and that commit would be dropped too, with only a warning in the log. It is undone on this
+  branch until this is decided. A format change could tell the two cases apart.
 - How a replica gets its startup account.
 - The limits of 1,024 statements in a packet and 1,000,000 rows in a `LOAD DATA`.
 - The licence.

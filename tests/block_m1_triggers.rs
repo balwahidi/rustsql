@@ -1951,7 +1951,8 @@ fn m1_r1_chained_rename_nesting_definer_escape_and_repeatable_read() {
     let ddl = tdef.render_create_trigger_ddl();
     assert!(ddl.ends_with('\n'), "missing trailing newline: {ddl:?}");
 
-    // #4: REPEATABLE READ snapshot visibility inside trigger subquery on SharedCatalog.
+    // #4: As in MySQL 8.4, a subquery in a trigger reads the latest rows, not the snapshot of the
+    // REPEATABLE READ transaction.
     let sc = SharedCatalog::new();
     let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
     let mut s2 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
@@ -1970,12 +1971,15 @@ fn m1_r1_chained_rename_nesting_definer_escape_and_repeatable_read() {
     );
     // s2 commits cfg.v = 999.
     exec_ok(&mut s2, "UPDATE cfg SET v = 999 WHERE id = 1");
-    // Trigger subquery in s1 must still see snapshot value 100!
+    assert_eq!(
+        query_scalar(&mut s1, "SELECT v FROM cfg WHERE id = 1"),
+        Value::Int(100)
+    );
     exec_ok(&mut s1, "INSERT INTO out_t (id, v) VALUES (1, 0)");
     exec_ok(&mut s1, "COMMIT");
     assert_eq!(
         query_scalar(&mut s2, "SELECT v FROM out_t WHERE id = 1"),
-        Value::Int(100)
+        Value::Int(999)
     );
 
     // #4: Concurrent multi-table UPDATE with trigger acquires PrimaryRow locks and prevents lost update.

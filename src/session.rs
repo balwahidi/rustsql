@@ -47883,51 +47883,26 @@ impl Session {
                     tx.await_seen_commits(&sc);
                 }
                 let mut cat = sc.lock();
-                // Unlike MySQL, which reads the latest rows here too: `block_m1_triggers` asks for the
-                // snapshot of the transaction in the expressions of a trigger.
-                let (stmt_rv, snap_seq, write_buf) =
-                    match self.active_tx.as_mut().map(|t| &mut t.state) {
-                        Some(ActiveTxState::Concurrent(tx)) => {
-                            tx.observe_staged_epoch(&cat);
-                            let srv = if tx.read_view.is_none() {
-                                if !tx.is_autocommit
-                                    && ctx.config.isolation_level == IsolationLevel::RepeatableRead
-                                {
-                                    tx.read_view = Some(sc.mvcc().register_snapshot());
-                                    None
-                                } else {
-                                    Some(sc.mvcc().register_snapshot())
-                                }
-                            } else {
-                                None
-                            };
-                            let seq = srv
-                                .as_ref()
-                                .or(tx.read_view.as_ref())
-                                .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
-                            (srv, seq, Some(&tx.write_buf))
-                        }
-                        _ => {
-                            let srv = sc.mvcc().register_snapshot();
-                            let seq = srv.snap_seq();
-                            (Some(srv), seq, None)
-                        }
-                    };
+                let write_buf = match self.active_tx.as_mut().map(|t| &mut t.state) {
+                    Some(ActiveTxState::Concurrent(tx)) => {
+                        tx.observe_staged_epoch(&cat);
+                        Some(&tx.write_buf)
+                    }
+                    _ => None,
+                };
                 let snap = SnapshotReadCtx {
                     mvcc: sc.mvcc(),
-                    snap_seq,
+                    snap_seq: sc.mvcc().visible_seq(),
                     write_buf,
                 };
-                let out = with_catalog_query_store(
+                with_catalog_query_store(
                     &mut cat,
                     Some(snap),
                     needs.info,
                     Some(user_filter),
                     Some(ctx),
                     |qs| eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context),
-                );
-                drop(stmt_rv);
-                out
+                )
             }
         }
     }
