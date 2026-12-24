@@ -10,6 +10,7 @@ mod json_table;
 mod non_strict;
 mod operators;
 mod ordered;
+mod outer_aggregates;
 mod result_type;
 mod rollup;
 mod row_subquery;
@@ -2219,6 +2220,7 @@ pub struct QueryScope {
     /// When validating a user `WHERE` clause against a view's exposed schema, records the byte
     /// spans of every column reference that resolves to this root scope.
     outer_ref_spans: Option<OuterRefSpanLog>,
+    aggregates: outer_aggregates::Marks,
 }
 
 /// Borrowed or scoped-owned handle to a `QueryScope` without cloning derived-table rows.
@@ -2297,6 +2299,7 @@ impl QueryScope {
             star_layout: Vec::new(),
             using_conds: Vec::new(),
             outer_ref_spans: None,
+            aggregates: Default::default(),
         }
     }
 
@@ -3104,6 +3107,20 @@ struct SubqueryExecCtx<'s, 'q> {
     uncorrelated: &'s HashSet<(usize, usize)>,
 }
 
+impl<'q> SubqueryExecCtx<'_, 'q> {
+    /// The context to evaluate an expression of the enclosing query `query` in.
+    fn of_enclosing<'t>(&'t mut self, query: &'t OuterCtx<'t>) -> SubqueryExecCtx<'t, 'q> {
+        SubqueryExecCtx {
+            store: self.store,
+            outer: query.parent,
+            ctes: self.ctes,
+            depth: self.depth,
+            cache: self.cache,
+            uncorrelated: self.uncorrelated,
+        }
+    }
+}
+
 /// The collation of a column of an enclosing query, or `None` if `expr` is something else.
 fn outer_column_collation(
     expr: &Expr<'_>,
@@ -3289,6 +3306,10 @@ impl<'a> EvalSource<'a> {
             Self::Group(g) => BaseEvalSource::Group(g),
             Self::Windowed { base, .. } => base,
         }
+    }
+
+    fn is_group(self) -> bool {
+        matches!(self.base(), BaseEvalSource::Group(_))
     }
 
     /// All rows of the group, if they were kept.
@@ -5962,6 +5983,7 @@ pub fn validate_multi_table_join_scope(
         star_layout: Vec::new(),
         using_conds: Vec::new(),
         outer_ref_spans: None,
+        aggregates: Default::default(),
     };
     finalize_natural_using_scope(&mut scope, joins)?;
 
@@ -6182,6 +6204,7 @@ pub fn eval_keyed_join_with_store(
         star_layout: Vec::new(),
         using_conds: Vec::new(),
         outer_ref_spans: None,
+        aggregates: Default::default(),
     };
     finalize_natural_using_scope(&mut scope, joins)?;
 
@@ -6706,8 +6729,11 @@ pub fn execute_select_from_locked_rows(
     });
     let has_agg_in_having = stmt.having.as_ref().is_some_and(expr_has_aggregate);
     let has_agg_in_order = stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
-    let has_group_or_agg =
-        !stmt.group_by.is_empty() || has_agg_in_select || has_agg_in_having || has_agg_in_order;
+    let has_group_or_agg = !stmt.group_by.is_empty()
+        || has_agg_in_select
+        || has_agg_in_having
+        || has_agg_in_order
+        || scope.aggregates_in_subquery();
 
     let has_window_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_window(e),
@@ -7298,7 +7324,8 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         ExprKind::FuncCall { name, args } => {
             functions::is_volatile(name, args.len()) || args.iter().any(expr_has_any_column)
         }
-        ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_any_column),
+        // `COUNT(*)` is not a constant either.
+        ExprKind::Aggregate { args, .. } => args.is_empty() || args.iter().any(expr_has_any_column),
         ExprKind::GroupConcat {
             exprs, order_by, ..
         } => {
@@ -9493,7 +9520,9 @@ fn validate_expr_full(
             Ok(())
         }
         ExprKind::Aggregate { args, .. } => {
-            if !allow_aggregates {
+            if !outer_aggregates::mark_owner(expr, allow_aggregates, scope, outer)
+                && !allow_aggregates
+            {
                 return Err(group_function_misuse(expr.span));
             }
             for a in args {
@@ -9699,7 +9728,9 @@ fn validate_expr_full(
         ExprKind::GroupConcat {
             exprs, order_by, ..
         } => {
-            if !allow_aggregates {
+            if !outer_aggregates::mark_owner(expr, allow_aggregates, scope, outer)
+                && !allow_aggregates
+            {
                 return Err(group_function_misuse(expr.span));
             }
             for e in exprs {
@@ -9782,6 +9813,9 @@ fn validate_expr_full(
                     Some(expr.span),
                 ));
             };
+            if let Some(sc) = scope {
+                sc.allow_aggregates(allow_aggregates);
+            }
             let child_outer = scope.map(|sc| OuterScope::Scope {
                 scope: sc,
                 parent: outer,
@@ -9804,6 +9838,9 @@ fn validate_expr_full(
                     Some(expr.span),
                 ));
             };
+            if let Some(sc) = scope {
+                sc.allow_aggregates(allow_aggregates);
+            }
             let child_outer = scope.map(|sc| OuterScope::Scope {
                 scope: sc,
                 parent: outer,
@@ -9844,6 +9881,9 @@ fn validate_expr_full(
                     Some(expr.span),
                 ));
             };
+            if let Some(sc) = scope {
+                sc.allow_aggregates(allow_aggregates);
+            }
             let child_outer = scope.map(|sc| OuterScope::Scope {
                 scope: sc,
                 parent: outer,
@@ -16134,6 +16174,23 @@ fn eval_expr_with_upsert<'a>(
             distinct,
             args,
         } => {
+            if let Some(sq) = subq.as_deref_mut()
+                && let Some((owner, rows)) =
+                    outer_aggregates::owner_ctx(expr, src.is_group(), scope, sq.outer)
+            {
+                let mut sq = sq.of_enclosing(owner);
+                return eval_aggregate(
+                    *func,
+                    *distinct,
+                    args,
+                    rows,
+                    Some(owner.scope),
+                    ctx,
+                    params,
+                    Some(&mut sq),
+                    expr.span,
+                );
+            }
             if let EvalSource::Windowed { window, .. } = src
                 && window.results.are_aggregates
             {
@@ -16167,6 +16224,23 @@ fn eval_expr_with_upsert<'a>(
             order_by,
             separator,
         } => {
+            if let Some(sq) = subq.as_deref_mut()
+                && let Some((owner, rows)) =
+                    outer_aggregates::owner_ctx(expr, src.is_group(), scope, sq.outer)
+            {
+                let mut sq = sq.of_enclosing(owner);
+                return eval_group_concat(
+                    *distinct,
+                    exprs,
+                    order_by,
+                    separator.as_deref(),
+                    rows,
+                    Some(owner.scope),
+                    ctx,
+                    params,
+                    Some(&mut sq),
+                );
+            }
             let Some(group_rows) = src.group_rows() else {
                 return Err(group_function_misuse(expr.span));
             };
@@ -17299,6 +17373,9 @@ fn eval_projected_with_subq<'a>(
     } = &expr.kind
         && let Some(inner) = args.first()
         && let Some(group_rows) = src.group_rows()
+        && subq
+            .as_deref()
+            .is_none_or(|sq| outer_aggregates::owner_ctx(expr, true, scope, sq.outer).is_none())
     {
         let coll = operand_collation(inner, scope, None, ctx, params, &mut subq)?.collation;
         let mut best: Option<Value> = None;
@@ -22765,6 +22842,7 @@ fn on_clause_scope<'a>(
         star_layout: scope.star_layout.clone(),
         using_conds: Vec::new(),
         outer_ref_spans: None,
+        aggregates: Default::default(),
     })
 }
 
@@ -22803,6 +22881,7 @@ fn single_table_eval_scope(bt: &BoundTable) -> QueryScope {
         star_layout: Vec::new(),
         using_conds: Vec::new(),
         outer_ref_spans: None,
+        aggregates: Default::default(),
     }
 }
 
@@ -22900,6 +22979,7 @@ fn build_query_scope_readonly(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                     outer_ref_spans: None,
+                    aggregates: Default::default(),
                 };
                 if chain_t0 > 0 {
                     finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
@@ -22933,6 +23013,7 @@ fn build_query_scope_readonly(
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
                             outer_ref_spans: None,
+                            aggregates: Default::default(),
                         };
                         finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
@@ -22983,6 +23064,7 @@ fn build_query_scope_readonly(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                     outer_ref_spans: None,
+                    aggregates: Default::default(),
                 };
                 finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
@@ -23034,6 +23116,7 @@ fn build_query_scope_readonly(
         star_layout: Vec::new(),
         using_conds: Vec::new(),
         outer_ref_spans: None,
+        aggregates: Default::default(),
     };
     finalize_natural_using_scope(&mut scope, &stmt.joins)?;
     Ok(scope)
@@ -23090,6 +23173,7 @@ fn build_query_scope_infer(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                     outer_ref_spans: None,
+                    aggregates: Default::default(),
                 };
                 if chain_t0 > 0 {
                     finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
@@ -23123,6 +23207,7 @@ fn build_query_scope_infer(
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
                             outer_ref_spans: None,
+                            aggregates: Default::default(),
                         };
                         finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
@@ -23173,6 +23258,7 @@ fn build_query_scope_infer(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                     outer_ref_spans: None,
+                    aggregates: Default::default(),
                 };
                 finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
@@ -23224,6 +23310,7 @@ fn build_query_scope_infer(
         star_layout: Vec::new(),
         using_conds: Vec::new(),
         outer_ref_spans: None,
+        aggregates: Default::default(),
     };
     finalize_natural_using_scope(&mut scope, &stmt.joins)?;
     Ok(scope)
@@ -23281,6 +23368,7 @@ fn build_query_scope_exec(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                     outer_ref_spans: None,
+                    aggregates: Default::default(),
                 };
                 if chain_t0 > 0 {
                     finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
@@ -23314,6 +23402,7 @@ fn build_query_scope_exec(
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
                             outer_ref_spans: None,
+                            aggregates: Default::default(),
                         };
                         finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
@@ -23366,6 +23455,7 @@ fn build_query_scope_exec(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                     outer_ref_spans: None,
+                    aggregates: Default::default(),
                 };
                 finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
@@ -23417,6 +23507,7 @@ fn build_query_scope_exec(
         star_layout: Vec::new(),
         using_conds: Vec::new(),
         outer_ref_spans: None,
+        aggregates: Default::default(),
     };
     finalize_natural_using_scope(&mut scope, &stmt.joins)?;
     Ok(scope)
@@ -23433,6 +23524,10 @@ fn expand_select_projection<'a>(
     params: &[Value],
     depth: usize,
 ) -> Result<Vec<ExpandedSelectItem<'a>>, SqlError> {
+    // The types of subqueries are found before the select list is validated.
+    if let Some(sc) = scope {
+        sc.allow_aggregates(true);
+    }
     let mut items = Vec::with_capacity(stmt.projection.len());
     for proj in &stmt.projection {
         match proj {
@@ -24693,14 +24788,18 @@ fn build_plan<'a>(
         }
     }
 
+    let has_own_agg = |e: &Expr<'_>| outer_aggregates::has_own(e, Some(&scope), outer);
     let has_agg_in_select = expanded.iter().any(|it| match it.kind {
-        ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
+        ExpandedSelectKind::Expr(e) => has_own_agg(e),
         ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
     });
-    let has_agg_in_having = stmt.having.as_ref().is_some_and(expr_has_aggregate);
-    let has_agg_in_order = stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
-    let has_group_or_agg =
-        !stmt.group_by.is_empty() || has_agg_in_select || has_agg_in_having || has_agg_in_order;
+    let has_agg_in_having = stmt.having.as_ref().is_some_and(has_own_agg);
+    let has_agg_in_order = stmt.order_by.iter().any(|ob| has_own_agg(&ob.expr));
+    let has_group_or_agg = !stmt.group_by.is_empty()
+        || has_agg_in_select
+        || has_agg_in_having
+        || has_agg_in_order
+        || scope.aggregates_in_subquery();
 
     let has_window_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_window(e),
@@ -27292,11 +27391,12 @@ fn execute_select_once(
         let derived_collations: Vec<DerivedCollation> =
             expanded.iter().map(|it| it.derived_collation).collect();
 
+        let has_own_agg = |e: &Expr<'_>| outer_aggregates::has_own(e, None, outer_scope.as_ref());
         let has_agg = expanded.iter().any(|it| match it.kind {
-            ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
+            ExpandedSelectKind::Expr(e) => has_own_agg(e),
             ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
-        }) || stmt.having.as_ref().is_some_and(expr_has_aggregate)
-            || stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
+        }) || stmt.having.as_ref().is_some_and(has_own_agg)
+            || stmt.order_by.iter().any(|ob| has_own_agg(&ob.expr));
         let has_window = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_window(e),
             ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
@@ -27539,6 +27639,10 @@ fn execute_select_once(
     if outer_ctx.is_none() && !exists_early_stop {
         first_rows::plan_first_rows(store, stmt, &expanded, &mut plan, ctx, params)?;
     }
+    // An aggregate of an enclosing query, or in a subquery, needs the rows of the group.
+    let folds_aggregates = plan.has_group_or_agg
+        && !plan.scope.aggregates_in_subquery()
+        && !outer_aggregates::selects_foreign(stmt, &expanded, &plan.scope, outer_scope.as_ref());
     let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
     let derived_collations: Vec<DerivedCollation> =
@@ -27939,7 +28043,7 @@ fn execute_select_once(
         // 1. Scan base table using chosen access method, projection mask, pushed filter, and limit!
         let t_base = collect_timing.then(Instant::now);
         let one_pass = if base_pushdown_limit.is_none() && !query_has_user_var_assign {
-            let foldable = plan.has_group_or_agg
+            let foldable = folds_aggregates
                 && !plan.has_window
                 && stmt.joins.is_empty()
                 && exists_target_rows.is_none();
@@ -28112,12 +28216,12 @@ fn execute_select_once(
             scope: &plan.scope,
             ticks: 0,
         };
-        let group_plan =
-            if row_by_row && plan.has_group_or_agg && *joined_rows == JoinedRows::MayReduce {
-                scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
-            } else {
-                None
-            };
+        let group_plan = if row_by_row && folds_aggregates && *joined_rows == JoinedRows::MayReduce
+        {
+            scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
+        } else {
+            None
+        };
         let projection = if projects {
             let output = Output {
                 order: if in_order { &[] } else { &order_terms },
@@ -28228,7 +28332,7 @@ fn execute_select_once(
     let t_fold = t_top.or_else(|| collect_timing.then(Instant::now));
     if folded.is_none()
         && *joined_rows == JoinedRows::MayReduce
-        && plan.has_group_or_agg
+        && folds_aggregates
         && !plan.has_window
         && exists_target_rows.is_none()
         && !query_has_user_var_assign
@@ -33734,10 +33838,10 @@ fn build_select_plan_tree(
             )?;
         }
         let has_agg = expanded.iter().any(|it| match it.kind {
-            ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
+            ExpandedSelectKind::Expr(e) => has_own_agg(e),
             ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
-        }) || stmt.having.as_ref().is_some_and(expr_has_aggregate)
-            || stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
+        }) || stmt.having.as_ref().is_some_and(has_own_agg)
+            || stmt.order_by.iter().any(|ob| has_own_agg(&ob.expr));
         let has_window = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_window(e),
             ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
@@ -33810,6 +33914,7 @@ fn build_select_plan_tree(
     let mut plan = build_plan(
         scope,
         stmt,
+        let has_own_agg = |e: &Expr<'_>| outer_aggregates::has_own(e, None, outer);
         &expanded,
         store,
         outer,
@@ -38954,6 +39059,7 @@ fn build_reordered_join_plan<'a>(
 
     Ok(ReorderedJoinPlanMeta {
         driving_table_idx: t0,
+            aggregates: Default::default(),
         driving_plan,
         driving_terms,
         steps,

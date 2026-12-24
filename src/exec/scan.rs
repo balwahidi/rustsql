@@ -1361,7 +1361,7 @@ fn interpret_condition(
 }
 
 /// Calls `f` with each direct operand of an expression. Subqueries are not looked into.
-fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
+pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
     match &expr.kind {
         ExprKind::NullLit
         | ExprKind::BoolLit(_)

@@ -995,3 +995,212 @@ fn a_number_and_a_date_have_text_in_common() {
         ),
     ]);
 }
+
+#[test]
+fn an_aggregate_of_an_outer_query_uses_its_group() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY (a))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (4, NULL, 40), (5, 2, 50)",
+            "OK 5",
+        ),
+        (
+            "SELECT a, (SELECT COUNT(*) FROM t x WHERE x.b > AVG(t.b)) FROM t GROUP BY a ORDER BY a",
+            "NULL|1;1|4;2|2;3|2",
+        ),
+        (
+            "SELECT a, (SELECT MIN(x.b) FROM t x WHERE x.b >= SUM(t.b)) FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|NULL;3|30",
+        ),
+        (
+            "SELECT a FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM t x WHERE x.b = SUM(t.b)) ORDER BY a",
+            "NULL;1;3",
+        ),
+        (
+            "SELECT a FROM t GROUP BY a HAVING 30 IN (SELECT x.b FROM t x WHERE x.b >= MAX(t.b)) ORDER BY a",
+            "1;3",
+        ),
+        (
+            "SELECT a, (SELECT SUM(t.b)) FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|70;3|30",
+        ),
+        (
+            "SELECT a, (SELECT SUM(t.b) + 1) FROM t GROUP BY a ORDER BY a",
+            "NULL|41;1|11;2|71;3|31",
+        ),
+        (
+            "SELECT a, (SELECT SUM(b)) FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|70;3|30",
+        ),
+        (
+            "SELECT a, (SELECT SUM(x.b) FROM t x) FROM t GROUP BY a ORDER BY a",
+            "NULL|150;1|150;2|150;3|150",
+        ),
+        (
+            "SELECT a, (SELECT SUM(x.b + t.a) FROM t x) FROM t GROUP BY a ORDER BY a",
+            "NULL|NULL;1|155;2|160;3|165",
+        ),
+        (
+            "SELECT a, (SELECT SUM(t.b) FROM t x) FROM t GROUP BY a ORDER BY a",
+            "E1242",
+        ),
+        (
+            "SELECT a, (SELECT MAX(t.b) FROM t x LIMIT 1) FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|50;3|30",
+        ),
+        (
+            "SELECT a, (SELECT SUM(t.b) + SUM(x.b) FROM t x) FROM t GROUP BY a ORDER BY a",
+            "NULL|190;1|160;2|220;3|180",
+        ),
+        (
+            "SELECT a, (SELECT SUM(1) FROM t x) FROM t GROUP BY a ORDER BY a",
+            "NULL|5;1|5;2|5;3|5",
+        ),
+        (
+            "SELECT a, (SELECT COUNT(t.b) FROM t x WHERE x.a = t.a) FROM t GROUP BY a ORDER BY a",
+            "E1242",
+        ),
+        (
+            "SELECT id, (SELECT COUNT(t.b) FROM t x WHERE x.a = t.a) FROM t ORDER BY id",
+            "1|5",
+        ),
+        (
+            "SELECT id FROM t WHERE (SELECT COUNT(t.b) FROM t x WHERE x.a = t.a) > 1 ORDER BY id",
+            "2;5",
+        ),
+        (
+            "SELECT id FROM t WHERE EXISTS (SELECT SUM(t.b) FROM t x) ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id, (SELECT SUM(t.b) FROM t x HAVING SUM(t.b) > 20) FROM t ORDER BY id",
+            "E1242",
+        ),
+        (
+            "SELECT id FROM t WHERE id IN (SELECT MAX(t.id) FROM t x) ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT id FROM t WHERE id = (SELECT MAX(t.id) FROM t x WHERE x.id < 3) ORDER BY id",
+            "1;2;3;4;5",
+        ),
+        (
+            "SELECT a, (SELECT GROUP_CONCAT(t.id) FROM t x WHERE x.id = 1) FROM t GROUP BY a ORDER BY a",
+            "NULL|4;1|1;2|2,5;3|3",
+        ),
+        (
+            "SELECT a, (SELECT (SELECT SUM(t.b))) FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|70;3|30",
+        ),
+        (
+            "SELECT a, (SELECT SUM(t.b) UNION SELECT 1 LIMIT 1) FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|70;3|30",
+        ),
+        (
+            "SELECT a, (SELECT x.id FROM t x WHERE x.id = COUNT(t.b)) c FROM t GROUP BY a ORDER BY a",
+            "NULL|1;1|1;2|2;3|1",
+        ),
+        (
+            "SELECT (SELECT x.id FROM t x WHERE x.id = COUNT(t.b)) c FROM t",
+            "5",
+        ),
+        (
+            "SELECT (SELECT COUNT(t.b) FROM t x WHERE x.id = 1) + COUNT(*) FROM t",
+            "10",
+        ),
+        ("SELECT (SELECT SUM(t.b)) FROM t", "150"),
+        ("SELECT (SELECT MAX(t.a)) + 1, COUNT(*) FROM t", "4|5"),
+        (
+            "SELECT (SELECT x.b FROM t x WHERE x.id = MAX(t.id)) FROM t",
+            "50",
+        ),
+        (
+            "SELECT a, (SELECT x.b FROM t x WHERE x.id = MAX(t.id)) last_b FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|50;3|30",
+        ),
+        (
+            "SELECT a, (SELECT x.b FROM t x WHERE x.id = MAX(t.id)) last_b FROM t GROUP BY a ORDER BY last_b DESC",
+            "2|50;NULL|40;3|30;1|10",
+        ),
+        (
+            "SELECT a FROM t GROUP BY a HAVING (SELECT SUM(t.b) > 30) ORDER BY a",
+            "NULL;2",
+        ),
+        (
+            "SELECT a FROM t GROUP BY a HAVING SUM(b) > (SELECT AVG(x.b) FROM t x WHERE x.id <= COUNT(t.id)) ORDER BY a",
+            "NULL;2;3",
+        ),
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY (SELECT SUM(t.b)) DESC",
+            "2;NULL;3;1",
+        ),
+        (
+            "SELECT a, (SELECT COUNT(DISTINCT t.b)), (SELECT GROUP_CONCAT(t.id ORDER BY t.id DESC)) FROM t GROUP BY a ORDER BY a",
+            "NULL|1|4;1|1|1;2|2|5,2;3|1|3",
+        ),
+        (
+            "SELECT a, (SELECT GROUP_CONCAT(x.id ORDER BY x.id) FROM t x WHERE x.b <= SUM(t.b)) FROM t GROUP BY a ORDER BY a",
+            "NULL|1,2,3,4;1|1;2|1,2,3,4,5;3|1,2,3",
+        ),
+        (
+            "SELECT a, (SELECT SUM(x.b) FROM t x WHERE x.a = t.a), (SELECT SUM(b) FROM t x WHERE x.a = t.a) FROM t GROUP BY a ORDER BY a",
+            "NULL|NULL|NULL;1|10|10;2|70|70;3|30|30",
+        ),
+        (
+            "SELECT a, EXISTS (SELECT 1 FROM t x WHERE x.b = SUM(t.b)), 30 IN (SELECT x.b FROM t x WHERE x.b >= MAX(t.b)) FROM t GROUP BY a ORDER BY a",
+            "NULL|1|0;1|1|1;2|0|0;3|1|1",
+        ),
+        (
+            "SELECT a, (SELECT (SELECT x.b FROM t y WHERE y.id = 1 AND x.id = MAX(t.id)) FROM t x WHERE x.id = MAX(t.id)) FROM t GROUP BY a ORDER BY a",
+            "NULL|40;1|10;2|50;3|30",
+        ),
+        (
+            "SELECT a, (SELECT MAX(y.v) FROM (SELECT x.b v FROM t x) y WHERE y.v < SUM(t.b)) FROM t GROUP BY a ORDER BY a",
+            "NULL|30;1|NULL;2|50;3|20",
+        ),
+        (
+            "SELECT COUNT(*) FROM t HAVING (SELECT COUNT(*) FROM t x WHERE x.id < COUNT(t.id)) = 4",
+            "5",
+        ),
+        (
+            "SELECT x.a, (SELECT SUM(x.b + y.b) FROM t y WHERE y.id = 1) FROM t x GROUP BY x.a ORDER BY x.a",
+            "NULL|50;1|20;2|30;3|40",
+        ),
+        (
+            "SELECT a, (SELECT STDDEV_POP(t.b)), (SELECT BIT_OR(t.id)), (SELECT AVG(t.b) FROM t x LIMIT 1) FROM t GROUP BY a ORDER BY a",
+            "NULL|0|4|40.0000;1|0|1|10.0000;2|15|7|35.0000;3|0|3|30.0000",
+        ),
+        (
+            "SELECT a, SUM(b), (SELECT SUM(t.b) + COUNT(*) FROM t x) FROM t GROUP BY a WITH ROLLUP",
+            "NULL|40|45;1|10|15;2|70|75;3|30|35;NULL|150|155",
+        ),
+        (
+            "SELECT DISTINCT (SELECT COUNT(t.b)) c FROM t GROUP BY a ORDER BY c",
+            "1;2",
+        ),
+        (
+            "SELECT a, (SELECT MAX(x.b) FROM t x WHERE x.id <= COUNT(*)) FROM t GROUP BY a ORDER BY a",
+            "NULL|10;1|10;2|20;3|10",
+        ),
+        (
+            "SELECT a, (SELECT COUNT(*) FROM t x WHERE x.id <= COUNT(*)) FROM t GROUP BY a ORDER BY a",
+            "NULL|1;1|1;2|2;3|1",
+        ),
+        (
+            "SELECT a, (SELECT x.w FROM (SELECT 1 w UNION SELECT 2) x WHERE x.w = COUNT(*)) FROM t GROUP BY a ORDER BY a",
+            "NULL|1;1|1;2|2;3|1",
+        ),
+        ("SELECT a FROM t WHERE SUM(b) > 1", "E1111"),
+        (
+            "SELECT a FROM t WHERE (SELECT x.id FROM t x WHERE x.b = SUM(t.b)) > 1",
+            "E1111",
+        ),
+        (
+            "SELECT a, (SELECT x.id FROM t x WHERE x.b = SUM(x.b)) FROM t GROUP BY a",
+            "E1111",
+        ),
+    ]);
+}
