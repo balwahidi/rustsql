@@ -1592,6 +1592,9 @@ struct ConcurrentTx {
     read_view: Option<ReadViewGuard>,
     write_buf: TxWriteBuffer,
     base_staged_epoch: Option<u64>,
+    /// Newest commit whose effects this transaction may have met, through a lock given up early or
+    /// in a locking read. Snapshots do not contain it before it is published.
+    seen_commit: u64,
     counted_as_writer: bool,
     is_autocommit: bool,
     wal: Option<Arc<WalCoordinator>>,
@@ -1622,6 +1625,7 @@ impl ConcurrentTx {
             read_view: None,
             write_buf: TxWriteBuffer::new(sc.max_transaction_bytes() / 2),
             base_staged_epoch: None,
+            seen_commit: 0,
             counted_as_writer: false,
             is_autocommit,
             wal: sc.wal_coordinator().cloned(),
@@ -1722,6 +1726,19 @@ impl ConcurrentTx {
         {
             self.base_staged_epoch.get_or_insert(store.staged_epoch());
         }
+    }
+
+    /// [`Self::observe_staged_epoch`] before a scan of the latest rows: rows that a staged commit
+    /// deleted or changed away are missed without meeting their locks.
+    fn observe_latest_rows(&mut self, sc: &SharedCatalog, cat: &Catalog) {
+        self.observe_staged_epoch(cat);
+        self.seen_commit = self.seen_commit.max(sc.mvcc().staged_seq());
+    }
+
+    /// Waits until the next snapshot or read view contains every commit this transaction has met,
+    /// so that it cannot see one half of a commit and miss the other. `L2` must not be held.
+    fn await_seen_commits(&self, sc: &SharedCatalog) {
+        sc.mvcc().wait_published(self.seen_commit);
     }
 }
 
@@ -15792,6 +15809,7 @@ impl Session {
         wal.inc_active_tx_writers();
         let writer_guard = WriterSlotGuard(wal);
 
+        let mut commit_seq = 0;
         let (output, maybe_ticket) = {
             let _cp_read = sc.checkpoint_gate().read();
             let mut cat = sc.lock();
@@ -15877,7 +15895,7 @@ impl Session {
                             .make_undo_room(std::slice::from_ref(&before_image));
                         let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
                         if let Some(ref t) = ticket {
-                            sc.mvcc().stage_commit(t.commit_lsn, vec![before_image]);
+                            commit_seq = sc.mvcc().stage_commit(t.commit_lsn, vec![before_image]);
                         }
                         (out, ticket)
                     }
@@ -15886,7 +15904,7 @@ impl Session {
         }; // L2 and L1.5 released!
 
         // Early Lock Release (ELR): release row lock & writer slot BEFORE WAL `sync_data()`.
-        lock_token.release_now();
+        lock_token.release_after_commit(commit_seq);
         drop(writer_guard);
 
         let needs_cp = if let Some(ticket) = maybe_ticket {
@@ -16693,6 +16711,9 @@ fn open_statement_read<'a>(
         };
     };
     let repeatable = isolation == IsolationLevel::RepeatableRead;
+    if !(repeatable && tx.read_view.is_some()) {
+        tx.await_seen_commits(sc);
+    }
     if repeatable && !metadata_only && tx.read_view.is_none() {
         tx.read_view = Some(sc.mvcc().register_snapshot());
     }
@@ -30266,6 +30287,17 @@ struct ConcurrentViewCheckEnv<'a> {
     user_filter: Option<UserTableFilter<'a>>,
 }
 
+/// Before `L2` is taken for a check by [`ConcurrentViewCheckEnv::eval_locked`].
+fn await_for_view_checks(
+    tx: &ConcurrentTx,
+    sc: &SharedCatalog,
+    view_checks: Option<&ConcurrentViewCheckEnv<'_>>,
+) {
+    if view_checks.is_some_and(|vc| vc.has_subquery) {
+        tx.await_seen_commits(sc);
+    }
+}
+
 impl ConcurrentViewCheckEnv<'_> {
     fn eval(
         &self,
@@ -30424,6 +30456,7 @@ fn eval_view_checks_concurrent(
     if !has_subquery {
         return eval_view_check_options(checks, schema, row, ctx);
     }
+    tx.await_seen_commits(sc);
     let mut cat = sc.lock();
     eval_view_checks_concurrent_locked(
         &mut cat,
@@ -34297,26 +34330,39 @@ fn exec_delete_persistent(
 // Stage 6 Concurrent Execution (Per-Row Locking, Logical Write Buffer, ELR Commit)
 // ============================================================================
 
+/// Fails if commits that a transaction has built on were given up since.
+fn check_staged_epoch(store: &PersistentStore, expected: u64) -> Result<(), SqlError> {
+    if store.staged_epoch() == expected {
+        return Ok(());
+    }
+    Err(SqlError::from(StorageError::DiskFull(
+        "transaction aborted because an earlier staged WAL batch failed".to_owned(),
+    )))
+}
+
 fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), SqlError> {
     if tx.write_buf.is_empty() {
         tx.lock_token.release_now();
         tx.release_writer_slot();
-        drop(tx);
+        // What a locking read returned may not have reached the disk yet.
+        tx.await_seen_commits(sc);
+        if let Some(expected_epoch) = tx.base_staged_epoch
+            && let Some(store) = sc.lock().persistent_store()
+        {
+            check_staged_epoch(store, expected_epoch)?;
+        }
         return Ok(());
     }
 
     // `L0` until the commit is published, so that DDL never sees it half-way.
     tx.ensure_schema_read(sc);
+    let mut commit_seq = 0;
     let maybe_ticket = {
         let _cp_read = sc.checkpoint_gate().read();
         let mut cat = sc.lock();
         if let Some(store) = cat.persistent_store_mut() {
-            if let Some(expected_epoch) = tx.base_staged_epoch
-                && store.staged_epoch() != expected_epoch
-            {
-                return Err(SqlError::from(StorageError::DiskFull(
-                    "transaction aborted because an earlier staged WAL batch failed".to_owned(),
-                )));
+            if let Some(expected_epoch) = tx.base_staged_epoch {
+                check_staged_epoch(store, expected_epoch)?;
             }
             let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
             let before_images = store
@@ -34327,7 +34373,7 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
             sc.mvcc().make_undo_room(&before_images);
             let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
             if let Some(ref t) = ticket {
-                sc.mvcc().stage_commit(t.commit_lsn, before_images);
+                commit_seq = sc.mvcc().stage_commit(t.commit_lsn, before_images);
             }
             ticket
         } else {
@@ -34343,8 +34389,8 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
     }; // L2 and L1.5 released!
 
     // Early Lock Release (ELR): release per-row locks right after FIFO WAL enqueue and BEFORE
-    // blocking on `wal.sync_data()`!
-    tx.lock_token.release_now();
+    // blocking on `wal.sync_data()`! The next holders wait for this commit before they read.
+    tx.lock_token.release_after_commit(commit_seq);
     tx.release_writer_slot();
 
     let needs_cp = if let Some(ticket) = maybe_ticket {
@@ -34393,6 +34439,7 @@ fn acquire_tx_lock_mode(
         tx.lock_wait_us = tx.lock_wait_us.saturating_add(waited_us);
     }
     let res = res?;
+    tx.seen_commit = tx.seen_commit.max(sc.lock_mgr().released_by_commit(&key));
     if res == AcquireResult::NewlyAcquired {
         tx.write_buf.record_stmt_lock(key);
     }
@@ -34408,6 +34455,9 @@ fn try_acquire_tx_lock_mode(
     let res = sc
         .lock_mgr()
         .try_acquire_lock(tx.tx_id, key.clone(), mode)?;
+    if res != TryLockResult::Contended {
+        tx.seen_commit = tx.seen_commit.max(sc.lock_mgr().released_by_commit(&key));
+    }
     if res == TryLockResult::NewlyAcquired {
         tx.write_buf.record_stmt_lock(key);
     }
@@ -34760,6 +34810,7 @@ fn exec_insert_ignore_concurrent(
                 SkipWithWarning(SqlError),
             }
 
+            await_for_view_checks(tx, sc, vc_env);
             let probe = {
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
@@ -35172,6 +35223,7 @@ fn exec_insert_replace_concurrent(
                 lock_fk_parents(tx, sc, target_db, schema, &[row], ctx, lock_timeout)?;
             }
 
+            await_for_view_checks(tx, sc, vc_env);
             let probe = {
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
@@ -35554,6 +35606,7 @@ fn exec_insert_concurrent(
                 } else {
                     let needs_is =
                         refs_direct_virtual_needs(&table_refs, ctx.config.database.as_deref()).info;
+                    tx.await_seen_commits(sc);
                     let stmt_rv: Option<ReadViewGuard> = if !tx.is_autocommit
                         && ctx.config.isolation_level == IsolationLevel::RepeatableRead
                     {
@@ -35728,6 +35781,7 @@ fn exec_insert_concurrent(
                 lock_fk_parents(tx, sc, &target_db, &schema, &rows, ctx, lock_timeout)?;
             }
             let mut retry_row_idx: Option<(usize, u64)> = None;
+            await_for_view_checks(tx, sc, vc_env.as_ref());
             {
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
@@ -35961,6 +36015,7 @@ fn exec_insert_concurrent(
                 },
             }
 
+            await_for_view_checks(tx, sc, vc_env.as_ref());
             let probe = {
                 let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
@@ -36649,6 +36704,7 @@ impl DmlRowSource<'_> {
                 self.params,
             )
         });
+        tx.await_seen_commits(sc);
         let mut view = sc.open_read_view();
         if self.has_subquery {
             self.with_query_store(tx, sc, &mut view, |qs, w| {
@@ -37057,7 +37113,7 @@ fn delete_with_cascades_concurrent(
         }
         let probe = {
             let mut cat = sc.lock();
-            tx.observe_staged_epoch(&cat);
+            tx.observe_latest_rows(sc, &cat);
             let mut plan = plan_delete_with_fks_concurrent(
                 &mut cat,
                 sc,
@@ -37194,6 +37250,9 @@ fn select_and_lock_dml_rows_concurrent(
         }
     }
     if !changed.is_empty() {
+        if has_subquery {
+            tx.await_seen_commits(sc);
+        }
         let mut view = sc.open_read_view();
         let mut cache = DmlSubqueryCache::new();
         rows.extend(source.filter(tx, sc, &mut view, &mut cache, changed)?);
@@ -37379,6 +37438,7 @@ fn exec_update_concurrent(
             .assignments
             .iter()
             .any(|a| expr_references_info_schema(&a.value, ctx.config.database.as_deref()));
+        tx.await_seen_commits(sc);
         let mut cat = sc.lock();
         let snap_ctx = SnapshotReadCtx {
             mvcc: sc.mvcc(),
@@ -39766,8 +39826,15 @@ fn exec_locking_select_single_table(
     let schema = &meta.schema;
     let layout_mode = meta.layout_mode;
 
+    let projects_subquery = stmt.projection.iter().any(|item| match item {
+        SelectProjectionItem::Expr { expr, .. } => expr_has_subquery(expr),
+        _ => false,
+    });
     let project_rows =
         |tx_ref: &ConcurrentTx, rows: Vec<Vec<Value>>| -> Result<QueryOutput, SqlError> {
+            if projects_subquery {
+                tx_ref.await_seen_commits(sc);
+            }
             let mut cat = sc.lock();
             let snap_ctx = SnapshotReadCtx {
                 mvcc: sc.mvcc(),
@@ -39882,9 +39949,12 @@ fn exec_locking_select_single_table(
             let mut locked_pks: HashSet<Vec<u8>> = HashSet::new();
             let matched = loop {
                 ctx.check_cancelled()?;
+                if has_subquery {
+                    tx.await_seen_commits(sc);
+                }
                 let (selected, to_lock) = {
                     let mut cat = sc.lock();
-                    tx.observe_staged_epoch(&cat);
+                    tx.observe_latest_rows(sc, &cat);
                     let mut matched = scan_and_filter_single_table_latest(
                         &mut cat,
                         sc,
@@ -39944,9 +40014,12 @@ fn exec_locking_select_single_table(
             rows
         }
         SelectLockWait::SkipLocked => {
+            if has_subquery {
+                tx.await_seen_commits(sc);
+            }
             let mut candidates = {
                 let mut cat = sc.lock();
-                tx.observe_staged_epoch(&cat);
+                tx.observe_latest_rows(sc, &cat);
                 scan_and_filter_single_table_latest(
                     &mut cat,
                     sc,
@@ -40002,6 +40075,9 @@ fn exec_locking_select_single_table(
                 let newly_acquired = try_res == TryLockResult::NewlyAcquired;
 
                 // Re-verify row existence and WHERE under brief L2 right after locking.
+                if has_subquery {
+                    tx.await_seen_commits(sc);
+                }
                 let verified_row: Option<Vec<Value>> = {
                     let mut cat = sc.lock();
                     tx.observe_staged_epoch(&cat);
@@ -40218,6 +40294,7 @@ fn exec_locking_select_general(
 
     let has_any_base_table = slot_metas.iter().any(Option::is_some);
     if !has_any_base_table {
+        tx.await_seen_commits(sc);
         let mut cat = sc.lock();
         let snap_ctx = SnapshotReadCtx {
             mvcc: sc.mvcc(),
@@ -40337,9 +40414,10 @@ fn exec_locking_select_general(
             NeedSkipLocked(Vec<Vec<(u32, Vec<u8>)>>),
         }
 
+        tx.await_seen_commits(sc);
         let probe = {
             let mut cat = sc.lock();
-            tx.observe_staged_epoch(&cat);
+            tx.observe_latest_rows(sc, &cat);
             let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
                 Vec::with_capacity(slot_metas.len());
             for m in &slot_metas {
@@ -42134,7 +42212,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                     }
                     let probe = {
                         let mut cat = sc.lock();
-                        tx.observe_staged_epoch(&cat);
+                        tx.observe_latest_rows(sc, &cat);
                         let mut transitions: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
                         for (old_row, new_row) in &deltas {
                             let Some(old_tuple) = extract_fk_tuple(old_row, &pcol_indices) else {
@@ -43023,9 +43101,10 @@ fn exec_multi_update_concurrent(
             NeedLocks(Vec<(u32, Vec<u8>, LockMode)>),
         }
 
+        tx.await_seen_commits(sc);
         let probe = {
             let mut cat = sc.lock();
-            tx.observe_staged_epoch(&cat);
+            tx.observe_latest_rows(sc, &cat);
             let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
                 Vec::with_capacity(slot_metas.len());
             for m in &slot_metas {
@@ -43689,9 +43768,10 @@ fn exec_multi_delete_concurrent(
             NeedLocks(Vec<(u32, Vec<u8>, LockMode)>),
         }
 
+        tx.await_seen_commits(sc);
         let probe = {
             let mut cat = sc.lock();
-            tx.observe_staged_epoch(&cat);
+            tx.observe_latest_rows(sc, &cat);
             let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
                 Vec::with_capacity(slot_metas.len());
             for m in &slot_metas {
@@ -46803,12 +46883,13 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let mut cat = sc.lock();
                 let ActiveTxState::Concurrent(ref mut tx) =
                     self.active_tx.as_mut().expect("active tx").state
                 else {
                     unreachable!();
                 };
+                tx.await_seen_commits(&sc);
+                let mut cat = sc.lock();
                 tx.observe_staged_epoch(&cat);
                 let stmt_rv: Option<ReadViewGuard> = if tx.read_view.is_none() {
                     if !tx.is_autocommit
@@ -47627,6 +47708,11 @@ impl Session {
                     _ => true,
                 };
                 let _schema_read = needs_sr.then(|| sc.schema_lock().read());
+                if let Some(ActiveTxState::Concurrent(tx)) =
+                    self.active_tx.as_ref().map(|t| &t.state)
+                {
+                    tx.await_seen_commits(&sc);
+                }
                 let mut cat = sc.lock();
                 let (stmt_rv, snap_seq, write_buf) =
                     match self.active_tx.as_mut().map(|t| &mut t.state) {
@@ -47786,6 +47872,11 @@ impl Session {
                     _ => true,
                 };
                 let _schema_read = needs_sr.then(|| sc.schema_lock().read());
+                if let Some(ActiveTxState::Concurrent(tx)) =
+                    self.active_tx.as_ref().map(|t| &t.state)
+                {
+                    tx.await_seen_commits(&sc);
+                }
                 let mut cat = sc.lock();
                 let (stmt_rv, snap_seq, write_buf) =
                     match self.active_tx.as_mut().map(|t| &mut t.state) {
@@ -48609,9 +48700,10 @@ impl Session {
                     };
                     let mut locked_modes: HashMap<(u32, Vec<u8>), LockMode> = HashMap::new();
                     loop {
+                        tx.await_seen_commits(&sc);
                         let (rows, keys, non_target_verify, missing) = {
                             let mut cat = sc.lock();
-                            tx.observe_staged_epoch(&cat);
+                            tx.observe_latest_rows(&sc, &cat);
                             let eff_default = cat.effective_default_db().to_owned();
                             let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
                             let mut slot_tids = Vec::with_capacity(1 + stmt.joins.len());
@@ -49247,9 +49339,10 @@ impl Session {
                     };
                     let mut locked_modes: HashMap<(u32, Vec<u8>), LockMode> = HashMap::new();
                     loop {
+                        tx.await_seen_commits(&sc);
                         let (rows, keys, non_target_verify, missing) = {
                             let mut cat = sc.lock();
-                            tx.observe_staged_epoch(&cat);
+                            tx.observe_latest_rows(&sc, &cat);
                             let eff_default = cat.effective_default_db().to_owned();
                             let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
                             let mut slot_tids = Vec::with_capacity(1 + stmt.joins.len());
