@@ -1291,6 +1291,20 @@ impl ColumnType {
         )
     }
 
+    /// The type of a value that a subquery or a window function gives for a column of this type.
+    /// `ENUM` and `SET` values are only their labels there.
+    pub const fn of_result(self) -> Self {
+        match self {
+            Self::Enum | Self::Set => Self::Varchar(255),
+            other => other,
+        }
+    }
+
+    /// Whether values of this type are integers, `DECIMAL`, `FLOAT` or `DOUBLE`.
+    pub const fn is_number(self) -> bool {
+        self.is_integer() || matches!(self, Self::Decimal { .. } | Self::Float | Self::Double)
+    }
+
     /// Returns `true` for all integer column types (signed or unsigned).
     pub const fn is_integer(self) -> bool {
         matches!(
@@ -1453,6 +1467,25 @@ impl ColumnMeta {
             is_set: matches!(col_type, ColumnType::Set),
             auto_increment: false,
             length: None,
+        }
+    }
+
+    /// Whether the values are the labels of several `ENUM` or `SET` columns, as a `UNION` of them
+    /// gives. Such a column keeps the type, but its values have no number and are strings.
+    pub const fn has_labels(&self) -> bool {
+        match self.col_type {
+            ColumnType::Enum => !self.is_enum,
+            ColumnType::Set => !self.is_set,
+            _ => false,
+        }
+    }
+
+    /// The type of a table column that is made from this one.
+    pub const fn column_type(&self) -> ColumnType {
+        if self.has_labels() {
+            ColumnType::Varchar(255)
+        } else {
+            self.col_type
         }
     }
 

@@ -293,6 +293,7 @@ fn coalesced_columns(compiler: &Compiler<'_>, expr: &Expr<'_>) -> Option<Vec<usi
                 | ColumnType::Float
                 | ColumnType::DateTime
                 | ColumnType::Timestamp
+                | ColumnType::Bit(_)
         )
     };
     if types.iter().any(converts) && types.iter().any(|t| *t != types[0]) {

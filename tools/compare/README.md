@@ -22,7 +22,9 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
 | `node diff.cjs file.sql --port 34100 [--all] [--unordered]` | Runs one SQL file on both servers; `smoke.sql` is an example |
 | `node fuzz.cjs --port 34100 --seed 1 --rounds 10 --queries 150 [--kinds join,sub]` | Random queries of every kind, with and without indexes |
 | `node idxfuzz.cjs --port 34100 --seed 1` | Random queries that can use an index |
-| `node joinfuzz.cjs --port 34100 --before-port 34101 --seed 1` | Random joins; also compares with an older build on the second port |
+| `node joinfuzz.cjs --port 34100 [--before-port 34101] --seed 1` | Random joins; also compares with an older build on the second port |
+| `node reduce.cjs --port 34100 fuzz_34100_1.jsonl` | Shrinks what `fuzz.cjs` found to the smallest queries that still differ |
+| `node matrix.cjs --port 34100 [--only between,in]` | Operators over every combination of operand types |
 | `node numfuzz.cjs 34100 1 20000` | Random numeric expressions |
 | `node collfuzz.cjs 1 utf8mb4_0900_ai_ci --port 34100` | Indexes under a collation |
 | `node functions.cjs 34100` | Every built-in function and operator of MySQL 8.4 |

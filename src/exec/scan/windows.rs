@@ -387,7 +387,7 @@ impl<'p, 'e> WindowRows<'p, 'e> {
             }
             let number = final_order.as_ref().map_or(i, |order| order[i] as usize);
             for (value, result) in row[first_result..].iter_mut().zip(&mut results) {
-                *value = result.take(number);
+                *value = window_value(result.take(number));
             }
             if !is_wanted(&row)? {
                 continue;

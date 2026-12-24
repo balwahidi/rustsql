@@ -215,6 +215,12 @@ impl CorrelatedQuery {
         let has_aggregate = expanded
             .iter()
             .any(|it| matches!(it.kind, ExpandedSelectKind::Expr(e) if expr_has_aggregate(e)));
+        // Aggregates in a condition are of an enclosing query.
+        if expr_has_aggregate(where_clause)
+            || outer_aggregates::selects_foreign(stmt, &expanded, &scope, Some(&outer_scope))
+        {
+            return Ok(None);
+        }
         if want == Want::Exists && has_aggregate {
             // Always one row.
             return Ok(None);

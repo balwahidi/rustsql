@@ -311,6 +311,10 @@ fn derive_column(
     {
         col_type = ColumnType::Int;
     }
+    if matches!(col_type, ColumnType::Enum | ColumnType::Set) {
+        // Nothing says which members a computed column has, as that of a `UNION`.
+        col_type = ColumnType::Varchar(255);
+    }
     let collation = if col_type.is_text_like() {
         Collation::from_wire_id(meta.collation_id).unwrap_or(table_collation)
     } else {

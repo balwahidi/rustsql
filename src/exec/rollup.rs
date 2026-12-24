@@ -92,10 +92,10 @@ fn group_keys<'a>(stmt: &SelectStmt<'a>) -> Vec<Expr<'a>> {
 
 /// Rewrites `expr` for the level at which `rolled` keys are left out.
 fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<(), SqlError> {
-    let is_rolled = |e: &Expr<'a>| {
-        keys[keys.len() - rolled..]
-            .iter()
-            .any(|key| same_expr(key, e))
+    // Whether a key is left out, or `None` if `e` is not a key.
+    let rolled_key = |e: &Expr<'a>| {
+        let at = keys.iter().position(|key| same_expr(key, e))?;
+        Some(at >= keys.len() - rolled)
     };
     match &expr.kind {
         ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => return Ok(()),
@@ -108,7 +108,7 @@ fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<
         ExprKind::FuncCall { name, args } if name.eq_ignore_ascii_case("GROUPING") => {
             let mut bits = 0i128;
             for (i, arg) in args.iter().enumerate() {
-                if !keys.iter().any(|key| same_expr(key, arg)) {
+                let Some(is_rolled) = rolled_key(arg) else {
                     return Err(SqlError::new(
                         ErrorCategory::TypeError,
                         3602,
@@ -119,8 +119,8 @@ fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<
                         ),
                         Some(arg.span),
                     ));
-                }
-                bits = (bits << 1) | i128::from(is_rolled(arg));
+                };
+                bits = (bits << 1) | i128::from(is_rolled);
             }
             if args.is_empty() || args.len() > 63 {
                 return Err(SqlError::syntax(
@@ -133,11 +133,15 @@ fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<
         }
         _ => {}
     }
-    if is_rolled(expr) {
-        expr.kind = ExprKind::NullLit;
-        return Ok(());
+    match rolled_key(expr) {
+        Some(true) => {
+            expr.kind = ExprKind::NullLit;
+            Ok(())
+        }
+        // `-a` keeps its value at a level that groups by it and leaves out `a`.
+        Some(false) => Ok(()),
+        None => expr.for_each_child_mut(&mut |child| rewrite(child, keys, rolled)),
     }
-    expr.for_each_child_mut(&mut |child| rewrite(child, keys, rolled))
 }
 
 /// `stmt` grouping by all but the last `rolled` keys, without what applies to the merged rows.
@@ -163,6 +167,74 @@ fn level<'a>(
     Ok(query)
 }
 
+/// `stmt` with the columns that its `*` stand for, as they are keys that subtotals leave out.
+pub(super) fn expand_wildcards<'a, 'b>(
+    store: &QueryStore<'_>,
+    stmt: &'b SelectStmt<'a>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Cow<'b, SelectStmt<'a>>, SqlError> {
+    let is_wildcard =
+        |item: &SelectProjectionItem<'_>| matches!(item, SelectProjectionItem::Wildcard { .. });
+    if !stmt.projection.iter().any(is_wildcard) {
+        return Ok(Cow::Borrowed(stmt));
+    }
+    let mut projection = Vec::new();
+    for item in &stmt.projection {
+        let SelectProjectionItem::Wildcard {
+            table: of, span, ..
+        } = item
+        else {
+            projection.push(item.clone());
+            continue;
+        };
+        let only_this = SelectStmt {
+            projection: vec![item.clone()],
+            distinct: false,
+            group_by: Vec::new(),
+            rollup: false,
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            ..stmt.clone()
+        };
+        let ident = |name: String| Ident {
+            name: Cow::Owned(name),
+            quoted: true,
+            span: *span,
+        };
+        let columns = infer_select_columns(store, &only_this, ctx, params, outer, ctes, depth)?;
+        // A column of `USING` is not that of one table, so `*` names a table only if it has to.
+        let is_unique = |name: &str| {
+            let same = |column: &&TypedCol| column.meta.name.eq_ignore_ascii_case(name);
+            of.is_none() && columns.iter().filter(same).count() == 1
+        };
+        for column in &columns {
+            let ColumnMeta { name, table, .. } = column.meta.clone();
+            let table = (!is_unique(&name)).then(|| ident(table));
+            projection.push(SelectProjectionItem::Expr {
+                raw_text: Cow::Owned(name.clone()),
+                expr: Expr {
+                    kind: ExprKind::Column {
+                        schema: None,
+                        table,
+                        column: ident(name),
+                    },
+                    span: *span,
+                },
+                alias: None,
+            });
+        }
+    }
+    Ok(Cow::Owned(SelectStmt {
+        projection,
+        ..stmt.clone()
+    }))
+}
+
 /// The statement as type checking sees it: the most detailed level.
 pub(super) fn detail_level<'a>(stmt: &SelectStmt<'a>) -> Result<SelectStmt<'a>, SqlError> {
     let keys = group_keys(stmt);
@@ -175,7 +247,7 @@ pub(super) fn detail_level<'a>(stmt: &SelectStmt<'a>) -> Result<SelectStmt<'a>, 
     Ok(query)
 }
 
-/// Columns that show a key are `NULL` in subtotals.
+/// Columns that show a key are `NULL` in subtotals. Those of an `ENUM` or `SET` hold only labels.
 pub(super) fn mark_nullable(stmt: &SelectStmt<'_>, columns: &mut [&mut ColumnMeta]) {
     let keys = group_keys(stmt);
     for (item, column) in stmt.projection.iter().zip(columns) {
@@ -184,6 +256,8 @@ pub(super) fn mark_nullable(stmt: &SelectStmt<'_>, columns: &mut [&mut ColumnMet
         {
             column.not_null = false;
             column.primary_key = false;
+            column.is_enum = false;
+            column.is_set = false;
         }
     }
 }
@@ -210,6 +284,8 @@ pub(super) fn execute(
     ctes: Option<&CteScope>,
     depth: usize,
 ) -> Result<QueryRows, SqlError> {
+    let outer = outer_ctx.map(OuterScope::Ctx);
+    let stmt = &*expand_wildcards(store, stmt, ctx, params, outer.as_ref(), ctes, depth)?;
     let keys = group_keys(stmt);
     let limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     // Where each `ORDER BY` value comes from: an output column, or one of `computed`.
@@ -229,6 +305,18 @@ pub(super) fn execute(
     let mut head: Option<QueryRows> = None;
     let mut key_collations = Vec::new();
     let mut computed_collations = Vec::new();
+    // The columns and `ORDER BY` values that show a key.
+    let is_key = |expr: &Expr<'_>| keys.iter().any(|key| same_expr(key, expr));
+    let key_columns: Vec<usize> = (0..)
+        .zip(&stmt.projection)
+        .filter(|(_, item)| matches!(item, SelectProjectionItem::Expr { expr, .. } if is_key(expr)))
+        .map(|(i, _)| i)
+        .collect();
+    let key_order: Vec<usize> = (0..)
+        .zip(&computed)
+        .filter(|(_, expr)| is_key(expr))
+        .map(|(i, _)| i)
+        .collect();
     for rolled in 0..=keys.len() {
         ctx.check_cancelled()?;
         let mut query = level(stmt, &keys, rolled)?;
@@ -297,8 +385,14 @@ pub(super) fn execute(
                 .collect();
         }
         for mut row in std::mem::take(&mut out.rows) {
-            let order = row.split_off(visible + grouped);
+            let mut order = row.split_off(visible + grouped);
             let keys = row.split_off(visible);
+            // `ORDER BY` compares the labels of an `ENUM` or `SET`.
+            for (values, shown) in [(&mut order, &key_order), (&mut row, &key_columns)] {
+                for &i in shown {
+                    values[i] = label_of(std::mem::replace(&mut values[i], Value::Null));
+                }
+            }
             rows.push(RollupRow { keys, order, row });
         }
         if head.is_none() {

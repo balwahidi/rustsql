@@ -1146,6 +1146,8 @@ enum Pred<'e> {
         value: Node<'e>,
         low: Node<'e>,
         high: Node<'e>,
+        /// The operands are of one kind in every row.
+        one_kind: bool,
         collation: Collation,
         span: Span,
         operands: Option<Box<Operands<'e, 3>>>,
@@ -1410,23 +1412,41 @@ impl Pred<'_> {
                 value,
                 low,
                 high,
+                one_kind,
                 collation,
                 span,
                 operands,
             } => {
                 let mut value = value.eval(row, env)?;
                 let (mut low, mut high) = (low.eval(row, env)?, high.eval(row, env)?);
+                let mut kinds = convert::Kinds::default();
+                if !one_kind {
+                    for operand in [&value, &low, &high] {
+                        kinds.add(operand);
+                    }
+                }
                 if let Some(operands) = operands
-                    && (mixes_kinds(&value, &low) || mixes_kinds(&value, &high))
+                    && (kinds.are_mixed()
+                        || matches!(low, EvalValue::Null)
+                        || matches!(high, EvalValue::Null))
                 {
                     if let Some([value, low, high]) = operands.as_moments([&value, &low, &high]) {
                         return Ok(TriBool::from_bool(low <= value && value <= high));
                     }
                     let [v, l, h] = operands.exprs;
                     let values = [(v, value), (l, low), (h, high)];
-                    return is_between(values, *collation, env.ctx, *span);
+                    let outer = env.outer.map(OuterScope::Ctx);
+                    return is_between(values, *collation, env.ctx, env.params, *span, |e| {
+                        let (scope, outer) = (Some(env.scope), outer.as_ref());
+                        infer_expr_type(e, scope, None, outer, None, env.ctx, env.params, 0)
+                    });
                 }
-                convert::between_operands(&mut value, &mut low, &mut high, env.ctx, *span)?;
+                convert::between_operands(
+                    [&mut value, &mut low, &mut high],
+                    kinds,
+                    env.ctx,
+                    *span,
+                )?;
                 let cmp = |bound, op| {
                     compare_eval_values_collated(&value, bound, op, *collation, env.ctx, *span)
                 };
@@ -1458,6 +1478,14 @@ impl Pred<'_> {
             Self::Member(membership) => membership.eval(row, env)?,
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
+    }
+}
+
+/// The node of an operand that is computed with, where a hexadecimal literal is a number.
+fn numeric_node<'e>(expr: &Expr<'_>, node: Node<'e>) -> Node<'e> {
+    match node {
+        Node::Const(value) => Node::Const(convert::literal_number(expr, value)),
+        node => node,
     }
 }
 
@@ -1610,6 +1638,22 @@ pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Exp
             f(amount);
         }
     }
+}
+
+fn is_temporal_type(col: ColumnType) -> bool {
+    matches!(
+        col,
+        ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+    )
+}
+
+/// Whether a column holds strings or the labels of an `ENUM` or `SET`.
+fn is_string_type(col: ColumnType) -> bool {
+    col.is_text_like()
+        || matches!(
+            col,
+            ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+        )
 }
 
 /// Whether `test` holds for `expr` or anything in it, not counting subqueries.
@@ -1917,8 +1961,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(self.general_node(left)?),
-                right: Box::new(self.general_node(right)?),
+                left: Box::new(numeric_node(left, self.general_node(left)?)),
+                right: Box::new(numeric_node(right, self.general_node(right)?)),
                 span: expr.span,
             }),
             ExprKind::Binary {
@@ -1927,8 +1971,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Divide {
                 op: *op,
-                left: Box::new(self.node(left)?),
-                right: Box::new(self.node(right)?),
+                left: Box::new(numeric_node(left, self.node(left)?)),
+                right: Box::new(numeric_node(right, self.node(right)?)),
                 span: expr.span,
             }),
             ExprKind::Collate { expr: operand, .. }
@@ -1950,7 +1994,9 @@ impl<'c> Compiler<'c> {
             }
             ExprKind::FuncCall { name, args }
                 if Operator::from_name(name).is_some_and(Operator::is_compiled)
-                    && matches!(args.len(), 1 | 2) =>
+                    && matches!(args.len(), 1 | 2)
+                    // What a hexadecimal literal is depends on the other operand.
+                    && !args.iter().any(|a| matches!(a.kind, ExprKind::HexLit(_))) =>
             {
                 Some(Node::Operator {
                     op: Operator::from_name(name)?,
@@ -2102,6 +2148,7 @@ impl<'c> Compiler<'c> {
             return None;
         }
         if let Some(value) = self.constant(expr) {
+            let value = convert::literal_number(expr, value);
             return eval_truth(&value, self.env.ctx, expr.span)
                 .ok()
                 .map(Pred::Const);
@@ -2159,6 +2206,8 @@ impl<'c> Compiler<'c> {
                 let collation = self.collation(&[left, right], expr.span)?;
                 let (mut l, mut r) = (self.node(left)?, self.node(right)?);
                 if self.is_column_pair_to_interpret(&l, &r)
+                    || self.is_result_to_interpret(left, &l, &r)
+                    || self.is_result_to_interpret(right, &r, &l)
                     || self.is_invalid_date(&l, &r)
                     || self.is_invalid_date(&r, &l)
                     || self.is_no_date_parameter(left, &l, &r)
@@ -2191,20 +2240,36 @@ impl<'c> Compiler<'c> {
                 let value = self.node(value)?;
                 let (low_expr, high_expr) = (low, high);
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
-                if [&low, &high].iter().any(|bound| {
-                    self.is_binary_next_to_number(&value, bound)
-                        || self.is_binary_next_to_number(bound, &value)
-                }) {
+                // A constant that is `NULL` decides by its type how the others compare.
+                if [(low_expr, &low), (high_expr, &high)]
+                    .iter()
+                    .any(|(e, node)| {
+                        matches!(node, Node::Const(EvalValue::Null))
+                            && !is_null_of_no_type(e, self.env.params)
+                    })
+                {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
+                let mixed = if self
+                    .column_type(&value)
+                    .is_some_and(convert::reads_constants)
+                    && !expr_has_any_column(low_expr)
+                    && !expr_has_any_column(high_expr)
+                {
+                    self.convert_constant(low_expr, &mut low, &value);
+                    self.convert_constant(high_expr, &mut high, &value);
+                    Some(false)
+                } else {
+                    self.are_mixed_kinds(&[&value, &low, &high])
+                };
+                if mixed == Some(true) {
                     return self
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
                 let is_computed = is_computed([&value, &low, &high]);
-                if !is_computed {
-                    // What the value is next to one bound can depend on the other one.
-                    self.convert_constant(low_expr, &mut low, &value);
-                    self.convert_constant(high_expr, &mut high, &value);
-                }
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -2221,6 +2286,7 @@ impl<'c> Compiler<'c> {
                         value,
                         low,
                         high,
+                        one_kind: mixed == Some(false),
                         collation,
                         span: expr.span,
                     },
@@ -2389,13 +2455,20 @@ impl<'c> Compiler<'c> {
     /// convert it. What cannot be converted as a whole is left as it is, for the comparison to
     /// report.
     fn convert_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+        let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
+            return;
+        };
+        if is_string_type(col_type) {
+            convert::time_as_text(value);
+        }
         // Only what is written in the statement is a constant to the comparison.
         if matches!(expr.kind, ExprKind::ScalarSubquery(_)) {
             return;
         }
-        let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
-            return;
-        };
+        if col_type.is_number() || matches!(col_type, ColumnType::Year | ColumnType::Bit(_)) {
+            let literal = std::mem::replace(value, EvalValue::Null);
+            *value = convert::literal_number(expr, literal);
+        }
         // A `YEAR` reads any constant as a year, which the comparison itself does not.
         let whole = col_type != ColumnType::Year;
         if let convert::ForColumn::As(converted) = convert::for_column(col_type, value, whole) {
@@ -2406,16 +2479,43 @@ impl<'c> Compiler<'c> {
     /// Whether two columns compare otherwise than a column and a constant would: a `TIME` with a
     /// string, or a date with a number.
     fn is_column_pair_to_interpret(&self, left: &Node<'_>, right: &Node<'_>) -> bool {
-        let temporal = |col: ColumnType| {
-            matches!(
-                col,
-                ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
-            )
-        };
         matches!(
             (self.column_type(left), self.column_type(right)),
-            (Some(a), Some(b)) if temporal(a) != temporal(b)
+            (Some(a), Some(b)) if is_temporal_type(a) != is_temporal_type(b)
         )
+    }
+
+    /// Whether the result of a subquery compares with a column as another column would and only one
+    /// of them is a date or time. A `TIME` next to a string is converted instead.
+    fn is_result_to_interpret(&self, expr: &Expr<'_>, value: &Node<'_>, other: &Node<'_>) -> bool {
+        let temporal = |v: &EvalValue<'_>| {
+            matches!(
+                v,
+                EvalValue::Time(_) | EvalValue::Date(_) | EvalValue::DateTime(_)
+            )
+        };
+        matches!(expr.kind, ExprKind::ScalarSubquery(_))
+            && matches!(
+                (value, self.column_type(other)),
+                (Node::Const(v), Some(col)) if !matches!(v, EvalValue::Null)
+                    && temporal(v) != is_temporal_type(col)
+                    && !(matches!(v, EvalValue::Time(_)) && is_string_type(col))
+            )
+    }
+
+    /// Whether the columns and constants among `operands` are of different kinds, as a string and
+    /// a number are. `None` if that depends on the row.
+    fn are_mixed_kinds(&self, operands: &[&Node<'_>]) -> Option<bool> {
+        let mut kinds = convert::Kinds::default();
+        let mut all_known = true;
+        for operand in operands {
+            match (operand, self.column_type(operand)) {
+                (Node::Const(value), _) if !matches!(value, EvalValue::Null) => kinds.add(value),
+                (_, Some(col)) => kinds.add_type(col),
+                _ => all_known = false,
+            }
+        }
+        (all_known || kinds.are_mixed()).then(|| kinds.are_mixed())
     }
 
     /// Whether a binary column is compared with a number, which the interpreter does.

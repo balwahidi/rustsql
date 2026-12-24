@@ -5,10 +5,10 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use super::{EvalCtx, EvalValue, TriBool, convert, eval_truth, eval_value_to_string, number_truth};
-use crate::ast::Expr;
-use crate::collation::Collation;
-use crate::error::{Span, SqlError};
+use super::{EvalCtx, EvalValue, TriBool, convert, eval_truth, eval_value_to_string};
+use crate::ast::{Expr, ExprKind};
+use crate::collation::{Coercibility, Collation, DerivedCollation};
+use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{ColumnType, DecimalVal, parse_date_str, parse_datetime_str, parse_time_str};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,9 +94,77 @@ impl Operator {
         )
     }
 
+    /// Whether the operator works on bits: on the bytes of binary strings, or on 64-bit numbers.
+    fn is_bitwise(self) -> bool {
+        matches!(
+            self,
+            Self::BitAnd
+                | Self::BitOr
+                | Self::BitXor
+                | Self::BitNot
+                | Self::ShiftLeft
+                | Self::ShiftRight
+        )
+    }
+
+    /// Whether operands of which `binary` says that they are binary strings are taken byte by
+    /// byte. A hexadecimal literal is a number unless the other operand is a binary string.
+    fn takes_bytes(self, exprs: &[Expr<'_>], binary: impl Fn(usize) -> bool) -> bool {
+        let is_literal = |i: usize| matches!(exprs[i].kind, ExprKind::HexLit(_));
+        match self {
+            Self::BitAnd | Self::BitOr | Self::BitXor => {
+                binary(0) && binary(1) && !(is_literal(0) && is_literal(1))
+            }
+            Self::BitNot | Self::ShiftLeft | Self::ShiftRight => binary(0) && !is_literal(0),
+            _ => false,
+        }
+    }
+
+    /// Whether the result is a binary string, from the collations of the operands.
+    pub(super) fn gives_bytes(self, exprs: &[Expr<'_>], operands: &[DerivedCollation]) -> bool {
+        self.takes_bytes(exprs, |i| {
+            let DerivedCollation {
+                collation,
+                coercibility,
+            } = operands[i];
+            collation == Collation::Binary && coercibility < Coercibility::Numeric
+        })
+    }
+
+    /// The operands as [`Operator::apply`] takes them: a hexadecimal literal is a number where the
+    /// operator computes with numbers.
+    pub(super) fn operands<'a>(
+        self,
+        exprs: &[Expr<'_>],
+        values: Vec<EvalValue<'a>>,
+    ) -> Vec<EvalValue<'a>> {
+        let numbers = match self {
+            Self::IntDivide | Self::Xor | Self::IsTrue | Self::IsFalse => true,
+            _ => self.is_bitwise() && !self.takes_bytes(exprs, |i| is_binary(&values[i])),
+        };
+        if !numbers {
+            return values;
+        }
+        let as_number = |(value, expr)| convert::literal_number(expr, value);
+        values.into_iter().zip(exprs).map(as_number).collect()
+    }
+
     /// The result type, and whether it is never `NULL`, from the same of the operands.
-    pub(super) fn result_type(self, args: &[(ColumnType, bool)]) -> (ColumnType, bool) {
+    pub(super) fn result_type(
+        self,
+        exprs: &[Expr<'_>],
+        args: &[(ColumnType, bool)],
+    ) -> (ColumnType, bool) {
         let not_null = args.iter().all(|&(_, nn)| nn);
+        let width = |i: usize| match args[i].0 {
+            ColumnType::Binary(n) | ColumnType::VarBinary(n) => Some(n),
+            ColumnType::Blob => Some(65_535),
+            _ => None,
+        };
+        if self.takes_bytes(exprs, |i| width(i).is_some()) {
+            let width = (0..args.len()).filter_map(width).max().unwrap_or(0);
+            return (ColumnType::VarBinary(width), not_null);
+        }
         match self {
             Self::BitAnd
             | Self::BitOr
@@ -138,15 +206,15 @@ impl Operator {
                     TriBool::False
                 };
                 return Ok(EvalValue::Int(i128::from(
-                    truth(&args[0], ctx, span)? == want,
+                    eval_truth(&args[0], ctx, span)? == want,
                 )));
             }
             Self::Xor => {
-                let left = truth(&args[0], ctx, span)?;
+                let left = eval_truth(&args[0], ctx, span)?;
                 if left == TriBool::Unknown {
                     return Ok(EvalValue::Null);
                 }
-                return Ok(match truth(&args[1], ctx, span)? {
+                return Ok(match eval_truth(&args[1], ctx, span)? {
                     TriBool::Unknown => EvalValue::Null,
                     right => EvalValue::Int(i128::from(left != right)),
                 });
@@ -155,6 +223,11 @@ impl Operator {
         }
         if args.iter().any(|a| matches!(a, EvalValue::Null)) {
             return Ok(EvalValue::Null);
+        }
+        if self.is_bitwise()
+            && let Some(bytes) = self.apply_to_bytes(args, ctx, span)?
+        {
+            return Ok(EvalValue::Bytes(Cow::Owned(bytes)));
         }
         let out = match self {
             Self::BitAnd => bits(&args[0], ctx, span)? & bits(&args[1], ctx, span)?,
@@ -192,6 +265,47 @@ impl Operator {
         Ok(EvalValue::UInt(out))
     }
 
+    /// The result on binary strings, `None` if the operands are numbers.
+    fn apply_to_bytes(
+        self,
+        args: &[EvalValue<'_>],
+        ctx: EvalCtx<'_>,
+        span: Span,
+    ) -> Result<Option<Vec<u8>>, SqlError> {
+        let bytes = |i: usize| match &args[i] {
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Some(b.as_ref()),
+            _ => None,
+        };
+        let Some(left) = bytes(0) else {
+            return Ok(None);
+        };
+        Ok(Some(match self {
+            Self::BitNot => left.iter().map(|b| !b).collect(),
+            Self::ShiftLeft => shift_bytes(left, bits(&args[1], ctx, span)?, true),
+            Self::ShiftRight => shift_bytes(left, bits(&args[1], ctx, span)?, false),
+            _ => {
+                let Some(right) = bytes(1) else {
+                    return Ok(None);
+                };
+                if left.len() != right.len() {
+                    return Err(SqlError::new(
+                        ErrorCategory::TypeError,
+                        3513,
+                        "HY000",
+                        "Binary operands of bitwise operators must be of equal length",
+                        Some(span),
+                    ));
+                }
+                let combine = |(a, b): (&u8, &u8)| match self {
+                    Self::BitAnd => a & b,
+                    Self::BitOr => a | b,
+                    _ => a ^ b,
+                };
+                left.iter().zip(right).map(combine).collect()
+            }
+        }))
+    }
+
     /// As MySQL prints the operator, from the printed operands.
     pub(super) fn print(self, args: &[String]) -> String {
         let infix = |op: &str| format!("({} {op} {})", args[0], args[1]);
@@ -215,12 +329,8 @@ impl Operator {
     }
 }
 
-/// The truth of a value. Unlike `AND` and `OR` here, a string counts as its number.
-fn truth(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<TriBool, SqlError> {
-    match value {
-        EvalValue::RawStringBytes(_) => number_truth(value, span),
-        value => eval_truth(value, ctx, span),
-    }
+fn is_binary(value: &EvalValue<'_>) -> bool {
+    matches!(value, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
 }
 
 /// The number at the start of a string, `0` if there is none.
@@ -271,8 +381,11 @@ fn bits(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<u64, SqlE
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
             signed(temporal_number(value))
         }
-        EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
-            let whole = convert::string_of(value).unwrap_or_default();
+        EvalValue::Text(_)
+        | EvalValue::Json(_)
+        | EvalValue::Bytes(_)
+        | EvalValue::RawStringBytes(_) => {
+            let whole = convert::numeric_text(value).unwrap_or_default();
             let text = whole.trim_start();
             let (negative, digits) = match text.strip_prefix('-') {
                 Some(rest) => (true, rest),
@@ -295,12 +408,6 @@ fn bits(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<u64, SqlE
             }
             signed(n)
         }
-        EvalValue::Bytes(b) => super::bytes_to_u64_be(b).ok_or_else(|| {
-            SqlError::unsupported(
-                "Bit operators on binary strings longer than 8 bytes are not supported",
-                Some(span),
-            )
-        })?,
     })
 }
 
@@ -325,6 +432,33 @@ fn shift(value: u64, by: u64, left: bool) -> u64 {
         value.checked_shr(by)
     };
     out.unwrap_or(0)
+}
+
+/// Shifts the bits of a binary string, which keeps its length.
+fn shift_bytes(bytes: &[u8], by: u64, left: bool) -> Vec<u8> {
+    let len = bytes.len();
+    let whole = usize::try_from(by / 8).unwrap_or(len).min(len);
+    let bits = (by % 8) as u32;
+    // The byte `at` places after (or before) the position, 0 outside the string.
+    let source = |i: usize, at: usize| {
+        let from = if left {
+            i.checked_add(at)
+        } else {
+            i.checked_sub(at)
+        };
+        from.and_then(|from| bytes.get(from))
+            .map_or(0, |&b| u16::from(b))
+    };
+    (0..len)
+        .map(|i| {
+            let (near, far) = (source(i, whole), source(i, whole + 1));
+            if left {
+                (near << bits | far >> (8 - bits)) as u8
+            } else {
+                (near >> bits | far << (8 - bits)) as u8
+            }
+        })
+        .collect()
 }
 
 fn int_divide(
@@ -381,12 +515,15 @@ fn int_divide(
 fn as_f64(value: &EvalValue<'_>) -> f64 {
     match value {
         EvalValue::Text(s) => number_prefix(s),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+            number_prefix(&String::from_utf8_lossy(b))
+        }
         other => super::eval_as_f64(other).unwrap_or_else(|| temporal_number(other) as f64),
     }
 }
 
 fn as_decimal(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<DecimalVal, SqlError> {
-    if let Some(s) = convert::string_of(value) {
+    if let Some(s) = convert::numeric_text(value) {
         let prefix = convert::number_prefix(&s);
         if prefix.rest || prefix.digits.is_empty() {
             let message = format!("Truncated incorrect DECIMAL value: '{s}'");

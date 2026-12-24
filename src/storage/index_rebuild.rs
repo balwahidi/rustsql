@@ -6,7 +6,7 @@ use crate::log::{self, LogLevel};
 /// The results that the keys of indexes on expressions and `VIRTUAL` columns are made with. It goes
 /// up when an expression gets another result that such a key can hold: `PersistentStore` then
 /// builds these indexes again the first time it opens a database of an older build.
-pub(super) const INDEX_KEY_REVISION: u32 = 1;
+pub(super) const INDEX_KEY_REVISION: u32 = 2;
 
 /// Whether the keys of an index of the table are computed, so that they depend on the build.
 pub(super) fn any_computed(entries: &BTreeMap<String, CatalogEntry>) -> bool {

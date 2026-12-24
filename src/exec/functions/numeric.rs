@@ -175,7 +175,9 @@ fn truncate_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
             };
             ResultType::new(col, not_null)
         }
-        ct if is_approximate_type(ct) => ResultType::double(not_null),
+        ct if is_approximate_type(ct) || read_as_double(args[0].expr, ct) => {
+            ResultType::double(not_null)
+        }
         ct => {
             let col = if is_unsigned_type(ct) {
                 ColumnType::BigIntUnsigned
@@ -261,9 +263,9 @@ fn convert_base(
     if !valid(from) || !valid(to) {
         return Ok(EvalValue::Null);
     }
-    let value = match v {
+    let value = match convert::literal_number(&call.args[0], v) {
         // A hexadecimal or bit literal is already a number.
-        EvalValue::Bytes(ref b) => b.iter().fold(0u64, |acc, &b| acc << 8 | u64::from(b)),
+        EvalValue::UInt(literal) if convert::is_hex_literal(&call.args[0]) => literal,
         EvalValue::Bit { value, .. } => value,
         ref v => {
             let text = call.text_of(0, v);

@@ -297,6 +297,12 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         )
     }
 
+    /// The value of an argument that is a number: a hexadecimal literal is the number of its bytes.
+    pub(super) fn number(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
+        let value = self.value(i)?;
+        Ok(convert::literal_number(&self.args[i], value))
+    }
+
     /// The value of argument `i` for a function that reads it as a string.
     pub(super) fn text_value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
         let v = self.value(i)?;
@@ -337,7 +343,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         digits: Digits,
     ) -> Result<EvalValue<'a>, SqlError> {
         if let Some(compiled) = self.compiled {
-            if !is_not_text(&value) {
+            if !is_converted(&value) {
                 return Ok(value);
             }
             let result = compiled.result_type(first, digits)?;
@@ -436,16 +442,24 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 
     /// The types of the arguments, for an `eval` that must treat them as `result` does.
     pub(super) fn arg_types(&self) -> Result<Vec<ArgType<'a, 'a>>, SqlError> {
-        arg_types(
+        let subq = self.subq.as_deref();
+        let outer = subq.and_then(|sq| sq.outer);
+        let mut types = arg_types(
             self.args,
             self.scope,
-            None,
-            None,
-            None,
+            subq.map(|sq| &*sq.store),
+            outer.map(OuterScope::Ctx).as_ref(),
+            subq.and_then(|sq| sq.ctes),
             self.ctx,
             self.params,
-            0,
-        )
+            subq.map_or(0, |sq| sq.depth),
+        )?;
+        for t in &mut types {
+            if let Some(c) = outer_column_collation(t.expr, self.scope, outer, self.ctx)? {
+                t.collation = c;
+            }
+        }
+        Ok(types)
     }
 
     /// All argument values, or `None` if one is `NULL`.
@@ -496,6 +510,9 @@ pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx
                 .collect();
             return digits.parse().unwrap_or(0.0);
         }
+        EvalValue::Bytes(literal) => {
+            return bytes_to_u64_be(literal).unwrap_or(0) as f64;
+        }
         v => return eval_as_f64(v).unwrap_or(0.0),
     }
     let text = number_text(arg, v);
@@ -519,7 +536,7 @@ pub(super) fn numeric_argument<'a>(
 ) -> EvalValue<'a> {
     match v {
         EvalValue::Bytes(ref b) if is_number_literal(arg) => {
-            EvalValue::UInt(b.iter().fold(0, |acc, &b| acc << 8 | u64::from(b)))
+            EvalValue::UInt(bytes_to_u64_be(b).unwrap_or(0))
         }
         EvalValue::Text(_)
         | EvalValue::Json(_)

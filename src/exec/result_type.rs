@@ -17,6 +17,7 @@ pub(super) enum CommonType {
     Text(Collation),
     /// With at least this many fraction digits.
     Decimal(u8, Digits),
+    Integer,
     /// A `DOUBLE`, or a `FLOAT` whose other branches are integers.
     Double {
         float: bool,
@@ -73,6 +74,9 @@ impl CommonType {
             ColumnType::Double => Self::Double { float: false },
             ColumnType::Float => Self::Double { float: true },
             ColumnType::DateTime => Self::DateTime,
+            // A number and a date have only their text in common.
+            ColumnType::Varchar(_) => Self::Text(session_connection_collation(ctx)),
+            col if col.is_integer() && digits == Digits::OfType => Self::Integer,
             _ => Self::AsIs,
         })
     }
@@ -99,6 +103,12 @@ impl CommonType {
     pub(super) fn convert(self, value: EvalValue<'_>) -> EvalValue<'_> {
         match (self, value) {
             (Self::Text(collation), value) => as_text_result(value, collation),
+            // `IF` and `CASE` keep the bits of a `BIT` branch.
+            (Self::Decimal(_, Digits::OfBranch), value @ EvalValue::Bit { .. }) => value,
+            (
+                Self::Integer | Self::Decimal(..) | Self::Double { .. },
+                EvalValue::Bit { value, .. },
+            ) => self.convert(EvalValue::UInt(value)),
             (
                 Self::Decimal(scale, digits),
                 value @ (EvalValue::Int(_)
@@ -129,8 +139,13 @@ impl CommonType {
     }
 }
 
+/// Whether a value may have to be converted to the result type.
+pub(super) fn is_converted(val: &EvalValue<'_>) -> bool {
+    is_not_text(val) || matches!(val, EvalValue::Bit { .. })
+}
+
 /// Whether a value has to be converted where the result is a string.
-pub(super) fn is_not_text(val: &EvalValue<'_>) -> bool {
+fn is_not_text(val: &EvalValue<'_>) -> bool {
     !matches!(
         val,
         EvalValue::Null
@@ -200,7 +215,7 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
     params: &[Value],
     subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<EvalValue<'a>, SqlError> {
-    if !is_not_text(&val) {
+    if !is_converted(&val) {
         return Ok(val);
     }
     let result = common_type(branches, digits, scope, aliases, ctx, params, subq)?;

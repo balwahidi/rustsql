@@ -1,12 +1,14 @@
 // Join-shape differential: INNER/LEFT/RIGHT/CROSS/comma/NATURAL/USING/LATERAL, null-rejecting and
 // null-keeping WHERE, ORDER BY/LIMIT/GROUP BY/DISTINCT/HAVING; MySQL vs RustSQL after vs before,
 // with and without indexes, with small buffers.
-// node joinfuzz.cjs --port 34240 --before-port 34241 --seed 1 --rounds 10 --queries 300
+// node joinfuzz.cjs --port 34240 [--before-port 34241] --seed 1 --rounds 10 --queries 300
+// Without --before-port it compares with MySQL only.
 const { sqlLit, exec, compare, connect, MY, RS } = require('./fuzz.cjs');
 const fs = require('fs');
 const args = process.argv.slice(2);
 const opt = (n, d) => { const i = args.indexOf(n); return i < 0 ? d : args[i + 1]; };
 const SEED = +opt('--seed', 1), ROUNDS = +opt('--rounds', 10), NQ = +opt('--queries', 300);
+const OLD = args.includes('--before-port');
 const BEFORE = { ...RS, port: +opt('--before-port', 34241) };
 let S = SEED >>> 0;
 const rnd = () => { S = (S + 0x6D2B79F5) >>> 0; let t = S; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -131,7 +133,7 @@ function genQuery() {
 
 (async () => {
   let total = 0, mism = 0, errs = 0, regress = 0, changed = 0;
-  const names = { my: `joins_k${SEED}`, ni: `kni${SEED}`, an: `kan${SEED}` };
+  const names = { my: `joins_k${opt('--port')}_${SEED}`, ni: `kni${SEED}`, an: `kan${SEED}` };
   for (let round = 0; round < ROUNDS; round++) {
     S = (SEED * 7919 + round * 104729) >>> 0;
     const data = {};
@@ -139,23 +141,29 @@ function genQuery() {
       const size = chance(0.15) ? ri(3) : 5 + ri(40);
       data[t] = Array.from({ length: size }, (_, i) => [i + 1].concat(TABS[t].map(c => chance(0.15) ? null : c[2]())));
     }
-    const adminM = await connect(MY), adminR = await connect(RS), adminB = await connect(BEFORE);
+    const adminM = await connect(MY), adminR = await connect(RS), adminB = OLD ? await connect(BEFORE) : null;
     const conns = {};
-    const targets = [['my', MY, adminM, names.my], ['ni', RS, adminR, names.ni], ['an', RS, adminR, names.an], ['bni', BEFORE, adminB, names.ni], ['ban', BEFORE, adminB, names.an]];
+    // The servers have different default collations, so the comparison has to name one.
+    const coll = round % 2 ? 'utf8mb4_bin' : 'utf8mb4_0900_ai_ci';
+    const targets = [['my', MY, adminM, names.my], ['ni', RS, adminR, names.ni], ['an', RS, adminR, names.an], ...(OLD ? [['bni', BEFORE, adminB, names.ni], ['ban', BEFORE, adminB, names.an]] : [])];
     for (const [key, cfg, admin, db] of targets) {
       await admin.query(`DROP DATABASE IF EXISTS ${db}`);
-      await admin.query(`CREATE DATABASE ${db}`);
+      await admin.query(`CREATE DATABASE ${db} COLLATE ${coll}`);
       const c = await connect(cfg, db);
+      const setup = key === 'an' ? [] : null;
       for (const t of NAMES) {
         const idx = key.endsWith('an') || (key === 'my' && round % 2) ? ', KEY(k)' + (has(t, 's') ? ', KEY(s)' : '') : '';
-        await c.query(`CREATE TABLE ${t} (id INT NOT NULL PRIMARY KEY, ${TABS[t].map(x => x[0] + ' ' + x[1]).join(', ')}${idx})`);
+        const ddl = `CREATE TABLE ${t} (id INT NOT NULL PRIMARY KEY, ${TABS[t].map(x => x[0] + ' ' + x[1]).join(', ')}${idx})`;
+        await c.query(ddl);
         const rows = data[t].map(r => '(' + r.map(v => v === null ? 'NULL' : typeof v === 'number' ? v : sqlLit(v)).join(',') + ')');
+        setup?.push(ddl.replace(/\)$/, `) COLLATE ${coll}`), ...(rows.length ? [`INSERT INTO ${t} VALUES ${rows.join(',')}`] : []));
         for (let i = 0; i < rows.length; i += 20) await c.query(`INSERT INTO ${t} VALUES ${rows.slice(i, i + 20).join(',')}`);
         if (key.endsWith('an')) await c.query(`ANALYZE TABLE ${t}`);
       }
       conns[key] = c;
+      if (setup) out.write(JSON.stringify({ round, setup }) + '\n');
     }
-    for (const [key, cfg] of [['sp', RS], ['bsp', BEFORE]]) {
+    for (const [key, cfg] of [['sp', RS], ...(OLD ? [['bsp', BEFORE]] : [])]) {
       conns[key] = await connect(cfg, names.an);
       await conns[key].query('SET SESSION sort_buffer_size = 32768, tmp_table_size = 1024, max_heap_table_size = 1024');
     }
@@ -167,11 +175,13 @@ function genQuery() {
       for (const v of ['ni', 'an', 'sp']) {
         const r = await exec(conns[v], q.sql);
         if (r.errno === -1) { conns[v].destroy(); conns[v] = await connect(RS, names[v === 'sp' ? 'an' : v]); }
-        const b = await exec(conns['b' + v], q.sql);
-        if (b.errno === -1) { conns['b' + v].destroy(); conns['b' + v] = await connect(BEFORE, names[v === 'sp' ? 'an' : v]); }
-        const cls = compare(m, r, q.ordered), was = compare(m, b, q.ordered);
-        const diff = compare(b, r, q.ordered);
-        const errDiff = (b.errno !== undefined || r.errno !== undefined) && b.errno !== r.errno;
+        const b = OLD ? await exec(conns['b' + v], q.sql) : m;
+        if (OLD && b.errno === -1) { conns['b' + v].destroy(); conns['b' + v] = await connect(BEFORE, names[v === 'sp' ? 'an' : v]); }
+        let cls = compare(m, r, q.ordered);
+        if (cls === 'CASE' && coll !== 'utf8mb4_bin') cls = null;
+        const was = compare(m, b, q.ordered);
+        const diff = OLD && compare(b, r, q.ordered);
+        const errDiff = OLD && (b.errno !== undefined || r.errno !== undefined) && b.errno !== r.errno;
         if (cls) mism++;
         if (cls && !was) regress++;
         if (diff || errDiff) changed++;
@@ -183,8 +193,8 @@ function genQuery() {
     }
     for (const k of Object.keys(conns)) conns[k].destroy();
     await adminM.query(`DROP DATABASE IF EXISTS ${names.my}`);
-    for (const k of ['ni', 'an']) { await adminR.query(`DROP DATABASE IF EXISTS ${names[k]}`); await adminB.query(`DROP DATABASE IF EXISTS ${names[k]}`); }
-    adminM.destroy(); adminR.destroy(); adminB.destroy();
+    for (const k of ['ni', 'an']) { await adminR.query(`DROP DATABASE IF EXISTS ${names[k]}`); if (OLD) await adminB.query(`DROP DATABASE IF EXISTS ${names[k]}`); }
+    adminM.destroy(); adminR.destroy(); adminB?.destroy();
   }
   out.end();
   console.log(JSON.stringify({ seed: SEED, total, mism, errs, regress, changed }));

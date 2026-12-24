@@ -27,8 +27,8 @@ pub(super) enum Problem {
     NoYear(String),
     /// A string with a number that was read as its two's complement.
     Complement(&'static str),
-    /// A `DOUBLE` that does not fit. MySQL gives no warning for a stored value or a literal, but
-    /// an error for the result of a computation.
+    /// A `DOUBLE` that does not fit. MySQL warns only about the value of a column. For the result
+    /// of a computation it gives an error.
     LargeDouble,
     /// The number does not fit. MySQL gives no warning.
     Silent,
@@ -96,16 +96,23 @@ pub(super) fn cast(
         value => value,
     };
     let (number, problems) = read(value, target);
-    for problem in problems {
-        if matches!(problem, Problem::LargeDouble)
-            && target != CastType::Year
-            && is_computed(operand)
-        {
-            let text = format_expr_brief(operand, None);
-            return Err(SqlError::unsigned_out_of_range(
-                format!("BIGINT value is out of range in '{text}'"),
-                Some(span),
-            ));
+    for mut problem in problems {
+        if matches!(problem, Problem::LargeDouble) && target != CastType::Year {
+            if is_computed(operand) {
+                let text = format_expr_brief(operand, None);
+                return Err(SqlError::unsigned_out_of_range(
+                    format!("BIGINT value is out of range in '{text}'"),
+                    Some(span),
+                ));
+            }
+            if let EvalValue::Float(f) = value
+                && gives_column(operand)
+            {
+                problem = Problem::Truncated {
+                    kind: "INTEGER",
+                    text: format_f64(*f),
+                };
+            }
         }
         problem.report(operand, &ctx.config.functions);
     }
@@ -124,6 +131,11 @@ fn is_computed(operand: &Expr<'_>) -> bool {
         ExprKind::Aggregate { func, .. } => !matches!(func, AggFunc::Min | AggFunc::Max),
         _ => false,
     }
+}
+
+/// Whether the value is that of a column, or of one that `IF` and the like pass on.
+fn gives_column(operand: &Expr<'_>) -> bool {
+    !matches!(operand.kind, ExprKind::Aggregate { .. }) && expr_has_any_column(operand)
 }
 
 pub(super) fn read(value: &EvalValue<'_>, target: CastType) -> (EvalValue<'static>, Vec<Problem>) {

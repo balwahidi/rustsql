@@ -193,7 +193,7 @@ pub(super) fn eval_row_reading_columns(
             let column = &schema.columns[col_idx];
             let scope = table_scope(ctx, schema);
             let value = assigned_value(expr, value, column, Some(&scope), None, ctx, params);
-            sql_value_to_eval_value(value.to_sql_value(expr.span)?)
+            crate::exec::to_store(expr, value).into_owned()
         };
         let col = &schema.columns[col_idx];
         if col.is_generated() {
