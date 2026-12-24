@@ -41319,6 +41319,13 @@ fn evaluate_multi_update_rows(
                 }
                 slot_new[col_idx] = coerced;
             }
+            stamp_on_update(
+                &bt.schema,
+                &before_slot,
+                &mut slot_new,
+                |c| targets.contains(&(slot_idx, c)),
+                ctx,
+            );
             if bt.schema.has_generated_column() {
                 compute_generated_columns(&bt.schema, &mut slot_new, strict_mode)?;
                 for (other_idx, other_bt) in scope.tables.iter().enumerate() {
@@ -41330,14 +41337,6 @@ fn evaluate_multi_update_rows(
                     }
                 }
             }
-
-            stamp_on_update(
-                &bt.schema,
-                &before_slot,
-                &mut slot_new,
-                |c| targets.contains(&(slot_idx, c)),
-                ctx,
-            );
             matched_rows += 1;
             if slot_new != before_slot {
                 changed_rows += 1;

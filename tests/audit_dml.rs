@@ -838,3 +838,28 @@ fn a_before_trigger_sees_null_and_may_replace_it() {
         ],
     );
 }
+
+#[test]
+fn a_joined_update_computes_generated_columns_from_the_new_timestamp() {
+    let mut s = new_session();
+    check(
+        &mut s,
+        &[
+            (
+                "CREATE TABLE m1 (id INT PRIMARY KEY, x INT, \
+                 u TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP, \
+                 g DATETIME AS (u) STORED, KEY (g))",
+                "0/0/",
+            ),
+            ("CREATE TABLE m2 (id INT PRIMARY KEY)", "0/0/"),
+            ("INSERT INTO m1 (id, x) VALUES (1, 1)", "1/0/"),
+            ("INSERT INTO m2 VALUES (1)", "1/0/"),
+            (
+                "UPDATE m1 JOIN m2 ON m1.id = m2.id SET m1.x = 2",
+                "1/0/Rows matched: 1  Changed: 1  Warnings: 0",
+            ),
+            ("SELECT x, u IS NULL, g = u FROM m1", "2,0,1"),
+            ("SELECT id FROM m1 WHERE g IS NULL", ""),
+        ],
+    );
+}
