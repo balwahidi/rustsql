@@ -16,7 +16,7 @@ use rustsql::protocol::{
     CLIENT_TRANSACTIONS, COM_QUERY, COM_QUIT, compute_caching_sha2_scramble, read_lenenc_int,
     read_packet, write_lenenc_int, write_lenenc_str, write_packet,
 };
-use rustsql::types::{parse_date_str, parse_datetime_str};
+use rustsql::types::parse_datetime_str;
 use rustsql::{
     LoopbackServer, MYSQL_TYPE_LONGLONG, QueryOutput, ServerConfig, Session, SessionConfig,
     SharedCatalog, Value,
