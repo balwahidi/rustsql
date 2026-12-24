@@ -27560,7 +27560,9 @@ fn execute_union_inner(
     let t_union = collect_timing.then(Instant::now);
     let mut rows = first_res.rows;
     if !stmt.branches.is_empty() || whole.is_some() {
-        let from = all_branch_cols[0].iter().map(|c| &c.meta);
+        // Without other operands the first one's columns are the merged ones.
+        let first = all_branch_cols.first().unwrap_or(&merged_cols);
+        let from = first.iter().map(|c| &c.meta);
         coerce_union_rows(&mut rows, from, &row_cols);
     }
 
