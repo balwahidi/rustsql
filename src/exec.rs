@@ -18572,7 +18572,7 @@ fn classify_bound_const(
     col_type: ColumnType,
     ev: &EvalValue<'_>,
     ctx: EvalCtx<'_>,
-    span: Span,
+    _span: Span,
 ) -> Result<BoundConst, SqlError> {
     let converted;
     let ev = match convert::for_column(col_type, ev, ctx.config.functions.strict_writes()) {
@@ -18600,7 +18600,7 @@ fn classify_bound_const(
             | ColumnType::BigIntUnsigned,
             EvalValue::Float(f),
         ) if f.fract() == 0.0 && f.abs() < MAX_EXACT_INT_IN_F64 => {
-            classify_bound_const(col_type, &EvalValue::Int(*f as i128), ctx, span)
+            classify_bound_const(col_type, &EvalValue::Int(*f as i128), ctx, _span)
         }
         (ColumnType::TinyInt, EvalValue::Int(n)) => Ok(classify_i128_bound_tinyint(*n)),
         (ColumnType::TinyInt, EvalValue::UInt(u)) => {

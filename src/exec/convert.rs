@@ -198,7 +198,11 @@ pub(super) fn parse_moment(raw: &str) -> Option<Moment> {
     let mut micros = 0;
     if matches!(at, 6 | 8 | 12 | 14) && matches!(b.get(at), None | Some(b'.')) {
         // YYMMDD, YYYYMMDD, and either followed by hhmmss.
-        year_digits = if at % 8 == 0 || at == 14 { 4 } else { 2 };
+        year_digits = if at.is_multiple_of(8) || at == 14 {
+            4
+        } else {
+            2
+        };
         parts[0] = number_at(b, 0, year_digits);
         let mut from = year_digits;
         for part in parts.iter_mut().skip(1) {
@@ -885,10 +889,11 @@ pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_
         (EvalValue::Time(time), EvalValue::Text(_)) => {
             *value = EvalValue::Text(Cow::Owned(format_time(*time)));
         }
-        (EvalValue::Date(_) | EvalValue::DateTime(_), column) if is_number(column) => {
-            if !matches!(column, EvalValue::Date(_) | EvalValue::DateTime(_)) {
-                *value = temporal_number(value);
-            }
+        (EvalValue::Date(_) | EvalValue::DateTime(_), column)
+            if is_number(column)
+                && !matches!(column, EvalValue::Date(_) | EvalValue::DateTime(_)) =>
+        {
+            *value = temporal_number(value);
         }
         _ => {}
     }
