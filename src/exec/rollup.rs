@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 
 use super::*;
 
@@ -356,8 +355,7 @@ pub(super) fn execute(
 
     let mut merged: Vec<Vec<Value>> = rows.into_iter().map(|r| r.row).collect();
     if stmt.distinct {
-        let mut seen = BTreeSet::new();
-        merged.retain(|row| seen.insert(row_group_key(row, &out.columns)));
+        merged = distinct_rows(merged, &out.columns, ctx)?;
     }
     if let Some(limit) = limit {
         merged = merged

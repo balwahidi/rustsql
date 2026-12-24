@@ -12,6 +12,7 @@ pub(super) mod batches;
 mod cases;
 mod known_values;
 mod membership;
+pub(super) mod projection;
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -19,9 +20,8 @@ use std::rc::Rc;
 use self::cases::{Cases, InList};
 use self::known_values::KnownValues;
 use self::membership::{Candidate, Membership};
+use self::projection::{Added, Output, Projected, ProjectedRows, Projection};
 use super::operators::Operator;
-use super::sort::FirstRows;
-use super::text_rows::TextOutput;
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
@@ -223,17 +223,6 @@ pub(super) struct Scan<'a> {
 struct FilteredRows {
     rows: Vec<Vec<Value>>,
     read: u64,
-    /// Rows that passed. More than there are `rows` if some could not be in the result.
-    passed: u64,
-}
-
-/// The first rows of an `ORDER BY` over columns are all that is wanted.
-#[derive(Clone, Copy)]
-pub(super) struct First<'a> {
-    pub(super) keep: usize,
-    /// The columns, one for each term.
-    pub(super) columns: &'a [usize],
-    pub(super) terms: &'a [sort::SortTerm],
 }
 
 impl Scan<'_> {
@@ -477,7 +466,6 @@ impl Scan<'_> {
         compiler: &Compiler<'_>,
         filter: &RowFilter<'_>,
         limit: Option<usize>,
-        first: Option<First<'_>>,
     ) -> Result<Option<FilteredRows>, SqlError> {
         let env = &compiler.env;
         // An index has an order of its own, and may not have the primary key.
@@ -495,25 +483,6 @@ impl Scan<'_> {
         };
         let mut rows = Vec::new();
         let mut read = 0;
-        // Rows that are sorted below arrive in another order than equal ones have to keep.
-        if let Some(first) = first.filter(|_| in_key_order) {
-            for &column in first.columns {
-                compiler.column(column);
-            }
-            let budget = env.ctx.config.sort_buffer_size;
-            let mut kept = FirstRows::new(first.keep, first.columns, first.terms, budget);
-            let mut passed = 0;
-            let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
-                read += 1;
-                if filter.matches(&row, env)? {
-                    passed += 1;
-                    kept.add(row)?;
-                }
-                Ok(true)
-            })?;
-            let rows = kept.into_rows();
-            return Ok(scanned.then_some(FilteredRows { rows, read, passed }));
-        }
         let scanned = scan.run(store, env.ctx, compiler.width(), &mut |row| {
             read += 1;
             if filter.matches(&row, env)? {
@@ -530,44 +499,45 @@ impl Scan<'_> {
             keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
             rows = keyed.into_iter().map(|(_, row)| row).collect();
         }
-        let passed = rows.len() as u64;
-        Ok(scanned.then_some(FilteredRows { rows, read, passed }))
+        Ok(scanned.then_some(FilteredRows { rows, read }))
     }
 
-    /// Writes the rows that pass the filter as text. Returns `None` if the normal path has to read
-    /// them.
-    fn write_text<'e>(
+    /// Computes the result of the query from the rows that pass the filter. Returns `None` if the
+    /// normal path has to do that.
+    fn project<'e>(
         &self,
         store: &mut QueryStore<'_>,
-        compiler: &Compiler<'_>,
+        compiler: &Compiler<'e>,
         filter: &RowFilter<'_>,
-        text: TextOutput<'_>,
+        output: Output<'e>,
     ) -> Result<Option<Scanned<'e>>, SqlError> {
         if self.covering_index().is_none() && !self.in_key_order(store) {
             return Ok(None);
         }
+        let Some(plan) = Projection::new(compiler, output) else {
+            return Ok(None);
+        };
         let env = &compiler.env;
-        for &column in text.columns() {
-            compiler.column(column);
-        }
-        let mut read = 0;
-        let mut kept = 0;
-        let written = text.write(|batch| {
-            self.run(store, env.ctx, compiler.width(), &mut |row| {
-                read += 1;
-                if filter.matches(&row, env)? {
-                    kept += 1;
-                    text.add(&row, batch)?;
-                }
-                Ok(true)
-            })
+        let mut rows = ProjectedRows::new(&plan, env.ctx);
+        let mut added = Added::More;
+        let (mut read, mut kept) = (0, 0);
+        let scanned = self.run(store, env.ctx, compiler.width(), &mut |row| {
+            read += 1;
+            if filter.matches(&row, env)? {
+                kept += 1;
+                added = rows.add(&row, env)?;
+            }
+            Ok(added == Added::More)
         })?;
-        Ok(written.then_some(Scanned {
-            rows: ScannedRows::Text,
+        if !scanned || added == Added::Unsupported {
+            return Ok(None);
+        }
+        Ok(Some(Scanned {
+            rows: ScannedRows::Projected(rows.finish(env.ctx)?),
             unchecked: Vec::new(),
             read,
             kept,
-            only_first: false,
+            unprojectable: false,
         }))
     }
 
@@ -2557,8 +2527,8 @@ impl<'p, 'e> Groups<'p, 'e> {
 pub(super) enum ScannedRows {
     Rows(Vec<Vec<Value>>),
     Groups(GroupedRows),
-    /// The rows were written as text.
-    Text,
+    /// The result of the query.
+    Projected(Projected),
 }
 
 pub(super) struct Scanned<'e> {
@@ -2569,8 +2539,8 @@ pub(super) struct Scanned<'e> {
     pub(super) read: u64,
     /// Rows that passed the filter.
     pub(super) kept: u64,
-    /// Rows that cannot be among the first ones wanted may be missing.
-    pub(super) only_first: bool,
+    /// The result was asked for, and only the normal path can compute it.
+    pub(super) unprojectable: bool,
 }
 
 /// Rows read to see whether there are enough of them to run a subquery once for all.
@@ -2629,9 +2599,8 @@ pub(super) fn scan_base_table<'e>(
     pushed_filter: Option<RowColFilter>,
     terms: &[&'e Expr<'e>],
     limit: Option<usize>,
-    first: Option<First<'_>>,
-    text: Option<TextOutput<'_>>,
-    env: Env<'_>,
+    output: Option<Output<'e>>,
+    env: Env<'e>,
 ) -> Result<Option<Scanned<'e>>, SqlError> {
     let is_table_scan = matches!(
         scan.method,
@@ -2668,8 +2637,8 @@ pub(super) fn scan_base_table<'e>(
     if !candidates.is_empty() || !known_values.is_empty() {
         let mut trial = FIRST_TRIAL_ROWS;
         loop {
-            let found = scan.filtered(sq.store, &compiler, &filter, Some(trial), None)?;
-            let Some(FilteredRows { rows, read, .. }) = found else {
+            let found = scan.filtered(sq.store, &compiler, &filter, Some(trial))?;
+            let Some(FilteredRows { rows, read }) = found else {
                 return Ok(None);
             };
             if rows.len() < trial {
@@ -2680,7 +2649,7 @@ pub(super) fn scan_base_table<'e>(
                     rows: ScannedRows::Rows(rows),
                     unchecked,
                     read,
-                    only_first: false,
+                    unprojectable: false,
                 }));
             }
             let outer_rows = if filter.0.is_empty() && scan.bt.is_user_table() && reads_all {
@@ -2751,29 +2720,50 @@ pub(super) fn scan_base_table<'e>(
                 unchecked,
                 read,
                 kept,
-                only_first: false,
+                unprojectable: false,
             }));
         }
     }
-    if let Some(text) = text.filter(|_| unchecked.is_empty())
-        && let Some(scanned) = scan.write_text(sq.store, &compiler, &filter, text)?
+    let output = output.filter(|_| unchecked.is_empty());
+    if let Some(output) = output
+        && let Some(scanned) = scan.project(sq.store, &compiler, &filter, output)?
     {
         return Ok(Some(scanned));
     }
-    let first = first.filter(|_| unchecked.is_empty());
-    if first.is_none() && filter.0.len() == usize::from(pushed_filter.is_some()) {
+    if filter.0.len() == usize::from(pushed_filter.is_some()) {
         // Every row is needed as it is.
         return Ok(None);
     }
     let limit = limit.filter(|_| unchecked.is_empty());
-    let found = scan.filtered(sq.store, &compiler, &filter, limit, first)?;
-    Ok(found.map(|found| Scanned {
-        only_first: found.rows.len() as u64 != found.passed,
-        rows: ScannedRows::Rows(found.rows),
+    let found = scan.filtered(sq.store, &compiler, &filter, limit)?;
+    Ok(found.map(|FilteredRows { rows, read }| Scanned {
+        kept: rows.len() as u64,
+        rows: ScannedRows::Rows(rows),
         unchecked,
-        read: found.read,
-        kept: found.passed,
+        read,
+        unprojectable: false,
     }))
+}
+
+/// Computes the result of a query from rows that have been read already. Returns `None` if the
+/// normal path has to do that.
+pub(super) fn project_rows(
+    rows: &[Vec<Value>],
+    plan: &Projection<'_>,
+    env: &Env<'_>,
+) -> Result<Option<Projected>, SqlError> {
+    let mut result = ProjectedRows::new(plan, env.ctx);
+    for (i, row) in rows.iter().enumerate() {
+        if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
+            env.ctx.check_cancelled()?;
+        }
+        match result.add(&RowRef::values(row), env)? {
+            Added::More => {}
+            Added::Enough => break,
+            Added::Unsupported => return Ok(None),
+        }
+    }
+    result.finish(env.ctx).map(Some)
 }
 
 /// Groups rows that have been read already. Returns `None` if the normal path has to do it.

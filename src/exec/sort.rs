@@ -2,7 +2,7 @@
 //! values do, and only those bytes are moved, compared and, past `sort_buffer_size`, spilled.
 //! The rows themselves stay where they are until their order is known.
 
-use super::scan::{KeyKind, RowRef, append_key};
+use super::scan::{KeyKind, append_key};
 use super::*;
 use crate::spill::{MAX_MERGE_FAN_IN, SpillFile, SpillReader};
 use std::ops::Range;
@@ -160,6 +160,136 @@ pub(super) struct SortedRows {
     pub(super) top_k: bool,
 }
 
+/// Sorts rows by keys that are given one at a time.
+pub(super) struct KeySorter<'s> {
+    maker: KeyMaker<'s>,
+    ctx: EvalCtx<'s>,
+    /// The number of rows wanted, if that is fewer than there may be.
+    keep: Option<usize>,
+    run: Run,
+    spilled: Option<RunFile<'s>>,
+    /// The last of the first `keep` keys so far.
+    worst: Option<Vec<u8>>,
+    /// The key of the row at hand.
+    key: Vec<u8>,
+}
+
+impl<'s> KeySorter<'s> {
+    pub(super) fn new(terms: &'s [SortTerm], keep: Option<usize>, ctx: EvalCtx<'s>) -> Self {
+        Self {
+            maker: KeyMaker::new(terms),
+            ctx,
+            keep,
+            run: Run::default(),
+            spilled: None,
+            worst: None,
+            key: Vec::new(),
+        }
+    }
+
+    /// Begins the key of the next row.
+    pub(super) fn start(&mut self) {
+        self.key.clear();
+    }
+
+    /// Adds the value of item `term` to the key. Returns `false` if the values of that item have
+    /// no common binary form.
+    pub(super) fn append(&mut self, term: usize, value: EvalValue<'_>) -> bool {
+        self.maker.append(term, value, &mut self.key)
+    }
+
+    /// Whether the row at hand can be among the first `keep`.
+    pub(super) fn is_wanted(&self) -> bool {
+        self.worst.as_ref().is_none_or(|worst| self.key < *worst)
+    }
+
+    /// Adds the row at hand, whose number is higher than those before. Returns whether other rows
+    /// were dropped for good, so that [`Self::renumber`] can tell which ones are left.
+    pub(super) fn push(&mut self, row: u32) -> Result<bool, SqlError> {
+        let budget = self.ctx.config.sort_buffer_size;
+        let full = self.ctx.spill_arena.is_some()
+            && !self.run.entries.is_empty()
+            && self.run.size() + self.key.len() + size_of::<Entry>() > budget;
+        let mut dropped = false;
+        if let Some(k) = self.keep
+            && self.run.entries.len() > k
+            && (full || self.run.entries.len() >= k.saturating_mul(2).max(1024))
+        {
+            self.worst = Some(self.run.keep_first(k));
+            dropped = self.spilled.is_none();
+        }
+        if full
+            && self.run.size() + self.key.len() > budget / 2
+            && let Some(arena) = self.ctx.spill_arena
+        {
+            let file = match &mut self.spilled {
+                Some(file) => file,
+                None => self.spilled.insert(RunFile::new(arena)?),
+            };
+            file.spill(&mut self.run, &self.ctx)?;
+            arena.budget().record_run();
+            dropped = false;
+        }
+        self.run.push(&self.key, row);
+        Ok(dropped)
+    }
+
+    /// Numbers the rows that are left from 0, and returns the numbers they had.
+    pub(super) fn renumber(&mut self) -> Vec<u32> {
+        let rows = self.run.entries.iter_mut().zip(0..);
+        rows.map(|(entry, number)| std::mem::replace(&mut entry.row, number))
+            .collect()
+    }
+
+    /// The order of the rows, or of the first `keep` of them.
+    pub(super) fn finish(mut self, keep: Option<usize>) -> Result<Vec<u32>, SqlError> {
+        let (Some(mut spilled), Some(arena)) = (self.spilled, self.ctx.spill_arena) else {
+            if let Some(k) = self.keep
+                && k > 0
+                && self.run.entries.len() > k
+            {
+                self.run.keep_first(k);
+            }
+            self.run.sort();
+            let mut order: Vec<u32> = self.run.entries.iter().map(|e| e.row).collect();
+            if let Some(k) = keep {
+                order.truncate(k);
+            }
+            return Ok(order);
+        };
+        let budget = arena.budget();
+        if !self.run.entries.is_empty() {
+            spilled.spill(&mut self.run, &self.ctx)?;
+            budget.record_run();
+        }
+        drop(self.run);
+        budget.record_spill_op();
+        while spilled.runs.len() > MAX_MERGE_FAN_IN {
+            let mut file = spilled.file.finish_for_read()?;
+            let mut merged = RunFile::new(arena)?;
+            for runs in spilled.runs.chunks(MAX_MERGE_FAN_IN) {
+                merged.add_run(|out| {
+                    merge(runs, &mut file, &self.ctx, |key, row| {
+                        out.push(key, row).map(|()| true)
+                    })
+                })?;
+                budget.record_merge_pass();
+                budget.record_run();
+            }
+            spilled = merged;
+        }
+        let mut file = spilled.file.finish_for_read()?;
+        let wanted = keep.unwrap_or(usize::MAX);
+        let mut order = Vec::new();
+        merge(&spilled.runs, &mut file, &self.ctx, |_, row| {
+            order.push(row);
+            Ok(order.len() < wanted)
+        })?;
+        budget.record_merge_pass();
+        Ok(order)
+    }
+}
+
 /// Sorts `count` rows by the values that `value(row, item)` gives and returns their order, up to
 /// `keep` rows. `None`: the values have no common binary form, and nothing was done.
 pub(super) fn sort_rows<'v>(
@@ -178,98 +308,26 @@ pub(super) fn sort_rows<'v>(
             top_k: true,
         }));
     }
-    let budget = ctx.config.sort_buffer_size;
     // Selecting pays off for a small part of the rows only.
     let selecting = keep.filter(|&k| should_use_top_k(count, k));
-    let mut maker = KeyMaker::new(terms);
-    let mut run = Run::default();
-    let mut spilled: Option<RunFile<'_>> = None;
-    let mut worst: Option<Vec<u8>> = None;
-    let mut key = Vec::new();
+    let mut sorter = KeySorter::new(terms, selecting, ctx);
     for row in 0..count {
         if row.is_multiple_of(CANCEL_CHECK_ROWS) {
             ctx.check_cancelled()?;
         }
-        key.clear();
+        sorter.start();
         for term in 0..terms.len() {
-            if !maker.append(term, value_to_eval(value(row, term)), &mut key) {
+            if !sorter.append(term, value_to_eval(value(row, term))) {
                 return Ok(None);
             }
         }
-        if worst.as_ref().is_some_and(|worst| key >= *worst) {
-            continue;
+        if sorter.is_wanted() {
+            sorter.push(row as u32)?;
         }
-        let full = ctx.spill_arena.is_some()
-            && !run.entries.is_empty()
-            && run.size() + key.len() + size_of::<Entry>() > budget;
-        if let Some(k) = selecting
-            && run.entries.len() > k
-            && (full || run.entries.len() >= k.saturating_mul(2).max(1024))
-        {
-            worst = Some(run.keep_first(k));
-        }
-        if full
-            && run.size() + key.len() > budget / 2
-            && let Some(arena) = ctx.spill_arena
-        {
-            let file = match &mut spilled {
-                Some(file) => file,
-                None => spilled.insert(RunFile::new(arena)?),
-            };
-            file.spill(&mut run, &ctx)?;
-            arena.budget().record_run();
-        }
-        run.push(&key, row as u32);
     }
-
-    let (Some(mut spilled), Some(arena)) = (spilled, ctx.spill_arena) else {
-        if let Some(k) = selecting
-            && run.entries.len() > k
-        {
-            run.keep_first(k);
-        }
-        run.sort();
-        let mut order: Vec<u32> = run.entries.iter().map(|e| e.row).collect();
-        if let Some(k) = keep {
-            order.truncate(k);
-        }
-        return Ok(Some(SortedRows {
-            order,
-            top_k: selecting.is_some(),
-        }));
-    };
-    let budget = arena.budget();
-    if !run.entries.is_empty() {
-        spilled.spill(&mut run, &ctx)?;
-        budget.record_run();
-    }
-    drop(run);
-    budget.record_spill_op();
-    while spilled.runs.len() > MAX_MERGE_FAN_IN {
-        let mut file = spilled.file.finish_for_read()?;
-        let mut merged = RunFile::new(arena)?;
-        for runs in spilled.runs.chunks(MAX_MERGE_FAN_IN) {
-            merged.add_run(|out| {
-                merge(runs, &mut file, &ctx, |key, row| {
-                    out.push(key, row).map(|()| true)
-                })
-            })?;
-            budget.record_merge_pass();
-            budget.record_run();
-        }
-        spilled = merged;
-    }
-    let mut file = spilled.file.finish_for_read()?;
-    let wanted = keep.unwrap_or(count).min(count);
-    let mut order = Vec::with_capacity(wanted);
-    merge(&spilled.runs, &mut file, &ctx, |_, row| {
-        order.push(row);
-        Ok(order.len() < wanted)
-    })?;
-    budget.record_merge_pass();
     Ok(Some(SortedRows {
-        order,
-        top_k: false,
+        order: sorter.finish(keep)?,
+        top_k: selecting.is_some(),
     }))
 }
 
@@ -464,98 +522,6 @@ fn sift_down(heap: &mut [usize], cursors: &[RunCursor], mut at: usize) {
         }
         heap.swap(at, least);
         at = least;
-    }
-}
-
-/// Keeps the rows of a scan that can be among the first `keep` of the `ORDER BY`, so that the
-/// others need not be decoded. It may keep more than those, and keeps them in scan order.
-pub(super) struct FirstRows<'s> {
-    keep: usize,
-    /// The columns of the `ORDER BY` items.
-    columns: &'s [usize],
-    maker: KeyMaker<'s>,
-    budget: usize,
-    run: Run,
-    worst: Option<Vec<u8>>,
-    key: Vec<u8>,
-    rows: Vec<Vec<Value>>,
-    /// No row can be ruled out any more.
-    keeps_all: bool,
-}
-
-impl<'s> FirstRows<'s> {
-    pub(super) fn new(
-        keep: usize,
-        columns: &'s [usize],
-        terms: &'s [SortTerm],
-        budget: usize,
-    ) -> Self {
-        Self {
-            keep,
-            columns,
-            maker: KeyMaker::new(terms),
-            budget,
-            run: Run::default(),
-            worst: None,
-            key: Vec::new(),
-            rows: Vec::new(),
-            keeps_all: false,
-        }
-    }
-
-    pub(super) fn add(&mut self, row: RowRef<'_>) -> Result<(), SqlError> {
-        if !self.keeps_all {
-            self.key.clear();
-            for (term, &column) in self.columns.iter().enumerate() {
-                if !self.maker.append(term, row.column(column)?, &mut self.key) {
-                    self.keeps_all = true;
-                    break;
-                }
-            }
-        }
-        if !self.keeps_all {
-            if self.worst.as_ref().is_some_and(|worst| self.key >= *worst) {
-                return Ok(());
-            }
-            let Ok(position) = u32::try_from(self.rows.len()) else {
-                self.keeps_all = true;
-                return self.push(row);
-            };
-            self.run.push(&self.key, position);
-            self.push(row)?;
-            let full = self.run.size() > self.budget;
-            if full || self.run.entries.len() >= self.keep.saturating_mul(2).max(1024) {
-                self.shrink();
-                // Shrinking for a few rows each time would take longer than sorting them all.
-                self.keeps_all = full && self.run.size() > self.budget / 2;
-            }
-            return Ok(());
-        }
-        self.push(row)
-    }
-
-    fn push(&mut self, row: RowRef<'_>) -> Result<(), SqlError> {
-        self.rows.push(row.into_values()?);
-        Ok(())
-    }
-
-    fn shrink(&mut self) {
-        if self.run.entries.len() <= self.keep {
-            return;
-        }
-        self.worst = Some(self.run.keep_first(self.keep));
-        // The entries are in the order of their rows again.
-        let mut kept = Vec::with_capacity(self.rows.len());
-        for entry in &mut self.run.entries {
-            let row = std::mem::take(&mut self.rows[entry.row as usize]);
-            entry.row = kept.len() as u32;
-            kept.push(row);
-        }
-        self.rows = kept;
-    }
-
-    pub(super) fn into_rows(self) -> Vec<Vec<Value>> {
-        self.rows
     }
 }
 

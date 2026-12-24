@@ -21,7 +21,7 @@ use crate::spill::GracePartitions;
 
 mod driver;
 mod sinks;
-pub(super) use sinks::{CollectSink, GroupSink, ProjectSink, TextSink};
+pub(super) use sinks::{CollectSink, GroupSink, ProjectSink};
 
 /// Whether the producer should keep going.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -826,6 +826,255 @@ fn functions_give_the_same_results() {
     check_all(&mut s, "functions", &call_queries());
 }
 
+/// Select lists with everything that happens to rows after the conditions.
+fn projection_queries() -> Vec<(String, String)> {
+    let columns: Vec<&str> = NAMES.split(", ").collect();
+    let mut out = Vec::new();
+    let mut add = |items: &str, rest: &str| out.push((items.to_owned(), rest.to_owned()));
+    for (n, column) in columns.iter().enumerate() {
+        let other = columns[(n * 5 + 3) % columns.len()];
+        let table = ["t", "wide", "heap"][n % 3];
+        add(&format!("DISTINCT {column}"), table);
+        add(
+            &format!("DISTINCT {column}, {other}"),
+            &format!("{table} WHERE i > 9"),
+        );
+        add(
+            &format!("DISTINCT {column} c"),
+            &format!("{table} ORDER BY c LIMIT 1, 3"),
+        );
+        add(
+            &format!("DISTINCT {other}, {column}"),
+            &format!("{table} ORDER BY 2 DESC, 1 LIMIT 40"),
+        );
+        add(
+            &format!("DISTINCT {column}"),
+            &format!("{table} LIMIT 2, 2"),
+        );
+        add(
+            &format!("DISTINCT COALESCE({column}, {column}) c"),
+            &format!("{table} ORDER BY c"),
+        );
+        add(
+            &format!("id, {column}"),
+            &format!("{table} ORDER BY {column}, id"),
+        );
+        add(
+            &format!("id, {column} c"),
+            &format!("{table} ORDER BY c DESC, 1 DESC LIMIT 7, 30"),
+        );
+        add(
+            &format!("{other}, {column}"),
+            &format!("{table} ORDER BY {column} IS NULL, {column}, {other}, id LIMIT 25"),
+        );
+        add(
+            &format!("id, {column} c"),
+            &format!("{table} HAVING c IS NOT NULL ORDER BY id"),
+        );
+        add(
+            &format!("id, IFNULL({column}, {other}) x, COALESCE({column}, {column}) y"),
+            &format!("{table} ORDER BY id LIMIT 60"),
+        );
+    }
+    for table in ["t", "wide", "heap"] {
+        for (items, rest) in [
+            ("DISTINCT i / 3", "T"),
+            ("DISTINCT i / 3 q, ti", "T ORDER BY q DESC, ti LIMIT 5, 50"),
+            ("DISTINCT de / 7, i % 2", "T ORDER BY 1, 2"),
+            ("DISTINCT i % 4, UPPER(vc)", "T ORDER BY 1, 2 LIMIT 20"),
+            ("DISTINCT vc", "T ORDER BY vc"),
+            ("DISTINCT vc, LENGTH(vb)", "T ORDER BY LENGTH(vb), vc"),
+            (
+                "DISTINCT CASE WHEN i > 20 THEN 'x' ELSE ti END c",
+                "T ORDER BY c",
+            ),
+            ("DISTINCT 1, NULL", "T"),
+            ("DISTINCT *", "T ORDER BY id LIMIT 30"),
+            ("*", "T ORDER BY i, id LIMIT 100, 20"),
+            ("id, i + ti s", "T HAVING s > 10 ORDER BY s, id"),
+            (
+                "id, i + ti s",
+                "T WHERE su > 0 HAVING s > 10 ORDER BY s DESC, id LIMIT 9",
+            ),
+            ("id, ti", "T HAVING ti > 0 AND id < 900 ORDER BY 2, 1"),
+            ("id, i", "T ORDER BY i * -1, id DESC"),
+            (
+                "id, i",
+                "T ORDER BY i % 3, ti + 1, UPPER(vb) DESC, id LIMIT 3, 40",
+            ),
+            ("id, UPPER(vb) vb", "T ORDER BY vb, id"),
+            ("id, -id AS id2", "T ORDER BY id2 LIMIT 5"),
+            ("id + 0 AS x, x.i", "T x ORDER BY x.i, x LIMIT 12"),
+            ("id", "T ORDER BY id LIMIT 0"),
+            ("id", "T ORDER BY i, id LIMIT 100000, 5"),
+            ("id", "T ORDER BY i, id LIMIT 18446744073709551615"),
+            ("id, i", "T WHERE i > 100000 ORDER BY i"),
+            (
+                "id, (SELECT MAX(a) FROM none) m",
+                "T ORDER BY i, id LIMIT 4",
+            ),
+        ] {
+            add(items, &rest.replacen('T', table, 1));
+        }
+    }
+    for (items, rest) in [
+        (
+            "a.id, b.vc",
+            "t a JOIN wide b ON a.id = b.id ORDER BY b.vc, a.id",
+        ),
+        (
+            "DISTINCT a.ti, b.en",
+            "t a JOIN wide b ON a.id = b.id ORDER BY 1, 2",
+        ),
+        (
+            "DISTINCT a.i",
+            "t a JOIN heap b ON a.i = b.i WHERE a.ti > 0 ORDER BY a.i DESC LIMIT 2, 9",
+        ),
+        (
+            "a.id, b.id, a.i + b.i s",
+            "t a JOIN heap b ON a.i = b.i HAVING s > 20 ORDER BY s, 1, 2",
+        ),
+        (
+            "a.id, b.id",
+            "t a LEFT JOIN wide b ON a.id = b.id ORDER BY b.id, a.id LIMIT 300, 40",
+        ),
+        (
+            "id, t.i, wide.i",
+            "t LEFT JOIN wide USING (id) ORDER BY id LIMIT 50",
+        ),
+        (
+            "id, t.vc",
+            "t RIGHT JOIN wide USING (id) ORDER BY id DESC LIMIT 50",
+        ),
+        (
+            "DISTINCT id > 500, wide.ti",
+            "t RIGHT JOIN wide USING (id) ORDER BY 1, 2",
+        ),
+        (
+            "x.c, x.n",
+            "(SELECT i c, COUNT(*) n FROM t GROUP BY i) x ORDER BY x.n DESC, x.c LIMIT 11",
+        ),
+        (
+            "DISTINCT x.vc",
+            "(SELECT vc, id FROM t WHERE id % 2 = 0) x ORDER BY 1",
+        ),
+    ] {
+        add(items, rest);
+    }
+    out
+}
+
+#[test]
+fn rows_are_computed_and_sorted_the_same_while_a_table_is_read() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    let mut s = session(&sc);
+    load(&mut s);
+    let queries = projection_queries();
+    check_all(&mut s, "stored", &queries);
+    // Little memory, so sorted and distinct rows go through temporary files.
+    exec(&mut s, "SET sort_buffer_size = 32768");
+    exec(&mut s, "SET tmp_table_size = 1024");
+    // The rows of a temporary file are in another order if the query asks for none.
+    let ordered: Vec<_> = queries
+        .iter()
+        .filter(|(_, rest)| rest.contains("ORDER BY"))
+        .cloned()
+        .collect();
+    check_all(&mut s, "with little memory", &ordered);
+    let mut s = session(&SharedCatalog::new());
+    load(&mut s);
+    check_all(&mut s, "in memory", &queries);
+}
+
+/// What `UNION`, `INTERSECT` and `EXCEPT` return, against `EXISTS` with the same comparison.
+#[test]
+fn set_operations_agree_with_exists() {
+    let dir = TempDir::new();
+    let sc = SharedCatalog::open(&dir.0).unwrap();
+    let mut s = session(&sc);
+    load(&mut s);
+    let sorted = |mut rows: Vec<Vec<Value>>| {
+        rows.sort_by_cached_key(|row| format!("{row:?}"));
+        rows
+    };
+    let mut failures = String::new();
+    let mut compared = 0;
+    for columns in [
+        vec!["ti"],
+        vec!["su"],
+        vec!["i"],
+        vec!["bu"],
+        vec!["de"],
+        vec!["fl"],
+        vec!["db"],
+        vec!["dt"],
+        vec!["ts"],
+        vec!["tm"],
+        vec!["y"],
+        vec!["b"],
+        vec!["vc"],
+        vec!["vb"],
+        vec!["bn"],
+        vec!["ti", "vc"],
+        vec!["i", "dt", "vb"],
+        vec!["de", "bu"],
+        vec!["i / 3"],
+    ] {
+        let list = |table: &str| {
+            let items: Vec<String> = columns
+                .iter()
+                .enumerate()
+                .map(|(n, c)| format!("{c} AS c{n}"))
+                .collect();
+            format!("SELECT {} FROM {table}", items.join(", "))
+        };
+        let same: Vec<String> = (0..columns.len())
+            .map(|n| format!("l.c{n} <=> r.c{n}"))
+            .collect();
+        let same = same.join(" AND ");
+        let (left, right) = (
+            list("t WHERE id % 3 <> 0 AND i < 30"),
+            list("wide WHERE i > 10"),
+        );
+        let kept = |not: &str, left: &str, right: &str| {
+            format!(
+                "SELECT DISTINCT * FROM ({left}) l WHERE {not} EXISTS (SELECT 1 FROM ({right}) r WHERE {same})"
+            )
+        };
+        let mut read = |sql: String| sorted(rows(&mut s, &sql));
+        let both = read(kept("", &left, &right));
+        let only_left = read(kept("NOT", &left, &right));
+        let only_right = read(kept("NOT", &right, &left));
+        let union = sorted([&both[..], &only_left, &only_right].concat());
+        for tmp_table_size in [16_777_216, 1024] {
+            exec(&mut s, &format!("SET tmp_table_size = {tmp_table_size}"));
+            for (query, expected) in [
+                (format!("{left} INTERSECT {right}"), &both),
+                (format!("{left} EXCEPT {right}"), &only_left),
+                (format!("{right} EXCEPT {left}"), &only_right),
+                (format!("{left} UNION {right}"), &union),
+            ] {
+                let found = sorted(rows(&mut s, &query));
+                compared += usize::from(!found.is_empty());
+                if format!("{found:?}") != format!("{expected:?}") {
+                    writeln!(
+                        failures,
+                        "{query}: {} rows instead of {}: {:?} / {:?}",
+                        found.len(),
+                        expected.len(),
+                        &found[..found.len().min(5)],
+                        &expected[..expected.len().min(5)]
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures}");
+    assert!(compared > 80, "only {compared} queries return rows");
+}
+
 fn set_queries() -> Vec<(String, String)> {
     let mut conditions = Vec::new();
     let columns = NAMES.split(", ").filter(|c| *c != "js");

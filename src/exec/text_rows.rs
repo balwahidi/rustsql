@@ -1,103 +1,22 @@
-//! Result rows in the form in which the text protocol sends them. A query over plain columns is
-//! written in this form while its table is read, without values in between.
+//! Result rows in the form in which the text protocol sends them. A query without groups is written
+//! in this form while its rows are read, without values in between.
 
-use std::cell::Cell;
-
-use super::scan::RowRef;
 use super::*;
 use crate::protocol::write_lenenc_str;
 use crate::types::{format_date, format_datetime, format_time_fsp};
 
 /// Where a query may leave its rows as text.
-#[derive(Debug)]
-pub struct TextRows {
-    batch: RefCell<WireTextRowBatch>,
-    used: Cell<bool>,
-}
-
-impl Default for TextRows {
-    fn default() -> Self {
-        Self {
-            batch: RefCell::new(WireTextRowBatch {
-                arena: Vec::new(),
-                rows: Vec::new(),
-            }),
-            used: Cell::new(false),
-        }
-    }
-}
+#[derive(Debug, Default)]
+pub struct TextRows(RefCell<Option<WireTextRowBatch>>);
 
 impl TextRows {
     /// The rows, if the query left them here.
     pub fn into_batch(self) -> Option<WireTextRowBatch> {
-        self.used.get().then(|| self.batch.into_inner())
-    }
-}
-
-/// Writes rows that consist of some columns of a table row.
-#[derive(Clone, Copy)]
-pub(super) struct TextOutput<'a> {
-    rows: &'a TextRows,
-    /// The columns to write, and what they are in the result.
-    columns: &'a [usize],
-    metas: &'a [ColumnMeta],
-}
-
-impl<'a> TextOutput<'a> {
-    pub(super) fn new(rows: &'a TextRows, columns: &'a [usize], metas: &'a [ColumnMeta]) -> Self {
-        Self {
-            rows,
-            columns,
-            metas,
-        }
+        self.0.into_inner()
     }
 
-    pub(super) fn columns(&self) -> &'a [usize] {
-        self.columns
-    }
-
-    /// Lets `fill` write rows. They count only if it returns `true`.
-    pub(super) fn write(
-        &self,
-        fill: impl FnOnce(&mut WireTextRowBatch) -> Result<bool, SqlError>,
-    ) -> Result<bool, SqlError> {
-        let mut batch = self.rows.batch.borrow_mut();
-        batch.arena.clear();
-        batch.rows.clear();
-        let written = fill(&mut batch)?;
-        self.rows.used.set(written);
-        Ok(written)
-    }
-
-    pub(super) fn add(
-        &self,
-        row: &RowRef<'_>,
-        batch: &mut WireTextRowBatch,
-    ) -> Result<(), SqlError> {
-        let start = batch.arena.len();
-        for (&column, meta) in self.columns.iter().zip(self.metas) {
-            append_value(&mut batch.arena, Some(meta), &row.column(column)?);
-        }
-        batch.rows.push((start, batch.arena.len() - start));
-        Ok(())
-    }
-
-    /// Writes rows that have been read already.
-    pub(super) fn write_all<'r>(
-        &self,
-        rows: impl Iterator<Item = &'r Vec<Value>>,
-        ctx: EvalCtx<'_>,
-    ) -> Result<(), SqlError> {
-        self.write(|batch| {
-            for (i, row) in rows.enumerate() {
-                if i.is_multiple_of(256) {
-                    ctx.check_cancelled()?;
-                }
-                self.add(&RowRef::values(row), batch)?;
-            }
-            Ok(true)
-        })
-        .map(|_| ())
+    pub(super) fn set(&self, batch: WireTextRowBatch) {
+        self.0.replace(Some(batch));
     }
 }
 
@@ -109,7 +28,7 @@ pub(crate) fn append_row(out: &mut Vec<u8>, columns: &[ColumnMeta], row: &[Value
 }
 
 /// Appends a value as a string with its length, or the mark for `NULL`.
-fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: &EvalValue<'_>) {
+pub(super) fn append_value(out: &mut Vec<u8>, meta: Option<&ColumnMeta>, value: &EvalValue<'_>) {
     match value {
         EvalValue::Null => out.push(0xFB),
         EvalValue::Int(n) => match u64::try_from(n.unsigned_abs()) {
@@ -306,32 +225,49 @@ mod tests {
 
     fn check_all(s: &mut Session) {
         for (table, _) in TABLES {
-            // Rows that are not stored by their key are sorted before they are sent.
-            let text = (table != "heap").then_some(true);
             for (query, is_text) in [
-                ("SELECT s, id, d, s FROM T", text),
-                ("SELECT js, late FROM T WHERE ti > 10 OR f < 3", text),
-                ("SELECT dt FROM T WHERE s LIKE '%é' AND g > 0", text),
+                ("SELECT s, id, d, s FROM T", Some(true)),
+                ("SELECT js, late FROM T WHERE ti > 10 OR f < 3", Some(true)),
+                ("SELECT dt FROM T WHERE s LIKE '%é' AND g > 0", Some(true)),
                 ("SELECT id, tm FROM T ORDER BY s, id", Some(true)),
                 ("SELECT id, y FROM T ORDER BY id LIMIT 5, 9", None),
-                ("SELECT id, y FROM T ORDER BY d DESC, id LIMIT 7", None),
-                ("SELECT id, y FROM T WHERE b > 9 LIMIT 390, 20", None),
+                (
+                    "SELECT id, y FROM T ORDER BY d DESC, id LIMIT 7",
+                    Some(true),
+                ),
+                (
+                    "SELECT id, y FROM T ORDER BY d + 1 DESC, id LIMIT 3, 7",
+                    Some(true),
+                ),
+                ("SELECT id, y FROM T WHERE b > 9 LIMIT 390, 20", Some(true)),
+                ("SELECT id, y FROM T LIMIT 0", Some(true)),
                 ("SELECT e, st FROM T ORDER BY id DESC", None),
-                ("SELECT ti, vb FROM T WHERE ti BETWEEN 3 AND 9", None),
+                ("SELECT ti, vb FROM T WHERE ti BETWEEN 3 AND 9", Some(true)),
                 (
                     "SELECT id FROM T WHERE id IN (SELECT id FROM no_key WHERE ti > 0)",
-                    None,
+                    Some(true),
                 ),
-                // Not the columns of a row.
-                ("SELECT ti + 1 FROM T", Some(false)),
-                ("SELECT DISTINCT ti FROM T", Some(false)),
+                (
+                    "SELECT ti + 1, d / 3, f * 2, -g, LENGTH(s), NOT ti FROM T",
+                    Some(true),
+                ),
+                (
+                    "SELECT UPPER(s) u, ti FROM T ORDER BY u, id DESC",
+                    Some(true),
+                ),
+                ("SELECT DISTINCT ti FROM T", None),
+                (
+                    "SELECT DISTINCT late, e, d / 3 q FROM T ORDER BY q LIMIT 2, 50",
+                    Some(true),
+                ),
+                ("SELECT y FROM T HAVING y > 1950", Some(true)),
+                // The rows of a group or of two queries.
                 ("SELECT ti, COUNT(*) FROM T GROUP BY ti", Some(false)),
                 ("SELECT ti FROM T UNION SELECT y FROM T", Some(false)),
-                ("SELECT y FROM T HAVING y > 1950", Some(false)),
             ] {
                 check(s, &query.replace(" T", &format!(" {table}")), is_text);
             }
-            assert!(check(s, &format!("SELECT * FROM {table}"), text) > 300);
+            assert!(check(s, &format!("SELECT * FROM {table}"), Some(true)) > 300);
             let none = format!("SELECT id FROM {table} WHERE ti = 99 AND b > 0");
             assert_eq!(check(s, &none, None), 0);
         }

@@ -173,7 +173,7 @@ impl RowRef<'_> {
 }
 
 /// A stored value always has a SQL form, so no error points at this.
-const NO_SPAN: Span = Span::new(0, 0, 0, 0);
+pub(in crate::exec) const NO_SPAN: Span = Span::new(0, 0, 0, 0);
 
 /// Which rows of a table to read, and which of its columns.
 pub(in crate::exec) struct TableRead<'e, 't> {

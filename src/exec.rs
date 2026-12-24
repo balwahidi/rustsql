@@ -9,9 +9,12 @@ mod row_subquery;
 mod scan;
 mod sort;
 mod text_rows;
+mod unique_rows;
 
+use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
+use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows, matched_rows};
 pub(crate) use functions::StatementOutcome;
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
@@ -19,7 +22,7 @@ pub(crate) use scan::expr_is_volatile;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 // Stage 7:
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -91,7 +94,7 @@ use crate::types::{
 };
 
 mod join_pipeline;
-use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, TextSink, run_join};
+use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};
 
 /// Read-only execution context carrying session flags and session-scoped user variables.
 #[derive(Debug, Clone, Copy)]
@@ -1555,6 +1558,22 @@ impl EvalValue<'_> {
         }
     }
 
+    /// The value as it is in a result, where [`Self::to_sql_value`] would put it.
+    fn into_result(self, span: Span) -> Result<Self, SqlError> {
+        Ok(match self {
+            Self::Bool(b) => Self::Int(i128::from(b)),
+            Self::Int(n) if i64::try_from(n).is_err() => {
+                return Err(SqlError::scalar_out_of_range(
+                    format!("BIGINT value is out of range: {n}"),
+                    Some(span),
+                ));
+            }
+            Self::Float32(f) => Self::Float32(normalize_f32(f)),
+            Self::Float(f) => Self::Float(normalize_f64(f)),
+            other => other,
+        })
+    }
+
     pub fn to_sql_value(&self, span: Span) -> Result<Value, SqlError> {
         match self {
             Self::Null => Ok(Value::Null),
@@ -2826,19 +2845,6 @@ impl GroupKey {
         };
         Self { val, collation }
     }
-}
-
-fn row_group_key(row: &[Value], metas: &[ColumnMeta]) -> Vec<GroupKey> {
-    row.iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let coll = metas
-                .get(i)
-                .and_then(|m| Collation::from_wire_id(m.collation_id))
-                .unwrap_or(Collation::Utf8mb4Bin);
-            GroupKey::with_collation(v.clone(), coll)
-        })
-        .collect()
 }
 
 impl PartialEq for GroupKey {
@@ -6682,19 +6688,7 @@ pub fn execute_select_from_locked_rows(
 
     let mut rows: Vec<Vec<Value>> = rows_with_keys.into_iter().map(|(r, _)| r).collect();
     if stmt.distinct {
-        let mut seen: BTreeMap<Vec<GroupKey>, ()> = BTreeMap::new();
-        let mut unique_rows = Vec::with_capacity(rows.len());
-        for (row_idx, row) in rows.into_iter().enumerate() {
-            if (row_idx & 0xFF) == 0 {
-                ctx.check_cancelled()?;
-            }
-            let key = row_group_key(&row, &columns);
-            if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
-                e.insert(());
-                unique_rows.push(row);
-            }
-        }
-        rows = unique_rows;
+        rows = distinct_rows(rows, &columns, ctx)?;
     }
     if let Some(lim) = resolved_limit {
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
@@ -21085,38 +21079,18 @@ fn execute_recursive_cte(
         coerce_union_rows(&mut br_res.rows, &final_metas);
         anchor_rows.append(&mut br_res.rows);
         if !br_all {
-            let mut seen_a: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-            let mut uniq = Vec::with_capacity(anchor_rows.len());
-            for row in anchor_rows {
-                let key = row_group_key(&row, &final_metas);
-                if seen_a.insert(key) {
-                    uniq.push(row);
-                }
-            }
-            anchor_rows = uniq;
+            anchor_rows = distinct_rows(anchor_rows, &final_metas, ctx)?;
         }
     }
 
     let rec_branches = &flat_branches[rec_start..];
     let dedup = rec_branches.iter().any(|&(all, _, _)| !all);
-    let mut seen: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-    let mut total_rows: Vec<Vec<Value>>;
-    let mut working_rows: Vec<Vec<Value>>;
-
-    if dedup {
-        total_rows = Vec::with_capacity(anchor_rows.len());
-        working_rows = Vec::with_capacity(anchor_rows.len());
-        for row in anchor_rows {
-            let key = row_group_key(&row, &final_metas);
-            if seen.insert(key) {
-                total_rows.push(row.clone());
-                working_rows.push(row);
-            }
-        }
+    let mut total = if dedup {
+        TotalRows::Unique(UniqueRows::new(column_collations(&final_metas)))
     } else {
-        total_rows = anchor_rows.clone();
-        working_rows = anchor_rows;
-    }
+        TotalRows::All(Vec::new())
+    };
+    let mut working_rows = total.add(anchor_rows)?;
 
     // 2. Fixed-point working-table iteration bounded by `cte_max_recursion_depth`.
     let max_depth = ctx.config.cte_max_recursion_depth;
@@ -21127,7 +21101,7 @@ fn execute_recursive_cte(
         ctx.check_cancelled()?;
         if u.order_by.is_empty()
             && let Some(lim) = resolved_limit
-            && total_rows.len() >= lim.offset.saturating_add(lim.count)
+            && total.rows().len() >= lim.offset.saturating_add(lim.count)
         {
             break;
         }
@@ -21147,7 +21121,7 @@ fn execute_recursive_cte(
         });
 
         let mut next_working: Vec<Vec<Value>> = Vec::new();
-        for &(br_all, br_sel, _) in rec_branches {
+        for &(_, br_sel, _) in rec_branches {
             ctx.check_cancelled()?;
             let mut br_res = execute_select_inner(
                 store,
@@ -21161,28 +21135,12 @@ fn execute_recursive_cte(
                 None,
             )?;
             coerce_recursive_cte_rows(&mut br_res.rows, &final_schema, &anchor_untyped_nulls)?;
-            if dedup || !br_all {
-                for (row_idx, row) in br_res.rows.into_iter().enumerate() {
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let key = row_group_key(&row, &final_metas);
-                    if seen.insert(key) {
-                        total_rows.push(row.clone());
-                        next_working.push(row);
-                    }
-                }
-            } else {
-                total_rows.reserve(br_res.rows.len());
-                for row in &br_res.rows {
-                    total_rows.push(row.clone());
-                }
-                next_working.append(&mut br_res.rows);
-            }
+            next_working.append(&mut total.add(br_res.rows)?);
         }
         memory.rows(&next_working)?;
         working_rows = next_working;
     }
+    let mut total_rows = total.into_rows();
 
     // 3. Apply outer ORDER BY / LIMIT on the CTE's SetOpQuery if present.
     if !u.order_by.is_empty() && total_rows.len() > 1 {
@@ -25789,9 +25747,32 @@ fn apply_set_op_step(
         left.append(&mut right);
         return Ok(left);
     }
+    let max_bytes = ctx.spill_arena.map(|_| ctx.config.tmp_table_size);
+    if op == SetOpKind::Union {
+        let mut unique = UniqueRows::new(column_collations(output_cols));
+        let mut bytes = 0usize;
+        let mut rows = left.into_iter().chain(right);
+        for (i, row) in rows.by_ref().enumerate() {
+            if i.is_multiple_of(256) {
+                ctx.check_cancelled()?;
+            }
+            let size = estimate_row_bytes(&row);
+            if unique.insert(row)?.is_none() {
+                bytes += size;
+                if max_bytes.is_some_and(|max| bytes > max) {
+                    break;
+                }
+            }
+        }
+        left = unique.into_rows();
+        right = rows.collect();
+        if right.is_empty() {
+            return Ok(left);
+        }
+    }
     let total_bytes = estimate_rows_bytes(&left).saturating_add(estimate_rows_bytes(&right));
     if let Some(arena) = ctx.spill_arena
-        && total_bytes > ctx.config.tmp_table_size
+        && (op == SetOpKind::Union || total_bytes > ctx.config.tmp_table_size)
     {
         let colls: Vec<Collation> = output_cols
             .iter()
@@ -25867,115 +25848,14 @@ fn apply_set_op_step(
         return Ok(out);
     }
 
-    match (op, all) {
-        (SetOpKind::Union, false) => {
-            left.append(&mut right);
-            let mut seen: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-            let mut unique = Vec::with_capacity(left.len());
-            for (row_idx, row) in left.into_iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, output_cols);
-                if seen.insert(key) {
-                    unique.push(row);
-                }
-            }
-            Ok(unique)
-        }
-        (SetOpKind::Union, true) => unreachable!(),
-        (SetOpKind::Intersect, false) => {
-            let mut right_set: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-            for (row_idx, row) in right.iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                right_set.insert(row_group_key(row, output_cols));
-            }
-            let mut emitted: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-            let mut out = Vec::new();
-            for (row_idx, row) in left.into_iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, output_cols);
-                if right_set.contains(&key) && emitted.insert(key) {
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-        (SetOpKind::Intersect, true) => {
-            let mut right_counts: BTreeMap<Vec<GroupKey>, usize> = BTreeMap::new();
-            for (row_idx, row) in right.iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(row, output_cols);
-                *right_counts.entry(key).or_insert(0) += 1;
-            }
-            let mut out = Vec::new();
-            for (row_idx, row) in left.into_iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, output_cols);
-                if let Some(cnt) = right_counts.get_mut(&key)
-                    && *cnt > 0
-                {
-                    *cnt -= 1;
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-        (SetOpKind::Except, false) => {
-            let mut right_set: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-            for (row_idx, row) in right.iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                right_set.insert(row_group_key(row, output_cols));
-            }
-            let mut emitted: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-            let mut out = Vec::new();
-            for (row_idx, row) in left.into_iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, output_cols);
-                if !right_set.contains(&key) && emitted.insert(key) {
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-        (SetOpKind::Except, true) => {
-            let mut right_counts: BTreeMap<Vec<GroupKey>, usize> = BTreeMap::new();
-            for (row_idx, row) in right.iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(row, output_cols);
-                *right_counts.entry(key).or_insert(0) += 1;
-            }
-            let mut out = Vec::new();
-            for (row_idx, row) in left.into_iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, output_cols);
-                if let Some(cnt) = right_counts.get_mut(&key)
-                    && *cnt > 0
-                {
-                    *cnt -= 1;
-                } else {
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-    }
+    matched_rows(
+        left,
+        right,
+        output_cols,
+        op == SetOpKind::Intersect,
+        all,
+        ctx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26338,88 +26218,6 @@ fn execute_union_inner(
     })
 }
 
-struct ExprTopKEntry<'a> {
-    keys: Vec<Value>,
-    row_idx: usize,
-    dirs: &'a [(SortDirection, Collation)],
-}
-
-impl ExprTopKEntry<'_> {
-    #[inline]
-    fn cmp_keys(
-        a_keys: &[Value],
-        a_idx: usize,
-        b_keys: &[Value],
-        b_idx: usize,
-        dirs: &[(SortDirection, Collation)],
-    ) -> Ordering {
-        compare_order_keys(a_keys, b_keys, dirs).then_with(|| a_idx.cmp(&b_idx))
-    }
-}
-
-impl PartialEq for ExprTopKEntry<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.row_idx == other.row_idx
-    }
-}
-
-impl Eq for ExprTopKEntry<'_> {}
-
-impl Ord for ExprTopKEntry<'_> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        Self::cmp_keys(
-            &self.keys,
-            self.row_idx,
-            &other.keys,
-            other.row_idx,
-            self.dirs,
-        )
-    }
-}
-
-impl PartialOrd for ExprTopKEntry<'_> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-struct EagerTopKEntry<'a> {
-    keys: Vec<Value>,
-    proj: Vec<Value>,
-    row_idx: usize,
-    dirs: &'a [(SortDirection, Collation)],
-}
-
-impl PartialEq for EagerTopKEntry<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.row_idx == other.row_idx
-    }
-}
-
-impl Eq for EagerTopKEntry<'_> {}
-
-impl Ord for EagerTopKEntry<'_> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        ExprTopKEntry::cmp_keys(
-            &self.keys,
-            self.row_idx,
-            &other.keys,
-            other.row_idx,
-            self.dirs,
-        )
-    }
-}
-
-impl PartialOrd for EagerTopKEntry<'_> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn execute_select_inner(
     store: &mut QueryStore<'_>,
@@ -26432,7 +26230,7 @@ fn execute_select_inner(
     exists_early_stop: bool,
     mut telemetry: Option<&mut QueryExecTelemetry>,
 ) -> Result<QueryRows, SqlError> {
-    let mut joined_rows = JoinedRows::MayGroup;
+    let mut joined_rows = JoinedRows::MayReduce;
     loop {
         let found = execute_select_once(
             store,
@@ -26446,7 +26244,7 @@ fn execute_select_inner(
             telemetry.as_deref_mut(),
             &mut joined_rows,
         )?;
-        if joined_rows != JoinedRows::CannotGroup {
+        if joined_rows != JoinedRows::CannotReduce {
             return Ok(found);
         }
         joined_rows = JoinedRows::Keep;
@@ -26456,12 +26254,12 @@ fn execute_select_inner(
     }
 }
 
-/// Whether rows are grouped while they are joined.
+/// Whether rows are grouped or projected while they are joined.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JoinedRows {
-    MayGroup,
-    /// That was tried, and a value came up that only the general path can group.
-    CannotGroup,
+    MayReduce,
+    /// That was tried, and a value came up that only the general path can do.
+    CannotReduce,
     Keep,
 }
 
@@ -27190,11 +26988,6 @@ fn execute_select_once(
         .iter()
         .any(|ob| expr_has_user_var_assign(&ob.expr));
     let defer_projection = select_projection_safe_to_defer && !order_has_user_var_assign;
-    let order_cols: Vec<Option<usize>> = stmt
-        .order_by
-        .iter()
-        .map(|ob| resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause"))
-        .collect();
     let order_terms: Vec<sort::SortTerm> = stmt
         .order_by
         .iter()
@@ -27204,43 +26997,31 @@ fn execute_select_once(
             (ob.direction, c)
         })
         .collect();
-    // `ORDER BY` columns with a `LIMIT`: rows that cannot be in the result need not leave the scan.
-    let first_columns: Option<Vec<usize>> = (stmt.joins.is_empty()
-        && base_order_mode == BaseScanOrderMode::None
+    // Skip re-sorting when base scan or PK-ordered join already emitted rows in exact order.
+    let already_ordered = (base_order_mode == BaseScanOrderMode::ExactOrder
         && !plan.has_group_or_agg
+        && !plan.has_window)
+        || join_preserves_order;
+    let tmp_limit = ctx
+        .config
+        .tmp_table_size
+        .min(ctx.config.max_heap_table_size);
+    // Rows are projected one at a time where nothing needs them all.
+    let mut projects = !plan.has_group_or_agg
         && !plan.has_window
-        && !stmt.distinct
-        && stmt.having.is_none()
         && exists_target_rows.is_none()
-        && defer_projection)
-        .then(|| order_cols.iter().copied().collect())
-        .flatten();
-    let first_rows = match (&first_columns, resolved_limit) {
-        (Some(columns), Some(lim)) if !columns.is_empty() && lim.count > 0 => Some(scan::First {
-            keep: lim.offset.saturating_add(lim.count),
-            columns,
-            terms: &order_terms,
-        }),
-        _ => None,
-    };
-    let mut only_first_rows = false;
-    let text_columns: Option<Vec<usize>> = expanded
-        .iter()
-        .map(|item| match item.kind {
-            ExpandedSelectKind::ColumnGlobal(column) => Some(column),
-            _ => None,
-        })
-        .collect();
-    let text_output = match (text_rows, &text_columns) {
-        (Some(rows), Some(selected))
-            if !plan.has_group_or_agg
-                && !plan.has_window
-                && !stmt.distinct
-                && stmt.having.is_none() =>
-        {
-            Some(text_rows::TextOutput::new(rows, selected, &columns))
-        }
-        _ => None,
+        && !query_has_user_var_assign
+        && *joined_rows == JoinedRows::MayReduce;
+    let output = Output {
+        stmt,
+        items: &expanded,
+        columns: &columns,
+        aliases: &aliases,
+        order: if already_ordered { &[] } else { &order_terms },
+        limit: resolved_limit,
+        skips_rows: defer_projection && order_by_safe_to_skip,
+        max_distinct_bytes: ctx.spill_arena.map(|_| tmp_limit),
+        text: text_rows,
     };
 
     let row_env = scan::Env {
@@ -27255,6 +27036,7 @@ fn execute_select_once(
     let mut t_top: Option<Instant> = None;
     let mut _joined_memory: Option<Charge> = None;
     let mut combined_rows: Vec<Vec<Value>> = Vec::new();
+    let mut projected: Option<Projected> = None;
 
     // A reordered join reads its driving table in the pipeline.
     let reordered = !stmt.joins.is_empty() && !is_identity_order(&plan.exec_order);
@@ -27286,13 +27068,7 @@ fn execute_select_once(
                 pushed_base_filter,
                 &base_only_terms,
                 exists_stop_limit.filter(|_| stmt.joins.is_empty()),
-                first_rows,
-                text_output.filter(|_| {
-                    stmt.joins.is_empty()
-                        && resolved_limit.is_none()
-                        && (stmt.order_by.is_empty()
-                            || base_order_mode == BaseScanOrderMode::ExactOrder)
-                }),
+                (projects && stmt.joins.is_empty()).then_some(output),
                 row_env,
             )?
         } else {
@@ -27308,20 +27084,17 @@ fn execute_select_once(
                 }
             }
             row_terms = scanned.unchecked;
-            only_first_rows = scanned.only_first;
+            projects = projects && !scanned.unprojectable;
             combined_rows = match scanned.rows {
                 scan::ScannedRows::Rows(rows) => rows,
                 scan::ScannedRows::Groups(groups) => {
                     folded = Some(groups);
                     Vec::new()
                 }
-                scan::ScannedRows::Text => {
-                    return Ok(QueryRows {
-                        columns,
-                        untyped_nulls,
-                        derived_collations,
-                        rows: Vec::new(),
-                    });
+                scan::ScannedRows::Projected(rows) => {
+                    t_top = t_base;
+                    projected = Some(rows);
+                    Vec::new()
                 }
             };
         } else {
@@ -27396,6 +27169,15 @@ fn execute_select_once(
         }
     }
 
+    if projected.is_none()
+        && projects
+        && stmt.joins.is_empty()
+        && let Some(plan) = Projection::new(&scan::Compiler::new(row_env), output)
+    {
+        t_top = collect_timing.then(Instant::now);
+        projected = scan::project_rows(&combined_rows, &plan, &row_env)?;
+    }
+
     // 2. Join. Rows flow from one table to the next; only the sink keeps any.
     if !stmt.joins.is_empty() {
         let row_by_row =
@@ -27436,31 +27218,18 @@ fn execute_select_once(
             ticks: 0,
         };
         let group_plan =
-            if row_by_row && plan.has_group_or_agg && *joined_rows == JoinedRows::MayGroup {
+            if row_by_row && plan.has_group_or_agg && *joined_rows == JoinedRows::MayReduce {
                 scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
             } else {
                 None
             };
-        let project = if row_by_row && !plan.has_group_or_agg {
-            // Nothing can fail in a row that is not among the first ones, so it need not be
-            // projected.
-            let order_columns = (defer_projection && order_by_safe_to_skip)
-                .then(|| order_cols.iter().copied().collect())
-                .flatten();
-            ProjectSink::new(
-                stmt,
-                &expanded,
-                &aliases,
-                &columns,
-                if in_order && !stmt.distinct {
-                    Vec::new()
-                } else {
-                    order_terms.clone()
-                },
-                resolved_limit.map(|l| (l.offset, l.count)),
-                order_columns.filter(|_| stmt.having.is_none()),
-                ctx,
-            )
+        let projection = if projects {
+            let output = Output {
+                order: if in_order { &[] } else { &order_terms },
+                max_distinct_bytes: None,
+                ..output
+            };
+            Projection::new(&scan::Compiler::new(row_env), output)
         } else {
             None
         };
@@ -27478,7 +27247,7 @@ fn execute_select_once(
             )?;
             folded = sink.finish()?;
             if folded.is_none() {
-                *joined_rows = JoinedRows::CannotGroup;
+                *joined_rows = JoinedRows::CannotReduce;
                 return Ok(QueryRows {
                     columns,
                     untyped_nulls,
@@ -27486,20 +27255,8 @@ fn execute_select_once(
                     rows: Vec::new(),
                 });
             }
-        } else if let Some(output) = text_output.filter(|_| row_by_row && in_order) {
-            let limit = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
-            output.write(|batch| {
-                let mut sink = TextSink::new(output, batch, limit, ctx);
-                run_join(&mut env, &query, source, &mut sink, None)?;
-                Ok(true)
-            })?;
-            return Ok(QueryRows {
-                columns,
-                untyped_nulls,
-                derived_collations,
-                rows: Vec::new(),
-            });
-        } else if let Some(mut sink) = project {
+        } else if let Some(projection) = &projection {
+            let mut sink = ProjectSink::new(projection, row_env);
             run_join(
                 &mut env,
                 &query,
@@ -27507,29 +27264,16 @@ fn execute_select_once(
                 &mut sink,
                 telemetry.as_deref_mut(),
             )?;
-            let done = sink.finish(ctx)?;
-            if let Some(tel) = telemetry {
-                let rows = done.rows.len() as u64;
-                let timing = || t_top.map(|s| OpTiming::from_elapsed(s.elapsed(), rows, 1));
-                if done.sorted {
-                    tel.sort = timing();
-                    tel.used_top_k_sort = done.used_top_k;
-                }
-                if done.distinct {
-                    tel.distinct = timing();
-                }
-                if resolved_limit.is_some() {
-                    tel.limit = timing();
-                }
-                tel.total_output_rows = rows;
-                tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
+            projected = sink.finish()?;
+            if projected.is_none() {
+                *joined_rows = JoinedRows::CannotReduce;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
             }
-            return Ok(QueryRows {
-                columns,
-                untyped_nulls,
-                derived_collations,
-                rows: done.rows,
-            });
         } else {
             let mut sink = CollectSink::new(exists_stop_limit, ctx);
             run_join(
@@ -27543,6 +27287,32 @@ fn execute_select_once(
             combined_rows = rows;
             _joined_memory = Some(memory);
         }
+    }
+
+    if let Some(projected) = projected {
+        let rows = projected.rows;
+        if let Some(tel) = telemetry {
+            let timing =
+                || t_top.map(|s| OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1));
+            if projected.sorted {
+                tel.sort = timing();
+                tel.used_top_k_sort = projected.used_top_k;
+            }
+            if stmt.distinct {
+                tel.distinct = timing();
+            }
+            if resolved_limit.is_some() {
+                tel.limit = timing();
+            }
+            tel.total_output_rows = rows.len() as u64;
+            tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
+        }
+        return Ok(QueryRows {
+            columns,
+            untyped_nulls,
+            derived_collations,
+            rows,
+        });
     }
 
     if let Some(target) = exists_stop_limit {
@@ -27562,7 +27332,7 @@ fn execute_select_once(
     // 3. Grouping / Aggregation / HAVING / WINDOW / Projection / ORDER BY!
     let t_fold = t_top.or_else(|| collect_timing.then(Instant::now));
     if folded.is_none()
-        && *joined_rows == JoinedRows::MayGroup
+        && *joined_rows == JoinedRows::MayReduce
         && plan.has_group_or_agg
         && !plan.has_window
         && exists_target_rows.is_none()
@@ -27583,525 +27353,6 @@ fn execute_select_once(
         None => (None, None, None),
     };
     let aggregates = aggregates.as_ref();
-
-    // Skip re-sorting when base scan or PK-ordered join already emitted rows in exact order.
-    let already_ordered = (base_order_mode == BaseScanOrderMode::ExactOrder
-        && !plan.has_group_or_agg
-        && !plan.has_window)
-        || join_preserves_order;
-
-    let tmp_limit = ctx
-        .config
-        .tmp_table_size
-        .min(ctx.config.max_heap_table_size);
-    let distinct_may_spill = stmt.distinct
-        && ctx.spill_arena.is_some()
-        && estimate_rows_bytes(&combined_rows) > tmp_limit;
-
-    // Fast zero-clone move projection when no grouping, no HAVING, no WINDOW, already ordered
-    // (or no ORDER BY), not spilling DISTINCT, and every SELECT item is a distinct direct column reference!
-    if !plan.has_group_or_agg
-        && !plan.has_window
-        && stmt.having.is_none()
-        && !distinct_may_spill
-        && (already_ordered || stmt.order_by.is_empty())
-        && let Some(proj_cols) = distinct_column_projection(&expanded)
-    {
-        if let Some(output) = text_output {
-            let (offset, count) = resolved_limit.map_or((0, usize::MAX), |l| (l.offset, l.count));
-            output.write_all(combined_rows.iter().skip(offset).take(count), ctx)?;
-            return Ok(QueryRows {
-                columns,
-                untyped_nulls,
-                derived_collations,
-                rows: Vec::new(),
-            });
-        }
-        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
-        for (row_idx, mut row) in combined_rows.into_iter().enumerate() {
-            if (row_idx & 0xFF) == 0 {
-                ctx.check_cancelled()?;
-            }
-            let mut out = Vec::with_capacity(proj_cols.len());
-            for &g_idx in &proj_cols {
-                out.push(std::mem::replace(&mut row[g_idx], Value::Null));
-            }
-            rows.push(out);
-        }
-        if stmt.distinct {
-            let t_dist = collect_timing.then(Instant::now);
-            let mut seen: BTreeMap<Vec<GroupKey>, ()> = BTreeMap::new();
-            let mut unique_rows = Vec::with_capacity(rows.len());
-            for (row_idx, row) in rows.into_iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, &columns);
-                if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
-                    e.insert(());
-                    unique_rows.push(row);
-                }
-            }
-            rows = unique_rows;
-            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_dist) {
-                tel.distinct = Some(OpTiming::from_elapsed(
-                    start.elapsed(),
-                    rows.len() as u64,
-                    1,
-                ));
-            }
-        }
-        if let Some(lim) = resolved_limit {
-            let t_lim = collect_timing.then(Instant::now);
-            rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
-            if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_lim) {
-                tel.limit = Some(OpTiming::from_elapsed(
-                    start.elapsed(),
-                    rows.len() as u64,
-                    1,
-                ));
-            }
-        }
-        if let Some(tel) = telemetry {
-            tel.total_output_rows = rows.len() as u64;
-            tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
-        }
-        return Ok(QueryRows {
-            columns,
-            untyped_nulls,
-            derived_collations,
-            rows,
-        });
-    }
-
-    // Fast Streaming Bounded Top-K Heap Sort (`ORDER BY ... LIMIT K` where `2*K < N && K <= 8192`):
-    // projects ONLY the `<= lim.count` winning rows.
-    if !already_ordered
-        && !stmt.order_by.is_empty()
-        && !stmt.distinct
-        && !plan.has_group_or_agg
-        && !plan.has_window
-        && stmt.having.is_none()
-        && exists_target_rows.is_none()
-        && let Some(lim) = resolved_limit
-    {
-        if lim.count == 0 {
-            let t_sort = collect_timing.then(Instant::now);
-            if !(select_projection_safe_to_defer && order_by_safe_to_skip) {
-                // Evaluate projections and ORDER BY keys eagerly to preserve runtime errors
-                // (e.g. scalar subquery 1242) and user-var assignments while keeping O(1) memory!
-                for (row_idx, row) in combined_rows.iter().enumerate() {
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let mut sq = SubqueryExecCtx {
-                        store,
-                        outer: outer_ctx,
-                        ctes: active_ctes,
-                        depth,
-                        cache: &mut subq_cache,
-                        uncorrelated: &uncorrelated,
-                    };
-                    let proj = eval_expanded_row(
-                        &expanded,
-                        &plan.scope,
-                        EvalSource::Row(row.as_slice()),
-                        ctx,
-                        params,
-                        Some(&mut sq),
-                    )?;
-                    let _ = eval_order_keys(
-                        stmt,
-                        &plan.scope,
-                        EvalSource::Row(row.as_slice()),
-                        &aliases,
-                        Some(&proj),
-                        ctx,
-                        params,
-                        Some(&mut sq),
-                    )?;
-                }
-            }
-            if let Some(tel) = telemetry.as_deref_mut() {
-                let elapsed = t_sort.map_or(Duration::ZERO, |s| s.elapsed());
-                tel.sort = Some(OpTiming::from_elapsed(elapsed, 0, 1));
-                tel.used_top_k_sort = true;
-                tel.limit = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
-                tel.total_output_rows = 0;
-                tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
-            }
-            return Ok(QueryRows {
-                columns,
-                untyped_nulls,
-                derived_collations,
-                rows: Vec::new(),
-            });
-        }
-        let keep_k = lim.offset.saturating_add(lim.count);
-        let budget = ctx.config.sort_buffer_size;
-        let direct = defer_projection && order_cols.iter().all(Option::is_some);
-        let fits = if direct {
-            should_use_top_k(combined_rows.len(), keep_k)
-        } else {
-            top_k_fits(&combined_rows, keep_k, budget, |r| estimate_row_bytes(r))
-        };
-        if keep_k <= 8192 && fits {
-            let t_sort = collect_timing.then(Instant::now);
-            if !defer_projection {
-                // Bounded-memory eager Top-K heap: evaluates EVERY row's SELECT & ORDER BY
-                // (preserving all subquery/cast/arithmetic errors and @user_var assignments)
-                // while retaining at most `keep_k` projected rows in memory instead of O(N)!
-                let mut heap: BinaryHeap<EagerTopKEntry<'_>> =
-                    BinaryHeap::with_capacity(keep_k + 1);
-                for (row_idx, row) in combined_rows.iter().enumerate() {
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let mut sq = SubqueryExecCtx {
-                        store,
-                        outer: outer_ctx,
-                        ctes: active_ctes,
-                        depth,
-                        cache: &mut subq_cache,
-                        uncorrelated: &uncorrelated,
-                    };
-                    let proj = eval_expanded_row(
-                        &expanded,
-                        &plan.scope,
-                        EvalSource::Row(row.as_slice()),
-                        ctx,
-                        params,
-                        Some(&mut sq),
-                    )?;
-                    let sort_keys = eval_order_keys(
-                        stmt,
-                        &plan.scope,
-                        EvalSource::Row(row.as_slice()),
-                        &aliases,
-                        Some(&proj),
-                        ctx,
-                        params,
-                        Some(&mut sq),
-                    )?;
-                    if heap.len() < keep_k {
-                        heap.push(EagerTopKEntry {
-                            keys: sort_keys,
-                            proj,
-                            row_idx,
-                            dirs: &order_terms,
-                        });
-                    } else {
-                        let beats = {
-                            let worst = heap.peek().expect("heap non-empty");
-                            ExprTopKEntry::cmp_keys(
-                                &sort_keys,
-                                row_idx,
-                                &worst.keys,
-                                worst.row_idx,
-                                &order_terms,
-                            ) == Ordering::Less
-                        };
-                        if beats {
-                            let mut worst = heap.peek_mut().expect("heap non-empty");
-                            worst.keys = sort_keys;
-                            worst.proj = proj;
-                            worst.row_idx = row_idx;
-                        }
-                    }
-                }
-                let sort_elapsed = t_sort.map_or(Duration::ZERO, |s| s.elapsed());
-                let t_lim = collect_timing.then(Instant::now);
-                let rows: Vec<Vec<Value>> = heap
-                    .into_sorted_vec()
-                    .into_iter()
-                    .skip(lim.offset)
-                    .take(lim.count)
-                    .map(|e| e.proj)
-                    .collect();
-                if let Some(tel) = telemetry.as_deref_mut() {
-                    let lim_elapsed = t_lim.map_or(Duration::ZERO, |s| s.elapsed());
-                    tel.sort = Some(OpTiming::from_elapsed(
-                        sort_elapsed,
-                        keep_k.min(combined_rows.len()) as u64,
-                        1,
-                    ));
-                    tel.used_top_k_sort = true;
-                    tel.limit = Some(OpTiming::from_elapsed(lim_elapsed, rows.len() as u64, 1));
-                    tel.total_output_rows = rows.len() as u64;
-                    tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
-                }
-                return Ok(QueryRows {
-                    columns,
-                    untyped_nulls,
-                    derived_collations,
-                    rows,
-                });
-            }
-            let sorted = if direct {
-                let value = |row: usize, term: usize| {
-                    order_cols[term].map_or(&Value::Null, |col| &combined_rows[row][col])
-                };
-                sort::sort_rows(combined_rows.len(), &order_terms, Some(keep_k), ctx, value)?
-            } else {
-                None
-            };
-            let winner_indices: Vec<usize> = if let Some(sorted) = sorted {
-                sorted
-                    .order
-                    .into_iter()
-                    .skip(lim.offset)
-                    .map(|row| row as usize)
-                    .collect()
-            } else {
-                // General ORDER BY expressions with reusable candidate key buffer!
-                let mut heap: BinaryHeap<ExprTopKEntry<'_>> = BinaryHeap::with_capacity(keep_k + 1);
-                let mut cand_keys: Vec<Value> = Vec::with_capacity(stmt.order_by.len());
-                for (row_idx, row) in combined_rows.iter().enumerate() {
-                    if (row_idx & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    cand_keys.clear();
-                    for (ob, &col_opt) in stmt.order_by.iter().zip(order_cols.iter()) {
-                        let k = if let Some(g) = col_opt {
-                            row[g].clone()
-                        } else {
-                            let mut sq = SubqueryExecCtx {
-                                store,
-                                outer: outer_ctx,
-                                ctes: active_ctes,
-                                depth,
-                                cache: &mut subq_cache,
-                                uncorrelated: &uncorrelated,
-                            };
-                            eval_projected_with_subq(
-                                &ob.expr,
-                                Some(&plan.scope),
-                                EvalSource::Row(row),
-                                Some(&aliases),
-                                ctx,
-                                params,
-                                "order clause",
-                                Some(&mut sq),
-                            )?
-                        };
-                        cand_keys.push(k);
-                    }
-                    if heap.len() < keep_k {
-                        let pushed = std::mem::replace(
-                            &mut cand_keys,
-                            Vec::with_capacity(stmt.order_by.len()),
-                        );
-                        heap.push(ExprTopKEntry {
-                            keys: pushed,
-                            row_idx,
-                            dirs: &order_terms,
-                        });
-                    } else {
-                        let beats = {
-                            let worst = heap.peek().expect("heap non-empty");
-                            ExprTopKEntry::cmp_keys(
-                                &cand_keys,
-                                row_idx,
-                                &worst.keys,
-                                worst.row_idx,
-                                &order_terms,
-                            ) == Ordering::Less
-                        };
-                        if beats {
-                            let mut worst = heap.peek_mut().expect("heap non-empty");
-                            std::mem::swap(&mut worst.keys, &mut cand_keys);
-                            worst.row_idx = row_idx;
-                        }
-                    }
-                }
-                heap.into_sorted_vec()
-                    .into_iter()
-                    .skip(lim.offset)
-                    .take(lim.count)
-                    .map(|e| e.row_idx)
-                    .collect()
-            };
-
-            let sort_elapsed = t_sort.map_or(Duration::ZERO, |s| s.elapsed());
-            let t_proj = collect_timing.then(Instant::now);
-            let mut rows: Vec<Vec<Value>> = Vec::with_capacity(winner_indices.len());
-            if let Some(proj_cols) = distinct_column_projection(&expanded) {
-                for (i, &w_idx) in winner_indices.iter().enumerate() {
-                    if (i & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let row = &mut combined_rows[w_idx];
-                    let mut out = Vec::with_capacity(proj_cols.len());
-                    for &g_idx in &proj_cols {
-                        out.push(std::mem::replace(&mut row[g_idx], Value::Null));
-                    }
-                    rows.push(out);
-                }
-            } else {
-                for (i, &w_idx) in winner_indices.iter().enumerate() {
-                    if (i & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let mut sq = SubqueryExecCtx {
-                        store,
-                        outer: outer_ctx,
-                        ctes: active_ctes,
-                        depth,
-                        cache: &mut subq_cache,
-                        uncorrelated: &uncorrelated,
-                    };
-                    rows.push(eval_expanded_row(
-                        &expanded,
-                        &plan.scope,
-                        EvalSource::Row(&combined_rows[w_idx]),
-                        ctx,
-                        params,
-                        Some(&mut sq),
-                    )?);
-                }
-            }
-            if let Some(tel) = telemetry.as_deref_mut() {
-                let lim_elapsed = t_proj.map_or(Duration::ZERO, |s| s.elapsed());
-                tel.sort = Some(OpTiming::from_elapsed(
-                    sort_elapsed,
-                    keep_k.min(combined_rows.len()) as u64,
-                    1,
-                ));
-                tel.used_top_k_sort = true;
-                tel.limit = Some(OpTiming::from_elapsed(lim_elapsed, rows.len() as u64, 1));
-                tel.total_output_rows = rows.len() as u64;
-                tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
-            }
-            return Ok(QueryRows {
-                columns,
-                untyped_nulls,
-                derived_collations,
-                rows,
-            });
-        }
-    }
-
-    // Fast zero-clone in-place sort + move projection when no grouping, no HAVING, no WINDOW,
-    // no DISTINCT, every ORDER BY item resolves to a direct column/alias, and every SELECT item
-    // is a distinct direct column reference!
-    if !plan.has_group_or_agg
-        && !plan.has_window
-        && stmt.having.is_none()
-        && !stmt.distinct
-        && !already_ordered
-        && !stmt.order_by.is_empty()
-        && let Some(proj_cols) = distinct_column_projection(&expanded)
-        && let Some(order_specs) = stmt
-            .order_by
-            .iter()
-            .map(|ob| {
-                resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause")
-                    .and_then(|col_idx| {
-                        let (_, col) = find_col_def_by_global(&plan.scope, col_idx)?;
-                        Some((col_idx, ob.direction, col.collation))
-                    })
-            })
-            .collect::<Option<Vec<_>>>()
-    {
-        ctx.check_cancelled()?;
-        let t_sort = collect_timing.then(Instant::now);
-        let mut used_top_k = false;
-        let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
-            for &(col_idx, dir, coll) in &order_specs {
-                let ord = sql_cmp_values_with_collation(&a[col_idx], &b[col_idx], coll);
-                let directed = match dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
-                if directed != Ordering::Equal {
-                    return directed;
-                }
-            }
-            Ordering::Equal
-        };
-        let terms: Vec<sort::SortTerm> = order_specs.iter().map(|&(_, d, c)| (d, c)).collect();
-        if combined_rows.len() > 1 {
-            let keep = resolved_limit.map(|lim| lim.offset.saturating_add(lim.count));
-            if let Some(sorted) =
-                sort::sort_rows(combined_rows.len(), &terms, keep, ctx, |row, term| {
-                    &combined_rows[row][order_specs[term].0]
-                })?
-            {
-                used_top_k = sorted.top_k;
-                combined_rows = sort::take_rows(&mut combined_rows, &sorted.order);
-            } else if let Some(k) = keep
-                && top_k_fits(&combined_rows, k, ctx.config.sort_buffer_size, |r| {
-                    estimate_row_bytes(r)
-                })
-            {
-                used_top_k = true;
-                top_k_sort_in_place(&mut combined_rows, k, cmp);
-            } else if let Some(arena) = ctx.spill_arena
-                && estimate_rows_bytes(&combined_rows) > ctx.config.sort_buffer_size
-            {
-                let mut sorter =
-                    ExternalPairSorter::new(arena, ctx.config.sort_buffer_size, |a, b| {
-                        cmp(&a.0, &b.0)
-                    });
-                for (i, r) in combined_rows.drain(..).enumerate() {
-                    if (i & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    sorter.push_with_cancel(r, Vec::new(), &mut || ctx.check_cancelled())?;
-                }
-                let (sorted, _) = sorter.finish_collected(0, keep, || ctx.check_cancelled())?;
-                combined_rows = sorted.into_iter().map(|(r, _)| r).collect();
-            } else {
-                combined_rows.sort_by(cmp);
-            }
-        }
-        let sort_timing =
-            t_sort.map(|s| OpTiming::from_elapsed(s.elapsed(), combined_rows.len() as u64, 1));
-        let t_lim = collect_timing.then(Instant::now);
-        let (start, end) = if let Some(lim) = resolved_limit {
-            let s = lim.offset.min(combined_rows.len());
-            let e = s.saturating_add(lim.count).min(combined_rows.len());
-            (s, e)
-        } else {
-            (0, combined_rows.len())
-        };
-        if let Some(output) = text_output {
-            output.write_all(combined_rows[start..end].iter(), ctx)?;
-            return Ok(QueryRows {
-                columns,
-                untyped_nulls,
-                derived_collations,
-                rows: Vec::new(),
-            });
-        }
-        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(end - start);
-        for (row_idx, row) in combined_rows[start..end].iter_mut().enumerate() {
-            if (row_idx & 0xFF) == 0 {
-                ctx.check_cancelled()?;
-            }
-            let mut out = Vec::with_capacity(proj_cols.len());
-            for &g_idx in &proj_cols {
-                out.push(std::mem::replace(&mut row[g_idx], Value::Null));
-            }
-            rows.push(out);
-        }
-        if let Some(tel) = telemetry.as_deref_mut() {
-            tel.sort = sort_timing;
-            tel.used_top_k_sort = used_top_k || only_first_rows;
-            if resolved_limit.is_some() {
-                tel.limit =
-                    t_lim.map(|s| OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1));
-            }
-            tel.total_output_rows = rows.len() as u64;
-            tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
-        }
-        return Ok(QueryRows {
-            columns,
-            untyped_nulls,
-            derived_collations,
-            rows,
-        });
-    }
 
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     let has_win_order_key: bool;
@@ -28652,7 +27903,7 @@ fn execute_select_once(
                 rows_with_keys.len() as u64,
                 1,
             ));
-            tel.used_top_k_sort = used_top_k || only_first_rows;
+            tel.used_top_k_sort = used_top_k;
         }
     }
 
@@ -28743,20 +27994,8 @@ fn execute_select_once(
                 unique
             }
         } else {
-            let mut seen: BTreeMap<Vec<GroupKey>, ()> = BTreeMap::new();
-            let mut unique_rows = Vec::with_capacity(rows_with_keys.len());
-            for (row_idx, (row, _)) in rows_with_keys.into_iter().enumerate() {
-                // Stage 7:
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, &columns);
-                if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
-                    e.insert(());
-                    unique_rows.push(row);
-                }
-            }
-            unique_rows
+            let rows = rows_with_keys.into_iter().map(|(row, _)| row);
+            distinct_rows(rows, &columns, ctx)?
         };
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_dist) {
             tel.distinct = Some(OpTiming::from_elapsed(
@@ -31872,20 +31111,6 @@ fn collect_inner_needed_without_this_on(
         record_expr_deps_with_aliases(&ob.expr, scope, Some(&aliases), &mut all_needed);
     }
     std::mem::take(&mut all_needed[target_table_idx])
-}
-
-fn distinct_column_projection(expanded: &[ExpandedSelectItem<'_>]) -> Option<Vec<usize>> {
-    let mut cols = Vec::with_capacity(expanded.len());
-    for item in expanded {
-        let ExpandedSelectKind::ColumnGlobal(g_idx) = item.kind else {
-            return None;
-        };
-        if cols.contains(&g_idx) {
-            return None;
-        }
-        cols.push(g_idx);
-    }
-    Some(cols)
 }
 
 fn resolve_col_or_alias_global(
