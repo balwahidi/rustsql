@@ -64,7 +64,7 @@ use crate::storage::format::{
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
-    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageRef, PageStore, Pager,
+    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageFlush, PageRef, PageStore, Pager,
 };
 use crate::storage::tx::{
     DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager, ReadOverlayPager,
@@ -844,6 +844,15 @@ fn check_database_file_present(dir: &Path) -> Result<(), StorageError> {
             left.join(", "),
         ),
     )))
+}
+
+/// What is left to do to flush the pages of a checkpoint.
+pub(crate) enum CheckpointFlush {
+    /// There was nothing to write.
+    Clean,
+    /// The store has only one way to write, so it is done already.
+    Written,
+    Write(PageFlush),
 }
 
 /// Persistent table and catalog storage engine backed by checksummed 8 KiB B+ tree pages,
@@ -6063,6 +6072,58 @@ impl PersistentStore {
         }
         self.pager.checkpoint_flush(checkpoint_lsn)?;
         Ok(true)
+    }
+
+    /// Starts writing the dirty pages ahead of a checkpoint, while commits go on. `None` when
+    /// there is too little to write or it has to be done under the lock.
+    pub(crate) fn start_early_flush(&mut self) -> Result<Option<PageFlush>, StorageError> {
+        const WORTH_IT: usize = 64;
+        self.check_halted()?;
+        if self.standby_mode || self.pager.dirty_page_count() < WORTH_IT {
+            return Ok(None);
+        }
+        self.pager.start_flush(None)
+    }
+
+    /// [`Self::checkpoint_flush_only`] in steps: the pages it returns are to be written without the
+    /// lock on this store and then given to [`Self::finish_flush`]. No commit may be staged or
+    /// published before that.
+    pub(crate) fn start_checkpoint_flush(
+        &mut self,
+        checkpoint_lsn: u64,
+    ) -> Result<CheckpointFlush, StorageError> {
+        self.check_halted()?;
+        if !self.standby_mode {
+            let needs_work =
+                self.pager.has_dirty_pages() || self.wal.wal_len() > WAL_HEADER_SIZE as u64;
+            if !needs_work {
+                return Ok(CheckpointFlush::Clean);
+            }
+            if let Some(flush) = self.pager.start_flush(Some(checkpoint_lsn))? {
+                return Ok(CheckpointFlush::Write(flush));
+            }
+        }
+        Ok(match self.checkpoint_flush_only(checkpoint_lsn)? {
+            true => CheckpointFlush::Written,
+            false => CheckpointFlush::Clean,
+        })
+    }
+
+    /// Starts moving `checkpoint_lsn` on Page 0 ahead, as [`Self::checkpoint_flush_replicated`].
+    pub(crate) fn start_page0_flush(
+        &mut self,
+        checkpoint_lsn: u64,
+    ) -> Result<CheckpointFlush, StorageError> {
+        self.check_halted()?;
+        if let Some(flush) = self.pager.start_flush(Some(checkpoint_lsn))? {
+            return Ok(CheckpointFlush::Write(flush));
+        }
+        self.pager.checkpoint_flush(checkpoint_lsn)?;
+        Ok(CheckpointFlush::Written)
+    }
+
+    pub(crate) fn finish_flush(&mut self, flush: &PageFlush) {
+        self.pager.finish_flush(flush);
     }
 
     /// Marks that the next commit in the newly recycled WAL generation should include Page 0

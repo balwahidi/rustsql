@@ -12,7 +12,7 @@ use crate::storage::format::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::{PageStore, open_private_file};
+use crate::storage::pager::{PageStore, PageWriter, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -2252,6 +2252,20 @@ impl PageStore for FaultPageStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.db_pending.truncate((page_count as usize) * PAGE_SIZE);
         Ok(())
+    }
+
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        Ok(Some(Box::new(self.clone())))
+    }
+}
+
+impl PageWriter for FaultPageStore {
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        PageStore::write_page(self, page_id, buf)
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.sync_all()
     }
 }
 

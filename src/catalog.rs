@@ -1,6 +1,7 @@
 use std::collections::btree_map::Keys;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -20,13 +21,14 @@ use crate::storage::lock_mgr::{
 use crate::storage::mvcc::{
     BeforeImage, MvccMetrics, MvccVersionStore, RowMutation, TxWriteBuffer,
 };
-use crate::storage::pager::{PageRef, PageStore, PageVersions};
+use crate::storage::pager::{PageFlush, PageRef, PageStore, PageVersions};
 use crate::storage::tx::{
     BackupEndFence, StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
+    panic_text,
 };
 use crate::storage::{
-    CatalogEntry, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
-    build_secondary_index_key_for_def, encode_raw_pk, select_layout_mode,
+    CatalogEntry, CheckpointFlush, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats,
+    TableLayoutMode, build_secondary_index_key_for_def, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{
     ColumnMeta, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime, format_time,
@@ -4197,6 +4199,8 @@ pub struct SharedCatalog {
     table_lock_mgr: Arc<TableLockManager>,
     schema_lock: Arc<SchemaLock>,
     checkpoint_gate: Arc<SchemaLock>,
+    /// Held for a whole checkpoint, also the part before it takes `checkpoint_gate`.
+    checkpoint_running: Arc<Mutex<()>>,
     write_gate: Arc<WriteGate>,
     lock_mgr: Arc<RowLockManager>,
     mvcc: Arc<MvccVersionStore>,
@@ -4269,6 +4273,7 @@ impl SharedCatalog {
             table_lock_mgr: Arc::new(TableLockManager::new()),
             schema_lock: Arc::new(SchemaLock::new()),
             checkpoint_gate: Arc::new(SchemaLock::new()),
+            checkpoint_running: Arc::default(),
             write_gate,
             lock_mgr: Arc::new(RowLockManager::new()),
             mvcc: Arc::new(MvccVersionStore::new()),
@@ -4777,6 +4782,28 @@ impl SharedCatalog {
         }
     }
 
+    /// Publishes staged commits, or gives them up, once the log was written or could not be.
+    fn apply_wal_action(&self, action: WalPublishAction) -> Result<bool, StorageError> {
+        let mut cat = self.lock();
+        let store = cat
+            .persistent_store_mut()
+            .expect("staged ticket implies persistent catalog");
+        match action {
+            WalPublishAction::Publish { commit_lsns } => {
+                let dirty = store.apply_wal_action(WalPublishAction::Publish {
+                    commit_lsns: commit_lsns.clone(),
+                })?;
+                self.mvcc.publish_synced_lsns(&commit_lsns);
+                Ok(dirty)
+            }
+            WalPublishAction::AbortDiskFull { .. } | WalPublishAction::Halt { .. } => {
+                let r = store.apply_wal_action(action)?;
+                self.mvcc.rollback_all_staged();
+                Ok(r)
+            }
+        }
+    }
+
     /// Completes a staged commit through `WalCoordinator` WITHOUT holding `SharedCatalog::lock()`,
     /// `CheckpointGate`, or row locks during `wal.sync_data()`, atomically advancing
     /// `MvccVersionStore::visible_seq` (or unwinding staged undo on `AbortDiskFull`/`Halt`) under
@@ -4786,33 +4813,7 @@ impl SharedCatalog {
         ticket: StagedCommitTicket,
     ) -> Result<bool, StorageError> {
         let wal = Arc::clone(&ticket.wal);
-        let res = wal.wait_or_lead(ticket, |action| {
-            let mut cat = self.lock();
-            let store = cat
-                .persistent_store_mut()
-                .expect("staged ticket implies persistent catalog");
-            match action {
-                WalPublishAction::Publish { commit_lsns } => {
-                    let dirty = store.apply_wal_action(WalPublishAction::Publish {
-                        commit_lsns: commit_lsns.clone(),
-                    })?;
-                    self.mvcc.publish_synced_lsns(&commit_lsns);
-                    Ok(dirty)
-                }
-                WalPublishAction::AbortDiskFull { ticket_ids, reason } => {
-                    let r = store
-                        .apply_wal_action(WalPublishAction::AbortDiskFull { ticket_ids, reason })?;
-                    self.mvcc.rollback_all_staged();
-                    Ok(r)
-                }
-                WalPublishAction::Halt { ticket_ids, reason } => {
-                    let r =
-                        store.apply_wal_action(WalPublishAction::Halt { ticket_ids, reason })?;
-                    self.mvcc.rollback_all_staged();
-                    Ok(r)
-                }
-            }
-        })?;
+        let res = wal.wait_or_lead(ticket, |action| self.apply_wal_action(action))?;
         Ok(res.needs_checkpoint)
     }
 
@@ -4835,13 +4836,11 @@ impl SharedCatalog {
         let Some(_cp_guard) = wal.try_begin_checkpoint() else {
             return Ok(());
         };
-        // If the automatic post-commit checkpoint fails, `run_checkpoint_inner` has already
+        // If the automatic post-commit checkpoint fails, `run_checkpoint` has already
         // recorded the halt in both `PersistentStore` and `WalCoordinator` so `/readyz` flips to
         // 503 and all future writes fail with `WalHalted`. The triggering write is already durably
         // synced in WAL and visible in Pager, so do not misreport it as failed.
-        let _ = self
-            .run_checkpoint_inner(wal)
-            .inspect_err(log_checkpoint_failure);
+        let _ = self.run_checkpoint(wal).inspect_err(log_checkpoint_failure);
         Ok(())
     }
 
@@ -4852,73 +4851,87 @@ impl SharedCatalog {
             return Ok(());
         };
         let _cp_guard = wal.try_begin_checkpoint();
-        self.run_checkpoint_inner(wal)
-            .inspect_err(log_checkpoint_failure)
+        self.run_checkpoint(wal).inspect_err(log_checkpoint_failure)
+    }
+
+    /// A checkpoint that fails or panics half-way leaves the store halted.
+    fn run_checkpoint(&self, wal: &Arc<WalCoordinator>) -> Result<(), StorageError> {
+        let _running = self
+            .checkpoint_running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ran = catch_unwind(AssertUnwindSafe(|| self.run_checkpoint_inner(wal)));
+        let err = match ran {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) => err,
+            Err(panic) => StorageError::Io(std::io::Error::other(format!(
+                "the checkpoint panicked: {}",
+                panic_text(panic.as_ref())
+            ))),
+        };
+        if matches!(err, StorageError::WalHalted(_)) {
+            // It was before.
+            return Err(err);
+        }
+        let reason = err.to_string();
+        if let Some(store) = self.lock().persistent_store_mut() {
+            store.mark_halted(reason.clone());
+        }
+        if !wal.is_halted() {
+            wal.complete_halt(Vec::new(), reason);
+        }
+        Err(err)
     }
 
     fn run_checkpoint_inner(&self, wal: &Arc<WalCoordinator>) -> Result<(), StorageError> {
+        /// Commits go on during these; what they change is written in the next one.
+        const EARLY_ROUNDS: usize = 3;
+        for _ in 0..EARLY_ROUNDS {
+            let flush = match self.lock().persistent_store_mut() {
+                Some(store) => store.start_early_flush()?,
+                None => None,
+            };
+            let Some(flush) = flush else { break };
+            self.write_flush(flush)?;
+        }
+
         let _cp_write = self.checkpoint_gate.write();
         let _write_guard = self.write_gate.acquire();
-        wal.wait_until_quiescent()?;
+        wal.wait_until_quiescent(|action| self.apply_wal_action(action))?;
 
         let synced_lsn = wal.synced_lsn();
-        let did_flush = {
-            let mut cat = self.lock();
-            match cat.persistent_store_mut() {
-                Some(store) => match store.checkpoint_flush_only(synced_lsn) {
-                    Ok(flushed) => flushed,
-                    Err(err) => {
-                        if !matches!(err, StorageError::WalHalted(_)) {
-                            let reason = err.to_string();
-                            store.mark_halted(reason.clone());
-                            wal.complete_halt(Vec::new(), reason);
-                        }
-                        return Err(err);
-                    }
-                },
-                None => false,
-            }
+        let flush = match self.lock().persistent_store_mut() {
+            Some(store) => store.start_checkpoint_flush(synced_lsn)?,
+            None => CheckpointFlush::Clean,
         };
-        if !did_flush {
-            return Ok(());
+        match flush {
+            CheckpointFlush::Clean => return Ok(()),
+            CheckpointFlush::Written => {}
+            CheckpointFlush::Write(flush) => self.write_flush(flush)?,
         }
 
-        let prep = match wal.append_checkpoint_frame_and_sync(synced_lsn) {
-            Ok(prep) => prep,
-            Err(err) => {
-                let mut cat = self.lock();
-                if let Some(store) = cat.persistent_store_mut() {
-                    store.mark_halted(err.to_string());
-                }
-                return Err(err);
-            }
-        };
+        let prep = wal.append_checkpoint_frame_and_sync(synced_lsn)?;
         // Persist `cp_frame_lsn` onto Page 0 BEFORE recycling `rustsql.wal` so restarts while the
         // new WAL generation is empty never reuse `cp_frame_lsn`.
-        {
-            let mut cat = self.lock();
-            if let Some(store) = cat.persistent_store_mut()
-                && let Err(err) = store.checkpoint_flush_replicated(prep.cp_frame_lsn)
-            {
-                let reason = err.to_string();
-                store.mark_halted(reason.clone());
-                drop(cat);
-                wal.complete_halt(Vec::new(), reason);
-                return Err(err);
-            }
+        let flush = match self.lock().persistent_store_mut() {
+            Some(store) => store.start_page0_flush(prep.cp_frame_lsn)?,
+            None => CheckpointFlush::Clean,
+        };
+        if let CheckpointFlush::Write(flush) = flush {
+            self.write_flush(flush)?;
         }
-        if let Err(err) = wal.finish_checkpoint_recycle(prep) {
-            let mut cat = self.lock();
-            if let Some(store) = cat.persistent_store_mut() {
-                store.mark_halted(err.to_string());
-            }
-            return Err(err);
+        wal.finish_checkpoint_recycle(prep)?;
+        if let Some(store) = self.lock().persistent_store_mut() {
+            store.mark_wal_recycled();
         }
-        {
-            let mut cat = self.lock();
-            if let Some(store) = cat.persistent_store_mut() {
-                store.mark_wal_recycled();
-            }
+        Ok(())
+    }
+
+    /// Writes and syncs pages while other sessions read, and commit if they may.
+    fn write_flush(&self, mut flush: PageFlush) -> Result<(), StorageError> {
+        flush.write()?;
+        if let Some(store) = self.lock().persistent_store_mut() {
+            store.finish_flush(&flush);
         }
         Ok(())
     }
