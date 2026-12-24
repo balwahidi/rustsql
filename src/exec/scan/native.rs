@@ -46,10 +46,12 @@ impl Compiler<'_> {
             )
             .ok()
         };
+        let span = call.span;
         let native = match call.func {
             ScalarFunc::Coalesce | ScalarFunc::IfNull => match common_type(0, Digits::OfType) {
                 Some(result) => {
-                    let args = call.args.into_iter().map(|node| converted(node, result));
+                    let branches = call.args.into_iter().zip(call.exprs);
+                    let args = branches.map(|(n, e)| converted(self.branch(e, n, result), result));
                     Native::FirstOf(args.collect(), result)
                 }
                 None => return Node::Call(Box::new(call)),
@@ -64,6 +66,8 @@ impl Compiler<'_> {
                 else {
                     unreachable!("IF has three arguments");
                 };
+                let then = self.branch(&call.exprs[1], then, result);
+                let otherwise = self.branch(&call.exprs[2], otherwise, result);
                 let condition = match condition {
                     Node::Bool(pred) => *pred,
                     node => Pred::Truth(node, call.exprs[0].span),
@@ -84,7 +88,12 @@ impl Compiler<'_> {
                     is_binary: is_binary_together(
                         call.exprs.iter().map(|e| self.operand_collation(e)),
                     ),
-                    args: call.args.into_iter().zip(call.exprs).collect(),
+                    args: call
+                        .args
+                        .into_iter()
+                        .zip(call.exprs)
+                        .map(|(node, e)| (self.string_operand(e, node, false), e))
+                        .collect(),
                 }
             }
             ScalarFunc::Round => {
@@ -117,7 +126,11 @@ impl Compiler<'_> {
                 };
                 match position {
                     Some(position) => Native::Substring {
-                        value: call.args.swap_remove(0),
+                        value: self.string_operand(
+                            &call.exprs[0],
+                            call.args.swap_remove(0),
+                            false,
+                        ),
                         position,
                         length,
                     },
@@ -128,14 +141,15 @@ impl Compiler<'_> {
                 match &call.exprs[1].kind {
                     ExprKind::StrLit(format) => {
                         let format = DateFormat::new(format, true);
-                        Native::StrToDate(call.args.swap_remove(0), format)
+                        let text = call.args.swap_remove(0);
+                        Native::StrToDate(self.string_operand(&call.exprs[0], text, false), format)
                     }
                     _ => return Node::Call(Box::new(call)),
                 }
             }
             _ => return Node::Call(Box::new(call)),
         };
-        Node::Native(Box::new(native))
+        Node::Native(Box::new(native), span)
     }
 
     /// A function of integers, or a length, that is an integer itself.
@@ -257,6 +271,9 @@ fn push_argument(
         let value = arg.eval(row, env)?;
         match value {
             EvalValue::Null => return Ok(false),
+            EvalValue::DateTime(_) | EvalValue::Time(_) => {
+                out.push_argument(expr, &node.eval(row, env)?, || is_binary);
+            }
             EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => {
                 out.push_argument(expr, &value, || is_binary);
             }

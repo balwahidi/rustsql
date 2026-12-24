@@ -205,6 +205,9 @@ impl<'e> WindowPlan<'e> {
                             }
                             _ => false,
                         };
+                        // With a default, their common type is a string.
+                        let same_type = same_type
+                            && !matches!(column_type, Some(ColumnType::Enum | ColumnType::Set));
                         if !same_type {
                             return None;
                         }

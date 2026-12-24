@@ -740,7 +740,12 @@ impl DateFormat {
             return EvalValue::Null;
         };
         if read.truncated {
-            warn(1292, format!("Truncated incorrect date value: '{text}'"));
+            let kind = match (self.date, self.time) {
+                (true, true) => "datetime",
+                (false, true) => "time",
+                _ => "date",
+            };
+            warn(1292, format!("Truncated incorrect {kind} value: '{text}'"));
         }
         let p = read.p;
         if !self.date && self.time {
@@ -923,7 +928,7 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
 }
 
 fn eval_str_to_date<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
-    let (value, fmt) = (call.value(0)?, call.value(1)?);
+    let (value, fmt) = (call.text_value(0)?, call.value(1)?);
     if matches!(value, EvalValue::Null) || matches!(fmt, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }

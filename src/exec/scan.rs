@@ -904,7 +904,13 @@ enum Node<'e> {
     },
     Call(Box<FuncCall<'e>>),
     /// A function call that needs less than that.
-    Native(Box<Native<'e>>),
+    Native(Box<Native<'e>>, Span),
+    /// A date and time as a string with this many fraction digits. Other values stay as they are.
+    TimeText {
+        node: Box<Node<'e>>,
+        fsp: u8,
+        is_binary: bool,
+    },
     Interpreted(&'e Expr<'e>),
 }
 
@@ -1186,6 +1192,19 @@ impl EvalValue<'_> {
     }
 }
 
+/// See [`Node::TimeText`].
+fn time_as_text(value: EvalValue<'_>, fsp: u8, is_binary: bool) -> EvalValue<'_> {
+    if !matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)) {
+        return value;
+    }
+    let text = temporal_text(&value, fsp);
+    if is_binary {
+        EvalValue::Bytes(Cow::Owned(text.into_bytes()))
+    } else {
+        EvalValue::Text(Cow::Owned(text))
+    }
+}
+
 impl<'e> Node<'e> {
     fn eval<'r>(
         &'r self,
@@ -1220,20 +1239,7 @@ impl<'e> Node<'e> {
                 }
             }
             Self::Unary(expr, operand, node) => {
-                let mut value = node.eval(row, env)?;
-                if reads_a_string(expr) {
-                    value = as_string_operand(
-                        operand,
-                        value,
-                        Some(env.scope),
-                        None,
-                        None,
-                        env.outer,
-                        env.ctx,
-                        env.params,
-                    );
-                }
-                apply_to_operand(expr, operand, value, env.ctx)
+                apply_to_operand(expr, operand, node.eval(row, env)?, env.ctx)
             }
             Self::Case {
                 whens,
@@ -1281,7 +1287,16 @@ impl<'e> Node<'e> {
                     compiled: Some(&RowArgs { call, row, env }),
                 },
             ),
-            Self::Native(native) => native.eval(row, env),
+            Self::Native(native, span) => {
+                let value = native.eval(row, env)?;
+                env.ctx.config.functions.check_failure(*span)?;
+                Ok(value)
+            }
+            Self::TimeText {
+                node,
+                fsp,
+                is_binary,
+            } => Ok(time_as_text(node.eval(row, env)?, *fsp, *is_binary)),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
@@ -1920,8 +1935,11 @@ impl<'c> Compiler<'c> {
             | ExprKind::UnaryNeg(operand)
             | ExprKind::UnaryBinary(operand)
             | ExprKind::Cast { expr: operand, .. } => {
-                let node = Box::new(self.node(operand)?);
-                Some(Node::Unary(expr, operand, node))
+                let mut node = self.node(operand)?;
+                if reads_a_string(expr) {
+                    node = self.string_operand(operand, node, false);
+                }
+                Some(Node::Unary(expr, operand, Box::new(node)))
             }
             ExprKind::ScalarSubquery(query) => {
                 let known = self.subqueries.borrow();
@@ -1968,12 +1986,6 @@ impl<'c> Compiler<'c> {
                     &mut |e| self.operand_collation(e),
                 )
                 .ok()?;
-                // How a date and time is printed depends on the branch it comes from.
-                if matches!(result, CommonType::Text(_)) && branches().any(|e| self.is_time(e)) {
-                    return self
-                        .needs_only_the_row(expr)
-                        .then_some(Node::Interpreted(expr));
-                }
                 Some(Node::Case {
                     whens: when_clauses
                         .iter()
@@ -1983,11 +1995,11 @@ impl<'c> Compiler<'c> {
                             } else {
                                 self.pred(when)?
                             };
-                            Some((when, self.node(then)?))
+                            Some((when, self.branch(then, self.node(then)?, result)))
                         })
                         .collect::<Option<_>>()?,
                     otherwise: match else_expr {
-                        Some(e) => Some(Box::new(self.node(e)?)),
+                        Some(e) => Some(Box::new(self.branch(e, self.node(e)?, result))),
                         None => None,
                     },
                     result,
@@ -2022,24 +2034,49 @@ impl<'c> Compiler<'c> {
         }
     }
 
-    fn is_time(&self, expr: &Expr<'_>) -> bool {
+    /// `node`, which computes `expr`, for a place that reads a string, see [`as_string_operand`].
+    fn string_operand<'e>(&self, expr: &Expr<'_>, node: Node<'e>, is_binary: bool) -> Node<'e> {
+        let is_other_column = matches!(
+            self.column_type(&node),
+            Some(t) if !matches!(t, ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time)
+        );
+        let is_text = matches!(
+            &node,
+            Node::Call(call) if matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower)
+        );
+        if is_other_column || is_text || stmt_env::get().stored_expression {
+            return node;
+        }
         let outer = self.env.outer.map(OuterScope::Ctx);
-        infer_expr_type(
+        let fsp = infer_expr_temporal_fsp(
             expr,
             Some(self.env.scope),
             None,
+            None,
             outer.as_ref(),
             None,
-            self.env.ctx,
+            Some(self.env.ctx),
             self.env.params,
             0,
-        )
-        .is_ok_and(|(t, _)| {
-            matches!(
-                t,
-                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
-            )
-        })
+        );
+        match node {
+            Node::Const(value) => Node::Const(time_as_text(value, fsp, is_binary)),
+            node => Node::TimeText {
+                node: Box::new(node),
+                fsp,
+                is_binary,
+            },
+        }
+    }
+
+    /// `node`, which computes the branch `expr` of a `CASE` or the like with this result.
+    fn branch<'e>(&self, expr: &Expr<'_>, node: Node<'e>, result: CommonType) -> Node<'e> {
+        match result {
+            CommonType::Text(collation) => {
+                self.string_operand(expr, node, collation == Collation::Binary)
+            }
+            _ => node,
+        }
     }
 
     fn func_call<'e>(&self, span: Span, name: &'e str, exprs: &'e [Expr<'e>]) -> Option<Node<'e>> {

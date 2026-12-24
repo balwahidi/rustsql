@@ -1369,7 +1369,7 @@ fn audit_r1_distinct_ordered_spill_skew_crosstype_errors_cancel_and_union_ea() {
     // [B-7] Residual non-equi ON error must NOT be masked by 1038.
     let err_on = c_sp
         .execute_one(
-            "SELECT sk1.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb AND CAST('bad' AS DECIMAL(5,2)) > 0",
+            "SELECT sk1.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb AND sk1.id + 9223372036854775807 > 0",
         )
         .expect_err("expected ON eval error");
     assert_ne!(err_on.errno, 1038, "ON error masked by 1038: {err_on:?}");

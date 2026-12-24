@@ -820,7 +820,11 @@ fn show_prints_triggers_views_and_defaults_like_mysql() {
         assert_eq!(first[0], "tr1");
         assert_eq!(first[7], "app@10.0.%");
         // `Created` has two fraction digits. A `Value` has no precision, the column does.
-        assert!(first[5].ends_with("0000"), "{first:?}");
+        // A whole second is printed without a fraction.
+        assert!(
+            first[5].ends_with("0000") || !first[5].contains('.'),
+            "{first:?}"
+        );
         for sql in [
             "SHOW TRIGGERS",
             "SHOW CREATE TRIGGER tr1",

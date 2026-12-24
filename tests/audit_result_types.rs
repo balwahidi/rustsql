@@ -474,3 +474,50 @@ fn an_index_on_the_text_of_a_time_is_not_read() {
         )],
     );
 }
+
+/// Functions that are calculated without a general call give the text of the general form, and the
+/// errors of a statement that writes rows.
+#[test]
+fn short_forms_print_times_and_report_errors_like_the_general_ones() {
+    let mut s = Session::new();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), d DATETIME(3), t TIME(2))",
+        "INSERT INTO t VALUES (1, '2024-01-02', '2024-01-02 03:04:05.1', '01:02:03.4'), \
+         (2, 'bad', '2024-01-02 03:04:05', '-01:02:03')",
+        "CREATE TABLE w (id INT PRIMARY KEY, v VARCHAR(60))",
+    ] {
+        s.execute_one(sql).expect(sql);
+    }
+    // All of these are what MySQL 8.4.10 answers.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT CONCAT(d, t), SUBSTRING(d, 18), COALESCE(d, 'x'), IF(id > 1, t, 'x'), \
+             CASE WHEN id > 1 THEN 'x' ELSE t END, CONCAT(UPPER(d)) FROM t ORDER BY id"
+        ),
+        [
+            "2024-01-02 03:04:05.10001:02:03.40|05.100|2024-01-02 03:04:05.100|x|01:02:03.40|\
+             2024-01-02 03:04:05.100",
+            "2024-01-02 03:04:05.000-01:02:03.00|05.000|2024-01-02 03:04:05.000|-01:02:03.00|x|\
+             2024-01-02 03:04:05.000",
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT GROUP_CONCAT(d ORDER BY id), GROUP_CONCAT(DISTINCT t ORDER BY id) FROM t"
+        ),
+        ["2024-01-02 03:04:05.100,2024-01-02 03:04:05.000|01:02:03.40,-01:02:03.00"]
+    );
+    for select in [
+        "SELECT id, STR_TO_DATE(s, '%Y-%m-%d') FROM t",
+        "SELECT id, MAX(STR_TO_DATE(s, '%Y-%m-%d')) FROM t GROUP BY id",
+        "SELECT id, IF(STR_TO_DATE(s, '%Y-%m-%d') IS NULL, 1, 2) FROM t",
+    ] {
+        let err = s
+            .execute_one(&format!("INSERT INTO w {select}"))
+            .expect_err(select);
+        assert_eq!(err.errno, 1411, "{select}");
+        assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM w"), ["0"], "{select}");
+    }
+}

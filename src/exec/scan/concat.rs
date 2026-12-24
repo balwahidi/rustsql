@@ -38,7 +38,10 @@ impl<'e> Concat<'e> {
         };
         let parts = exprs
             .iter()
-            .map(|e| Some((compiler.node(e)?, collation(e)?)))
+            .map(|e| {
+                let node = compiler.string_operand(e, compiler.node(e)?, false);
+                Some((node, collation(e)?))
+            })
             .collect::<Option<Vec<_>>>()?;
         let mut order = Vec::with_capacity(order_by.len());
         let mut terms = Vec::with_capacity(order_by.len());
