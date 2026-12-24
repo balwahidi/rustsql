@@ -27332,6 +27332,67 @@ fn execute_set_op_operand(
     }
 }
 
+/// `body` as a `SELECT DISTINCT`, for a set operation that keeps one of each row, if that leaves out
+/// only rows that are the same in every way: equal strings or decimals can differ.
+#[allow(clippy::too_many_arguments)]
+fn operand_without_repeats<'a>(
+    store: &QueryStore<'_>,
+    body: &QueryBody<'a>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Option<QueryBody<'a>>, SqlError> {
+    let QueryBody::Select(select) = body else {
+        return Ok(None);
+    };
+    let has_effects = |item: &SelectProjectionItem<'_>| match item {
+        SelectProjectionItem::Expr { expr, .. } => {
+            expr_has_user_var_assign(expr) || expr_has_aggregate(expr) || expr_has_window(expr)
+        }
+        _ => false,
+    };
+    if select.distinct
+        || select.from.is_none()
+        || select.limit.is_some()
+        || !select.order_by.is_empty()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.lock.is_some()
+        || select.calc_found_rows
+        || select.json_table.is_some()
+        || !select.ctes.is_empty()
+        || select.projection.iter().any(has_effects)
+    {
+        return Ok(None);
+    }
+    let columns = infer_select_columns(store, select, ctx, params, outer, ctes, depth)?;
+    let exact = columns.iter().all(|c| {
+        use ColumnType::*;
+        matches!(
+            c.meta.column_type(),
+            TinyInt
+                | TinyIntUnsigned
+                | SmallInt
+                | SmallIntUnsigned
+                | MediumInt
+                | MediumIntUnsigned
+                | Int
+                | IntUnsigned
+                | BigInt
+                | BigIntUnsigned
+                | Date
+                | Year
+        )
+    });
+    Ok(exact.then(|| {
+        let mut select = select.clone();
+        select.distinct = true;
+        QueryBody::Select(select)
+    }))
+}
+
 /// Runs a set operation. `whole` has the column types of the set operation that this one is an
 /// operand of: MySQL converts the rows of every operand to the types of the whole chain first, and
 /// only then compares them.
@@ -27451,10 +27512,23 @@ fn execute_union_inner(
     };
     let whole = whole.or(inferred.as_deref());
 
+    // Each row that an operand gives twice would go away in the end.
+    let drops_repeats = stmt.branches.last().is_some_and(|b| !b.all)
+        && (stmt.branches.iter()).all(|b| b.op == SetOpKind::Union);
+    let outer = outer_scope.as_ref();
+    let without_repeats =
+        |store: &QueryStore<'_>, body| -> Result<Option<QueryBody<'_>>, SqlError> {
+            if !drops_repeats {
+                return Ok(None);
+            }
+            operand_without_repeats(store, body, ctx, params, outer, active_ctes, depth)
+        };
+
     let mut first_tel = collect_timing.then(QueryExecTelemetry::default);
+    let first = without_repeats(store, &stmt.first)?;
     let first_res = execute_set_op_operand(
         store,
-        &stmt.first,
+        first.as_ref().unwrap_or(&stmt.first),
         ctx,
         params,
         outer_ctx,
@@ -27491,9 +27565,10 @@ fn execute_union_inner(
     for branch in &stmt.branches {
         ctx.check_cancelled()?;
         let mut br_tel = collect_timing.then(QueryExecTelemetry::default);
+        let body = without_repeats(store, &branch.body)?;
         let br_res = execute_set_op_operand(
             store,
-            &branch.body,
+            body.as_ref().unwrap_or(&branch.body),
             ctx,
             params,
             outer_ctx,

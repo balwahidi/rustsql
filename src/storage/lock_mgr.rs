@@ -1,5 +1,5 @@
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -595,22 +595,80 @@ impl WaiterSlot {
     }
 }
 
+/// The holders of one row lock. Nearly all have a single one, which needs no memory of its own.
+#[derive(Debug)]
+struct Holders {
+    first: Option<(u64, LockMode)>,
+    more: BTreeMap<u64, LockMode>,
+}
+
+impl Holders {
+    fn get(&self, tx_id: &u64) -> Option<&LockMode> {
+        match &self.first {
+            Some((id, mode)) if id == tx_id => Some(mode),
+            _ => self.more.get(tx_id),
+        }
+    }
+
+    fn contains_key(&self, tx_id: &u64) -> bool {
+        self.get(tx_id).is_some()
+    }
+
+    fn insert(&mut self, tx_id: u64, mode: LockMode) {
+        match &mut self.first {
+            Some((id, held)) if *id == tx_id => *held = mode,
+            None if !self.more.contains_key(&tx_id) => self.first = Some((tx_id, mode)),
+            _ => {
+                self.more.insert(tx_id, mode);
+            }
+        }
+    }
+
+    fn remove(&mut self, tx_id: &u64) -> Option<LockMode> {
+        match self.first {
+            Some((id, mode)) if id == *tx_id => {
+                self.first = None;
+                Some(mode)
+            }
+            _ => self.more.remove(tx_id),
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.more.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.more.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &LockMode)> {
+        let first = self.first.iter().map(|(id, mode)| (id, mode));
+        first.chain(&self.more)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &LockMode> {
+        self.iter().map(|(_, mode)| mode)
+    }
+}
+
 #[derive(Debug)]
 struct RowLockEntry {
     /// Active holders of this lock (`tx_id -> LockMode`).
     /// Invariants:
     /// - Never empty while the entry is present in `LockManagerState::locks`.
     /// - If any holder has `LockMode::Exclusive`, `holders.len() == 1`.
-    holders: HashMap<u64, LockMode>,
+    holders: Holders,
     waiters: VecDeque<Arc<WaiterSlot>>,
 }
 
 impl RowLockEntry {
     fn single(tx_id: u64, mode: LockMode) -> Self {
-        let mut holders = HashMap::with_capacity(1);
-        holders.insert(tx_id, mode);
         Self {
-            holders,
+            holders: Holders {
+                first: Some((tx_id, mode)),
+                more: BTreeMap::new(),
+            },
             waiters: VecDeque::new(),
         }
     }
@@ -815,7 +873,7 @@ impl RowLockManager {
         let mut out = Vec::with_capacity(limit.min(64));
         for (key, entry) in &st.locks {
             let (table_id, pk_display) = lock_key_display(key);
-            for (&tx_id, &mode) in &entry.holders {
+            for (&tx_id, &mode) in entry.holders.iter() {
                 if out.len() >= limit {
                     return out;
                 }
@@ -864,7 +922,7 @@ impl RowLockManager {
             let waiter_mode = entry.waiters[waiter_pos].mode;
             let (table_id, pk_display) = lock_key_display(key);
             // 1. Conflicting active holders (excluding self).
-            for (&holder, &holder_mode) in &entry.holders {
+            for (&holder, &holder_mode) in entry.holders.iter() {
                 let compatible = waiter_mode == LockMode::Shared && holder_mode == LockMode::Shared;
                 if compatible || holder == requesting {
                     continue;
@@ -1387,7 +1445,19 @@ impl RowLockManager {
                         self.release_slot(&key)
                             .fetch_max(commit_seq, Ordering::AcqRel);
                     }
-                    wake_list.extend(release_holder_and_handoff_locked(&mut st, tx_id, &key));
+                    // Without a waiter the lock goes away with its last holder.
+                    let Entry::Occupied(mut lock) = st.locks.entry(key) else {
+                        continue;
+                    };
+                    if lock.get_mut().holders.remove(&tx_id).is_none() {
+                        continue;
+                    }
+                    if lock.get().holders.is_empty() && lock.get().waiters.is_empty() {
+                        lock.remove();
+                    } else {
+                        let key = lock.key().clone();
+                        wake_list.extend(grant_eligible_waiters_locked(&mut st, &key));
+                    }
                 }
             }
             wake_list
@@ -1477,7 +1547,7 @@ fn collect_blocking_txs(
     out: &mut Vec<u64>,
 ) {
     // 1. Conflicting holders (excluding self).
-    for (&holder_tx, &holder_mode) in &entry.holders {
+    for (&holder_tx, &holder_mode) in entry.holders.iter() {
         if holder_tx == requester_tx {
             continue;
         }

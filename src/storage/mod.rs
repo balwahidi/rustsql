@@ -7045,60 +7045,8 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                 Ok(true)
             },
         )?;
-        let out = if rids.len() >= 16 && filter.is_none() {
-            let mut order: Vec<([u8; 8], usize)> =
-                rids.iter().enumerate().map(|(i, &r)| (r, i)).collect();
-            order.sort_unstable_by_key(|&(rid, _)| rid);
-            let mut out: Vec<Vec<Value>> = vec![Vec::new(); rids.len()];
-            let mut leaf_hint: Option<u32> = None;
-            for (rid, orig_idx) in order {
-                let row_opt = BTree::get_with_leaf_hint(
-                    pager,
-                    entry.root_page_id,
-                    &rid,
-                    &mut leaf_hint,
-                    |val_bytes| {
-                        decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, None)
-                    },
-                )?
-                .ok_or_else(|| StorageError::CorruptPage {
-                    page_id: entry.root_page_id,
-                    reason: format!(
-                        "secondary index '{}.{}' points to missing primary row",
-                        entry.schema.name, idx_def.name
-                    ),
-                })?;
-                if let Some(row) = row_opt {
-                    out[orig_idx] = row;
-                }
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(rids.len());
-            for rid in &rids {
-                let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
-                    decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
-                })?
-                .ok_or_else(|| StorageError::CorruptPage {
-                    page_id: entry.root_page_id,
-                    reason: format!(
-                        "secondary index '{}.{}' points to missing primary row",
-                        entry.schema.name, idx_def.name
-                    ),
-                })?;
-                if let Some(row) = row_opt {
-                    out.push(row);
-                    if !prefix_group_limit
-                        && let Some(lim) = limit
-                        && out.len() >= lim
-                    {
-                        break;
-                    }
-                }
-            }
-            out
-        };
-        return Ok(out);
+        let limit = limit.filter(|_| !prefix_group_limit);
+        return rows_of_index_entries(pager, entry, idx_def, &rids, needed_mask, filter, limit);
     }
 
     // Clustered secondary index path.
@@ -7147,27 +7095,56 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
             Ok(true)
         },
     )?;
-    let mut out = Vec::with_capacity(pk_keys.len());
-    for primary_key in &pk_keys {
-        let row_opt = BTree::get_with(pager, entry.root_page_id, primary_key, |val_bytes| {
-            decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
-        })?
-        .ok_or_else(|| StorageError::CorruptPage {
-            page_id: entry.root_page_id,
-            reason: format!(
-                "secondary index '{}.{}' points to missing primary row",
-                entry.schema.name, idx_def.name
-            ),
-        })?;
-        if let Some(row) = row_opt {
-            out.push(row);
-            if !prefix_group_limit
-                && let Some(lim) = limit
-                && out.len() >= lim
-            {
-                break;
-            }
+    let limit = limit.filter(|_| !prefix_group_limit);
+    rows_of_index_entries(pager, entry, idx_def, &pk_keys, needed_mask, filter, limit)
+}
+
+/// The rows with the primary keys `keys`, in that order, without those that `filter` drops, and at
+/// most `limit` of them. The table is read in the order of its own keys, a part of `keys` at a
+/// time, so that rows on the same page need one search from the root and not one each.
+fn rows_of_index_entries<P: PageAccess + ?Sized, K: AsRef<[u8]>>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    index: &IndexDef,
+    keys: &[K],
+    needed_mask: Option<u64>,
+    filter: Option<RowColFilter>,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, StorageError> {
+    const MAX_PART: usize = 16 * 1024;
+    let limit = limit.unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity(if filter.is_none() { keys.len() } else { 0 });
+    let mut rest = keys;
+    // With a filter it is not known how many entries the limit takes.
+    let mut part_len = if limit == usize::MAX {
+        MAX_PART
+    } else {
+        limit.clamp(64, MAX_PART)
+    };
+    let mut order: Vec<u32> = Vec::new();
+    while !rest.is_empty() && out.len() < limit {
+        let (part, after) = rest.split_at(part_len.min(rest.len()));
+        (rest, part_len) = (after, (part_len * 2).min(MAX_PART));
+        order.clear();
+        order.extend(0..part.len() as u32);
+        order.sort_unstable_by(|&a, &b| part[a as usize].as_ref().cmp(part[b as usize].as_ref()));
+        let mut rows: Vec<Option<Vec<Value>>> = vec![None; part.len()];
+        let mut leaf_hint = None;
+        for &at in &order {
+            let key = part[at as usize].as_ref();
+            let root = entry.root_page_id;
+            let row = BTree::get_with_leaf_hint(pager, root, key, &mut leaf_hint, |bytes| {
+                decode_row_projected_for_schema(bytes, &entry.schema, needed_mask, filter)
+            })?;
+            rows[at as usize] = row.ok_or_else(|| StorageError::CorruptPage {
+                page_id: root,
+                reason: format!(
+                    "secondary index '{}.{}' points to missing primary row",
+                    entry.schema.name, index.name
+                ),
+            })?;
         }
+        out.extend(rows.into_iter().flatten().take(limit - out.len()));
     }
     Ok(out)
 }
