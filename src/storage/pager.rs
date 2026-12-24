@@ -199,6 +199,57 @@ pub trait PageStore: Send {
     fn read_page_shared(&mut self, _page_id: u32) -> Option<Result<PageRef, StorageError>> {
         None
     }
+
+    /// Opens a second way to write the same pages, for use while others use this store. `None`
+    /// when the store has only one, as those for tests.
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        Ok(None)
+    }
+}
+
+/// Writes pages of a [`PageStore`] next to it.
+pub trait PageWriter: Send {
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError>;
+    fn sync(&mut self) -> Result<(), StorageError>;
+}
+
+struct FilePageWriter {
+    db_file: File,
+}
+
+impl PageWriter for FilePageWriter {
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let offset = u64::from(page_id) * PAGE_SIZE as u64;
+        self.db_file.seek(SeekFrom::Start(offset))?;
+        self.db_file.write_all(buf)?;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.db_file.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Dirty pages on their way to the store without the lock on the [`Pager`]: see
+/// [`Pager::start_flush`].
+pub struct PageFlush {
+    pages: Vec<(u32, PageRef)>,
+    page0: Option<Box<[u8; PAGE_SIZE]>>,
+    writer: Box<dyn PageWriter>,
+}
+
+impl PageFlush {
+    /// Writes the pages in ascending order, then Page 0, and syncs them.
+    pub fn write(&mut self) -> Result<(), StorageError> {
+        for (page_id, page) in &self.pages {
+            self.writer.write_page(*page_id, page)?;
+        }
+        if let Some(page0) = &self.page0 {
+            self.writer.write_page(0, page0)?;
+        }
+        self.writer.sync()
+    }
 }
 
 /// Immutable reference-counted page image shared between the page cache and read views.
@@ -569,6 +620,14 @@ impl PageStore for FilePageStore {
         self.db_file.set_len(target)?;
         Ok(())
     }
+
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        // Not a duplicate of the handle, which would share its position in the file.
+        let db_file = File::options()
+            .write(true)
+            .open(self.data_dir.join(DB_FILE_NAME))?;
+        Ok(Some(Box::new(FilePageWriter { db_file })))
+    }
 }
 
 /// Deterministic in-memory `PageStore` for unit tests and Stage 4 `FaultDisk` wrappers.
@@ -658,6 +717,8 @@ pub struct Pager {
     flush_on_drop: bool,
     /// Exact count of dirty data frames (mirrored into `stats.dirty_pages` on transitions).
     dirty_count: usize,
+    /// A [`PageFlush`] is being written, so no dirty page may be written past it.
+    flushing: bool,
     /// Lock-free telemetry shared with observability scrapes (no `L2` needed).
     stats: Arc<PagerStats>,
     /// Incremented by every publish; a read view opened now sees exactly this epoch.
@@ -716,6 +777,7 @@ impl Pager {
             max_cached_pages: capacity,
             flush_on_drop: true,
             dirty_count: 0,
+            flushing: false,
             stats,
             epoch: 1,
             versions: Arc::new(PageVersions::default()),
@@ -754,6 +816,7 @@ impl Pager {
             max_cached_pages: READ_VIEW_CACHED_PAGES,
             flush_on_drop: false,
             dirty_count: 0,
+            flushing: false,
             stats: Arc::new(PagerStats::default()),
             epoch: 0,
             versions: Arc::new(PageVersions::default()),
@@ -883,6 +946,23 @@ impl Pager {
             + self.page_slots.memory_bytes()
     }
 
+    fn push_frame(&mut self, page_id: u32, data: PageRef, since_epoch: u64, dirty: bool) -> usize {
+        let idx = self.frames.len();
+        self.frames.push(CachedFrame {
+            page_id,
+            data,
+            since_epoch,
+            dirty,
+            ref_bit: true,
+        });
+        if dirty {
+            self.dirty_count += 1;
+        }
+        self.set_slot(page_id, idx);
+        self.publish_cache_gauges();
+        idx
+    }
+
     /// Inserts a newly loaded or written page into a free frame or evicts a CLOCK victim in-place.
     fn insert_frame(
         &mut self,
@@ -892,23 +972,11 @@ impl Pager {
         dirty: bool,
     ) -> Result<usize, StorageError> {
         if self.frames.len() < self.max_cached_pages {
-            let idx = self.frames.len();
-            self.frames.push(CachedFrame {
-                page_id,
-                data,
-                since_epoch,
-                dirty,
-                ref_bit: true,
-            });
-            if dirty {
-                self.dirty_count += 1;
-            }
-            self.set_slot(page_id, idx);
-            self.publish_cache_gauges();
-            return Ok(idx);
+            return Ok(self.push_frame(page_id, data, since_epoch, dirty));
         }
 
         debug_assert!(!self.frames.is_empty());
+        let mut spared = 0;
         loop {
             if self.clock_hand >= self.frames.len() {
                 self.clock_hand = 0;
@@ -921,6 +989,15 @@ impl Pager {
             }
 
             let old_pid = self.frames[h].page_id;
+            if self.frames[h].dirty && self.flushing {
+                spared += 1;
+                self.clock_hand = (h + 1) % self.frames.len();
+                if spared > self.frames.len() {
+                    // Nothing else is left: keep more pages than usual until the flush is over.
+                    return Ok(self.push_frame(page_id, data, since_epoch, dirty));
+                }
+                continue;
+            }
             if self.frames[h].dirty {
                 self.store.write_page(old_pid, &self.frames[h].data)?;
                 self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
@@ -1355,6 +1432,76 @@ impl Pager {
         Ok(())
     }
 
+    /// Hands out the dirty pages to be written without the lock on this pager, which then has to
+    /// learn of the outcome through [`Self::finish_flush`]. With `checkpoint_lsn`, Page 0 follows
+    /// them as in [`Self::checkpoint_flush`]; nothing may be published meanwhile. `None` when the
+    /// store cannot do this.
+    pub fn start_flush(
+        &mut self,
+        checkpoint_lsn: Option<u64>,
+    ) -> Result<Option<PageFlush>, StorageError> {
+        debug_assert!(!self.flushing, "two flushes at a time");
+        // For want of a file handle too, the pages can still be written through the store.
+        let Ok(Some(writer)) = self.store.page_writer() else {
+            return Ok(None);
+        };
+        let mut pages: Vec<(u32, PageRef)> = self
+            .frames
+            .iter()
+            .filter(|frame| frame.dirty)
+            .map(|frame| (frame.page_id, Arc::clone(&frame.data)))
+            .collect();
+        pages.sort_unstable_by_key(|(pid, _)| *pid);
+        let page0 = checkpoint_lsn.and_then(|lsn| self.next_page0(lsn, !pages.is_empty()));
+        self.flushing = true;
+        Ok(Some(PageFlush {
+            pages,
+            page0,
+            writer,
+        }))
+    }
+
+    /// Ends what [`Self::start_flush`] began. Pages that changed meanwhile stay dirty.
+    pub fn finish_flush(&mut self, flush: &PageFlush) {
+        self.flushing = false;
+        for (page_id, written) in &flush.pages {
+            if let Some(idx) = self.slot_index(*page_id)
+                && self.frames[idx].dirty
+                && Arc::ptr_eq(&self.frames[idx].data, written)
+            {
+                self.frames[idx].dirty = false;
+                self.dirty_count -= 1;
+            }
+        }
+        while self.frames.len() > self.max_cached_pages
+            && let Some(last) = self.frames.pop_if(|frame| !frame.dirty)
+        {
+            self.page_slots.clear_slot(last.page_id);
+        }
+        self.clock_hand %= self.frames.len().max(1);
+        let written = flush.pages.len() as u64 + u64::from(flush.page0.is_some());
+        self.stats.disk_writes.fetch_add(written, Ordering::Relaxed);
+        self.publish_cache_gauges();
+    }
+
+    /// Page 0 as a checkpoint at `checkpoint_lsn` writes it, or `None` when it stays as it is.
+    fn next_page0(
+        &mut self,
+        checkpoint_lsn: u64,
+        had_dirty_pages: bool,
+    ) -> Option<Box<[u8; PAGE_SIZE]>> {
+        let cp_advanced = checkpoint_lsn > self.superblock.checkpoint_lsn;
+        if cp_advanced {
+            self.superblock.checkpoint_lsn = checkpoint_lsn;
+        }
+        if !(self.superblock_dirty || had_dirty_pages || cp_advanced) {
+            return None;
+        }
+        self.superblock.generation = self.superblock.generation.saturating_add(1);
+        self.superblock_dirty = false;
+        Some(Box::new(self.superblock.encode_page()))
+    }
+
     /// Flushes all committed dirty pages and updates Page 0 (`checkpoint_lsn`, `generation += 1`),
     /// then issues `PageStore::sync_all()` (Checkpoint Sync #1).
     pub fn checkpoint_flush(&mut self, checkpoint_lsn: u64) -> Result<(), StorageError> {
@@ -1378,16 +1525,9 @@ impl Pager {
                 .store(self.dirty_count as u64, Ordering::Relaxed);
         }
 
-        let cp_advanced = checkpoint_lsn > self.superblock.checkpoint_lsn;
-        if cp_advanced {
-            self.superblock.checkpoint_lsn = checkpoint_lsn;
-        }
-        if self.superblock_dirty || had_dirty_pages || cp_advanced {
-            self.superblock.generation = self.superblock.generation.saturating_add(1);
-            let page0 = self.superblock.encode_page();
+        if let Some(page0) = self.next_page0(checkpoint_lsn, had_dirty_pages) {
             self.store.write_page(0, &page0)?;
             self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
-            self.superblock_dirty = false;
         }
 
         self.store.sync_all()?;

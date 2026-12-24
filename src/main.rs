@@ -22,6 +22,9 @@ use rustsql::{
     status_report, verify_backup, verify_wal_archive_dir, verify_wal_archive_for,
 };
 
+mod signals;
+use signals::StopSignals;
+
 enum CliCommand {
     Help,
     Script {
@@ -1131,6 +1134,14 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         }
     };
 
+    let signals = match StopSignals::listen() {
+        Ok(signals) => signals,
+        Err(err) => {
+            eprintln!("error: cannot listen for signals: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
     let mut ready_line = format!(
         "{{\"ready\":true,\"host\":\"{}\",\"port\":{},\"database\":\"{}\",\"tls\":{}",
         server.local_addr().ip(),
@@ -1157,7 +1168,8 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         eprintln!("Metrics HTTP: http://{maddr}/metrics (healthz, readyz)");
     }
 
-    let requested_by = server.wait_for_shutdown_request();
+    let requested_by =
+        server.wait_for_shutdown_request_or(|| signals.received().map(str::to_owned));
     server.log(LogLevel::Info, &format!("shutting down: {requested_by}"));
     match server.shutdown_gracefully() {
         Ok(()) => {

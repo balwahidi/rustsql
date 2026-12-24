@@ -12,3 +12,6 @@ rustls-pemfile = "=1.0.4"
 rustls-pki-types = "=1.15.1"
 sha2 = "=0.10.9"
 subtle = "=2.6.1"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "=0.3.18", default-features = false }
