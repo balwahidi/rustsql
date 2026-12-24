@@ -267,15 +267,15 @@ fn generated_columns_virtual_stored_chains_and_reopen() {
             "missing COMMENT in DDL: {ddl}"
         );
 
-        // INFORMATION_SCHEMA.COLUMNS has 21 columns ending in GENERATION_EXPRESSION.
+        // INFORMATION_SCHEMA.COLUMNS has 22 columns in MySQL 8.4: SRS_ID is the last.
         let (is_cols, is_rows) = query_cols_and_rows(
             &mut s,
             "SELECT * FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'items' ORDER BY ORDINAL_POSITION",
         );
         assert_eq!(
             is_cols.len(),
-            21,
-            "IS.COLUMNS expected 21 cols: {is_cols:?}"
+            22,
+            "IS.COLUMNS expected 22 cols: {is_cols:?}"
         );
         assert_eq!(is_cols[20], "GENERATION_EXPRESSION");
         assert!(val_to_string(&is_rows[3][17]).contains("VIRTUAL GENERATED"));

@@ -145,9 +145,9 @@ fn m1_invariants_and_schema_counts() {
     assert_eq!(std::mem::align_of::<Value>(), 8);
     assert_eq!(WAL_HEADER_SIZE, 32);
     assert_eq!(WAL_VERSION, 1);
-    assert_eq!(INFO_SCHEMA_TABLES.len(), 14);
+    assert_eq!(INFO_SCHEMA_TABLES.len(), 26);
     assert!(INFO_SCHEMA_TABLES.contains(&"TRIGGERS"));
-    assert_eq!(PERF_SCHEMA_TABLES.len(), 7);
+    assert_eq!(PERF_SCHEMA_TABLES.len(), 9);
     assert_eq!(Privilege::TRIGGER.bits(), 1u32 << 10);
 }
 

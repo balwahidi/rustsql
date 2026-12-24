@@ -646,13 +646,14 @@ impl RuntimeConfig {
     }
 
     /// Removes one variable (or all variables when `var_name` is `None`) from
-    /// `<data_dir>/rustsql.auto.cnf`.
+    /// `<data_dir>/rustsql.auto.cnf`. Returns `false` if `if_exists` is set and the variable was
+    /// not persisted.
     pub fn reset_persist(
         &self,
         var_name: Option<&str>,
         if_exists: bool,
         span: Option<crate::error::Span>,
-    ) -> Result<(), SqlError> {
+    ) -> Result<bool, SqlError> {
         let Some(dir) = self.inner.auto_cnf_dir.as_deref() else {
             return Err(SqlError::new(
                 crate::error::ErrorCategory::Unsupported,
@@ -678,7 +679,7 @@ impl RuntimeConfig {
                 }
                 if !store.vars.contains_key(&lower) {
                     if if_exists {
-                        return Ok(());
+                        return Ok(false);
                     }
                     return Err(SqlError::variable_does_not_exist(raw_name, span));
                 }
@@ -686,7 +687,7 @@ impl RuntimeConfig {
                 next.remove(&lower);
                 write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
                 store.vars = next;
-                Ok(())
+                Ok(true)
             }
             None => {
                 if standby_locked
@@ -704,7 +705,7 @@ impl RuntimeConfig {
                 let next = BTreeMap::new();
                 write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
                 store.vars = next;
-                Ok(())
+                Ok(true)
             }
         }
     }

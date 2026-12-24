@@ -1565,7 +1565,10 @@ fn set_persist_reset_persist_auto_cnf_live_propagation_and_backup_exclusion() {
             let mut c = WireConn::connect(srv.port(), "admin", "Secret#1", "app", 0);
             std::os::unix::fs::symlink(&real_cnf, &cnf_path).unwrap();
             assert_eq!(c.query_err("SET PERSIST local_infile = ON").0, 1030);
-            assert_eq!(c.query_err("RESET PERSIST IF EXISTS local_infile").0, 1030);
+            // Nothing is persisted, so the file is not touched; MySQL 8.4 answers OK with 3615.
+            c.query_ok("RESET PERSIST IF EXISTS local_infile");
+            let warnings = c.query_rows("SHOW WARNINGS");
+            assert_eq!(warnings[0][1].as_deref(), Some("3615"), "{warnings:?}");
             c.quit();
             srv.shutdown();
         }

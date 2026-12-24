@@ -1530,7 +1530,7 @@ impl SqlError {
             ErrorCategory::InvalidSetting,
             3615,
             "HY000",
-            format!("Variable '{name}' does not exist"),
+            format!("Variable {name} does not exist in persisted config file"),
             span,
         )
     }
