@@ -932,3 +932,66 @@ fn subqueries_and_windows_give_labels() {
         ("SELECT en + 0, st + 0, bt + 0 FROM t WHERE id = 4", "3|3|5"),
     ]);
 }
+
+#[test]
+fn a_number_and_a_date_have_text_in_common() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, i INT, g DECIMAL(6,2), h DATETIME, d DATE, tm TIME, y YEAR, f DOUBLE, u BIGINT UNSIGNED)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 7, 1.00, '2024-01-01 00:00:00', '2024-01-01', '10:00:00', 2024, 1.5, 3), (2, NULL, 2.50, NULL, '2023-02-03', '00:00:00', NULL, NULL, 12), (3, 100, NULL, '2023-05-06 07:08:09', NULL, NULL, 2001, 100, NULL), (4, NULL, 10.00, NULL, '2024-05-05', '23:00:00', 1999, NULL, NULL)",
+            "OK 4",
+        ),
+        (
+            "SELECT id, COALESCE(g, h) < '5', IFNULL(g, h) < '5', IF(id < 9, g, h) < '5', CASE WHEN g IS NULL THEN h ELSE g END < '5' FROM t ORDER BY id",
+            "1|1|1|1|1;2|1|1|1|1;3|1|1|NULL|1;4|1|1|1|1",
+        ),
+        (
+            "SELECT id, COALESCE(g, h), COALESCE(i, d), COALESCE(f, tm), COALESCE(h, i), COALESCE(d, h), COALESCE(y, d), COALESCE(u, tm) FROM t ORDER BY id",
+            "1|1.00|7|1.5|2024-01-01 00:00:00|2024-01-01 00:00:00|2024|3;2|2.50|2023-02-03|00:00:00|NULL|2023-02-03 00:00:00|2023-02-03|12;3|2023-05-06 07:08:09|100|100|2023-05-06 07:08:09|2023-05-06 07:08:09|2001|NULL;4|10.00|2024-05-05|23:00:00|NULL|2024-05-05 00:00:00|1999|23:00:00",
+        ),
+        (
+            "SELECT COALESCE(g, h) c FROM t ORDER BY c",
+            "1.00;10.00;2.50;2023-05-06 07:08:09",
+        ),
+        (
+            "SELECT MAX(COALESCE(g, h)), MIN(COALESCE(i, d)), MAX(IF(id > 0, f, tm)) FROM t",
+            "2023-05-06 07:08:09|100|100",
+        ),
+        (
+            "SELECT id FROM t WHERE COALESCE(i, d) < '5' ORDER BY id",
+            "2;3;4",
+        ),
+        ("SELECT id FROM t WHERE COALESCE(i, d) = 7 ORDER BY id", "1"),
+        (
+            "SELECT id FROM t WHERE COALESCE(i, d) IN ('7', '2023-02-03') ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE IFNULL(g, h) BETWEEN '1' AND '3' ORDER BY id",
+            "1;2;3;4",
+        ),
+        (
+            "SELECT id FROM t WHERE COALESCE(d, i) = '2024-1-1' ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE COALESCE(d, h) = '2024-1-1' ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id, CONCAT(COALESCE(g, h)), LENGTH(COALESCE(i, tm)), COALESCE(i, d) + 1 FROM t ORDER BY id",
+            "1|1.00|1|8;2|2.50|8|2024;3|2023-05-06 07:08:09|3|101;4|10.00|8|2025",
+        ),
+        (
+            "SELECT COUNT(*) FROM t a JOIN t b ON COALESCE(a.i, a.d) = COALESCE(b.i, b.d)",
+            "4",
+        ),
+        (
+            "SELECT COALESCE(i, d) k, COUNT(*) FROM t GROUP BY k ORDER BY k",
+            "100|1;2023-02-03|1;2024-05-05|1;7|1",
+        ),
+    ]);
+}

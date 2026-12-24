@@ -73,6 +73,8 @@ impl CommonType {
             ColumnType::Double => Self::Double { float: false },
             ColumnType::Float => Self::Double { float: true },
             ColumnType::DateTime => Self::DateTime,
+            // A number and a date have only their text in common.
+            ColumnType::Varchar(_) => Self::Text(session_connection_collation(ctx)),
             col if col.is_integer() && digits == Digits::OfType => Self::Integer,
             _ => Self::AsIs,
         })
