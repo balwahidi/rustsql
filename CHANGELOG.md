@@ -56,6 +56,7 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - Types and labels of nested set operations, `ROLLUP`, `LAG` and `LEAD`; aggregates of an outer query; `YEAR` in prepared statements; results for `latin1` clients; string functions over binary strings.
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.
 - A `DATETIME(n)` or `TIME(n)` stored in a string column has all `n` fraction digits, as in MySQL, not six or none.
+- `ALTER TABLE` converts values to a new column type as MySQL does (a `TIME` becomes that time of today) and reports the rows that it copies. The default of a new `TIMESTAMP` column is a moment, not a local time; defaults of older databases stay as they were.
 - Times can be stored in number columns (`20240102030405`), which gave error 1366.
 - `CREATE TABLE ... SELECT` and `INSERT` give omitted columns the types and defaults that MySQL gives them.
 
