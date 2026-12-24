@@ -138,3 +138,56 @@ fn a_union_keeps_rows_that_only_look_equal_in_one_operand() {
         assert_eq!(rows(&mut s, sql).len(), count, "{sql}");
     }
 }
+
+#[test]
+fn a_query_finds_the_columns_of_a_derived_table_under_any_spelling() {
+    let mut s = Session::new();
+    exec(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY, a INT, b VARCHAR(20), `Id 2` INT)",
+    );
+    exec(
+        &mut s,
+        "INSERT INTO p VALUES (1, 5, 'x', 9), (2, 6, 'y', 8), (3, 5, 'z', NULL)",
+    );
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM (SELECT * FROM p) x", "3"),
+        (
+            "SELECT `id 2` FROM (SELECT * FROM p) x ORDER BY ID",
+            "9;8;NULL",
+        ),
+        (
+            "SELECT x.A, y.b FROM (SELECT * FROM p) x JOIN (SELECT id, b FROM p) y ON x.id = y.id ORDER BY 2",
+            "5|x;6|y;5|z",
+        ),
+        (
+            "SELECT a FROM (SELECT * FROM p) x NATURAL JOIN (SELECT id, b FROM p) y ORDER BY b",
+            "5;6;5",
+        ),
+        (
+            "SELECT (SELECT x.b) FROM (SELECT * FROM p) x ORDER BY id",
+            "x;y;z",
+        ),
+        (
+            "WITH p AS (SELECT * FROM p) SELECT b FROM p ORDER BY id DESC",
+            "z;y;x",
+        ),
+        (
+            "WITH c AS (SELECT * FROM p), d AS (SELECT b, a FROM c) SELECT a FROM d ORDER BY b",
+            "5;6;5",
+        ),
+        (
+            "WITH c (q, r, s, t) AS (SELECT * FROM p) SELECT s FROM c ORDER BY q",
+            "x;y;z",
+        ),
+    ] {
+        let found: Vec<String> = rows(&mut s, sql)
+            .iter()
+            .map(|row| {
+                let values: Vec<String> = row.iter().map(ToString::to_string).collect();
+                values.join("|")
+            })
+            .collect();
+        assert_eq!(found.join(";"), expected, "{sql}");
+    }
+}

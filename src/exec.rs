@@ -21,6 +21,7 @@ mod sort;
 mod stored_exprs;
 mod text_rows;
 mod unique_rows;
+mod unused_columns;
 
 pub(crate) use self::ignore::{coerce_dml, ignored_default};
 pub use self::json_table::JsonTablePlan;
@@ -27821,6 +27822,8 @@ fn execute_select_for(
             rows,
         });
     }
+    let reduced = unused_columns::without_unused_columns(store, stmt, ctx, params, ctes, depth);
+    let stmt = reduced.as_ref().unwrap_or(stmt);
     let mut joined_rows = JoinedRows::MayReduce;
     let warnings = Warnings::so_far(ctx);
     loop {
