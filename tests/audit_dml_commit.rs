@@ -177,7 +177,7 @@ fn fail_the_power_under_load(max_cached_pages: usize) {
     run(&mut setup, "CREATE TABLE n (w INT PRIMARY KEY, n INT)");
     run(
         &mut setup,
-        "CREATE TABLE t (w INT, k INT, pad VARCHAR(900), PRIMARY KEY (w, k), KEY (pad))",
+        "CREATE TABLE t (w INT, k INT, pad VARCHAR(900), PRIMARY KEY (w, k), KEY (pad(768)))",
     );
     for w in 0..WRITERS {
         run(&mut setup, &format!("INSERT INTO n VALUES ({w}, 0)"));
