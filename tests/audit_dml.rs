@@ -401,3 +401,27 @@ fn upsert_from_a_select_can_be_prepared() {
         "{sql}"
     );
 }
+
+#[test]
+fn load_data_ignore_clips_bad_values() {
+    let root = std::env::temp_dir().join(format!("rustsql_dml_load_{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("t.tsv"), "1\t999\tabcdef\n1\t2\tx\n3\tzz\ty\n").unwrap();
+    let server =
+        rustsql::server::ServerConfig::new(0, "app", "pass", "app_db").with_secure_file_priv(&root);
+    let config =
+        rustsql::runtime_config::RuntimeConfig::from_server_config(&server, None, None).unwrap();
+    let mut s = new_session().with_runtime_config(config);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v TINYINT, s VARCHAR(3))",
+    );
+    run(&mut s, "LOAD DATA INFILE 't.tsv' IGNORE INTO TABLE t");
+    let warnings = run(&mut s, "SHOW WARNINGS");
+    let rows = run(&mut s, "SELECT * FROM t ORDER BY id");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(rows, "1,127,abc;3,0,y");
+    for code in ["1264", "1265", "1062", "1366"] {
+        assert!(warnings.contains(code), "{code}: {warnings}");
+    }
+}

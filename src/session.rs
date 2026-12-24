@@ -11534,6 +11534,8 @@ impl Session {
         self.sync_live_runtime_config();
         self.last_warnings.clear();
         self.last_info = None;
+        // `IGNORE` and the warnings of coercion are kept per statement.
+        self.config.functions.begin_statement(self.last_insert_id);
         let res = (|| {
             // Block R3: re-check read_only/super_read_only after upload completes.
             if let Some(opt) = self.read_only_block_option() {
@@ -11552,6 +11554,7 @@ impl Session {
                 s.execute_load_data_bytes_inner(stmt, payload, &plan)
             })
         })();
+        self.end_function_statement(Self::outcome_of(res.as_ref()));
         if let Err(err) = &res {
             self.last_info = None;
             self.record_error_warning(err);
@@ -11753,6 +11756,10 @@ impl Session {
         plan: &ValidatedLoadDataPlan,
     ) -> Result<QueryOutput, SqlError> {
         type BuiltLoadRows = (u64, Vec<Vec<Value>>, Vec<WarningEntry>);
+        // `LOCAL` alone only skips duplicate keys here: bad values still fail.
+        if stmt.duplicate_mode == LoadDataDuplicateMode::Ignore {
+            self.config.functions.ignore_errors();
+        }
         let prev_user_vars = self.user_vars.borrow().clone();
         let build_res: Result<BuiltLoadRows, SqlError> = (|| {
             let mut materialized_rows: Vec<Vec<Value>> = Vec::new();
