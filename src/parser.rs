@@ -1609,7 +1609,20 @@ impl<'a> Parser<'a> {
                 AlterTableAction::DropColumn(col)
             }
         } else if self.consume_kw("ALTER")? {
-            self.parse_alter_column_default()?
+            let is_check = self.consume_kw("CHECK")?;
+            if is_check || self.consume_kw("CONSTRAINT")? {
+                let name = self.parse_ident()?;
+                let Some(enforced) = self.consume_enforced()? else {
+                    return Err(self.unexpected_token("ENFORCED or NOT ENFORCED"));
+                };
+                AlterTableAction::AlterCheck {
+                    name,
+                    is_generic_constraint: !is_check,
+                    enforced,
+                }
+            } else {
+                self.parse_alter_column_default()?
+            }
         } else if self.consume_kw("RENAME")? {
             if self.consume_kw("INDEX")? || self.consume_kw("KEY")? {
                 let old = self.parse_ident()?;
@@ -1650,9 +1663,25 @@ impl<'a> Parser<'a> {
         Ok(action)
     }
 
+    /// `ENFORCED` or `NOT ENFORCED`, if it comes next.
+    fn consume_enforced(&mut self) -> Result<Option<bool>, SqlError> {
+        if self.consume_kw("ENFORCED")? {
+            return Ok(Some(true));
+        }
+        if self.is_kw("NOT")
+            && matches!(self.peek()?.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("ENFORCED"))
+        {
+            self.advance()?;
+            self.advance()?;
+            return Ok(Some(false));
+        }
+        Ok(None)
+    }
+
     fn parse_check_constraint(
         &mut self,
         name: Option<Ident<'a>>,
+        only_column: Option<Ident<'a>>,
         start_span: Span,
     ) -> Result<CheckConstraintAst<'a>, SqlError> {
         self.expect_kw("CHECK")?;
@@ -1667,19 +1696,20 @@ impl<'a> Parser<'a> {
             Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
             Cow::Owned(text) => Cow::Owned(text.trim().to_owned()),
         };
-        // Optional ENFORCED / NOT ENFORCED clause (MySQL 8.4 syntax).
-        if self.consume_kw("NOT")? {
-            let span = self.expect_kw("ENFORCED")?;
-            return Err(SqlError::unsupported(
-                "NOT ENFORCED CHECK constraints are not supported; remove NOT ENFORCED",
-                Some(span),
-            ));
+        // In a column definition a later clause replaces an earlier one, as in MySQL.
+        let mut enforced = true;
+        while let Some(value) = self.consume_enforced()? {
+            enforced = value;
+            if only_column.is_none() {
+                break;
+            }
         }
-        let _ = self.consume_kw("ENFORCED")?;
         Ok(CheckConstraintAst {
             name,
             expr_sql,
             expr,
+            enforced,
+            only_column,
             span: start_span,
         })
     }
@@ -3538,10 +3568,10 @@ impl<'a> Parser<'a> {
                 } else {
                     Some(self.parse_ident()?)
                 };
-                checks.push(self.parse_check_constraint(cname, start_span)?);
+                checks.push(self.parse_check_constraint(cname, Some(name.clone()), start_span)?);
             } else if self.is_kw("CHECK") {
                 let start_span = self.current.span;
-                checks.push(self.parse_check_constraint(None, start_span)?);
+                checks.push(self.parse_check_constraint(None, Some(name.clone()), start_span)?);
             } else if self.is_kw("GENERATED") || self.is_kw("AS") {
                 let gen_span = self.current.span;
                 if generated.is_some() {

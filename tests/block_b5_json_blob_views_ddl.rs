@@ -539,10 +539,19 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
             "backend={backend}"
         );
 
-        // ALTER TABLE RENAME COLUMN updates indexes, referencing FKs, and CHECK constraints!
-        s.execute_one("ALTER TABLE users RENAME COLUMN age TO years;")
-            .unwrap();
-        // CHECK constraint was rewritten to reference `years`!
+        // MySQL 8.4 refuses to rename a column that a CHECK constraint reads.
+        assert_eq!(
+            s.execute_one("ALTER TABLE users RENAME COLUMN age TO years;")
+                .unwrap_err()
+                .errno,
+            3959,
+            "backend={backend}"
+        );
+        s.execute_one(
+            "ALTER TABLE users DROP CHECK chk_age, RENAME COLUMN age TO years, \
+             ADD CONSTRAINT chk_age CHECK (years >= 0);",
+        )
+        .unwrap();
         assert_eq!(
             s.execute_one("INSERT INTO users (id, years) VALUES (4, -5);")
                 .unwrap_err()
@@ -573,6 +582,8 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
         s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
             .unwrap_err(); // row 2 has NULL!
         s.execute_one("UPDATE users SET years = 18 WHERE years IS NULL;")
+            .unwrap();
+        s.execute_one("ALTER TABLE users DROP CHECK chk_age;")
             .unwrap();
         s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
             .unwrap();
@@ -2015,11 +2026,22 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             "backend={backend}"
         );
 
-        // Finding #7: Renaming CHECK-constrained column to a SQL keyword (`order`, `select`)
+        // Finding #7: CHECK-constrained column named like a SQL keyword (`order`, `select`).
+        // MySQL 8.4 renames it only when the same statement drops the constraint.
         s.execute_one("CREATE TABLE chk_kw (id INT PRIMARY KEY, x INT, CHECK (x > 0));")
             .unwrap();
-        s.execute_one("ALTER TABLE chk_kw RENAME COLUMN x TO `order`;")
-            .unwrap();
+        assert_eq!(
+            s.execute_one("ALTER TABLE chk_kw RENAME COLUMN x TO `order`;")
+                .unwrap_err()
+                .errno,
+            3959,
+            "backend={backend}"
+        );
+        s.execute_one(
+            "ALTER TABLE chk_kw DROP CHECK chk_kw_chk_1, RENAME COLUMN x TO `order`, \
+             ADD CHECK (`order` > 0);",
+        )
+        .unwrap();
         s.execute_one("INSERT INTO chk_kw VALUES (1, 5);").unwrap();
         assert_eq!(
             s.execute_one("INSERT INTO chk_kw VALUES (2, -1);")
@@ -2028,8 +2050,11 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             3819,
             "backend={backend}"
         );
-        s.execute_one("ALTER TABLE chk_kw CHANGE COLUMN `order` `select` INT;")
-            .unwrap();
+        s.execute_one(
+            "ALTER TABLE chk_kw DROP CHECK chk_kw_chk_1, CHANGE COLUMN `order` `select` INT, \
+             ADD CHECK (`select` > 0);",
+        )
+        .unwrap();
         s.execute_one("INSERT INTO chk_kw VALUES (3, 7);").unwrap();
         assert_eq!(
             s.execute_one("UPDATE chk_kw SET `select` = 0 WHERE id = 1;")

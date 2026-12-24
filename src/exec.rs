@@ -1,5 +1,6 @@
 mod aggregates;
 mod cast_number;
+mod checks;
 mod column_rules;
 mod convert;
 mod correlated;
@@ -118,6 +119,10 @@ use crate::types::{
 use self::other_tables::{FoundTable, key_elsewhere};
 use self::result_type::{CommonType, Digits, as_result_type, common_type, is_converted};
 mod join_pipeline;
+pub(crate) use self::checks::{
+    add_new_checks, change_check, check_not_read_auto_increment, check_prefix, next_number,
+    rename_table, resolve_constraint,
+};
 pub(crate) use self::default_exprs::{
     check_added_default, check_default_expr, check_default_exprs, check_not_read_by_default,
     default_expr_value, default_reads_columns, fill_added_column, fill_default_exprs,
@@ -36314,6 +36319,8 @@ pub(crate) enum DeterministicExprContext<'a> {
         name: &'a str,
         /// The column whose definition contains the constraint.
         only_column: Option<&'a str>,
+        /// Whether `ALTER TABLE` adds it, which has another error for an unknown column.
+        altered: bool,
     },
     /// The name of the column.
     Default(&'a str),
@@ -36373,6 +36380,7 @@ impl DeterministicExprContext<'_> {
             ]
             .iter()
             .any(|f| f.eq_ignore_ascii_case(name)),
+            Self::Check { .. } if name.eq_ignore_ascii_case("DEFAULT") => true,
             // With an argument its result depends on the time zone of the session.
             _ if name.eq_ignore_ascii_case("UNIX_TIMESTAMP") => false,
             _ => !is_nondeterministic_func_name(name, arg_count),
@@ -36458,6 +36466,19 @@ impl DeterministicExprContext<'_> {
             Self::GeneratedCol(_) => "generated column function",
             Self::FunctionalIndex(_) => "functional index",
             Self::Default(_) => "default value expression",
+            Self::Check {
+                name,
+                only_column: Some(_),
+                ..
+            } => return SqlError::column_check_references_other(name, Some(span)),
+            Self::Check {
+                name,
+                altered: true,
+                ..
+            } => {
+                let clause = format!("check constraint {name} expression");
+                return SqlError::unknown_column(column, &clause, Some(span));
+            }
             Self::Check { name, .. } => {
                 return SqlError::new(
                     ErrorCategory::UnknownColumn,
@@ -36472,8 +36493,8 @@ impl DeterministicExprContext<'_> {
     }
 }
 
-/// Shared validator for the expressions of a table definition. `CHECK` constraints may read an
-/// `AUTO_INCREMENT` column, which MySQL refuses. Without a schema columns are not looked up.
+/// Shared validator for the expressions of a table definition. Without a schema columns are not
+/// looked up.
 /// Returns deduplicated column indices referenced by `expr`.
 pub(crate) fn validate_deterministic_expr(
     expr: &Expr<'_>,
@@ -36578,6 +36599,7 @@ pub(crate) fn validate_deterministic_expr(
                     DeterministicExprContext::Check {
                         name,
                         only_column: Some(only),
+                        ..
                     } if !column.name.eq_ignore_ascii_case(only) => {
                         return Err(SqlError::column_check_references_other(
                             name,
@@ -38870,19 +38892,32 @@ fn collect_select_wildcard_rewrites(
 
 /// Validates a `CHECK` constraint expression against `schema` under the creator's SQL mode,
 /// returning the canonicalized (`no_backslash_escapes = false`) SQL string for storage.
-pub fn validate_check_constraint_expr(
+fn validate_check_constraint_expr(
     constraint_name: &str,
     expr_sql: &str,
     schema: &TableSchema,
     ctx: EvalCtx<'_>,
     single_col_only: Option<&str>,
+    altered: bool,
 ) -> Result<String, SqlError> {
     let expr = parse_expr_standalone(expr_sql, ctx.config)?;
     let check = DeterministicExprContext::Check {
         name: constraint_name,
         only_column: single_col_only,
+        altered,
     };
-    validate_deterministic_expr(&expr, Some(schema), &check)?;
+    if !checks::is_condition(&expr) {
+        return Err(checks::not_a_condition(constraint_name));
+    }
+    // What a check cannot contain comes before the columns.
+    validate_deterministic_expr(&expr, None, &check)?;
+    let read = validate_deterministic_expr(&expr, Some(schema), &check)?;
+    if read
+        .iter()
+        .any(|&column| schema.columns[column].auto_increment)
+    {
+        return Err(checks::reads_auto_increment(constraint_name));
+    }
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
     let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
     let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
@@ -38917,6 +38952,7 @@ pub fn validate_stored_check_constraint_expr(
     let check = DeterministicExprContext::Check {
         name: constraint_name,
         only_column: None,
+        altered: false,
     };
     validate_deterministic_expr(&expr, Some(schema), &check)?;
     validate_single_table_expr(&expr, Some(schema), canonical_ctx, &[], "check constraint")?;
@@ -38948,7 +38984,7 @@ pub fn eval_check_constraints(
     };
     let canonical_ctx = EvalCtx { config, ..ctx };
     let scope = stored_exprs::row_scope(None, schema, None);
-    for chk in &schema.check_constraints {
+    for chk in schema.check_constraints.iter().filter(|chk| chk.enforced) {
         let expr = stored_exprs::parsed(&chk.expr_sql)?;
         let res = eval_bool_inner(
             &expr,

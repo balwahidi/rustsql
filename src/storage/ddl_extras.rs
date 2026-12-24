@@ -1,5 +1,6 @@
-//! The catalog TLV section for `INVISIBLE` columns and defaults that read other columns. An older
-//! build has to refuse it: it would insert into other columns and could not compute the default.
+//! The catalog TLV section for `INVISIBLE` columns, defaults that read other columns and
+//! `NOT ENFORCED` checks. An older build has to refuse it: it would insert into other columns,
+//! could not compute the default and would refuse rows that the table can hold.
 
 use std::collections::BTreeMap;
 
@@ -33,10 +34,18 @@ fn columns(schema: &TableSchema) -> impl Iterator<Item = (usize, u8)> + '_ {
         .filter(|&(_, flags)| flags != 0)
 }
 
+/// The names of the checks that are `NOT ENFORCED`.
+fn unenforced(schema: &TableSchema) -> impl Iterator<Item = &str> {
+    let checks = schema.check_constraints.iter();
+    checks
+        .filter(|check| !check.enforced)
+        .map(|check| check.name.as_str())
+}
+
 pub(super) fn any(entries: &BTreeMap<String, CatalogEntry>) -> bool {
-    entries
-        .values()
-        .any(|entry| columns(&entry.schema).next().is_some())
+    entries.values().any(|entry| {
+        columns(&entry.schema).next().is_some() || unenforced(&entry.schema).next().is_some()
+    })
 }
 
 pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>) {
@@ -49,6 +58,15 @@ pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>
         put_text(out, key);
         out.extend_from_slice(&(index as u16).to_le_bytes());
         out.push(flags);
+    }
+    let checks: Vec<(&String, &str)> = entries
+        .iter()
+        .flat_map(|(key, entry)| unenforced(&entry.schema).map(move |name| (key, name)))
+        .collect();
+    out.extend_from_slice(&(checks.len() as u32).to_le_bytes());
+    for (key, name) in checks {
+        put_text(out, key);
+        put_text(out, name);
     }
 }
 
@@ -63,7 +81,7 @@ pub(super) fn decode(
         bytes,
         pos,
         page_id,
-        section: "column flag",
+        section: "column flag and check",
     };
     for _ in 0..reader.number(4)? {
         let key = reader.text()?;
@@ -75,6 +93,18 @@ pub(super) fn decode(
             .filter(|_| flags & !(INVISIBLE | DEFAULT_READS_COLUMNS) == 0)
             .ok_or_else(|| reader.corrupt())?;
         column.set_invisible(flags & INVISIBLE != 0);
+    }
+    for _ in 0..reader.number(4)? {
+        let key = reader.text()?;
+        let name = reader.text()?;
+        let check = entries
+            .get_mut(&key)
+            .and_then(|entry| {
+                let mut checks = entry.schema.check_constraints.iter_mut();
+                checks.find(|check| check.name == name)
+            })
+            .ok_or_else(|| reader.corrupt())?;
+        check.enforced = false;
     }
     Ok(())
 }
