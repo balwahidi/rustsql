@@ -25057,6 +25057,7 @@ fn infer_select_columns(
         return Ok(json_table::columns(table));
     }
     if stmt.rollup {
+        let stmt = &*rollup::expand_wildcards(store, stmt, ctx, params, outer, ctes, depth)?;
         let detail = rollup::detail_level(stmt)?;
         let mut columns = infer_select_columns(store, &detail, ctx, params, outer, ctes, depth)?;
         rollup::mark_nullable(
@@ -25590,6 +25591,7 @@ fn validate_select_inner(
         return Ok(json_table::columns(table));
     }
     if stmt.rollup {
+        let stmt = &*rollup::expand_wildcards(store, stmt, ctx, params, outer, ctes, depth)?;
         let detail = rollup::detail_level(stmt)?;
         let mut columns = validate_select_inner(store, &detail, ctx, params, outer, ctes, depth)?;
         rollup::mark_nullable(

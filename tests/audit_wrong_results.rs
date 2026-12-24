@@ -1824,3 +1824,153 @@ fn parameters_next_to_a_time_are_times() {
         ),
     ]);
 }
+
+#[test]
+fn rollup_leaves_out_the_columns_of_a_star() {
+    check(&[
+        ("CREATE TABLE t (a INT, b INT)", "OK 0"),
+        (
+            "INSERT INTO t VALUES (1,1),(1,2),(2,1),(2,1),(NULL,3)",
+            "OK 5",
+        ),
+        (
+            "SELECT * FROM t GROUP BY a, b WITH ROLLUP",
+            "NULL|3;NULL|NULL;1|1;1|2;1|NULL;2|1;2|NULL;NULL|NULL",
+        ),
+        (
+            "SELECT *, COUNT(*) FROM t GROUP BY a, b WITH ROLLUP",
+            "NULL|3|1;NULL|NULL|1;1|1|1;1|2|1;1|NULL|2;2|1|2;2|NULL|2;NULL|NULL|5",
+        ),
+        (
+            "SELECT t.*, SUM(a) FROM t GROUP BY a, b WITH ROLLUP",
+            "NULL|3|NULL;NULL|NULL|NULL;1|1|1;1|2|1;1|NULL|2;2|1|4;2|NULL|4;NULL|NULL|6",
+        ),
+        (
+            "SELECT *, COUNT(*) FROM t GROUP BY b, a WITH ROLLUP ORDER BY 1, 2, 3",
+            "NULL|NULL|5;NULL|1|3;NULL|2|1;NULL|3|1;NULL|3|1;1|1|1;1|2|1;2|1|2",
+        ),
+        (
+            "SELECT q.*, GROUPING(q.a) FROM (SELECT a, b FROM t) q GROUP BY a, b WITH ROLLUP HAVING b IS NULL",
+            "NULL|NULL|0;1|NULL|0;2|NULL|0;NULL|NULL|1",
+        ),
+        (
+            "SELECT x.*, y.* FROM (SELECT 1 k) x JOIN t y GROUP BY k, a, b WITH ROLLUP",
+            "1|NULL|3;1|NULL|NULL;1|1|1;1|1|2;1|1|NULL;1|2|1;1|2|NULL;1|NULL|NULL;NULL|NULL|NULL",
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM t GROUP BY a, b WITH ROLLUP) q WHERE b IS NULL",
+            "NULL|NULL;1|NULL;2|NULL;NULL|NULL",
+        ),
+        (
+            "SELECT DISTINCT * FROM t GROUP BY a, b WITH ROLLUP",
+            "NULL|3;NULL|NULL;1|1;1|2;1|NULL;2|1;2|NULL",
+        ),
+        (
+            "SELECT * FROM t GROUP BY a, b WITH ROLLUP LIMIT 2",
+            "NULL|3;NULL|NULL",
+        ),
+        (
+            "SELECT * FROM (SELECT 1 a, 2 b) x JOIN (SELECT 1 a, 3 c) y USING (a) GROUP BY a, b, c WITH ROLLUP",
+            "1|2|3;1|2|NULL;1|NULL|NULL;NULL|NULL|NULL",
+        ),
+        (
+            "WITH q AS (SELECT a, b FROM t) SELECT *, COUNT(*) FROM q GROUP BY a, b WITH ROLLUP",
+            "NULL|3|1;NULL|NULL|1;1|1|1;1|2|1;1|NULL|2;2|1|2;2|NULL|2;NULL|NULL|5",
+        ),
+        (
+            "SELECT a, (SELECT COUNT(*) FROM (SELECT * FROM t GROUP BY a, b WITH ROLLUP) q WHERE q.a <=> t.a) c FROM t ORDER BY 1, 2",
+            "NULL|3;1|3;1|3;2|2;2|2",
+        ),
+        ("SELECT * FROM t WHERE 0 GROUP BY a, b WITH ROLLUP", ""),
+        (
+            "SELECT *, COUNT(*) FROM t x JOIN t y USING (a) GROUP BY a, x.b, y.b WITH ROLLUP",
+            "1|1|1|1;1|1|2|1;1|1|NULL|2;1|2|1|1;1|2|2|1;1|2|NULL|2;1|NULL|NULL|4;2|1|1|4;2|1|NULL|4;2|NULL|NULL|4;NULL|NULL|NULL|8",
+        ),
+        (
+            "SELECT *, COUNT(*) FROM t x LEFT JOIN t y ON x.a = y.a AND y.b = 1 GROUP BY x.a, y.a, x.b, y.b WITH ROLLUP HAVING GROUPING(y.a) = 1",
+            "NULL|NULL|NULL|NULL|1;1|NULL|NULL|NULL|2;2|NULL|NULL|NULL|4;NULL|NULL|NULL|NULL|7",
+        ),
+        (
+            "SELECT * FROM t x RIGHT JOIN t y USING (a, b) GROUP BY a, b WITH ROLLUP",
+            "NULL|3;NULL|NULL;1|1;1|2;1|NULL;2|1;2|NULL;NULL|NULL",
+        ),
+        (
+            "SELECT * FROM t GROUP BY 1, 2 WITH ROLLUP",
+            "NULL|3;NULL|NULL;1|1;1|2;1|NULL;2|1;2|NULL;NULL|NULL",
+        ),
+    ]);
+}
+
+#[test]
+fn rollup_orders_enum_and_set_keys_by_label() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, e ENUM('z','a','m','b'), s SET('z','a','b'), x INT)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1,'a','a',1),(2,'z','z',1),(3,'b','z,a',2),(4,NULL,NULL,2),(5,'m','b',1),(6,'z','z',3)",
+            "OK 6",
+        ),
+        (
+            "SELECT e, COUNT(*) FROM t GROUP BY e ORDER BY e",
+            "NULL|1;z|2;a|1;m|1;b|1",
+        ),
+        (
+            "SELECT e, COUNT(*) FROM t GROUP BY e WITH ROLLUP",
+            "NULL|1;z|2;a|1;m|1;b|1;NULL|6",
+        ),
+        (
+            "SELECT e, COUNT(*) FROM t GROUP BY e WITH ROLLUP ORDER BY e, 2",
+            "NULL|1;NULL|6;a|1;b|1;m|1;z|2",
+        ),
+        (
+            "SELECT e, COUNT(*) FROM t GROUP BY e WITH ROLLUP ORDER BY 1, 2",
+            "NULL|1;NULL|6;a|1;b|1;m|1;z|2",
+        ),
+        (
+            "SELECT e, COUNT(*) FROM t GROUP BY e WITH ROLLUP ORDER BY e DESC, 2",
+            "z|2;m|1;b|1;a|1;NULL|1;NULL|6",
+        ),
+        (
+            "SELECT e, COUNT(*) FROM t GROUP BY e WITH ROLLUP ORDER BY GROUPING(e), e",
+            "NULL|1;a|1;b|1;m|1;z|2;NULL|6",
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY e WITH ROLLUP HAVING GROUPING(e) = 0 ORDER BY e",
+            "1;1;1;1;2",
+        ),
+        (
+            "SELECT s, COUNT(*) FROM t GROUP BY s WITH ROLLUP ORDER BY s, 2",
+            "NULL|1;NULL|6;a|1;b|1;z|2;z,a|1",
+        ),
+        (
+            "SELECT s, COUNT(*) FROM t GROUP BY s WITH ROLLUP",
+            "NULL|1;z|2;a|1;z,a|1;b|1;NULL|6",
+        ),
+        (
+            "SELECT x, e, COUNT(*) FROM t GROUP BY x, e WITH ROLLUP ORDER BY x, e, 3",
+            "NULL|NULL|6;1|NULL|3;1|a|1;1|m|1;1|z|1;2|NULL|1;2|NULL|2;2|b|1;3|NULL|1;3|z|1",
+        ),
+        (
+            "SELECT e, x, COUNT(*) FROM t GROUP BY e, x WITH ROLLUP ORDER BY 1, 2, 3 LIMIT 5",
+            "NULL|NULL|1;NULL|NULL|6;NULL|2|1;a|NULL|1;a|1|1",
+        ),
+        (
+            "SELECT * FROM (SELECT e, COUNT(*) n FROM t GROUP BY e WITH ROLLUP) q ORDER BY e, n",
+            "NULL|1;NULL|6;a|1;b|1;m|1;z|2",
+        ),
+        (
+            "SELECT * FROM (SELECT e, COUNT(*) n FROM t GROUP BY e) q ORDER BY e, n",
+            "NULL|1;z|2;a|1;m|1;b|1",
+        ),
+        (
+            "SELECT * FROM (SELECT e, s FROM t) q GROUP BY e, s WITH ROLLUP ORDER BY 1, 2",
+            "NULL|NULL;NULL|NULL;NULL|NULL;a|NULL;a|a;b|NULL;b|z,a;m|NULL;m|b;z|NULL;z|z",
+        ),
+        (
+            "SELECT MAX(q.e), COUNT(*) FROM (SELECT e FROM t GROUP BY e WITH ROLLUP) q WHERE e > 'b'",
+            "z|2",
+        ),
+    ]);
+}
