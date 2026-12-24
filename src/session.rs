@@ -7256,7 +7256,10 @@ impl Session {
         if touches_read_only && !self.caller_has_super() {
             return Err(SqlError::super_privilege_required(Some(span)));
         }
-        rt.reset_persist(var_name, if_exists, Some(span))?;
+        if !rt.reset_persist(var_name, if_exists, Some(span))? {
+            let missing = SqlError::variable_does_not_exist(var_name.unwrap_or_default(), None);
+            crate::stmt_env::warn(missing.errno, missing.message);
+        }
         Ok(QueryOutput::Exec {
             matched_rows: 0,
             changed_rows: 0,
@@ -17661,6 +17664,10 @@ fn resolve_load_insert_default_value(
         Ok(def.clone())
     } else if !col.not_null {
         Ok(Value::Null)
+    } else if has_implicit_default(col)
+        && let Some(value) = ignored_default(col)
+    {
+        Ok(value)
     } else {
         Err(SqlError::missing_required_field(&col.name))
     }
@@ -17687,12 +17694,16 @@ fn resolve_insert_default_eval_value(
         Ok(sql_value_to_eval_value(def.clone()))
     } else if !col.not_null {
         Ok(EvalValue::Null)
+    } else if has_implicit_default(col)
+        && let Some(value) = ignored_default(col)
+    {
+        Ok(sql_value_to_eval_value(value))
     } else if !ctx.config.strict_mode
-        && let Some(value) = crate::exec::omitted_default(col)
+        && let Some(value) = ignored_default(col)
     {
         let missing = SqlError::missing_required_field(&col.name);
         crate::stmt_env::warn(missing.errno, missing.message);
-        Ok(value)
+        Ok(sql_value_to_eval_value(value))
     } else {
         Err(SqlError::missing_required_field(&col.name))
     }
@@ -29325,51 +29336,6 @@ fn resolve_insert_column_indices(
     Ok(target_indices)
 }
 
-fn implicit_default_for_column(col: &ColumnDef) -> Value {
-    match col.col_type {
-        ColumnType::TinyInt => Value::TinyInt(0),
-        ColumnType::SmallInt => Value::SmallInt(0),
-        ColumnType::MediumInt | ColumnType::Int => Value::Int(0),
-        ColumnType::BigInt => Value::BigInt(0),
-        ColumnType::TinyIntUnsigned
-        | ColumnType::SmallIntUnsigned
-        | ColumnType::MediumIntUnsigned
-        | ColumnType::IntUnsigned
-        | ColumnType::BigIntUnsigned => Value::UInt(0),
-        ColumnType::Float => Value::Float32(0.0),
-        ColumnType::Double => Value::Float(0.0),
-        ColumnType::Decimal { scale, .. } => Value::Decimal(DecimalVal::new(0, scale)),
-        ColumnType::Date => Value::Date(0),
-        ColumnType::DateTime | ColumnType::Timestamp => Value::DateTime(0),
-        ColumnType::Time => Value::Time(0),
-        ColumnType::Year => Value::Year(0),
-        ColumnType::Bit(width) => Value::Bit { value: 0, width },
-        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
-            Value::Text(String::new())
-        }
-        ColumnType::Enum => {
-            if let Some(first) = col.enum_values.first() {
-                Value::Enum {
-                    idx: 1,
-                    label: first.clone().into_boxed_str(),
-                }
-            } else {
-                Value::Enum {
-                    idx: 0,
-                    label: Box::from(""),
-                }
-            }
-        }
-        ColumnType::Set => Value::Set {
-            bits: 0,
-            label: Box::from(""),
-        },
-        ColumnType::Json => Value::Json(Box::from("null")),
-        ColumnType::Blob | ColumnType::VarBinary(_) => Value::Bytes(Vec::new().into_boxed_slice()),
-        ColumnType::Binary(len) => Value::Bytes(vec![0u8; len as usize].into_boxed_slice()),
-    }
-}
-
 fn check_missing_required_insert_fields(
     schema: &TableSchema,
     target_indices: &[usize],
@@ -29391,9 +29357,15 @@ fn check_missing_required_insert_fields(
 }
 
 /// Whether an `INSERT` has to name the column: it is `NOT NULL` and has nothing to fill it.
+/// A `NOT NULL` `ENUM` without a default takes its first member, in strict mode as well.
+fn has_implicit_default(col: &ColumnDef) -> bool {
+    col.not_null && col.col_type == ColumnType::Enum
+}
+
 fn is_required_column(schema: &TableSchema, idx: usize) -> bool {
     let col = &schema.columns[idx];
     col.not_null
+        && !has_implicit_default(col)
         && !col.is_generated()
         && schema.column_default(idx).is_none()
         && col.default_expr().is_none()
@@ -29843,13 +29815,8 @@ fn stage_one_insert_row<'a>(
                 ))
             } else if let Some(def) = schema.column_default(idx) {
                 def.clone()
-            } else if !strict_mode
-                && col.not_null
-                && !col_present[idx]
-                && !col.is_generated()
-                && !col.auto_increment
-            {
-                implicit_default_for_column(col)
+            } else if !col_present[idx] && has_implicit_default(col) {
+                ignored_default(col).unwrap_or(Value::Null)
             } else {
                 Value::Null
             }
@@ -29883,10 +29850,10 @@ fn stage_one_insert_row<'a>(
                 && !target_indices.contains(&idx)
             {
                 let missing = SqlError::missing_required_field(&column.name);
-                let Some(value) = crate::exec::omitted_default(column) else {
+                let Some(value) = ignored_default(column) else {
                     return Err(missing);
                 };
-                row[idx] = coerce_for_column(value, column, row_num, strict_mode)?;
+                row[idx] = value;
                 crate::stmt_env::warn(missing.errno, missing.message);
             }
         }
@@ -46935,7 +46902,8 @@ impl Session {
                 if omitted_no_default.get(idx).copied().unwrap_or(false)
                     && matches!(new_row[idx], Value::Null)
                 {
-                    new_row[idx] = implicit_default_for_column(col);
+                    new_row[idx] = ignored_default(col)
+                        .ok_or_else(|| SqlError::missing_required_field(&col.name))?;
                 }
             }
         }

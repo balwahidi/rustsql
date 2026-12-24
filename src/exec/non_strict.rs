@@ -5,22 +5,7 @@ use super::{EvalValue, coerce_column_value};
 use crate::catalog::ColumnDef;
 use crate::error::SqlError;
 use crate::stmt_env;
-use crate::types::{ColumnType, Value};
-
-/// The value a `NOT NULL` column without a default takes. Temporal types have none here,
-/// because zero dates cannot be stored.
-pub(crate) fn omitted_default(col: &ColumnDef) -> Option<EvalValue<'static>> {
-    Some(match col.col_type {
-        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Json => {
-            return None;
-        }
-        ColumnType::Enum => EvalValue::Int(1),
-        t if t.is_text_like() || matches!(t, ColumnType::Blob | ColumnType::VarBinary(_)) => {
-            EvalValue::Text(std::borrow::Cow::Borrowed(""))
-        }
-        _ => EvalValue::Int(0),
-    })
-}
+use crate::types::Value;
 
 /// The number a string starts with, which is what MySQL keeps of one that is not a number.
 fn leading_number(text: &str) -> &str {

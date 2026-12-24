@@ -347,6 +347,24 @@ fn non_strict_mode_clips_and_warns() {
     run(&mut s, &["INSERT INTO q VALUES (2, '12abc', 'toolong', 1)"]);
     assert_eq!(warnings(&s), [1265, 1265]);
     check(&mut s, "SELECT * FROM q", &["1,0,,127", "2,12,too,1"]);
+    // Zero dates cannot be stored, so an omitted date is refused rather than given another value.
+    run(
+        &mut s,
+        &["CREATE TABLE qd (id INT PRIMARY KEY, d DATE NOT NULL)"],
+    );
+    assert_eq!(errno(&mut s, "INSERT INTO qd (id) VALUES (1)"), 1364);
+    // An ENUM has an implicit default in every mode: no error and no warning.
+    run(
+        &mut s,
+        &[
+            "SET sql_mode = 'STRICT_ALL_TABLES'",
+            "CREATE TABLE qe (id INT PRIMARY KEY, e ENUM('x','y') NOT NULL)",
+            "INSERT INTO qe (id) VALUES (1)",
+            "INSERT INTO qe VALUES (2, DEFAULT)",
+        ],
+    );
+    assert!(warnings(&s).is_empty());
+    check(&mut s, "SELECT * FROM qe", &["1,x", "2,x"]);
 }
 
 #[test]
