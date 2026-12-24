@@ -388,3 +388,16 @@ fn explain_of_insert_select_and_of_formats() {
     assert!(run(&mut s, "EXPLAIN FORMAT=TRADITIONAL DELETE FROM t").contains("DELETE"));
     assert_eq!(run(&mut s, "EXPLAIN nodb.t"), "E1049");
 }
+
+#[test]
+fn upsert_from_a_select_can_be_prepared() {
+    let mut s = new_session();
+    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    run(&mut s, "CREATE TABLE p (id INT PRIMARY KEY)");
+    let sql = "INSERT INTO t (id,a) SELECT id, ? FROM p ON DUPLICATE KEY UPDATE a=p.id";
+    assert_eq!(
+        s.prepare_statement(sql).map(|(n, _)| n).ok(),
+        Some(1),
+        "{sql}"
+    );
+}

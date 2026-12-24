@@ -4552,6 +4552,8 @@ impl Session {
             Statement::Insert(ins) => {
                 let renamed = self.rename_row_columns(ins)?;
                 let ins = renamed.as_ref().unwrap_or(ins);
+                let checkable = self.without_source_columns(ins)?;
+                let ins = checkable.as_ref().unwrap_or(ins);
                 if ins.mode == InsertMode::Replace && !ins.on_duplicate.is_empty() {
                     return Err(SqlError::syntax(
                         "REPLACE does not support ON DUPLICATE KEY UPDATE",

@@ -162,13 +162,13 @@ impl Session {
         Ok(Some(renamed))
     }
 
-    /// Runs the `SELECT` of an upsert with the source columns its assignments read, and binds
-    /// them as parameters of each row. `None` if the assignments read none.
-    pub(super) fn exec_upsert_from_source(
-        &mut self,
-        stmt: &InsertStmt<'_>,
-        params: &[Value],
-    ) -> Result<Option<QueryOutput>, SqlError> {
+    /// Replaces the source columns that the assignments of an upsert read with what
+    /// `replacement` gives for the number of each, and returns them. `None` if they read none.
+    fn take_source_columns<'a>(
+        &self,
+        stmt: &InsertStmt<'a>,
+        mut replacement: impl FnMut(usize) -> ExprKind<'a>,
+    ) -> Result<Option<(InsertStmt<'a>, Vec<Expr<'a>>)>, SqlError> {
         let InsertSource::Query(body) = &stmt.source else {
             return Ok(None);
         };
@@ -227,26 +227,51 @@ impl Session {
                         None => column.name.to_string(),
                     }));
                 }
-                let index = params.len() + source.read.len();
+                let index = source.read.len();
                 source.read.push(expr.clone());
-                expr.kind = ExprKind::Placeholder(index);
+                expr.kind = replacement(index);
                 Ok(())
             })?;
         }
-        if source.read.is_empty() {
+        Ok((!source.read.is_empty()).then_some((rewritten, source.read)))
+    }
+
+    /// The statement as `PREPARE` can check it: the source columns are only known to exist.
+    pub(super) fn without_source_columns<'a>(
+        &self,
+        stmt: &InsertStmt<'a>,
+    ) -> Result<Option<InsertStmt<'a>>, SqlError> {
+        Ok(self
+            .take_source_columns(stmt, |_| ExprKind::NullLit)?
+            .map(|(rewritten, _)| rewritten))
+    }
+
+    /// Runs the `SELECT` of an upsert with the source columns its assignments read, and binds
+    /// them as parameters of each row. `None` if the assignments read none.
+    pub(super) fn exec_upsert_from_source(
+        &mut self,
+        stmt: &InsertStmt<'_>,
+        params: &[Value],
+    ) -> Result<Option<QueryOutput>, SqlError> {
+        let Some((rewritten, read)) =
+            self.take_source_columns(stmt, |index| ExprKind::Placeholder(params.len() + index))?
+        else {
             return Ok(None);
-        }
+        };
+        let InsertSource::Query(body) = &stmt.source else {
+            return Ok(None);
+        };
+        let QueryBody::Select(select) = &**body else {
+            return Ok(None);
+        };
         let mut wider = (**select).clone();
-        wider.projection.extend(
-            source
-                .read
-                .into_iter()
-                .map(|expr| SelectProjectionItem::Expr {
-                    expr,
-                    alias: None,
-                    raw_text: Cow::Borrowed("source"),
-                }),
-        );
+        wider
+            .projection
+            .extend(read.into_iter().map(|expr| SelectProjectionItem::Expr {
+                expr,
+                alias: None,
+                raw_text: Cow::Borrowed("source"),
+            }));
         let extra = wider.projection.len() - select.projection.len();
         let QueryOutput::Rows { columns, mut rows } =
             self.exec_query_stmt(QueryRef::Select(&wider), params)?
