@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::storage::format::{
-    PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, parse_timeline_id_hex, verify_page,
+    PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
+    format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
 use crate::storage::pager::{PageStore, open_private_file};
 
@@ -1199,6 +1200,111 @@ fn has_valid_frame_after(wal: &[u8], after_pos: usize, wal_generation: u64, min_
     false
 }
 
+/// Whether the damage at `pos` is the last transaction of the log, cut by a power failure. One
+/// commit is written with one sync, and until the sync its sectors reach the disk in any order, so
+/// frames of it (its commit too) can follow a sector that still holds the zeros of an unwritten
+/// log. It was never acknowledged. Frames of any other transaction after the damage may be from a
+/// later write, which was only made once everything before it was durable.
+///
+/// `open_tx` is the transaction with frames but no commit before `pos`.
+fn is_torn_last_transaction(
+    wal: &[u8],
+    pos: usize,
+    wal_generation: u64,
+    prev_lsn: u64,
+    open_tx: Option<u64>,
+    last_tx_id: u64,
+) -> bool {
+    if !holds_unwritten_sector(wal, pos, wal_generation) {
+        return false;
+    }
+    let magic = WAL_FRAME_MAGIC.to_le_bytes();
+    let mut tx = open_tx.or((last_tx_id > 0).then_some(last_tx_id + 1));
+    let mut lsn = prev_lsn;
+    let mut committed = false;
+    let mut at = pos + 1;
+    while at < wal.len() {
+        let frame = match wal[at..].starts_with(&magic) {
+            true => try_parse_frame(wal, at, wal_generation),
+            false => FrameParse::Truncated,
+        };
+        let FrameParse::Valid(frame) = frame else {
+            at += 1;
+            continue;
+        };
+        let is_commit = match frame.kind {
+            WalFrameKind::Commit | WalFrameKind::CommitTimed => true,
+            WalFrameKind::FpiPage | WalFrameKind::PageDelta => false,
+            WalFrameKind::Checkpoint | WalFrameKind::Rollback => return false,
+        };
+        if committed || frame.lsn <= lsn || *tx.get_or_insert(frame.tx_id) != frame.tx_id {
+            return false;
+        }
+        lsn = frame.lsn;
+        committed = is_commit;
+        at += frame.total_len;
+    }
+    true
+}
+
+/// Whether a disk sector of the damaged frame at `pos` was never written: it is all zero, and the
+/// frame needs other bytes there. The free space of a page is zero anyway and shows nothing.
+fn holds_unwritten_sector(wal: &[u8], pos: usize, wal_generation: u64) -> bool {
+    const SECTOR: usize = 512;
+    // Bytes a sector must take from what is in use: a few zeros at its edge can be data.
+    const ENOUGH: usize = 16;
+    let is_zero = |from: usize| {
+        wal.get(from..(from / SECTOR + 1) * SECTOR)
+            .is_some_and(|sector| sector.iter().all(|&b| b == 0))
+    };
+    let next_sector = (pos / SECTOR + 1) * SECTOR;
+    let payload = pos + WAL_FRAME_HEADER_SIZE;
+    if is_zero(pos) || (next_sector < payload && is_zero(next_sector)) {
+        return true;
+    }
+    let FrameParse::CrcMismatch {
+        kind, frame_len, ..
+    } = try_parse_frame(wal, pos, wal_generation)
+    else {
+        return false;
+    };
+    let crc = pos + frame_len - WAL_FRAME_TRAILER_SIZE;
+    let in_use = match kind {
+        WalFrameKind::FpiPage => page_bytes_in_use(&wal[payload..crc]),
+        _ => [0..crc - payload, 0..0],
+    };
+    (next_sector..crc + 1)
+        .step_by(SECTOR)
+        .filter(|&sector| is_zero(sector))
+        .any(|sector| {
+            sector + SECTOR >= crc + WAL_FRAME_TRAILER_SIZE
+                || in_use.iter().any(|part| {
+                    let start = sector.max(payload + part.start);
+                    (sector + SECTOR).min(payload + part.end) >= start + ENOUGH
+                })
+        })
+}
+
+/// The parts of a page image that its header says are in use.
+fn page_bytes_in_use(page: &[u8]) -> [std::ops::Range<usize>; 2] {
+    let Ok(header) = PageHeader::decode(page, 0) else {
+        return [0..PAGE_HEADER_SIZE, 0..0]; // the header is missing itself
+    };
+    let (low, high) = match header.page_type {
+        PageType::Superblock => (100, PAGE_SIZE),
+        PageType::FreeList => (PAGE_HEADER_SIZE, PAGE_SIZE),
+        PageType::Overflow | PageType::CatalogPage => {
+            (PAGE_HEADER_SIZE + header.aux0 as usize, PAGE_SIZE)
+        }
+        // Slots grow up from the header, cells down from the end.
+        PageType::BTreeLeaf | PageType::BTreeInternal => (
+            PAGE_HEADER_SIZE + (header.aux0 & 0xFFFF) as usize * 4,
+            (header.aux0 >> 16) as usize,
+        ),
+    };
+    [0..low.min(PAGE_SIZE), high.min(PAGE_SIZE)..PAGE_SIZE]
+}
+
 /// Checks if `page_store` already contains a valid page at `page_id` with `header.lsn >= target_lsn`.
 fn existing_page_is_up_to_date(
     page_store: &mut dyn PageStore,
@@ -1535,9 +1641,19 @@ pub fn recover_with_expected_timeline(
                 pos += frame.total_len;
             }
             failure => {
+                let torn_last = !matches!(failure, FrameParse::ZeroTail)
+                    && is_torn_last_transaction(
+                        &wal_bytes,
+                        pos,
+                        wal_gen,
+                        prev_lsn,
+                        pending_ops.keys().next().copied(),
+                        max_tx_id,
+                    );
                 // Check A: Lookahead for any subsequent valid frame -> INTERIOR corruption!
                 // Skip the scan when the entire remainder is already verified all-zero prealloc tail.
-                if !matches!(failure, FrameParse::ZeroTail)
+                if !torn_last
+                    && !matches!(failure, FrameParse::ZeroTail)
                     && has_valid_frame_after(&wal_bytes, pos, wal_gen, prev_lsn)
                 {
                     return match failure {
@@ -1587,6 +1703,9 @@ pub fn recover_with_expected_timeline(
                 }
 
                 // Check C: Distinguish clean torn tail from unexpected corrupt full frame.
+                if torn_last {
+                    break;
+                }
                 match failure {
                     FrameParse::ZeroTail | FrameParse::Truncated => {
                         // Incomplete tail frame or zero-filled prealloc tail -> clean tail truncation.
@@ -3343,6 +3462,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
     let mut has_untimestamped_commits = false;
     let mut segment_timeline_id: Option<[u8; 16]> = None;
     let mut pending_txs: BTreeMap<u64, (u64, Option<[u8; 16]>)> = BTreeMap::new();
+    let mut last_tx_id = 0u64;
 
     let mut record_timeline_id = |tid: [u8; 16], offset: usize| -> Result<(), StorageError> {
         if tid == [0u8; 16] {
@@ -3373,6 +3493,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                     first_lsn = frame.lsn;
                 }
                 prev_lsn = frame.lsn;
+                last_tx_id = last_tx_id.max(frame.tx_id);
 
                 match frame.kind {
                     WalFrameKind::FpiPage => {
@@ -3488,6 +3609,18 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                 pos += frame.total_len;
             }
             failure => {
+                if !matches!(failure, FrameParse::ZeroTail)
+                    && is_torn_last_transaction(
+                        wal_bytes,
+                        pos,
+                        wal_gen,
+                        prev_lsn,
+                        pending_txs.keys().next().copied(),
+                        last_tx_id,
+                    )
+                {
+                    break;
+                }
                 if !matches!(failure, FrameParse::ZeroTail)
                     && has_valid_frame_after(wal_bytes, pos, wal_gen, prev_lsn)
                 {
@@ -4924,6 +5057,82 @@ mod tests {
             let mut tmp = p1;
             assert!(apply_page_delta(&mut tmp, &delta[..cut], 3).is_err());
         }
+    }
+
+    /// A power failure during the last commit's sync leaves any of its sectors unwritten, in any
+    /// order. That commit was not acknowledged, so the log ends before it.
+    #[test]
+    fn a_last_commit_torn_in_any_order_is_dropped_and_older_damage_is_not() {
+        const SECTOR: usize = 512;
+        let mut sb = Superblock::new_empty();
+        sb.total_pages = 4;
+        let mut wal = WalHeader::new(1).encode().to_vec();
+        encode_fpi_frame(&mut wal, 1, 1, 1, 0, &sb.encode_page_with_lsn(3));
+        encode_fpi_frame(&mut wal, 1, 2, 1, 1, &make_valid_leaf(1, 3, 0x33));
+        encode_commit_timed_frame(&mut wal, 1, 3, 1, 1_000);
+        let first_end = wal.len();
+        encode_fpi_frame(&mut wal, 1, 4, 2, 2, &make_valid_leaf(2, 6, 0x44));
+        encode_fpi_frame(&mut wal, 1, 5, 2, 3, &make_valid_leaf(3, 6, 0x55));
+        encode_commit_timed_frame(&mut wal, 1, 6, 2, 2_000);
+        let second_end = wal.len();
+        let mut after = wal.clone();
+        encode_fpi_frame(&mut after, 1, 7, 3, 2, &make_valid_leaf(2, 8, 0x66));
+        encode_commit_timed_frame(&mut after, 1, 8, 3, 3_000);
+        for log in [&mut wal, &mut after] {
+            log.resize(64 * 1024, 0);
+        }
+        // Zeroes the sectors `lost` names, as far as they were written after `synced`.
+        let tear = |log: &[u8], synced: usize, lost: &dyn Fn(usize) -> bool| {
+            let mut log = log.to_vec();
+            for (at, byte) in log.iter_mut().enumerate().skip(synced) {
+                if lost(at / SECTOR) {
+                    *byte = 0;
+                }
+            }
+            log
+        };
+        let open = |log: &[u8]| {
+            let mut store = MemWalStore::new();
+            store.append(log).unwrap();
+            recover(&mut MemPageStore::new(), &mut store).map(|report| report.last_lsn)
+        };
+        assert_eq!(open(&wal).unwrap(), 6);
+
+        let sectors = first_end / SECTOR..second_end / SECTOR + 1;
+        // Every single sector, every sector kept alone, and pseudo-random sets.
+        for sector in sectors.clone() {
+            let missing = tear(&wal, first_end, &|s| s == sector);
+            // A sector that is zero anyway is not missed.
+            let expected = if missing == wal { 6 } else { 3 };
+            assert_eq!(open(&missing).unwrap(), expected, "without {sector}");
+            assert_eq!(inspect_wal_bytes(&missing).unwrap().last_lsn, expected);
+            let alone = tear(&wal, first_end, &|s| s != sector);
+            assert_eq!(open(&alone).unwrap(), 3, "only {sector}");
+        }
+        let mut seed = 1u64;
+        for round in 0..500 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let torn = tear(&wal, first_end, &|s| seed >> (s % 64) & 1 == 1);
+            let last = open(&torn).unwrap_or_else(|err| panic!("round {round}: {err}"));
+            assert_eq!(last, if torn == wal { 6 } else { 3 }, "round {round}");
+        }
+
+        // The same holes with another commit behind them: that one was written after the sync.
+        for sector in sectors {
+            let torn = tear(&after, first_end, &|s| {
+                s == sector && s < second_end / SECTOR
+            });
+            if torn != after {
+                open(&torn).expect_err("a durable commit is damaged");
+                inspect_wal_bytes(&torn).expect_err("a durable commit is damaged");
+            }
+        }
+        // A flipped bit is no unwritten sector: the commit may have been acknowledged.
+        let mut flipped = wal.clone();
+        flipped[first_end + WAL_FRAME_HEADER_SIZE + 40] ^= 1;
+        open(&flipped).expect_err("a commit is damaged");
     }
 
     /// A crash inside the recycle must leave the completed log or the new one, never an empty file:
