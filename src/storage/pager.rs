@@ -92,6 +92,38 @@ pub const RESTORE_MARKER_IN_PROGRESS: &[u8] = b"in-progress\n";
 /// Contents of [`RESTORE_IN_PROGRESS_MARKER`] durably synced once all restored files are in place.
 pub const RESTORE_MARKER_COMPLETE: &[u8] = b"complete\n";
 
+/// Refuses to initialize a fresh database over the remains of an existing one.
+///
+/// `Pager::open` syncs Page 0 to `rustsql.db` before `rustsql.wal` receives its header, so a
+/// missing or empty `rustsql.db` beside a non-empty WAL (or an account file) means the database
+/// file was lost. Initializing it again would report an empty database as healthy and recycle the
+/// surviving WAL. The one recoverable case is a WAL that still holds the complete history.
+fn refuse_lost_database_file(dir: &Path) -> Result<(), StorageError> {
+    let len_or_zero = |name: &str| match fs::metadata(dir.join(name)) {
+        Ok(meta) => Ok(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(StorageError::Io(e)),
+    };
+    if len_or_zero(DB_FILE_NAME)? > 0 {
+        return Ok(());
+    }
+    let evidence = if len_or_zero(crate::storage::wal::WAL_FILE_NAME)? > 0 {
+        let wal = fs::read(dir.join(crate::storage::wal::WAL_FILE_NAME))?;
+        if crate::storage::wal::holds_complete_history(&wal) {
+            return Ok(());
+        }
+        crate::storage::wal::WAL_FILE_NAME
+    } else if len_or_zero("rustsql.auth")? > 0 {
+        "rustsql.auth"
+    } else {
+        return Ok(());
+    };
+    Err(StorageError::CorruptWal(format!(
+        "data directory '{}' contains '{evidence}' but '{DB_FILE_NAME}' is missing or empty; refusing to start with an empty database. Restore '{DB_FILE_NAME}' from a backup, or use a new data directory",
+        dir.display()
+    )))
+}
+
 /// Validates [`RESTORE_IN_PROGRESS_MARKER`] under a directory lock.
 ///
 /// - Absent marker -> `Ok(())`.
@@ -249,6 +281,11 @@ impl FilePageStore {
         }
 
         if let Err(err) = check_restore_marker(&dir, true) {
+            let _ = lock_file.unlock();
+            return Err(err);
+        }
+
+        if let Err(err) = refuse_lost_database_file(&dir) {
             let _ = lock_file.unlock();
             return Err(err);
         }

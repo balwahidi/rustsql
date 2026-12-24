@@ -928,6 +928,18 @@ enum FrameParse {
     InvalidHeader(String),
 }
 
+/// `true` if `wal` is a never-recycled first generation starting at LSN 1, so replaying it onto an
+/// empty database file rebuilds everything ever committed.
+pub(crate) fn holds_complete_history(wal: &[u8]) -> bool {
+    WalHeader::decode_and_verify(wal).is_ok_and(|header| {
+        header.wal_generation == 1
+            && matches!(
+                try_parse_frame(wal, WAL_HEADER_SIZE, 1),
+                FrameParse::Valid(frame) if frame.lsn == 1
+            )
+    })
+}
+
 fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
     let rem = wal.len().saturating_sub(pos);
     if rem == 0 {
