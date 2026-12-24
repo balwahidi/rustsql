@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -735,7 +737,12 @@ pub struct RowLockManager {
     state: Mutex<LockManagerState>,
     next_tx_id: AtomicU64,
     max_locks_per_tx: usize,
+    /// By hash of the key: the newest commit that gave up a lock on it before being published.
+    released_by: Box<[AtomicU64]>,
 }
+
+/// Keys that share a slot only cost a wait that was not needed.
+const RELEASE_SLOTS: usize = 4096;
 
 impl Default for RowLockManager {
     fn default() -> Self {
@@ -753,7 +760,20 @@ impl RowLockManager {
             state: Mutex::new(LockManagerState::default()),
             next_tx_id: AtomicU64::new(1),
             max_locks_per_tx: max_locks_per_tx.max(1),
+            released_by: (0..RELEASE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    fn release_slot(&self, key: &LockKey) -> &AtomicU64 {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        &self.released_by[hasher.finish() as usize % RELEASE_SLOTS]
+    }
+
+    /// Sequence of the newest commit that held a lock on `key` and gave it up while its log
+    /// records were not synced yet. Ask while holding the lock on `key`.
+    pub fn released_by_commit(&self, key: &LockKey) -> u64 {
+        self.release_slot(key).load(Ordering::Acquire)
     }
 
     /// Allocates a strictly monotonic transaction ID used for chronological youngest-victim selection.
@@ -1340,6 +1360,13 @@ impl RowLockManager {
     /// RAII `Drop` on disconnect / `KILL CONNECTION`), handing each released key to newly eligible
     /// FIFO waiters via targeted `Condvar::notify_one()`.
     pub fn release_all(&self, tx_id: u64) {
+        self.release_all_after_commit(tx_id, 0);
+    }
+
+    /// [`Self::release_all`] for a transaction whose commit `commit_seq` is staged but not
+    /// published: whoever takes one of the locks next learns of it by
+    /// [`Self::released_by_commit`]. `0` means that there is nothing to wait for.
+    pub fn release_all_after_commit(&self, tx_id: u64, commit_seq: u64) {
         let to_notify: Vec<Arc<WaiterSlot>> = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut wake_list = Vec::new();
@@ -1356,6 +1383,10 @@ impl RowLockManager {
 
             if let Some(keys) = st.held_by.remove(&tx_id) {
                 for key in keys {
+                    if commit_seq > 0 {
+                        self.release_slot(&key)
+                            .fetch_max(commit_seq, Ordering::AcqRel);
+                    }
                     wake_list.extend(release_holder_and_handoff_locked(&mut st, tx_id, &key));
                 }
             }
@@ -1558,11 +1589,18 @@ impl TxLockToken {
         self.tx_id
     }
 
-    /// Releases all locks immediately (used by Early Lock Release right after FIFO WAL enqueue).
+    /// Releases all locks immediately.
     pub fn release_now(&mut self) {
+        self.release_after_commit(0);
+    }
+
+    /// Early Lock Release: gives up all locks right after the commit `commit_seq` was put into the
+    /// log queue, before it is synced and published.
+    pub fn release_after_commit(&mut self, commit_seq: u64) {
         if !self.released {
             self.released = true;
-            self.lock_mgr.release_all(self.tx_id);
+            self.lock_mgr
+                .release_all_after_commit(self.tx_id, commit_seq);
         }
     }
 }

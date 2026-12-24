@@ -214,8 +214,7 @@ fn parse_in_base(text: &[u8], base: u32, signed: bool) -> (u64, bool) {
             None => overflow = true,
         }
     }
-    let rest = digits[used..].trim_ascii();
-    let mut bad = used == 0 || (!rest.is_empty() && rest[0] != b'.');
+    let mut bad = used == 0;
     if signed {
         let limit = i64::MAX as u64 + u64::from(negative);
         if overflow || value > limit {
@@ -223,7 +222,7 @@ fn parse_in_base(text: &[u8], base: u32, signed: bool) -> (u64, bool) {
             bad = true;
         }
     } else if overflow {
-        return (u64::MAX, true);
+        return (if negative { 0 } else { u64::MAX }, true);
     }
     if negative {
         value = value.wrapping_neg();

@@ -224,23 +224,26 @@ pub(crate) fn create_secure_file(
     if !paths_equal_platform(&parent, &base) && !path_starts_with_platform(&parent, &base) {
         return Err(refused());
     }
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(parent.join(file_name))
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                SqlError::new(
-                    ErrorCategory::UnknownTable,
-                    1086,
-                    "HY000",
-                    format!("File '{raw_path}' already exists"),
-                    None,
-                )
-            } else {
-                SqlError::load_data_file_error(format!("Failed to create file '{raw_path}': {e}"))
-            }
-        })
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o640);
+    }
+    options.open(parent.join(file_name)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            SqlError::new(
+                ErrorCategory::UnknownTable,
+                1086,
+                "HY000",
+                format!("File '{raw_path}' already exists"),
+                None,
+            )
+        } else {
+            SqlError::load_data_file_error(format!("Failed to create file '{raw_path}': {e}"))
+        }
+    })
 }
 
 /// Validates and reads a server-side `LOAD DATA INFILE` file strictly confined within

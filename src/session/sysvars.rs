@@ -457,7 +457,47 @@ const UNSUPPORTED_MODES: u32 = MODE_NO_UNSIGNED_SUBTRACTION
     | MODE_HIGH_NOT_PRECEDENCE
     | MODE_TIME_TRUNCATE_FRACTIONAL;
 
+/// The settings that `@@sql_mode` stands for.
+#[derive(Clone, Copy)]
+pub(crate) struct SqlModes {
+    bits: u32,
+    strict: bool,
+    pipes_as_concat: bool,
+    ansi_quotes: bool,
+    no_auto_value_on_zero: bool,
+    no_backslash_escapes: bool,
+}
+
 impl SessionConfig {
+    pub(crate) fn saved_sql_modes(&self) -> SqlModes {
+        SqlModes {
+            bits: self.sql_modes,
+            strict: self.strict_mode,
+            pipes_as_concat: self.pipes_as_concat,
+            ansi_quotes: self.ansi_quotes,
+            no_auto_value_on_zero: self.no_auto_value_on_zero,
+            no_backslash_escapes: self.no_backslash_escapes,
+        }
+    }
+
+    pub(crate) fn restore_sql_modes(&mut self, modes: SqlModes) {
+        self.sql_modes = modes.bits;
+        self.strict_mode = modes.strict;
+        self.pipes_as_concat = modes.pipes_as_concat;
+        self.ansi_quotes = modes.ansi_quotes;
+        self.no_auto_value_on_zero = modes.no_auto_value_on_zero;
+        self.no_backslash_escapes = modes.no_backslash_escapes;
+    }
+
+    /// The modes a trigger was created with, by their names.
+    pub(crate) fn set_stored_sql_modes(&mut self, names: &str) {
+        let modes = names
+            .split(',')
+            .filter_map(|name| MODES.iter().position(|m| m.eq_ignore_ascii_case(name)))
+            .fold(0, |modes, i| modes | 1 << i);
+        self.set_sql_modes(modes);
+    }
+
     /// Returns the effective `@@sql_mode` string for this session.
     pub fn effective_sql_mode(&self) -> String {
         // The fields that other code reads win over the bits.
@@ -475,6 +515,8 @@ impl SessionConfig {
         put(MODE_NO_BACKSLASH, self.no_backslash_escapes);
         if !self.strict_mode {
             modes &= !(MODE_STRICT_ALL | MODE_STRICT_TRANS);
+        } else if modes & (MODE_STRICT_ALL | MODE_STRICT_TRANS) == 0 {
+            modes |= MODE_STRICT_ALL;
         }
         mode_names(modes)
     }

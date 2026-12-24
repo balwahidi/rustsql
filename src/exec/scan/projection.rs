@@ -1,17 +1,22 @@
 //! `HAVING`, the select list, `DISTINCT`, `ORDER BY` and `LIMIT` of a query without groups, for
-//! rows that come one at a time. Nothing but the result is kept of them.
+//! rows that come one at a time. Nothing but the result is kept of them, unless there are window
+//! functions, which need all rows first.
 
 use super::batches::NO_SPAN;
+use super::windows::{WindowPlan, WindowRows};
 use super::*;
 use crate::ast::ResolvedLimit;
 use crate::exec::sort::{KeySorter, SortTerm, sort_rows, take_rows};
 use crate::exec::text_rows::{append_row, append_value};
 use crate::exec::unique_rows::{UniqueRows, column_collations};
+use crate::row_stream::RowStream;
+use std::cell::RefMut;
 
 /// What a query makes of its rows.
 #[derive(Clone, Copy)]
 pub(in crate::exec) struct Output<'e> {
     pub(in crate::exec) stmt: &'e SelectStmt<'e>,
+    pub(in crate::exec) has_window: bool,
     pub(in crate::exec) items: &'e [ExpandedSelectItem<'e>],
     pub(in crate::exec) columns: &'e [ColumnMeta],
     pub(in crate::exec) aliases: &'e AliasMap<'e>,
@@ -20,10 +25,85 @@ pub(in crate::exec) struct Output<'e> {
     pub(in crate::exec) limit: Option<ResolvedLimit>,
     /// Nothing can fail in a row that `LIMIT` leaves out, so it need not be computed.
     pub(in crate::exec) skips_rows: bool,
-    /// Bytes that the different rows of a `DISTINCT` may take here.
+    /// Bytes that the different rows of a `DISTINCT` may take here, with their keys.
     pub(in crate::exec) max_distinct_bytes: Option<usize>,
     /// Where to leave the rows as text.
     pub(in crate::exec) text: Option<&'e TextRows>,
+    /// Conditions on the finished rows, in the scope of a table of them. A row for which one is
+    /// not true may be left out.
+    pub(in crate::exec) wanted: Option<(&'e QueryScope, &'e [&'e Expr<'e>])>,
+}
+
+/// The compiled conditions of [`Output::wanted`].
+struct Wanted<'e> {
+    env: Env<'e>,
+    filter: RowFilter<'e>,
+    /// Those that need nothing but results of window functions, if the other items can be left out.
+    early: Option<EarlyFilter<'e>>,
+}
+
+struct EarlyFilter<'e> {
+    filter: RowFilter<'e>,
+    /// Positions in the select list and in the row with the results.
+    columns: Vec<(usize, usize)>,
+}
+
+impl<'e> Wanted<'e> {
+    /// `first_result` is where a row begins to have results of window functions.
+    fn new(
+        compiler: &Compiler<'e>,
+        output: &Output<'e>,
+        items: &[Item<'e>],
+        first_result: Option<usize>,
+    ) -> Option<Self> {
+        let (scope, terms) = output.wanted?;
+        let env = Env {
+            scope,
+            outer: None,
+            ..compiler.env
+        };
+        let early = first_result.and_then(|first| {
+            // Computing any other item could fail or give a warning.
+            let columns: Vec<usize> = items
+                .iter()
+                .map(|item| match item {
+                    Item::Column(column) => Some(*column),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            let mut used = BTreeSet::new();
+            let terms: Vec<&Expr<'_>> = terms
+                .iter()
+                .copied()
+                .filter(|&term| {
+                    let compiler = Compiler::new(env);
+                    let is_early = compiler.pred(term).is_some()
+                        && !compiler.interprets.get()
+                        && compiler
+                            .columns
+                            .borrow()
+                            .iter()
+                            .all(|&c| columns[c] >= first);
+                    if is_early {
+                        used.append(&mut compiler.columns.borrow_mut());
+                    }
+                    is_early
+                })
+                .collect();
+            if terms.is_empty() {
+                return None;
+            }
+            Some(EarlyFilter {
+                filter: Compiler::new(env).filter(None, &terms)?,
+                columns: used.into_iter().map(|item| (item, columns[item])).collect(),
+            })
+        });
+        Some(Self {
+            env,
+            filter: Compiler::new(env).filter(None, terms)?,
+            early,
+        })
+    }
 }
 
 /// An item of the select list.
@@ -48,6 +128,8 @@ pub(in crate::exec) struct Projection<'e> {
     keys: Vec<Key<'e>>,
     /// The keys do not need the items of the select list that have to be calculated.
     keys_first: bool,
+    windows: Option<WindowPlan<'e>>,
+    wanted: Option<Wanted<'e>>,
 }
 
 impl Item<'_> {
@@ -83,8 +165,38 @@ fn coalesced(columns: &[usize], row: &RowRef<'_>) -> Result<usize, SqlError> {
 }
 
 impl<'e> Projection<'e> {
-    /// Returns `None` if some part of the query needs more than the row at hand.
+    /// Returns `None` if some part of the query needs more than the row at hand, and a result of
+    /// window functions that can be computed here.
     pub(in crate::exec) fn new(compiler: &Compiler<'e>, output: Output<'e>) -> Option<Self> {
+        if !output.has_window {
+            let plan = Self::of_rows(compiler, output)?;
+            return Some(Self {
+                wanted: Wanted::new(compiler, &output, &plan.items, None),
+                ..plan
+            });
+        }
+        if output.stmt.having.is_some() {
+            return None;
+        }
+        let mut windows = WindowPlan::new(compiler, &output)?;
+        let after = Compiler::after_windows(compiler.env, windows.results());
+        let plan = Self::of_rows(&after, output)?;
+        let columns = if after.interprets.get() {
+            (0..compiler.env.scope.total_cols).collect()
+        } else {
+            after.columns.into_inner().into_iter().collect::<Vec<_>>()
+        };
+        columns.iter().for_each(|&c| drop(compiler.column(c)));
+        windows.keep_columns(columns);
+        let first_result = Some(windows.first_result());
+        Some(Self {
+            wanted: Wanted::new(compiler, &output, &plan.items, first_result),
+            windows: Some(windows),
+            ..plan
+        })
+    }
+
+    fn of_rows(compiler: &Compiler<'e>, output: Output<'e>) -> Option<Self> {
         let Output { stmt, order, .. } = output;
         if let Some(having) = &stmt.having
             && !is_per_row(having)
@@ -135,6 +247,8 @@ impl<'e> Projection<'e> {
             items,
             keys,
             keys_first,
+            windows: None,
+            wanted: None,
         })
     }
 
@@ -221,14 +335,58 @@ enum Rows {
     Text(WireTextRowBatch),
 }
 
+/// The rows of a `DISTINCT` that have come already.
+struct SeenRows {
+    collations: Vec<Collation>,
+    kinds: Vec<Option<KeyKind>>,
+    rows: KeyTable,
+    /// The key of the row at hand.
+    key: Vec<u8>,
+    memory: Charge,
+}
+
+impl SeenRows {
+    fn new(columns: &[ColumnMeta], ctx: EvalCtx<'_>) -> Self {
+        Self {
+            collations: column_collations(columns),
+            kinds: vec![None; columns.len()],
+            rows: KeyTable::default(),
+            key: Vec::new(),
+            memory: memory_charge(ctx),
+        }
+    }
+
+    /// Whether the row is new, or `None` if it has a value that has no key.
+    fn insert(&mut self, row: &[EvalValue<'_>]) -> Result<Option<bool>, SqlError> {
+        self.key.clear();
+        let mut columns = row.iter().zip(&self.collations).zip(&mut self.kinds);
+        if !columns.all(|((v, &collation), kind)| append_key(v, collation, kind, &mut self.key)) {
+            return Ok(None);
+        }
+        let Some((_, is_new)) = self.rows.insert(&self.key) else {
+            return Ok(None);
+        };
+        if is_new {
+            self.memory.grow_to(self.rows.bytes())?;
+        }
+        Ok(Some(is_new))
+    }
+}
+
 /// The result of a query while its rows come in.
 pub(in crate::exec) struct ProjectedRows<'p, 'e> {
     plan: &'p Projection<'e>,
+    /// The rows so far, if they have to be complete for the window functions.
+    windows: Option<WindowRows<'p, 'e>>,
     rows: Rows,
-    /// The rows of a `DISTINCT`, in place of `rows`.
+    /// For a `DISTINCT` of values that have keys.
+    seen: Option<SeenRows>,
+    /// The rows of any other `DISTINCT`, in place of `rows`.
     unique: Option<UniqueRows>,
-    /// `ORDER BY` without `DISTINCT`.
+    /// `ORDER BY`, unless `unique` is in use.
     sorter: Option<KeySorter<'p>>,
+    /// Where rows go at once instead of to `rows`.
+    client: Option<RefMut<'e, RowStream>>,
     /// Rows that passed `HAVING`.
     arrived: usize,
     /// Bytes that the values take.
@@ -246,9 +404,14 @@ pub(in crate::exec) struct Projected {
 
 impl<'p, 'e> ProjectedRows<'p, 'e> {
     pub(in crate::exec) fn new(plan: &'p Projection<'e>, ctx: EvalCtx<'p>) -> Self {
-        let distinct = plan.output.stmt.distinct;
+        let Output { stmt, columns, .. } = plan.output;
+        let has_json = columns.iter().any(|c| c.col_type == ColumnType::Json);
+        let seen = (stmt.distinct && !has_json).then(|| SeenRows::new(columns, ctx));
+        let unique =
+            (stmt.distinct && has_json).then(|| UniqueRows::new(column_collations(columns)));
         Self {
             plan,
+            windows: plan.windows.as_ref().map(|w| WindowRows::new(w, ctx)),
             rows: match plan.output.text {
                 Some(_) => Rows::Text(WireTextRowBatch {
                     arena: Vec::new(),
@@ -256,13 +419,45 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
                 }),
                 None => Rows::Values(Vec::new()),
             },
-            unique: distinct.then(|| UniqueRows::new(column_collations(plan.output.columns))),
-            sorter: (!plan.keys.is_empty() && !distinct)
+            sorter: (!plan.keys.is_empty() && unique.is_none())
                 .then(|| KeySorter::new(plan.output.order, plan.keep(), ctx)),
+            seen,
+            unique,
+            client: None,
             arrived: 0,
             bytes: 0,
             charge: memory_charge(ctx),
         }
+    }
+
+    /// Sends rows to the client as they come, if that is possible. Only for a caller that will not
+    /// give up once it has added a row.
+    pub(super) fn send_at_once(&mut self) {
+        let is_final = self.windows.is_none()
+            && self.seen.is_none()
+            && self.unique.is_none()
+            && self.sorter.is_none();
+        if is_final {
+            self.client = self.plan.output.text.and_then(TextRows::stream);
+        }
+    }
+
+    /// Writes the select list of `row` to the client.
+    fn send(&mut self, row: &RowRef<'_>, env: &Env<'_>) -> Result<(), SqlError> {
+        let Some(client) = &mut self.client else {
+            return Ok(());
+        };
+        let columns = self.plan.output.columns;
+        client.row(columns, |out| {
+            for (item, meta) in self.plan.items.iter().zip(columns) {
+                append_value(out, Some(meta), &item.eval(row, env)?);
+            }
+            Ok::<(), SqlError>(())
+        })?;
+        if client.is_broken() {
+            return Err(SqlError::query_interrupted());
+        }
+        self.charge.grow_to(client.pending())
     }
 
     pub(in crate::exec) fn add(
@@ -273,6 +468,14 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         let plan = self.plan;
         if plan.output.limit.is_some_and(|limit| limit.count == 0) {
             return Ok(Added::Enough);
+        }
+        if let Some(windows) = &mut self.windows {
+            let supported = windows.add(row, env)?;
+            return Ok(if supported {
+                Added::More
+            } else {
+                Added::Unsupported
+            });
         }
         if let Some(having) = &plan.output.stmt.having {
             let passes = eval_bool_with_upsert(
@@ -291,15 +494,22 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
             }
         }
         self.arrived += 1;
+        if self.seen.is_some() {
+            return self.add_unseen(row, env);
+        }
         if self.unique.is_some() {
             return self.add_distinct(row, env);
         }
         if self.sorter.is_some() {
-            return self.add_sorted(row, env);
+            return self.add_sorted(row, env, None);
         }
         let offset = plan.output.limit.map_or(0, |limit| limit.offset);
         if self.arrived > offset {
-            self.compute(row, env)?;
+            if self.client.is_some() {
+                self.send(row, env)?;
+            } else {
+                self.compute(row, env)?;
+            }
         }
         Ok(match plan.keep() {
             Some(keep) if self.arrived >= keep => Added::Enough,
@@ -319,12 +529,21 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
                         column => column.store(&EvalValue::Null, row)?,
                     });
                 }
+                if let Some(wanted) = &self.plan.wanted
+                    && !wanted.filter.matches(&RowRef::values(&out), &wanted.env)?
+                {
+                    return Ok(());
+                }
                 rows.push(out);
             }
             Rows::Text(batch) => {
                 let start = batch.arena.len();
                 for (item, meta) in items.iter().zip(self.plan.output.columns) {
-                    append_value(&mut batch.arena, Some(meta), &item.eval(row, env)?);
+                    if let Item::Column(column) = item {
+                        row.append_text(*column, meta, &mut batch.arena)?;
+                    } else {
+                        append_value(&mut batch.arena, Some(meta), &item.eval(row, env)?);
+                    }
                 }
                 batch.rows.push((start, batch.arena.len() - start));
             }
@@ -366,6 +585,53 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         }
     }
 
+    /// Adds a row unless one that is equal has come before.
+    fn add_unseen(&mut self, row: &RowRef<'_>, env: &Env<'_>) -> Result<Added, SqlError> {
+        let (plan, Some(seen)) = (self.plan, &mut self.seen) else {
+            return Ok(Added::Unsupported);
+        };
+        let items = plan.items.as_slice();
+        let mut few = [const { EvalValue::Null }; 4];
+        let many: Vec<EvalValue<'_>>;
+        let values: &[EvalValue<'_>] = if let Some(few) = few.get_mut(..items.len()) {
+            for (value, item) in few.iter_mut().zip(items) {
+                *value = with_all_digits(item.eval(row, env)?);
+            }
+            few
+        } else {
+            let values = items.iter().map(|item| item.eval(row, env));
+            many = values
+                .map(|value| value.map(with_all_digits))
+                .collect::<Result<_, _>>()?;
+            &many
+        };
+        match seen.insert(values)? {
+            Some(true) => {}
+            Some(false) => return Ok(Added::More),
+            None => return Ok(Added::Unsupported),
+        }
+        let (count, key_bytes) = (seen.rows.len(), seen.rows.bytes());
+        if self.sorter.is_some() {
+            if self.add_sorted(row, env, Some(values))? == Added::Unsupported {
+                return Ok(Added::Unsupported);
+            }
+        } else if count > plan.output.limit.map_or(0, |limit| limit.offset) {
+            self.push(values, row)?;
+        }
+        let bytes = match &self.rows {
+            Rows::Values(_) => self.bytes,
+            Rows::Text(batch) => text_bytes(batch),
+        };
+        let max_bytes = plan.output.max_distinct_bytes;
+        if max_bytes.is_some_and(|max| key_bytes + bytes > max) {
+            return Ok(Added::Unsupported);
+        }
+        Ok(match plan.keep() {
+            Some(keep) if plan.keys.is_empty() && count >= keep => Added::Enough,
+            _ => Added::More,
+        })
+    }
+
     fn add_distinct(&mut self, row: &RowRef<'_>, env: &Env<'_>) -> Result<Added, SqlError> {
         let (plan, Some(unique)) = (self.plan, &mut self.unique) else {
             return Ok(Added::Unsupported);
@@ -382,7 +648,7 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
                 .collect::<Result<_, _>>()?;
             &many
         };
-        if unique.find(values)?.is_some() {
+        if !unique.is_new(values)? {
             return Ok(Added::More);
         }
         let items = plan.items.iter().zip(values);
@@ -393,7 +659,7 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         // The row and its key.
         self.charge.add(bytes.saturating_mul(2))?;
         self.bytes += bytes;
-        unique.add(stored)?;
+        unique.push(stored);
         if plan
             .output
             .max_distinct_bytes
@@ -407,23 +673,30 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         })
     }
 
-    fn add_sorted(&mut self, row: &RowRef<'_>, env: &Env<'_>) -> Result<Added, SqlError> {
+    /// Adds a row to those that will be sorted. The values of its select list are given if they
+    /// have been computed.
+    fn add_sorted(
+        &mut self,
+        row: &RowRef<'_>,
+        env: &Env<'_>,
+        values: Option<&[EvalValue<'_>]>,
+    ) -> Result<Added, SqlError> {
         let (plan, Some(sorter)) = (self.plan, &mut self.sorter) else {
             return Ok(Added::Unsupported);
         };
-        let values: Option<Vec<EvalValue<'_>>> = if plan.keys_first {
-            None
-        } else {
+        let computed: Vec<EvalValue<'_>>;
+        let values = if values.is_none() && !plan.keys_first {
             let items = plan.items.iter();
-            Some(
-                items
-                    .map(|item| item.eval(row, env))
-                    .collect::<Result<_, _>>()?,
-            )
+            computed = items
+                .map(|item| item.eval(row, env))
+                .collect::<Result<_, _>>()?;
+            Some(computed.as_slice())
+        } else {
+            values
         };
         sorter.start();
         for (term, key) in plan.keys.iter().enumerate() {
-            let value = match (key, &values) {
+            let value = match (key, values) {
                 (Key::Item(i), Some(values)) => values[*i].reborrow(),
                 (Key::Item(i), None) => plan.items[*i].eval(row, env)?,
                 (Key::Expr(node, span), _) => node.eval(row, env)?.into_result(*span)?,
@@ -449,7 +722,7 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         };
         let left = sorter.push(number)?.then(|| sorter.renumber());
         match values {
-            Some(values) => self.push(&values, row)?,
+            Some(values) => self.push(values, row)?,
             None => self.compute(row, env)?,
         }
         if let Some(left) = left {
@@ -481,8 +754,35 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
         }
     }
 
-    /// The rows of the result, unless they were wanted as text.
-    pub(in crate::exec) fn finish(self, ctx: EvalCtx<'_>) -> Result<Projected, SqlError> {
+    /// The rows of the result, unless they were wanted as text. `None` if the general path has to
+    /// do this query.
+    pub(in crate::exec) fn finish(mut self, env: &Env<'_>) -> Result<Option<Projected>, SqlError> {
+        if let Some(windows) = self.windows.take() {
+            let mut added = Added::More;
+            let wanted = self.plan.wanted.as_ref();
+            let early = wanted.and_then(|wanted| Some((wanted.early.as_ref()?, &wanted.env)));
+            let mut out = vec![Value::Null; self.plan.items.len()];
+            let is_wanted = |row: &[Value]| {
+                let Some((early, env)) = early else {
+                    return Ok(true);
+                };
+                for &(item, column) in &early.columns {
+                    out[item] = row[column].clone();
+                }
+                early.filter.matches(&RowRef::values(&out), env)
+            };
+            windows.finish(is_wanted, |row| {
+                added = self.add(row, env)?;
+                Ok(added == Added::More)
+            })?;
+            if added == Added::Unsupported {
+                return Ok(None);
+            }
+        }
+        self.result(env.ctx).map(Some)
+    }
+
+    fn result(self, ctx: EvalCtx<'_>) -> Result<Projected, SqlError> {
         let plan = self.plan;
         let limit = plan.output.limit;
         let (offset, count) = limit.map_or((0, usize::MAX), |limit| (limit.offset, limit.count));
@@ -538,6 +838,14 @@ impl<'p, 'e> ProjectedRows<'p, 'e> {
             }
         }
         Ok(projected)
+    }
+}
+
+/// A value as the temporary table for a `DISTINCT` prints it.
+fn with_all_digits(value: EvalValue<'_>) -> EvalValue<'_> {
+    match value {
+        EvalValue::Decimal(d) => EvalValue::Decimal(d.with_all_digits()),
+        value => value,
     }
 }
 

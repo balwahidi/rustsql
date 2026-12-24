@@ -42,8 +42,8 @@ use crate::storage::pager::{
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, FileWalStore, PitrRecoveryReport, PitrTarget,
     RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore,
-    inspect_wal_bytes, list_archived_segments, mark_wal_archive, prune_wal_archive,
-    read_wal_archive_marker, verify_wal_archive,
+    check_log_present, inspect_wal_bytes, list_archived_segments, mark_wal_archive,
+    prune_wal_archive, read_wal_archive_marker, verify_wal_archive,
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
@@ -66,8 +66,11 @@ pub const BACKUP_FORMAT_VERSION_V1: u32 = 1;
 /// Legacy Block A–B3 backup manifest format version (Block A+ flags + composite PK digest).
 pub const BACKUP_FORMAT_VERSION_V2: u32 = 2;
 
-/// Current backup manifest JSON schema version (collision-free multi-DB table digest keys).
-pub const BACKUP_FORMAT_VERSION: u32 = 3;
+/// Backup manifest format with collision-free multi-DB table digest keys.
+pub const BACKUP_FORMAT_VERSION_V3: u32 = 3;
+/// Current backup manifest format: row digests leave out `VIRTUAL` columns, which are computed when
+/// a row is read and can have other values in a later version.
+pub const BACKUP_FORMAT_VERSION: u32 = 4;
 
 /// Maximum SQL statement byte budget used during logical dump import. A dump writes binary values
 /// in hex, so the statement for a value the server took is up to twice as long as the value.
@@ -227,6 +230,8 @@ pub struct PitrRestoreReport {
     pub table_digests: BTreeMap<String, TableDigest>,
     pub integrity_ok: bool,
     pub fk_integrity_ok: bool,
+    /// Empty if `fk_integrity_ok`.
+    pub broken_foreign_keys: Vec<BrokenForeignKey>,
     pub verified: bool,
 }
 
@@ -264,7 +269,8 @@ impl fmt::Display for PitrRestoreReport {
         writeln!(f, "total_rows: {}", self.total_rows)?;
         writeln!(f, "integrity_ok: {}", self.integrity_ok)?;
         writeln!(f, "fk_integrity_ok: {}", self.fk_integrity_ok)?;
-        writeln!(f, "verified: {}", self.verified)
+        writeln!(f, "verified: {}", self.verified)?;
+        write_broken_foreign_keys(f, &self.broken_foreign_keys)
     }
 }
 
@@ -310,6 +316,8 @@ pub struct RestoreReport {
     pub table_digests: BTreeMap<String, TableDigest>,
     pub integrity_ok: bool,
     pub fk_integrity_ok: bool,
+    /// Empty if `fk_integrity_ok`.
+    pub broken_foreign_keys: Vec<BrokenForeignKey>,
     pub verified: bool,
 }
 
@@ -322,7 +330,8 @@ impl fmt::Display for RestoreReport {
         writeln!(f, "total_rows: {}", self.total_rows)?;
         writeln!(f, "integrity_ok: {}", self.integrity_ok)?;
         writeln!(f, "fk_integrity_ok: {}", self.fk_integrity_ok)?;
-        writeln!(f, "verified: {}", self.verified)
+        writeln!(f, "verified: {}", self.verified)?;
+        write_broken_foreign_keys(f, &self.broken_foreign_keys)
     }
 }
 
@@ -388,6 +397,50 @@ pub struct ForeignKeyViolation {
     pub parent_table: String,
     pub parent_column: String,
     pub orphan_value: String,
+}
+
+/// A foreign key that the rows of a backup break. `SET foreign_key_checks = 0` allows such rows, so
+/// they are no damage: backups and restores report them and go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenForeignKey {
+    pub child_table: String,
+    pub fk_name: String,
+    pub child_columns: String,
+    pub parent_table: String,
+    pub parent_columns: String,
+    /// Rows without their parent row; 0 if the key as a whole has a [`Self::problem`].
+    pub rows: u64,
+    /// Why the rows cannot be checked.
+    pub problem: Option<&'static str>,
+}
+
+impl fmt::Display for BrokenForeignKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "foreign key '{}' of {}: ",
+            self.fk_name, self.child_table
+        )?;
+        match self.problem {
+            Some(problem) => write!(f, "{problem}")?,
+            None => write!(f, "{} row(s) without a parent row", self.rows)?,
+        }
+        write!(
+            f,
+            " ({}) -> {} ({})",
+            self.child_columns, self.parent_table, self.parent_columns
+        )
+    }
+}
+
+fn write_broken_foreign_keys(
+    f: &mut fmt::Formatter<'_>,
+    broken: &[BrokenForeignKey],
+) -> fmt::Result {
+    for key in broken {
+        writeln!(f, "warning: {key}")?;
+    }
+    Ok(())
 }
 
 /// Full storage + referential integrity report produced by `integrity_check`.
@@ -946,6 +999,7 @@ fn open_readonly_catalog_internal(
         )));
     }
 
+    check_log_present(dir).map_err(SqlError::from)?;
     let wal_store = ReadOnlyFileWalStore::open_if_exists(&dir.join(WAL_FILE_NAME))?;
     let page_store = ReadOnlyFileOverlayPageStore::new(db_file, base_raw_len, lock_file);
     let (store, report) = PersistentStore::open_with_stores(
@@ -1477,6 +1531,15 @@ fn compute_table_digests_for_version(
             hash_logical_schema(&schema)
         };
         let mut rows = scan_catalog_table_rows(catalog, &name)?;
+        if format_version > BACKUP_FORMAT_VERSION_V3 && schema.has_virtual_column() {
+            for row in &mut rows {
+                for (value, column) in row.iter_mut().zip(&schema.columns) {
+                    if column.is_virtual() {
+                        *value = Value::Null;
+                    }
+                }
+            }
+        }
         rows.sort();
 
         let mut rh = Sha256::new();
@@ -1490,16 +1553,8 @@ fn compute_table_digests_for_version(
         }
         let rows_sha256 = hex_lower(&rh.finalize());
 
-        let digest_key = if format_version <= BACKUP_FORMAT_VERSION_V2 {
-            match name.split_once(TABLE_KEY_SEP) {
-                Some((db, tbl)) => format!("{db}.{tbl}"),
-                None => name.clone(),
-            }
-        } else {
-            format_storage_key_for_stats(&name)
-        };
         digests.insert(
-            digest_key,
+            table_digest_key(&name, format_version),
             TableDigest {
                 schema_sha256,
                 rows_sha256,
@@ -1511,15 +1566,110 @@ fn compute_table_digests_for_version(
     Ok(digests)
 }
 
+/// The digests of the tables, if they are the ones of the backup.
+fn check_table_digests(
+    catalog: &mut Catalog,
+    manifest: &BackupManifest,
+    what: &str,
+) -> Result<BTreeMap<String, TableDigest>, SqlError> {
+    let mut actual = compute_table_digests_for_version(catalog, manifest.format_version)?;
+    if manifest.format_version <= BACKUP_FORMAT_VERSION_V3 {
+        // These include the values that the older version computed for `VIRTUAL` columns. The rows
+        // themselves are also covered by the checksum of the database file.
+        let names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
+        for name in names {
+            if !catalog.get_schema(&name)?.has_virtual_column() {
+                continue;
+            }
+            let key = table_digest_key(&name, manifest.format_version);
+            if let (Some(actual), Some(expected)) =
+                (actual.get_mut(&key), manifest.table_digests.get(&key))
+            {
+                actual.rows_sha256.clone_from(&expected.rows_sha256);
+            }
+        }
+    }
+    if actual != manifest.table_digests {
+        return Err(SqlError::storage(format!(
+            "{what} table schema/row digests do not match backup manifest"
+        )));
+    }
+    Ok(actual)
+}
+
+fn table_digest_key(name: &str, format_version: u32) -> String {
+    if format_version <= BACKUP_FORMAT_VERSION_V2 {
+        match name.split_once(TABLE_KEY_SEP) {
+            Some((db, tbl)) => format!("{db}.{tbl}"),
+            None => name.to_owned(),
+        }
+    } else {
+        format_storage_key_for_stats(name)
+    }
+}
+
 /// Verifies every declared foreign key across all tables in `catalog`.
 pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolation>, SqlError> {
-    verify_fk_inner(catalog, None)
+    let mut violations = Vec::new();
+    verify_fk_inner(catalog, None, &mut |found| match found {
+        FkFinding::Rows(violation, _) | FkFinding::Problem(violation, _) => {
+            violations.push(violation);
+            Ok(())
+        }
+        FkFinding::Incompatible(_, error) => Err(error),
+    })?;
+    Ok(violations)
+}
+
+/// The foreign keys that the rows of `catalog` break, one entry for each however many rows it is.
+fn broken_foreign_keys(
+    catalog: &mut Catalog,
+    hot: Option<(&Path, BackupCancel<'_>)>,
+) -> Result<Vec<BrokenForeignKey>, SqlError> {
+    let mut broken: Vec<BrokenForeignKey> = Vec::new();
+    verify_fk_inner(catalog, hot, &mut |found| {
+        let (at, rows, problem) = match found {
+            FkFinding::Rows(at, rows) => (at, rows, None),
+            FkFinding::Problem(at, problem) => (at, 0, Some(problem)),
+            FkFinding::Incompatible(at, _) => (at, 0, Some("the columns have incompatible types")),
+        };
+        // The rows of one key come one after the other.
+        if let Some(last) = broken.last_mut()
+            && last.child_table == at.child_table
+            && last.fk_name == at.fk_name
+        {
+            last.rows += rows;
+            return Ok(());
+        }
+        broken.push(BrokenForeignKey {
+            child_table: at.child_table,
+            fk_name: at.fk_name,
+            child_columns: at.child_column,
+            parent_table: at.parent_table,
+            parent_columns: at.parent_column,
+            rows,
+            problem,
+        });
+        Ok(())
+    })?;
+    Ok(broken)
+}
+
+/// What the check of a foreign key found.
+enum FkFinding {
+    /// So many rows without a parent row.
+    Rows(ForeignKeyViolation, u64),
+    /// Nothing to compare the rows with.
+    Problem(ForeignKeyViolation, &'static str),
+    /// Columns that cannot be compared.
+    Incompatible(ForeignKeyViolation, SqlError),
 }
 
 fn verify_fk_inner(
     catalog: &mut Catalog,
     hot: Option<(&Path, BackupCancel<'_>)>,
-) -> Result<Vec<ForeignKeyViolation>, SqlError> {
+    report: &mut dyn FnMut(FkFinding) -> Result<(), SqlError>,
+) -> Result<(), SqlError> {
     let eff_default = catalog.effective_default_db().to_owned();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
     let mut schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
@@ -1527,7 +1677,6 @@ fn verify_fk_inner(
         schemas.insert(name.clone(), catalog.get_schema(name)?.clone());
     }
 
-    let mut violations = Vec::new();
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum FkColKeyMode {
         Int,
@@ -1671,7 +1820,7 @@ fn verify_fk_inner(
                     })
                 });
             let Some((parent_key, parent_schema)) = parent_found else {
-                violations.push(ForeignKeyViolation {
+                let violation = ForeignKeyViolation {
                     child_table: child_display.clone(),
                     fk_name: fk.name.clone(),
                     child_column: child_col_name,
@@ -1681,14 +1830,24 @@ fn verify_fk_inner(
                     },
                     parent_column: parent_col_disp,
                     orphan_value: "<missing parent table>".to_owned(),
-                });
+                };
+                report(FkFinding::Problem(violation, "the parent table is missing"))?;
                 continue;
             };
             let parent_display = format_storage_key_for_stats(parent_key);
+            let violation = |parent_column: String, orphan_value: String| ForeignKeyViolation {
+                child_table: child_display.clone(),
+                fk_name: fk.name.clone(),
+                child_column: child_col_name.clone(),
+                parent_table: parent_display.clone(),
+                parent_column,
+                orphan_value,
+            };
 
             let mut pcol_indices = Vec::with_capacity(fk.ref_columns.len());
             let mut pcol_names = Vec::with_capacity(fk.ref_columns.len());
             let mut missing_col = None;
+            let mut incompatible = None;
             for (pos, rc) in fk.ref_columns.iter().enumerate() {
                 if let Some((pidx, pcol)) = parent_schema.find_column(rc) {
                     // A forward reference can bypass DDL collation checks during import.
@@ -1698,12 +1857,13 @@ fn verify_fk_inner(
                             && pcol.col_type.is_text_like()
                             && child.collation != pcol.collation
                         {
-                            return Err(SqlError::foreign_key_incompatible_types(
+                            incompatible = Some(SqlError::foreign_key_incompatible_types(
                                 &child.name,
                                 &parent_display,
                                 &pcol.name,
                                 None,
                             ));
+                            break;
                         }
                     }
                     pcol_indices.push(pidx);
@@ -1712,6 +1872,11 @@ fn verify_fk_inner(
                     missing_col = Some(rc.clone());
                     break;
                 }
+            }
+            if let Some(error) = incompatible {
+                let at = violation(parent_col_disp, "<incompatible types>".to_owned());
+                report(FkFinding::Incompatible(at, error))?;
+                continue;
             }
             if let Some((dir, cancel)) = hot
                 && missing_col.is_none()
@@ -1726,33 +1891,36 @@ fn verify_fk_inner(
                         )
                     })
                 {
-                    return Err(SqlError::storage(format!(
-                        "hot backup failed foreign key integrity check: {child_display}.{} has incompatible column types",
+                    let error = SqlError::storage(format!(
+                        "{child_display}.{} has incompatible column types",
                         fk.name
-                    )));
+                    ));
+                    let at = violation(parent_col_disp, "<incompatible types>".to_owned());
+                    report(FkFinding::Incompatible(at, error))?;
+                    continue;
                 }
                 let store = catalog
                     .persistent_store_mut()
                     .ok_or_else(|| SqlError::storage("expected persistent backup"))?;
-                backup_sort::check_fk(
+                let orphans = backup_sort::count_orphans(
                     store,
                     dir,
                     cancel,
                     (parent_key, &pcol_indices),
                     (child_key, &fk.columns),
-                    &fk.name,
                 )?;
+                if orphans > 0 {
+                    // Sorted keys, whose values do not say more than the number.
+                    report(FkFinding::Rows(
+                        violation(parent_col_disp, String::new()),
+                        orphans,
+                    ))?;
+                }
                 continue;
             }
             if let Some(mc) = missing_col {
-                violations.push(ForeignKeyViolation {
-                    child_table: child_display.clone(),
-                    fk_name: fk.name.clone(),
-                    child_column: child_col_name,
-                    parent_table: parent_display,
-                    parent_column: mc,
-                    orphan_value: "<missing parent column>".to_owned(),
-                });
+                let at = violation(mc, "<missing parent column>".to_owned());
+                report(FkFinding::Problem(at, "a parent column is missing"))?;
                 continue;
             }
 
@@ -1797,20 +1965,16 @@ fn verify_fk_inner(
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    violations.push(ForeignKeyViolation {
-                        child_table: child_display.clone(),
-                        fk_name: fk.name.clone(),
-                        child_column: child_col_name.clone(),
-                        parent_table: parent_display.clone(),
-                        parent_column: pcol_joined.clone(),
-                        orphan_value: orphan_val,
-                    });
+                    report(FkFinding::Rows(
+                        violation(pcol_joined.clone(), orphan_val),
+                        1,
+                    ))?;
                 }
             }
         }
     }
 
-    Ok(violations)
+    Ok(())
 }
 
 // ============================================================================
@@ -2079,11 +2243,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         let mut rows = sim_rows.clone();
                         for row in &mut rows {
                             row.push(Value::Null);
-                            crate::exec::compute_generated_columns(
-                                &prospective,
-                                row,
-                                config.strict_mode,
-                            )?;
+                            crate::exec::compute_added_column(&prospective, row, &config)?;
                         }
                         if col_ast.unique {
                             let index =
@@ -2585,6 +2745,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             } => {
                 let (built_parts, col_indices) = match crate::session::validate_index_key_parts(
                     &sim_schema,
+                    name.as_ref(),
                     key_parts,
                     *kind,
                     false,
@@ -4165,6 +4326,7 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
     };
     if format_version != BACKUP_FORMAT_VERSION_V1
         && format_version != BACKUP_FORMAT_VERSION_V2
+        && format_version != BACKUP_FORMAT_VERSION_V3
         && format_version != BACKUP_FORMAT_VERSION
     {
         return Err(SqlError::storage(format!(
@@ -4360,6 +4522,15 @@ pub fn backup_data_dir_with_wal_archive(
     backup_dir: impl AsRef<Path>,
     wal_archive_dir: Option<&Path>,
 ) -> Result<BackupManifest, SqlError> {
+    backup_data_dir_with_report(src_dir, backup_dir, wal_archive_dir).map(|(manifest, _)| manifest)
+}
+
+/// As [`backup_data_dir_with_wal_archive`], and names the foreign keys that the copied rows break.
+pub fn backup_data_dir_with_report(
+    src_dir: impl AsRef<Path>,
+    backup_dir: impl AsRef<Path>,
+    wal_archive_dir: Option<&Path>,
+) -> Result<(BackupManifest, Vec<BrokenForeignKey>), SqlError> {
     let src = src_dir.as_ref();
     let dst = backup_dir.as_ref();
 
@@ -4447,6 +4618,7 @@ pub fn backup_data_dir_with_wal_archive(
     } else {
         check_restore_marker(src, false)?;
         _source_lock = acquire_shared_dir_lock(src)?;
+        check_log_present(src)?;
     }
 
     // 2. Copy rustsql.db and rustsql.wal into fresh backup_dir and hash every copied file.
@@ -4465,7 +4637,7 @@ pub fn backup_data_dir_with_wal_archive(
         copy_and_sync_file(&src_wal, &dst_wal)?;
     }
 
-    let ((table_digests, total_rows), backup_lsn) = match checkpointed {
+    let (verified, backup_lsn) = match checkpointed {
         Some(digests) => (digests, read_db_superblock(&dst_db)?.checkpoint_lsn),
         None => {
             // Replay the copied WAL into the copied database, then verify the copy.
@@ -4506,8 +4678,8 @@ pub fn backup_data_dir_with_wal_archive(
     let manifest = BackupManifest {
         format_version: BACKUP_FORMAT_VERSION,
         file_sha256,
-        table_digests,
-        total_rows,
+        table_digests: verified.digests,
+        total_rows: verified.total_rows,
         verified: false,
         backup_lsn: Some(backup_lsn),
         wal_generation,
@@ -4537,33 +4709,34 @@ pub fn backup_data_dir_with_wal_archive(
     })?;
     sync_dir_if_unix(dst)?;
 
-    Ok(manifest)
+    Ok((manifest, verified.broken_foreign_keys))
+}
+
+/// What [`verify_and_digest`] found in the data of a backup.
+struct Verified {
+    digests: BTreeMap<String, TableDigest>,
+    total_rows: u64,
+    broken_foreign_keys: Vec<BrokenForeignKey>,
 }
 
 /// Integrity and foreign-key check, then per-table digests and the total row count.
-fn verify_and_digest(
-    catalog: &mut Catalog,
-) -> Result<(BTreeMap<String, TableDigest>, u64), SqlError> {
+fn verify_and_digest(catalog: &mut Catalog) -> Result<Verified, SqlError> {
     catalog.verify_integrity().map_err(SqlError::from)?;
-    let fk_violations = verify_foreign_keys(catalog)?;
-    if !fk_violations.is_empty() {
-        return Err(SqlError::storage(format!(
-            "refusing to back up database with {} foreign key violation(s) (first: {}.{} value '{}')",
-            fk_violations.len(),
-            fk_violations[0].child_table,
-            fk_violations[0].child_column,
-            fk_violations[0].orphan_value
-        )));
-    }
+    let broken_foreign_keys = broken_foreign_keys(catalog, None)?;
     let digests = compute_table_digests(catalog)?;
     let total_rows = digests.values().map(|d| d.row_count).sum();
-    Ok((digests, total_rows))
+    Ok(Verified {
+        digests,
+        total_rows,
+        broken_foreign_keys,
+    })
 }
 
 /// Summary returned by [`hot_backup_shared_catalog`] and `BACKUP DATABASE TO '<dir>'`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotBackupReport {
     pub manifest: BackupManifest,
+    pub broken_foreign_keys: Vec<BrokenForeignKey>,
     pub output_dir: PathBuf,
     pub bytes_copied: u64,
     pub wal_segments_replayed: usize,
@@ -4592,7 +4765,8 @@ impl fmt::Display for HotBackupReport {
         writeln!(f, "wal_segments_replayed: {}", self.wal_segments_replayed)?;
         writeln!(f, "replayed_txs: {}", self.replayed_txs)?;
         writeln!(f, "replayed_pages: {}", self.replayed_pages)?;
-        writeln!(f, "duration_ms: {}", self.duration_ms)
+        writeln!(f, "duration_ms: {}", self.duration_ms)?;
+        write_broken_foreign_keys(f, &self.broken_foreign_keys)
     }
 }
 
@@ -5463,7 +5637,7 @@ pub(crate) fn hot_backup_with_deadline(
     // Open strictly read-only in-memory overlay so verification never mutates rustsql.db,
     // never writes frames into rustsql.wal (preserving PITR chaining at end_wal_gen), and never
     // creates rustsql.lock inside the backup directory.
-    let (table_digests, total_rows) = {
+    let (table_digests, total_rows, broken_foreign_keys) = {
         check_backup_cancelled(cancel)?;
         let (mut ro_catalog, _rec) =
             open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
@@ -5471,21 +5645,12 @@ pub(crate) fn hot_backup_with_deadline(
         check_backup_cancelled(cancel)?;
         let sort_dir = work.join(".verify");
         create_dir_private(&sort_dir).map_err(StorageError::from)?;
-        let fk_violations = verify_fk_inner(&mut ro_catalog, Some((&sort_dir, cancel)))?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "hot backup failed foreign key integrity check ({} violation(s); first: {}.{} value '{}')",
-                fk_violations.len(),
-                fk_violations[0].child_table,
-                fk_violations[0].child_column,
-                fk_violations[0].orphan_value
-            )));
-        }
+        let broken = broken_foreign_keys(&mut ro_catalog, Some((&sort_dir, cancel)))?;
         check_backup_cancelled(cancel)?;
         let digests = backup_sort::digests(&mut ro_catalog, &sort_dir, cancel)?;
         fs::remove_dir(&sort_dir).map_err(StorageError::from)?;
         let rows = digests.values().map(|d| d.row_count).sum();
-        (digests, rows)
+        (digests, rows, broken)
     };
 
     let mut file_sha256 = BTreeMap::new();
@@ -5525,6 +5690,7 @@ pub(crate) fn hot_backup_with_deadline(
     let duration_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     Ok(HotBackupReport {
         manifest,
+        broken_foreign_keys,
         output_dir: out,
         bytes_copied,
         wal_segments_replayed,
@@ -5542,7 +5708,8 @@ fn write_fresh_wal_header(dst: &Path, wal_generation: u64) -> Result<(), SqlErro
 }
 
 /// Restores a snapshot backup from `backup_dir` into a fresh empty `target_dir`, failing closed on
-/// non-empty targets, SHA-256 mismatch, page/B+tree/WAL corruption, FK violations, or digest drift.
+/// non-empty targets, SHA-256 mismatch, page/B+tree/WAL corruption, or digest drift. Broken foreign keys
+/// are reported.
 ///
 /// After verifying integrity and durably checkpointing recovered pages, forks the restored database
 /// onto a fresh distinct 128-bit `timeline_id` and resets `rustsql.wal` cleanly so future writes
@@ -5612,27 +5779,19 @@ pub fn restore_backup(
     for filename in manifest.file_sha256.keys() {
         copy_and_sync_file(&src.join(filename), &work.join(filename))?;
     }
+    // A backup made without a log needs none: its digests, checked below, are of the database file.
+    if !manifest.file_sha256.contains_key(WAL_FILE_NAME) {
+        write_fresh_wal_header(work, manifest.wal_generation.unwrap_or(1))?;
+    }
     sync_dir_if_unix(work)?;
 
     // 3. Open staged catalog (running full WAL recovery), verify page/B+tree/index integrity,
     //    verify FK referential integrity, assert 100% digest match, and durably checkpoint!
-    let (actual_digests, actual_total_rows) = {
+    let (actual_digests, actual_total_rows, broken_foreign_keys) = {
         let mut catalog = Catalog::open(work)?;
         catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "restored database failed foreign key integrity check ({} violations)",
-                fk_violations.len()
-            )));
-        }
-        let actual_digests =
-            compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
-        if actual_digests != manifest.table_digests {
-            return Err(SqlError::storage(
-                "restored database table schema/row digests do not match backup manifest",
-            ));
-        }
+        let broken = broken_foreign_keys(&mut catalog, None)?;
+        let actual_digests = check_table_digests(&mut catalog, &manifest, "restored database")?;
         let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
         if actual_total_rows != manifest.total_rows {
             return Err(SqlError::storage(format!(
@@ -5641,7 +5800,7 @@ pub fn restore_backup(
             )));
         }
         catalog.flush()?;
-        (actual_digests, actual_total_rows)
+        (actual_digests, actual_total_rows, broken)
     }; // Catalog dropped & staging lock released cleanly!
 
     // 4. Fork staged Page 0 onto a fresh distinct 128-bit timeline ID and reset rustsql.wal
@@ -5684,7 +5843,8 @@ pub fn restore_backup(
         total_rows: actual_total_rows,
         table_digests: actual_digests,
         integrity_ok: true,
-        fk_integrity_ok: true,
+        fk_integrity_ok: broken_foreign_keys.is_empty(),
+        broken_foreign_keys,
         verified: true,
     })
 }
@@ -5781,12 +5941,15 @@ pub fn seed_replica_from_backup(
     if manifest.file_sha256.contains_key("rustsql.auth") {
         fs::remove_file(&copied_auth).map_err(|err| SqlError::storage(err.to_string()))?;
     }
+    if !manifest.file_sha256.contains_key(WAL_FILE_NAME) {
+        write_fresh_wal_header(work, wal_gen)?;
+    }
     sync_dir_if_unix(work)?;
 
     // 3. Verify integrity, foreign keys, and digests strictly read-only via
     //    `open_readonly_catalog_internal` so `rustsql.db`, `rustsql.wal`, `timeline_id`, and
     //    `wal_generation` remain bit-for-bit untouched.
-    let (actual_digests, actual_total_rows) = {
+    let (actual_digests, actual_total_rows, broken_foreign_keys) = {
         let (mut ro_catalog, recovery) =
             open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
         let checkpoint_lsn = read_db_superblock(&work.join(DB_FILE_NAME))?.checkpoint_lsn;
@@ -5797,20 +5960,8 @@ pub fn seed_replica_from_backup(
             )));
         }
         ro_catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut ro_catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "replica seed failed foreign key integrity check ({} violations)",
-                fk_violations.len()
-            )));
-        }
-        let actual_digests =
-            compute_table_digests_for_version(&mut ro_catalog, manifest.format_version)?;
-        if actual_digests != manifest.table_digests {
-            return Err(SqlError::storage(
-                "replica seed table schema/row digests do not match backup manifest",
-            ));
-        }
+        let broken = broken_foreign_keys(&mut ro_catalog, None)?;
+        let actual_digests = check_table_digests(&mut ro_catalog, &manifest, "replica seed")?;
         let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
         if actual_total_rows != manifest.total_rows {
             return Err(SqlError::storage(format!(
@@ -5818,10 +5969,10 @@ pub fn seed_replica_from_backup(
                 manifest.total_rows
             )));
         }
-        (actual_digests, actual_total_rows)
+        (actual_digests, actual_total_rows, broken)
     };
 
-    // 4. Verify staged WAL file (if present) still matches manifest wal_generation and DB timeline
+    // 4. Verify staged WAL file still matches manifest wal_generation and DB timeline
     //    matches manifest timeline_id, then publish atomically.
     let db_sb = read_db_superblock(&work.join(DB_FILE_NAME))?;
     let expected_tid = manifest
@@ -5836,16 +5987,11 @@ pub fn seed_replica_from_backup(
             "replica seed timeline mismatch: database has '{db_tid}', manifest has '{expected_tid}'"
         )));
     }
-    let work_wal = work.join(WAL_FILE_NAME);
-    if work_wal.exists() {
-        let disk_gen = read_wal_file_generation(&work_wal)?.unwrap_or(0);
-        if disk_gen != wal_gen {
-            return Err(SqlError::storage(format!(
-                "replica seed WAL generation mismatch: rustsql.wal has {disk_gen}, manifest has {wal_gen}"
-            )));
-        }
-    } else {
-        write_fresh_wal_header(work, wal_gen)?;
+    let disk_gen = read_wal_file_generation(&work.join(WAL_FILE_NAME))?.unwrap_or(0);
+    if disk_gen != wal_gen {
+        return Err(SqlError::storage(format!(
+            "replica seed WAL generation mismatch: rustsql.wal has {disk_gen}, manifest has {wal_gen}"
+        )));
     }
     // A replica directory from the start: it must not open writable except through promotion.
     crate::storage::standby::write_standby_marker(
@@ -5871,7 +6017,8 @@ pub fn seed_replica_from_backup(
         total_rows: actual_total_rows,
         table_digests: actual_digests,
         integrity_ok: true,
-        fk_integrity_ok: true,
+        fk_integrity_ok: broken_foreign_keys.is_empty(),
+        broken_foreign_keys,
         verified: true,
     })
 }
@@ -7216,19 +7363,13 @@ pub fn restore_backup_pitr(
     write_fresh_wal_header(work, recovery.next_wal_generation)?;
 
     // 9. Open staged Catalog and verify full page, B+ tree, secondary index, and FK integrity!
-    let (table_digests, total_rows) = {
+    let (table_digests, total_rows, broken_foreign_keys) = {
         let mut catalog = Catalog::open(work)?;
         catalog.verify_integrity().map_err(SqlError::from)?;
-        let fk_violations = verify_foreign_keys(&mut catalog)?;
-        if !fk_violations.is_empty() {
-            return Err(SqlError::storage(format!(
-                "PITR-restored database failed foreign key integrity check ({} violations)",
-                fk_violations.len()
-            )));
-        }
+        let broken = broken_foreign_keys(&mut catalog, None)?;
         let table_digests = compute_table_digests(&mut catalog)?;
         let total_rows: u64 = table_digests.values().map(|d| d.row_count).sum();
-        (table_digests, total_rows)
+        (table_digests, total_rows, broken)
     }; // Catalog dropped & staging handles closed before atomic publish!
 
     // 10. Publish the verified, timeline-forked database atomically into `target_dir`.
@@ -7245,7 +7386,8 @@ pub fn restore_backup_pitr(
         total_rows,
         table_digests,
         integrity_ok: true,
-        fk_integrity_ok: true,
+        fk_integrity_ok: broken_foreign_keys.is_empty(),
+        broken_foreign_keys,
         verified: true,
     })
 }
@@ -7571,16 +7713,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 active_db = Some(tdb.to_owned());
             }
             out.push('\n');
-            let mode = if trig
-                .sql_mode
-                .split(',')
-                .any(|mode| mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
-            {
-                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES"
-            } else {
-                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION"
-            };
-            let _ = writeln!(out, "SET SESSION sql_mode='{mode}';");
+            let _ = writeln!(out, "SET SESSION sql_mode='{}';", trig.sql_mode);
             if let Some(collation) =
                 crate::collation::Collation::from_name(&trig.collation_connection)
                     .filter(|c| c.charset_name() == "utf8mb4")
@@ -8091,6 +8224,11 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
                 batch_open = true;
                 (batched, batched_bytes) = (0, 0);
             }
+            if matches!(parsed, Statement::CreateTrigger(_)) {
+                // A trigger keeps the mode of the file.
+                let modes = session.config().sql_modes;
+                session.config_mut().set_sql_modes(modes);
+            }
             let mut result = session.execute_statement(&parsed, &[]);
             // Too large to share a transaction: commit the others and run it on its own.
             if batch_open && result.as_ref().is_err_and(|err| err.errno == 1197) {
@@ -8103,7 +8241,9 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
             match parsed {
                 Statement::CreateTable(_) => report.tables_created += 1,
                 Statement::CreateIndex(_) => report.indexes_created += 1,
-                Statement::Set(_) => session.config_mut().strict_mode = true,
+                Statement::Set(_) | Statement::CreateTrigger(_) => {
+                    session.config_mut().strict_mode = true;
+                }
                 Statement::Insert(_) => {
                     if let QueryOutput::Exec { affected_rows, .. } = out {
                         report.rows_inserted = report.rows_inserted.saturating_add(affected_rows);
@@ -9048,6 +9188,51 @@ mod tests {
         assert_eq!(restored.total_rows, 2);
     }
 
+    /// An older version may have computed other values for `VIRTUAL` columns than this one.
+    #[test]
+    fn older_backups_with_virtual_columns_restore() {
+        let src = TestTempDir::new("virtual_src");
+        let bkp = TestTempDir::new("virtual_bkp");
+        let dst = TestTempDir::new("virtual_dst");
+        let refused = TestTempDir::new("virtual_refused");
+        let mut session = Session::open(src.path()).unwrap();
+        for sql in [
+            "CREATE TABLE v (id INT PRIMARY KEY, d INT AS (id * 2) VIRTUAL, KEY d (d))",
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "INSERT INTO v (id) VALUES (1), (2)",
+            "INSERT INTO p VALUES (1)",
+        ] {
+            session.execute_one(sql).unwrap();
+        }
+        session.flush().unwrap();
+        drop(session);
+        let mut manifest = backup_data_dir(src.path(), bkp.path()).unwrap();
+        let mut catalog = Catalog::open(src.path()).unwrap();
+        let old = compute_table_digests_for_version(&mut catalog, BACKUP_FORMAT_VERSION_V3);
+        drop(catalog);
+        let old = old.unwrap();
+        // Only the table with the computed column has another digest than in the current format.
+        assert_eq!(old["p"], manifest.table_digests["p"]);
+        assert_ne!(old["v"], manifest.table_digests["v"]);
+        manifest.format_version = BACKUP_FORMAT_VERSION_V3;
+        manifest.table_digests = old;
+        let write = |manifest: &BackupManifest| {
+            let json = serialize_manifest_json(manifest);
+            fs::write(bkp.path().join(BACKUP_MANIFEST_FILE), json).unwrap();
+        };
+        let other = "0".repeat(64);
+        manifest.table_digests.get_mut("v").unwrap().rows_sha256 = other.clone();
+        write(&manifest);
+        assert_eq!(
+            restore_backup(bkp.path(), dst.path()).unwrap().total_rows,
+            3
+        );
+        manifest.table_digests.get_mut("p").unwrap().rows_sha256 = other;
+        write(&manifest);
+        let err = restore_backup(bkp.path(), refused.path()).unwrap_err();
+        assert!(err.message.contains("digests do not match"), "{err}");
+    }
+
     #[test]
     fn logical_dump_and_import_preserve_auto_increment_after_deleting_highest_id() {
         let src_dir = TestTempDir::new("ai_src");
@@ -9145,6 +9330,7 @@ mod tests {
             table_digests: BTreeMap::new(),
             integrity_ok: true,
             fk_integrity_ok: true,
+            broken_foreign_keys: Vec::new(),
             verified: true,
         };
         let rendered = report.to_string();

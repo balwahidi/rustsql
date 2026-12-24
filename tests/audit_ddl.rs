@@ -518,3 +518,461 @@ fn alter_table_nulls_and_missing_columns_fail_like_mysql() {
         },
     );
 }
+
+/// What MySQL 8.4.10 answers to each statement: the code and a part of the message.
+fn refuses(session: &mut Session, cases: &[(&str, u16, &str)]) {
+    for &(sql, code, message) in cases {
+        match session.execute_one(sql) {
+            Err(err) => assert!(
+                err.errno == code && err.message.contains(message),
+                "{sql}\n  -> {} {}, expected {code} {message}",
+                err.errno,
+                err.message
+            ),
+            Ok(out) => panic!("{sql}\n  -> succeeded: {out:?}"),
+        }
+    }
+}
+
+#[test]
+fn stored_expressions_refuse_constructs_with_the_codes_of_mysql() {
+    let mut s = Session::new();
+    refuses(
+        &mut s,
+        &[
+            (
+                "CREATE TABLE g (a INT, b INT AS (RAND()))",
+                3763,
+                "'b' contains a disallowed function: rand.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b DATETIME AS (CURRENT_TIMESTAMP))",
+                3763,
+                "function: now.",
+            ),
+            (
+                "CREATE TABLE g (a DATETIME, b INT AS (UNIX_TIMESTAMP(a)))",
+                3763,
+                "function: unix_timestamp.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b VARCHAR(99) AS (SESSION_USER()))",
+                3763,
+                "function: user.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (IF(a, RAND(), 1)))",
+                3763,
+                "function: rand.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (SUM(RAND())))",
+                3763,
+                "function: rand.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (nofunc(a)))",
+                3763,
+                "function: `nofunc`.",
+            ),
+            (
+                "CREATE TABLE g (a TEXT, b INT AS (MATCH(a) AGAINST ('x')))",
+                3763,
+                "function: match.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (@x))",
+                3772,
+                "column 'b' cannot refer user or system variables.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (@x := 1))",
+                3772,
+                "column 'b'",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (@@max_connections))",
+                3772,
+                "column 'b'",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (MAX(a) + 1))",
+                1111,
+                "Invalid use of group function",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (ROW_NUMBER() OVER ()))",
+                3593,
+                "window function 'row_number' in this context",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (SUM(a) OVER ()))",
+                3593,
+                "window function 'sum' in this context",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS ((SELECT 1)))",
+                3102,
+                "'b' contains a disallowed function.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (EXISTS (SELECT 1)))",
+                3102,
+                "'b' contains a disallowed function.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (zz + 1))",
+                1054,
+                "Unknown column 'zz'",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT AS (c + 1), c INT AS (a + 1))",
+                3107,
+                "generated columns defined prior to it",
+            ),
+            (
+                "CREATE TABLE g (a INT, KEY k ((RAND())))",
+                3758,
+                "index 'k' contains a disallowed function.",
+            ),
+            (
+                "CREATE TABLE g (a INT, KEY k ((nofunc(a))))",
+                3758,
+                "index 'k'",
+            ),
+            (
+                "CREATE TABLE g (a INT, KEY k (((SELECT 1))))",
+                3758,
+                "index 'k'",
+            ),
+            (
+                "CREATE TABLE g (a INT, KEY ((RAND())))",
+                3758,
+                "index 'functional_index'",
+            ),
+            ("CREATE TABLE g (a INT, KEY k ((@x)))", 3772, "column 'k'"),
+            (
+                "CREATE TABLE g (a INT, KEY k ((SUM(a))))",
+                1111,
+                "Invalid use of group function",
+            ),
+            (
+                "CREATE TABLE g (a INT, KEY k ((SUM(a) OVER ())))",
+                3593,
+                "window function 'sum'",
+            ),
+            (
+                "CREATE TABLE g (a INT, KEY k ((a)))",
+                3762,
+                "Functional index on a column is not supported",
+            ),
+            (
+                "CREATE TABLE g (a INT AUTO_INCREMENT PRIMARY KEY, KEY k ((a + 1)))",
+                3754,
+                "index 'k' cannot refer to an auto-increment column",
+            ),
+            (
+                "CREATE TABLE g (a INT, CHECK (RAND() < 1))",
+                3814,
+                "'g_chk_1' contains disallowed function: rand.",
+            ),
+            (
+                "CREATE TABLE g (a INT, CHECK (nofunc(a) = 1))",
+                3814,
+                "function: `nofunc`.",
+            ),
+            (
+                "CREATE TABLE g (a INT, CHECK (a IN (SELECT 1)))",
+                3815,
+                "'g_chk_1' contains disallowed function.",
+            ),
+            (
+                "CREATE TABLE g (a INT, CONSTRAINT cc CHECK (@x < 1))",
+                3816,
+                "'cc' cannot refer to a user or system variable",
+            ),
+            (
+                "CREATE TABLE g (a INT, CHECK (SUM(a) < 1))",
+                1111,
+                "Invalid use of group function",
+            ),
+            (
+                "CREATE TABLE g (a INT, CHECK (zz = 1))",
+                3820,
+                "'g_chk_1' refers to non-existing column 'zz'",
+            ),
+            (
+                "CREATE TABLE g (a INT CHECK (b > 1), b INT)",
+                3813,
+                "'g_chk_1' references other column",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT DEFAULT (@x))",
+                3772,
+                "column 'b'",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT DEFAULT (SUM(a)))",
+                1111,
+                "Invalid use of group function",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT DEFAULT (SUM(a) OVER ()))",
+                3593,
+                "window function 'sum'",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT DEFAULT ((SELECT 1)))",
+                3769,
+                "column 'b' contains a disallowed function.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT DEFAULT (nofunc(1)))",
+                3770,
+                "function: `nofunc`.",
+            ),
+            (
+                "CREATE TABLE g (a INT, b INT DEFAULT (LAST_INSERT_ID()))",
+                3770,
+                "function: last_insert_id.",
+            ),
+        ],
+    );
+    run(&mut s, "CREATE TABLE t (a INT, b INT)");
+    refuses(
+        &mut s,
+        &[
+            (
+                "ALTER TABLE t ADD COLUMN c INT AS (RAND())",
+                3763,
+                "'c' contains a disallowed function: rand.",
+            ),
+            ("ALTER TABLE t ADD COLUMN c INT AS (@x)", 3772, "column 'c'"),
+            (
+                "ALTER TABLE t ADD COLUMN c INT AS (SUM(a))",
+                1111,
+                "Invalid use of group function",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT AS (SUM(a) OVER ())",
+                3593,
+                "window function 'sum'",
+            ),
+            ("ALTER TABLE t ADD KEY kk ((RAND()))", 3758, "index 'kk'"),
+            ("CREATE INDEX kk ON t ((a + nofunc(b)))", 3758, "index 'kk'"),
+            (
+                "ALTER TABLE t ADD CONSTRAINT zz CHECK (@a > 1)",
+                3816,
+                "'zz'",
+            ),
+        ],
+    );
+    run(
+        &mut s,
+        "CREATE TABLE u (a INT, b INT, c INT, v INT AS (a + 1), KEY k ((b + 1)), \
+         CONSTRAINT cc CHECK (c > 1))",
+    );
+    refuses(
+        &mut s,
+        &[
+            (
+                "ALTER TABLE u DROP COLUMN a",
+                3108,
+                "Column 'a' has a generated column dependency.",
+            ),
+            (
+                "ALTER TABLE u DROP COLUMN b",
+                3837,
+                "Column 'b' has a functional index dependency and",
+            ),
+            (
+                "ALTER TABLE u DROP COLUMN c",
+                3959,
+                "constraint 'cc' uses column 'c'",
+            ),
+        ],
+    );
+    // A default may use functions that differ from row to row.
+    run(
+        &mut s,
+        "CREATE TABLE d (id INT PRIMARY KEY, a INT DEFAULT (1 + RAND()), \
+         b DATETIME DEFAULT (NOW() + INTERVAL 1 DAY), c VARCHAR(36) DEFAULT (UUID()), \
+         e VARCHAR(99) DEFAULT (CURRENT_USER()), f VARCHAR(99) DEFAULT (DATABASE()))",
+    );
+    run(&mut s, "INSERT INTO d (id) VALUES (1)");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a BETWEEN 1 AND 2, b > NOW(), LENGTH(c) FROM d"
+        ),
+        ["1|1|36"]
+    );
+}
+
+#[test]
+fn show_prints_triggers_views_and_defaults_like_mysql() {
+    let dir = TempDir::new("show");
+    let path = dir.join("data");
+    let check = |s: &mut Session| {
+        let triggers = rows(s, "SHOW TRIGGERS");
+        assert_eq!(triggers.len(), 2);
+        let first: Vec<&str> = triggers[0].split('|').collect();
+        assert_eq!(first[0], "tr1");
+        assert_eq!(first[7], "app@10.0.%");
+        // `Created` has two fraction digits. A `Value` has no precision, the column does.
+        // A whole second is printed without a fraction.
+        assert!(
+            first[5].ends_with("0000") || !first[5].contains('.'),
+            "{first:?}"
+        );
+        for sql in [
+            "SHOW TRIGGERS",
+            "SHOW CREATE TRIGGER tr1",
+            "SELECT CREATED FROM INFORMATION_SCHEMA.TRIGGERS",
+        ] {
+            let Ok(QueryOutput::Rows { columns, .. }) = s.execute_one(sql) else {
+                panic!("{sql}");
+            };
+            let created = columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case("created"));
+            assert_eq!(created.unwrap().decimals, 2, "{sql}");
+        }
+        assert_eq!(rows(s, "SHOW FULL TRIGGERS"), triggers);
+        assert_eq!(
+            rows(s, "SHOW TRIGGERS WHERE Definer = 'app@10.0.%'").len(),
+            2
+        );
+        assert_eq!(
+            rows(
+                s,
+                "SELECT DEFINER FROM INFORMATION_SCHEMA.TRIGGERS \
+                 WHERE TRIGGER_NAME = 'tr1'"
+            ),
+            ["app@10.0.%"]
+        );
+        let shown = rows(s, "SHOW CREATE TRIGGER `tr 2`");
+        let shown: Vec<&str> = shown[0].split('|').collect();
+        assert_eq!(
+            shown[2],
+            "CREATE DEFINER=`app`@`10.0.%` TRIGGER `tr 2` BEFORE UPDATE ON `t` \
+             FOR EACH ROW SET NEW.a = 'it''s'"
+        );
+        let second = triggers.iter().find(|row| row.starts_with("tr 2|"));
+        assert_eq!(second.unwrap().split('|').nth(5), Some(shown[6]));
+
+        let view = |s: &mut Session, name: &str| {
+            let shown = rows(s, &format!("SHOW CREATE VIEW {name}"));
+            shown[0].split('|').nth(1).unwrap().to_owned()
+        };
+        assert_eq!(
+            view(s, "v1"),
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER \
+             VIEW `v1` AS SELECT a FROM t"
+        );
+        assert_eq!(
+            view(s, "v2"),
+            "CREATE ALGORITHM=TEMPTABLE DEFINER=`root`@`localhost` SQL SECURITY DEFINER \
+             VIEW `v2` (`x`,`y`) AS SELECT a, j FROM t"
+        );
+        let table = create_of(s, "t");
+        assert!(
+            table.contains("`j` json DEFAULT NULL,\n  `k` json NOT NULL,\n  `x` text,\n"),
+            "{table}"
+        );
+        assert_eq!(
+            rows(
+                s,
+                "SELECT COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_NAME = 't' AND COLUMN_NAME = 'b'"
+            ),
+            ["b'101'"]
+        );
+    };
+    {
+        let mut s = Session::open(&path).unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE t (a VARCHAR(20), j JSON, k JSON NOT NULL, x TEXT, \
+             b BIT(3) DEFAULT b'101')",
+        );
+        for sql in [
+            "CREATE DEFINER='app'@'10.0.%' TRIGGER tr1 BEFORE INSERT ON t \
+             FOR EACH ROW SET NEW.a = 'x'",
+            "CREATE DEFINER=`app`@`10.0.%` TRIGGER `tr 2` BEFORE UPDATE ON t \
+             FOR EACH ROW SET NEW.a = 'it''s'",
+            "CREATE VIEW v1 AS SELECT a FROM t",
+            "CREATE ALGORITHM=TEMPTABLE VIEW v2 (x, y) AS SELECT a, j FROM t",
+        ] {
+            run(&mut s, sql);
+        }
+        check(&mut s);
+        // What SHOW prints can be run again.
+        for (kind, name, column) in [
+            ("VIEW", "v1", 1),
+            ("VIEW", "v2", 1),
+            ("TRIGGER", "tr1", 2),
+            ("TRIGGER", "`tr 2`", 2),
+        ] {
+            let shown = rows(&mut s, &format!("SHOW CREATE {kind} {name}"));
+            let sql = shown[0].split('|').nth(column).unwrap().to_owned();
+            run(&mut s, &format!("DROP {kind} {name}"));
+            run(&mut s, &sql);
+        }
+    }
+    check(&mut reimport(&path, &dir.join("imported")));
+}
+
+#[test]
+fn a_trigger_keeps_all_its_sql_modes() {
+    const DIVISION: &str = "NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO";
+    let modes = [
+        "a|PIPES_AS_CONCAT".to_owned(),
+        format!("b|ANSI_QUOTES,STRICT_ALL_TABLES,{DIVISION}"),
+        "c|NO_AUTO_VALUE_ON_ZERO".to_owned(),
+    ];
+    let check = |s: &mut Session| {
+        assert_eq!(
+            rows(
+                s,
+                "SELECT TRIGGER_NAME, SQL_MODE FROM INFORMATION_SCHEMA.TRIGGERS ORDER BY 1"
+            ),
+            modes
+        );
+        run(s, "SET sql_mode = ''");
+        run(s, "INSERT INTO t VALUES (1, 'a', 1)");
+        assert_eq!(errno(s, "UPDATE t SET n = 0"), 1365);
+        run(s, "UPDATE t SET n = 2");
+        assert_eq!(rows(s, "SELECT * FROM t"), ["1|q|2"]);
+        assert_eq!(rows(s, "SELECT * FROM ai"), ["0|1"]);
+        // The session has its own modes again.
+        assert_eq!(
+            rows(s, "SELECT @@sql_mode, 'a' || 'b', \"a\", 1 / 0"),
+            ["|0|a|NULL"]
+        );
+        run(s, &format!("SET sql_mode = 'STRICT_ALL_TABLES,{DIVISION}'"));
+        run(s, "INSERT INTO t VALUES (2, 'b', 1)");
+        assert_eq!(errno(s, "INSERT INTO t VALUES (3, 'b', 1 / 0)"), 1365);
+        assert_eq!(rows(s, "SELECT * FROM t"), ["1|q|2", "2|bx|NULL"]);
+    };
+    let dir = TempDir::new("trigger_modes");
+    let path = dir.join("data");
+    let mut s = Session::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), n INT)",
+        "CREATE TABLE ai (id INT PRIMARY KEY AUTO_INCREMENT, t INT)",
+        "SET sql_mode = 'PIPES_AS_CONCAT'",
+        "CREATE TRIGGER a BEFORE INSERT ON t FOR EACH ROW \
+         SET NEW.s = NEW.s || 'x', NEW.n = 1 / 0",
+        &format!("SET sql_mode = 'STRICT_ALL_TABLES,ANSI_QUOTES,{DIVISION}'"),
+        "CREATE TRIGGER b BEFORE UPDATE ON t FOR EACH ROW \
+         SET NEW.\"s\" = 'q', NEW.n = 4 / NEW.n",
+        "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'",
+        "CREATE TRIGGER c AFTER UPDATE ON t FOR EACH ROW INSERT INTO ai VALUES (0, NEW.id)",
+    ] {
+        run(&mut s, sql);
+    }
+    drop(s);
+    check(&mut reimport(&path, &dir.join("copy")));
+    check(&mut Session::open(&path).unwrap());
+}

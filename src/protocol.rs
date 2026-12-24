@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
@@ -18,10 +18,12 @@ use crate::binary_proto::{
 use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
 use crate::error::SqlError;
+use crate::exec::bind_param_types;
 use crate::log;
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
 };
+use crate::row_stream::{ResultFormat, RowStream};
 use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
@@ -786,7 +788,7 @@ pub fn write_packet<W: Write>(writer: &mut W, mut seq: u8, payload: &[u8]) -> io
 /// little-endian payload length in place to avoid an intermediate payload `Vec`.
 /// Falls back to multi-packet splitting via `write_packet` when the payload
 /// reaches `MAX_MYSQL_PACKET_CHUNK` (`0xFFFFFF` bytes).
-fn write_packet_in_place(
+pub(crate) fn write_packet_in_place(
     out_buf: &mut Vec<u8>,
     seq: u8,
     encode_fn: impl FnOnce(&mut Vec<u8>),
@@ -1378,6 +1380,62 @@ fn session_status_flags(session: &Session) -> u16 {
     flags
 }
 
+/// Writes what comes before the rows of a result.
+pub(crate) fn write_result_head(
+    out_buf: &mut Vec<u8>,
+    mut seq: u8,
+    columns: &[ColumnMeta],
+    schema: &str,
+    deprecate_eof: bool,
+    status_flags: u16,
+    binary_results: bool,
+) -> u8 {
+    seq = write_packet_in_place(out_buf, seq, |buf| {
+        write_lenenc_int(buf, columns.len() as u64);
+    });
+
+    for col in columns {
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
+        });
+    }
+
+    if !deprecate_eof {
+        // NEVER set SERVER_MORE_RESULTS_EXISTS on the column-definition EOF packet.
+        let eof = encode_eof_packet(0, status_flags);
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        });
+    }
+    seq
+}
+
+/// Writes what comes after the rows of a result.
+fn write_result_end(
+    out_buf: &mut Vec<u8>,
+    seq: u8,
+    deprecate_eof: bool,
+    status_flags: u16,
+    more_results: bool,
+) -> u8 {
+    let final_status = if more_results {
+        status_flags | SERVER_MORE_RESULTS_EXISTS
+    } else {
+        status_flags
+    };
+    if deprecate_eof {
+        let term = encode_resultset_ok_terminator(final_status, 0);
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&term);
+        })
+    } else {
+        let eof = encode_eof_packet(0, final_status);
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_text_resultset_into(
     out_buf: &mut Vec<u8>,
@@ -1397,23 +1455,15 @@ fn write_text_resultset_into(
         .min(256 * 1024);
     out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
 
-    seq = write_packet_in_place(out_buf, seq, |buf| {
-        write_lenenc_int(buf, columns.len() as u64);
-    });
-
-    for col in columns {
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
-        });
-    }
-
-    if !deprecate_eof {
-        // NEVER set SERVER_MORE_RESULTS_EXISTS on the column-definition EOF packet.
-        let eof = encode_eof_packet(0, status_flags);
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        });
-    }
+    seq = write_result_head(
+        out_buf,
+        seq,
+        columns,
+        schema,
+        deprecate_eof,
+        status_flags,
+        binary_results,
+    );
 
     for row in rows {
         seq = write_packet_in_place(out_buf, seq, |buf| {
@@ -1421,22 +1471,7 @@ fn write_text_resultset_into(
         });
     }
 
-    let final_status = if more_results {
-        status_flags | SERVER_MORE_RESULTS_EXISTS
-    } else {
-        status_flags
-    };
-    if deprecate_eof {
-        let term = encode_resultset_ok_terminator(final_status, 0);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&term);
-        })
-    } else {
-        let eof = encode_eof_packet(0, final_status);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        })
-    }
+    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1458,23 +1493,15 @@ fn write_text_resultset_from_wire_batch_into(
         .saturating_add(batch.rows.len().saturating_mul(4));
     out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
 
-    seq = write_packet_in_place(out_buf, seq, |buf| {
-        write_lenenc_int(buf, columns.len() as u64);
-    });
-
-    for col in columns {
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
-        });
-    }
-
-    if !deprecate_eof {
-        // NEVER set SERVER_MORE_RESULTS_EXISTS on the column-definition EOF packet.
-        let eof = encode_eof_packet(0, status_flags);
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        });
-    }
+    seq = write_result_head(
+        out_buf,
+        seq,
+        columns,
+        schema,
+        deprecate_eof,
+        status_flags,
+        binary_results,
+    );
 
     for &(start, len) in &batch.rows {
         let payload = &batch.arena[start..start + len];
@@ -1491,22 +1518,7 @@ fn write_text_resultset_from_wire_batch_into(
         }
     }
 
-    let final_status = if more_results {
-        status_flags | SERVER_MORE_RESULTS_EXISTS
-    } else {
-        status_flags
-    };
-    if deprecate_eof {
-        let term = encode_resultset_ok_terminator(final_status, 0);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&term);
-        })
-    } else {
-        let eof = encode_eof_packet(0, final_status);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        })
-    }
+    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
 }
 
 /// Fast zero-alloc check for whether a single SQL statement begins with `LOAD` (skipping leading
@@ -1600,10 +1612,66 @@ fn is_telemetry_startup_query(sql: &str) -> bool {
     false
 }
 
+/// The socket of a client. Until it has logged in, all it does together has to be done by a
+/// deadline: a timeout per read alone would let it keep a connection slot by sending a byte now
+/// and then.
+pub struct ClientSocket {
+    pub(crate) tcp: TcpStream,
+    read_timeout: Option<Duration>,
+    login_deadline: Option<Instant>,
+    /// Another handle on the same socket, for rows that are sent while a query runs.
+    for_rows: Option<Arc<TcpStream>>,
+}
+
+impl ClientSocket {
+    pub(crate) fn new(tcp: TcpStream, login_deadline: Instant) -> Self {
+        Self {
+            read_timeout: tcp.read_timeout().ok().flatten(),
+            for_rows: None,
+            tcp,
+            login_deadline: Some(login_deadline),
+        }
+    }
+
+    pub(crate) fn logged_in(&mut self) {
+        self.login_deadline = None;
+        self.for_rows = self.tcp.try_clone().ok().map(Arc::new);
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+        let _ = self.tcp.set_read_timeout(timeout);
+    }
+}
+
+impl Read for ClientSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.login_deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let timeout = self.read_timeout.map_or(left, |timeout| timeout.min(left));
+            self.tcp.set_read_timeout(Some(timeout))?;
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for ClientSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// Transport stream for a MySQL client connection supporting plain TCP and `rustls` TLS upgrade.
 pub enum ConnStream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    Plain(ClientSocket),
+    Tls(Box<StreamOwned<ServerConnection, ClientSocket>>),
 }
 
 impl Read for ConnStream {
@@ -1632,21 +1700,19 @@ impl Write for ConnStream {
 }
 
 impl ConnStream {
-    fn set_read_timeout(&self, dur: Option<Duration>) {
+    fn socket(&mut self) -> &mut ClientSocket {
         match self {
-            Self::Plain(tcp) => {
-                let _ = tcp.set_read_timeout(dur);
-            }
-            Self::Tls(tls) => {
-                let _ = tls.sock.set_read_timeout(dur);
-            }
+            Self::Plain(socket) => socket,
+            Self::Tls(tls) => &mut tls.sock,
         }
     }
 
-    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+    /// Where rows can go while a query runs. What goes over TLS has to be encrypted first, which only
+    /// this stream can do.
+    fn for_rows(&self) -> Option<Arc<TcpStream>> {
         match self {
-            Self::Plain(tcp) => tcp.read_timeout(),
-            Self::Tls(tls) => tls.sock.read_timeout(),
+            Self::Plain(socket) => socket.for_rows.clone(),
+            Self::Tls(_) => None,
         }
     }
 
@@ -1663,13 +1729,10 @@ impl ConnStream {
     /// Reads and drops what a client is still sending, so that it gets as far as reading the
     /// error instead of failing on a reset connection.
     fn discard_input(&mut self) {
-        let sock = match self {
-            Self::Plain(tcp) => tcp,
-            Self::Tls(tls) => &mut tls.sock,
-        };
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+        let sock = self.socket();
+        sock.set_read_timeout(Some(Duration::from_millis(500)));
         let mut scratch = vec![0u8; 64 * 1024];
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         while started.elapsed() < Duration::from_secs(30) {
             match sock.read(&mut scratch) {
                 Ok(0) | Err(_) => break,
@@ -1689,8 +1752,8 @@ impl ConnStream {
         let mut scratch = [0u8; 1024];
         match self {
             Self::Plain(tcp) => {
-                let _ = tcp.shutdown(Shutdown::Write);
-                let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = tcp.tcp.shutdown(Shutdown::Write);
+                tcp.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut drained = 0usize;
                 while drained < 64 * 1024 {
                     match tcp.read(&mut scratch) {
@@ -1702,8 +1765,8 @@ impl ConnStream {
             Self::Tls(tls) => {
                 tls.conn.send_close_notify();
                 let _ = tls.flush();
-                let _ = tls.sock.shutdown(Shutdown::Write);
-                let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = tls.sock.tcp.shutdown(Shutdown::Write);
+                tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut drained = 0usize;
                 while drained < 64 * 1024 {
                     match tls.sock.read(&mut scratch) {
@@ -1713,6 +1776,22 @@ impl ConnStream {
                 }
             }
         }
+    }
+}
+
+/// Tells a client that has not logged in by the deadline why the connection ends.
+fn send_login_timeout(
+    conn: &mut ConnStream,
+    seq: u8,
+    err: &io::Error,
+    obs: &ObservabilityRegistry,
+) {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        let message = "Got timeout reading communication packets";
+        send_terminal_err(conn, seq, 1159, "08S01", message, obs);
     }
 }
 
@@ -1775,6 +1854,8 @@ pub struct ConnectionContext {
     pub telemetry: ServerTelemetry,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
     pub require_secure_transport: bool,
+    /// How long a client may take from connecting to having logged in.
+    pub connect_timeout: Duration,
     pub cancel_registry: CancelRegistry,
     pub max_execution_time_ms: Option<u64>,
     /// Block O: server-wide observability registry shared across all connections.
@@ -1818,6 +1899,16 @@ impl Drop for ConnMetricsGuard<'_> {
                 self.obs.record_aborted_connect();
             }
         }
+    }
+}
+
+fn result_format(session: &Session, deprecate_eof: bool) -> ResultFormat {
+    let config = session.config();
+    ResultFormat {
+        schema: config.database.clone().unwrap_or_default(),
+        deprecate_eof,
+        status_flags: session_status_flags(session),
+        binary_results: config.character_set_results.eq_ignore_ascii_case("binary"),
     }
 }
 
@@ -1951,8 +2042,9 @@ fn handle_com_query(
             None
         };
 
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let lock_wait_before = session.session_lock_wait_us();
+        let mut sent_rows: Option<RowStream> = None;
         let exec_res = if let Some(ld) = local_load_stmt {
             let deadline = session.compute_deadline();
             match session.prepare_load_data_local(&ld) {
@@ -1986,7 +2078,7 @@ fn handle_com_query(
                         .expect("pkt_reader present for LOAD DATA LOCAL");
                     let max_load_bytes = runtime_config.max_load_data_bytes();
                     let mut payload: Vec<u8> = Vec::new();
-                    let mut wait_start = std::time::Instant::now();
+                    let mut wait_start = Instant::now();
                     let mut stream_ok = true;
                     loop {
                         if cancel_guard.is_killed() {
@@ -2008,7 +2100,7 @@ fn handle_com_query(
                             break;
                         }
                         if cancel_guard.flag().load(Ordering::Acquire)
-                            || deadline.is_some_and(|end| std::time::Instant::now() >= end)
+                            || deadline.is_some_and(|end| Instant::now() >= end)
                         {
                             let err = SqlError::query_interrupted();
                             record_query_observability(
@@ -2076,7 +2168,7 @@ fn handle_com_query(
                                     keep_open = false;
                                     break;
                                 }
-                                wait_start = std::time::Instant::now();
+                                wait_start = Instant::now();
                                 let bytes_in = (data.len() + 4) as u64;
                                 observability.record_bytes_in(bytes_in);
                                 session.record_bytes_received(bytes_in);
@@ -2244,11 +2336,22 @@ fn handle_com_query(
                 }
             }
         } else {
-            session.execute_one_wire(stmt_sql)
+            // What is in `out_buf` has to arrive first.
+            let socket = conn.for_rows().filter(|_| out_buf.is_empty());
+            let to_client = socket.map(|socket| {
+                RowStream::new(socket, result_format(session, deprecate_eof), next_seq)
+            });
+            let (result, stream) = session.execute_one_wire_to(stmt_sql, to_client);
+            // Before anything was sent, an error needs nothing but its own packet.
+            sent_rows = stream.filter(|s| result.is_ok() || s.bytes_sent() > 0);
+            result
         };
 
         let duration_us = t0.elapsed().as_micros() as u64;
-        let (rows_sent, rows_affected, errno) = wire_output_accounting(&exec_res);
+        let (mut rows_sent, rows_affected, errno) = wire_output_accounting(&exec_res);
+        if let Some(stream) = &sent_rows {
+            rows_sent = stream.rows();
+        }
         record_query_observability(
             observability,
             session,
@@ -2272,7 +2375,22 @@ fn handle_com_query(
             && multi_enabled
             && crate::lexer::take_next_statement_for_exec(remaining, nbe_after).is_some();
 
+        let has_sent_rows = sent_rows.is_some();
+        if let Some(stream) = sent_rows {
+            let sent = stream.bytes_sent();
+            observability.record_bytes_out(sent);
+            session.record_bytes_sent(sent);
+            if stream.is_broken() {
+                keep_open = false;
+                break;
+            }
+            (*out_buf, next_seq) = stream.into_rest();
+        }
         match exec_res {
+            Ok(_) if has_sent_rows => {
+                let status = session_status_flags(session);
+                next_seq = write_result_end(out_buf, next_seq, deprecate_eof, status, more_results);
+            }
             Ok(WireQueryOutput::Exec { affected_rows, .. }) => {
                 let mut status = session_status_flags(session);
                 if more_results {
@@ -2367,7 +2485,8 @@ fn handle_com_query(
 pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let _ = stream.set_nodelay(true);
     let peer_tcp = stream.try_clone().ok();
-    let mut conn = ConnStream::Plain(stream);
+    let login_deadline = Instant::now() + ctx.connect_timeout;
+    let mut conn = ConnStream::Plain(ClientSocket::new(stream, login_deadline));
     let mut out_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut handshake_bytes_in: u64 = 0;
     let mut handshake_bytes_out: u64 = 0;
@@ -2425,7 +2544,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             );
             return;
         }
-        Err(PacketReadError::Io(_)) => return,
+        Err(PacketReadError::Io(err)) => {
+            send_login_timeout(&mut conn, 1, &err, &ctx.observability);
+            return;
+        }
     };
 
     // 2b. Optional TLS upgrade when server has TLS configured and client sent SSLRequest.
@@ -2581,6 +2703,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         rejection_reason: Some(format!("TLS handshake error: {err}")),
                         startup_queries: Vec::new(),
                     });
+                    send_login_timeout(&mut conn, 2, &err, &ctx.observability);
                     return;
                 }
             }
@@ -2707,7 +2830,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     last_seq = seq;
                     switch_reply
                 }
-                Ok(None) | Err(PacketReadError::Io(_)) => return,
+                Ok(None) => return,
+                Err(PacketReadError::Io(err)) => {
+                    let seq = last_seq.wrapping_add(2);
+                    send_login_timeout(&mut conn, seq, &err, &ctx.observability);
+                    return;
+                }
                 Err(PacketReadError::TooLarge { seq, .. }) => {
                     let err = SqlError::packet_too_large(ctx.max_packet_bytes);
                     send_terminal_err(
@@ -2918,6 +3046,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     };
     handshake_bytes_out = handshake_bytes_out.saturating_add(sent);
     conn_metrics.mark_authenticated();
+    conn.socket().logged_in();
 
     // 6. Initialize per-connection Session, CancelGuard, and PreparedStmtStore.
     let cancel_guard = ctx.cancel_registry.register_connection(
@@ -2949,7 +3078,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         ..SessionConfig::default()
     };
     let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog)
-        .with_account_store(ctx.accounts)
+        .with_account_store(ctx.accounts.for_logged_in())
         .with_cancel_flag(cancel_guard.flag())
         .with_cancel_registry(ctx.cancel_registry)
         .with_runtime_config(ctx.runtime_config.clone())
@@ -2969,18 +3098,18 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let mut prepared_stmts = PreparedStmtStore::new(usize::MAX)
         .counted_in(Arc::clone(&prepared_stmt_gauge), ctx.runtime_config.clone());
     let mut pkt_reader = PacketReader::new();
-    let configured_read_timeout = conn.read_timeout().ok().flatten();
+    let configured_read_timeout = conn.socket().read_timeout;
     let kill_poll_slice = Duration::from_millis(25);
     let effective_poll =
         configured_read_timeout.map_or(kill_poll_slice, |t| t.min(kill_poll_slice));
-    conn.set_read_timeout(Some(effective_poll));
+    conn.socket().set_read_timeout(Some(effective_poll));
 
     // 7. Command phase loop.
     'cmd_loop: loop {
         if cancel_guard.is_killed() {
             break;
         }
-        let mut idle_start = std::time::Instant::now();
+        let mut idle_start = Instant::now();
         let mut received = pkt_reader.received;
         let at_start = received;
         let idle_limit = session.wait_timeout().or(configured_read_timeout);
@@ -3022,7 +3151,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     }
                     if received != pkt_reader.received {
                         received = pkt_reader.received;
-                        idle_start = std::time::Instant::now();
+                        idle_start = Instant::now();
                     } else if idle_start.elapsed()
                         >= if received == at_start {
                             idle_limit
@@ -3232,6 +3361,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         } else {
                             match session.prepare_statement(sql) {
                                 Ok((num_params, cols)) => {
+                                    let param_types = session.config().functions.take_param_types();
                                     let prepare_db = session.config().database.clone();
                                     match prepared_stmts.insert_with_db(
                                         sql.to_owned(),
@@ -3247,18 +3377,20 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                                 .config()
                                                 .character_set_results
                                                 .eq_ignore_ascii_case("binary");
-                                            write_stmt_prepare_response(
+                                            let sent = write_stmt_prepare_response(
                                                 &mut out_buf,
                                                 reply_seq,
                                                 stmt_id,
                                                 num_params,
+                                                &param_types,
                                                 &cols,
                                                 current_db,
                                                 deprecate_eof,
                                                 status,
                                                 binary_results,
-                                            )
-                                            .map(|_| ())
+                                            );
+                                            prepared_stmts.set_param_types(stmt_id, param_types);
+                                            sent.map(|_| ())
                                         }
                                         Err(err) => {
                                             ctx.observability.record_command_error();
@@ -3322,6 +3454,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             }
                         }
                     }
+                    bind_param_types(&decoded.param_types, &mut decoded.params);
                     let no_backslash_escapes = session.config().no_backslash_escapes;
                     cancel_guard.set_command_with_mode(
                         "Execute",
@@ -3330,7 +3463,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         no_backslash_escapes,
                     );
                     let _run_guard = ctx.observability.begin_running_query();
-                    let t0 = std::time::Instant::now();
+                    let t0 = Instant::now();
                     let lock_wait_before = session.session_lock_wait_us();
                     let exec_res = session.execute_with_params_in_db_and_meta(
                         &decoded.sql,

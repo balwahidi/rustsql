@@ -3,11 +3,13 @@
 
 use crate::types::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::locks::{Owner, UserLocks};
 use crate::auth::CancelRegistry;
+use crate::error::{ErrorCategory, Span, SqlError};
+use crate::exec::ParamType;
 
 /// Most warnings kept for one statement.
 const MAX_WARNINGS: usize = 1024;
@@ -72,6 +74,11 @@ struct Data {
     records: u64,
     /// The statement writes rows in strict mode: a value read only in part is an error.
     strict_writes: bool,
+    /// The first warning of such a statement that is an error there.
+    failure: Option<(u16, String)>,
+    null_rule: NullRule,
+    /// The types of the parameters of the statement that was prepared last.
+    param_types: Vec<Option<ParamType>>,
     /// `RAND(constant)` generators of this statement, one per call in it.
     seeded: HashMap<usize, Rand>,
     /// The host the client connected from, for `USER()`.
@@ -85,6 +92,10 @@ struct Inner {
     data: Mutex<Data>,
     /// Counts evaluations of volatile functions, so that a result that used one is not cached.
     volatile_calls: AtomicU64,
+    /// Whether a statement is being prepared, so that its parameters get types.
+    preparing: AtomicBool,
+    /// Whether `failure` is set, for a look without the lock.
+    failed: AtomicBool,
     links: Mutex<Links>,
 }
 
@@ -111,6 +122,42 @@ impl Drop for Inner {
 
 #[derive(Clone, Default)]
 pub struct SessionFunctions(Arc<Inner>);
+
+/// The SQLSTATE of a warning about a value that is an error for a statement that writes rows in
+/// strict mode.
+fn strict_state(code: u16) -> Option<&'static str> {
+    match code {
+        1264 | 3155 => Some("22003"),
+        1292 => Some("22007"),
+        1301 | 1411 => Some("HY000"),
+        1441 => Some("22008"),
+        3020 => Some("2201E"),
+        3156 => Some("22018"),
+        _ => None,
+    }
+}
+
+/// What a `NULL` for a `NOT NULL` column does in the statement that runs. By default it fails.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NullRule {
+    /// The column gets its implicit default, with a warning.
+    pub(crate) stores_default: bool,
+    /// An `INSERT` warns once for each column, an `UPDATE` once for each row.
+    pub(crate) warns_once: bool,
+    /// See [`SessionFunctions::keep_nulls`].
+    pub(crate) kept: bool,
+}
+
+pub(crate) struct KeptNulls {
+    functions: SessionFunctions,
+    before: NullRule,
+}
+
+impl Drop for KeptNulls {
+    fn drop(&mut self) {
+        self.functions.set_null_rule(self.before);
+    }
+}
 
 impl std::fmt::Debug for SessionFunctions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -185,6 +232,9 @@ impl SessionFunctions {
             data.records = 0;
             data.row_params.clear();
             data.strict_writes = false;
+            data.failure = None;
+            self.0.failed.store(false, Ordering::Relaxed);
+            data.null_rule = NullRule::default();
             data.seeded.clear();
             data.keep_found_rows = false;
         }
@@ -280,21 +330,112 @@ impl SessionFunctions {
         self.data().strict_writes = strict;
     }
 
+    /// Whether bad values fail and whether `IGNORE` turns such errors into warnings.
+    pub(crate) fn write_rules(&self) -> (bool, bool) {
+        let data = self.data();
+        (data.strict_writes, data.ignores_errors)
+    }
+
+    /// The statements of a trigger have rules of their own.
+    pub(crate) fn set_write_rules(&self, (strict, ignores): (bool, bool)) {
+        let mut data = self.data();
+        data.strict_writes = strict;
+        data.ignores_errors = ignores;
+    }
+
     pub(crate) fn strict_writes(&self) -> bool {
         // `IGNORE` turns these errors into warnings.
         let data = self.data();
         data.strict_writes && !data.ignores_errors
     }
 
-    pub(crate) fn warn(&self, code: u16, message: String) {
+    /// Returns the rule of the statement around this one.
+    pub(crate) fn set_null_rule(&self, rule: NullRule) -> NullRule {
+        std::mem::replace(&mut self.data().null_rule, rule)
+    }
+
+    /// Gives types to the parameters that `validate` comes across.
+    pub(crate) fn collect_param_types<R>(&self, count: usize, validate: impl FnOnce() -> R) -> R {
+        self.data().param_types = vec![None; count];
+        self.0.preparing.store(true, Ordering::Relaxed);
+        let result = validate();
+        self.0.preparing.store(false, Ordering::Relaxed);
+        result
+    }
+
+    pub(in crate::exec) fn collects_param_types(&self) -> bool {
+        self.0.preparing.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::exec) fn set_param_type(&self, index: usize, param_type: ParamType) {
+        if let Some(slot) = self.data().param_types.get_mut(index) {
+            slot.get_or_insert(param_type);
+        }
+    }
+
+    pub(crate) fn take_param_types(&self) -> Vec<Option<ParamType>> {
+        std::mem::take(&mut self.data().param_types)
+    }
+
+    pub(crate) fn null_rule(&self) -> NullRule {
+        self.data().null_rule
+    }
+
+    /// Until the result is dropped, `NULL` stays in `NOT NULL` columns: a `BEFORE` trigger sees
+    /// it and may still replace it.
+    pub(crate) fn keep_nulls(&self) -> KeptNulls {
+        let rule = self.null_rule();
+        KeptNulls {
+            functions: self.clone(),
+            before: self.set_null_rule(NullRule { kept: true, ..rule }),
+        }
+    }
+
+    /// Warns that a `NOT NULL` column was given `NULL` and stores its implicit default.
+    pub(crate) fn warn_null(&self, code: u16, message: String) {
         let mut data = self.data();
+        let known = |w: &(u16, String)| w.0 == code && w.1 == message;
+        if data.null_rule.warns_once && data.warnings.iter().any(known) {
+            return;
+        }
         if data.warnings.len() < MAX_WARNINGS {
             data.warnings.push((code, message));
         }
     }
 
+    /// In a statement that writes rows in strict mode, [`Self::check_failure`] fails on some codes.
+    pub(crate) fn warn(&self, code: u16, message: String) {
+        let mut data = self.data();
+        if data.strict_writes && !data.ignores_errors && strict_state(code).is_some() {
+            data.failure.get_or_insert((code, message));
+            self.0.failed.store(true, Ordering::Relaxed);
+            return;
+        }
+        if data.warnings.len() < MAX_WARNINGS {
+            data.warnings.push((code, message));
+        }
+    }
+
+    /// After the evaluation of something that can [`Self::warn`].
+    pub(crate) fn check_failure(&self, span: Span) -> Result<(), SqlError> {
+        if !self.0.failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.0.failed.store(false, Ordering::Relaxed);
+        let Some((code, message)) = self.data().failure.take() else {
+            return Ok(());
+        };
+        let state = strict_state(code).unwrap_or("HY000");
+        let category = ErrorCategory::TypeError;
+        Err(SqlError::new(category, code, state, message, Some(span)))
+    }
+
     pub(crate) fn warning_count(&self) -> usize {
         self.data().warnings.len()
+    }
+
+    pub(crate) fn take_warnings(&self) -> Vec<(u16, String)> {
+        std::mem::take(&mut self.data().warnings)
     }
 
     /// Drops the warnings after the first `count`.

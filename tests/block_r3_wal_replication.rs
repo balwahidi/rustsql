@@ -5,7 +5,7 @@
 //! before 0xFB and mid-tx COMMIT), online + offline promotion, CLI tools, and observability.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2552,4 +2552,39 @@ fn standalone_super_read_only_blocks_writes() {
         .execute_one("SET GLOBAL super_read_only=OFF")
         .unwrap();
     session.execute_one("INSERT INTO t VALUES (1)").unwrap();
+}
+
+/// A stranger that sends its TLS handshake a byte at a time does not keep a replica's place.
+#[test]
+fn a_slow_tls_handshake_ends_at_the_deadline() {
+    let dir = TempDir::new("slow_tls");
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    fs::write(&cert_path, TEST_SERVER_CERT_PEM).unwrap();
+    fs::write(&key_path, TEST_SERVER_KEY_PEM).unwrap();
+    let config = ServerConfig::new(0, "root", "RootPass123!", "app")
+        .with_data_dir(dir.path().join("data"))
+        .with_tls_files(&cert_path, &key_path)
+        .with_replication_port(0);
+    let server = LoopbackServer::bind(config).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.replication_port().unwrap())).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    // The header of a handshake record of 16 KiB.
+    stream.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]).unwrap();
+    let started = Instant::now();
+    loop {
+        let sent = stream.write_all(&[1]);
+        let mut byte = [0];
+        let closed = match stream.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        };
+        if closed || sent.is_err() {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "still open");
+    }
 }

@@ -65,12 +65,15 @@ pub struct DecimalVal {
     scale: u8,
     hidden: u8,
     /// How many of the last digits are zeros that were added for the type of a `COALESCE`,
-    /// `IFNULL`, `IF` or `CASE`, plus [`QUIET`] if they are not printed.
+    /// `IFNULL`, `IF` or `CASE`, plus [`QUIET`] if they are not printed and [`WIDE`].
     padding: u8,
 }
 
 /// See [`DecimalVal::padded`].
 const QUIET: u8 = 0x80;
+
+/// See [`DecimalVal::with_wide_type`].
+const WIDE: u8 = 0x40;
 
 impl DecimalVal {
     #[inline]
@@ -145,11 +148,32 @@ impl DecimalVal {
     /// The number without the digits that [`padded`](Self::padded) added.
     #[must_use]
     pub fn unpadded(self) -> Self {
-        let padding = self.padding & !QUIET;
+        let padding = self.padding & !(QUIET | WIDE);
         if padding == 0 {
             return self;
         }
         Self::new(self.unscaled() / pow10_i128(padding), self.scale - padding)
+    }
+
+    /// The same number as a value of the type `DECIMAL(65,30)`, which MySQL gives to a string
+    /// bound to a parameter. MySQL fills results up to 30 digits with zeros, which would leave
+    /// only 8 digits before the point here, so a result keeps its own digits; but a quotient
+    /// shows all of them.
+    #[must_use]
+    pub const fn with_wide_type(self) -> Self {
+        Self {
+            padding: self.padding | WIDE,
+            ..self
+        }
+    }
+
+    const fn has_wide_type(self) -> bool {
+        self.padding & WIDE != 0
+    }
+
+    /// Gives a result the wide type if one of its operands has it.
+    const fn widened(self, wide: bool) -> Self {
+        if wide { self.with_wide_type() } else { self }
     }
 
     /// The number with exactly the digits that are printed.
@@ -226,6 +250,7 @@ impl DecimalVal {
         self.unscaled()
             .checked_neg()
             .map(|n| Self::with_shown(n, self.scale, self.shown_scale()))
+            .map(|n| n.widened(self.has_wide_type()))
     }
 
     #[inline]
@@ -233,6 +258,7 @@ impl DecimalVal {
         self.unscaled()
             .checked_abs()
             .map(|n| Self::with_shown(n, self.scale, self.shown_scale()))
+            .map(|n| n.widened(self.has_wide_type()))
     }
 
     /// Parses an ASCII decimal string (e.g. `"12.34"`, `"-0.05"`, `".5"`, `"+100"`, `"2.5e-3"`).
@@ -450,11 +476,12 @@ impl DecimalVal {
     fn add_or_sub(self, rhs: Self, op: fn(i128, i128) -> Option<i128>) -> Option<Self> {
         let shown = self.shown_scale().max(rhs.shown_scale());
         let mut scale = self.scale.max(rhs.scale);
+        let wide = self.has_wide_type() || rhs.has_wide_type();
         loop {
             if let (Some(a), Some(b)) = (self.unscaled_at(scale), rhs.unscaled_at(scale))
                 && let Some(sum) = op(a, b)
             {
-                return Some(Self::computed(sum, scale, shown));
+                return Some(Self::computed(sum, scale, shown).widened(wide));
             }
             // Give up hidden digits before reporting an overflow.
             if scale <= shown {
@@ -469,10 +496,11 @@ impl DecimalVal {
         let shown = (u16::from(self.shown_scale()) + u16::from(rhs.shown_scale()))
             .min(u16::from(MAX_DECIMAL_RESULT_SCALE)) as u8;
         let mut scale = total.min(u16::from(MAX_DECIMAL_VALUE_SCALE)) as u8;
+        let wide = self.has_wide_type() || rhs.has_wide_type();
         if u16::from(scale) == total
             && let Some(prod) = self.unscaled().checked_mul(rhs.unscaled())
         {
-            return Some(Self::computed(prod, scale, shown));
+            return Some(Self::computed(prod, scale, shown).widened(wide));
         }
         let neg = (self.unscaled() < 0) ^ (rhs.unscaled() < 0);
         let prod = mul_u128_to_u256(
@@ -486,7 +514,7 @@ impl DecimalVal {
             if let Some(mag) = drop_u256_digits(prod, total - u16::from(scale), at_shown)
                 && let Some(q) = signed_from_mag(mag, neg)
             {
-                return Some(Self::computed(q, scale, shown));
+                return Some(Self::computed(q, scale, shown).widened(wide));
             }
             if scale <= narrow {
                 return None;
@@ -509,9 +537,14 @@ impl DecimalVal {
         let precision_increment = crate::stmt_env::get().div_increment;
         let increment =
             precision_increment.saturating_sub((frac1 - self.scale) + (frac2 - rhs.scale));
-        let shown = (self.shown_scale() + precision_increment).min(MAX_DECIMAL_RESULT_SCALE);
-        let narrow = shown.min(MAX_DECIMAL_SCALE);
         let full = words(frac1 + frac2 + increment).min(MAX_DECIMAL_VALUE_SCALE);
+        let shown = if self.has_wide_type() {
+            full
+        } else {
+            self.shown_scale() + precision_increment
+        }
+        .min(MAX_DECIMAL_RESULT_SCALE);
+        let narrow = shown.min(MAX_DECIMAL_SCALE);
         let mut scale = full;
         let neg = (self.unscaled() < 0) ^ (rhs.unscaled() < 0);
         let a = self.unscaled().unsigned_abs();
@@ -524,7 +557,9 @@ impl DecimalVal {
             if let Some(mag) = scaled_quotient(a, b, shift, at_shown && scale < full)
                 && let Some(q) = signed_from_mag(mag, neg)
             {
-                return Ok(Some(Self::computed(q, scale, shown)));
+                return Ok(Some(
+                    Self::computed(q, scale, shown).widened(self.has_wide_type()),
+                ));
             }
             if scale <= narrow {
                 return Err(OVERFLOW);
@@ -554,7 +589,9 @@ impl DecimalVal {
             rem = add(add(four, four), two);
         }
         let rem = signed_from_mag(rem, self.unscaled() < 0).ok_or("decimal modulo overflow")?;
-        Ok(Some(Self::computed(rem, scale, shown)))
+        Ok(Some(
+            Self::computed(rem, scale, shown).widened(self.has_wide_type() || rhs.has_wide_type()),
+        ))
     }
 
     /// The nearest `f64`.

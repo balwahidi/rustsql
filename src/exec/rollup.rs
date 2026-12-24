@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use super::*;
 
 /// Span-insensitive equality: whether `a` and `b` are the same grouping expression.
-fn same_expr(a: &Expr<'_>, b: &Expr<'_>) -> bool {
+pub(super) fn same_expr(a: &Expr<'_>, b: &Expr<'_>) -> bool {
     fn canonical<'a>(mut expr: Expr<'a>) -> Expr<'a> {
         expr.span = Span::new(0, 0, 1, 1);
         if let ExprKind::Column { column, table, .. } = &mut expr.kind {
@@ -262,13 +262,6 @@ pub(super) fn mark_nullable(stmt: &SelectStmt<'_>, columns: &mut [&mut ColumnMet
     }
 }
 
-/// Makes an `ENUM` or `SET` value that a rollup shows its label, which `ORDER BY` compares.
-fn to_label(value: &mut Value) {
-    if let Value::Enum { label, .. } | Value::Set { label, .. } = value {
-        *value = Value::Text(std::mem::take(label).into());
-    }
-}
-
 struct RollupRow {
     /// The values of the keys that this row is grouped by.
     keys: Vec<Value>,
@@ -394,8 +387,12 @@ pub(super) fn execute(
         for mut row in std::mem::take(&mut out.rows) {
             let mut order = row.split_off(visible + grouped);
             let keys = row.split_off(visible);
-            key_order.iter().for_each(|&i| to_label(&mut order[i]));
-            key_columns.iter().for_each(|&i| to_label(&mut row[i]));
+            // `ORDER BY` compares the labels of an `ENUM` or `SET`.
+            for (values, shown) in [(&mut order, &key_order), (&mut row, &key_columns)] {
+                for &i in shown {
+                    values[i] = label_of(std::mem::replace(&mut values[i], Value::Null));
+                }
+            }
             rows.push(RollupRow { keys, order, row });
         }
         if head.is_none() {

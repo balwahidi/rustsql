@@ -30,6 +30,8 @@ pub struct StmtEnv {
     pub auto_inc_offset: u64,
     /// `@@group_concat_max_len`.
     pub group_concat_max_len: usize,
+    /// A generated column or an index key is computed.
+    pub stored_expression: bool,
 }
 
 impl StmtEnv {
@@ -42,6 +44,7 @@ impl StmtEnv {
         auto_inc_step: 1,
         auto_inc_offset: 1,
         group_concat_max_len: 1024 * 1024,
+        stored_expression: false,
     };
 }
 
@@ -80,6 +83,16 @@ pub fn warn(code: u16, message: impl Into<String>) {
             w.push((code, message.into()));
         }
     });
+}
+
+/// How many warnings the statement has given so far.
+pub fn warning_count() -> usize {
+    WARNINGS.with_borrow(Vec::len)
+}
+
+/// Forgets all warnings but the first `count`.
+pub fn keep_warnings(count: usize) {
+    WARNINGS.with_borrow_mut(|w| w.truncate(count));
 }
 
 pub fn take_warnings() -> Vec<(u16, String)> {

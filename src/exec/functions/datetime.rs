@@ -630,61 +630,163 @@ struct Read {
     truncated: bool,
 }
 
-fn str_to_date(text: &str, format: &str) -> Option<Read> {
-    let v: Vec<char> = text.chars().collect();
-    let mut at = 0usize;
+/// The text that `STR_TO_DATE` has not read yet.
+struct Rest<'t>(&'t str);
+
+impl Rest<'_> {
+    /// Leaves out the characters that `skipped` holds for.
+    fn skip(&mut self, skipped: impl Fn(char) -> bool) {
+        self.0 = self.0.trim_start_matches(skipped);
+    }
+
+    fn skip_spaces(&mut self) {
+        match self.0.as_bytes() {
+            [] | [0x21..=0x7f, ..] => {}
+            _ => self.0 = self.0.trim_start(),
+        }
+    }
+
+    /// Reads a number of at most `max` digits. Gives it with the number of its digits.
+    fn number(&mut self, max: usize) -> Option<(u32, usize)> {
+        let digits = self.0.bytes().take(max).take_while(u8::is_ascii_digit);
+        let (n, len) = digits.fold((0, 0), |(n, len), d| {
+            (n * 10 + u32::from(d - b'0'), len + 1)
+        });
+        self.0 = &self.0[len..];
+        (len > 0).then_some((n, len))
+    }
+
+    /// Reads one of `names`, in full or, if `len` is not 0, its first `len` letters.
+    fn word(&mut self, names: &[&str], len: usize) -> Option<u32> {
+        let text = self.0.as_bytes();
+        let found = names.iter().position(|name| {
+            let len = if len == 0 { name.len() } else { len };
+            text.get(..len)
+                .is_some_and(|start| start.eq_ignore_ascii_case(&name.as_bytes()[..len]))
+        })?;
+        let len = if len == 0 { names[found].len() } else { len };
+        self.0 = &self.0[len..];
+        Some(found as u32)
+    }
+
+    fn starts_with(&mut self, c: char) -> bool {
+        match self.0.strip_prefix(c) {
+            Some(rest) => {
+                self.0 = rest;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A part of a `STR_TO_DATE` format.
+#[derive(Clone, Copy)]
+enum FormatPart {
+    Space,
+    Literal(char),
+    /// The character after a `%`.
+    Specifier(char),
+    /// A `%` at the end.
+    Incomplete,
+}
+
+/// A format of `STR_TO_DATE`.
+pub(in crate::exec) struct DateFormat {
+    parts: Vec<FormatPart>,
+    /// Whether the result has a date and a time.
+    date: bool,
+    time: bool,
+}
+
+impl DateFormat {
+    /// The parts of a format that is not a literal do not decide the type of the result.
+    pub(in crate::exec) fn new(format: &str, is_literal: bool) -> Self {
+        let mut parts = Vec::with_capacity(format.len());
+        let mut chars = format.chars();
+        while let Some(c) = chars.next() {
+            parts.push(match c {
+                '%' => chars
+                    .next()
+                    .map_or(FormatPart::Incomplete, FormatPart::Specifier),
+                c if c.is_whitespace() => FormatPart::Space,
+                c => FormatPart::Literal(c),
+            });
+        }
+        let (date, time, _) = if is_literal {
+            format_kinds(format)
+        } else {
+            (true, true, true)
+        };
+        Self { parts, date, time }
+    }
+
+    /// `STR_TO_DATE(value, format)`
+    pub(in crate::exec) fn read(
+        &self,
+        value: &EvalValue<'_>,
+        ctx: EvalCtx<'_>,
+    ) -> EvalValue<'static> {
+        if matches!(value, EvalValue::Null) {
+            return EvalValue::Null;
+        }
+        let text = eval_value_text(value);
+        let warn = |code, message| ctx.config.functions.warn(code, message);
+        let Some(read) = str_to_date(&text, &self.parts) else {
+            warn(
+                1411,
+                format!("Incorrect datetime value: '{text}' for function str_to_date"),
+            );
+            return EvalValue::Null;
+        };
+        if read.truncated {
+            let kind = match (self.date, self.time) {
+                (true, true) => "datetime",
+                (false, true) => "time",
+                _ => "date",
+            };
+            warn(1292, format!("Truncated incorrect {kind} value: '{text}'"));
+        }
+        let p = read.p;
+        if !self.date && self.time {
+            let seconds = i64::from(p.hour) * 3600 + i64::from(p.minute) * 60 + i64::from(p.second);
+            return EvalValue::Time(seconds * MICROS_PER_SEC + i64::from(p.micro));
+        }
+        match p.micros() {
+            Some(us) if self.time => EvalValue::DateTime(us),
+            Some(us) => EvalValue::Date(us.div_euclid(MICROS_PER_DAY) as i32),
+            // A zero month or day has no number of days; the text is what MySQL shows.
+            None => {
+                let mut s = format!("{:04}-{:02}-{:02}", p.year, p.month, p.day);
+                if self.time {
+                    let _ = write!(s, " {:02}:{:02}:{:02}", p.hour, p.minute, p.second);
+                }
+                text_value(s)
+            }
+        }
+    }
+}
+
+fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
+    let mut rest = Rest(text);
     let mut r = Read::default();
     let (mut pm, mut twelve, mut yearday) = (None, false, None);
     let (mut weekday, mut week, mut week_year) = (None, None, None);
     let (mut sunday_week, mut strict_week) = (true, false);
-    let mut chars = format.chars();
-    let number = |at: &mut usize, max: usize| -> Option<(u32, usize)> {
-        let (mut n, mut len) = (0u32, 0);
-        while len < max
-            && let Some(d) = v.get(*at).and_then(|c| c.to_digit(10))
-        {
-            n = n * 10 + d;
-            (len, *at) = (len + 1, *at + 1);
-        }
-        (len > 0).then_some((n, len))
-    };
-    // The name that the text at `at` starts with, in full or by `len` letters.
-    let word = |at: &mut usize, names: &[&str], len: usize| -> Option<u32> {
-        for (i, name) in names.iter().enumerate() {
-            let want = if len == 0 { name.len() } else { len };
-            if v.len() >= *at + want
-                && name
-                    .chars()
-                    .take(want)
-                    .zip(&v[*at..*at + want])
-                    .all(|(a, &b)| a.eq_ignore_ascii_case(&b))
-            {
-                *at += want;
-                return Some(i as u32);
-            }
-        }
-        None
-    };
-    while let Some(f) = chars.next() {
-        while v.get(at).is_some_and(|c| c.is_whitespace()) {
-            at += 1;
-        }
-        if at >= v.len() {
+    for part in format {
+        rest.skip_spaces();
+        if rest.0.is_empty() {
             break;
         }
-        if f != '%' {
-            if f.is_whitespace() {
-                continue;
-            }
-            if v[at] != f {
-                return None;
-            }
-            at += 1;
-            continue;
-        }
-        match chars.next()? {
+        let specifier = match *part {
+            FormatPart::Space => continue,
+            FormatPart::Literal(c) if rest.starts_with(c) => continue,
+            FormatPart::Literal(_) | FormatPart::Incomplete => return None,
+            FormatPart::Specifier(c) => c,
+        };
+        match specifier {
             'Y' => {
-                let (n, len) = number(&mut at, 4)?;
+                let (n, len) = rest.number(4)?;
                 r.p.year = if len <= 2 {
                     n + if n < 70 { 2000 } else { 1900 }
                 } else {
@@ -692,57 +794,56 @@ fn str_to_date(text: &str, format: &str) -> Option<Read> {
                 };
             }
             'y' => {
-                let n = number(&mut at, 2)?.0;
+                let n = rest.number(2)?.0;
                 r.p.year = n + if n < 70 { 2000 } else { 1900 };
             }
-            'm' | 'c' => r.p.month = number(&mut at, 2)?.0,
-            'M' => r.p.month = word(&mut at, &MONTHS, 0)? + 1,
-            'b' => r.p.month = word(&mut at, &MONTHS, 3)? + 1,
-            'd' | 'e' => r.p.day = number(&mut at, 2)?.0,
+            'm' | 'c' => r.p.month = rest.number(2)?.0,
+            'M' => r.p.month = rest.word(&MONTHS, 0)? + 1,
+            'b' => r.p.month = rest.word(&MONTHS, 3)? + 1,
+            'd' | 'e' => r.p.day = rest.number(2)?.0,
             'D' => {
-                r.p.day = number(&mut at, 2)?.0;
-                at = (at + 2).min(v.len());
+                r.p.day = rest.number(2)?.0;
+                let mut left = rest.0.chars();
+                left.by_ref().take(2).for_each(drop);
+                rest.0 = left.as_str();
             }
-            'H' | 'k' => r.p.hour = number(&mut at, 2)?.0,
+            'H' | 'k' => r.p.hour = rest.number(2)?.0,
             'h' | 'I' | 'l' => {
-                r.p.hour = number(&mut at, 2)?.0;
+                r.p.hour = rest.number(2)?.0;
                 twelve = true;
             }
-            'i' => r.p.minute = number(&mut at, 2)?.0,
-            'S' | 's' => r.p.second = number(&mut at, 2)?.0,
+            'i' => r.p.minute = rest.number(2)?.0,
+            'S' | 's' => r.p.second = rest.number(2)?.0,
             'f' => {
-                let (n, len) = number(&mut at, 6)?;
+                let (n, len) = rest.number(6)?;
                 r.p.micro = n * 10u32.pow(6 - len as u32);
             }
-            'p' => pm = Some(word(&mut at, &["AM", "PM"], 2)? == 1),
+            'p' => pm = Some(rest.word(&["AM", "PM"], 2)? == 1),
             spec @ ('r' | 'T') => {
-                r.p.hour = number(&mut at, 2)?.0;
+                r.p.hour = rest.number(2)?.0;
                 for slot in [&mut r.p.minute, &mut r.p.second] {
-                    if v.get(at) == Some(&':') {
-                        at += 1;
-                        *slot = number(&mut at, 2)?.0;
+                    if rest.starts_with(':') {
+                        *slot = rest.number(2)?.0;
                     }
                 }
                 if spec == 'r' {
                     twelve = true;
-                    while v.get(at).is_some_and(|c| c.is_whitespace()) {
-                        at += 1;
-                    }
-                    pm = word(&mut at, &["AM", "PM"], 2).map(|i| i == 1);
+                    rest.skip_spaces();
+                    pm = rest.word(&["AM", "PM"], 2).map(|i| i == 1);
                 }
             }
-            'a' => weekday = Some(word(&mut at, &DAYS, 3)?),
-            'W' => weekday = Some(word(&mut at, &DAYS, 0)?),
+            'a' => weekday = Some(rest.word(&DAYS, 3)?),
+            'W' => weekday = Some(rest.word(&DAYS, 0)?),
             'w' => {
-                let n = number(&mut at, 1)?.0;
+                let n = rest.number(1)?.0;
                 if n > 6 {
                     return None;
                 }
                 weekday = Some((n + 6) % 7);
             }
-            'j' => yearday = Some(number(&mut at, 3)?.0),
+            'j' => yearday = Some(rest.number(3)?.0),
             spec @ ('U' | 'u' | 'V' | 'v') => {
-                let n = number(&mut at, 2)?.0;
+                let n = rest.number(2)?.0;
                 sunday_week = matches!(spec, 'U' | 'V');
                 strict_week = matches!(spec, 'V' | 'v');
                 if n > 53 || (strict_week && n == 0) {
@@ -751,29 +852,16 @@ fn str_to_date(text: &str, format: &str) -> Option<Read> {
                 week = Some(n);
             }
             spec @ ('X' | 'x') => {
-                week_year = Some((number(&mut at, 4)?.0, spec == 'X'));
+                week_year = Some((rest.number(4)?.0, spec == 'X'));
             }
-            '.' => {
-                while v.get(at).is_some_and(|c| c.is_ascii_punctuation()) {
-                    at += 1;
-                }
-            }
-            '@' => {
-                while v.get(at).is_some_and(|c| c.is_alphabetic()) {
-                    at += 1;
-                }
-            }
-            '#' => {
-                while v.get(at).is_some_and(char::is_ascii_digit) {
-                    at += 1;
-                }
-            }
+            '.' => rest.skip(|c| c.is_ascii_punctuation()),
+            '@' => rest.skip(char::is_alphabetic),
+            '#' => rest.skip(|c| c.is_ascii_digit()),
             _ => return None,
         }
     }
-    r.truncated = v
-        .get(at..)
-        .is_some_and(|rest| rest.iter().any(|c| !c.is_whitespace()));
+    rest.skip_spaces();
+    r.truncated = !rest.0.is_empty();
     if twelve {
         if !(1..=12).contains(&r.p.hour) {
             return None;
@@ -840,44 +928,12 @@ fn str_to_date(text: &str, format: &str) -> Option<Read> {
 }
 
 fn eval_str_to_date<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
-    let (value, fmt) = (call.value(0)?, call.value(1)?);
+    let (value, fmt) = (call.text_value(0)?, call.value(1)?);
     if matches!(value, EvalValue::Null) || matches!(fmt, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
-    let (text, fmt) = (eval_value_to_string(&value), eval_value_to_string(&fmt));
-    let Some(read) = str_to_date(&text, &fmt) else {
-        call.warn(
-            1411,
-            format!("Incorrect datetime value: '{text}' for function str_to_date"),
-        );
-        return Ok(EvalValue::Null);
-    };
-    if read.truncated {
-        call.warn(1292, format!("Truncated incorrect date value: '{text}'"));
-    }
-    let p = read.p;
-    let (date, time, _) = match &call.args[1].kind {
-        ExprKind::StrLit(_) => format_kinds(&fmt),
-        _ => (true, true, true),
-    };
-    let tod = (i64::from(p.hour) * 3600 + i64::from(p.minute) * 60 + i64::from(p.second))
-        * MICROS_PER_SEC
-        + i64::from(p.micro);
-    if !date && time {
-        return Ok(EvalValue::Time(tod));
-    }
-    Ok(match p.micros() {
-        Some(us) if time => EvalValue::DateTime(us),
-        Some(us) => EvalValue::Date(us.div_euclid(MICROS_PER_DAY) as i32),
-        // A zero month or day has no number of days; the text is what MySQL shows.
-        None => {
-            let mut s = format!("{:04}-{:02}-{:02}", p.year, p.month, p.day);
-            if time {
-                let _ = write!(s, " {:02}:{:02}:{:02}", p.hour, p.minute, p.second);
-            }
-            text_value(s)
-        }
-    })
+    let is_literal = matches!(call.args[1].kind, ExprKind::StrLit(_));
+    Ok(DateFormat::new(&eval_value_text(&fmt), is_literal).read(&value, call.ctx))
 }
 
 fn eval_format<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
@@ -1152,6 +1208,10 @@ fn from_days<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, S
     let Some(n) = int_value(call, 0)? else {
         return Ok(EvalValue::Null);
     };
+    if n >= 3_652_500 {
+        // The zero date in MySQL.
+        return Ok(EvalValue::Null);
+    }
     if n > 3_652_424 {
         call.warn(1441, "Datetime function: from_days field overflow".into());
         return Ok(EvalValue::Null);
@@ -1397,9 +1457,7 @@ fn clamped_time<'a>(call: &Call<'_, '_, '_, '_, '_>, micros: i64) -> EvalValue<'
 fn reads_as_datetime(v: &EvalValue<'_>) -> Option<Parsed> {
     match v {
         EvalValue::Date(_) | EvalValue::DateTime(_) => None,
-        EvalValue::Text(s) => {
-            temporal::parse_datetime(s).filter(|p| p.has_time && p.micros().is_some())
-        }
+        EvalValue::Text(s) => temporal::parse_date_with_time(s).filter(|p| p.micros().is_some()),
         _ => None,
     }
 }
@@ -1579,7 +1637,7 @@ fn now<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlErro
 // ---------------------------------------------------------------------------
 
 /// `us` rounded half away from zero to `fsp` digits.
-fn round_to(us: i64, fsp: u8) -> i64 {
+pub(in crate::exec) fn round_to(us: i64, fsp: u8) -> i64 {
     let step = 10i64.pow(6 - u32::from(fsp.min(6)));
     let half = if us < 0 { -(step / 2) } else { step / 2 };
     (us + half) / step * step
@@ -1624,26 +1682,10 @@ pub(in crate::exec) fn cast_time<'a>(
     us.map_or(EvalValue::Null, |us| EvalValue::Time(round_to(us, fsp)))
 }
 
-/// The precision written in `NOW(3)` or `CAST(x AS TIME(2))`.
-pub(in crate::exec) fn written_precision(expr: &Expr<'_>) -> Option<u8> {
-    match &expr.kind {
-        ExprKind::Cast {
-            target: CastType::Time(fsp) | CastType::DateTime(fsp),
-            ..
-        } => Some(*fsp),
-        ExprKind::FuncCall { name, args } => {
-            let current = FUNCTIONS
-                .iter()
-                .filter(|f| f.names.iter().any(|n| name.eq_ignore_ascii_case(n)))
-                .any(|f| std::ptr::fn_addr_eq(f.eval, now as Eval));
-            match args.first().map(|a| &a.kind) {
-                Some(ExprKind::IntLit(n)) if current => u8::try_from(*n).ok(),
-                None if current => Some(0),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+pub(in crate::exec) fn is_time_function(name: &str) -> bool {
+    FUNCTIONS
+        .iter()
+        .any(|f| f.names.iter().any(|n| name.eq_ignore_ascii_case(n)))
 }
 
 /// The text of a temporal value with exactly `fsp` fractional digits.
@@ -1660,8 +1702,6 @@ pub(in crate::exec) fn with_precision(mut text: String, fsp: u8) -> String {
     }
     text
 }
-
-type Eval = for<'c, 'a> fn(&mut Call<'c, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError>;
 
 // ---------------------------------------------------------------------------
 // Result types

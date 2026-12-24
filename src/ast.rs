@@ -814,6 +814,7 @@ pub struct SelectStmt<'a> {
 pub struct JsonTable {
     pub path: String,
     pub columns: Vec<JsonTableColumn>,
+    pub plan: crate::exec::JsonTablePlan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1386,6 +1387,35 @@ pub enum WindowFunc {
     NthValue,
     /// An aggregate without a variant of its own.
     Agg(AggFunc),
+}
+
+impl WindowFunc {
+    /// The name as MySQL's messages print it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RowNumber => "row_number",
+            Self::Rank => "rank",
+            Self::DenseRank => "dense_rank",
+            Self::Lag => "lag",
+            Self::Lead => "lead",
+            Self::FirstValue => "first_value",
+            Self::LastValue => "last_value",
+            Self::PercentRank => "percent_rank",
+            Self::CumeDist => "cume_dist",
+            Self::Ntile => "ntile",
+            Self::NthValue => "nth_value",
+            Self::CountStar | Self::Count | Self::Agg(AggFunc::CountStar | AggFunc::Count) => {
+                "count"
+            }
+            Self::Sum | Self::Agg(AggFunc::Sum) => "sum",
+            Self::Avg | Self::Agg(AggFunc::Avg) => "avg",
+            Self::Min | Self::Agg(AggFunc::Min) => "min",
+            Self::Max | Self::Agg(AggFunc::Max) => "max",
+            Self::Agg(AggFunc::JsonArrayAgg) => "json_arrayagg",
+            Self::Agg(AggFunc::JsonObjectAgg) => "json_objectagg",
+            Self::Agg(AggFunc::Stat(stat)) => stat.name(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

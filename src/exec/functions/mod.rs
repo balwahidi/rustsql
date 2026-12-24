@@ -27,7 +27,7 @@ mod string;
 
 pub use locks::UserLocks;
 pub use state::SessionFunctions;
-pub(crate) use state::StatementOutcome;
+pub(crate) use state::{NullRule, StatementOutcome};
 pub(super) use string::{encode_base64, over_max_packet};
 
 /// What type inference knows about one argument.
@@ -256,6 +256,8 @@ pub(super) fn by_name(name: &str) -> Option<ScalarFunc> {
 pub(super) trait CompiledArgs<'a> {
     fn value(&self, i: usize) -> Result<EvalValue<'a>, SqlError>;
     fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError>;
+    /// The enclosing query.
+    fn outer(&self) -> Option<&OuterCtx<'_>>;
     /// The type of a result that is one of the arguments from `first` on.
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError>;
 }
@@ -301,6 +303,29 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         Ok(convert::literal_number(&self.args[i], value))
     }
 
+    /// The value of argument `i` for a function that reads it as a string.
+    pub(super) fn text_value(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
+        let v = self.value(i)?;
+        Ok(self.string_operand(i, v))
+    }
+
+    fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
+        let subq = self.subq.as_deref();
+        as_string_operand(
+            &self.args[i],
+            v,
+            self.scope,
+            self.aliases,
+            subq.map(|sq| (&*sq.store, sq.ctes, sq.depth)),
+            match self.compiled {
+                Some(compiled) => compiled.outer(),
+                None => subq.and_then(|sq| sq.outer),
+            },
+            self.ctx,
+            self.params,
+        )
+    }
+
     pub(super) fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
         match self.compiled {
             Some(compiled) => compiled.collation(i),
@@ -308,10 +333,12 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         }
     }
 
-    /// `value` as the result of a function that gives one of its arguments from `first` on.
+    /// `value`, that of argument `chosen`, as the result of a function that gives one of its
+    /// arguments from `first` on.
     pub(super) fn result(
         &mut self,
         value: EvalValue<'a>,
+        chosen: usize,
         first: usize,
         digits: Digits,
     ) -> Result<EvalValue<'a>, SqlError> {
@@ -319,10 +346,12 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
             if !is_converted(&value) {
                 return Ok(value);
             }
-            return Ok(compiled.result_type(first, digits)?.convert(value));
+            let result = compiled.result_type(first, digits)?;
+            return Ok(result.convert_with(value, |v| self.string_operand(chosen, v)));
         }
         as_result_type(
             value,
+            &self.args[chosen],
             self.args[first..].iter(),
             digits,
             self.scope,
@@ -356,6 +385,10 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 
     /// The string form of the value of argument `i`.
     pub(super) fn text_of(&self, i: usize, v: &EvalValue<'_>) -> String {
+        if let EvalValue::DateTime(_) | EvalValue::Time(_) = v {
+            let text = self.string_operand(i, v.clone());
+            return argument_text(&self.args[i], &text).into_owned();
+        }
         argument_text(&self.args[i], v).into_owned()
     }
 
@@ -394,7 +427,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
     }
 
     fn leading_integer(&self, i: usize, v: &EvalValue<'_>) -> i128 {
-        let text = self.text_of(i, v);
+        let text = number_text(&self.args[i], v);
         let trimmed = text.trim();
         if let Ok(n) = trimmed.parse::<i128>() {
             return n;
@@ -448,8 +481,16 @@ pub(super) fn is_volatile(name: &str, argc: usize) -> bool {
     lookup(name).is_some_and(|f| (f.volatile)(argc))
 }
 
-fn is_number_literal(expr: &Expr<'_>) -> bool {
+pub(in crate::exec) fn is_number_literal(expr: &Expr<'_>) -> bool {
     matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..))
+}
+
+/// The text of `v` where it is read as a number.
+fn number_text<'v>(arg: &Expr<'_>, v: &'v EvalValue<'_>) -> Cow<'v, str> {
+    match v {
+        EvalValue::Json(_) => convert::string_of(v).unwrap_or_default(),
+        v => argument_text(arg, v),
+    }
 }
 
 pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> f64 {
@@ -474,7 +515,7 @@ pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx
         }
         v => return eval_as_f64(v).unwrap_or(0.0),
     }
-    let text = argument_text(arg, v);
+    let text = number_text(arg, v);
     match text.trim().parse::<f64>() {
         Ok(f) if f.is_finite() => f,
         _ => {

@@ -16,6 +16,7 @@ use super::ordered::IndexCursor;
 use super::scan::RowRef;
 use super::scan::batches::{TableRead, TableRows, write_columns};
 use super::*;
+use crate::fast_hash::FastMap;
 use crate::hash_join::canonicalize_hash_key_from_slice;
 use crate::spill::GracePartitions;
 
@@ -206,7 +207,7 @@ struct PkOp<'p> {
     exact: bool,
     probes: u32,
     /// Rows already fetched, by key, so a long probe side does not walk the tree for each.
-    cache: HashMap<Vec<u8>, Option<Vec<Value>>>,
+    cache: FastMap<Vec<u8>, Option<Vec<Value>>>,
     cache_bytes: usize,
 }
 
@@ -223,7 +224,101 @@ struct SecOp<'p> {
     covering: bool,
     /// Existence probe of an anti join: the outer column and the index roots.
     anti: Option<(usize, Option<ResolvedSecLookup>)>,
+    /// The outer column that the index column has to equal, if that is the whole condition.
+    outer_col: Option<usize>,
     prefix: Vec<u8>,
+    /// Room for what the index has for one incoming row, if it has all that is needed.
+    entries: Option<TableRows>,
+    memory: Charge,
+}
+
+impl SecOp<'_> {
+    /// Sets the key to look for. Returns whether there can be a row with it, and whether every
+    /// row that has it meets the join condition.
+    fn set_key(
+        &mut self,
+        on: &On<'_>,
+        row: &[Value],
+        env: &mut JoinEnv<'_, '_>,
+    ) -> Result<(bool, bool), SqlError> {
+        let schema = &self.bt.schema;
+        let index = &schema.indexes[self.idx_pos];
+        if let Some(outer) = self.outer_col {
+            let value = &row[outer];
+            if matches!(value, Value::Null) {
+                return Ok((false, true));
+            }
+            let column = &schema.columns[index.columns[0]];
+            if encode_sec_prefix_val(&mut self.prefix, column, value) {
+                // The key of a text need not be all of it.
+                return Ok((true, column.col_type.is_integer()));
+            }
+        }
+        self.prefix.clear();
+        for (k, source) in self.key_sources.iter().enumerate() {
+            let col = &schema.columns[index.columns[k]];
+            let value = match source {
+                JoinKeySource::ConstVal(v) => v.clone(),
+                JoinKeySource::OuterExpr(expr) => {
+                    let (ctx, params) = (env.ctx, env.params);
+                    let mut sq = env.sq();
+                    let value = eval_expr_with_upsert(
+                        expr,
+                        Some(on.scope),
+                        EvalSource::Row(row),
+                        None,
+                        ctx,
+                        params,
+                        "on clause",
+                        None,
+                        Some(&mut sq),
+                    )?;
+                    match classify_bound_const(col.col_type, &value, env.ctx, expr.span)? {
+                        BoundConst::Exact(v) => v,
+                        _ => return Ok((false, false)),
+                    }
+                }
+            };
+            if encode_index_col(&mut self.prefix, col, &value).is_err() {
+                return Ok((false, false));
+            }
+        }
+        Ok((true, false))
+    }
+
+    /// Reads the index entries that have the key into `entries`, which are given.
+    fn read_entries(
+        &mut self,
+        entries: &mut TableRows,
+        env: &mut JoinEnv<'_, '_>,
+    ) -> Result<(), SqlError> {
+        entries.clear();
+        let QueryStore::Persistent { store, overlay, .. } = &mut *env.store else {
+            return Err(SqlError::storage("index entries of a table in memory"));
+        };
+        let end = next_prefix_key(&self.prefix);
+        let mut failure = None;
+        store.visit_index_rows(
+            *overlay,
+            &self.bt.table_name,
+            self.idx_pos,
+            Some(&self.prefix),
+            true,
+            end.as_deref(),
+            false,
+            &mut |row| {
+                let read = entries.push(&RowRef::values(row)).and_then(|()| {
+                    if entries.len().is_multiple_of(256) {
+                        env.ctx.check_cancelled()?;
+                    }
+                    self.memory.grow_to(entries.bytes())
+                });
+                failure = read.err();
+                Ok(failure.is_none())
+            },
+        )?;
+        failure.map_or(Ok(()), Err)
+    }
 }
 
 /// Hash join whose build side went to disk: probe rows are partitioned as they arrive and
@@ -604,12 +699,34 @@ fn feed(
                     false
                 };
                 stats.inner_hits += u64::from(found);
-            } else {
-                let hits = sec_lookup(sec, on, row, env)?;
-                stats.inner_hits += hits.len() as u64;
-                for cand in &hits {
-                    assign(&mut row[cols.clone()], cand);
-                    candidate!(0, on);
+            } else if let (true, meets_condition) = sec.set_key(on, row, env)? {
+                let nothing = On {
+                    using: None,
+                    terms: Vec::new(),
+                    scope: on.scope,
+                };
+                let on = if meets_condition { &nothing } else { &*on };
+                if let Some(mut entries) = sec.entries.take() {
+                    sec.read_entries(&mut entries, env)?;
+                    stats.inner_hits += entries.len() as u64;
+                    let entries = sec.entries.insert(entries);
+                    if unfiltered && meets_condition && matches!(kind, Kind::Inner | Kind::Left) {
+                        found = !entries.is_empty();
+                        stats.counts.add_unfiltered(entries.len());
+                        sink.add(entries.len());
+                    } else {
+                        for i in 0..entries.len() {
+                            entries.write(i, &mut row[cols.clone()]);
+                            candidate!(0, on);
+                        }
+                    }
+                } else {
+                    let hits = sec_lookup(sec, env)?;
+                    stats.inner_hits += hits.len() as u64;
+                    for cand in &hits {
+                        assign(&mut row[cols.clone()], cand);
+                        candidate!(0, on);
+                    }
                 }
             }
         }
@@ -620,17 +737,15 @@ fn feed(
                     src: EvalSource::Row(&row[..cols.start]),
                     parent: env.outer_ctx,
                 };
-                execute_query_body_inner(
+                super::lateral_rows(
                     env.store,
                     query,
                     env.ctx,
                     env.params,
-                    Some(&outer),
+                    &outer,
                     env.active_ctes,
                     env.depth + 1,
-                    false,
                 )?
-                .rows
             };
             let mut memory = memory_charge(env.ctx);
             memory.rows(&lateral_rows)?;
@@ -768,48 +883,12 @@ fn pk_lookup<'c>(
 }
 
 /// The inner rows of a secondary-index probe.
-fn sec_lookup(
-    sec: &SecOp<'_>,
-    on: &On<'_>,
-    row: &[Value],
-    env: &mut JoinEnv<'_, '_>,
-) -> Result<Vec<Vec<Value>>, SqlError> {
-    let schema = &sec.bt.schema;
-    let index = &schema.indexes[sec.idx_pos];
-    let mut prefix = Vec::new();
-    for (k, source) in sec.key_sources.iter().enumerate() {
-        let col = &schema.columns[index.columns[k]];
-        let value = match source {
-            JoinKeySource::ConstVal(v) => v.clone(),
-            JoinKeySource::OuterExpr(expr) => {
-                let (ctx, params) = (env.ctx, env.params);
-                let mut sq = env.sq();
-                let value = eval_expr_with_upsert(
-                    expr,
-                    Some(on.scope),
-                    EvalSource::Row(row),
-                    None,
-                    ctx,
-                    params,
-                    "on clause",
-                    None,
-                    Some(&mut sq),
-                )?;
-                match classify_bound_const(col.col_type, &value, env.ctx, expr.span)? {
-                    BoundConst::Exact(v) => v,
-                    _ => return Ok(Vec::new()),
-                }
-            }
-        };
-        if encode_index_col(&mut prefix, col, &value).is_err() {
-            return Ok(Vec::new());
-        }
-    }
-    let end = next_prefix_key(&prefix);
+fn sec_lookup(sec: &SecOp<'_>, env: &mut JoinEnv<'_, '_>) -> Result<Vec<Vec<Value>>, SqlError> {
+    let end = next_prefix_key(&sec.prefix);
     env.store.sec_range_projected(
         &sec.bt.table_name,
         sec.idx_pos,
-        Some(&prefix),
+        Some(&sec.prefix),
         true,
         end.as_deref(),
         false,
@@ -1789,7 +1868,7 @@ pub(super) fn run_join<'q>(
                         outer_col: *outer_col_global,
                         exact,
                         probes: 0,
-                        cache: HashMap::new(),
+                        cache: FastMap::default(),
                         cache_bytes: 0,
                     }))
                 }
@@ -1809,6 +1888,14 @@ pub(super) fn run_join<'q>(
                         )),
                         _ => None,
                     };
+                    let unchanged = env
+                        .store
+                        .snapshot_change_flags(&bt.table_name)?
+                        .is_none_or(|(_, has_local, has_history, _)| !has_local && !has_history);
+                    let reads_entries = *covering
+                        && unchanged
+                        && matches!(env.store, QueryStore::Persistent { .. })
+                        && !bt.schema.has_virtual_column();
                     Op::Sec(Box::new(SecOp {
                         bt,
                         idx_pos: *idx_pos,
@@ -1816,7 +1903,10 @@ pub(super) fn run_join<'q>(
                         needed: needed_mask,
                         covering: *covering,
                         anti: anti_probe,
+                        outer_col: outer_col_global.filter(|_| *exact_on && probe_terms.is_empty()),
                         prefix: Vec::with_capacity(64),
+                        entries: reads_entries.then(|| TableRows::new(needed.iter().copied())),
+                        memory: memory_charge(ctx),
                     }))
                 }
                 _ => Op::Loop(load(env, &mut build, &mut stats)?),

@@ -1,7 +1,7 @@
 //! `USE`, `FORCE` and `IGNORE INDEX` of a table: which keys the planner may not use.
 
 use super::BoundTable;
-use super::stored_exprs::index_varies;
+use super::stored_exprs::{index_prints_times, index_varies};
 use crate::ast::{IndexHintKind, IndexHintScope, TableRef};
 use crate::error::{ErrorCategory, SqlError};
 
@@ -81,7 +81,7 @@ pub(super) fn apply(bt: &mut BoundTable, tref: &TableRef<'_>) -> Result<(), SqlE
 /// Bans the indexes that do not hold the values this session computes.
 pub(super) fn ban_varying(bt: &mut BoundTable) {
     for (position, index) in bt.schema.indexes.iter().enumerate() {
-        if index_varies(&bt.schema, index) {
+        if index_varies(&bt.schema, index) || index_prints_times(&bt.schema, index) {
             bt.banned_access.push(position);
             bt.banned_order.push(position);
         }

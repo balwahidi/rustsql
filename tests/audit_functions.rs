@@ -1011,3 +1011,329 @@ fn a_volatile_subquery_condition_is_not_answered_from_one_run() {
         }
     }
 }
+
+/// Every case is `(SQL, expected, the different codes of its warnings)`; the warnings of a
+/// statement that fails are not compared.
+fn check_with_warnings(session: &mut Session, cases: &[(&str, &str, &[u16])]) {
+    let mut failures = Vec::new();
+    for (sql, expected, codes) in cases {
+        let got = run(session, sql);
+        let mut warned = warning_codes(session);
+        warned.dedup();
+        if got != *expected || (!got.starts_with('E') && warned != *codes) {
+            failures.push(format!(
+                "{sql}\n    expected {expected} {codes:?}\n    got      {got} {warned:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn arguments_and_casts_read_the_number_at_the_start_of_a_string() {
+    check_with_warnings(
+        &mut Session::new(),
+        &[
+            ("SELECT SUBSTRING('abcd', '2x')", "bcd", &[1292]),
+            ("SELECT SUBSTRING('abcd', 1.5)", "bcd", &[]),
+            ("SELECT SUBSTRING('abcd', '-2', '1.9')", "c", &[1292]),
+            ("SELECT LEFT('abcd', '1.9')", "a", &[1292]),
+            ("SELECT LEFT('abcd', 2.5e0)", "ab", &[]),
+            ("SELECT RIGHT('abcd', ' 2')", "cd", &[]),
+            ("SELECT LPAD('a', '3', '-')", "--a", &[]),
+            ("SELECT RPAD('a', 'x', '-')", "", &[1292]),
+            ("SELECT REPEAT('ab', '2')", "abab", &[]),
+            ("SELECT LOCATE('a', 'aaa', '2x')", "2", &[1292]),
+            ("SELECT SUBSTRING_INDEX('a,b,c', ',', '2x')", "a,b", &[1292]),
+            ("SELECT INSERT('abc', '2', '1x', 'Z')", "aZc", &[1292]),
+            ("SELECT ROUND(1.25, '1x')", "1.3", &[1292]),
+            ("SELECT '6x' & 3", "2", &[1292]),
+            ("SELECT '1x' << 2", "4", &[1292]),
+            ("SELECT ~'0'", "18446744073709551615", &[]),
+            ("SELECT '' | 1", "1", &[1292]),
+            ("SELECT '7x' DIV 2", "3", &[1292]),
+            ("SELECT '1x' XOR 0", "1", &[1292]),
+            ("SELECT 'x' IS TRUE", "0", &[1292]),
+            ("SELECT NULL XOR '1x'", "NULL", &[]),
+            ("SELECT IF('1x', 1, 2)", "1", &[1292]),
+            ("SELECT CASE WHEN '0x' THEN 1 ELSE 2 END", "2", &[1292]),
+            ("SELECT HEX(UNHEX('zz'))", "NULL", &[1411]),
+            ("SELECT CONV('9z', 10, 16)", "9", &[]),
+            ("SELECT CONV('z', 10, 16)", "0", &[1292]),
+            ("SELECT CAST('abc' AS CHAR(2))", "ab", &[1292]),
+            ("SELECT CAST(12345 AS CHAR(3))", "123", &[1292]),
+            ("SELECT HEX(CAST('abc' AS BINARY(2)))", "6162", &[1292]),
+            ("SELECT HEX(CAST('ab' AS BINARY(3)))", "616200", &[]),
+            ("SELECT CAST('24' AS YEAR)", "2024", &[]),
+            ("SELECT CAST('0024' AS YEAR)", "2024", &[]),
+            ("SELECT CAST(0 AS YEAR)", "0", &[]),
+            ("SELECT CAST('0' AS YEAR)", "2000", &[]),
+            ("SELECT CAST(70 AS YEAR)", "1970", &[]),
+            ("SELECT CAST('2155' AS YEAR)", "2155", &[]),
+            ("SELECT CAST(24.5 AS YEAR)", "2025", &[]),
+            ("SELECT CAST(DATE'1999-01-01' AS YEAR)", "1999", &[]),
+            ("SELECT CAST('2024-05-05' AS YEAR)", "2024", &[1292]),
+            ("SELECT CAST('24x' AS YEAR)", "2024", &[1292]),
+            ("SELECT CAST('2156' AS YEAR)", "NULL", &[1292]),
+            ("SELECT CAST(100 AS YEAR)", "NULL", &[1292]),
+            ("SELECT CAST('x' AS YEAR)", "NULL", &[1525]),
+            ("SELECT CAST('' AS YEAR)", "NULL", &[1525]),
+            ("SELECT CAST(-5 AS YEAR)", "NULL", &[1292]),
+            ("SELECT CAST(TRUE AS YEAR)", "2001", &[]),
+            ("SELECT CAST(NULL AS YEAR)", "NULL", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_time_with_a_fraction_is_no_date() {
+    // A `Value` prints a fraction with six digits.
+    check_with_warnings(
+        &mut Session::new(),
+        &[
+            ("SELECT TIME('10:11:12.123456')", "10:11:12.123456", &[]),
+            ("SELECT HOUR('10:11:12.12')", "10", &[]),
+            ("SELECT MINUTE('10:11:12.123')", "11", &[]),
+            ("SELECT TIME_TO_SEC('123:11:12.1234')", "443472", &[]),
+            (
+                "SELECT CAST('10:11:12.5000' AS TIME(1))",
+                "10:11:12.500000",
+                &[],
+            ),
+            (
+                "SELECT TIMEDIFF('10:11:12.5000', '10:11:11.0000')",
+                "00:00:01.500000",
+                &[],
+            ),
+            (
+                "SELECT ADDTIME('10:11:12.5000', '0:0:1.123456')",
+                "10:11:13.623456",
+                &[],
+            ),
+            (
+                "SELECT SUBTIME('2024-01-01 10:00:00', '00:00:00.500000')",
+                "2024-01-01 09:59:59.500000",
+                &[],
+            ),
+            (
+                "SELECT TIMESTAMP('2024-01-01', '10:11:12.123456')",
+                "2024-01-01 10:11:12.123456",
+                &[],
+            ),
+            (
+                "SELECT TIME_FORMAT('10:11:12.123456', '%H:%i:%s.%f')",
+                "10:11:12.123456",
+                &[],
+            ),
+            (
+                "SELECT TIME('2024-02-28 10:11:12.5')",
+                "10:11:12.500000",
+                &[],
+            ),
+            ("SELECT TIME('0000-00-00 10:11:12')", "10:11:12", &[]),
+            ("SELECT TIME('2024-02-00 10:11:12')", "10:11:12", &[]),
+            (
+                "SELECT TIMEDIFF('20240228101112', '20240228101100')",
+                "00:00:12",
+                &[],
+            ),
+            ("SELECT TIME('2024-02-30 10:00:00')", "NULL", &[1292]),
+            ("SELECT HOUR('2024-02-28 25:00:00')", "NULL", &[1292]),
+            (
+                "SELECT TIMEDIFF('2024-02-30 10:00:00', '10:00:00')",
+                "NULL",
+                &[1292],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_bad_argument_fails_a_statement_that_writes_in_strict_mode() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE x (id INT PRIMARY KEY AUTO_INCREMENT, d DATE, t TIME, n INT, s VARCHAR(20))",
+    );
+    exec_ok(&mut s, "INSERT INTO x (id, n) VALUES (1000, 1)");
+    check_with_warnings(
+        &mut s,
+        &[
+            ("INSERT INTO x (d) VALUES (DATE('abc'))", "E1292", &[]),
+            (
+                "INSERT INTO x (d) VALUES (DATE('2024-01-01 junk'))",
+                "E1292",
+                &[],
+            ),
+            ("INSERT INTO x (n) VALUES (YEAR('abc'))", "E1292", &[]),
+            (
+                "INSERT INTO x (d) VALUES (DATE_ADD('abc', INTERVAL 1 DAY))",
+                "E1292",
+                &[],
+            ),
+            (
+                "INSERT INTO x (d) VALUES (DATE_ADD('9999-12-31', INTERVAL 1 DAY))",
+                "E1441",
+                &[],
+            ),
+            (
+                "INSERT INTO x (d) VALUES (STR_TO_DATE('abc', '%Y-%m-%d'))",
+                "E1411",
+                &[],
+            ),
+            ("INSERT INTO x (t) VALUES (TIME('abc'))", "E1292", &[]),
+            ("INSERT INTO x (n) VALUES (LOG(0))", "E3020", &[]),
+            (
+                "INSERT INTO x (n) VALUES (LENGTH(SUBSTRING('abc', '1x')))",
+                "E1292",
+                &[],
+            ),
+            ("INSERT INTO x (n) VALUES (IF('1x', 1, 0))", "E1292", &[]),
+            ("INSERT INTO x (n) VALUES ('1x' & 1)", "E1292", &[]),
+            ("INSERT INTO x (n) VALUES ('1x' DIV 1)", "E1292", &[]),
+            (
+                "INSERT INTO x (n) VALUES (LENGTH(UNHEX('zz')))",
+                "E1411",
+                &[],
+            ),
+            (
+                "INSERT INTO x (n) VALUES (LENGTH(REPEAT('a', 100000000)))",
+                "E1301",
+                &[],
+            ),
+            (
+                "INSERT INTO x (n) VALUES (CAST('24x' AS YEAR))",
+                "E1292",
+                &[],
+            ),
+            (
+                "INSERT INTO x (s) VALUES (CAST('abc' AS CHAR(2)))",
+                "E1292",
+                &[],
+            ),
+            ("INSERT INTO x (n) SELECT YEAR('abc')", "E1292", &[]),
+            (
+                "INSERT INTO x (s) SELECT GROUP_CONCAT(YEAR('abc'))",
+                "E1292",
+                &[],
+            ),
+            ("REPLACE INTO x (n) VALUES (YEAR('abc'))", "E1292", &[]),
+            (
+                "INSERT INTO x (id, n) VALUES (1000, 1) ON DUPLICATE KEY UPDATE n = YEAR('abc')",
+                "E1292",
+                &[],
+            ),
+            ("UPDATE x SET n = 5 WHERE DATE('abc') IS NULL", "E1292", &[]),
+            ("DELETE FROM x WHERE YEAR('abc') IS NULL", "E1292", &[]),
+            ("CREATE TABLE y AS SELECT YEAR('abc') AS a", "E1292", &[]),
+            (
+                "CREATE TABLE y AS SELECT CAST('5x' AS SIGNED) AS a",
+                "E1292",
+                &[],
+            ),
+            ("INSERT INTO x (n) VALUES (1/0)", "OK 1", &[]),
+            (
+                "INSERT INTO x (n) VALUES (INET_ATON('1.2.3.x'))",
+                "E1411",
+                &[],
+            ),
+            (
+                "INSERT INTO x (n) VALUES (LENGTH(FROM_BASE64('?')))",
+                "OK 1",
+                &[],
+            ),
+            (
+                "INSERT INTO x (n) VALUES (LENGTH(UNCOMPRESS('abc')))",
+                "OK 1",
+                &[1259],
+            ),
+            ("SET @a = YEAR('abc')", "OK 0", &[1292]),
+            (
+                "INSERT IGNORE INTO x (n) VALUES (YEAR('abc'))",
+                "OK 1",
+                &[1292],
+            ),
+            (
+                "UPDATE IGNORE x SET n = 5 WHERE id = 1000 AND YEAR('abc') IS NULL",
+                "OK 1",
+                &[1292],
+            ),
+            ("SELECT COUNT(*), SUM(n) FROM x", "5|5", &[]),
+        ],
+    );
+    exec_ok(&mut s, "SET sql_mode = ''");
+    check_with_warnings(
+        &mut s,
+        &[
+            ("INSERT INTO x (n) VALUES (YEAR('abc'))", "OK 1", &[1292]),
+            (
+                "CREATE TABLE y AS SELECT CAST('5x' AS SIGNED) AS a",
+                "OK 1",
+                &[1292],
+            ),
+            ("SELECT a FROM y", "5", &[]),
+        ],
+    );
+}
+
+#[test]
+fn json_and_time_values_as_conditions() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE j (id INT PRIMARY KEY, j JSON, t TIME)",
+    );
+    exec_ok(
+        &mut s,
+        r#"INSERT INTO j VALUES (1, 'true', '00:00:00'), (2, 'false', '00:00:01'), (3, '0', NULL),
+           (4, '1', NULL), (5, '0.0', NULL), (6, '"0"', NULL), (7, '"x"', NULL), (8, '[]', NULL),
+           (9, '{}', NULL), (10, 'null', NULL), (11, '0.5', NULL), (12, NULL, NULL)"#,
+    );
+    // As a condition of its own a JSON value is compared with the JSON number 0, elsewhere it is
+    // read as a number.
+    check(
+        &mut s,
+        &[
+            ("id FROM j WHERE j ORDER BY id", "1;2;4;6;7;8;9;10;11"),
+            ("id FROM j WHERE NOT j ORDER BY id", "3;5"),
+            (
+                "id FROM j WHERE JSON_EXTRACT(j, '$') ORDER BY id",
+                "1;2;4;6;7;8;9;10;11",
+            ),
+            (
+                "id FROM j WHERE j->'$' AND id < 20 ORDER BY id",
+                "1;2;4;6;7;8;9;10;11",
+            ),
+            (
+                "id FROM j a WHERE EXISTS (SELECT 1 FROM j b WHERE b.id = a.id AND b.j) ORDER BY id",
+                "1;2;4;6;7;8;9;10;11",
+            ),
+            (
+                "a.id FROM j a JOIN j b ON a.id = b.id AND b.j ORDER BY a.id",
+                "1;2;4;6;7;8;9;10;11",
+            ),
+            (
+                "GROUP_CONCAT(IF(j, 1, 2) ORDER BY id) FROM j",
+                "1,2,2,1,2,2,2,2,2,2,1,2",
+            ),
+            (
+                "GROUP_CONCAT(CASE WHEN j THEN 1 ELSE 2 END ORDER BY id) FROM j",
+                "1,2,2,1,2,2,2,2,2,2,1,2",
+            ),
+            (
+                "GROUP_CONCAT(CASE WHEN JSON_EXTRACT(j, '$') THEN 1 ELSE 2 END ORDER BY id) FROM j",
+                "1,2,2,1,2,2,2,2,2,2,1,2",
+            ),
+            (
+                "j + 0, -j, ABS(j), j * 1.5 FROM j WHERE id < 4 ORDER BY id",
+                "1|-1|1|1.5;0|0|0|0;0|0|0|0",
+            ),
+            ("SUM(j) FROM j WHERE id < 6", "2"),
+            ("id FROM j WHERE t ORDER BY id", "2"),
+            (
+                "IF(t, 1, 2), CASE WHEN t THEN 1 ELSE 2 END, NOT t, t IS TRUE FROM j WHERE id < 4 ORDER BY id",
+                "2|2|1|0;1|1|0|1;2|2|NULL|0",
+            ),
+        ],
+    );
+}

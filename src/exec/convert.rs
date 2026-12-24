@@ -21,17 +21,8 @@ const MICROS_PER_DAY: i64 = 86_400_000_000;
 /// Reports a value that could only be read in part. A statement that writes rows in strict mode
 /// fails instead, so that it cannot change rows that a lenient reading would select.
 pub(super) fn truncated(ctx: EvalCtx<'_>, message: String, span: Span) -> Result<(), SqlError> {
-    if ctx.config.functions.strict_writes() {
-        return Err(SqlError::new(
-            ErrorCategory::TypeError,
-            1292,
-            "22007",
-            message,
-            Some(span),
-        ));
-    }
     ctx.config.functions.warn(1292, message);
-    Ok(())
+    ctx.config.functions.check_failure(span)
 }
 
 /// The number at the start of a string.
@@ -109,12 +100,14 @@ pub(super) fn number_prefix(text: &str) -> NumberPrefix<'_> {
 pub(super) fn string_of<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
     match value {
         EvalValue::Text(s) => Some(Cow::Borrowed(s.as_ref())),
-        EvalValue::Json(s) => Some(
-            match s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                Some(inner) => Cow::Borrowed(inner),
-                None => Cow::Borrowed(s.as_ref()),
-            },
-        ),
+        EvalValue::Json(s) => Some(Cow::Borrowed(match s.as_ref() {
+            "true" => "1",
+            "false" => "0",
+            s => s
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(s),
+        })),
         EvalValue::RawStringBytes(b) => Some(String::from_utf8_lossy(b)),
         _ => None,
     }

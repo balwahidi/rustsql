@@ -268,6 +268,11 @@ impl Privilege {
                 };
             }
         }
+        self.names()
+    }
+
+    /// The names of the privileges other than `GRANT OPTION`.
+    fn names(self) -> String {
         const NAMES: &[(Privilege, &str)] = &[
             (Privilege::SELECT, "SELECT"),
             (Privilege::INSERT, "INSERT"),
@@ -1183,6 +1188,8 @@ struct AccountStoreInner {
 #[derive(Debug, Clone)]
 pub struct AccountStore {
     inner: Arc<Mutex<AccountStoreInner>>,
+    /// See [`Self::for_logged_in`].
+    logged_in: bool,
 }
 
 impl AccountStore {
@@ -1203,6 +1210,7 @@ impl AccountStore {
                 persist_path: None,
                 format_version: AUTH_FILE_VERSION,
             })),
+            logged_in: false,
         })
     }
 
@@ -1218,6 +1226,7 @@ impl AccountStore {
                 persist_path: Some(path),
                 format_version,
             })),
+            logged_in: false,
         })
     }
 
@@ -1265,6 +1274,7 @@ impl AccountStore {
                 persist_path: Some(path),
                 format_version,
             })),
+            logged_in: false,
         })
     }
 
@@ -1454,6 +1464,35 @@ impl AccountStore {
         Ok(conflicts)
     }
 
+    /// The same accounts for the session of a connection that has logged in. Its host is the one of
+    /// its account, so if that account is dropped, the session is left without privileges and does
+    /// not act as another account of the same name.
+    #[must_use]
+    pub(crate) fn for_logged_in(mut self) -> Self {
+        self.logged_in = true;
+        self
+    }
+
+    /// The account whose privileges a session of `username@host` has: that very account or, in a
+    /// session that did not log in, the one that a login from `host` would get.
+    fn session_account<'a>(
+        &self,
+        accounts: &'a BTreeMap<(String, String), Account>,
+        username: &str,
+        host: &str,
+    ) -> Option<&'a Account> {
+        let exact = accounts.get(&(username.to_owned(), host.to_owned()));
+        if exact.is_some() || self.logged_in {
+            return exact;
+        }
+        let peer = if host.eq_ignore_ascii_case("localhost") {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            host.parse().ok()?
+        };
+        accounts.get(&Self::find_best_matching_key(accounts, username, peer)?)
+    }
+
     fn find_best_matching_key(
         accounts: &BTreeMap<(String, String), Account>,
         username: &str,
@@ -1561,11 +1600,7 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
+        let acct = self.session_account(&guard.accounts, username, host);
         let allowed = acct.is_some_and(|a| account_has_privilege(a, db, table, required));
         if allowed {
             Ok(())
@@ -1591,14 +1626,40 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
+        let acct = self.session_account(&guard.accounts, username, host);
         acct.is_some_and(|a| {
             a.effective_privs(db, table)
                 .contains(Privilege::GRANT_OPTION)
+        })
+    }
+
+    /// Fails unless `user@host` holds all of `privs` on `(db, table)`: nobody grants or revokes
+    /// what they do not have. `SUPER` has its own rule.
+    pub(crate) fn check_delegation(
+        &self,
+        username: &str,
+        host: &str,
+        db: Option<&str>,
+        table: Option<&str>,
+        privs: Privilege,
+    ) -> Result<(), SqlError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = self
+            .session_account(&guard.accounts, username, host)
+            .map_or(Privilege::NONE, |a| a.effective_privs(db, table));
+        let missing = privs.difference(held).difference(Privilege::SUPER);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(match (db, table) {
+            (None, _) => SqlError::access_denied_for_host(username, host, true),
+            (Some(db), None) => SqlError::db_access_denied(username, host, db, None),
+            (Some(_), Some(table)) => {
+                SqlError::command_denied_for_host(&missing.names(), username, host, table)
+            }
         })
     }
 
@@ -1898,11 +1959,7 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
+        let acct = self.session_account(&guard.accounts, username, host);
         acct.is_some_and(|a| !a.effective_privs(Some(db), Some(table)).is_empty())
     }
 
@@ -1914,11 +1971,7 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
+        let acct = self.session_account(&guard.accounts, username, host);
         acct.is_some_and(|a| a.has_any_database_priv(db))
     }
 
@@ -1936,11 +1989,7 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
+        let acct = self.session_account(&guard.accounts, username, host);
         let allowed = acct.is_some_and(|a| a.effective_privs(Some(db), None).contains(required));
         if allowed {
             Ok(())
@@ -2782,11 +2831,12 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
     use crate::lexer::{Lexer, TokenKind};
 
-    let might_have_secret = sql
-        .as_bytes()
-        .windows(8)
-        .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"));
-    if !might_have_secret {
+    let might_have_secret = |text: &str| {
+        text.as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"))
+    };
+    if !might_have_secret(sql) {
         return Cow::Borrowed(sql);
     }
     // Redacting needs all tokens at once, which for a huge statement is many times its size.
@@ -2819,6 +2869,18 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
     while i < tokens.len() {
         match &tokens[i].kind {
+            // `PREPARE <name> FROM '<statement with a password>'`.
+            TokenKind::Word(w)
+                if w.eq_ignore_ascii_case("PREPARE")
+                    && tokens.get(i + 3).is_some_and(
+                        |t| matches!(&t.kind, TokenKind::StrLit(text) if might_have_secret(text)),
+                    ) =>
+            {
+                let source = tokens[i + 3].span;
+                redact_ranges.push((source.start, source.end));
+                i += 4;
+                continue;
+            }
             // `SET PASSWORD [FOR user] = <secret> [REPLACE <old>] ...` anywhere in the token
             // stream (including multi-statement batches like `SELECT 1; SET PASSWORD = 'secret'`).
             TokenKind::Word(w)
@@ -3667,6 +3729,17 @@ mod tests {
         // Normal SELECT referencing a column named `password` is preserved untouched.
         let benign = "SELECT id, password FROM accounts WHERE id = 1";
         assert_eq!(sanitize_sql_for_processlist(benign), benign);
+
+        // The text of a PREPARE is kept too, unless it may hold a password.
+        let benign = "PREPARE s FROM 'SELECT 1 /* pass */'";
+        assert_eq!(sanitize_sql_for_processlist(benign), benign);
+        for sql in [
+            "PREPARE s FROM 'CREATE USER u IDENTIFIED BY ''Hidden#1'''",
+            "SELECT 1; prepare s from 'SET PASSWORD = ''Hidden#1'''; EXECUTE s",
+        ] {
+            let redacted = sanitize_sql_for_processlist(sql);
+            assert!(!redacted.contains("Hidden#1"), "leaked: {redacted:?}");
+        }
 
         // Verify CancelGuard::set_command redacts automatically before storing in ProcessInfo!
         let reg = CancelRegistry::new();

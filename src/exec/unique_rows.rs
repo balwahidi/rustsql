@@ -1,9 +1,11 @@
 //! Rows without duplicates, for `DISTINCT` and set operations.
 
 use super::scan::batches::NO_SPAN;
+use super::scan::key_table::KeyTable;
 use super::scan::{KeyKind, append_key};
 use super::*;
 use crate::fast_hash::FastMap;
+use std::collections::hash_map::Entry;
 
 /// Rows of which no two are equal, in the order in which they were added.
 pub(super) struct UniqueRows {
@@ -19,7 +21,7 @@ enum Numbers {
     /// Rows of one integer.
     Ints(FastMap<Option<i64>, u32>),
     /// By the keys of [`append_key`], with the kind of value in each column.
-    Encoded(FastMap<Box<[u8]>, u32>, Vec<Option<KeyKind>>),
+    Encoded(KeyTable, Vec<Option<KeyKind>>),
     /// For values that have no such key, or that are of more than one kind in a column.
     Compared(BTreeMap<Vec<GroupKey>, u32>),
 }
@@ -57,7 +59,7 @@ impl UniqueRows {
     }
 
     fn encoded(columns: usize) -> Numbers {
-        Numbers::Encoded(FastMap::default(), vec![None; columns])
+        Numbers::Encoded(KeyTable::default(), vec![None; columns])
     }
 
     pub(super) fn rows(&self) -> &[Vec<Value>] {
@@ -68,70 +70,81 @@ impl UniqueRows {
         self.rows
     }
 
-    /// The position of the row that is equal to `row`.
-    pub(super) fn find(&mut self, row: &[EvalValue<'_>]) -> Result<Option<usize>, SqlError> {
+    /// The position of the row that is equal to `row`. If there is none and `add` is set, the row
+    /// has to be given to [`Self::push`] next.
+    fn look_up(&mut self, row: &[EvalValue<'_>], add: bool) -> Result<Option<usize>, SqlError> {
         loop {
+            let next = u32::try_from(self.rows.len())
+                .map_err(|_| SqlError::unsupported("More than 4 billion different rows", None))?;
             let found = match &mut self.numbers {
-                Numbers::Ints(numbers) => match as_int(row) {
-                    Some(n) => Some(numbers.get(&n)),
-                    None => None,
-                },
+                Numbers::Ints(numbers) => as_int(row).map(|n| match numbers.entry(n) {
+                    Entry::Occupied(number) => Some(*number.get()),
+                    Entry::Vacant(place) => {
+                        if add {
+                            place.insert(next);
+                        }
+                        None
+                    }
+                }),
                 Numbers::Encoded(numbers, kinds) => {
                     self.key.clear();
                     let mut columns = row.iter().zip(&self.collations).zip(kinds);
                     let is_key = columns.all(|((v, &collation), kind)| {
                         append_key(v, collation, kind, &mut self.key)
                     });
-                    is_key.then(|| numbers.get(self.key.as_slice()))
+                    if !is_key {
+                        None
+                    } else if add {
+                        let added = numbers.insert(&self.key);
+                        added.map(|(number, is_new)| (!is_new).then_some(number))
+                    } else {
+                        Some(numbers.find(&self.key))
+                    }
                 }
-                Numbers::Compared(numbers) => Some(numbers.get(&compared(row, &self.collations)?)),
+                Numbers::Compared(numbers) => {
+                    let key = compared(row, &self.collations)?;
+                    let found = numbers.get(&key).copied();
+                    if found.is_none() && add {
+                        numbers.insert(key, next);
+                    }
+                    Some(found)
+                }
             };
             match found {
-                Some(number) => return Ok(number.map(|&n| n as usize)),
+                Some(number) => return Ok(number.map(|n| n as usize)),
                 None => self.use_general_keys()?,
             }
         }
     }
 
-    fn find_values(&mut self, row: &[Value]) -> Result<Option<usize>, SqlError> {
+    fn look_up_values(&mut self, row: &[Value], add: bool) -> Result<Option<usize>, SqlError> {
         if let [value] = row {
-            return self.find(&[value_to_eval(value)]);
+            return self.look_up(&[value_to_eval(value)], add);
         }
         let row: Vec<EvalValue<'_>> = row.iter().map(value_to_eval).collect();
-        self.find(&row)
+        self.look_up(&row, add)
     }
 
-    /// Adds the row that was looked for last and not found.
-    pub(super) fn add(&mut self, mut row: Vec<Value>) -> Result<(), SqlError> {
+    /// Whether no row is equal to `row`, which has to be given to [`Self::push`] then.
+    pub(super) fn is_new(&mut self, row: &[EvalValue<'_>]) -> Result<bool, SqlError> {
+        Ok(self.look_up(row, true)?.is_none())
+    }
+
+    /// Adds the row that was found to be new.
+    pub(super) fn push(&mut self, mut row: Vec<Value>) {
         for value in &mut row {
             if let Value::Decimal(d) = value {
                 *d = d.with_all_digits();
             }
         }
-        let number = u32::try_from(self.rows.len())
-            .map_err(|_| SqlError::unsupported("More than 4 billion different rows", None))?;
-        match &mut self.numbers {
-            Numbers::Ints(numbers) => {
-                let row: Vec<EvalValue<'_>> = row.iter().map(value_to_eval).collect();
-                numbers.insert(as_int(&row).flatten(), number);
-            }
-            Numbers::Encoded(numbers, _) => {
-                numbers.insert(self.key.as_slice().into(), number);
-            }
-            Numbers::Compared(numbers) => {
-                let row: Vec<EvalValue<'_>> = row.iter().map(value_to_eval).collect();
-                numbers.insert(compared(&row, &self.collations)?, number);
-            }
-        }
         self.rows.push(row);
-        Ok(())
     }
 
     /// Adds `row` unless there is one that equals it. Returns the position of that one.
     pub(super) fn insert(&mut self, row: Vec<Value>) -> Result<Option<usize>, SqlError> {
-        let found = self.find_values(&row)?;
+        let found = self.look_up_values(&row, true)?;
         if found.is_none() {
-            self.add(row)?;
+            self.push(row);
         }
         Ok(found)
     }
@@ -203,7 +216,9 @@ pub(super) fn matched_rows(
         if i.is_multiple_of(256) {
             ctx.check_cancelled()?;
         }
-        let found = unique.find_values(&row)?.filter(|&at| counts[at] > 0);
+        let found = unique
+            .look_up_values(&row, false)?
+            .filter(|&at| counts[at] > 0);
         if let (Some(at), true) = (found, all) {
             counts[at] -= 1;
         }

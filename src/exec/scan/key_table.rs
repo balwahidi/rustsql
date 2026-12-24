@@ -10,7 +10,7 @@ use crate::fast_hash::FastState;
 const FREE: u32 = u32::MAX;
 
 #[derive(Default)]
-pub(super) struct KeyTable {
+pub(in crate::exec) struct KeyTable {
     bytes: Vec<u8>,
     /// Where each key ends in `bytes`.
     ends: Vec<usize>,
@@ -31,14 +31,43 @@ impl KeyTable {
         self.ends.len()
     }
 
+    /// Memory that the keys take.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes.len() + self.len() * Self::ENTRY_BYTES
+    }
+
     fn key(&self, number: usize) -> &[u8] {
         let start = number.checked_sub(1).map_or(0, |before| self.ends[before]);
         &self.bytes[start..self.ends[number]]
     }
 
+    /// The number of `key`, or the place for it. There has to be one.
+    #[inline]
+    fn look_up(&self, key: &[u8], hash: u32) -> Result<u32, usize> {
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let number = self.slots[slot];
+            if number == FREE {
+                return Err(slot);
+            }
+            if self.hashes[number as usize] == hash && self.key(number as usize) == key {
+                return Ok(number);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    pub(in crate::exec) fn find(&self, key: &[u8]) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        self.look_up(key, self.state.hash_one(key) as u32).ok()
+    }
+
     /// The number of `key`, and whether it is new. `None` if there are too many keys.
     #[inline]
-    pub(super) fn insert(&mut self, key: &[u8]) -> Option<(u32, bool)> {
+    pub(in crate::exec) fn insert(&mut self, key: &[u8]) -> Option<(u32, bool)> {
         if (self.last as usize) < self.len() && self.key(self.last as usize) == key {
             return Some((self.last, false));
         }
@@ -46,19 +75,13 @@ impl KeyTable {
             self.grow();
         }
         let hash = self.state.hash_one(key) as u32;
-        let mask = self.slots.len() - 1;
-        let mut slot = hash as usize & mask;
-        loop {
-            let number = self.slots[slot];
-            if number == FREE {
-                break;
-            }
-            if self.hashes[number as usize] == hash && self.key(number as usize) == key {
+        let slot = match self.look_up(key, hash) {
+            Ok(number) => {
                 self.last = number;
                 return Some((number, false));
             }
-            slot = (slot + 1) & mask;
-        }
+            Err(slot) => slot,
+        };
         let number = u32::try_from(self.ends.len()).ok().filter(|&n| n != FREE)?;
         self.slots[slot] = number;
         self.bytes.extend_from_slice(key);
@@ -83,15 +106,21 @@ impl KeyTable {
 
     /// The numbers of all keys, sorted by key.
     pub(super) fn sorted(&self) -> Vec<u32> {
+        self.sort((0..self.len() as u32).collect())
+    }
+
+    /// Sorts numbers of keys by key.
+    pub(super) fn sort(&self, numbers: Vec<u32>) -> Vec<u32> {
         // Keys of one kind start with the same bytes; what follows tells most of them apart.
-        let common = self.common_prefix();
-        let mut order: Vec<(u64, u32)> = (0..self.len())
+        let common = self.common_prefix(&numbers);
+        let mut order: Vec<(u64, u32)> = numbers
+            .into_iter()
             .map(|number| {
-                let rest = &self.key(number)[common..];
+                let rest = &self.key(number as usize)[common..];
                 let mut head = [0u8; 8];
                 let len = rest.len().min(8);
                 head[..len].copy_from_slice(&rest[..len]);
-                (u64::from_be_bytes(head), number as u32)
+                (u64::from_be_bytes(head), number)
             })
             .collect();
         order.sort_unstable_by(|a, b| {
@@ -101,14 +130,14 @@ impl KeyTable {
         order.into_iter().map(|(_, number)| number).collect()
     }
 
-    fn common_prefix(&self) -> usize {
-        if self.len() == 0 {
+    fn common_prefix(&self, numbers: &[u32]) -> usize {
+        let Some((&first, others)) = numbers.split_first() else {
             return 0;
-        }
-        let first = self.key(0);
+        };
+        let first = self.key(first as usize);
         let mut common = first.len();
-        for number in 1..self.len() {
-            let same = first.iter().zip(self.key(number)).take(common);
+        for &number in others {
+            let same = first.iter().zip(self.key(number as usize)).take(common);
             common = same.take_while(|(a, b)| a == b).count();
         }
         common
@@ -137,6 +166,7 @@ mod tests {
             };
             let next = model.len() as u32;
             let known = model.get(&key).copied();
+            assert_eq!(table.find(&key), known);
             assert_eq!(
                 table.insert(&key),
                 Some((known.unwrap_or(next), known.is_none()))

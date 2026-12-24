@@ -19,10 +19,11 @@ use rustls_pki_types::{
 use crate::auth::{ClientCertInfo, parse_x509_cert_dn_info};
 
 use crate::error::{ErrorCategory, SqlError};
+use crate::exec::ParamType;
 use crate::protocol::{
-    CHARSET_BINARY, encode_column_definition_with_charset, encode_eof_packet,
-    encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int, write_lenenc_str,
-    write_packet,
+    CHARSET_BINARY, FIELD_FLAG_BINARY, FIELD_FLAG_UNSIGNED, encode_column_definition_with_charset,
+    encode_eof_packet, encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int,
+    write_lenenc_str, write_packet,
 };
 use crate::runtime_config::RuntimeConfig;
 use crate::types::{
@@ -142,6 +143,8 @@ pub struct PreparedStatement {
     pub num_cols: usize,
     /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
     pub cached_param_types: Option<Vec<(u8, u8)>>,
+    /// The types that the places of the parameters give them.
+    param_types: Vec<Option<ParamType>>,
     long_data: LongData,
     _slot: Option<Arc<PreparedStmtSlot>>,
 }
@@ -245,11 +248,18 @@ impl PreparedStmtStore {
                 num_params,
                 num_cols,
                 cached_param_types: None,
+                param_types: Vec::new(),
                 long_data: LongData::default(),
                 _slot: slot,
             },
         );
         Ok(stmt_id)
+    }
+
+    pub(crate) fn set_param_types(&mut self, stmt_id: u32, types: Vec<Option<ParamType>>) {
+        if let Some(stmt) = self.stmts.get_mut(&stmt_id) {
+            stmt.param_types = types;
+        }
     }
 
     pub fn get(&self, stmt_id: u32) -> Option<&PreparedStatement> {
@@ -347,8 +357,22 @@ pub fn encode_stmt_prepare_ok(
     out
 }
 
-/// Encodes a synthetic `ColumnDefinition41` packet describing one `?` parameter placeholder.
-pub fn encode_param_definition() -> Vec<u8> {
+/// Encodes the `ColumnDefinition41` packet of one `?` parameter. Some clients send a number as an
+/// integer only if the parameter has an integer type. Without a type it is described as a string.
+pub fn encode_param_definition(param_type: Option<ParamType>) -> Vec<u8> {
+    let (length, field_type, flags, decimals) = match param_type {
+        None => (0, MYSQL_TYPE_VAR_STRING, 0, 0),
+        Some(ParamType::Integer { unsigned: false }) => {
+            (21, MYSQL_TYPE_LONGLONG, FIELD_FLAG_BINARY, 0)
+        }
+        Some(ParamType::Integer { unsigned: true }) => (
+            21,
+            MYSQL_TYPE_LONGLONG,
+            FIELD_FLAG_BINARY | FIELD_FLAG_UNSIGNED,
+            0,
+        ),
+        Some(ParamType::Decimal) => (67, MYSQL_TYPE_NEWDECIMAL, FIELD_FLAG_BINARY, 30),
+    };
     let mut buf = Vec::with_capacity(32);
     write_lenenc_str(&mut buf, b"def"); // catalog
     write_lenenc_str(&mut buf, b""); // schema
@@ -358,10 +382,10 @@ pub fn encode_param_definition() -> Vec<u8> {
     write_lenenc_str(&mut buf, b""); // org_name
     buf.push(0x0C); // fixed fields length
     buf.extend_from_slice(&CHARSET_BINARY.to_le_bytes()); // charset
-    buf.extend_from_slice(&0u32.to_le_bytes()); // column_length
-    buf.push(MYSQL_TYPE_VAR_STRING); // type (253)
-    buf.extend_from_slice(&0u16.to_le_bytes()); // flags
-    buf.push(0); // decimals
+    buf.extend_from_slice(&u32::to_le_bytes(length)); // column_length
+    buf.push(field_type);
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.push(decimals);
     buf.extend_from_slice(&[0, 0]); // filler
     buf
 }
@@ -375,6 +399,7 @@ pub fn write_stmt_prepare_response<W: Write>(
     mut seq: u8,
     stmt_id: u32,
     num_params: usize,
+    param_types: &[Option<ParamType>],
     columns: &[ColumnMeta],
     schema: &str,
     deprecate_eof: bool,
@@ -387,8 +412,8 @@ pub fn write_stmt_prepare_response<W: Write>(
     seq = write_packet(writer, seq, &ok)?;
 
     if num_params > 0 {
-        let param_def = encode_param_definition();
-        for _ in 0..num_params {
+        for index in 0..num_params {
+            let param_def = encode_param_definition(param_types.get(index).copied().flatten());
             seq = write_packet(writer, seq, &param_def)?;
         }
         if !deprecate_eof {
@@ -419,6 +444,7 @@ pub struct DecodedStmtExecute {
     pub prepare_db: Option<String>,
     pub params: Vec<Value>,
     pub string_wire_raw: Vec<bool>,
+    pub param_types: Vec<Option<ParamType>>,
 }
 
 /// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
@@ -484,12 +510,14 @@ pub fn decode_stmt_execute_full(
     let sql = stmt.sql.clone();
     let prepare_db = stmt.prepare_db.clone();
     let num_params = stmt.num_params;
+    let types_of_places = stmt.param_types.clone();
     if num_params == 0 {
         return Ok(DecodedStmtExecute {
             sql,
             prepare_db,
             params: Vec::new(),
             string_wire_raw: Vec::new(),
+            param_types: Vec::new(),
         });
     }
 
@@ -583,6 +611,7 @@ pub fn decode_stmt_execute_full(
         prepare_db,
         params,
         string_wire_raw,
+        param_types: types_of_places,
     })
 }
 
@@ -932,7 +961,12 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
         if matches!(val, Value::Null) {
             continue;
         }
-        match col.col_type {
+        // `YEAR()` is computed as an integer but announced as a year, which has two bytes.
+        let col_type = match col.mysql_type {
+            MYSQL_TYPE_YEAR => ColumnType::Year,
+            _ => col.col_type,
+        };
+        match col_type {
             ColumnType::TinyInt => {
                 let v: i8 = val
                     .as_i128()

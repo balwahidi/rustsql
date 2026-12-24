@@ -37,6 +37,10 @@ const Q = [
   ['s regexp', () => ['SELECT COUNT(*) FROM items WHERE name REGEXP \'^n[1-3].*7$\''], 5],
   ['s date fn', () => ['SELECT COUNT(*) FROM orders WHERE YEAR(ts)=2024 AND MONTH(ts)=3'], 6],
   ['s date range', () => ['SELECT COUNT(*),SUM(n) FROM orders WHERE ts>=\'2024-03-01\' AND ts<\'2024-04-01\''], 8],
+  ['s str_to_date', () => ['SELECT COUNT(*) FROM texts WHERE STR_TO_DATE(d,\'%m/%d/%Y %H:%i:%s\')<\'2024-06-01\''], 6],
+  ['s str_to_date names', () => ['SELECT id,STR_TO_DATE(CONCAT(SUBSTRING(d,4,2),\' Mar \',SUBSTRING(d,9,2)),\'%d %b %y\') FROM texts'], 4],
+  ['s json_table column', () => ['SELECT COUNT(*),SUM(jt.n) FROM texts t, JSON_TABLE(t.doc,\'$.items[*]\' COLUMNS (sku VARCHAR(10) PATH \'$.sku\', n INT PATH \'$.n\')) jt'], 4],
+  ['s json_table long', () => ['SELECT COUNT(*),SUM(a) FROM JSON_TABLE(CONCAT(\'[\',REPEAT(\'{"a":1,"b":"x"},\',50000),\'{"a":2}]\'),\'$[*]\' COLUMNS (a INT PATH \'$.a\', b VARCHAR(5) PATH \'$.b\')) jt'], 4],
   ['s select all', () => ['SELECT * FROM items'], 4],
   ['s select id,note', () => ['SELECT id,note FROM items'], 4],
   ['s select filter 50%', () => ['SELECT id,name,price FROM items WHERE qty<10'], 5],
@@ -93,13 +97,29 @@ const Q = [
   ['z delete 100', () => { const a = 1 + rnd(20000); return [`DELETE FROM w WHERE v BETWEEN ${a * 40} AND ${a * 40 + 4000} LIMIT 100`]; }, 20],
   ['z insert select', () => ['INSERT INTO w (v,s) SELECT qty,name FROM items WHERE cat<50'], 5],
 ];
+// Dates and documents as text, made by the server when they are missing.
+const texts = async (c) => {
+  const have = await c.query('SELECT COUNT(*) n FROM texts').then(r => +r[0][0].n, () => 0);
+  if (have === N / 2) return;
+  await c.query('DROP TABLE IF EXISTS texts');
+  await c.query('CREATE TABLE texts (id INT PRIMARY KEY, d VARCHAR(30) NOT NULL, doc JSON NOT NULL)');
+  const two = (n) => String(n).padStart(2, '0');
+  for (let i = 1; i <= N / 2;) {
+    const v = [];
+    for (let k = 0; k < 1000; k++, i++) {
+      const items = [1, 2, 3].map(j => ({ sku: `s${i % 97}-${j}`, n: (i * j) % 50, price: (i % 1000) / 8 }));
+      v.push(`(${i},'${two(i % 12 + 1)}/${two(i % 28 + 1)}/${2022 + i % 4} ${two(i % 24)}:${two(i % 60)}:${two(i * 7 % 60)}','${JSON.stringify({ customer: { id: i, name: `c${i}` }, items })}')`);
+    }
+    await c.query(`INSERT INTO texts VALUES ${v.join(',')}`);
+  }
+};
 const med = (a) => { a.sort((x, y) => x - y); return a[a.length >> 1]; };
 const canon = (r) => { if (!Array.isArray(r)) return 'w' + r.affectedRows; let h = 0; const s = r.map(x => JSON.stringify(x)).sort().join('|'); for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return `${r.length}/${h}`; };
 (async () => {
   for (const s of servers) {
     s.c = await mysql.createConnection({ ...s.cfg, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true });
     const c = s.c; const have = await c.query('SELECT COUNT(*) n FROM perf2.items').then(r => +r[0][0].n, () => 0);
-    if (process.env.RELOAD === '0' && have === N) { await c.query('USE perf2'); continue; }
+    if (process.env.RELOAD === '0' && have === N) { await c.query('USE perf2'); await texts(c); continue; }
     await c.query('DROP DATABASE IF EXISTS perf2'); await c.query('CREATE DATABASE perf2'); await c.query('USE perf2');
     await c.query('CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(60) NOT NULL, status VARCHAR(10) NOT NULL, doc JSON, UNIQUE KEY (email))');
     await c.query('CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, name VARCHAR(40) NOT NULL, price DECIMAL(10,2) NOT NULL, qty INT NOT NULL, owner INT NOT NULL, note VARCHAR(80), KEY k_cat(cat), KEY k_price(price))');
@@ -113,6 +133,7 @@ const canon = (r) => { if (!Array.isArray(r)) return 'w' + r.affectedRows; let h
     await load('orders', O, i => `(${i},${1 + rnd(N)},${1 + rnd(U)},${rnd(10)},'202${3 + rnd(3)}-${String(1 + rnd(12)).padStart(2, '0')}-${String(1 + rnd(28)).padStart(2, '0')} ${String(rnd(24)).padStart(2, '0')}:00:00')`);
     console.log(`${s.label}: bulk load ${U + N + O} rows ${((Date.now() - t) / 1000).toFixed(1)}s`);
     await c.query('ANALYZE TABLE users, items, orders');
+    await texts(c);
   }
   const out = [];
   for (const [name, gen, reps] of Q) {

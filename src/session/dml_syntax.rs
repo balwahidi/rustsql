@@ -2,7 +2,7 @@
 //! subqueries in `VALUES` and `SET`, and `VALUES` that read other columns of the new row.
 
 use super::*;
-use crate::exec::{eval_dml_set_subquery, expr_reads_columns};
+use crate::exec::{NullRule, eval_dml_set_subquery, expr_reads_columns};
 
 /// Whether a `SET` list contains a subquery.
 pub(super) fn assignments_have_subquery(assignments: &[Assignment<'_>]) -> bool {
@@ -158,7 +158,8 @@ impl Session {
 }
 
 /// The values of one `VALUES` row that names columns, as `INSERT ... SET a = 1, b = a + 1` does.
-/// A column reads as what was already assigned to it, or else as its default.
+/// A column reads as what was already assigned to it, or else as its default. The values are
+/// already those that the columns store.
 pub(super) fn eval_row_reading_columns(
     schema: &TableSchema,
     target_indices: &[usize],
@@ -173,7 +174,9 @@ pub(super) fn eval_row_reading_columns(
         .enumerate()
         .map(|(idx, col)| {
             if col.auto_increment {
-                Value::Int(0)
+                make_zero_int_for_col(col.col_type)
+            } else if is_required_column(schema, idx) {
+                ignored_default(col).unwrap_or(Value::Null)
             } else {
                 schema.column_default(idx).cloned().unwrap_or(Value::Null)
             }
@@ -188,17 +191,55 @@ pub(super) fn eval_row_reading_columns(
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;
             crate::exec::to_store(expr, value).into_owned()
         };
-        if !matches!(value, EvalValue::Null) {
-            row[col_idx] = coerce_for_column(
-                value.clone(),
-                &schema.columns[col_idx],
-                row_num,
-                ctx.config.strict_mode,
-            )?;
+        let col = &schema.columns[col_idx];
+        if col.is_generated() {
+            out.push(value);
+            continue;
         }
-        out.push(value);
+        if col.auto_increment && matches!(value, EvalValue::Null) {
+            row[col_idx] = make_zero_int_for_col(col.col_type);
+            out.push(value);
+            continue;
+        }
+        let stored = coerce_dml(value, col, row_num, ctx.config.strict_mode, ctx)?;
+        row[col_idx] = stored.clone();
+        out.push(sql_value_to_eval_value(stored));
     }
     Ok(out)
+}
+
+/// What `stmt` does with a `NULL` for a `NOT NULL` column.
+pub(super) fn null_rule(stmt: &Statement<'_>, strict_mode: bool) -> NullRule {
+    let (loose, warns_once) = match stmt {
+        // An `INSERT` of one row fails even without strict mode.
+        Statement::Insert(insert) => (
+            !matches!(&insert.source, InsertSource::Values(rows) if rows.len() == 1),
+            true,
+        ),
+        Statement::Update(_) | Statement::MultiUpdate(_) => (true, false),
+        _ => (false, false),
+    };
+    NullRule {
+        stores_default: loose && !strict_mode,
+        warns_once,
+        kept: false,
+    }
+}
+
+/// Applies the statement's rule to the `NULL`s that are still in `NOT NULL` columns after the
+/// `BEFORE` triggers have run.
+pub(super) fn settle_nulls(
+    schema: &TableSchema,
+    row: &mut [Value],
+    ctx: EvalCtx<'_>,
+    skip: impl Fn(usize) -> bool,
+) -> Result<(), SqlError> {
+    for (idx, col) in schema.columns.iter().enumerate() {
+        if col.not_null && !col.is_generated() && matches!(row[idx], Value::Null) && !skip(idx) {
+            row[idx] = coerce_dml(EvalValue::Null, col, 1, ctx.config.strict_mode, ctx)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether any expression of a `VALUES` row names a column.

@@ -71,7 +71,9 @@ When `rustsql` opens a `--data-dir` after an abrupt process crash (`SIGKILL` / `
 
 RustSQL **intentionally refuses destructive automatic repair**. Silently discarding an interior corrupt WAL record or skipping a corrupt B+ tree leaf can silently drop acknowledged commits or desynchronize secondary indexes from primary rows.
 
-A data directory whose `rustsql.db` is missing or empty while its log, accounts or archive settings remain is refused as well, and left as it is: restore it from a backup. The exception is a log that was never recycled and still holds every commit; the database is then rebuilt from it.
+A data directory whose `rustsql.db` is missing or empty while its log, accounts or archive settings remain is refused as well, and left as it is: restore it from a backup. So is a directory that an interrupted `restore` left without a database. The exception is a log that was never recycled and still holds every commit; the database is then rebuilt from it.
+
+A database that was in use but whose `rustsql.wal` is missing is refused too: the commits since the last checkpoint were in that file. Put the file back, or restore a backup. To give those commits up and open the database as of its last checkpoint, create an empty `rustsql.wal`. (With a WAL archive the directory still opens, and the log's numbering goes on from the archive.) A `rustsql.wal` that starts later than `rustsql.db` ends, such as an old copy of the database beside a newer log, is refused with `CorruptWal`: `commits are missing`.
 
 ### Storage Error Reference
 
@@ -139,6 +141,8 @@ rustsql check   --data-dir ./mydb-restored
 ```
 
 Verify row counts and key application invariants against `./mydb-restored` before pointing `rustsql serve --data-dir ./mydb-restored` at it and archiving the previous directory.
+
+Backups and restores do not stop at a broken foreign key: rows without their parent row, a missing parent table, or columns of incompatible types, all of which `SET foreign_key_checks = 0` allows. They copy the data as it is and name each such key with the number of its rows: `BACKUP DATABASE` in `SHOW WARNINGS`, the commands `backup`, `verify`, `restore` and `replica-init` in lines that begin with `warning:`, `verify` and `restore` also as `fk_integrity_ok: false`. Damaged files still stop them. `rustsql check` fails for such rows.
 
 ### Online Hot Backups (Live Server, Non-Blocking DML Copy)
 

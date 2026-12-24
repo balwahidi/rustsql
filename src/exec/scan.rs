@@ -10,32 +10,39 @@
 
 pub(super) mod batches;
 mod cases;
+mod concat;
 mod group_rows;
-mod key_table;
+pub(super) mod key_table;
 mod known_values;
 mod membership;
+mod native;
 pub(super) mod projection;
+mod windows;
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use self::cases::{Cases, InList};
+use self::concat::{Concat, Texts};
 use self::group_rows::FirstRows;
 pub(super) use self::group_rows::GroupRows;
 use self::key_table::KeyTable;
 use self::known_values::KnownValues;
 use self::membership::{Candidate, Membership};
+use self::native::Native;
 use self::projection::{Added, Output, Projected, ProjectedRows, Projection};
 use super::functions::datetime::DatePart;
 use super::operators::Operator;
+use super::text_rows::{append_decimal, append_digits, append_str, append_value};
 use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::regex::CompiledRegex;
+use crate::stmt_env;
 use crate::storage::format::{
     EncodedRow, INVALID_PAGE_ID, ValueRef, decode_row_projected, reconstruct_set_label,
 };
-use crate::types::{MAX_DECIMAL_VALUE_SCALE, MICROS_PER_DAY};
+use crate::types::MICROS_PER_DAY;
 
 /// Rows between two checks for cancellation.
 const CANCEL_CHECK_ROWS: u64 = 256;
@@ -62,6 +69,42 @@ enum Cells<'a> {
         needed: Option<u64>,
     },
     Values(&'a [Value]),
+}
+
+/// A stored value of `column`.
+#[inline]
+fn stored_value<'a>(value: ValueRef<'a>, column: &'a ColumnDef) -> EvalValue<'a> {
+    match value {
+        ValueRef::Null => EvalValue::Null,
+        ValueRef::Int(n) => EvalValue::Int(i128::from(n)),
+        ValueRef::UInt(n) => EvalValue::UInt(n),
+        ValueRef::Float32(v) => EvalValue::Float32(v),
+        ValueRef::Float(v) => EvalValue::Float(v),
+        ValueRef::Decimal(v) => EvalValue::Decimal(v),
+        ValueRef::Date(v) => EvalValue::Date(v),
+        ValueRef::DateTime(v) => {
+            EvalValue::DateTime(crate::storage::format::session_us(column.col_type, v))
+        }
+        ValueRef::Time(v) => EvalValue::Time(v),
+        ValueRef::Year(v) => EvalValue::Year(v),
+        ValueRef::Bit { value, width } => EvalValue::Bit { value, width },
+        ValueRef::Enum(n) => EvalValue::Enum {
+            idx: n,
+            label: Cow::Borrowed(
+                usize::from(n)
+                    .checked_sub(1)
+                    .and_then(|i| column.enum_values.get(i))
+                    .map_or("", String::as_str),
+            ),
+        },
+        ValueRef::Set(bits) => EvalValue::Set {
+            bits,
+            label: Cow::Owned(reconstruct_set_label(&column.enum_values, bits).into_string()),
+        },
+        ValueRef::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
+        ValueRef::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
+        ValueRef::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b)),
+    }
 }
 
 impl<'a> RowRef<'a> {
@@ -97,6 +140,45 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    /// The value of a column if it is `NULL` or text.
+    #[inline]
+    fn text(&self, idx: usize) -> Result<Option<&str>, NotInt> {
+        match &self.cells {
+            Cells::Values(values) => match &values[idx] {
+                Value::Null => Ok(None),
+                Value::Text(s) => Ok(Some(s)),
+                _ => Err(NotInt),
+            },
+            Cells::Encoded { row, .. } => match row.column(idx) {
+                Ok(ValueRef::Null) => Ok(None),
+                Ok(ValueRef::Text(s)) => Ok(Some(s)),
+                _ => Err(NotInt),
+            },
+        }
+    }
+
+    /// Appends a column as the text protocol sends it.
+    #[inline]
+    fn append_text(
+        &self,
+        idx: usize,
+        meta: &ColumnMeta,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SqlError> {
+        if let Cells::Encoded { row, columns, .. } = &self.cells {
+            match row.column(idx)? {
+                ValueRef::Null => out.push(0xFB),
+                ValueRef::Int(n) => append_digits(out, n < 0, n.unsigned_abs(), 0, 1),
+                ValueRef::Text(s) | ValueRef::Json(s) => append_str(out, s.as_bytes()),
+                ValueRef::Decimal(number) => append_decimal(out, number),
+                other => append_value(out, Some(meta), &stored_value(other, &columns[idx])),
+            }
+        } else {
+            append_value(out, Some(meta), &self.column(idx)?);
+        }
+        Ok(())
+    }
+
     /// A date, or a date and time in the session's time zone, in microseconds since 1970.
     #[inline]
     fn micros(&self, idx: usize) -> Result<Option<i64>, NotInt> {
@@ -124,40 +206,9 @@ impl<'a> RowRef<'a> {
     pub(super) fn column(&self, idx: usize) -> Result<EvalValue<'a>, SqlError> {
         match &self.cells {
             Cells::Values(values) => Ok(value_to_eval(&values[idx])),
-            Cells::Encoded { row, columns, .. } => Ok(match row.column(idx)? {
-                ValueRef::Null => EvalValue::Null,
-                ValueRef::Int(n) => EvalValue::Int(i128::from(n)),
-                ValueRef::UInt(n) => EvalValue::UInt(n),
-                ValueRef::Float32(v) => EvalValue::Float32(v),
-                ValueRef::Float(v) => EvalValue::Float(v),
-                ValueRef::Decimal(v) => EvalValue::Decimal(v),
-                ValueRef::Date(v) => EvalValue::Date(v),
-                ValueRef::DateTime(v) => EvalValue::DateTime(crate::storage::format::session_us(
-                    columns[idx].col_type,
-                    v,
-                )),
-                ValueRef::Time(v) => EvalValue::Time(v),
-                ValueRef::Year(v) => EvalValue::Year(v),
-                ValueRef::Bit { value, width } => EvalValue::Bit { value, width },
-                ValueRef::Enum(n) => EvalValue::Enum {
-                    idx: n,
-                    label: Cow::Borrowed(
-                        usize::from(n)
-                            .checked_sub(1)
-                            .and_then(|i| columns[idx].enum_values.get(i))
-                            .map_or("", String::as_str),
-                    ),
-                },
-                ValueRef::Set(bits) => EvalValue::Set {
-                    bits,
-                    label: Cow::Owned(
-                        reconstruct_set_label(&columns[idx].enum_values, bits).into_string(),
-                    ),
-                },
-                ValueRef::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
-                ValueRef::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
-                ValueRef::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b)),
-            }),
+            Cells::Encoded { row, columns, .. } => {
+                Ok(stored_value(row.column(idx)?, &columns[idx]))
+            }
         }
     }
 
@@ -554,6 +605,8 @@ impl Scan<'_> {
         };
         let env = &compiler.env;
         let mut rows = ProjectedRows::new(&plan, env.ctx);
+        // `run` either visits no row or all that are wanted.
+        rows.send_at_once();
         let mut added = Added::More;
         let (mut read, mut kept) = (0, 0);
         let scanned = self.run(store, env.ctx, compiler.width(), &mut |row| {
@@ -567,8 +620,11 @@ impl Scan<'_> {
         if !scanned || added == Added::Unsupported {
             return Ok(None);
         }
+        let Some(projected) = rows.finish(env)? else {
+            return Ok(None);
+        };
         Ok(Some(Scanned {
-            rows: ScannedRows::Projected(rows.finish(env.ctx)?),
+            rows: ScannedRows::Projected(projected),
             unchecked: Vec::new(),
             read,
             kept,
@@ -849,6 +905,14 @@ enum Node<'e> {
         span: Span,
     },
     Call(Box<FuncCall<'e>>),
+    /// A function call that needs less than that.
+    Native(Box<Native<'e>>, Span),
+    /// A date and time as a string with this many fraction digits. Other values stay as they are.
+    TimeText {
+        node: Box<Node<'e>>,
+        fsp: u8,
+        is_binary: bool,
+    },
     Interpreted(&'e Expr<'e>),
 }
 
@@ -901,6 +965,10 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
         })
     }
 
+    fn outer(&self) -> Option<&OuterCtx<'_>> {
+        self.env.outer
+    }
+
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError> {
         let Env {
             scope,
@@ -929,6 +997,13 @@ enum IntNode {
     Column(usize),
     /// `YEAR` and the like of a date column.
     DatePart(DatePart, usize),
+    /// `LENGTH` or `CHAR_LENGTH` of a text column.
+    Length {
+        column: usize,
+        in_characters: bool,
+    },
+    Abs(Box<IntNode>),
+    /// `+`, `-`, `*` or `%`.
     Arith(BinaryOp, Box<(IntNode, IntNode)>),
 }
 
@@ -945,6 +1020,20 @@ impl IntNode {
                 Some(us) => part.of_micros(us).map(Some).ok_or(NotInt),
                 None => Ok(None),
             },
+            Self::Length {
+                column,
+                in_characters,
+            } => Ok(row.text(*column)?.map(|text| {
+                (if *in_characters {
+                    text.chars().count()
+                } else {
+                    text.len()
+                }) as i64
+            })),
+            Self::Abs(operand) => match operand.eval(row)? {
+                Some(n) => n.checked_abs().map(Some).ok_or(NotInt),
+                None => Ok(None),
+            },
             Self::Arith(op, operands) => {
                 let (Some(l), Some(r)) = (operands.0.eval(row)?, operands.1.eval(row)?) else {
                     return Ok(None);
@@ -953,6 +1042,8 @@ impl IntNode {
                     BinaryOp::Add => l.checked_add(r),
                     BinaryOp::Sub => l.checked_sub(r),
                     BinaryOp::Mul => l.checked_mul(r),
+                    // Nothing for a division by zero, which the general form reports.
+                    BinaryOp::Mod => l.checked_rem(r),
                     _ => None,
                 };
                 result.map(Some).ok_or(NotInt)
@@ -961,18 +1052,55 @@ impl IntNode {
     }
 }
 
-/// An `IN` or `BETWEEN` as it stands in the statement, with its `NOT`.
-#[derive(Clone, Copy)]
-struct Whole<'e> {
-    expr: &'e Expr<'e>,
-    negated: bool,
+/// The date and time that a string is next to a date, if all of it is one.
+fn whole_moment(text: &str) -> Option<i64> {
+    let moment = convert::parse_moment(text)?;
+    (!moment.truncated).then_some(moment.micros)
 }
 
-impl Whole<'_> {
-    /// The result without the `NOT`, which the predicate around this one adds.
-    fn positive(self, row: &RowRef<'_>, env: &Env<'_>) -> Result<TriBool, SqlError> {
-        let result = interpret_condition(self.expr, row, env)?;
-        Ok(if self.negated { result.not() } else { result })
+/// The operands of a comparison of which some are computed for each row. What they are decides how
+/// some of their values compare (see [`mixes_kinds`]).
+struct Operands<'e, const N: usize> {
+    exprs: [&'e Expr<'e>; N],
+    /// What the constant strings among them are next to a date, in microseconds since 1970.
+    moments: [Option<i64>; N],
+}
+
+impl<'e, const N: usize> Operands<'e, N> {
+    fn new(exprs: [&'e Expr<'e>; N], nodes: [&Node<'_>; N]) -> Self {
+        Self {
+            exprs,
+            moments: nodes.map(|node| match node {
+                Node::Const(EvalValue::Text(text)) => whole_moment(text),
+                _ => None,
+            }),
+        }
+    }
+
+    /// All values as microseconds, if each is a date or a string that is one.
+    #[inline]
+    fn as_moments(&self, values: [&EvalValue<'_>; N]) -> Option<[i64; N]> {
+        let mut all = [0; N];
+        for (i, value) in values.into_iter().enumerate() {
+            all[i] = match value {
+                EvalValue::Date(days) => i64::from(*days) * MICROS_PER_DAY,
+                EvalValue::DateTime(us) => *us,
+                _ => self.moments[i]?,
+            };
+        }
+        Some(all)
+    }
+}
+
+/// Whether two values with this order are related by `op`.
+fn holds(op: BinaryOp, order: Ordering) -> bool {
+    match op {
+        BinaryOp::Neq => order != Ordering::Equal,
+        BinaryOp::Lt => order == Ordering::Less,
+        BinaryOp::LtEq => order != Ordering::Greater,
+        BinaryOp::Gt => order == Ordering::Greater,
+        BinaryOp::GtEq => order != Ordering::Less,
+        _ => order == Ordering::Equal,
     }
 }
 
@@ -1004,10 +1132,8 @@ enum Pred<'e> {
         right: Node<'e>,
         collation: Collation,
         span: Span,
-        /// See [`Compiler::by_expression`].
-        expr: Option<&'e Expr<'e>>,
-        /// The result of a subquery is compared with an expression.
-        with_subquery: bool,
+        /// See [`is_computed`].
+        operands: Option<Box<Operands<'e, 2>>>,
     },
     IntCompare {
         op: BinaryOp,
@@ -1024,9 +1150,9 @@ enum Pred<'e> {
         one_kind: bool,
         collation: Collation,
         span: Span,
-        expr: Option<Whole<'e>>,
+        operands: Option<Box<Operands<'e, 3>>>,
     },
-    In(Node<'e>, InList, Option<Whole<'e>>),
+    In(Node<'e>, InList<'e>),
     Like {
         value: Node<'e>,
         pattern: LikePattern,
@@ -1042,6 +1168,8 @@ enum Pred<'e> {
         expr: &'e Expr<'e>,
     },
     Truth(Node<'e>, Span),
+    /// The condition of a `CASE`.
+    BranchTruth(Node<'e>, Span),
     /// A subquery condition.
     Member(Box<Membership<'e>>),
     Interpreted(&'e Expr<'e>),
@@ -1049,7 +1177,7 @@ enum Pred<'e> {
 
 impl EvalValue<'_> {
     /// The same value without copying its text.
-    fn reborrow(&self) -> EvalValue<'_> {
+    pub(super) fn reborrow(&self) -> EvalValue<'_> {
         match self {
             Self::Text(s) => EvalValue::Text(Cow::Borrowed(s)),
             Self::Json(s) => EvalValue::Json(Cow::Borrowed(s)),
@@ -1068,12 +1196,20 @@ impl EvalValue<'_> {
     }
 }
 
-impl<'e> Node<'e> {
-    /// Whether the type of the value is known, as that of a column or a constant is.
-    fn is_known(&self) -> bool {
-        matches!(self, Self::Column(_) | Self::Const(_))
+/// See [`Node::TimeText`].
+fn time_as_text(value: EvalValue<'_>, fsp: u8, is_binary: bool) -> EvalValue<'_> {
+    if !matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)) {
+        return value;
     }
+    let text = temporal_text(&value, fsp);
+    if is_binary {
+        EvalValue::Bytes(Cow::Owned(text.into_bytes()))
+    } else {
+        EvalValue::Text(Cow::Owned(text))
+    }
+}
 
+impl<'e> Node<'e> {
     fn eval<'r>(
         &'r self,
         row: &'r RowRef<'_>,
@@ -1133,8 +1269,8 @@ impl<'e> Node<'e> {
                 Err(NotInt) => general.eval(row, env),
             },
             Self::Operator { op, args, span } => match args.as_slice() {
-                [a] => op.apply(&[a.eval(row, env)?], &[], *span),
-                [a, b] => op.apply(&[a.eval(row, env)?, b.eval(row, env)?], &[], *span),
+                [a] => op.apply(&[a.eval(row, env)?], &[], env.ctx, *span),
+                [a, b] => op.apply(&[a.eval(row, env)?, b.eval(row, env)?], &[], env.ctx, *span),
                 _ => unreachable!("compiled operators take one or two operands"),
             },
             Self::Call(call) => eval_scalar_func(
@@ -1155,6 +1291,16 @@ impl<'e> Node<'e> {
                     compiled: Some(&RowArgs { call, row, env }),
                 },
             ),
+            Self::Native(native, span) => {
+                let value = native.eval(row, env)?;
+                env.ctx.config.functions.check_failure(*span)?;
+                Ok(value)
+            }
+            Self::TimeText {
+                node,
+                fsp,
+                is_binary,
+            } => Ok(time_as_text(node.eval(row, env)?, *fsp, *is_binary)),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
@@ -1222,20 +1368,23 @@ impl Pred<'_> {
                 right,
                 collation,
                 span,
-                expr,
-                with_subquery,
+                operands,
             } => {
-                let (mut left, mut right) = (left.eval(row, env)?, right.eval(row, env)?);
-                if *with_subquery {
-                    if convert::is_string(&right) {
-                        convert::time_as_text(&mut left);
-                    } else if convert::is_string(&left) {
-                        convert::time_as_text(&mut right);
-                    }
+                let (left, right) = (left.eval(row, env)?, right.eval(row, env)?);
+                if let (EvalValue::Text(l), EvalValue::Text(r)) = (&left, &right) {
+                    return Ok(TriBool::from_bool(match op {
+                        BinaryOp::Eq if collation.is_binary() => l == r,
+                        BinaryOp::Neq if collation.is_binary() => l != r,
+                        _ => holds(*op, collation.cmp_str(l, r)),
+                    }));
                 }
-                match expr {
-                    Some(expr) if mixes_kinds(&left, &right) => {
-                        interpret_condition(expr, row, env)?
+                match operands {
+                    Some(operands) if mixes_kinds(&left, &right) => {
+                        if let Some([left, right]) = operands.as_moments([&left, &right]) {
+                            return Ok(TriBool::from_bool(holds(*op, left.cmp(&right))));
+                        }
+                        let [l, r] = operands.exprs;
+                        compare_operands((l, left), (r, right), *op, *collation, env.ctx, *span)?
                     }
                     _ => compare_eval_values_collated(
                         &left, &right, *op, *collation, env.ctx, *span,
@@ -1266,7 +1415,7 @@ impl Pred<'_> {
                 one_kind,
                 collation,
                 span,
-                expr,
+                operands,
             } => {
                 let mut value = value.eval(row, env)?;
                 let (mut low, mut high) = (low.eval(row, env)?, high.eval(row, env)?);
@@ -1276,12 +1425,21 @@ impl Pred<'_> {
                         kinds.add(operand);
                     }
                 }
-                if let Some(whole) = expr
+                if let Some(operands) = operands
                     && (kinds.are_mixed()
                         || matches!(low, EvalValue::Null)
                         || matches!(high, EvalValue::Null))
                 {
-                    return whole.positive(row, env);
+                    if let Some([value, low, high]) = operands.as_moments([&value, &low, &high]) {
+                        return Ok(TriBool::from_bool(low <= value && value <= high));
+                    }
+                    let [v, l, h] = operands.exprs;
+                    let values = [(v, value), (l, low), (h, high)];
+                    let outer = env.outer.map(OuterScope::Ctx);
+                    return is_between(values, *collation, env.ctx, env.params, *span, |e| {
+                        let (scope, outer) = (Some(env.scope), outer.as_ref());
+                        infer_expr_type(e, scope, None, outer, None, env.ctx, env.params, 0)
+                    });
                 }
                 convert::between_operands(
                     [&mut value, &mut low, &mut high],
@@ -1294,13 +1452,7 @@ impl Pred<'_> {
                 };
                 cmp(&low, BinaryOp::GtEq)?.and(cmp(&high, BinaryOp::LtEq)?)
             }
-            Self::In(value, list, expr) => {
-                let value = value.eval(row, env)?;
-                match expr {
-                    Some(whole) if list.mixes_kinds(&value) => whole.positive(row, env)?,
-                    _ => list.has(&value, env.ctx)?,
-                }
-            }
+            Self::In(value, list) => list.has(&value.eval(row, env)?, env.ctx)?,
             Self::Like {
                 value,
                 pattern,
@@ -1322,6 +1474,7 @@ impl Pred<'_> {
                 _ => interpret_condition(expr, row, env)?,
             },
             Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, env.ctx, *span)?,
+            Self::BranchTruth(node, span) => branch_truth(&node.eval(row, env)?, env.ctx, *span)?,
             Self::Member(membership) => membership.eval(row, env)?,
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
@@ -1334,6 +1487,15 @@ fn numeric_node<'e>(expr: &Expr<'_>, node: Node<'e>) -> Node<'e> {
         Node::Const(value) => Node::Const(convert::literal_number(expr, value)),
         node => node,
     }
+}
+
+/// Whether an operand of a comparison is computed for each row. A comparison of columns and
+/// constants is compiled only if their values say how they compare; what an expression gives is
+/// only known for each row, and some values need more (see [`mixes_kinds`]).
+fn is_computed<const N: usize>(operands: [&Node<'_>; N]) -> bool {
+    !operands
+        .iter()
+        .all(|node| matches!(node, Node::Column(_) | Node::Const(_)))
 }
 
 /// Whether how two values compare can depend on the expressions they come from, as it does for a
@@ -1509,6 +1671,12 @@ pub(super) struct Compiler<'c> {
     width: std::cell::Cell<usize>,
     /// Subqueries that have been run because their value is the same for every row.
     subqueries: RefCell<HashMap<usize, (EvalValue<'static>, DerivedCollation)>>,
+    /// Where a row has the result of a window function, by the address of its expression.
+    windows: HashMap<usize, usize>,
+    /// Columns that compiled expressions read directly.
+    columns: RefCell<BTreeSet<usize>>,
+    /// Some expression has been left to the interpreter, which reads other columns.
+    interprets: std::cell::Cell<bool>,
 }
 
 impl<'c> Compiler<'c> {
@@ -1517,6 +1685,17 @@ impl<'c> Compiler<'c> {
             env,
             width: std::cell::Cell::new(0),
             subqueries: RefCell::default(),
+            windows: HashMap::new(),
+            columns: RefCell::default(),
+            interprets: std::cell::Cell::new(false),
+        }
+    }
+
+    /// A compiler for what is computed after window functions, given where a row has their results.
+    fn after_windows(env: Env<'c>, windows: HashMap<usize, usize>) -> Self {
+        Self {
+            windows,
+            ..Self::new(env)
         }
     }
 
@@ -1557,6 +1736,7 @@ impl<'c> Compiler<'c> {
 
     fn column(&self, idx: usize) -> Node<'static> {
         self.width.set(self.width.get().max(idx + 1));
+        self.columns.borrow_mut().insert(idx);
         Node::Column(idx)
     }
 
@@ -1610,15 +1790,30 @@ impl<'c> Compiler<'c> {
         .map(EvalValue::into_owned)
     }
 
+    fn interpreted<'e>(&self, expr: &'e Expr<'e>) -> Node<'e> {
+        self.interprets.set(true);
+        Node::Interpreted(expr)
+    }
+
+    fn interpreted_pred<'e>(&self, expr: &'e Expr<'e>) -> Pred<'e> {
+        self.interprets.set(true);
+        Pred::Interpreted(expr)
+    }
+
     /// Whether the interpreter can evaluate `expr` from the row alone.
     fn needs_only_the_row(&self, expr: &Expr<'_>) -> bool {
+        self.needs_only_the_row_and(expr, false)
+    }
+
+    /// The same with the results of window functions, if `windows` is set.
+    fn needs_only_the_row_and(&self, expr: &Expr<'_>, windows: bool) -> bool {
         !expr_any(expr, &|kind| {
-            matches!(
-                kind,
-                ExprKind::AssignUserVar { .. }
+            matches!(kind, ExprKind::Window { .. } if !windows)
+                || matches!(
+                    kind,
+                    ExprKind::AssignUserVar { .. }
                     | ExprKind::Aggregate { .. }
                     | ExprKind::GroupConcat { .. }
-                    | ExprKind::Window { .. }
                     | ExprKind::ScalarSubquery(_)
                     | ExprKind::Exists { .. }
                     | ExprKind::InSubquery { .. }
@@ -1627,7 +1822,7 @@ impl<'c> Compiler<'c> {
                     | ExprKind::SelectRef(_)
                     // Needs the index, not only the row.
                     | ExprKind::MatchAgainst { .. }
-            )
+                )
         }) && collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new())
             .is_ok()
     }
@@ -1635,7 +1830,11 @@ impl<'c> Compiler<'c> {
     fn node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {
         let node = self.general_node(expr)?;
         Some(match node {
-            Node::Arith { .. } | Node::Call(_) => match self.int_node(&node) {
+            Node::Arith { .. }
+            | Node::Divide {
+                op: BinaryOp::Mod, ..
+            }
+            | Node::Call(_) => match self.int_node(&node) {
                 Some(int) => Node::Int(int, Box::new(node)),
                 None => node,
             },
@@ -1652,11 +1851,20 @@ impl<'c> Compiler<'c> {
             }
             Node::Arith {
                 op, left, right, ..
+            }
+            | Node::Divide {
+                op: op @ BinaryOp::Mod,
+                left,
+                right,
+                ..
             } => {
                 let operands = (self.int_node(left)?, self.int_node(right)?);
                 Some(IntNode::Arith(*op, Box::new(operands)))
             }
             Node::Call(call) => {
+                if let Some(int) = self.int_call(call) {
+                    return Some(int);
+                }
                 let (part, idx) = match (call.args.as_slice(), call.exprs) {
                     ([Node::Column(idx)], _) => (DatePart::of(call.name)?, idx),
                     ([_, Node::Column(idx)], [unit, _])
@@ -1682,28 +1890,17 @@ impl<'c> Compiler<'c> {
     }
 
     /// The comparison of `left` with `right`, done with integers where that is possible.
-    /// The whole comparison if an operand is computed. A comparison of a column with a constant is
-    /// compiled only if its values say how they compare; what an expression gives is only known
-    /// for each row, and the interpreter compares those that need more (see [`mixes_kinds`]).
-    fn by_expression<'e>(
-        &self,
-        expr: &'e Expr<'e>,
-        operands: &[&Node<'_>],
-    ) -> Option<&'e Expr<'e>> {
-        (!operands.iter().copied().all(Node::is_known) && self.needs_only_the_row(expr))
-            .then_some(expr)
-    }
-
     fn compare<'e>(
         &self,
         op: BinaryOp,
         left: Node<'e>,
         right: Node<'e>,
         collation: Collation,
-        expr: &'e Expr<'e>,
+        exprs: [&'e Expr<'e>; 2],
+        span: Span,
     ) -> Pred<'e> {
-        let by_expression = self.by_expression(expr, &[&left, &right]);
-        let all_known = left.is_known() && right.is_known();
+        let operands =
+            is_computed([&left, &right]).then(|| Box::new(Operands::new(exprs, [&left, &right])));
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
             node => (self.int_node(&node), node),
@@ -1714,9 +1911,8 @@ impl<'c> Compiler<'c> {
             left,
             right,
             collation,
-            span: expr.span,
-            with_subquery: by_expression.is_none() && !all_known,
-            expr: by_expression,
+            span,
+            operands,
         };
         match (left_int, right_int) {
             (Some(left), Some(right)) => Pred::IntCompare {
@@ -1745,7 +1941,7 @@ impl<'c> Compiler<'c> {
                 "field list",
             ) {
                 Ok(ResolvedCol::Physical { global_idx, .. }) => Some(self.column(global_idx)),
-                Ok(ResolvedCol::Coalesced(_)) => Some(Node::Interpreted(expr)),
+                Ok(ResolvedCol::Coalesced(_)) => Some(self.interpreted(expr)),
                 Err(err) if err.errno == 1052 => None,
                 // A column of an outer query has one value for the whole scan.
                 Err(_) => match self
@@ -1785,8 +1981,11 @@ impl<'c> Compiler<'c> {
             | ExprKind::UnaryNeg(operand)
             | ExprKind::UnaryBinary(operand)
             | ExprKind::Cast { expr: operand, .. } => {
-                let node = Box::new(self.node(operand)?);
-                Some(Node::Unary(expr, operand, node))
+                let mut node = self.node(operand)?;
+                if reads_a_string(expr) {
+                    node = self.string_operand(operand, node, false);
+                }
+                Some(Node::Unary(expr, operand, Box::new(node)))
             }
             ExprKind::ScalarSubquery(query) => {
                 let known = self.subqueries.borrow();
@@ -1810,27 +2009,22 @@ impl<'c> Compiler<'c> {
             }
             ExprKind::FuncCall { name, args } => {
                 let call = self.func_call(expr.span, name, args);
-                self.needs_only_the_row(expr)
-                    .then(|| call.unwrap_or(Node::Interpreted(expr)))
+                self.needs_only_the_row_and(expr, call.is_some())
+                    .then(|| call.unwrap_or_else(|| self.interpreted(expr)))
             }
             ExprKind::Case {
                 operand: None,
                 when_clauses,
                 else_expr,
-            } => Some(Node::Case {
-                whens: when_clauses
-                    .iter()
-                    .map(|(when, then)| Some((self.pred(when)?, self.node(then)?)))
-                    .collect::<Option<_>>()?,
-                otherwise: match else_expr {
-                    Some(e) => Some(Box::new(self.node(e)?)),
-                    None => None,
-                },
-                result: CommonType::of(
+            } => {
+                let branches = || {
                     when_clauses
                         .iter()
                         .map(|(_, then)| then)
-                        .chain(else_expr.as_deref()),
+                        .chain(else_expr.as_deref())
+                };
+                let result = CommonType::of(
+                    branches(),
                     Digits::OfBranch,
                     Some(self.env.scope),
                     None,
@@ -1839,8 +2033,26 @@ impl<'c> Compiler<'c> {
                     self.env.params,
                     &mut |e| self.operand_collation(e),
                 )
-                .ok()?,
-            }),
+                .ok()?;
+                Some(Node::Case {
+                    whens: when_clauses
+                        .iter()
+                        .map(|(when, then)| {
+                            let when = if can_be_json(when) {
+                                Pred::BranchTruth(self.node(when)?, when.span)
+                            } else {
+                                self.pred(when)?
+                            };
+                            Some((when, self.branch(then, self.node(then)?, result)))
+                        })
+                        .collect::<Option<_>>()?,
+                    otherwise: match else_expr {
+                        Some(e) => Some(Box::new(self.branch(e, self.node(e)?, result))),
+                        None => None,
+                    },
+                    result,
+                })
+            }
             ExprKind::Not(_)
             | ExprKind::IsNull { .. }
             | ExprKind::Between { .. }
@@ -1860,9 +2072,58 @@ impl<'c> Compiler<'c> {
                     | BinaryOp::GtEq,
                 ..
             } => Some(Node::Bool(Box::new(self.pred(expr)?))),
+            ExprKind::Window { .. } => {
+                let column = self.windows.get(&expr_ptr_key(expr))?;
+                Some(Node::Column(*column))
+            }
             _ => self
                 .needs_only_the_row(expr)
-                .then_some(Node::Interpreted(expr)),
+                .then(|| self.interpreted(expr)),
+        }
+    }
+
+    /// `node`, which computes `expr`, for a place that reads a string, see [`as_string_operand`].
+    fn string_operand<'e>(&self, expr: &Expr<'_>, node: Node<'e>, is_binary: bool) -> Node<'e> {
+        let is_other_column = matches!(
+            self.column_type(&node),
+            Some(t) if !matches!(t, ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time)
+        );
+        let is_text = matches!(
+            &node,
+            Node::Call(call) if matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower)
+        );
+        if is_other_column || is_text || stmt_env::get().stored_expression {
+            return node;
+        }
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        let fsp = infer_expr_temporal_fsp(
+            expr,
+            Some(self.env.scope),
+            None,
+            None,
+            outer.as_ref(),
+            None,
+            Some(self.env.ctx),
+            self.env.params,
+            0,
+        );
+        match node {
+            Node::Const(value) => Node::Const(time_as_text(value, fsp, is_binary)),
+            node => Node::TimeText {
+                node: Box::new(node),
+                fsp,
+                is_binary,
+            },
+        }
+    }
+
+    /// `node`, which computes the branch `expr` of a `CASE` or the like with this result.
+    fn branch<'e>(&self, expr: &Expr<'_>, node: Node<'e>, result: CommonType) -> Node<'e> {
+        match result {
+            CommonType::Text(collation) => {
+                self.string_operand(expr, node, collation == Collation::Binary)
+            }
+            _ => node,
         }
     }
 
@@ -1870,7 +2131,7 @@ impl<'c> Compiler<'c> {
         let func = resolve_scalar_func(name)?;
         func.validate_arity(name, exprs.len(), span).ok()?;
         let args = exprs.iter().map(|e| self.node(e)).collect::<Option<_>>()?;
-        Some(Node::Call(Box::new(FuncCall {
+        Some(self.call_node(FuncCall {
             func,
             name,
             exprs,
@@ -1878,10 +2139,14 @@ impl<'c> Compiler<'c> {
             args,
             collations: vec![OnceCell::new(); exprs.len()],
             result: OnceCell::new(),
-        })))
+        }))
     }
 
     fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
+        // How a result compares can depend on its type, which is not known here.
+        if !self.windows.is_empty() && expr_any(expr, &|k| matches!(k, ExprKind::Window { .. })) {
+            return None;
+        }
         if let Some(value) = self.constant(expr) {
             let value = convert::literal_number(expr, value);
             return eval_truth(&value, self.env.ctx, expr.span)
@@ -1952,14 +2217,16 @@ impl<'c> Compiler<'c> {
                 {
                     return self
                         .needs_only_the_row(expr)
-                        .then_some(Pred::Interpreted(expr));
+                        .then(|| self.interpreted_pred(expr));
                 }
                 self.convert_constant(left, &mut l, &r);
                 self.convert_constant(right, &mut r, &l);
                 Some(
                     self.int_range(*op, &l, &r)
                         .or_else(|| self.int_range(swap_sides(*op), &r, &l))
-                        .unwrap_or_else(|| self.compare(*op, l, r, collation, expr)),
+                        .unwrap_or_else(|| {
+                            self.compare(*op, l, r, collation, [left, right], expr.span)
+                        }),
                 )
             }
             ExprKind::Between {
@@ -1969,6 +2236,7 @@ impl<'c> Compiler<'c> {
                 negated,
             } => {
                 let collation = self.collation(&[value, low, high], expr.span)?;
+                let value_expr = value;
                 let value = self.node(value)?;
                 let (low_expr, high_expr) = (low, high);
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
@@ -1982,7 +2250,7 @@ impl<'c> Compiler<'c> {
                 {
                     return self
                         .needs_only_the_row(expr)
-                        .then_some(Pred::Interpreted(expr));
+                        .then(|| self.interpreted_pred(expr));
                 }
                 let mixed = if self
                     .column_type(&value)
@@ -1999,8 +2267,9 @@ impl<'c> Compiler<'c> {
                 if mixed == Some(true) {
                     return self
                         .needs_only_the_row(expr)
-                        .then_some(Pred::Interpreted(expr));
+                        .then(|| self.interpreted_pred(expr));
                 }
+                let is_computed = is_computed([&value, &low, &high]);
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -2010,12 +2279,10 @@ impl<'c> Compiler<'c> {
                         Some(Pred::IntRange { high, .. }),
                     ) => Pred::IntRange { column, low, high },
                     _ => Pred::Between {
-                        expr: self
-                            .by_expression(expr, &[&value, &low, &high])
-                            .map(|expr| Whole {
-                                expr,
-                                negated: *negated,
-                            }),
+                        operands: is_computed.then(|| {
+                            let exprs = [&**value_expr, low_expr, high_expr];
+                            Box::new(Operands::new(exprs, [&value, &low, &high]))
+                        }),
                         value,
                         low,
                         high,
@@ -2040,7 +2307,7 @@ impl<'c> Compiler<'c> {
                     let Some(constant) = self.constant(item) else {
                         return self
                             .needs_only_the_row(expr)
-                            .then_some(Pred::Interpreted(expr));
+                            .then(|| self.interpreted_pred(expr));
                     };
                     let mut constant = Node::Const(constant);
                     let year_list =
@@ -2051,7 +2318,7 @@ impl<'c> Compiler<'c> {
                     {
                         return self
                             .needs_only_the_row(expr)
-                            .then_some(Pred::Interpreted(expr));
+                            .then(|| self.interpreted_pred(expr));
                     }
                     self.convert_constant(item, &mut constant, &node);
                     let Node::Const(constant) = constant else {
@@ -2060,15 +2327,11 @@ impl<'c> Compiler<'c> {
                     items.push(constant);
                 }
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
-                    let by_expression = self.by_expression(expr, &[&node]).map(|expr| Whole {
-                        expr,
-                        negated: *negated,
-                    });
-                    Pred::In(
-                        node,
-                        InList::new(items, collation, expr.span),
-                        by_expression,
-                    )
+                    let mut in_list = InList::new(items, collation, expr.span);
+                    if is_computed([&node]) {
+                        in_list.compare_by_expression(value, list);
+                    }
+                    Pred::In(node, in_list)
                 });
                 Some(negate(pred, *negated))
             }
@@ -2081,7 +2344,7 @@ impl<'c> Compiler<'c> {
                 if !self.needs_only_the_row(expr) {
                     return None;
                 }
-                let interpreted = Some(Pred::Interpreted(expr));
+                let interpreted = Some(self.interpreted_pred(expr));
                 let collation = self.collation(&[value, pattern], expr.span)?;
                 let Some(EvalValue::Text(pattern)) = self.constant(pattern) else {
                     return interpreted;
@@ -2125,7 +2388,7 @@ impl<'c> Compiler<'c> {
                     _ => None,
                 };
                 let Some(regex) = compiled else {
-                    return Some(Pred::Interpreted(expr));
+                    return Some(self.interpreted_pred(expr));
                 };
                 Some(Pred::Regexp {
                     value: self.node(value)?,
@@ -2136,7 +2399,7 @@ impl<'c> Compiler<'c> {
             }
             // `node` calls back for the kinds above, so none of them may end up here.
             _ => match self.node(expr)? {
-                Node::Interpreted(_) => Some(Pred::Interpreted(expr)),
+                Node::Interpreted(_) => Some(self.interpreted_pred(expr)),
                 node => Some(Pred::Truth(node, expr.span)),
             },
         }
@@ -2406,12 +2669,28 @@ struct Aggregate<'e> {
 pub(super) struct GroupPlan<'e> {
     keys: Vec<(Node<'e>, Collation)>,
     aggregates: Vec<Aggregate<'e>>,
+    concats: Vec<Concat<'e>>,
+    /// Bytes that the texts of a `GROUP_CONCAT` may take here. The general path takes more to disk.
+    max_text_bytes: Option<usize>,
+    /// Whether groups can be dropped before they are sorted.
+    sorts_late: bool,
 }
 
 impl<'e> GroupPlan<'e> {
     /// Whether the result is a number of rows, whatever is in them.
     pub(super) fn only_counts_rows(&self) -> bool {
-        self.keys.is_empty() && self.aggregates.iter().all(|a| a.arg.is_none())
+        self.keys.is_empty()
+            && self.concats.is_empty()
+            && self.aggregates.iter().all(|a| a.arg.is_none())
+    }
+
+    /// For rows of a join, which the general path would hold in memory: that takes more than the
+    /// texts do.
+    pub(super) fn with_texts_in_memory(self) -> Self {
+        Self {
+            max_text_bytes: None,
+            ..self
+        }
     }
 
     /// Returns `None` if the query has a part that needs all rows of a group at hand.
@@ -2452,6 +2731,13 @@ impl<'e> GroupPlan<'e> {
                 return None;
             }
         }
+        let (concats, calls): (Vec<_>, Vec<_>) = calls
+            .into_iter()
+            .partition(|call| matches!(call.kind, ExprKind::GroupConcat { .. }));
+        let concats = concats
+            .into_iter()
+            .map(|call| Concat::new(compiler, call))
+            .collect::<Option<_>>()?;
         let aggregates = calls
             .into_iter()
             .map(|expr| {
@@ -2494,18 +2780,40 @@ impl<'e> GroupPlan<'e> {
                 })
             })
             .collect::<Option<_>>()?;
-        Some(Self { keys, aggregates })
+        Some(Self {
+            keys,
+            aggregates,
+            concats,
+            sorts_late: stmt.having.as_ref().is_some_and(|h| !expr_is_volatile(h)),
+            max_text_bytes: compiler.env.ctx.spill_arena.map(|_| {
+                let config = compiler.env.ctx.config;
+                config.tmp_table_size.min(config.max_heap_table_size)
+            }),
+        })
     }
+}
+
+/// Whether the order in which rows come can show in the result of a group.
+fn has_group_concat(stmt: &SelectStmt<'_>, items: &[ExpandedSelectItem<'_>]) -> bool {
+    let items = items.iter().filter_map(|item| match item.kind {
+        ExpandedSelectKind::Expr(e) => Some(e),
+        _ => None,
+    });
+    let order_by = stmt.order_by.iter().map(|by| &by.expr);
+    items
+        .chain(&stmt.having)
+        .chain(order_by)
+        .any(|e| expr_any(e, &|kind| matches!(kind, ExprKind::GroupConcat { .. })))
 }
 
 /// Collects the aggregate calls in `expr`. Returns `false` if it has one that is not handled here.
 fn collect_aggregates<'e>(expr: &'e Expr<'e>, calls: &mut Vec<&'e Expr<'e>>) -> bool {
     match &expr.kind {
-        ExprKind::Aggregate { .. } => {
+        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => {
             calls.push(expr);
             true
         }
-        ExprKind::GroupConcat { .. } | ExprKind::Window { .. } => false,
+        ExprKind::Window { .. } => false,
         _ => {
             let mut supported = true;
             for_each_operand(expr, &mut |e| {
@@ -2543,8 +2851,46 @@ pub(super) enum KeyKind {
     Bytes,
 }
 
-/// Digits after the point in the key form of a decimal.
-const KEY_DECIMAL_SCALE: u8 = MAX_DECIMAL_VALUE_SCALE;
+/// Appends an integer in as few bytes as it needs: its sign and length in one byte, which is never
+/// that of a `NULL`, and then the bytes of the number.
+fn append_int(n: i128, out: &mut Vec<u8>) {
+    const ZERO: u8 = 0x80;
+    let digits = if n < 0 { !n } else { n };
+    let len = 16 - digits.leading_zeros() as usize / 8;
+    // What is further from zero is longer, and comes last or, below zero, first.
+    out.push(if n < 0 {
+        ZERO - 1 - len as u8
+    } else {
+        ZERO + len as u8
+    });
+    out.extend_from_slice(&n.to_be_bytes()[16 - len..]);
+}
+
+/// Appends the digits after the point, `fraction` of `10^scale`: nine at a time, each time with a
+/// bit that says whether there are others than zeros to follow.
+fn append_fraction(mut fraction: u128, scale: u8, out: &mut Vec<u8>) {
+    const DIGITS: u8 = 9;
+    let mut unit = pow10_i128(scale).unsigned_abs();
+    let mut left = scale;
+    loop {
+        let group;
+        if left <= DIGITS {
+            group = fraction as u32 * 10u32.pow(u32::from(DIGITS - left));
+            fraction = 0;
+            left = 0;
+        } else {
+            unit /= 10u128.pow(u32::from(DIGITS));
+            group = (fraction / unit) as u32;
+            fraction %= unit;
+            left -= DIGITS;
+        }
+        let more = fraction != 0;
+        out.extend_from_slice(&(group << 1 | u32::from(more)).to_be_bytes());
+        if !more {
+            return;
+        }
+    }
+}
 
 /// Appends bytes that are equal for equal keys and that sort like the keys do. Returns `false` for
 /// a value that has no such form, or that is not of the same kind as the ones before it.
@@ -2577,21 +2923,17 @@ pub(super) fn append_key(
     if *kind.get_or_insert(value_kind) != value_kind {
         return false;
     }
+    if let Some(n) = int_constant(value) {
+        append_int(n, out);
+        return true;
+    }
     out.push(1);
-    let mut int = |n: i128| {
-        // Nine bytes hold every BIGINT, signed or not.
-        const OFFSET: i128 = 1 << 71;
-        let fits = (-OFFSET..OFFSET).contains(&n);
-        if fits {
-            out.extend_from_slice(&(n + OFFSET).to_be_bytes()[7..]);
-        }
-        fits
-    };
     match value {
-        EvalValue::Null | EvalValue::Json(_) => return false,
-        EvalValue::Int(n) => return int(*n),
-        EvalValue::UInt(n) => return int(i128::from(*n)),
-        EvalValue::Bool(b) => return int(i128::from(*b)),
+        EvalValue::Null
+        | EvalValue::Int(_)
+        | EvalValue::UInt(_)
+        | EvalValue::Bool(_)
+        | EvalValue::Json(_) => return false,
         EvalValue::Year(y) => out.extend_from_slice(&y.to_be_bytes()),
         EvalValue::Enum { idx, .. } => out.extend_from_slice(&idx.to_be_bytes()),
         EvalValue::Bit { value: bits, .. } | EvalValue::Set { bits, .. } => {
@@ -2600,12 +2942,21 @@ pub(super) fn append_key(
         EvalValue::Decimal(d) => {
             // Quotients are compared as they are shown.
             let d = d.rounded();
-            let unit = pow10_i128(d.scale());
-            let whole = d.unscaled().div_euclid(unit);
-            let fraction =
-                d.unscaled().rem_euclid(unit) * pow10_i128(KEY_DECIMAL_SCALE - d.scale());
-            out.extend_from_slice(&(whole ^ i128::MIN).to_be_bytes());
-            out.extend_from_slice(&fraction.to_be_bytes());
+            let scale = d.scale();
+            let (whole, fraction) = match (i64::try_from(d.unscaled()), scale) {
+                (Ok(n), 0..=18) => {
+                    let unit = 10i64.pow(u32::from(scale));
+                    let (whole, fraction) = (n.div_euclid(unit), n.rem_euclid(unit));
+                    (i128::from(whole), u128::from(fraction.unsigned_abs()))
+                }
+                _ => {
+                    let unit = pow10_i128(scale);
+                    let n = d.unscaled();
+                    (n.div_euclid(unit), n.rem_euclid(unit).unsigned_abs())
+                }
+            };
+            append_int(whole, out);
+            append_fraction(fraction, scale, out);
         }
         EvalValue::Float(_) | EvalValue::Float32(_) => {
             let v = match value {
@@ -2685,10 +3036,12 @@ pub(super) struct Groups<'p, 'e> {
     accumulators: Vec<Accumulator>,
     /// For each aggregate.
     seen: Vec<SeenValues>,
+    /// For each `GROUP_CONCAT`.
+    texts: Vec<Texts<'p, 'e>>,
     memory: Charge,
 }
 
-/// Groups with their aggregates computed, sorted by group key.
+/// Groups with their aggregates computed. They are found under the number of the group.
 pub(super) struct GroupedRows {
     /// The first row of each group; the only group of a query without `GROUP BY` can have none.
     pub(super) first_rows: GroupRows,
@@ -2713,6 +3066,11 @@ impl<'p, 'e> Groups<'p, 'e> {
                 .aggregates
                 .iter()
                 .map(|_| SeenValues::default())
+                .collect(),
+            texts: plan
+                .concats
+                .iter()
+                .map(|c| Texts::new(c, plan.max_text_bytes, ctx))
                 .collect(),
             memory: memory_charge(ctx),
         };
@@ -2862,17 +3220,17 @@ impl<'p, 'e> Groups<'p, 'e> {
                 }
             }
         }
+        for texts in &mut self.texts {
+            if !texts.add(group, row, env)? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
-    pub(super) fn finish(self) -> Result<GroupedRows, SqlError> {
+    pub(super) fn finish(mut self, ctx: EvalCtx<'_>) -> Result<GroupedRows, SqlError> {
         let grouped = !self.plan.keys.is_empty();
-        let order = if grouped {
-            self.numbers.sorted()
-        } else {
-            (0..self.first_rows.len() as u32).collect()
-        };
-        drop(self.numbers);
+        let count = if grouped { self.first_rows.len() } else { 1 };
         let mut accumulators: Vec<Option<Accumulator>> =
             self.accumulators.into_iter().map(Some).collect();
         let aggregates = &self.plan.aggregates;
@@ -2898,29 +3256,50 @@ impl<'p, 'e> Groups<'p, 'e> {
                 };
                 value.to_sql_value(span)
             };
-            let column = if grouped {
-                order
-                    .iter()
-                    .map(|&group| result(group as usize))
-                    .collect::<Result<_, _>>()?
-            } else {
-                vec![result(0)?]
-            };
+            let column = (0..count).map(&mut result).collect::<Result<_, _>>()?;
             values.insert(expr_ptr_key(aggregate.expr), column);
         }
-        let mut rows = GroupRows::first(self.first_rows, order);
-        if !grouped {
-            // One group, which can be without a row.
-            let row = rows.all().iter().flatten().cloned().collect();
-            rows = GroupRows::All(vec![row]);
+        drop(accumulators);
+        let sorts_late = grouped && self.plan.sorts_late && self.texts.is_empty();
+        let order = match grouped {
+            true if sorts_late => Vec::new(),
+            true => std::mem::take(&mut self.numbers).sorted(),
+            false => vec![0],
+        };
+        let mut cut_texts = Vec::new();
+        for (concat, texts) in self.plan.concats.iter().zip(self.texts) {
+            let mut joined = texts.finish(&order, ctx)?;
+            self.memory.add(estimate_row_bytes(&joined.values))?;
+            cut_texts.append(&mut joined.cut);
+            let mut column = vec![Value::Null; count];
+            for (&group, value) in order.iter().zip(joined.values) {
+                column[group as usize] = value;
+            }
+            values.insert(expr_ptr_key(concat.expr), column);
         }
+        // Their warnings come in the order of the groups.
+        cut_texts.sort_by_key(|&(place, _)| place);
+        for (group, _) in &mut cut_texts {
+            *group = order[*group] as usize;
+        }
+        let first_rows = if sorts_late {
+            GroupRows::unsorted(self.first_rows, self.numbers)
+        } else if grouped {
+            GroupRows::first(self.first_rows, order)
+        } else {
+            // One group, which can be without a row.
+            let order = (0..self.first_rows.len() as u32).collect();
+            let mut rows = GroupRows::first(self.first_rows, order);
+            GroupRows::All(vec![rows.all().iter().flatten().cloned().collect()])
+        };
         Ok(GroupedRows {
             memory: self.memory,
-            first_rows: rows,
+            first_rows,
             aggregates: WindowResults {
                 values,
                 last_order: None,
                 are_aggregates: true,
+                cut_texts,
             },
         })
     }
@@ -2929,7 +3308,7 @@ impl<'p, 'e> Groups<'p, 'e> {
 /// The rows of a table that pass a filter, or the groups they form.
 pub(super) enum ScannedRows {
     Rows(Vec<Vec<Value>>),
-    Groups(GroupedRows),
+    Groups(Box<GroupedRows>),
     /// The result of the query.
     Projected(Projected),
 }
@@ -3094,7 +3473,7 @@ pub(super) fn scan_base_table<'e>(
         scan.method,
         AccessMethod::FullScan | AccessMethod::CoveringPkScan
     ) || matches!(scan.method, AccessMethod::CoveringIndexScan { .. })
-        && grouped_items.is_some()
+        && grouped_items.is_some_and(|items| !has_group_concat(stmt, items))
         && stmt.group_by.is_empty();
     let found_keys = if order_is_free {
         scan.only_found_keys(sq.store, &filter)?
@@ -3110,6 +3489,7 @@ pub(super) fn scan_base_table<'e>(
         && unchecked.is_empty()
         && let Some(plan) = GroupPlan::new(&compiler, stmt, items)
     {
+        let warnings = Warnings::so_far(env.ctx);
         let mut groups = Groups::new(&plan, env.ctx);
         let mut supported = true;
         let (mut read, mut kept) = (0, 0);
@@ -3123,19 +3503,22 @@ pub(super) fn scan_base_table<'e>(
         })?;
         if scanned && supported {
             return Ok(Some(Scanned {
-                rows: ScannedRows::Groups(groups.finish()?),
+                rows: ScannedRows::Groups(Box::new(groups.finish(env.ctx)?)),
                 unchecked,
                 read,
                 kept,
                 unprojectable: false,
             }));
         }
+        warnings.forget_later(env.ctx);
     }
     let output = output.filter(|_| unchecked.is_empty());
-    if let Some(output) = output
-        && let Some(scanned) = scan.project(sq.store, &compiler, &filter, output)?
-    {
-        return Ok(Some(scanned));
+    if let Some(output) = output {
+        let warnings = Warnings::so_far(env.ctx);
+        if let Some(scanned) = scan.project(sq.store, &compiler, &filter, output)? {
+            return Ok(Some(scanned));
+        }
+        warnings.forget_later(env.ctx);
     }
     if filter.0.len() == usize::from(pushed_filter.is_some()) {
         // Every row is needed as it is.
@@ -3159,6 +3542,7 @@ pub(super) fn project_rows(
     plan: &Projection<'_>,
     env: &Env<'_>,
 ) -> Result<Option<Projected>, SqlError> {
+    let warnings = Warnings::so_far(env.ctx);
     let mut result = ProjectedRows::new(plan, env.ctx);
     for (i, row) in rows.iter().enumerate() {
         if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
@@ -3167,10 +3551,17 @@ pub(super) fn project_rows(
         match result.add(&RowRef::values(row), env)? {
             Added::More => {}
             Added::Enough => break,
-            Added::Unsupported => return Ok(None),
+            Added::Unsupported => {
+                warnings.forget_later(env.ctx);
+                return Ok(None);
+            }
         }
     }
-    result.finish(env.ctx).map(Some)
+    let projected = result.finish(env)?;
+    if projected.is_none() {
+        warnings.forget_later(env.ctx);
+    }
+    Ok(projected)
 }
 
 /// Groups rows that have been read already. Returns `None` if the normal path has to do it.
@@ -3179,16 +3570,18 @@ pub(super) fn group_rows(
     plan: &GroupPlan<'_>,
     env: &Env<'_>,
 ) -> Result<Option<GroupedRows>, SqlError> {
+    let warnings = Warnings::so_far(env.ctx);
     let mut groups = Groups::new(plan, env.ctx);
     for (i, row) in rows.iter().enumerate() {
         if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
             env.ctx.check_cancelled()?;
         }
         if !groups.add(&RowRef::values(row), env)? {
+            warnings.forget_later(env.ctx);
             return Ok(None);
         }
     }
-    groups.finish().map(Some)
+    groups.finish(env.ctx).map(Some)
 }
 
 /// Whether `expr` calls a function that must be evaluated each time.

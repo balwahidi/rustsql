@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -396,8 +396,45 @@ pub trait PageAccess {
     fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError>;
     fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError>;
     fn write_page(&mut self, page_id: u32, data: Box<[u8; PAGE_SIZE]>) -> Result<(), StorageError>;
+    /// The page to change in place, as if it had been written back. `None` where pages are only
+    /// replaced as a whole, with [`PageAccess::write_page`].
+    fn page_mut(&mut self, _page_id: u32) -> Result<Option<&mut [u8; PAGE_SIZE]>, StorageError> {
+        Ok(None)
+    }
     fn alloc_page(&mut self) -> Result<u32, StorageError>;
     fn free_page(&mut self, page_id: u32) -> Result<(), StorageError>;
+}
+
+/// Creates `dir` and what is missing above it, for the server's own account only.
+fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Opens or creates a file that holds table data. Only the server's account may open a new one,
+/// and one from before that rule loses the rights of all other accounts.
+pub(super) fn open_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = options.mode(0o600).open(path)?;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o007 != 0 {
+            // Fails if the file belongs to someone else, who then decides about its mode.
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode & 0o770));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
 }
 
 /// Real file-backed `PageStore` owning `<data_dir>/rustsql.db` and an OS-enforced exclusive lock
@@ -422,15 +459,10 @@ impl FilePageStore {
     /// already holds the lock.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let dir = data_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        create_private_dir_all(&dir)?;
 
         let lock_path = dir.join(LOCK_FILE_NAME);
-        let mut lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let mut lock_file = open_private_file(&lock_path)?;
 
         match lock_file.try_lock() {
             Ok(()) => {}
@@ -455,12 +487,7 @@ impl FilePageStore {
 
         let db_path = dir.join(DB_FILE_NAME);
         let db_existed = db_path.exists();
-        let db_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&db_path)?;
+        let db_file = open_private_file(&db_path)?;
         #[cfg(unix)]
         if !db_existed {
             File::open(&dir)?.sync_all()?;
@@ -1275,7 +1302,7 @@ impl Pager {
     /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(
         &mut self,
-        dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        dirty_pages: Vec<(u32, impl Into<PageRef>)>,
         superblock: Option<Superblock>,
     ) -> Result<(), StorageError> {
         let old_total_pages = self.superblock.total_pages;
@@ -1306,7 +1333,7 @@ impl Pager {
             {
                 self.retain_replaced_page(page_id, newest_view);
             }
-            let data = PageRef::from(data);
+            let data = data.into();
             let since_epoch = self.epoch + 1;
             if let Some(idx) = self.slot_index(page_id) {
                 let entry = &mut self.frames[idx];

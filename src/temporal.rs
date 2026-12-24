@@ -171,6 +171,17 @@ pub fn parse_datetime(s: &str) -> Option<Parsed> {
     Some(p)
 }
 
+/// A date and time, not a duration: `10:11:12.131415` has as many parts, but nothing between the
+/// date and the time.
+pub fn parse_date_with_time(s: &str) -> Option<Parsed> {
+    let s = s.trim();
+    let packed = s.bytes().take_while(u8::is_ascii_digit).count() >= 12;
+    if s.len() < 12 || !(packed || s.contains([' ', 'T'])) {
+        return None;
+    }
+    parse_datetime(s).filter(|p| p.has_time)
+}
+
 /// A number as a date (`240102`, `20240102`) or a date and time (`20240102030405`).
 pub fn datetime_from_number(n: i128) -> Option<Parsed> {
     let n = u64::try_from(n).ok()?;
@@ -225,13 +236,17 @@ fn time_of(neg: bool, h: u64, m: u32, s: u32, micro: u32, fsp: u8, truncated: bo
 }
 
 /// A duration: `[-][D ]HH:MM[:SS[.f]]`, packed `HHMMSS`, or the time of a date and time.
+/// `None` also for a date and time that does not exist.
 pub fn parse_time(s: &str) -> Option<ParsedTime> {
     let s = s.trim();
-    if s.len() >= 11
-        && let Some(p) = parse_datetime(s)
-        && p.has_time
-        && p.micros().is_some()
-    {
+    if let Some(p) = parse_date_with_time(s) {
+        let mut valid = p;
+        // A zero date has a time too.
+        (valid.year, valid.month, valid.day) = match (p.year, p.month, p.day) {
+            (0, m, d) => (2000, m.max(1), d.max(1)),
+            (y, m, d) => (y, m.max(1), d.max(1)),
+        };
+        valid.micros()?;
         let h = u64::from(p.hour);
         return Some(time_of(
             false,

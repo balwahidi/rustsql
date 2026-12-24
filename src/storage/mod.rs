@@ -2,6 +2,7 @@ pub mod btree;
 mod check_table;
 mod column_extras;
 pub mod format;
+mod index_rebuild;
 pub mod lock_mgr;
 pub mod mvcc;
 pub(crate) mod ordered;
@@ -12,6 +13,7 @@ mod table_extras;
 pub mod tx;
 pub mod wal;
 
+use index_rebuild::INDEX_KEY_REVISION;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -47,7 +49,7 @@ pub use crate::storage::wal::{
 
 use crate::collation::Collation;
 use crate::stats::{TableStats, decode_table_stats_section, encode_table_stats_section};
-use crate::storage::btree::{BTree, BTreeStats};
+use crate::storage::btree::{BTree, BTreeStats, ScanBounds, ScanStep};
 use crate::storage::format::{
     DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
     PageType, RawColSpan, RowColFilter, StorageError, Superblock,
@@ -62,7 +64,7 @@ use crate::storage::format::{
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
-    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageStore, Pager,
+    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageRef, PageStore, Pager,
 };
 use crate::storage::tx::{
     DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager, ReadOverlayPager,
@@ -97,6 +99,8 @@ const CATALOG_EXT_COLUMN_ATTRS: u16 = 0x0008;
 const CATALOG_EXT_TRIGGERS: u16 = 0x0010;
 /// Table comments, legacy character sets, index attributes and `DOUBLE(M,D)`.
 const CATALOG_EXT_TABLE_ATTRS: u16 = 0x0020;
+/// Only with indexes whose keys are computed: the `INDEX_KEY_REVISION` that they were built with.
+const CATALOG_EXT_INDEX_KEYS: u16 = 0x0040;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -601,6 +605,34 @@ fn encode_row_bytes_for_schema(schema: &TableSchema, row: &[Value]) -> Vec<u8> {
     encode_row(&stripped)
 }
 
+/// The bytes that `row`, as the session sees it, is stored as.
+fn encode_session_row(schema: &TableSchema, row: &[Value]) -> Result<Vec<u8>, StorageError> {
+    if crate::exec::rows_are_in_stored_form(schema) {
+        return Ok(encode_row_bytes_for_schema(schema, row));
+    }
+    let mut stored = row.to_vec();
+    crate::exec::row_to_storage(schema, &mut stored)?;
+    Ok(encode_row_bytes_for_schema(schema, &stored))
+}
+
+/// Whether an update certainly leaves the entry of the row in `idx` as it is. That is only said of
+/// an index on stored columns: other sessions may compute another value for the others.
+pub fn update_keeps_index_entry(
+    layout_mode: TableLayoutMode,
+    schema: &TableSchema,
+    idx: &IndexDef,
+    old_row: &[Value],
+    new_row: &[Value],
+) -> bool {
+    let is_kept = |col: usize| !schema.columns[col].is_virtual() && old_row[col] == new_row[col];
+    idx.kind == IndexKind::BTree
+        && idx.key_parts.iter().all(|part| match part {
+            IndexKeyPart::Column { col_idx, .. } => is_kept(*col_idx),
+            IndexKeyPart::Expr { .. } => false,
+        })
+        && (layout_mode == TableLayoutMode::RowId || schema.pk_cols().iter().all(|&c| is_kept(c)))
+}
+
 fn decode_row_for_schema(bytes: &[u8], schema: &TableSchema) -> Result<Vec<Value>, StorageError> {
     let mut row = decode_row(bytes, &schema.columns)?;
     if schema.has_virtual_column() {
@@ -632,6 +664,18 @@ fn decode_row_projected_for_schema(
         crate::exec::materialize_virtual_columns_storage(schema, &mut row, needed_mask)?;
     }
     Ok(Some(row))
+}
+
+fn find_entry<'a>(
+    entries: &'a BTreeMap<String, CatalogEntry>,
+    table_name: &str,
+) -> Result<&'a CatalogEntry, StorageError> {
+    entries
+        .get(table_name)
+        .ok_or_else(|| StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("missing catalog entry for table '{table_name}'"),
+        })
 }
 
 /// Encoded primary/RowID key paired with a decoded typed row.
@@ -734,7 +778,7 @@ pub struct RowUpdateOp {
 #[derive(Debug)]
 struct StagedTx {
     commit_lsn: u64,
-    dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+    dirty_pages: Vec<(u32, PageRef)>,
     superblock: Option<Superblock>,
     entries: Option<Arc<BTreeMap<String, CatalogEntry>>>,
     views: Option<Arc<BTreeMap<String, ViewDef>>>,
@@ -812,11 +856,13 @@ pub struct PersistentStore {
     table_stats: Arc<BTreeMap<String, TableStats>>,
     default_db: Option<String>,
     databases_explicit: bool,
+    /// Older than `INDEX_KEY_REVISION` until `rebuild_old_indexes` has run.
+    index_key_revision: u32,
     pending_drop_roots: Vec<u32>,
     /// Publish epoch after which no new read view can reach a page of `pending_drop_roots`.
     pending_drops_epoch: u64,
     staged: VecDeque<StagedTx>,
-    staged_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_pages: HashMap<u32, PageRef>,
     staged_epoch: u64,
     wal: Arc<WalCoordinator>,
     write_gate: Arc<WriteGate>,
@@ -1028,6 +1074,7 @@ impl PersistentStore {
         validate_archive(config.wal_archive_dir.as_deref())?;
 
         let effective_archive_dir = config.wal_archive_dir.clone();
+        wal::check_log_present(dir)?;
         let wal_store = FileWalStore::open(dir)?;
         let (mut store, _report) = Self::open_with_stores_inner(
             Box::new(page_store),
@@ -1074,6 +1121,9 @@ impl PersistentStore {
                     },
                 )?;
             }
+        }
+        if !store.standby_mode {
+            store.rebuild_old_indexes()?;
         }
 
         Ok(store)
@@ -1287,6 +1337,7 @@ impl PersistentStore {
             table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
+            index_key_revision: decoded.index_key_revision,
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -1331,6 +1382,7 @@ impl PersistentStore {
             table_stats: Arc::clone(&self.table_stats),
             default_db: self.default_db.clone(),
             databases_explicit: self.databases_explicit,
+            index_key_revision: self.index_key_revision,
             pending_drop_roots: Vec::new(),
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -1391,6 +1443,7 @@ impl PersistentStore {
             table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
+            index_key_revision: decoded.index_key_revision,
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -1578,6 +1631,13 @@ impl PersistentStore {
 
     pub fn get_entry(&self, name: &str) -> Option<&CatalogEntry> {
         self.entries.get(name)
+    }
+
+    pub(crate) fn schema_of_table_id(&self, table_id: u32) -> Option<&TableSchema> {
+        let mut entries = self.entries.values();
+        entries
+            .find(|entry| entry.table_id == table_id)
+            .map(|entry| &entry.schema)
     }
 
     pub fn get_entry_in_tx<'a>(
@@ -2152,21 +2212,29 @@ impl PersistentStore {
         table_name: &str,
         raw_pk: &[u8],
     ) -> Result<Option<KeyedRow>, StorageError> {
-        let entry = self
-            .latest_entries_for_writer()
-            .get(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+        let entries = Arc::clone(self.latest_entries_for_writer());
+        let entry = find_entry(&entries, table_name)?;
         if self.staged_pages.is_empty() {
-            get_keyed_row_by_pk_with_pager(&mut self.pager, &entry, raw_pk)
+            get_keyed_row_by_pk_with_pager(&mut self.pager, entry, raw_pk)
         } else {
             let sb = self.latest_superblock_for_writer();
             let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
-            get_keyed_row_by_pk_with_pager(&mut reader, &entry, raw_pk)
+            get_keyed_row_by_pk_with_pager(&mut reader, entry, raw_pk)
         }
+    }
+
+    /// Locking current-read: the latest rows for canonical keys, fastest in key order.
+    pub fn get_latest_rows<'k>(
+        &mut self,
+        table_name: &str,
+        keys: impl Iterator<Item = &'k [u8]>,
+    ) -> Result<Vec<Option<Vec<Value>>>, StorageError> {
+        let entries = Arc::clone(self.latest_entries_for_writer());
+        let mut lookup = KeyedRowLookup::new(find_entry(&entries, table_name)?);
+        let sb = self.latest_superblock_for_writer();
+        let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
+        keys.map(|key| Ok(lookup.get(&mut reader, key)?.map(|(_, row)| row)))
+            .collect()
     }
 
     /// Locking current-read: looks up a row directly by its primary B+ tree key (`raw_pk` for
@@ -2176,14 +2244,8 @@ impl PersistentStore {
         table_name: &str,
         primary_key: &[u8],
     ) -> Result<Option<Vec<Value>>, StorageError> {
-        let entry = self
-            .latest_entries_for_writer()
-            .get(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+        let entries = Arc::clone(self.latest_entries_for_writer());
+        let entry = find_entry(&entries, table_name)?;
         let raw = if self.staged_pages.is_empty() {
             BTree::get(&mut self.pager, entry.root_page_id, primary_key)?
         } else {
@@ -2193,6 +2255,28 @@ impl PersistentStore {
         };
         raw.map(|b| decode_row_for_schema(&b, &entry.schema))
             .transpose()
+    }
+
+    /// Whether the latest state has a row for each of the canonical keys, fastest in key order.
+    pub fn latest_contains_keys<'k>(
+        &mut self,
+        table_name: &str,
+        keys: impl Iterator<Item = &'k [u8]>,
+    ) -> Result<Vec<bool>, StorageError> {
+        let entries = Arc::clone(self.latest_entries_for_writer());
+        let entry = find_entry(&entries, table_name)?;
+        let lookup_root = if entry.pk_index_root_page != INVALID_PAGE_ID {
+            entry.pk_index_root_page
+        } else {
+            entry.root_page_id
+        };
+        let sb = self.latest_superblock_for_writer();
+        let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
+        let mut leaf_hint = None;
+        keys.map(|key| {
+            BTree::contains_key_with_leaf_hint(&mut reader, lookup_root, key, &mut leaf_hint)
+        })
+        .collect()
     }
 
     /// Locking current-read: checks whether `raw_pk` exists in latest committed + ELR staged state.
@@ -2224,20 +2308,14 @@ impl PersistentStore {
 
     /// Locking current-read: scans all rows across latest committed + ELR staged state.
     pub fn scan_latest_rows(&mut self, table_name: &str) -> Result<Vec<KeyedRow>, StorageError> {
-        let entry = self
-            .latest_entries_for_writer()
-            .get(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+        let entries = Arc::clone(self.latest_entries_for_writer());
+        let entry = find_entry(&entries, table_name)?;
         if self.staged_pages.is_empty() {
-            scan_rows_with_pager(&mut self.pager, &entry)
+            scan_rows_with_pager(&mut self.pager, entry)
         } else {
             let sb = self.latest_superblock_for_writer();
             let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
-            scan_rows_with_pager(&mut reader, &entry)
+            scan_rows_with_pager(&mut reader, entry)
         }
     }
 
@@ -2250,20 +2328,14 @@ impl PersistentStore {
         idx_pos: usize,
         prefix: &[u8],
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        let entry = self
-            .latest_entries_for_writer()
-            .get(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+        let entries = Arc::clone(self.latest_entries_for_writer());
+        let entry = find_entry(&entries, table_name)?;
         if self.staged_pages.is_empty() {
-            unique_prefix_canonical_key_with_pager(&mut self.pager, &entry, idx_pos, prefix)
+            unique_prefix_canonical_key_with_pager(&mut self.pager, entry, idx_pos, prefix)
         } else {
             let sb = self.latest_superblock_for_writer();
             let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
-            unique_prefix_canonical_key_with_pager(&mut reader, &entry, idx_pos, prefix)
+            unique_prefix_canonical_key_with_pager(&mut reader, entry, idx_pos, prefix)
         }
     }
 
@@ -2278,14 +2350,8 @@ impl PersistentStore {
         end_inc: bool,
         limit: Option<usize>,
     ) -> Result<Vec<KeyedRow>, StorageError> {
-        let entry = self
-            .entries
-            .get(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+        let entries = Arc::clone(&self.entries);
+        let entry = find_entry(&entries, table_name)?;
         if entry.pk_index_root_page != INVALID_PAGE_ID {
             let pk_entries = BTree::scan_range_limit(
                 &mut self.pager,
@@ -2297,9 +2363,16 @@ impl PersistentStore {
                 limit,
             )?;
             let mut out = Vec::with_capacity(pk_entries.len());
+            let mut leaf_hint = None;
             for (raw_pk, rid_bytes) in pk_entries {
-                let Some(val_bytes) = BTree::get(&mut self.pager, entry.root_page_id, &rid_bytes)?
-                else {
+                let row = BTree::get_with_leaf_hint(
+                    &mut self.pager,
+                    entry.root_page_id,
+                    &rid_bytes,
+                    &mut leaf_hint,
+                    |raw| decode_row_for_schema(raw, &entry.schema),
+                )?;
+                let Some(row) = row else {
                     return Err(StorageError::CorruptPage {
                         page_id: entry.root_page_id,
                         reason: format!(
@@ -2308,23 +2381,31 @@ impl PersistentStore {
                         ),
                     });
                 };
-                out.push((raw_pk, decode_row_for_schema(&val_bytes, &entry.schema)?));
+                out.push((raw_pk, row));
             }
             Ok(out)
         } else {
-            let raw_entries = BTree::scan_range_limit(
+            let bounds = ScanBounds {
+                lower: start,
+                lower_inclusive: start_inc,
+                upper: end,
+                upper_inclusive: end_inc,
+            };
+            let limit = limit.map(|n| n as u64);
+            let mut out = Vec::new();
+            let root = entry.root_page_id;
+            BTree::scan_ordered(
                 &mut self.pager,
-                entry.root_page_id,
-                start,
-                start_inc,
-                end,
-                end_inc,
+                root,
+                bounds,
+                false,
+                0,
                 limit,
+                |key, raw| {
+                    out.push((key.to_vec(), decode_row_for_schema(raw, &entry.schema)?));
+                    Ok(ScanStep::Next)
+                },
             )?;
-            let mut out = Vec::with_capacity(raw_entries.len());
-            for (k, val_bytes) in raw_entries {
-                out.push((k, decode_row_for_schema(&val_bytes, &entry.schema)?));
-            }
             Ok(out)
         }
     }
@@ -2340,43 +2421,69 @@ impl PersistentStore {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<Vec<KeyedRow>, StorageError> {
-        let entry = self
-            .entries
-            .get(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+        let found = self.scan_committed_secondary_entries(
+            table_name, idx_pos, start, start_inc, end, end_inc, None,
+        )?;
+        Ok(found.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// The first `limit` rows of [`Self::scan_committed_secondary_keyed`] in index order, with their
+    /// index keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_committed_secondary_entries(
+        &mut self,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<u8>, KeyedRow)>, StorageError> {
+        let entries = Arc::clone(&self.entries);
+        let entry = find_entry(&entries, table_name)?;
         let idx_def = &entry.schema.indexes[idx_pos];
         let clustered_pk_col = if entry.layout_mode == TableLayoutMode::Clustered {
             entry.schema.pk_index.map(|c| &entry.schema.columns[c])
         } else {
             None
         };
-        let raw_entries = BTree::scan_range_limit(
+        let index_entries = BTree::scan_range_limit(
             &mut self.pager,
             idx_def.root_page_id,
             start,
             start_inc,
             end,
             end_inc,
-            None,
+            limit,
         )?;
-        let mut out = Vec::with_capacity(raw_entries.len());
-        for (sec_key, _) in raw_entries {
-            let (_, loc) = decode_secondary_index_key_for_def(
-                &sec_key,
+        // Rows that are neighbours in the table are read one after another.
+        let mut by_place: Vec<(Vec<u8>, usize)> = Vec::with_capacity(index_entries.len());
+        for (at, (index_key, _)) in index_entries.iter().enumerate() {
+            let (_, locator) = decode_secondary_index_key_for_def(
+                index_key,
                 &entry.schema.columns,
                 idx_def,
                 clustered_pk_col,
             )?;
-            let primary_key: &[u8] = match &loc {
-                DecodedLocator::Clustered { raw_pk, .. } => raw_pk.as_slice(),
-                DecodedLocator::RowId { raw_key, .. } => raw_key.as_slice(),
+            let place = match locator {
+                DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
+                DecodedLocator::RowId { raw_key, .. } => raw_key.to_vec(),
             };
-            let Some(val_bytes) = BTree::get(&mut self.pager, entry.root_page_id, primary_key)?
-            else {
+            by_place.push((place, at));
+        }
+        by_place.sort_unstable();
+        let mut rows: Vec<Option<KeyedRow>> = index_entries.iter().map(|_| None).collect();
+        let mut leaf_hint = None;
+        for (place, at) in by_place {
+            let row = BTree::get_with_leaf_hint(
+                &mut self.pager,
+                entry.root_page_id,
+                &place,
+                &mut leaf_hint,
+                |raw| decode_row_for_schema(raw, &entry.schema),
+            )?;
+            let Some(row) = row else {
                 return Err(StorageError::CorruptPage {
                     page_id: entry.root_page_id,
                     reason: format!(
@@ -2385,20 +2492,19 @@ impl PersistentStore {
                     ),
                 });
             };
-            let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
-            let canonical_key = match loc {
-                DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
-                DecodedLocator::RowId { raw_key, .. } => {
-                    if entry.schema.has_pk() {
-                        encode_raw_pk(&entry.schema, &row)?.unwrap_or_else(|| raw_key.to_vec())
-                    } else {
-                        raw_key.to_vec()
-                    }
+            let canonical_key = match entry.layout_mode {
+                TableLayoutMode::RowId if entry.schema.has_pk() => {
+                    encode_raw_pk(&entry.schema, &row)?.unwrap_or(place)
                 }
+                _ => place,
             };
-            out.push((canonical_key, row));
+            rows[at] = Some((canonical_key, row));
         }
-        Ok(out)
+        Ok(index_entries
+            .into_iter()
+            .zip(rows)
+            .filter_map(|((index_key, _), row)| Some((index_key, row?)))
+            .collect())
     }
 
     /// Materializes a Stage 6 logical `TxWriteBuffer` into a fresh `TxOverlay` during the brief
@@ -2407,11 +2513,11 @@ impl PersistentStore {
     pub fn apply_logical_write_buffer_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
-        write_buf: &TxWriteBuffer,
+        write_buf: TxWriteBuffer,
     ) -> Result<Vec<BeforeImage>, StorageError> {
         let mut before_images = Vec::new();
 
-        for (&table_id, key_muts) in write_buf.tables() {
+        for (table_id, key_muts) in write_buf.into_tables() {
             if key_muts.is_empty() {
                 continue;
             }
@@ -2424,107 +2530,71 @@ impl PersistentStore {
                     reason: format!("missing catalog entry for table_id {table_id}"),
                 })?;
             let table_name = storage_key.as_str();
-            let has_pk = entry.schema.has_pk();
+            let image = |key: Vec<u8>, prev_row: Option<Vec<Value>>| BeforeImage {
+                table_id,
+                key,
+                prev_row,
+            };
 
-            let mut deletes: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+            // The old rows are first needed for the indexes, and then become the before images.
+            // Their canonical keys are only listed where these are not those of the primary tree.
+            let has_pk_map = entry.pk_index_root_page != INVALID_PAGE_ID;
+            let mut delete_keys: Vec<Vec<u8>> = Vec::new();
+            let mut deletes: Vec<KeyedRow> = Vec::new();
+            let mut update_keys: Vec<Vec<u8>> = Vec::new();
             let mut updates: Vec<RowUpdateOp> = Vec::new();
             let mut inserts: Vec<(Option<Vec<u8>>, Vec<Value>)> = Vec::new();
-            let mut heap_inserts: Vec<Vec<Value>> = Vec::new();
-
-            for (canonical_key, mutation) in key_muts {
-                if has_pk {
-                    let existing =
-                        self.get_keyed_row_by_pk_in_tx(Some(overlay), table_name, canonical_key)?;
-                    match (mutation, existing) {
-                        (RowMutation::Delete, Some((primary_key, old_row))) => {
-                            before_images.push(BeforeImage {
-                                table_id,
-                                key: canonical_key.clone(),
-                                prev_row: Some(old_row.clone()),
-                            });
-                            deletes.push((primary_key, old_row));
-                        }
-                        (RowMutation::Delete, None) => {}
-                        (RowMutation::Upsert { row, .. }, Some((primary_key, old_row))) => {
-                            if old_row != *row {
-                                before_images.push(BeforeImage {
-                                    table_id,
-                                    key: canonical_key.clone(),
-                                    prev_row: Some(old_row.clone()),
-                                });
-                                updates.push(RowUpdateOp {
-                                    old_primary_key: primary_key,
-                                    old_row,
-                                    new_row: row.clone(),
-                                    changed: true,
-                                });
-                            }
-                        }
-                        (RowMutation::Upsert { row, .. }, None) => {
-                            before_images.push(BeforeImage {
-                                table_id,
-                                key: canonical_key.clone(),
-                                prev_row: None,
-                            });
-                            inserts.push((Some(canonical_key.clone()), row.clone()));
-                        }
-                    }
-                } else {
-                    match mutation {
+            let mut heap_inserts: Vec<(Option<Vec<u8>>, Vec<Value>)> = Vec::new();
+            {
+                let mut reader =
+                    ReadOverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+                let mut lookup = KeyedRowLookup::new(entry);
+                let has_pk = entry.schema.has_pk();
+                for (key, mutation) in key_muts {
+                    let (new_row, known) = match mutation {
+                        // Has no row id yet.
                         RowMutation::Upsert {
                             row,
                             is_synthetic_heap: true,
-                        } => {
-                            heap_inserts.push(row.clone());
+                            ..
+                        } if !has_pk => {
+                            heap_inserts.push((None, row));
+                            continue;
                         }
-                        RowMutation::Upsert {
-                            row,
-                            is_synthetic_heap: false,
-                        } => {
-                            let old_raw = {
-                                let mut reader = ReadOverlayPager::new(
-                                    &mut self.pager,
-                                    &self.staged_pages,
-                                    overlay,
-                                );
-                                BTree::get(&mut reader, entry.root_page_id, canonical_key)?
-                            };
-                            if let Some(bytes) = old_raw {
-                                let old_row = decode_row_for_schema(&bytes, &entry.schema)?;
-                                if old_row != *row {
-                                    before_images.push(BeforeImage {
-                                        table_id,
-                                        key: canonical_key.clone(),
-                                        prev_row: Some(old_row.clone()),
-                                    });
-                                    updates.push(RowUpdateOp {
-                                        old_primary_key: canonical_key.clone(),
-                                        old_row,
-                                        new_row: row.clone(),
-                                        changed: true,
-                                    });
+                        RowMutation::Upsert { row, replaces, .. } => (Some(row), replaces),
+                        RowMutation::Delete => (None, None),
+                    };
+                    let existing = match known {
+                        Some(old_row) if !has_pk_map => Some((None, old_row)),
+                        _ => lookup.get(&mut reader, &key)?,
+                    };
+                    match (existing, new_row) {
+                        (Some((_, old_row)), Some(new_row)) if old_row == new_row => {}
+                        (Some((row_id, old_row)), Some(new_row)) => {
+                            let old_primary_key = match row_id {
+                                Some(row_id) => {
+                                    update_keys.push(key);
+                                    row_id
                                 }
-                            }
-                        }
-                        RowMutation::Delete => {
-                            let old_raw = {
-                                let mut reader = ReadOverlayPager::new(
-                                    &mut self.pager,
-                                    &self.staged_pages,
-                                    overlay,
-                                );
-                                BTree::get(&mut reader, entry.root_page_id, canonical_key)?
+                                None => key,
                             };
-                            if let Some(bytes) = old_raw {
-                                let old_row = decode_row_for_schema(&bytes, &entry.schema)?;
-                                before_images.push(BeforeImage {
-                                    table_id,
-                                    key: canonical_key.clone(),
-                                    prev_row: Some(old_row.clone()),
-                                });
-                                deletes.push((canonical_key.clone(), old_row));
-                            }
+                            updates.push(RowUpdateOp {
+                                old_primary_key,
+                                old_row,
+                                new_row,
+                                changed: true,
+                            });
                         }
+                        (Some((Some(row_id), old_row)), None) => {
+                            delete_keys.push(key);
+                            deletes.push((row_id, old_row));
+                        }
+                        (Some((None, old_row)), None) => deletes.push((key, old_row)),
+                        (None, Some(new_row)) if has_pk => {
+                            before_images.push(image(key.clone(), None));
+                            inserts.push((Some(key), new_row));
+                        }
+                        (None, _) => {}
                     }
                 }
             }
@@ -2533,7 +2603,7 @@ impl PersistentStore {
                 self.delete_rows_in_tx(overlay, table_name, &deletes)?;
             }
             if !updates.is_empty() {
-                self.apply_row_updates_in_tx(overlay, table_name, updates)?;
+                self.apply_row_updates_in_tx(overlay, table_name, &updates)?;
             }
             if !inserts.is_empty() {
                 self.insert_rows_in_tx(overlay, table_name, inserts)?;
@@ -2546,29 +2616,20 @@ impl PersistentStore {
                     .next_row_id;
                 for i in 0..heap_inserts.len() {
                     let rid = pack_row_id(1, start_slot + i as u64);
-                    before_images.push(BeforeImage {
-                        table_id,
-                        key: encode_u64_key(rid).to_vec(),
-                        prev_row: None,
-                    });
+                    before_images.push(image(encode_u64_key(rid).to_vec(), None));
                 }
-                let rows: Vec<(Option<Vec<u8>>, Vec<Value>)> =
-                    heap_inserts.into_iter().map(|r| (None, r)).collect();
-                self.insert_rows_in_tx(overlay, table_name, rows)?;
+                self.insert_rows_in_tx(overlay, table_name, heap_inserts)?;
             }
-        }
 
-        // The version store keeps rows in stored form, so that every session reads its own.
-        {
-            for image in &mut before_images {
-                if let Some(row) = &mut image.prev_row
-                    && let Some(entry) = overlay
-                        .staged_entries
-                        .values()
-                        .find(|e| e.table_id == image.table_id)
-                {
-                    crate::exec::row_to_storage(&entry.schema, row)?;
-                }
+            // The version store keeps rows in stored form, so that every session reads its own.
+            let old_rows = deletes
+                .into_iter()
+                .chain(updates.into_iter().map(|u| (u.old_primary_key, u.old_row)));
+            let mut canonical_keys = delete_keys.into_iter().chain(update_keys);
+            for (primary_key, mut old_row) in old_rows {
+                let key = canonical_keys.next().unwrap_or(primary_key);
+                crate::exec::row_to_storage(&entry.schema, &mut old_row)?;
+                before_images.push(image(key, Some(old_row)));
             }
         }
         Ok(before_images)
@@ -5276,9 +5337,11 @@ impl PersistentStore {
             .map(|i| i.root_page_id)
             .collect();
         let old_idx_roots = idx_roots.clone();
+        let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); idx_roots.len()];
 
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            let (mut leaf_hint, mut pk_map_hint) = (None, None);
             for (maybe_pk, row) in rows {
                 if let Some(ai_idx) = ai_col
                     && let Some(v) = row[ai_idx].as_u64()
@@ -5309,8 +5372,14 @@ impl PersistentStore {
                                 page_id: 0,
                                 reason: "missing primary key for RowId wide-PK insert".to_owned(),
                             })?;
-                            let (new_pk_root, existed) =
-                                BTree::insert(&mut op, pk_map_root, &raw_pk, &rid_bytes, false)?;
+                            let (new_pk_root, existed) = BTree::insert_with_leaf_hint(
+                                &mut op,
+                                pk_map_root,
+                                &raw_pk,
+                                &rid_bytes,
+                                false,
+                                &mut pk_map_hint,
+                            )?;
                             if existed {
                                 return Err(StorageError::CorruptPage {
                                     page_id: new_pk_root,
@@ -5324,11 +5393,15 @@ impl PersistentStore {
                     }
                 };
 
-                let mut stored = row.clone();
-                crate::exec::row_to_storage(&entry.schema, &mut stored)?;
-                let encoded = encode_row_bytes_for_schema(&entry.schema, &stored);
-                let (new_root, existed) =
-                    BTree::insert(&mut op, root, &primary_key, &encoded, false)?;
+                let encoded = encode_session_row(&entry.schema, &row)?;
+                let (new_root, existed) = BTree::insert_with_leaf_hint(
+                    &mut op,
+                    root,
+                    &primary_key,
+                    &encoded,
+                    false,
+                    &mut leaf_hint,
+                )?;
                 if existed {
                     return Err(StorageError::CorruptPage {
                         page_id: new_root,
@@ -5360,10 +5433,11 @@ impl PersistentStore {
                         &row,
                         allocated_row_id,
                     )?;
-                    let (new_idx_root, _) =
-                        BTree::insert(&mut op, idx_roots[i], &sec_key, &[], false)?;
-                    idx_roots[i] = new_idx_root;
+                    idx_inserts[i].push(sec_key);
                 }
+            }
+            for (root, keys) in idx_roots.iter_mut().zip(idx_inserts) {
+                insert_index_keys(&mut op, root, keys)?;
             }
         }
 
@@ -5395,8 +5469,9 @@ impl PersistentStore {
         &mut self,
         overlay: &mut TxOverlay,
         table_name: &str,
-        updates: Vec<RowUpdateOp>,
+        updates: impl AsRef<[RowUpdateOp]>,
     ) -> Result<(), StorageError> {
+        let updates = updates.as_ref();
         let entries_arc = Arc::clone(&overlay.staged_entries);
         let entry = entries_arc
             .get(table_name)
@@ -5404,34 +5479,26 @@ impl PersistentStore {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
+        let schema = &entry.schema;
 
         let mut root = entry.root_page_id;
         let mut pk_map_root = entry.pk_index_root_page;
         let mut next_auto_inc = entry.next_auto_inc;
-        let ai_col = entry.schema.columns.iter().position(|c| c.auto_increment);
-        let mut idx_roots: Vec<u32> = entry
-            .schema
-            .indexes
-            .iter()
-            .map(|i| i.root_page_id)
-            .collect();
+        let ai_col = schema.columns.iter().position(|c| c.auto_increment);
+        let mut idx_roots: Vec<u32> = schema.indexes.iter().map(|i| i.root_page_id).collect();
         let old_idx_roots = idx_roots.clone();
 
-        let mut idx_deletes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); entry.schema.indexes.len()];
-        let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); entry.schema.indexes.len()];
-        let mut ft_deletes: Vec<Vec<(Vec<u8>, Vec<Value>)>> =
-            vec![Vec::new(); entry.schema.indexes.len()];
-        let mut ft_inserts: Vec<Vec<(Vec<u8>, Vec<Value>)>> =
-            vec![Vec::new(); entry.schema.indexes.len()];
-        let mut primary_deletes: Vec<Vec<u8>> = Vec::new();
-        let mut primary_upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut idx_deletes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); schema.indexes.len()];
+        let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); schema.indexes.len()];
+        // Updates of indexed text, with the new primary key.
+        let mut ft_changes: Vec<Vec<(&RowUpdateOp, Vec<u8>)>> =
+            vec![Vec::new(); schema.indexes.len()];
+        let mut primary_deletes: Vec<&[u8]> = Vec::new();
+        let mut primary_upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(updates.len());
         let mut pk_map_deletes: Vec<Vec<u8>> = Vec::new();
-        let mut pk_map_inserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut pk_map_inserts: Vec<(Vec<u8>, &[u8])> = Vec::new();
 
-        for u in updates {
-            if !u.changed {
-                continue;
-            }
+        for u in updates.iter().filter(|u| u.changed) {
             if let Some(ai_idx) = ai_col
                 && let Some(v) = u.new_row[ai_idx].as_u64()
                 && v >= 1
@@ -5444,126 +5511,117 @@ impl PersistentStore {
                 None
             };
             let new_primary_key = match entry.layout_mode {
-                TableLayoutMode::Clustered => encode_raw_pk(&entry.schema, &u.new_row)?
-                    .ok_or_else(|| StorageError::CorruptPage {
+                TableLayoutMode::Clustered => {
+                    encode_raw_pk(schema, &u.new_row)?.ok_or_else(|| StorageError::CorruptPage {
                         page_id: 0,
                         reason: "clustered table missing PK during update".to_owned(),
-                    })?,
+                    })?
+                }
                 TableLayoutMode::RowId => u.old_primary_key.clone(),
             };
-            for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
+            for (i, idx_def) in schema.indexes.iter().enumerate() {
                 if idx_def.is_fulltext() {
                     if u.old_primary_key != new_primary_key
                         || !fulltext::fulltext_cols_equal(idx_def, &u.old_row, &u.new_row)
                     {
-                        ft_deletes[i].push((u.old_primary_key.clone(), u.old_row.clone()));
-                        ft_inserts[i].push((new_primary_key.clone(), u.new_row.clone()));
+                        ft_changes[i].push((u, new_primary_key.clone()));
                     }
                     continue;
                 }
-                let (old_sk, _, _) = build_secondary_index_key_for_def(
+                if update_keeps_index_entry(
                     entry.layout_mode,
-                    &entry.schema,
+                    schema,
                     idx_def,
                     &u.old_row,
-                    row_id,
-                )?;
-                let (new_sk, _, _) = build_secondary_index_key_for_def(
-                    entry.layout_mode,
-                    &entry.schema,
-                    idx_def,
                     &u.new_row,
-                    row_id,
-                )?;
+                ) {
+                    continue;
+                }
+                let key_of = |row: &[Value]| {
+                    build_secondary_index_key_for_def(
+                        entry.layout_mode,
+                        schema,
+                        idx_def,
+                        row,
+                        row_id,
+                    )
+                    .map(|(key, _, _)| key)
+                };
+                let (old_sk, new_sk) = (key_of(&u.old_row)?, key_of(&u.new_row)?);
                 if old_sk != new_sk {
                     idx_deletes[i].push(old_sk);
                     idx_inserts[i].push(new_sk);
                 }
             }
-            let mut stored = u.new_row.clone();
-            crate::exec::row_to_storage(&entry.schema, &mut stored)?;
-            let encoded_new = encode_row_bytes_for_schema(&entry.schema, &stored);
-            match entry.layout_mode {
-                TableLayoutMode::Clustered => {
-                    if new_primary_key != u.old_primary_key {
-                        primary_deletes.push(u.old_primary_key);
-                    }
-                    primary_upserts.push((new_primary_key, encoded_new));
+            if entry.layout_mode == TableLayoutMode::Clustered {
+                if new_primary_key != u.old_primary_key {
+                    primary_deletes.push(&u.old_primary_key);
                 }
-                TableLayoutMode::RowId => {
-                    // E05 stable RowID: update primary row at same RowID; update PK map only if PK changed!
-                    if pk_map_root != INVALID_PAGE_ID {
-                        let old_pk = encode_raw_pk(&entry.schema, &u.old_row)?.expect("wide PK");
-                        let new_pk = encode_raw_pk(&entry.schema, &u.new_row)?.expect("wide PK");
-                        if old_pk != new_pk {
-                            pk_map_deletes.push(old_pk);
-                            pk_map_inserts.push((new_pk, u.old_primary_key.clone()));
-                        }
-                    }
-                    primary_upserts.push((u.old_primary_key, encoded_new));
+            } else if pk_map_root != INVALID_PAGE_ID {
+                // E05 stable RowID: the row stays where it is, and the PK map only changes with
+                // the primary key.
+                let old_pk = encode_raw_pk(schema, &u.old_row)?.expect("wide PK");
+                let new_pk = encode_raw_pk(schema, &u.new_row)?.expect("wide PK");
+                if old_pk != new_pk {
+                    pk_map_deletes.push(old_pk);
+                    pk_map_inserts.push((new_pk, &u.old_primary_key));
                 }
             }
+            primary_upserts.push((new_primary_key, encode_session_row(schema, &u.new_row)?));
         }
 
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            for old_k in &primary_deletes {
-                let (new_root, _) = BTree::delete(&mut op, root, old_k)?;
-                root = new_root;
+            let mut leaf_hint = None;
+            for old_k in primary_deletes {
+                (root, _) = BTree::delete_with_leaf_hint(&mut op, root, old_k, &mut leaf_hint)?;
             }
             for (k, encoded) in &primary_upserts {
-                let (new_root, _) = BTree::insert(&mut op, root, k, encoded, true)?;
-                root = new_root;
+                (root, _) =
+                    BTree::insert_with_leaf_hint(&mut op, root, k, encoded, true, &mut leaf_hint)?;
             }
-            if pk_map_root != INVALID_PAGE_ID {
-                for old_pk in &pk_map_deletes {
-                    let (new_pk_root, _) = BTree::delete(&mut op, pk_map_root, old_pk)?;
-                    pk_map_root = new_pk_root;
-                }
-                for (new_pk, rid_bytes) in &pk_map_inserts {
-                    let (new_pk_root, _) =
-                        BTree::insert(&mut op, pk_map_root, new_pk, rid_bytes, false)?;
-                    pk_map_root = new_pk_root;
-                }
+            for old_pk in &pk_map_deletes {
+                (pk_map_root, _) = BTree::delete(&mut op, pk_map_root, old_pk)?;
             }
-            for i in 0..idx_roots.len() {
-                let idx_def = &entry.schema.indexes[i];
+            for (new_pk, rid_bytes) in &pk_map_inserts {
+                (pk_map_root, _) = BTree::insert(&mut op, pk_map_root, new_pk, rid_bytes, false)?;
+            }
+            for (i, idx_def) in schema.indexes.iter().enumerate() {
                 if idx_def.is_fulltext() {
-                    if !ft_deletes[i].is_empty() || !ft_inserts[i].is_empty() {
-                        let mut ft = PersistentFtKv {
-                            pager: &mut op,
-                            root: idx_roots[i],
-                        };
-                        for (old_loc, old_row) in &ft_deletes[i] {
-                            fulltext::delete_doc(
-                                &mut ft,
-                                idx_def,
-                                fulltext::ignores_accents(&entry.schema, idx_def),
-                                old_loc,
-                                old_row,
-                            )?;
-                        }
-                        for (new_loc, new_row) in &ft_inserts[i] {
-                            fulltext::insert_doc(
-                                &mut ft,
-                                idx_def,
-                                fulltext::ignores_accents(&entry.schema, idx_def),
-                                new_loc,
-                                new_row,
-                            )?;
-                        }
-                        idx_roots[i] = ft.root;
+                    if ft_changes[i].is_empty() {
+                        continue;
                     }
+                    let mut ft = PersistentFtKv {
+                        pager: &mut op,
+                        root: idx_roots[i],
+                    };
+                    let ignores_accents = fulltext::ignores_accents(schema, idx_def);
+                    for (u, _) in &ft_changes[i] {
+                        let old_loc = &u.old_primary_key;
+                        fulltext::delete_doc(
+                            &mut ft,
+                            idx_def,
+                            ignores_accents,
+                            old_loc,
+                            &u.old_row,
+                        )?;
+                    }
+                    for (u, new_loc) in &ft_changes[i] {
+                        fulltext::insert_doc(
+                            &mut ft,
+                            idx_def,
+                            ignores_accents,
+                            new_loc,
+                            &u.new_row,
+                        )?;
+                    }
+                    idx_roots[i] = ft.root;
                     continue;
                 }
-                for old_sk in &idx_deletes[i] {
-                    let (new_ir, _) = BTree::delete(&mut op, idx_roots[i], old_sk)?;
-                    idx_roots[i] = new_ir;
-                }
-                for new_sk in &idx_inserts[i] {
-                    let (new_ir, _) = BTree::insert(&mut op, idx_roots[i], new_sk, &[], false)?;
-                    idx_roots[i] = new_ir;
-                }
+                let old_keys = std::mem::take(&mut idx_deletes[i]);
+                delete_index_keys(&mut op, &mut idx_roots[i], old_keys)?;
+                let new_keys = std::mem::take(&mut idx_inserts[i]);
+                insert_index_keys(&mut op, &mut idx_roots[i], new_keys)?;
             }
         }
 
@@ -5615,9 +5673,11 @@ impl PersistentStore {
             .map(|i| i.root_page_id)
             .collect();
         let old_idx_roots = idx_roots.clone();
+        let mut idx_deletes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); idx_roots.len()];
 
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            let (mut leaf_hint, mut pk_map_hint) = (None, None);
             for (primary_key, old_row) in rows {
                 let row_id = if entry.layout_mode == TableLayoutMode::RowId {
                     Some(decode_u64_key(primary_key)?)
@@ -5647,17 +5707,23 @@ impl PersistentStore {
                         old_row,
                         row_id,
                     )?;
-                    let (new_ir, _) = BTree::delete(&mut op, idx_roots[i], &old_sk)?;
-                    idx_roots[i] = new_ir;
+                    idx_deletes[i].push(old_sk);
                 }
                 if pk_map_root != INVALID_PAGE_ID
                     && let Some(old_pk) = encode_raw_pk(&entry.schema, old_row)?
                 {
-                    let (new_pk_root, _) = BTree::delete(&mut op, pk_map_root, &old_pk)?;
-                    pk_map_root = new_pk_root;
+                    (pk_map_root, _) = BTree::delete_with_leaf_hint(
+                        &mut op,
+                        pk_map_root,
+                        &old_pk,
+                        &mut pk_map_hint,
+                    )?;
                 }
-                let (new_root, _) = BTree::delete(&mut op, root, primary_key)?;
-                root = new_root;
+                (root, _) =
+                    BTree::delete_with_leaf_hint(&mut op, root, primary_key, &mut leaf_hint)?;
+            }
+            for (root, keys) in idx_roots.iter_mut().zip(idx_deletes) {
+                delete_index_keys(&mut op, root, keys)?;
             }
         }
 
@@ -5736,7 +5802,7 @@ impl PersistentStore {
         ) {
             INVALID_PAGE_ID
         } else {
-            let payload = encode_catalog(
+            let payload = encode_catalog_with_revision(
                 &overlay.staged_entries,
                 &overlay.staged_pending_drops,
                 &overlay.staged_views,
@@ -5746,6 +5812,7 @@ impl PersistentStore {
                 &overlay.staged_database_collations,
                 overlay.staged_databases_explicit,
                 &overlay.staged_table_stats,
+                self.index_key_revision,
             )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
@@ -5793,8 +5860,7 @@ impl PersistentStore {
             None
         };
 
-        let dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)> =
-            overlay.dirty_pages.into_iter().collect();
+        let dirty_pages: Vec<(u32, PageRef)> = overlay.dirty_pages.into_iter().collect();
 
         // Warm any evicted previously-FPI-logged pages back into `Pager::cache` so we can borrow
         // their exact prior WAL-stamped image zero-copy for compact `PageDelta` encoding.
@@ -5832,7 +5898,7 @@ impl PersistentStore {
 
         for (pid, img) in &enq.stamped_pages {
             self.fpi_logged_pages.insert(*pid);
-            self.staged_pages.insert(*pid, img.clone());
+            self.staged_pages.insert(*pid, Arc::clone(img));
         }
         self.staged.push_back(StagedTx {
             commit_lsn: enq.commit_lsn,
@@ -5921,7 +5987,7 @@ impl PersistentStore {
                     self.staged_pages.clear();
                     for tx in &self.staged {
                         for (pid, img) in &tx.dirty_pages {
-                            self.staged_pages.insert(*pid, img.clone());
+                            self.staged_pages.insert(*pid, Arc::clone(img));
                         }
                     }
                 }
@@ -6067,6 +6133,7 @@ impl PersistentStore {
             self.table_stats = Arc::new(decoded.table_stats);
             self.default_db = decoded.default_db;
             self.databases_explicit = decoded.databases_explicit;
+            self.index_key_revision = decoded.index_key_revision;
             self.pending_drop_roots = decoded.pending_drop_roots;
         }
         Ok(catalog_touched)
@@ -6460,21 +6527,88 @@ fn get_keyed_row_by_pk_with_pager<P: PageAccess + ?Sized>(
     entry: &CatalogEntry,
     raw_pk: &[u8],
 ) -> Result<Option<KeyedRow>, StorageError> {
-    let primary_key_bytes: Vec<u8> = if entry.pk_index_root_page != INVALID_PAGE_ID {
-        let Some(rid_bytes) = BTree::get(pager, entry.pk_index_root_page, raw_pk)? else {
-            return Ok(None);
+    let row = KeyedRowLookup::new(entry).get(pager, raw_pk)?;
+    Ok(row.map(|(row_id, row)| (row_id.unwrap_or_else(|| raw_pk.to_vec()), row)))
+}
+
+/// A row, and its key in the primary tree where that is not the canonical key.
+type FoundRow = (Option<Vec<u8>>, Vec<Value>);
+
+/// Reads rows of one table by canonical key (primary key, or row id without one), fastest in key
+/// order. The table must not change in between.
+struct KeyedRowLookup<'a> {
+    entry: &'a CatalogEntry,
+    leaf_hint: Option<u32>,
+    pk_map_hint: Option<u32>,
+}
+
+impl<'a> KeyedRowLookup<'a> {
+    fn new(entry: &'a CatalogEntry) -> Self {
+        Self {
+            entry,
+            leaf_hint: None,
+            pk_map_hint: None,
+        }
+    }
+
+    fn get<P: PageAccess + ?Sized>(
+        &mut self,
+        pager: &mut P,
+        canonical_key: &[u8],
+    ) -> Result<Option<FoundRow>, StorageError> {
+        let entry = self.entry;
+        let row_id = if entry.pk_index_root_page != INVALID_PAGE_ID {
+            let found = BTree::get_with_leaf_hint(
+                pager,
+                entry.pk_index_root_page,
+                canonical_key,
+                &mut self.pk_map_hint,
+                |row_id| Ok(row_id.to_vec()),
+            )?;
+            if found.is_none() {
+                return Ok(None);
+            }
+            found
+        } else {
+            None
         };
-        rid_bytes
-    } else {
-        raw_pk.to_vec()
-    };
-    let Some(row) = BTree::get_with(pager, entry.root_page_id, &primary_key_bytes, |raw| {
-        decode_row_for_schema(raw, &entry.schema)
-    })?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((primary_key_bytes, row)))
+        let row = BTree::get_with_leaf_hint(
+            pager,
+            entry.root_page_id,
+            row_id.as_deref().unwrap_or(canonical_key),
+            &mut self.leaf_hint,
+            |raw| decode_row_for_schema(raw, &entry.schema),
+        )?;
+        Ok(row.map(|row| (row_id, row)))
+    }
+}
+
+/// Adds `keys` to a secondary index. In key order, neighbours share the way to their page.
+fn insert_index_keys<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    root: &mut u32,
+    mut keys: Vec<Vec<u8>>,
+) -> Result<(), StorageError> {
+    keys.sort_unstable();
+    let mut leaf_hint = None;
+    for key in keys {
+        (*root, _) = BTree::insert_with_leaf_hint(pager, *root, &key, &[], false, &mut leaf_hint)?;
+    }
+    Ok(())
+}
+
+/// Removes `keys` from a secondary index.
+fn delete_index_keys<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    root: &mut u32,
+    mut keys: Vec<Vec<u8>>,
+) -> Result<(), StorageError> {
+    keys.sort_unstable();
+    let mut leaf_hint = None;
+    for key in keys {
+        (*root, _) = BTree::delete_with_leaf_hint(pager, *root, &key, &mut leaf_hint)?;
+    }
+    Ok(())
 }
 
 fn unique_prefix_canonical_key_with_pager<P: PageAccess + ?Sized>(
@@ -7045,6 +7179,7 @@ struct DecodedCatalog {
     table_stats: BTreeMap<String, TableStats>,
     default_db: Option<String>,
     databases_explicit: bool,
+    index_key_revision: u32,
 }
 
 impl DecodedCatalog {
@@ -7061,6 +7196,7 @@ impl DecodedCatalog {
             table_stats: BTreeMap::new(),
             default_db: None,
             databases_explicit: false,
+            index_key_revision: INDEX_KEY_REVISION,
         }
     }
 }
@@ -7230,6 +7366,7 @@ fn encode_catalog_ext_tlvs(
     out: &mut Vec<u8>,
     entries: &BTreeMap<String, CatalogEntry>,
     triggers: &BTreeMap<String, TriggerDef>,
+    index_key_revision: u32,
 ) -> Result<(), StorageError> {
     let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
 
@@ -7432,6 +7569,12 @@ fn encode_catalog_ext_tlvs(
         sections.push((CATALOG_EXT_TABLE_ATTRS, buf));
     }
 
+    // 0x0040: an older build refuses the section, and would write keys that do not match.
+    if index_rebuild::any_computed(entries) {
+        let revision = index_key_revision.to_le_bytes().to_vec();
+        sections.push((CATALOG_EXT_INDEX_KEYS, revision));
+    }
+
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
     for (tag, payload) in sections {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -7453,7 +7596,7 @@ fn decode_catalog_ext_tlvs(
     ver: u32,
     default_db: Option<&str>,
     catalog_root: u32,
-) -> Result<(), StorageError> {
+) -> Result<Option<u32>, StorageError> {
     let corrupt = |reason: String| StorageError::CorruptPage {
         page_id: catalog_root,
         reason,
@@ -7499,6 +7642,7 @@ fn decode_catalog_ext_tlvs(
         )));
     }
     let mut seen_tags = HashSet::with_capacity(sec_count);
+    let mut index_key_revision = None;
     for _ in 0..sec_count {
         let tag_b = read_from!(bytes, pos, 2)?;
         let tag = u16::from_le_bytes([tag_b[0], tag_b[1]]);
@@ -7828,6 +7972,16 @@ fn decode_catalog_ext_tlvs(
             CATALOG_EXT_TABLE_ATTRS => {
                 table_extras::decode(payload, &mut tp, entries, catalog_root)?;
             }
+            CATALOG_EXT_INDEX_KEYS => {
+                let b = read_from!(payload, &mut tp, 4)?;
+                let revision = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if revision > INDEX_KEY_REVISION {
+                    return Err(corrupt(format!(
+                        "index keys of revision {revision} are from a newer version of RustSQL"
+                    )));
+                }
+                index_key_revision = Some(revision);
+            }
             CATALOG_EXT_TRIGGERS if ver >= CATALOG_FORMAT_VERSION_V12 => {
                 let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
                 let cnt_b = read_from!(payload, &mut tp, 4)?;
@@ -7976,7 +8130,7 @@ fn decode_catalog_ext_tlvs(
             )));
         }
     }
-    Ok(())
+    Ok(index_key_revision)
 }
 
 fn validate_catalog_post_tlvs(
@@ -8012,6 +8166,7 @@ fn validate_catalog_post_tlvs(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn encode_catalog(
     entries: &BTreeMap<String, CatalogEntry>,
@@ -8023,6 +8178,33 @@ fn encode_catalog(
     database_collations: &BTreeMap<String, Collation>,
     databases_explicit: bool,
     table_stats: &BTreeMap<String, TableStats>,
+) -> Result<Vec<u8>, StorageError> {
+    encode_catalog_with_revision(
+        entries,
+        pending_drop_roots,
+        views,
+        triggers,
+        default_db,
+        databases,
+        database_collations,
+        databases_explicit,
+        table_stats,
+        INDEX_KEY_REVISION,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_catalog_with_revision(
+    entries: &BTreeMap<String, CatalogEntry>,
+    pending_drop_roots: &[u32],
+    views: &BTreeMap<String, ViewDef>,
+    triggers: &BTreeMap<String, TriggerDef>,
+    default_db: Option<&str>,
+    databases: &BTreeSet<String>,
+    database_collations: &BTreeMap<String, Collation>,
+    databases_explicit: bool,
+    table_stats: &BTreeMap<String, TableStats>,
+    index_key_revision: u32,
 ) -> Result<Vec<u8>, StorageError> {
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
@@ -8343,7 +8525,7 @@ fn encode_catalog(
     }
 
     // Catalog v11/v12+: extensible TLV section directory (generated cols, non-plain index meta, comments, triggers).
-    encode_catalog_ext_tlvs(&mut out, entries, triggers)?;
+    encode_catalog_ext_tlvs(&mut out, entries, triggers, index_key_revision)?;
 
     Ok(out)
 }
@@ -9288,8 +9470,9 @@ fn decode_catalog(
     }
 
     let mut triggers = BTreeMap::new();
+    let mut index_key_revision = None;
     if ver >= CATALOG_FORMAT_VERSION_V11 {
-        decode_catalog_ext_tlvs(
+        index_key_revision = decode_catalog_ext_tlvs(
             bytes,
             &mut pos,
             &mut entries,
@@ -9301,6 +9484,11 @@ fn decode_catalog(
     }
 
     validate_catalog_post_tlvs(&entries, catalog_root)?;
+    let index_key_revision = match index_key_revision {
+        Some(revision) => revision,
+        None if index_rebuild::any_computed(&entries) => 0,
+        None => INDEX_KEY_REVISION,
+    };
 
     if pos != bytes.len() {
         return Err(corrupt(format!(
@@ -9318,6 +9506,7 @@ fn decode_catalog(
         table_stats,
         default_db,
         databases_explicit,
+        index_key_revision,
     })
 }
 

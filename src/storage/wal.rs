@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::storage::format::{
     PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, parse_timeline_id_hex, verify_page,
 };
-use crate::storage::pager::PageStore;
+use crate::storage::pager::{PageStore, open_private_file};
 
 /// WAL file name inside a RustSQL data directory.
 pub const WAL_FILE_NAME: &str = "rustsql.wal";
@@ -664,12 +664,7 @@ impl fmt::Debug for FileWalStore {
 impl FileWalStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = data_dir.as_ref().join(WAL_FILE_NAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = open_private_file(&path)?;
         let file_len = file.metadata()?.len();
         Ok(Self {
             path,
@@ -692,6 +687,44 @@ impl FileWalStore {
             File::open(parent)?.sync_all()?;
         }
         Ok(())
+    }
+
+    /// Puts a new file holding only `header` in place of the log, so that a crash leaves either the
+    /// completed log or the new one. Cutting the log in place can leave an empty file, and that has
+    /// lost its generation number. `false`: no second file could be made (a full disk, say), and
+    /// the log is as it was.
+    fn replace_file(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<bool, StorageError> {
+        // The log itself, where the name in the data directory is a link to it.
+        let path = fs::canonicalize(&self.path)?;
+        let new_path = path.with_extension("wal.new");
+        let made = open_private_file(&new_path).and_then(|mut file| {
+            file.set_len(0)?;
+            file.set_permissions(self.file.metadata()?.permissions())?;
+            file.write_all(header)?;
+            Ok(file)
+        });
+        let Ok(file) = made else {
+            let _ = fs::remove_file(&new_path);
+            return Ok(false);
+        };
+        file.sync_all()?;
+        if fs::rename(&new_path, &path).is_err() {
+            let _ = fs::remove_file(&new_path);
+            return Ok(false);
+        }
+        self.file = file;
+        self.set_only_header();
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(true)
+    }
+
+    fn set_only_header(&mut self) {
+        self.write_pos = WAL_HEADER_SIZE as u64;
+        self.allocated_len = WAL_HEADER_SIZE as u64;
+        self.cursor_at_write_pos = true;
     }
 
     /// Progressively zero-fills and metadata-syncs `rustsql.wal` in geometric chunks so hot
@@ -794,12 +827,13 @@ impl WalStore for FileWalStore {
     }
 
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        if self.replace_file(header)? {
+            return Ok(());
+        }
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(header)?;
-        self.write_pos = WAL_HEADER_SIZE as u64;
-        self.allocated_len = WAL_HEADER_SIZE as u64;
-        self.cursor_at_write_pos = true;
+        self.set_only_header();
         self.sync_all()?;
         Ok(())
     }
@@ -926,6 +960,50 @@ enum FrameParse {
         frame_len: usize,
     },
     InvalidHeader(String),
+}
+
+/// Refuses a data directory whose database was in use but whose log is gone: the commits since the
+/// last checkpoint were only there. A crash while the directory was being created can leave a new
+/// database without its log. With an archive the log's numbering goes on from the archive.
+///
+/// Refuses the remains of a restore, too, that was cut before it moved the first file into `dir`:
+/// a start would make a new, empty database there.
+pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
+    let db = dir.join(crate::storage::pager::DB_FILE_NAME);
+    if std::fs::metadata(&db).map_or(0, |meta| meta.len()) == 0
+        && let Ok(entries) = std::fs::read_dir(dir)
+        && let Some(stage) = entries
+            .filter_map(|entry| Some(entry.ok()?.file_name()))
+            .find(|name| {
+                name.to_string_lossy()
+                    .starts_with(".rustsql-restore-stage-")
+            })
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "'{}' holds an interrupted restore ({}); discard it and restore into a fresh directory",
+            dir.display(),
+            stage.to_string_lossy()
+        )));
+    }
+    if dir.join(WAL_FILE_NAME).exists() || dir.join(WAL_ARCHIVE_CONFIG_FILE).exists() {
+        return Ok(());
+    }
+    let mut page0 = [0u8; PAGE_SIZE];
+    let superblock = File::open(&db)
+        .and_then(|mut file| file.read_exact(&mut page0))
+        .ok()
+        .and_then(|()| Superblock::decode_without_size_check(&page0).ok());
+    let Some((superblock, _)) = superblock else {
+        return Ok(()); // no database yet, or a damaged one, which its own checks report
+    };
+    // The accounts file is first written after the log.
+    if superblock.checkpoint_lsn == 0 && !dir.join("rustsql.auth").exists() {
+        return Ok(());
+    }
+    Err(StorageError::CorruptWal(format!(
+        "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or restore the directory from a backup. To give those commits up, create an empty {WAL_FILE_NAME}",
+        dir.display()
+    )))
 }
 
 /// `true` if `wal` is a never-recycled first generation starting at LSN 1, so replaying it onto an
@@ -1236,6 +1314,7 @@ pub fn recover_with_expected_timeline(
 
     // Best-effort probe of rustsql.db's current Page 0 checkpoint_lsn and timeline_id (Page 0
     // itself may be uninitialized or torn mid-checkpoint and about to be healed by WAL FPI replay).
+    let mut db_lsn = None;
     let (db_checkpoint_lsn, db_timeline_id): (Option<u64>, Option<[u8; 16]>) = {
         let raw_len = page_store.raw_len()?;
         if raw_len >= PAGE_SIZE as u64 {
@@ -1243,8 +1322,9 @@ pub fn recover_with_expected_timeline(
             if page_store.read_page(0, &mut page0).is_ok() {
                 Superblock::decode_without_size_check(&page0).ok().map_or(
                     (None, None),
-                    |(sb, _)| {
+                    |(sb, hdr)| {
                         let tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
+                        db_lsn = Some(sb.checkpoint_lsn.max(hdr.lsn));
                         (Some(sb.checkpoint_lsn), tid)
                     },
                 )
@@ -1574,6 +1654,17 @@ pub fn recover_with_expected_timeline(
                 format_timeline_id_hex(exp_tid).unwrap_or_default(),
             )));
         }
+    }
+
+    // A log goes on where the database file was checkpointed. One LSN may be missing: a checkpoint
+    // that was cut short before it recorded its own frame on Page 0. (On a standby Page 0 can be an
+    // image from the primary, whose own checkpoint is older; its LSN then says how far it goes.)
+    if let (Some(first), Some(db_lsn)) = (first_frame_lsn, db_lsn)
+        && first > db_lsn.saturating_add(2)
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "commits are missing: rustsql.db holds everything up to LSN {db_lsn}, but {WAL_FILE_NAME} starts at LSN {first}. The two files are from different times; use a matching pair or restore a backup"
+        )));
     }
 
     // Step 3.1: Replay committed FpiPage and PageDelta ops in strict monotonic LSN order.
@@ -4833,6 +4924,46 @@ mod tests {
             let mut tmp = p1;
             assert!(apply_page_delta(&mut tmp, &delta[..cut], 3).is_err());
         }
+    }
+
+    /// A crash inside the recycle must leave the completed log or the new one, never an empty file:
+    /// an empty log would start again at generation 1, and replicas would refuse this primary.
+    #[test]
+    fn recycling_the_log_replaces_the_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("rustsql_wal_recycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut frames = Vec::new();
+        encode_commit_frame(&mut frames, 1, 1, 1);
+
+        let mut wal = FileWalStore::open(&dir).unwrap();
+        wal.reset(&WalHeader::new(1).encode()).unwrap();
+        wal.append(&frames).unwrap();
+        wal.sync_data().unwrap();
+        let completed = std::fs::read(wal.path()).unwrap();
+        let mut old_file = File::open(wal.path()).unwrap();
+
+        wal.reset(&WalHeader::new(2).encode()).unwrap();
+        let mut left = Vec::new();
+        old_file.read_to_end(&mut left).unwrap();
+        assert!(left == completed, "the completed log was cut in place");
+
+        assert_eq!(
+            std::fs::read(wal.path()).unwrap(),
+            WalHeader::new(2).encode()
+        );
+        wal.append(&frames).unwrap();
+        wal.sync_data().unwrap();
+        let mut head = vec![0u8; WAL_HEADER_SIZE + frames.len()];
+        wal.read_at(0, &mut head).unwrap();
+        assert_eq!(head, [&WalHeader::new(2).encode()[..], &frames].concat());
+        drop(wal);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [WAL_FILE_NAME], "nothing else is left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

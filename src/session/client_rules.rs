@@ -87,7 +87,11 @@ impl Session {
         }
         let guard = stmt_env::enter(env);
         stmt_env::take_warnings();
-        let result = run(self);
+        let result = if stmt.rewrites_table {
+            run(self)
+        } else {
+            self.convert_buffered_rows().and_then(|()| run(self))
+        };
         drop(guard);
         self.collect_env_warnings();
         result

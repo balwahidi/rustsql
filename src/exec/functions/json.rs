@@ -306,9 +306,7 @@ fn resolve(index: &ArrayIndex, len: usize) -> Option<usize> {
 fn target<'d>(mut at: &'d mut JsonValue, legs: &[PathLeg]) -> Option<&'d mut JsonValue> {
     for leg in legs {
         at = match (leg, at) {
-            (PathLeg::Member(name), JsonValue::Object(map)) => {
-                map.get_mut(&JsonKey(name.clone()))?
-            }
+            (PathLeg::Member(name), JsonValue::Object(map)) => map.get_mut(name)?,
             (PathLeg::ArrayIndex(i), JsonValue::Array(items)) => {
                 let i = resolve(i, items.len())?;
                 items.get_mut(i)?
@@ -543,29 +541,19 @@ fn returned<'a>(
             Ok(text(s))
         }
         CastType::Signed | CastType::Unsigned | CastType::Decimal { .. } | CastType::Double => {
-            if let EvalValue::Text(s) = &scalar
-                && s.trim().parse::<f64>().is_err()
-            {
-                return Err(());
+            let (number, problems) = cast_number::read(&scalar, to);
+            if problems.is_empty() {
+                Ok(number)
+            } else {
+                Err(())
             }
-            let negative = eval_as_f64(&scalar).is_some_and(|f| f < 0.0);
-            let before = ctx.config.functions.warning_count();
-            let out = eval_cast_value(scalar, to, ctx, span).map_err(|_| ())?;
-            let bad = ctx.config.functions.warning_count() != before;
-            ctx.config.functions.truncate_warnings(before);
-            // An integer with the sign bit set is another number in the other type.
-            let wrapped = match out {
-                EvalValue::Int(n) => !negative && n < 0,
-                EvalValue::UInt(_) => negative,
-                _ => false,
-            };
-            if bad || wrapped { Err(()) } else { Ok(out) }
         }
         CastType::Date | CastType::DateTime(_) | CastType::Time(_) => {
-            let before = ctx.config.functions.warning_count();
+            let functions = &ctx.config.functions;
+            let before = functions.warning_count();
             let out = eval_cast_value(scalar, to, ctx, span).map_err(|_| ())?;
-            let bad = ctx.config.functions.warning_count() != before;
-            ctx.config.functions.truncate_warnings(before);
+            let bad = functions.check_failure(span).is_err() || functions.warning_count() != before;
+            functions.truncate_warnings(before);
             if bad || matches!(out, EvalValue::Null) {
                 return Err(());
             }

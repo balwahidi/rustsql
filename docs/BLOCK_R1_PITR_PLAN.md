@@ -111,7 +111,7 @@ Older v1/v2/v3 manifests lacking these optional fields continue parsing and rest
 8. **Atomic Target Directory & Post-Recovery Verification:**
    - `restore_backup_pitr` refuses non-empty `target_dir` and refuses directories overlapping `backup_dir`, `archive_dir`, or `live_wal_path`'s parent.
    - On any verification/replay failure, staging/partial files in `target_dir` are cleaned up cleanly so operators never accidentally boot a half-recovered directory.
-   - After replay, `Page 0` is stamped with `checkpoint_lsn = stopped_at_lsn.max(base_checkpoint_lsn)` and the fresh `new_timeline_id` and synced durably, `target_dir/rustsql.wal` is initialized to a fresh `WalHeader::new(next_wal_generation)` (`0o600` on Unix) and synced durably, and full `Catalog::verify_integrity()` + `verify_foreign_keys()` + table digests are computed and asserted before returning `Ok(PitrRestoreReport)`.
+   - After replay, `Page 0` is stamped with `checkpoint_lsn = stopped_at_lsn.max(base_checkpoint_lsn)` and the fresh `new_timeline_id` and synced durably, `target_dir/rustsql.wal` is initialized to a fresh `WalHeader::new(next_wal_generation)` (`0o600` on Unix) and synced durably, and full `Catalog::verify_integrity()` + `verify_foreign_keys()` + table digests are computed and asserted before returning `Ok(PitrRestoreReport)`. Broken foreign keys are reported in it and no longer make the restore fail (owner's decision, 2026-12-24).
 
 ---
 

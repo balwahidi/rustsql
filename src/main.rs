@@ -14,7 +14,7 @@ use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
 use rustsql::{
     AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LogLevel, LoopbackServer, PitrRestoreOptions,
     PitrTarget, QueryOutput, ServerConfig, Session, SessionConfig, SqlError,
-    backup_data_dir_with_wal_archive, check_import_sql, disable_wal_archiving,
+    backup_data_dir_with_report, check_import_sql, disable_wal_archiving,
     doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql, integrity_check,
     open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
     preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
@@ -1318,34 +1318,35 @@ fn run_cli() -> ExitCode {
             data_dir,
             backup_dir,
             wal_archive_dir,
-        } => match backup_data_dir_with_wal_archive(
-            &data_dir,
-            &backup_dir,
-            wal_archive_dir.as_deref(),
-        ) {
-            Ok(manifest) => {
-                println!("backup_dir: {}", backup_dir.display());
-                println!("format_version: {}", manifest.format_version);
-                println!("files: {}", manifest.file_sha256.len());
-                println!("tables: {}", manifest.table_digests.len());
-                println!("total_rows: {}", manifest.total_rows);
-                if let Some(backup_lsn) = manifest.backup_lsn {
-                    println!("backup_lsn: {backup_lsn}");
+        } => {
+            match backup_data_dir_with_report(&data_dir, &backup_dir, wal_archive_dir.as_deref()) {
+                Ok((manifest, broken_foreign_keys)) => {
+                    println!("backup_dir: {}", backup_dir.display());
+                    println!("format_version: {}", manifest.format_version);
+                    println!("files: {}", manifest.file_sha256.len());
+                    println!("tables: {}", manifest.table_digests.len());
+                    println!("total_rows: {}", manifest.total_rows);
+                    if let Some(backup_lsn) = manifest.backup_lsn {
+                        println!("backup_lsn: {backup_lsn}");
+                    }
+                    if let Some(wal_generation) = manifest.wal_generation {
+                        println!("wal_generation: {wal_generation}");
+                    }
+                    if let Some(ref timeline_id) = manifest.timeline_id {
+                        println!("timeline_id: {timeline_id}");
+                    }
+                    println!("verified: {}", manifest.verified);
+                    for key in &broken_foreign_keys {
+                        println!("warning: {key}");
+                    }
+                    ExitCode::SUCCESS
                 }
-                if let Some(wal_generation) = manifest.wal_generation {
-                    println!("wal_generation: {wal_generation}");
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
                 }
-                if let Some(ref timeline_id) = manifest.timeline_id {
-                    println!("timeline_id: {timeline_id}");
-                }
-                println!("verified: {}", manifest.verified);
-                ExitCode::SUCCESS
             }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         CliCommand::Restore {
             backup_dir,
             target_dir,
@@ -1660,6 +1661,9 @@ fn run_cli() -> ExitCode {
                     report.tables_verified,
                     report.total_rows
                 );
+                for key in &report.broken_foreign_keys {
+                    println!("warning: {key}");
+                }
                 ExitCode::SUCCESS
             }
             Err(err) => {

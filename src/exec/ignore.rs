@@ -14,6 +14,18 @@ pub fn coerce_dml(
     strict_mode: bool,
     ctx: EvalCtx<'_>,
 ) -> Result<Value, SqlError> {
+    if matches!(val, EvalValue::Null) && col.not_null {
+        let rule = ctx.config.functions.null_rule();
+        if rule.kept {
+            return Ok(Value::Null);
+        }
+        if rule.stores_default || ctx.config.functions.ignores_errors() {
+            let error = SqlError::cannot_be_null(&col.name);
+            let value = ignored_default(col).ok_or_else(|| error.clone())?;
+            ctx.config.functions.warn_null(error.errno, error.message);
+            return Ok(value);
+        }
+    }
     if !ctx.config.functions.ignores_errors() {
         return coerce_for_column(val, col, row_num, strict_mode);
     }
@@ -23,11 +35,6 @@ pub fn coerce_dml(
     };
     let warn = |code: u16, message: String| ctx.config.functions.warn(code, message);
     let truncated = || format!("Data truncated for column '{}' at row {row_num}", col.name);
-    if matches!(val, EvalValue::Null) {
-        let value = ignored_default(col).ok_or_else(|| error.clone())?;
-        warn(error.errno, error.message);
-        return Ok(value);
-    }
     if let EvalValue::Text(text) = &val
         && let Some(kind) = numeric_kind(col.col_type)
     {
@@ -53,17 +60,9 @@ pub fn coerce_dml(
             Ok(value)
         });
     }
-    // An `ENUM` given something that is none of its members holds the empty string.
-    if matches!(col.col_type, ColumnType::Enum) && error.errno == 1265 {
-        warn(error.errno, error.message);
-        return Ok(Value::Enum {
-            idx: 0,
-            label: "".into(),
-        });
-    }
     match coerce_column_value(val, col, row_num, false) {
         Ok(value) => {
-            if error.errno == 1406 {
+            if error.errno == 1406 && !matches!(col.col_type, ColumnType::Bit(_)) {
                 warn(1265, truncated());
             } else {
                 warn(error.errno, error.message);

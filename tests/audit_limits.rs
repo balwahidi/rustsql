@@ -200,6 +200,11 @@ impl Client {
 
     /// Returns the statement id.
     fn prepare(&mut self, sql: &str) -> Result<u32, u16> {
+        self.prepare_typed(sql).map(|(id, _)| id)
+    }
+
+    /// Returns the statement id and the type codes of the parameters.
+    fn prepare_typed(&mut self, sql: &str) -> Result<(u32, Vec<u8>), u16> {
         self.command(COM_STMT_PREPARE, sql.as_bytes());
         let first = self.packet();
         if first[0] == 0xFF {
@@ -208,10 +213,13 @@ impl Client {
         let id = u32::from_le_bytes(first[1..5].try_into().unwrap());
         let columns = u16::from_le_bytes(first[5..7].try_into().unwrap());
         let params = u16::from_le_bytes(first[7..9].try_into().unwrap());
-        for _ in 0..u32::from(columns) + u32::from(params) {
+        // "def", four empty names around the name "?", the length 12, the character set and the
+        // display width come before the type.
+        let types = (0..params).map(|_| self.packet()[17]).collect();
+        for _ in 0..columns {
             self.packet();
         }
-        Ok(id)
+        Ok((id, types))
     }
 
     /// The command has no reply.
@@ -880,4 +888,103 @@ fn load_data_takes_long_rows_and_large_files() {
         c.query("SELECT COUNT(*), MAX(id) FROM d"),
         Ok(vec![vec!["21".to_owned(), "20".to_owned()]])
     );
+}
+
+/// Clients such as mysql2 send a number as an integer or as text depending on the type that the
+/// server gives for the parameter. The codes are the ones of MySQL 8.4.10.
+#[test]
+fn parameters_are_described_with_the_type_of_their_place() {
+    const LONGLONG: u8 = 0x08;
+    const NEWDECIMAL: u8 = 0xF6;
+    const VAR_STRING: u8 = 0xFD;
+    let server = server(None);
+    let mut c = Client::connect(server.port());
+    assert_eq!(
+        c.query("CREATE TABLE t (id INT PRIMARY KEY, d DECIMAL(30,2), s VARCHAR(20))"),
+        OK
+    );
+    assert_eq!(
+        c.query("INSERT INTO t VALUES (1, 12345678901234567890.12, 'a')"),
+        OK
+    );
+    let (_, types) = c
+        .prepare_typed("SELECT id + ?, d * ?, ROUND(?, ?), CONCAT(?) FROM t")
+        .unwrap();
+    assert_eq!(
+        types,
+        [LONGLONG, NEWDECIMAL, NEWDECIMAL, LONGLONG, VAR_STRING]
+    );
+    let (update, types) = c
+        .prepare_typed("UPDATE t SET d = d + ?, s = CONCAT(s, ?)")
+        .unwrap();
+    assert_eq!(types, [NEWDECIMAL, VAR_STRING]);
+    let text = |value: &'static str| Param::Inline(TYPE_STRING, value.as_bytes());
+    assert_eq!(c.execute(update, &[text("0.01"), text("1.10")]), OK);
+    assert_eq!(c.execute(update, &[text("0.02"), text("1.20")]), OK);
+    assert_eq!(
+        c.query("SELECT d, s FROM t"),
+        Ok(vec![vec![
+            "12345678901234567890.15".into(),
+            "a1.101.20".into()
+        ]])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Results that are sent while the query runs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn large_results_arrive_whole_and_a_slow_client_holds_up_nobody() {
+    const ROWS: usize = 6000;
+    let server = server(None);
+    let mut c = Client::connect(server.port());
+    let mut other = Client::connect(server.port());
+    assert_eq!(
+        c.query("CREATE TABLE big (id INT PRIMARY KEY, pad VARCHAR(300), n INT)"),
+        OK
+    );
+    let pad = |i: usize| format!("{i}-").repeat(40);
+    let values: Vec<String> = (0..ROWS)
+        .map(|i| format!("({i},'{}',{})", pad(i), i % 7))
+        .collect();
+    for part in values.chunks(1000) {
+        let sql = format!("INSERT INTO big VALUES {}", part.join(","));
+        assert_eq!(c.query(&sql), OK);
+    }
+    let expected = |ids: &mut dyn Iterator<Item = usize>| -> Reply {
+        Ok(ids
+            .map(|i| vec![i.to_string(), pad(i), (i % 7).to_string()])
+            .collect())
+    };
+    assert!(c.query("SELECT * FROM big") == expected(&mut (0..ROWS)));
+    assert_eq!(c.query("SELECT ROW_COUNT(), FOUND_ROWS()"), {
+        Ok(vec![vec!["-1".to_owned(), ROWS.to_string()]])
+    });
+    let some = c.query("SELECT * FROM big WHERE n <> 3 LIMIT 3000 OFFSET 1500");
+    assert!(some == expected(&mut (0..ROWS).filter(|i| i % 7 != 3).skip(1500).take(3000)));
+
+    // About 60 MB, which no socket buffer holds. The client does not read them for now.
+    let sql = "SELECT id, REPEAT(pad, 50) FROM big";
+    c.command(COM_QUERY, sql.as_bytes());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(other.query("UPDATE big SET n = 100 WHERE id = 5999"), OK);
+    assert_eq!(other.query("DROP TABLE IF EXISTS nothing"), OK);
+    let all = c.reply(false).unwrap();
+    assert_eq!(all.len(), ROWS);
+    assert!(
+        all.iter()
+            .enumerate()
+            .all(|(i, row)| row[1] == pad(i).repeat(50))
+    );
+
+    // An error comes after the rows before it, and the connection goes on.
+    let sql = "SELECT pad, 9223372036854770807 + id FROM big";
+    assert_eq!(c.query(sql), Err(1690));
+    assert_eq!(c.query("SELECT 1"), one(1));
+
+    // The server notices a client that has gone, and serves the others.
+    c.command(COM_QUERY, b"SELECT id, REPEAT(pad, 50) FROM big");
+    drop(c);
+    assert_eq!(other.query("SELECT COUNT(*) FROM big"), one(ROWS));
 }

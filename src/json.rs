@@ -2,7 +2,7 @@
 //! total-order comparator, JSONPath engine, and JSON SQL function helpers.
 
 mod text_path;
-pub use self::text_path::{cached_json_path, text_at_path};
+pub use self::text_path::{cached_json_path, text_at_path, texts_at_path};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
@@ -14,8 +14,11 @@ use crate::types::{DecimalVal, format_f64, normalize_f64};
 /// Maximum nesting depth permitted for JSON documents (matching MySQL 8.4's limit of 100).
 pub const MAX_JSON_DEPTH: usize = 100;
 
-/// Maximum evaluation steps allowed across a single JSONPath evaluation call (`SEC_0003`).
+/// Maximum evaluation steps of a JSONPath evaluation call with a `**` (`SEC_0003`).
 pub const MAX_PATH_EVAL_STEPS: usize = 65_536;
+
+/// The same without a `**`, where no value is visited twice for a leg. An array can be long.
+const MAX_PLAIN_PATH_STEPS: usize = 1 << 28;
 
 /// MySQL 8.4 JSON object key ordered first by UTF-8 byte length, then lexicographically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,17 +354,15 @@ impl<'a> JsonParser<'a> {
                 0x00..=0x1F => {
                     return Err(self.err("Invalid encoding in string.", span));
                 }
-                _ if b < 0x80 => {
-                    out.push(b as char);
-                    self.pos += 1;
-                }
                 _ => {
-                    let ch = self.src[self.pos..]
-                        .chars()
-                        .next()
-                        .ok_or_else(|| self.err("Invalid UTF-8 in string.", span))?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    // Everything up to the next character that means something else.
+                    let rest = &self.bytes[self.pos..];
+                    let len = rest
+                        .iter()
+                        .position(|&b| matches!(b, b'"' | b'\\' | 0x00..=0x1F))
+                        .unwrap_or(rest.len());
+                    out.push_str(&self.src[self.pos..self.pos + len]);
+                    self.pos += len;
                 }
             }
         }
@@ -769,7 +770,7 @@ impl ArrayIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathLeg {
-    Member(String),
+    Member(JsonKey),
     MemberWildcard,
     ArrayIndex(ArrayIndex),
     ArrayRange(ArrayIndex, ArrayIndex),
@@ -916,11 +917,11 @@ impl<'a> PathParser<'a> {
                         }
                         Some(b'"') => {
                             let name = self.parse_quoted_member(span)?;
-                            legs.push(PathLeg::Member(name));
+                            legs.push(PathLeg::Member(JsonKey(name)));
                         }
                         Some(_) => {
                             let name = self.parse_unquoted_member(span)?;
-                            legs.push(PathLeg::Member(name));
+                            legs.push(PathLeg::Member(JsonKey(name)));
                         }
                         None => return Err(self.err(span)),
                     }
@@ -1009,9 +1010,9 @@ pub fn require_single_target_path(path: &JsonPath, span: Option<Span>) -> Result
 
 /// Evaluates `path` against `doc`, pushing references to all matched nodes into `out`.
 ///
-/// Uses an explicit heap work stack (zero call-stack recursion), per-path `(node_ptr, leg_idx)`
-/// memoization, and a strict `MAX_PATH_EVAL_STEPS` work budget so recursive-descent paths (`**`)
-/// cannot trigger exponential backtracking or stack overflow (`SEC_0003`).
+/// Uses an explicit heap work stack (zero call-stack recursion), and for recursive-descent paths
+/// (`**`) per-path `(node_ptr, leg_idx)` memoization and a strict `MAX_PATH_EVAL_STEPS` work budget,
+/// so that they cannot trigger exponential backtracking or stack overflow (`SEC_0003`).
 pub fn eval_path<'a>(
     doc: &'a JsonValue,
     path: &JsonPath,
@@ -1031,17 +1032,21 @@ fn eval_path_legs<'a>(
     steps: &mut usize,
     span: Option<Span>,
 ) -> Result<(), SqlError> {
+    let descends = legs.contains(&PathLeg::DoubleAsterisk);
+    let max_steps = if descends {
+        MAX_PATH_EVAL_STEPS
+    } else {
+        MAX_PLAIN_PATH_STEPS
+    };
     let mut stack: Vec<(&'a JsonValue, usize)> = vec![(root, 0)];
     while let Some((val, leg_idx)) = stack.pop() {
-        if !visited.insert((std::ptr::from_ref(val) as usize, leg_idx)) {
+        if descends && !visited.insert((std::ptr::from_ref(val) as usize, leg_idx)) {
             continue;
         }
         *steps = steps.saturating_add(1);
-        if *steps > MAX_PATH_EVAL_STEPS {
+        if *steps > max_steps {
             return Err(SqlError::limit_exceeded(
-                format!(
-                    "JSON path evaluation exceeded maximum step budget of {MAX_PATH_EVAL_STEPS}"
-                ),
+                format!("JSON path evaluation exceeded maximum step budget of {max_steps}"),
                 span,
             ));
         }
@@ -1053,7 +1058,7 @@ fn eval_path_legs<'a>(
         match first {
             PathLeg::Member(name) => {
                 if let JsonValue::Object(map) = val
-                    && let Some(child) = map.get(&JsonKey(name.clone()))
+                    && let Some(child) = map.get(name)
                 {
                     stack.push((child, next_idx));
                 }
@@ -1194,7 +1199,7 @@ fn json_descend<'a>(mut cur: &'a mut JsonValue, legs: &[PathLeg]) -> Option<&'a 
     for leg in legs {
         cur = match leg {
             PathLeg::Member(name) => match cur {
-                JsonValue::Object(map) => map.get_mut(&JsonKey(name.clone()))?,
+                JsonValue::Object(map) => map.get_mut(name)?,
                 _ => return None,
             },
             PathLeg::ArrayIndex(idx) => match cur {
@@ -1228,7 +1233,7 @@ fn json_modify_legs(
     match last {
         PathLeg::Member(name) => {
             if let JsonValue::Object(map) = cur {
-                let key = JsonKey(name.clone());
+                let key = name.clone();
                 let exists = map.contains_key(&key);
                 match mode {
                     JsonModifyMode::Set => {
@@ -1319,7 +1324,7 @@ fn json_remove_legs(root: &mut JsonValue, legs: &[PathLeg]) {
     match last {
         PathLeg::Member(name) => {
             if let JsonValue::Object(map) = cur {
-                map.remove(&JsonKey(name.clone()));
+                map.remove(name);
             }
         }
         PathLeg::ArrayIndex(idx) => {

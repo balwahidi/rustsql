@@ -999,9 +999,9 @@ fn m1_definer_privileges_show_and_info_schema_filtering() {
     exec_ok(&mut root, "REVOKE TRIGGER ON app.orders FROM 'trig_u'@'%'");
     assert!(query_rows(&mut trig, "SHOW TRIGGERS FROM app").is_empty());
 
-    // SHOW CREATE TRIGGER & SHOW TRIGGERS column counts (6 and 11).
+    // SHOW CREATE TRIGGER & SHOW TRIGGERS column counts (7 and 11).
     let (sc_cols, sc_rows) = query_cols_and_rows(&mut root, "SHOW CREATE TRIGGER ai_orders");
-    assert_eq!(sc_cols.len(), 6, "{sc_cols:?}");
+    assert_eq!(sc_cols.len(), 7, "{sc_cols:?}");
     assert_eq!(sc_rows.len(), 1);
     let (st_cols, st_rows) =
         query_cols_and_rows(&mut root, "SHOW TRIGGERS FROM app WHERE `Table` = 'orders'");
@@ -1951,7 +1951,8 @@ fn m1_r1_chained_rename_nesting_definer_escape_and_repeatable_read() {
     let ddl = tdef.render_create_trigger_ddl();
     assert!(ddl.ends_with('\n'), "missing trailing newline: {ddl:?}");
 
-    // #4: REPEATABLE READ snapshot visibility inside trigger subquery on SharedCatalog.
+    // #4: As in MySQL 8.4, a subquery in a trigger reads the latest rows, not the snapshot of the
+    // REPEATABLE READ transaction.
     let sc = SharedCatalog::new();
     let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
     let mut s2 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
@@ -1970,12 +1971,15 @@ fn m1_r1_chained_rename_nesting_definer_escape_and_repeatable_read() {
     );
     // s2 commits cfg.v = 999.
     exec_ok(&mut s2, "UPDATE cfg SET v = 999 WHERE id = 1");
-    // Trigger subquery in s1 must still see snapshot value 100!
+    assert_eq!(
+        query_scalar(&mut s1, "SELECT v FROM cfg WHERE id = 1"),
+        Value::Int(100)
+    );
     exec_ok(&mut s1, "INSERT INTO out_t (id, v) VALUES (1, 0)");
     exec_ok(&mut s1, "COMMIT");
     assert_eq!(
         query_scalar(&mut s2, "SELECT v FROM out_t WHERE id = 1"),
-        Value::Int(100)
+        Value::Int(999)
     );
 
     // #4: Concurrent multi-table UPDATE with trigger acquires PrimaryRow locks and prevents lost update.
