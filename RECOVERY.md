@@ -140,6 +140,8 @@ rustsql check   --data-dir ./mydb-restored
 
 Verify row counts and key application invariants against `./mydb-restored` before pointing `rustsql serve --data-dir ./mydb-restored` at it and archiving the previous directory.
 
+Backups and restores do not stop at a broken foreign key: rows without their parent row, a missing parent table, or columns of incompatible types, all of which `SET foreign_key_checks = 0` allows. They copy the data as it is and name each such key with the number of its rows: `BACKUP DATABASE` in `SHOW WARNINGS`, the commands `backup`, `verify`, `restore` and `replica-init` in lines that begin with `warning:`, `verify` and `restore` also as `fk_integrity_ok: false`. Damaged files still stop them. `rustsql check` fails for such rows.
+
 ### Online Hot Backups (Live Server, Non-Blocking DML Copy)
 
 While `rustsql serve` is actively serving concurrent reads, writes, DDL, and checkpoints, sessions holding global `Privilege::SUPER` (strictly — `GRANT OPTION` alone is insufficient) can capture a crash-consistent physical snapshot without stopping the server:

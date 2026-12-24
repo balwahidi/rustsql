@@ -8110,6 +8110,13 @@ impl Session {
             self.cancel_flag.as_deref(),
             self.compute_deadline(),
         )?;
+        for key in &report.broken_foreign_keys {
+            self.last_warnings.push(WarningEntry {
+                level: "Warning",
+                code: 1452,
+                message: format!("The backup is complete, but {key}"),
+            });
+        }
         let row = vec![
             Value::Text(report.output_dir.to_string_lossy().into_owned()),
             report.manifest.backup_lsn.map_or(Value::Null, Value::UInt),

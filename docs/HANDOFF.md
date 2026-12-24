@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 915 tests in 60 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 918 tests in 61 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -42,6 +42,9 @@ report and notes on how the code works are in `docs/audit/`.
     its old mode back even when it fails. Dumps switch foreign key checks off once, in their header.
 - **Lock order** is unchanged: backup, metadata locks, schema lock, row locks, checkpoint gate, write
   gate, catalog, then MVCC and WAL. Never take the catalog lock twice on one thread.
+- **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
+  An account that can write to one table could stop all backups of the server before. `rustsql check`
+  still fails for them.
 
 ## Known problems
 
@@ -123,10 +126,6 @@ details.
 - How a replica gets its startup account.
 - The limits of 1,024 statements in a packet and 1,000,000 rows in a `LOAD DATA`.
 - The licence.
-- Whether one row that breaks a foreign key may stop a backup. An account that can write to one table
-  can make such a row with `SET foreign_key_checks = 0`, and then `BACKUP DATABASE`, `rustsql backup` and
-  a point-in-time restore past that row fail for the whole server. The check is deliberate
-  (`docs/BLOCK_R1_PITR_PLAN.md`). Suggestion: report the rows and go on.
 - The memory limit of a query. It is 16 GiB, not the 1 GiB that `src/spill.rs` describes, and results
   of functions such as `REPEAT` are not counted, so one query can use up the machine's memory.
 - Rights of accounts: `GRANT OPTION` on `*.*` stands for `CREATE USER`, so its holder can change the

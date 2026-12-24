@@ -1894,7 +1894,7 @@ fn hot_backup_rejects_replaced_root_and_preserves_readonly_auth() {
 }
 
 #[test]
-fn hot_backup_rejects_incompatible_forward_fk_even_with_identical_index_bytes() {
+fn hot_backup_reports_incompatible_forward_fk_even_with_identical_index_bytes() {
     let root = TempDirGuard::new("incompatible_fk");
     let data = root.path().join("data");
     let backup = root.path().join("snapshot");
@@ -1912,11 +1912,13 @@ fn hot_backup_rejects_incompatible_forward_fk_even_with_identical_index_bytes() 
     exec_ok(&mut s, "INSERT INTO parent VALUES ('1970-01-01')");
     exec_ok(&mut s, "INSERT INTO child VALUES (1,0)");
     exec_ok(&mut s, "SET foreign_key_checks = 1");
-    let err = server
-        .hot_backup(&backup)
-        .expect_err("foreign key type mismatch");
-    assert!(err.message.contains("foreign key"), "{err}");
-    assert!(!backup.exists());
+    let report = server.hot_backup(&backup).unwrap();
+    let [key] = &report.broken_foreign_keys[..] else {
+        panic!("{:?}", report.broken_foreign_keys);
+    };
+    assert_eq!(key.child_table, "child");
+    assert_eq!(key.problem, Some("the columns have incompatible types"));
+    assert!(verify_backup(&backup).unwrap().verified);
 }
 
 #[test]
