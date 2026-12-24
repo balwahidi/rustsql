@@ -2034,7 +2034,8 @@ fn block_a_wire_protocol_last_insert_id_and_prepared_types() {
         other => panic!("binary INSERT #1 unexpected reply: {other:?}"),
     }
 
-    // Binary insert #2 -> last_insert_id == 4, with NULL DATE/TEXT and microsecond DATETIME.
+    // Binary insert #2 -> last_insert_id == 4, with NULL DATE/TEXT and microseconds that the
+    // DATETIME column rounds.
     match client.execute(
         ins_stmt,
         &[
@@ -2157,7 +2158,7 @@ fn block_a_wire_protocol_last_insert_id_and_prepared_types() {
                         BinVal::Tiny(127),
                         BinVal::Decimal("-0.50".to_owned()),
                         BinVal::Null,
-                        BinVal::DateTime("2026-12-17 20:15:30.123456".to_owned()),
+                        BinVal::DateTime("2026-12-17 20:15:30".to_owned()),
                         BinVal::Null,
                     ],
                 ]

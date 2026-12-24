@@ -1,0 +1,316 @@
+# Binary strings are bytes in every function, also where they happen to be UTF-8.
+SET timestamp = 1704164645.5
+CREATE TABLE b(id INT PRIMARY KEY, g INT, x VARBINARY(20), l BLOB, s VARCHAR(20), c VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)
+INSERT INTO b VALUES (1,1,x'FF00',x'80','é','é'),(2,1,x'C3A9',x'C3A9','a','A'),(3,2,'ab','cd','ß','ß'),(4,2,NULL,NULL,NULL,NULL)
+SELECT g, HEX(GROUP_CONCAT(x)), HEX(GROUP_CONCAT(l ORDER BY id SEPARATOR '')) FROM b GROUP BY g
+= 1 | FF002CC3A9 | 80C3A9
+= 2 | 6162 | 6364
+SELECT GROUP_CONCAT(x) FROM b
+= x'ff002cc3a92c6162'
+SELECT GROUP_CONCAT(x, s) FROM b
+= x'ff00c3a92cc3a9612c6162c39f'
+SELECT HEX(GROUP_CONCAT(x, s ORDER BY id SEPARATOR 'é')) FROM b
+= FF00C3A9C3A9C3A961C3A96162C39F
+SELECT HEX(GROUP_CONCAT(DISTINCT x ORDER BY x DESC)) FROM b
+= FF002CC3A92C6162
+SELECT UPPER(CONCAT(x,s)), LENGTH(CONCAT(x,s)), CHAR_LENGTH(CONCAT(x,s)) FROM b
+= x'ff00c3a9' | 4 | 4
+= éa | 3 | 3
+= abß | 4 | 4
+= NULL | NULL | NULL
+SELECT LOWER(CONCAT(x,'AÉ')), UPPER(CONCAT(x,'aé')), REVERSE(CONCAT(x,s)), LEFT(CONCAT(x,s),1), RIGHT(CONCAT(x,s),1), SUBSTRING(CONCAT(x,s),2,2) FROM b
+= x'ff0041c389' | x'ff0061c3a9' | x'a9c300ff' | x'ff' | x'a9' | x'00c3'
+= éAÉ | éaé | x'61a9c3' | x'c3' | a | x'a961'
+= abAÉ | abaé | x'9fc36261' | a | x'9f' | x'62c3'
+= NULL | NULL | NULL | NULL | NULL | NULL
+SELECT CHAR_LENGTH(CONCAT(CAST('é' AS BINARY),'é')), UPPER(CONCAT(_binary'é','é')), LPAD(CONCAT(_binary'é','x'),5,'é'), RPAD(CONCAT(_binary'é','x'),6,'é')
+= 4 | éé | ééx | x'c3a978c3a9c3'
+SELECT LOCATE('é', CONCAT(x,'aé')), INSTR(CONCAT(x,'aé'),'é'), REPLACE(CONCAT(x,'aé'),'é','É'), INSERT(CONCAT(x,'éa'),2,1,'z') FROM b
+= 4 | 4 | x'ff0061c389' | x'ff7ac3a961'
+= 1 | 1 | ÉaÉ | x'c37ac3a961'
+= 4 | 4 | abaÉ | azéa
+= NULL | NULL | NULL | NULL
+SELECT CHAR_LENGTH(IFNULL(x,s)), CHAR_LENGTH(COALESCE(x,s)), CHAR_LENGTH(IF(id,x,s)), CHAR_LENGTH(CASE WHEN id=2 THEN x ELSE s END), UPPER(IF(id=1,s,x)) FROM b
+= 2 | 2 | 2 | 2 | é
+= 2 | 2 | 2 | 2 | é
+= 2 | 2 | 2 | 2 | ab
+= NULL | NULL | NULL | NULL | NULL
+SELECT CHAR_LENGTH(REPLACE(s,'x',x)), CHAR_LENGTH(CONCAT_WS(x,s,s)), CHAR_LENGTH(GREATEST(x,s)), CHAR_LENGTH(LEAST(x,s)), CHAR_LENGTH(ELT(1,s,x)), CHAR_LENGTH(REPEAT(x,2)), CHAR_LENGTH(TRIM(x)), CHAR_LENGTH(MAKE_SET(1,s,x)) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT CHAR_LENGTH(REVERSE(x)), UPPER(REPEAT(x,2)), CHAR_LENGTH(UNHEX('C3A9')), UPPER(UNHEX('C3A9')), CHAR_LENGTH(MAX(x)), CHAR_LENGTH(MIN(l)) FROM b GROUP BY id
+= 2 | x'ff00ff00' | 2 | é | 2 | 1
+= 2 | éé | 2 | é | 2 | 2
+= 2 | abab | 2 | é | 2 | 2
+= NULL | NULL | 2 | é | NULL | NULL
+SELECT CHAR_LENGTH(y), UPPER(y) FROM (SELECT CONCAT(x,s) y FROM b) q
+= 4 | x'ff00c3a9'
+= 3 | éa
+= 4 | abß
+= NULL | NULL
+SELECT CONCAT(x,'é') LIKE '_é', CONCAT(x,'é') LIKE '__', CONCAT(x,'a')='Éa' FROM b
+= 0 | 0 | 0
+= 0 | 0 | 0
+= 0 | 0 | 0
+= NULL | NULL | NULL
+SELECT CHAR_LENGTH(CONCAT(c, s)), CHAR_LENGTH(CONCAT(1,x)), CHAR_LENGTH(CONCAT(x,1)) FROM b
+= 2 | 3 | 3
+= 2 | 3 | 3
+= 2 | 3 | 3
+= NULL | NULL | NULL
+SELECT CHAR_LENGTH(AES_DECRYPT(AES_ENCRYPT('é','k'),'k')), UPPER(FROM_BASE64(TO_BASE64('é'))), CHAR_LENGTH(COMPRESS('')), CHAR_LENGTH(UNCOMPRESS(COMPRESS('é')))
+= 2 | é | 0 | 2
+SELECT ORD(CONCAT(x,'')), ASCII(CONCAT(x,'')), HEX(CONCAT(x,'')), QUOTE(CONCAT(_binary'é','a')) FROM b
+= 255 | 255 | FF00 | 'éa'
+= 195 | 195 | C3A9 | 'éa'
+= 97 | 97 | 6162 | 'éa'
+= NULL | NULL | NULL | 'éa'
+SELECT CONVERT(CONCAT(_binary'é','é') USING utf8mb4), CHAR_LENGTH(CONVERT(CONCAT(_binary'é','é') USING utf8mb4)), CHAR_LENGTH(CAST(CONCAT(_binary'é','é') AS CHAR))
+= éé | 2 | 2
+CREATE TABLE c AS SELECT CONCAT(x,s) a, GROUP_CONCAT(x) b, IFNULL(x,s) c FROM b GROUP BY id
+SELECT * FROM c
+= x'ff00c3a9' | x'ff00' | x'ff00'
+= éa | é | é
+= abß | ab | ab
+= NULL | NULL | NULL
+SELECT x FROM b WHERE id<3 UNION SELECT s FROM b
+= x'ff00'
+= é
+= a
+= ß
+= NULL
+SELECT CHAR_LENGTH(x) FROM (SELECT x FROM b WHERE id<3 UNION SELECT s FROM b) q
+= 2
+= 2
+= 1
+= 2
+= NULL
+SELECT CHARSET(CONCAT(x,s)), COLLATION(CONCAT(x,s)), COLLATION(IFNULL(x,s)), COLLATION(GROUP_CONCAT(x)) FROM b GROUP BY id
+= binary | binary | binary | binary
+= binary | binary | binary | binary
+= binary | binary | binary | binary
+= binary | binary | binary | binary
+SET @b=_binary'é'
+SELECT CHAR_LENGTH(@b), UPPER(@b), CHAR_LENGTH(CONCAT(@b,'é')), COLLATION(@b)
+= 2 | é | 4 | binary
+SELECT JSON_OBJECT('a', CONCAT(_binary'é','a')), JSON_QUOTE('a')
+= {"a": "base64:type15:w6lh"} | "a"
+SELECT JSON_OBJECT('a',1,'b','x'), CONCAT(JSON_OBJECT('a',1),''), CAST(JSON_OBJECT('a',1) AS CHAR), LENGTH(JSON_OBJECT('a',1)), UPPER(JSON_ARRAY('a',1))
+= {"a": 1, "b": "x"} | {"a": 1} | {"a": 1} | 8 | ["A", 1]
+SET @s='a' COLLATE utf8mb4_bin
+SELECT @s='A', COLLATION(@s), COLLATION(CONCAT(@s,'b')), COERCIBILITY(@s), @s = 'A' COLLATE utf8mb4_0900_ai_ci
+= 0 | utf8mb4_bin | utf8mb4_bin | 2 | 1
+SELECT @q:='a' COLLATE utf8mb4_bin, COLLATION(@q), COLLATION(@q2:='x' COLLATE utf8mb4_bin), COERCIBILITY(@q2:='x' COLLATE utf8mb4_bin)
+= a | utf8mb4_bin | utf8mb4_bin | 2
+SET @nb = CAST('a' AS BINARY), @nn = NULL, @i = 5
+CREATE TABLE u(s VARCHAR(10) COLLATE utf8mb4_general_ci)
+INSERT INTO u VALUES('a'),('A')
+SELECT COUNT(*) FROM u WHERE s=@s
+= 1
+SELECT COUNT(*) FROM u WHERE s=@nb
+= 1
+SELECT s INTO @z FROM u LIMIT 1
+SELECT COLLATION(@z), @z='A', @z='a '
+= utf8mb4_general_ci | 1 | 1
+SET @u = _latin1'abc'
+SET @a = (SELECT MAX(s) FROM u)
+SELECT @a, COLLATION(@a)
+= a | utf8mb4_general_ci
+SET @a = (SELECT b'11'), @c = b'11'+0, @d = IF(1,b'11',NULL), @e=IF(1,x'41','a')
+SELECT @a,@c,@d,@e
+= x'03' | 3 | x'03' | A
+DROP TABLE IF EXISTS b
+CREATE TABLE b(x VARBINARY(10), s VARCHAR(10), e ENUM('é','b'), t TIME(2), n INT)
+INSERT INTO b VALUES(x'FF00','é','é','1:2:3.4',5),('é','xé','b','0:0:0',6),('ab',NULL,NULL,NULL,NULL)
+SELECT CHAR_LENGTH(REPLACE(s,'x',x)) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT CHAR_LENGTH(CONCAT_WS(x,s,s)) FROM b
+= 6
+= 8
+= 0
+SELECT CHAR_LENGTH(GREATEST(x,s)) FROM b
+= 2
+= 2
+= NULL
+SELECT CHAR_LENGTH(LEAST(x,s)) FROM b
+= 2
+= 3
+= NULL
+SELECT CHAR_LENGTH(ELT(1,s,x)) FROM b
+= 2
+= 3
+= NULL
+SELECT CHAR_LENGTH(MAKE_SET(1,s,x)) FROM b
+= 2
+= 3
+= 0
+SELECT CHAR_LENGTH(MAKE_SET(3,s,x)) FROM b
+= 5
+= 6
+= 2
+SELECT CHAR_LENGTH(REPLACE(x,'x',s)) FROM b
+= 2
+= 2
+= NULL
+SELECT CHAR_LENGTH(REPLACE(s,x,'x')) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT CHAR_LENGTH(INSERT(s,1,1,x)), CHAR_LENGTH(INSERT(x,1,1,s)) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT INSTR(s,x), LOCATE(x,s), INSTR(x,s) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT CHAR_LENGTH(LPAD(s,5,x)), CHAR_LENGTH(LPAD(x,5,s)) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT CHAR_LENGTH(EXPORT_SET(5,s,x,',',3)) FROM b
+= 8
+= 10
+= NULL
+SELECT CHAR_LENGTH(EXPORT_SET(5,x,s,',',3)) FROM b
+= 8
+= 9
+= NULL
+SELECT SUBSTRING_INDEX(x,s,1), SUBSTRING_INDEX(s,x,1) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT FIND_IN_SET(x,s), FIND_IN_SET(s,x) FROM b
+= 0 | 0
+= 0 | 0
+= NULL | NULL
+SELECT FIELD(x,s,'é'), STRCMP(x,s), x=s, x<s FROM b
+= 0 | 1 | 0 | 0
+= 2 | 1 | 0 | 0
+= 0 | NULL | NULL | NULL
+SELECT TRIM(x FROM s), TRIM(s FROM x) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00' from binary to utf8mb4
+SELECT QUOTE(x) FROM b WHERE n>5
+= 'é'
+SELECT IF(n=5,x,e), IFNULL(e,x), COALESCE(t,x), COALESCE(n,x), CASE WHEN n=5 THEN t ELSE x END FROM b
+= x'ff00' | é | 01:02:03.40 | 5 | 01:02:03.40
+= b | b | 00:00:00.00 | 6 | é
+= NULL | ab | ab | ab | ab
+SELECT GROUP_CONCAT(x ORDER BY n), GROUP_CONCAT(s,x ORDER BY n), GROUP_CONCAT(DISTINCT x ORDER BY x DESC SEPARATOR '-'), MAX(x), MIN(CONCAT(x,s)) FROM b
+= x'61622cff002cc3a9' | x'c3a9ff002c78c3a9c3a9' | x'ff002dc3a92d6162' | x'ff00' | éxé
+SELECT x FROM b UNION SELECT s FROM b
+= x'ff00'
+= é
+= ab
+= xé
+= NULL
+SELECT CHAR_LENGTH(y) FROM (SELECT s y FROM b UNION ALL SELECT x FROM b) q
+= 2
+= 3
+= NULL
+= 2
+= 2
+= 2
+SELECT SOUNDEX(x), SOUNDEX(s) FROM b
+=  | é000
+=  | X000
+= A100 | NULL
+SELECT TO_BASE64(CONCAT(x,'')), MD5(CONCAT(x,'')), CRC32(CONCAT(x,'')) FROM b
+= /wA= | e0e8bfafbb0689563b2fba789c97b3cc | 3539857293
+= w6k= | 66ddcd97cfdeabb2f6fb8a999b4bc76f | 235179326
+= YWI= | 187ef4436122d1cc2f40dc2b92f0eba0 | 2659403885
+SELECT CONCAT(x,'')+0, CONCAT(_binary'12','')+1, CONCAT(_binary'12','')=12, -CONCAT(_binary'12',''), ABS(CONCAT(_binary'12','')), ROUND(CONCAT(_binary'12.5','')), NOT CONCAT(_binary'12',''), IF(CONCAT(_binary'0',''),1,2) FROM b
+= 0 | 13 | 1 | -12 | 12 | 12 | 0 | 2
+= 0 | 13 | 1 | -12 | 12 | 12 | 0 | 2
+= 0 | 13 | 1 | -12 | 12 | 12 | 0 | 2
+SELECT HOUR(CONCAT(_binary'10:11:12','')), YEAR(CONCAT(_binary'2024-01-02','')), DATE_ADD(CONCAT(_binary'2024-01-02',''),INTERVAL 1 DAY), DATE_FORMAT(CONCAT(_binary'2024-01-02',''),'%Y'), CAST(CONCAT(_binary'2024-01-02','') AS DATE), CAST(CONCAT(_binary'12','') AS SIGNED), CAST(CONCAT(_binary'12.5','') AS DECIMAL(4,1)), JSON_VALID(CONCAT(_binary'{}','')), STR_TO_DATE(CONCAT(_binary'2024',''),'%Y'), SEC_TO_TIME(CONCAT(_binary'12',''))
+= 10 | 2024 | 2024-01-03 | 2024 | 2024-01-02 | 12 | 12.5 | 0 | 2024-00-00 | 00:00:12.000000
+DROP TABLE IF EXISTS b
+CREATE TABLE b(x VARBINARY(10), s VARCHAR(10))
+INSERT INTO b VALUES('é','xé')
+SELECT INSTR(s,x), INSTR(x,s), LOCATE(x,s), INSTR(CONCAT(s,x),x), INSTR('éé',x), INSTR(x,'x') FROM b
+= 2 | 0 | 2 | 2 | 1 | 0
+SELECT COLLATION(CONCAT(s,x)), COLLATION(CONCAT(x,s)), COLLATION(ELT(1,s,x)),COLLATION(MAKE_SET(1,s,x)),COLLATION(CONCAT_WS(x,s)),COLLATION(CONCAT_WS(s,x)), COLLATION(GREATEST(s,x)), COLLATION(EXPORT_SET(5,s,x,',',3)),COLLATION(QUOTE(x)),COLLATION(SOUNDEX(x)) FROM b
+= binary | binary | binary | binary | binary | binary | binary | binary | utf8mb4_0900_ai_ci | binary
+SELECT COLLATION(IF(1,s,x)),COLLATION(COALESCE(s,x)),COLLATION(CASE WHEN 1 THEN s ELSE x END) FROM b
+= binary | binary | binary
+UPDATE b SET x=x'ff00ab'
+SELECT REPLACE(x,'x','a'), INSERT(x,1,1,'a'), LPAD(x,5,'a'), SUBSTRING_INDEX(x,'a',1), TRIM('a' FROM x), INSTR(x,'a') FROM b
+= x'ff00ab' | x'6100ab' | x'6161ff00ab' | x'ff00ab' | x'ff00ab' | 0
+SELECT INSTR('a',x) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT LOCATE(x,'a') FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT INSTR(x,s) FROM b
+= 0
+SELECT INSTR(s,x) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT LPAD('a',5,x) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT LPAD(x,5,s) FROM b
+= x'78c3ff00ab'
+SELECT INSERT('a',1,1,x) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT INSERT(x,1,1,s) FROM b
+= x'78c3a900ab'
+SELECT REPLACE('a','a',x) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT SUBSTRING_INDEX('a',x,1) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT SUBSTRING_INDEX(x,s,1) FROM b
+= x'ff00ab'
+SELECT TRIM(s FROM x) FROM b
+= x'ff00ab'
+SELECT TRIM(x FROM 'a') FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT QUOTE(x) FROM b
+! 3854 HY000 Cannot convert string '\xFF\x00\xAB' from binary to utf8mb4
+SELECT SOUNDEX(x) FROM b
+= 
+SELECT CONCAT(s,x) FROM b
+= x'78c3a9ff00ab'
+SELECT x=s, x>s, s IN (x), s BETWEEN x AND x, s LIKE x FROM b
+= 0 | 1 | 0 | 0 | 0
+SELECT ELT(2,s,x), MAKE_SET(3,s,x), EXPORT_SET(5,s,x,',',3), CONCAT_WS(',',s,x), GREATEST(s,x) FROM b
+= x'ff00ab' | x'78c3a92cff00ab' | x'78c3a92cff00ab2c78c3a9' | x'78c3a92cff00ab' | x'ff00ab'
+DROP TABLE IF EXISTS b
+CREATE TABLE b(x VARBINARY(100), s VARCHAR(10), g VARCHAR(10) COLLATE utf8mb4_general_ci)
+INSERT INTO b VALUES(x'6162ff00ab','xé','a')
+SELECT STRCMP(s,x) FROM b
+= 1
+SELECT STRCMP(x,s) FROM b
+= -1
+SELECT FIND_IN_SET(s,x) FROM b
+= 0
+SELECT FIND_IN_SET(x,s) FROM b
+= 0
+SELECT INSTR('a',x) FROM b
+! 3854 HY000 Cannot convert string 'ab\xFF\x00\xAB' from binary to utf8mb4
+UPDATE b SET x=x'6162636465666768ff00ab41424344454647484a4b4c4d4e4f505152'
+SELECT INSTR('a',x) FROM b
+! 3854 HY000 Cannot convert string 'abcdef...' from binary to utf8mb4
+UPDATE b SET x=x'ff6162636465666768ff00ab41424344454647484a4b4c4d4e4f505152'
+SELECT INSTR('a',x) FROM b
+! 3854 HY000 Cannot convert string '\xFFabcde...' from binary to utf8mb4
+SELECT REPLACE(g,s,'z') FROM b
+= a
+SELECT REPLACE(g,'A',s) FROM b
+= a
+SELECT COLLATION(REPLACE(g,'A',s)), COLLATION(LPAD(g,5,s)), COLLATION(INSERT(g,1,1,s)), COLLATION(TRIM(s FROM g)), COLLATION(SUBSTRING_INDEX(g,s,1)) FROM b
+= utf8mb4_general_ci | utf8mb4_general_ci | utf8mb4_general_ci | utf8mb4_general_ci | utf8mb4_general_ci
+SELECT INSTR(g,s) FROM b
+= 0
+SELECT LOCATE(s,g) FROM b
+= 0
+SELECT COLLATION(REPLACE(12,1,s)), COLLATION(REPLACE(12,1,x'41')), COLLATION(REPLACE(12,1,x)),REPLACE(12,1,'é') FROM b
+= utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci | é2
+SELECT REPLACE('abc','B' COLLATE utf8mb4_0900_ai_ci,'x'), REPLACE(x'616263','b','é'), REPLACE('a','a',NULL), TRIM('é' FROM x'c3a961'), TRIM(x'c3' FROM 'é')
+! 3854 HY000 Cannot convert string '\xC3' from binary to utf8mb4
+SELECT TRIM(x'c3' FROM 'a')
+! 3854 HY000 Cannot convert string '\xC3' from binary to utf8mb4
+DROP TABLE IF EXISTS b
+CREATE TABLE b(x VARBINARY(10), s VARCHAR(10), t TIME(2), n INT)
+INSERT INTO b VALUES('é','é','1:2:3.4',5)
+SELECT COALESCE(t,x,x) FROM b
+= 01:02:03.40
+SELECT COALESCE(t,x,NULL) FROM b
+= 01:02:03.40
+SELECT COALESCE(t,CONCAT(x,'')) FROM b
+= 01:02:03.40
+SELECT IFNULL(t,CONCAT(x,'')) FROM b
+= 01:02:03.40
+SELECT CONCAT(COALESCE(t,x)) FROM b
+= 01:02:03.40
+SELECT CONCAT(IFNULL(t,x)) FROM b
+= 01:02:03.40
+SELECT CONCAT(IFNULL(t,s)),CONCAT(COALESCE(t,s)) FROM b
+= 01:02:03.40 | 01:02:03.40

@@ -1,21 +1,91 @@
-//! Builds the indexes again whose keys an older build computed with other expression results.
+//! Builds the keys again that an older build made differently: those of indexes on expressions, and
+//! those of texts.
 
 use super::*;
+use crate::catalog::{OLD_PRIMARY, RowMark};
 use crate::log::{self, LogLevel};
 
 /// The results that the keys of indexes on expressions and `VIRTUAL` columns are made with. It goes
 /// up when an expression gets another result that such a key can hold: `PersistentStore` then
 /// builds these indexes again the first time it opens a database of an older build.
-pub(super) const INDEX_KEY_REVISION: u32 = 2;
+pub(super) const INDEX_KEY_REVISION: u32 = 3;
+
+/// The same for the keys of texts with a collation that does not compare bytes, in all indexes and
+/// primary keys: [`Collation::sort_key`], [`text_key`] and the words of full-text indexes.
+pub(super) const TEXT_KEY_REVISION: u32 = 1;
+
+/// Rows that are read or written at a time.
+const BATCH: usize = 1024;
+
+/// What the keys of a database were made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyRevisions {
+    pub(super) computed: u32,
+    pub(super) text: u32,
+}
+
+impl KeyRevisions {
+    pub(super) const CURRENT: Self = Self {
+        computed: INDEX_KEY_REVISION,
+        text: TEXT_KEY_REVISION,
+    };
+
+    fn is_old(self) -> bool {
+        self != Self::CURRENT
+    }
+
+    fn is_index_old(self, schema: &TableSchema, index: &IndexDef) -> bool {
+        self.computed < INDEX_KEY_REVISION && is_computed(schema, index)
+            || self.text < TEXT_KEY_REVISION && has_text(schema, index)
+    }
+
+    fn is_primary_old(self, schema: &TableSchema) -> bool {
+        self.text < TEXT_KEY_REVISION && has_text_pk(schema)
+    }
+}
+
+/// The revisions that a catalog has a section for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SavedRevisions {
+    pub(super) computed: Option<u32>,
+    pub(super) text: Option<u32>,
+}
+
+impl SavedRevisions {
+    /// Without a section, the first builds made the keys, if there are any.
+    pub(super) fn or_first(self, entries: &BTreeMap<String, CatalogEntry>) -> KeyRevisions {
+        let first = |any: bool, current: u32| if any { 0 } else { current };
+        KeyRevisions {
+            computed: self
+                .computed
+                .unwrap_or_else(|| first(any_computed(entries), INDEX_KEY_REVISION)),
+            text: self
+                .text
+                .unwrap_or_else(|| first(any_text(entries), TEXT_KEY_REVISION)),
+        }
+    }
+}
 
 /// Whether the keys of an index of the table are computed, so that they depend on the build.
 pub(super) fn any_computed(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+    any_index(entries, is_computed)
+}
+
+/// Whether the tables have keys of [`TEXT_KEY_REVISION`].
+pub(super) fn any_text(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+    any_index(entries, has_text) || entries.values().any(|entry| has_text_pk(&entry.schema))
+}
+
+fn any_index(
+    entries: &BTreeMap<String, CatalogEntry>,
+    is_one: impl Fn(&TableSchema, &IndexDef) -> bool,
+) -> bool {
     entries.values().any(|entry| {
         entry
             .schema
             .indexes
             .iter()
-            .any(|index| is_computed(&entry.schema, index))
+            .any(|index| is_one(&entry.schema, index))
     })
 }
 
@@ -27,139 +97,417 @@ fn is_computed(schema: &TableSchema, index: &IndexDef) -> bool {
         })
 }
 
+fn is_weighed(col_type: ColumnType, collation: Collation) -> bool {
+    matches!(
+        col_type,
+        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
+    ) && !collation.is_binary()
+}
+
+fn has_text(schema: &TableSchema, index: &IndexDef) -> bool {
+    if index.is_fulltext() {
+        return fulltext::word_collation(schema, index).is_some();
+    }
+    index.key_parts.iter().any(|part| match part {
+        IndexKeyPart::Column { col_idx, .. } => {
+            let column = &schema.columns[*col_idx];
+            is_weighed(column.col_type, column.collation)
+        }
+        IndexKeyPart::Expr {
+            inferred_type,
+            collation,
+            ..
+        } => is_weighed(*inferred_type, *collation),
+    })
+}
+
+fn has_text_pk(schema: &TableSchema) -> bool {
+    schema.pk_cols().iter().any(|&col| {
+        let column = &schema.columns[col];
+        is_weighed(column.col_type, column.collation)
+    })
+}
+
+pub(super) fn encode_text_keys(revision: u32, entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
+    let mut out = revision.to_le_bytes().to_vec();
+    let repeated: Vec<(&String, &[RowMark])> = entries
+        .iter()
+        .map(|(name, entry)| (name, entry.schema.repeated_rows()))
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect();
+    let mut put = |n: usize| out.extend_from_slice(&(n as u32).to_le_bytes());
+    put(repeated.len());
+    for (name, rows) in &repeated {
+        put(name.len());
+        put(rows.len());
+    }
+    for (name, rows) in repeated {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(rows.as_flattened());
+    }
+    out
+}
+
+pub(super) fn decode_text_keys(
+    bytes: &[u8],
+    pos: &mut usize,
+    entries: &mut BTreeMap<String, CatalogEntry>,
+    page_id: u32,
+) -> Result<u32, StorageError> {
+    let revision = decode_revision(bytes, pos, TEXT_KEY_REVISION, page_id)?;
+    let mut tables = Vec::new();
+    for _ in 0..number(bytes, pos, page_id)? {
+        let name = number(bytes, pos, page_id)? as usize;
+        let rows = number(bytes, pos, page_id)? as usize;
+        tables.push((name, rows.saturating_mul(size_of::<RowMark>())));
+    }
+    let mut take = |len: usize| {
+        let part = bytes.get(*pos..pos.saturating_add(len));
+        *pos = pos.saturating_add(len);
+        part.ok_or_else(|| corrupt(page_id, "catalog section of index keys is cut off"))
+    };
+    for (name, rows) in tables {
+        let entry = std::str::from_utf8(take(name)?)
+            .ok()
+            .and_then(|name| entries.get_mut(name))
+            .ok_or_else(|| corrupt(page_id, "index keys of a table that is not in the catalog"))?;
+        let (rows, _) = take(rows)?.as_chunks();
+        entry.schema.set_repeated_rows(rows.to_vec());
+    }
+    Ok(revision)
+}
+
+/// Reads the revision of keys, of which this build knows those up to `known`.
+pub(super) fn decode_revision(
+    bytes: &[u8],
+    pos: &mut usize,
+    known: u32,
+    page_id: u32,
+) -> Result<u32, StorageError> {
+    let revision = number(bytes, pos, page_id)?;
+    if revision > known {
+        return Err(corrupt(
+            page_id,
+            &format!("index keys of revision {revision} are from a newer version of RustSQL"),
+        ));
+    }
+    Ok(revision)
+}
+
+fn number(bytes: &[u8], pos: &mut usize, page_id: u32) -> Result<u32, StorageError> {
+    let number = bytes
+        .get(*pos..)
+        .and_then(|rest| rest.first_chunk())
+        .ok_or_else(|| corrupt(page_id, "catalog section of index keys is cut off"))?;
+    *pos += 4;
+    Ok(u32::from_le_bytes(*number))
+}
+
+fn corrupt(page_id: u32, reason: &str) -> StorageError {
+    StorageError::CorruptPage {
+        page_id,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Notes in the schemas which keys are old, so that no statement uses them. A replica has them until
+/// its primary is updated or it is promoted.
+pub(super) fn mark_old_keys(entries: &mut BTreeMap<String, CatalogEntry>, revisions: KeyRevisions) {
+    if !revisions.is_old() {
+        return;
+    }
+    for entry in entries.values_mut() {
+        let schema = &entry.schema;
+        let old = schema
+            .indexes
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| revisions.is_index_old(schema, index))
+            .map(|(position, _)| position)
+            .chain(revisions.is_primary_old(schema).then_some(OLD_PRIMARY))
+            .collect();
+        entry.schema.set_old_keys(old);
+    }
+}
+
+/// A tree of keys of a table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tree {
+    /// From the primary keys to the row ids.
+    Primary,
+    /// By the position of the index.
+    Index(usize),
+}
+
 impl PersistentStore {
-    /// Whether computed indexes still have the keys of an older build.
+    /// Whether indexes still have the keys of an older build.
     pub(crate) fn has_old_index_keys(&self) -> bool {
-        self.index_key_revision < INDEX_KEY_REVISION
+        self.key_revisions.is_old()
     }
 
-    /// Builds the computed indexes again if an older build made them. Each table is one
-    /// transaction; after a crash in between, the next start does all of them again. Nobody else
-    /// may use the store meanwhile.
+    /// Builds the indexes again whose keys an older build made. Each tree is one transaction; after
+    /// a crash in between, the next start does all of them again. Nobody else may use the store
+    /// meanwhile.
     pub(crate) fn rebuild_old_indexes(&mut self) -> Result<(), StorageError> {
-        if !self.has_old_index_keys() {
+        let old = self.key_revisions;
+        let mut trees = Vec::new();
+        for (name, entry) in &*self.entries {
+            let schema = &entry.schema;
+            // Rows with equal primary keys may have been changed since.
+            let repeated = !schema.repeated_rows().is_empty();
+            if entry.pk_index_root_page != INVALID_PAGE_ID
+                && (old.is_primary_old(schema) || repeated)
+            {
+                trees.push((name.clone(), Tree::Primary));
+            }
+            // The last one first, so that one that is dropped does not move the others.
+            for (position, index) in schema.indexes.iter().enumerate().rev() {
+                if old.is_index_old(schema, index) {
+                    trees.push((name.clone(), Tree::Index(position)));
+                }
+            }
+        }
+        if old.is_old() {
+            log::write(
+                LogLevel::Info,
+                &format!(
+                    "building {} indexes on texts, expressions and virtual columns again, once, because an older version made their keys differently",
+                    trees.len()
+                ),
+            );
+        }
+        for (table, tree) in &trees {
+            self.rebuild_tree(table, *tree)?;
+        }
+        if !old.is_old() {
             return Ok(());
         }
-        let tables: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| {
-                let schema = &entry.schema;
-                schema
-                    .indexes
-                    .iter()
-                    .any(|index| is_computed(schema, index))
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        log::write(
-            LogLevel::Info,
-            &format!(
-                "building the indexes on expressions and virtual columns of {} tables again, once, because an older version computed their keys differently",
-                tables.len()
-            ),
-        );
-        for table in &tables {
-            self.rebuild_computed_indexes(table)?;
+        for entry in Arc::make_mut(&mut self.entries).values_mut() {
+            entry.schema.set_old_keys(Vec::new());
         }
-        self.index_key_revision = INDEX_KEY_REVISION;
+        self.key_revisions = KeyRevisions::CURRENT;
         let saved = self.begin_overlay().and_then(|mut overlay| {
+            let entries = Arc::make_mut(&mut overlay.staged_entries);
+            for (name, stats) in Arc::make_mut(&mut overlay.staged_table_stats) {
+                if let Some(entry) = entries.get(name) {
+                    stats.sort_bounds(&entry.schema);
+                }
+            }
             overlay.catalog_dirty = true;
             self.persist_catalog_in_tx(&mut overlay)?;
             self.commit_overlay_owned(overlay)
         });
         if saved.is_err() {
-            self.index_key_revision = 0;
+            self.key_revisions = old;
         }
         saved
     }
 
-    fn rebuild_computed_indexes(&mut self, table: &str) -> Result<(), StorageError> {
+    fn rebuild_tree(&mut self, table: &str, tree: Tree) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
         overlay.max_dirty_pages = usize::MAX;
-        let entry = find_entry(&overlay.staged_entries, table)?.clone();
-        let stored = {
-            let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, &overlay);
-            BTree::scan_all(&mut reader, entry.root_page_id)?
-        };
+        let mut entry = find_entry(&overlay.staged_entries, table)?.clone();
+        // For the new keys nothing is old.
+        entry.schema.set_old_keys(Vec::new());
+        let had_repeated = !entry.schema.repeated_rows().is_empty();
+        entry.schema.set_repeated_rows(Vec::new());
         let name = table.replace(TABLE_KEY_SEP, ".");
-        let mut changed = false;
-        for (position, index) in entry.schema.indexes.iter().enumerate() {
-            if !is_computed(&entry.schema, index) {
-                continue;
-            }
-            let (keys, duplicates) = match computed_keys(&entry, index, &stored) {
-                Ok(keys) => keys,
-                // The server has to start: the table is as usable as before.
-                Err(err) => {
+        let root = match tree {
+            Tree::Primary => {
+                let (root, repeated) = self.build_pk_map(&mut overlay, &entry)?;
+                if !repeated.is_empty() {
                     log::write(
-                        LogLevel::Error,
+                        LogLevel::Warn,
                         &format!(
-                            "index '{}' of table '{name}' keeps its old keys, because a new one cannot be computed: {err}; drop the index and create it again",
-                            index.name
+                            "table '{name}' has {} rows with the primary key of another row, which an older version told apart; they were kept, but the primary key is not used to find rows until the keys differ and the server is started again",
+                            repeated.len()
                         ),
                     );
-                    continue;
                 }
+                if (had_repeated || !repeated.is_empty())
+                    && let Some(entry) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table)
+                {
+                    entry.schema.set_repeated_rows(repeated);
+                }
+                root
+            }
+            Tree::Index(position) => {
+                let index = &entry.schema.indexes[position];
+                let built = if index.is_fulltext() {
+                    self.build_fulltext(&mut overlay, &entry, index)
+                        .map(|root| (root, 0))
+                } else {
+                    self.build_index(&mut overlay, &entry, index)
+                };
+                match built {
+                    Ok((root, repeated)) => {
+                        if repeated > 0 {
+                            log::write(
+                                LogLevel::Warn,
+                                &format!(
+                                    "unique index '{}' of table '{name}' has {repeated} rows with the key of another row, which an older version told apart; they were kept",
+                                    index.name
+                                ),
+                            );
+                        }
+                        root
+                    }
+                    // The server has to start. With old keys the index would hide rows.
+                    Err(err) => {
+                        log::write(
+                            LogLevel::Error,
+                            &format!(
+                                "index '{}' of table '{name}' was dropped, because its new keys cannot be made: {err}",
+                                index.name
+                            ),
+                        );
+                        let mut overlay = self.begin_overlay()?;
+                        self.drop_index_in_tx(&mut overlay, table, position)?;
+                        return self.commit_overlay_owned(overlay);
+                    }
+                }
+            }
+        };
+        let mut old_root = root;
+        if let Some(entry) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table) {
+            let place = match tree {
+                Tree::Primary => &mut entry.pk_index_root_page,
+                Tree::Index(position) => &mut entry.schema.indexes[position].root_page_id,
             };
-            if duplicates > 0 {
-                log::write(
-                    LogLevel::Warn,
-                    &format!(
-                        "unique index '{}' of table '{name}' has {duplicates} rows with the key of another row, which an older version told apart; they were kept",
-                        index.name
-                    ),
-                );
-            }
-            let mut pager = OverlayPager::new(&mut self.pager, &self.staged_pages, &mut overlay);
-            BTree::drop_tree(&mut pager, index.root_page_id)?;
-            let mut root = BTree::create(&mut pager)?;
-            for key in &keys {
-                root = BTree::insert(&mut pager, root, key, &[], false)?.0;
-            }
-            if let Some(entry) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table) {
-                entry.schema.indexes[position].root_page_id = root;
-            }
-            changed = true;
+            old_root = std::mem::replace(place, root);
         }
-        if changed {
-            overlay.catalog_dirty = true;
-            self.persist_catalog_in_tx(&mut overlay)?;
-            self.commit_overlay_owned(overlay)?;
-        }
-        Ok(())
+        let mut pager = OverlayPager::new(&mut self.pager, &self.staged_pages, &mut overlay);
+        BTree::drop_tree(&mut pager, old_root)?;
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(&mut overlay)?;
+        self.commit_overlay_owned(overlay)
     }
-}
 
-/// The keys of the index in order, and for a unique index how many rows repeat a key.
-fn computed_keys(
-    entry: &CatalogEntry,
-    index: &IndexDef,
-    stored: &[(Vec<u8>, Vec<u8>)],
-) -> Result<(Vec<Vec<u8>>, usize), StorageError> {
-    let mut keys = Vec::with_capacity(stored.len());
-    for (primary_key, bytes) in stored {
-        let row = decode_row_for_schema(bytes, &entry.schema)?;
-        let row_id = (entry.layout_mode == TableLayoutMode::RowId)
-            .then(|| decode_u64_key(primary_key))
-            .transpose()?;
-        let (key, prefix, has_null) = build_secondary_index_key_for_def(
-            entry.layout_mode,
-            &entry.schema,
-            index,
-            &row,
-            row_id,
-        )?;
-        keys.push((key, prefix.len(), has_null));
+    /// Calls `each` with the rows of the table, in batches, and the pages to write to.
+    fn each_batch(
+        &mut self,
+        overlay: &mut TxOverlay,
+        entry: &CatalogEntry,
+        mut each: impl FnMut(
+            &mut OverlayPager<'_>,
+            Vec<(Vec<u8>, Vec<Value>)>,
+        ) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let mut last: Option<Vec<u8>> = None;
+        loop {
+            let mut pager = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            let stored = BTree::scan_range_limit(
+                &mut pager,
+                entry.root_page_id,
+                last.as_deref(),
+                false,
+                None,
+                true,
+                Some(BATCH),
+            )?;
+            let done = stored.len() < BATCH;
+            last = stored.last().map(|(key, _)| key.clone());
+            let rows = stored
+                .into_iter()
+                .map(|(key, bytes)| Ok((key, decode_row_for_schema(&bytes, &entry.schema)?)))
+                .collect::<Result<_, StorageError>>()?;
+            each(&mut pager, rows)?;
+            if done {
+                return Ok(());
+            }
+        }
     }
-    keys.sort_unstable();
-    let duplicates = keys
-        .windows(2)
-        .filter(|pair| {
-            index.unique && !pair[0].2 && pair[0].0[..pair[0].1] == pair[1].0[..pair[1].1]
-        })
-        .count();
-    Ok((keys.into_iter().map(|(key, ..)| key).collect(), duplicates))
+
+    /// Returns the root of the new tree, and the rows that repeat a key.
+    fn build_pk_map(
+        &mut self,
+        overlay: &mut TxOverlay,
+        entry: &CatalogEntry,
+    ) -> Result<(u32, Vec<RowMark>), StorageError> {
+        let mut keys = Vec::new();
+        self.each_batch(overlay, entry, |_, rows| {
+            for (row_id, row) in rows {
+                let key = encode_raw_pk(&entry.schema, &row)?
+                    .ok_or_else(|| corrupt(0, "a row has no primary key"))?;
+                keys.push((key, row_id));
+            }
+            Ok(())
+        })?;
+        let mut pager = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+        let (keys, repeated) = repeated_keys::separate(entry, keys, |row_id| {
+            let bytes = BTree::get(&mut pager, entry.root_page_id, row_id)?
+                .ok_or_else(|| corrupt(entry.root_page_id, "a row is gone"))?;
+            decode_row_for_schema(&bytes, &entry.schema)
+        })?;
+        let mut root = BTree::create(&mut pager)?;
+        let mut hint = None;
+        for (key, row_id) in &keys {
+            root = BTree::insert_with_leaf_hint(&mut pager, root, key, row_id, false, &mut hint)?.0;
+        }
+        Ok((root, repeated))
+    }
+
+    /// Returns the root of the new tree, and for a unique index how many rows repeat a key.
+    fn build_index(
+        &mut self,
+        overlay: &mut TxOverlay,
+        entry: &CatalogEntry,
+        index: &IndexDef,
+    ) -> Result<(u32, usize), StorageError> {
+        let mut keys = Vec::new();
+        self.each_batch(overlay, entry, |_, rows| {
+            for (primary_key, row) in rows {
+                let row_id = (entry.layout_mode == TableLayoutMode::RowId)
+                    .then(|| decode_u64_key(&primary_key))
+                    .transpose()?;
+                let (key, prefix, has_null) = build_secondary_index_key_for_def(
+                    entry.layout_mode,
+                    &entry.schema,
+                    index,
+                    &row,
+                    row_id,
+                )?;
+                keys.push((key, prefix.len(), has_null));
+            }
+            Ok(())
+        })?;
+        keys.sort_unstable();
+        let repeated = keys
+            .windows(2)
+            .filter(|pair| {
+                index.unique && !pair[0].2 && pair[0].0[..pair[0].1] == pair[1].0[..pair[1].1]
+            })
+            .count();
+        let mut pager = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+        let mut root = BTree::create(&mut pager)?;
+        let mut hint = None;
+        for (key, ..) in &keys {
+            root = BTree::insert_with_leaf_hint(&mut pager, root, key, &[], false, &mut hint)?.0;
+        }
+        Ok((root, repeated))
+    }
+
+    fn build_fulltext(
+        &mut self,
+        overlay: &mut TxOverlay,
+        entry: &CatalogEntry,
+        index: &IndexDef,
+    ) -> Result<u32, StorageError> {
+        let collation = fulltext::word_collation(&entry.schema, index);
+        let mut root = {
+            let mut pager = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            BTree::create(&mut pager)?
+        };
+        self.each_batch(overlay, entry, |pager, rows| {
+            let mut words = PersistentFtKv { pager, root };
+            for (primary_key, row) in &rows {
+                fulltext::insert_doc(&mut words, index, collation, primary_key, row)?;
+            }
+            root = words.root;
+            Ok(())
+        })?;
+        Ok(root)
+    }
 }
 
 #[cfg(test)]
@@ -200,7 +548,7 @@ mod tests {
     fn spoil(dir: &Path, table: &str) {
         let mut store = PersistentStore::open(dir).unwrap();
         assert!(!store.has_old_index_keys());
-        store.index_key_revision = 0;
+        store.key_revisions.computed = 0;
         let mut overlay = store.begin_overlay().unwrap();
         let entry = store.entries[table].clone();
         for (position, index) in entry.schema.indexes.iter().enumerate() {
@@ -265,6 +613,107 @@ mod tests {
         );
     }
 
+    /// Makes the texts of a table equal whose keys tell them apart, as the weights of an older build
+    /// did, and rebuilds the first `rebuilt` trees, as if the server was killed after that.
+    fn make_equal(dir: &Path, table: &str, rebuilt: &[Tree]) {
+        let mut store = PersistentStore::open(dir).unwrap();
+        store.key_revisions.text = 0;
+        let mut overlay = store.begin_overlay().unwrap();
+        let entries = Arc::make_mut(&mut overlay.staged_entries);
+        for column in &mut entries.get_mut(table).unwrap().schema.columns {
+            assert_eq!(column.collation, Collation::Utf8mb40900AsCs);
+            column.collation = Collation::Utf8mb40900AiCi;
+        }
+        mark_old_keys(entries, store.key_revisions);
+        let schema = &entries[table].schema;
+        assert!(!schema.has_usable_pk());
+        assert_eq!(schema.old_keys(), [0, 1, 2, OLD_PRIMARY]);
+        fulltext::check_words(schema, 2, "caf\u{E9} plain").unwrap();
+        fulltext::check_words(schema, 2, "\u{43C}\u{438}\u{440}").unwrap_err();
+        overlay.catalog_dirty = true;
+        store.persist_catalog_in_tx(&mut overlay).unwrap();
+        store.commit_overlay_owned(overlay).unwrap();
+        assert!(store.check_table(table).unwrap().is_some());
+        for &tree in rebuilt {
+            store.rebuild_tree(table, tree).unwrap();
+            assert!(store.has_old_index_keys());
+        }
+    }
+
+    #[test]
+    fn rows_whose_texts_became_equal_are_kept() {
+        let trees = [Tree::Primary, Tree::Index(2), Tree::Index(1)];
+        for rebuilt in 0..=trees.len() {
+            let dir = TempDir::new(&format!("equal_{rebuilt}"));
+            let mut session = Session::open(&dir.0).unwrap();
+            run(
+                &mut session,
+                "CREATE TABLE t (k VARCHAR(20), u VARCHAR(20), d TEXT, PRIMARY KEY (k), UNIQUE KEY u (u),
+                 KEY p (d(3)), FULLTEXT KEY f (d)) COLLATE utf8mb4_0900_as_cs",
+            );
+            run(
+                &mut session,
+                "INSERT INTO t VALUES ('b', 'z', 'мир труд'), ('a', 'x', 'МИР'), ('A', 'X', 'Café'),
+                 ('á', 'y', 'cafe'), ('c', NULL, NULL)",
+            );
+            drop(session);
+            make_equal(&dir.0, "t", &trees[..rebuilt]);
+
+            let mut session = Session::open(&dir.0).unwrap();
+            let mut one = |sql: &str| run(&mut session, sql).concat();
+            let checked = "SELECT GROUP_CONCAT(HEX(k) ORDER BY k, HEX(k)) FROM t";
+            assert_eq!(one(checked), "Text(\"41,61,C3A1,62,63\")");
+            for (condition, rows) in [
+                ("k = 'a'", 3),
+                ("k = 'B'", 1),
+                ("k > 'a'", 2),
+                ("k LIKE 'a%'", 3),
+                ("u = 'x'", 2),
+                ("d LIKE 'CAF%'", 2),
+                ("MATCH (d) AGAINST ('мир')", 2),
+                ("MATCH (d) AGAINST ('CAFÉ')", 2),
+            ] {
+                let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
+                assert_eq!(one(&sql), format!("BigInt({rows})"), "{condition}");
+            }
+            let joined = "SELECT COUNT(*) FROM t a JOIN t b ON a.k = b.k";
+            assert_eq!(one(joined), "BigInt(11)");
+            drop(session);
+            assert_eq!(check(&dir.0), (None, 2));
+
+            let mut session = Session::open(&dir.0).unwrap();
+            for key in ["Á", "B", "C"] {
+                let sql = format!("INSERT INTO t VALUES ('{key}', 'new', NULL)");
+                let err = session.execute_one(&sql).unwrap_err();
+                assert_eq!(err.errno, 1062, "{key}");
+            }
+            // The one that has the key of its own, and then the others.
+            run(&mut session, "DELETE FROM t WHERE HEX(k) = '61'");
+            run(&mut session, "UPDATE t SET d = 'other' WHERE HEX(k) = '41'");
+            run(&mut session, "UPDATE t SET k = 'e' WHERE HEX(k) = 'C3A1'");
+            let left = "SELECT CONCAT(k, d) FROM t WHERE k <> 'b' AND d > '' ORDER BY k";
+            let expected = ["Text(\"Aother\")", "Text(\"ecafe\")"];
+            assert_eq!(run(&mut session, left), expected);
+            drop(session);
+            assert_eq!(check(&dir.0), (None, 0));
+
+            let mut session = Session::open(&dir.0).unwrap();
+            assert_eq!(run(&mut session, left), expected);
+            let found = run(&mut session, "SELECT d FROM t WHERE k = 'a'");
+            assert_eq!(found, ["Text(\"other\")"]);
+        }
+    }
+
+    /// What `CHECK TABLE` says, and how many rows still repeat a primary key after a start.
+    fn check(dir: &Path) -> (Option<String>, usize) {
+        let mut store = PersistentStore::open(dir).unwrap();
+        assert!(!store.has_old_index_keys());
+        let schema = &store.entries["t"].schema;
+        let repeated = schema.repeated_rows().len();
+        assert_eq!(schema.has_usable_pk(), repeated == 0);
+        (store.check_table("t").unwrap(), repeated)
+    }
+
     #[test]
     fn only_catalogs_with_computed_indexes_record_the_revision() {
         let dir = TempDir::new("section");
@@ -276,7 +725,11 @@ mod tests {
         drop(session);
         let encode = |store: &PersistentStore, revision| {
             let mut out = Vec::new();
-            encode_catalog_ext_tlvs(&mut out, &store.entries, &store.triggers, revision).unwrap();
+            let revisions = KeyRevisions {
+                computed: revision,
+                ..KeyRevisions::CURRENT
+            };
+            encode_catalog_ext_tlvs(&mut out, &store.entries, &store.triggers, revisions).unwrap();
             out
         };
         let decode = |store: &PersistentStore, bytes: &[u8]| {
@@ -296,6 +749,7 @@ mod tests {
                 None,
                 1,
             )
+            .map(|saved| saved.computed)
         };
         // An index on columns that are stored does not stop an older build from opening the file.
         let store = PersistentStore::open(&dir.0).unwrap();

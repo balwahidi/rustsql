@@ -913,6 +913,10 @@ enum Node<'e> {
         fsp: u8,
         is_binary: bool,
     },
+    /// A date and time with this many fraction digits as a number.
+    TimeNumber(Box<Node<'e>>, u8),
+    /// The integers of a `ZEROFILL` column as strings with this many digits.
+    ZeroFilled(Box<Node<'e>>, u8),
     Interpreted(&'e Expr<'e>),
 }
 
@@ -967,6 +971,18 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
 
     fn outer(&self) -> Option<&OuterCtx<'_>> {
         self.env.outer
+    }
+
+    fn zerofill(&self, i: usize) -> Option<u8> {
+        match self.call.args[i] {
+            Node::Column(column) => zerofill::of_column(self.env.scope, column),
+            _ => zerofill::width(
+                &self.call.exprs[i],
+                Some(self.env.scope),
+                None,
+                self.env.outer,
+            ),
+        }
     }
 
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError> {
@@ -1242,9 +1258,13 @@ impl<'e> Node<'e> {
                     _ => eval_modulo(left, right, env.ctx, *span),
                 }
             }
-            Self::Unary(expr, operand, node) => {
-                apply_to_operand(expr, operand, node.eval(row, env)?, env.ctx)
-            }
+            Self::Unary(expr, operand, node) => apply_to_operand(
+                expr,
+                operand,
+                node.eval(row, env)?,
+                Some(env.scope),
+                env.ctx,
+            ),
             Self::Case {
                 whens,
                 otherwise,
@@ -1301,6 +1321,8 @@ impl<'e> Node<'e> {
                 fsp,
                 is_binary,
             } => Ok(time_as_text(node.eval(row, env)?, *fsp, *is_binary)),
+            Self::TimeNumber(node, fsp) => Ok(exact_time::number(node.eval(row, env)?, *fsp)),
+            Self::ZeroFilled(node, width) => Ok(zerofill::fill(node.eval(row, env)?, *width)),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
@@ -1481,14 +1503,6 @@ impl Pred<'_> {
     }
 }
 
-/// The node of an operand that is computed with, where a hexadecimal literal is a number.
-fn numeric_node<'e>(expr: &Expr<'_>, node: Node<'e>) -> Node<'e> {
-    match node {
-        Node::Const(value) => Node::Const(convert::literal_number(expr, value)),
-        node => node,
-    }
-}
-
 /// Whether an operand of a comparison is computed for each row. A comparison of columns and
 /// constants is compiled only if their values say how they compare; what an expression gives is
 /// only known for each row, and some values need more (see [`mixes_kinds`]).
@@ -1657,6 +1671,29 @@ fn is_string_type(col: ColumnType) -> bool {
 }
 
 /// Whether `test` holds for `expr` or anything in it, not counting subqueries.
+pub(super) fn varies(expr: &Expr<'_>) -> bool {
+    expr_any(expr, &|kind| {
+        matches!(
+            kind,
+            ExprKind::Column { .. }
+                | ExprKind::UserVar(_)
+                | ExprKind::AssignUserVar { .. }
+                | ExprKind::Aggregate { .. }
+                | ExprKind::GroupConcat { .. }
+                | ExprKind::Window { .. }
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Exists { .. }
+                | ExprKind::InSubquery { .. }
+                | ExprKind::QuantifiedSubquery { .. }
+                | ExprKind::DefaultVal
+                | ExprKind::SelectRef(_)
+                // Needs the index, not only the row.
+                | ExprKind::MatchAgainst { .. }
+        ) || matches!(kind, ExprKind::FuncCall { name, args }
+            if functions::is_volatile(name, args.len()))
+    })
+}
+
 pub(super) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
     let mut found = test(&expr.kind);
     if !found {
@@ -1752,27 +1789,7 @@ impl<'c> Compiler<'c> {
 
     /// The value of an expression that is the same for every row.
     fn constant(&self, expr: &Expr<'_>) -> Option<EvalValue<'static>> {
-        let varies = expr_any(expr, &|kind| {
-            matches!(
-                kind,
-                ExprKind::Column { .. }
-                    | ExprKind::UserVar(_)
-                    | ExprKind::AssignUserVar { .. }
-                    | ExprKind::Aggregate { .. }
-                    | ExprKind::GroupConcat { .. }
-                    | ExprKind::Window { .. }
-                    | ExprKind::ScalarSubquery(_)
-                    | ExprKind::Exists { .. }
-                    | ExprKind::InSubquery { .. }
-                    | ExprKind::QuantifiedSubquery { .. }
-                    | ExprKind::DefaultVal
-                    | ExprKind::SelectRef(_)
-                    // Needs the index, not only the row.
-                    | ExprKind::MatchAgainst { .. }
-            ) || matches!(kind, ExprKind::FuncCall { name, args }
-                if functions::is_volatile(name, args.len()))
-        });
-        if varies {
+        if varies(expr) {
             return None;
         }
         eval_expr_with_upsert(
@@ -1961,8 +1978,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(numeric_node(left, self.general_node(left)?)),
-                right: Box::new(numeric_node(right, self.general_node(right)?)),
+                left: Box::new(self.numeric_node(left, self.general_node(left)?)),
+                right: Box::new(self.numeric_node(right, self.general_node(right)?)),
                 span: expr.span,
             }),
             ExprKind::Binary {
@@ -1971,8 +1988,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Divide {
                 op: *op,
-                left: Box::new(numeric_node(left, self.node(left)?)),
-                right: Box::new(numeric_node(right, self.node(right)?)),
+                left: Box::new(self.numeric_node(left, self.node(left)?)),
+                right: Box::new(self.numeric_node(right, self.node(right)?)),
                 span: expr.span,
             }),
             ExprKind::Collate { expr: operand, .. }
@@ -2084,6 +2101,12 @@ impl<'c> Compiler<'c> {
 
     /// `node`, which computes `expr`, for a place that reads a string, see [`as_string_operand`].
     fn string_operand<'e>(&self, expr: &Expr<'_>, node: Node<'e>, is_binary: bool) -> Node<'e> {
+        if let Some(width) = zerofill::width(expr, Some(self.env.scope), None, self.env.outer) {
+            return match node {
+                Node::Const(value) => Node::Const(zerofill::fill(value, width)),
+                node => Node::ZeroFilled(Box::new(node), width),
+            };
+        }
         let is_other_column = matches!(
             self.column_type(&node),
             Some(t) if !matches!(t, ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time)
@@ -2114,6 +2137,44 @@ impl<'c> Compiler<'c> {
                 fsp,
                 is_binary,
             },
+        }
+    }
+
+    /// `node`, which computes `expr`, as an operand of arithmetic or of a sum.
+    fn numeric_node<'e>(&self, expr: &Expr<'_>, node: Node<'e>) -> Node<'e> {
+        let is_number = match &node {
+            Node::Column(_) => self.column_type(&node).is_some_and(|t| {
+                !matches!(
+                    t,
+                    ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+                )
+            }),
+            Node::Arith { .. } | Node::Divide { .. } | Node::Int(..) => true,
+            _ => false,
+        };
+        if is_number {
+            return node;
+        }
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        let fsp = infer_expr_temporal_fsp(
+            expr,
+            Some(self.env.scope),
+            None,
+            None,
+            outer.as_ref(),
+            None,
+            Some(self.env.ctx),
+            self.env.params,
+            0,
+        );
+        match node {
+            Node::Const(value) => Node::Const(convert::literal_number(
+                expr,
+                exact_time::number(value, fsp),
+            )),
+            // Without digits, the value is the same number later.
+            node if fsp == 0 => node,
+            node => Node::TimeNumber(Box::new(node), fsp),
         }
     }
 
@@ -2767,7 +2828,11 @@ impl<'e> GroupPlan<'e> {
                             return None;
                         }
                         let collation = compiler.operand_collation(arg).ok()?;
-                        (Some(compiler.node(arg)?), collation.collation)
+                        let mut node = compiler.node(arg)?;
+                        if matches!(func, AggFunc::Sum | AggFunc::Avg) {
+                            node = compiler.numeric_node(arg, node);
+                        }
+                        (Some(node), collation.collation)
                     }
                     _ => return None,
                 };

@@ -207,7 +207,7 @@ fn integer(
 ) -> EvalValue<'static> {
     let n = match value {
         EvalValue::Text(s) => return integer_of_text(s, unsigned, problems),
-        EvalValue::Json(s) => match parse_json(s, None) {
+        EvalValue::Json(s) => match parse_document(s, None) {
             Ok(JsonValue::Int(n)) => i128::from(n),
             Ok(JsonValue::UInt(n)) => i128::from(n),
             Ok(JsonValue::Bool(b)) => i128::from(b),
@@ -408,7 +408,7 @@ fn decimal(
         EvalValue::Text(s) => of_text(s, problems),
         EvalValue::Json(s) => {
             beyond = Problem::JsonOutOfRange { kind: "DECIMAL" };
-            match parse_json(s, None) {
+            match parse_document(s, None) {
                 Ok(JsonValue::Int(n)) => Ok(DecimalVal::from_i128(i128::from(n))),
                 Ok(JsonValue::UInt(n)) => Ok(DecimalVal::from_i128(i128::from(n))),
                 Ok(JsonValue::Bool(b)) => Ok(DecimalVal::from_i128(i128::from(b))),
@@ -466,7 +466,7 @@ fn double(value: &EvalValue<'_>, problems: &mut Vec<Problem>) -> f64 {
         EvalValue::Float(f) => *f,
         EvalValue::Decimal(d) => d.to_f64(),
         EvalValue::Text(s) => of_text(s, problems),
-        EvalValue::Json(s) => match parse_json(s, None) {
+        EvalValue::Json(s) => match parse_document(s, None) {
             Ok(JsonValue::Int(n)) => n as f64,
             Ok(JsonValue::UInt(n)) => n as f64,
             Ok(JsonValue::Bool(b)) => f64::from(u8::from(b)),

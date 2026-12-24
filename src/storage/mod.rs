@@ -7,13 +7,15 @@ pub mod lock_mgr;
 pub mod mvcc;
 pub(crate) mod ordered;
 pub mod pager;
+mod repeated_keys;
 pub mod replwal;
 pub mod standby;
 mod table_extras;
+pub(crate) mod text_key;
 pub mod tx;
 pub mod wal;
 
-use index_rebuild::INDEX_KEY_REVISION;
+use index_rebuild::{KeyRevisions, SavedRevisions};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -101,6 +103,9 @@ const CATALOG_EXT_TRIGGERS: u16 = 0x0010;
 const CATALOG_EXT_TABLE_ATTRS: u16 = 0x0020;
 /// Only with indexes whose keys are computed: the `INDEX_KEY_REVISION` that they were built with.
 const CATALOG_EXT_INDEX_KEYS: u16 = 0x0040;
+/// Only with keys of texts that do not compare by bytes: the `TEXT_KEY_REVISION` that they were made
+/// with, and the tables with rows whose primary keys an older build told apart.
+const CATALOG_EXT_TEXT_KEYS: u16 = 0x0080;
 /// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
 /// tables of the view for everybody.
 const VIEW_TAG_INVOKER: u8 = 8;
@@ -249,7 +254,8 @@ pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u
     }
     if pk_cols.len() == 1 {
         let pk_col = pk_cols[0];
-        return encode_raw_pk_val(&schema.columns[pk_col], &row[pk_col]).map(Some);
+        let key = encode_raw_pk_val(&schema.columns[pk_col], &row[pk_col])?;
+        return repeated_keys::own_key(schema, row, key).map(Some);
     }
     let (bytes, has_null) = encode_index_prefix(row, &schema.columns, pk_cols)?;
     if has_null {
@@ -264,7 +270,7 @@ pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u
             max: MAX_KEY_BYTES,
         });
     }
-    Ok(Some(bytes))
+    repeated_keys::own_key(schema, row, bytes).map(Some)
 }
 
 /// Encodes a single typed primary key `Value` into raw B+ tree key bytes.
@@ -310,7 +316,7 @@ pub fn encode_raw_pk_val(col: &ColumnDef, val: &Value) -> Result<Vec<u8>, Storag
         (ColumnType::Enum, Value::Enum { idx, .. }) => Ok(encode_u16_key(*idx).to_vec()),
         (ColumnType::Set, Value::Set { bits, .. }) => Ok(encode_u64_key(*bits).to_vec()),
         (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
-            let key = col.collation.sort_key(s);
+            let key = text_key::text_key(col.collation, s, text_key::chars(col_type, None));
             if key.len() > MAX_KEY_BYTES {
                 return Err(StorageError::KeyTooLarge {
                     len: key.len(),
@@ -859,8 +865,8 @@ pub struct PersistentStore {
     table_stats: Arc<BTreeMap<String, TableStats>>,
     default_db: Option<String>,
     databases_explicit: bool,
-    /// Older than `INDEX_KEY_REVISION` until `rebuild_old_indexes` has run.
-    index_key_revision: u32,
+    /// Older than `KeyRevisions::CURRENT` until `rebuild_old_indexes` has run.
+    key_revisions: KeyRevisions,
     pending_drop_roots: Vec<u32>,
     /// Publish epoch after which no new read view can reach a page of `pending_drop_roots`.
     pending_drops_epoch: u64,
@@ -1340,7 +1346,7 @@ impl PersistentStore {
             table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
-            index_key_revision: decoded.index_key_revision,
+            key_revisions: decoded.key_revisions,
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -1385,7 +1391,7 @@ impl PersistentStore {
             table_stats: Arc::clone(&self.table_stats),
             default_db: self.default_db.clone(),
             databases_explicit: self.databases_explicit,
-            index_key_revision: self.index_key_revision,
+            key_revisions: self.key_revisions,
             pending_drop_roots: Vec::new(),
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -1446,7 +1452,7 @@ impl PersistentStore {
             table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
-            index_key_revision: decoded.index_key_revision,
+            key_revisions: decoded.key_revisions,
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -3623,12 +3629,12 @@ impl PersistentStore {
                 primary_root: entry.root_page_id,
                 schema: &entry.schema,
             };
-            let accents = fulltext::ignores_accents(&entry.schema, idx);
+            let collation = fulltext::word_collation(&entry.schema, idx);
             let scores = match mode {
                 FulltextMode::NaturalLanguage => fulltext::eval_natural_language_with_cancel(
                     &mut kv,
                     mvcc_overlay,
-                    accents,
+                    collation,
                     query,
                     cancel_check,
                 )?,
@@ -3637,7 +3643,7 @@ impl PersistentStore {
                         &mut kv,
                         mvcc_overlay,
                         idx,
-                        accents,
+                        collation,
                         query,
                         fetch_row,
                         cancel_check,
@@ -3647,7 +3653,7 @@ impl PersistentStore {
                     &mut kv,
                     mvcc_overlay,
                     idx,
-                    accents,
+                    collation,
                     query,
                     fetch_row,
                     cancel_check,
@@ -3787,6 +3793,9 @@ impl PersistentStore {
         mut schema: TableSchema,
         initial_auto_inc: u64,
     ) -> Result<u32, StorageError> {
+        // `CREATE TABLE ... LIKE` copies them from a table with rows.
+        schema.set_old_keys(Vec::new());
+        schema.set_repeated_rows(Vec::new());
         let layout_mode = select_layout_mode(&schema);
         let (root_page_id, pk_index_root_page) = {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
@@ -4159,6 +4168,7 @@ impl PersistentStore {
         Self::push_table_roots(&mut overlay.staged_pending_drops, &old_entry);
 
         if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
+            e.schema.set_repeated_rows(Vec::new());
             e.root_page_id = new_root;
             e.pk_index_root_page = new_pk_map;
             for (idx, root) in e.schema.indexes.iter_mut().zip(new_idx_roots) {
@@ -4283,7 +4293,7 @@ impl PersistentStore {
                 fulltext::insert_doc(
                     &mut ft,
                     &index,
-                    fulltext::ignores_accents(&entry.schema, &index),
+                    fulltext::word_collation(&entry.schema, &index),
                     primary_key,
                     row,
                 )?;
@@ -4544,7 +4554,7 @@ impl PersistentStore {
                                 fulltext::insert_doc(
                                     &mut ft,
                                     &idx,
-                                    fulltext::ignores_accents(&new_schema, &idx),
+                                    fulltext::word_collation(&new_schema, &idx),
                                     primary_key,
                                     row,
                                 )?;
@@ -4973,7 +4983,7 @@ impl PersistentStore {
                         fulltext::insert_doc(
                             &mut ft,
                             idx,
-                            fulltext::ignores_accents(&new_schema, idx),
+                            fulltext::word_collation(&new_schema, idx),
                             &primary_key_written,
                             row,
                         )?;
@@ -5422,7 +5432,7 @@ impl PersistentStore {
                         fulltext::insert_doc(
                             &mut ft,
                             idx_def,
-                            fulltext::ignores_accents(&entry.schema, idx_def),
+                            fulltext::word_collation(&entry.schema, idx_def),
                             &primary_key,
                             &row,
                         )?;
@@ -5598,25 +5608,13 @@ impl PersistentStore {
                         pager: &mut op,
                         root: idx_roots[i],
                     };
-                    let ignores_accents = fulltext::ignores_accents(schema, idx_def);
+                    let collation = fulltext::word_collation(schema, idx_def);
                     for (u, _) in &ft_changes[i] {
                         let old_loc = &u.old_primary_key;
-                        fulltext::delete_doc(
-                            &mut ft,
-                            idx_def,
-                            ignores_accents,
-                            old_loc,
-                            &u.old_row,
-                        )?;
+                        fulltext::delete_doc(&mut ft, idx_def, collation, old_loc, &u.old_row)?;
                     }
                     for (u, new_loc) in &ft_changes[i] {
-                        fulltext::insert_doc(
-                            &mut ft,
-                            idx_def,
-                            ignores_accents,
-                            new_loc,
-                            &u.new_row,
-                        )?;
+                        fulltext::insert_doc(&mut ft, idx_def, collation, new_loc, &u.new_row)?;
                     }
                     idx_roots[i] = ft.root;
                     continue;
@@ -5696,7 +5694,7 @@ impl PersistentStore {
                         fulltext::delete_doc(
                             &mut ft,
                             idx_def,
-                            fulltext::ignores_accents(&entry.schema, idx_def),
+                            fulltext::word_collation(&entry.schema, idx_def),
                             primary_key,
                             old_row,
                         )?;
@@ -5815,7 +5813,7 @@ impl PersistentStore {
                 &overlay.staged_database_collations,
                 overlay.staged_databases_explicit,
                 &overlay.staged_table_stats,
-                self.index_key_revision,
+                self.key_revisions,
             )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
@@ -6136,7 +6134,7 @@ impl PersistentStore {
             self.table_stats = Arc::new(decoded.table_stats);
             self.default_db = decoded.default_db;
             self.databases_explicit = decoded.databases_explicit;
-            self.index_key_revision = decoded.index_key_revision;
+            self.key_revisions = decoded.key_revisions;
             self.pending_drop_roots = decoded.pending_drop_roots;
         }
         Ok(catalog_touched)
@@ -7182,7 +7180,7 @@ struct DecodedCatalog {
     table_stats: BTreeMap<String, TableStats>,
     default_db: Option<String>,
     databases_explicit: bool,
-    index_key_revision: u32,
+    key_revisions: KeyRevisions,
 }
 
 impl DecodedCatalog {
@@ -7199,7 +7197,7 @@ impl DecodedCatalog {
             table_stats: BTreeMap::new(),
             default_db: None,
             databases_explicit: false,
-            index_key_revision: INDEX_KEY_REVISION,
+            key_revisions: KeyRevisions::CURRENT,
         }
     }
 }
@@ -7369,7 +7367,7 @@ fn encode_catalog_ext_tlvs(
     out: &mut Vec<u8>,
     entries: &BTreeMap<String, CatalogEntry>,
     triggers: &BTreeMap<String, TriggerDef>,
-    index_key_revision: u32,
+    key_revisions: KeyRevisions,
 ) -> Result<(), StorageError> {
     let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
 
@@ -7574,8 +7572,14 @@ fn encode_catalog_ext_tlvs(
 
     // 0x0040: an older build refuses the section, and would write keys that do not match.
     if index_rebuild::any_computed(entries) {
-        let revision = index_key_revision.to_le_bytes().to_vec();
+        let revision = key_revisions.computed.to_le_bytes().to_vec();
         sections.push((CATALOG_EXT_INDEX_KEYS, revision));
+    }
+
+    // 0x0080: the same for keys of texts
+    if index_rebuild::any_text(entries) {
+        let payload = index_rebuild::encode_text_keys(key_revisions.text, entries);
+        sections.push((CATALOG_EXT_TEXT_KEYS, payload));
     }
 
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
@@ -7599,7 +7603,7 @@ fn decode_catalog_ext_tlvs(
     ver: u32,
     default_db: Option<&str>,
     catalog_root: u32,
-) -> Result<Option<u32>, StorageError> {
+) -> Result<SavedRevisions, StorageError> {
     let corrupt = |reason: String| StorageError::CorruptPage {
         page_id: catalog_root,
         reason,
@@ -7645,7 +7649,7 @@ fn decode_catalog_ext_tlvs(
         )));
     }
     let mut seen_tags = HashSet::with_capacity(sec_count);
-    let mut index_key_revision = None;
+    let mut saved = SavedRevisions::default();
     for _ in 0..sec_count {
         let tag_b = read_from!(bytes, pos, 2)?;
         let tag = u16::from_le_bytes([tag_b[0], tag_b[1]]);
@@ -7976,14 +7980,20 @@ fn decode_catalog_ext_tlvs(
                 table_extras::decode(payload, &mut tp, entries, catalog_root)?;
             }
             CATALOG_EXT_INDEX_KEYS => {
-                let b = read_from!(payload, &mut tp, 4)?;
-                let revision = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                if revision > INDEX_KEY_REVISION {
-                    return Err(corrupt(format!(
-                        "index keys of revision {revision} are from a newer version of RustSQL"
-                    )));
-                }
-                index_key_revision = Some(revision);
+                saved.computed = Some(index_rebuild::decode_revision(
+                    payload,
+                    &mut tp,
+                    KeyRevisions::CURRENT.computed,
+                    catalog_root,
+                )?);
+            }
+            CATALOG_EXT_TEXT_KEYS => {
+                saved.text = Some(index_rebuild::decode_text_keys(
+                    payload,
+                    &mut tp,
+                    entries,
+                    catalog_root,
+                )?);
             }
             CATALOG_EXT_TRIGGERS if ver >= CATALOG_FORMAT_VERSION_V12 => {
                 let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
@@ -8133,7 +8143,7 @@ fn decode_catalog_ext_tlvs(
             )));
         }
     }
-    Ok(index_key_revision)
+    Ok(saved)
 }
 
 fn validate_catalog_post_tlvs(
@@ -8192,7 +8202,7 @@ fn encode_catalog(
         database_collations,
         databases_explicit,
         table_stats,
-        INDEX_KEY_REVISION,
+        KeyRevisions::CURRENT,
     )
 }
 
@@ -8207,7 +8217,7 @@ fn encode_catalog_with_revision(
     database_collations: &BTreeMap<String, Collation>,
     databases_explicit: bool,
     table_stats: &BTreeMap<String, TableStats>,
-    index_key_revision: u32,
+    key_revisions: KeyRevisions,
 ) -> Result<Vec<u8>, StorageError> {
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
@@ -8534,7 +8544,7 @@ fn encode_catalog_with_revision(
     }
 
     // Catalog v11/v12+: extensible TLV section directory (generated cols, non-plain index meta, comments, triggers).
-    encode_catalog_ext_tlvs(&mut out, entries, triggers, index_key_revision)?;
+    encode_catalog_ext_tlvs(&mut out, entries, triggers, key_revisions)?;
 
     Ok(out)
 }
@@ -9482,9 +9492,9 @@ fn decode_catalog(
     }
 
     let mut triggers = BTreeMap::new();
-    let mut index_key_revision = None;
+    let mut saved = SavedRevisions::default();
     if ver >= CATALOG_FORMAT_VERSION_V11 {
-        index_key_revision = decode_catalog_ext_tlvs(
+        saved = decode_catalog_ext_tlvs(
             bytes,
             &mut pos,
             &mut entries,
@@ -9496,11 +9506,8 @@ fn decode_catalog(
     }
 
     validate_catalog_post_tlvs(&entries, catalog_root)?;
-    let index_key_revision = match index_key_revision {
-        Some(revision) => revision,
-        None if index_rebuild::any_computed(&entries) => 0,
-        None => INDEX_KEY_REVISION,
-    };
+    let key_revisions = saved.or_first(&entries);
+    index_rebuild::mark_old_keys(&mut entries, key_revisions);
 
     if pos != bytes.len() {
         return Err(corrupt(format!(
@@ -9518,7 +9525,7 @@ fn decode_catalog(
         table_stats,
         default_db,
         databases_explicit,
-        index_key_revision,
+        key_revisions,
     })
 }
 
@@ -11973,6 +11980,10 @@ mod tests {
                     vec![IndexDef::plain("ft".to_owned(), vec![2], false, 3)],
                 ),
             );
+            // The keys of other texts would have a section too.
+            for column in &mut entries.get_mut("t").unwrap().schema.columns {
+                column.collation = Collation::Utf8mb4Bin;
+            }
             let mut payload = encode_catalog(
                 &entries,
                 &[],

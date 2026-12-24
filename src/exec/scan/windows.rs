@@ -172,8 +172,15 @@ impl<'e> WindowPlan<'e> {
             }
             (WindowFunc::CountStar, _) => Function::CountAll,
             (WindowFunc::Count, [e]) => Function::Count(arg(e)?),
-            (WindowFunc::Sum, [e]) => Function::Sum(arg(e)?),
-            (WindowFunc::Avg, [e]) => Function::Avg(arg(e)?),
+            (WindowFunc::Sum | WindowFunc::Avg, [e]) => {
+                let index = arg(e)?;
+                let node = std::mem::replace(&mut self.args[index].0, Node::Const(EvalValue::Null));
+                self.args[index].0 = compiler.numeric_node(e, node);
+                match func {
+                    WindowFunc::Sum => Function::Sum(index),
+                    _ => Function::Avg(index),
+                }
+            }
             (WindowFunc::Min | WindowFunc::Max, [e]) => Function::Extreme {
                 arg: arg(e)?,
                 wanted: match func {

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::storage::format::{
-    INVALID_PAGE_ID, MAX_INLINE_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
+    INVALID_PAGE_ID, MAX_INLINE_CELL_BYTES, MAX_INLINE_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
     OVERFLOW_INLINE_PREFIX, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError,
 };
 use crate::storage::pager::PageAccess;
@@ -889,7 +889,9 @@ fn build_leaf_cell<P: PageAccess + ?Sized>(
         });
     }
 
-    if value.len() <= MAX_INLINE_VALUE_BYTES {
+    let fits =
+        value.len() <= MAX_INLINE_VALUE_BYTES && key.len() + value.len() <= MAX_INLINE_CELL_BYTES;
+    if fits || value.len() <= OVERFLOW_INLINE_PREFIX {
         Ok(encode_inline_leaf_cell(key, value))
     } else {
         let prefix = &value[..OVERFLOW_INLINE_PREFIX];

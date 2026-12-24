@@ -76,4 +76,15 @@ pub struct TableExtra {
     pub charset: Option<&'static str>,
     /// By index name; `PRIMARY` for the primary key.
     pub indexes: Vec<(String, IndexExtra)>,
+    /// Rows with the primary key of another row, which an older version told apart, in order.
+    pub repeated_rows: Vec<RowMark>,
+    /// Not saved: the indexes with keys of an older version, by position or [`OLD_PRIMARY`]. Only a
+    /// replica of an older primary has them for longer than its start takes.
+    pub old_keys: Vec<usize>,
 }
+
+/// A hash of the primary key of a row.
+pub type RowMark = [u8; 16];
+
+/// The primary key in [`TableExtra::old_keys`].
+pub const OLD_PRIMARY: usize = usize::MAX;

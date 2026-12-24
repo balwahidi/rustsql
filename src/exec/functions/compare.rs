@@ -122,6 +122,11 @@ fn extremum(
             }
         }
     }
+    // Of equal strings `GREATEST` returns the last one.
+    let keep_if = match (kind, keep_if) {
+        (Kind::Text { .. }, BinaryOp::Gt) => BinaryOp::GtEq,
+        (_, keep_if) => keep_if,
+    };
     let mut best: Option<EvalValue<'static>> = None;
     for (i, v) in values.into_iter().enumerate() {
         let v = match kind {
@@ -141,6 +146,7 @@ fn extremum(
             Kind::Double => EvalValue::Float(call.real(i, &v)),
             Kind::DateTime => match v {
                 EvalValue::Date(days) => EvalValue::DateTime(i64::from(days) * MICROS_PER_DAY),
+                EvalValue::Time(time) => EvalValue::DateTime(convert::today(call.ctx) + time),
                 v => v.into_owned(),
             },
             Kind::Date | Kind::Time => v.into_owned(),

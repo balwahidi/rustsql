@@ -232,6 +232,7 @@ enum Content<'d> {
     Int(i128),
     /// The number and how JSON writes it.
     Real(f64, Cow<'d, str>),
+    Decimal(DecimalVal, Cow<'d, str>),
     Text(Cow<'d, str>),
     Container,
 }
@@ -256,7 +257,7 @@ impl<'d> Node<'d> for &'d JsonValue {
             JsonValue::Int(n) => Content::Int(i128::from(*n)),
             JsonValue::UInt(n) => Content::Int(i128::from(*n)),
             JsonValue::Double(f) => Content::Real(*f, self.text()),
-            JsonValue::Decimal(d) => Content::Real(d.to_f64(), self.text()),
+            JsonValue::Decimal(d) => Content::Decimal(*d, self.text()),
             JsonValue::String(s) => Content::Text(Cow::Borrowed(s)),
             JsonValue::Array(_) | JsonValue::Object(_) => Content::Container,
         })
@@ -282,12 +283,13 @@ impl<'d> Node<'d> for &'d str {
             _ if bytes.len() < 19 && bytes.iter().all(u8::is_ascii_digit) => {
                 Content::Int(bytes.iter().fold(0, |n, d| n * 10 + i128::from(d - b'0')))
             }
-            _ => match parse_json(self, None).map_err(|_| Stop::Malformed)? {
+            _ => match parse_document(self, None).map_err(|_| Stop::Malformed)? {
                 JsonValue::Null => Content::Null,
                 JsonValue::Bool(b) => Content::Bool(b),
                 JsonValue::Int(n) => Content::Int(i128::from(n)),
                 JsonValue::UInt(n) => Content::Int(i128::from(n)),
                 JsonValue::Double(f) => Content::Real(f, Cow::Borrowed(self)),
+                JsonValue::Decimal(d) => Content::Decimal(d, Cow::Borrowed(self)),
                 JsonValue::String(s) => Content::Text(Cow::Owned(s)),
                 _ => return Err(Stop::Malformed),
             },
@@ -304,10 +306,12 @@ fn column_error(errno: u16, state: &'static str, message: String, span: Span) ->
     SqlError::new(ErrorCategory::TypeError, errno, state, message, Some(span))
 }
 
+const MANY_VALUES_ERRNO: u16 = 3666;
+
 fn many_values(column: &str, span: Span) -> SqlError {
     let message =
         format!("Can't store an array or an object in the scalar JSON_TABLE column '{column}'");
-    column_error(3666, "2203F", message, span)
+    column_error(MANY_VALUES_ERRNO, "2203F", message, span)
 }
 
 fn out_of_range(column: &str, span: Span) -> SqlError {
@@ -337,28 +341,44 @@ fn convert<'d>(node: impl Node<'d>, target: &Target, span: Span) -> Result<Value
     let is_integer = col_type.is_integer() || matches!(col_type, T::Year | T::Bit(_));
     let as_written =
         col_type.is_text_like() || matches!(col_type, T::Binary(_) | T::VarBinary(_) | T::Blob);
+    let is_date = matches!(col_type, T::Date | T::DateTime | T::Timestamp);
+    let is_member = matches!(col_type, T::Enum | T::Set);
+    // A number for these is the string it is written like.
+    let as_written = as_written || is_date || is_member;
+    let too_large = || {
+        let message = format!(
+            "Out of range JSON value for CAST to INTEGER from column {} at row 1",
+            def.name
+        );
+        Err(column_error(3155, "22003", message, span).into())
+    };
     let value = match content {
         Content::Null => return Ok(Value::Null),
         Content::Container => return Err(many_values(&def.name, span).into()),
-        Content::Bool(b) if !as_written => EvalValue::Int(i128::from(b)),
+        Content::Bool(_) if col_type == T::Time => {
+            return Err(out_of_range(&def.name, span).into());
+        }
+        Content::Bool(b) if !as_written || is_date => EvalValue::Int(i128::from(b)),
         Content::Bool(b) => EvalValue::Text(Cow::Borrowed(if b { "true" } else { "false" })),
         Content::Int(n) => match (col_type, i32::try_from(n)) {
             (T::Int, Ok(n)) => return Ok(Value::Int(n)),
+            _ if as_written => EvalValue::Text(Cow::Owned(n.to_string())),
             _ => EvalValue::Int(n),
         },
-        Content::Real(_, text) if as_written => EvalValue::Text(text),
+        Content::Real(_, text) | Content::Decimal(_, text) if as_written => EvalValue::Text(text),
         Content::Real(f, _) if is_integer => {
             let n = f.round_ties_even();
-            if !(-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&n) {
-                let message = format!(
-                    "Out of range JSON value for CAST to INTEGER from column {} at row 1",
-                    def.name
-                );
-                return Err(column_error(3155, "22003", message, span).into());
+            if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&n) {
+                return too_large();
             }
             EvalValue::Int(n as i128)
         }
         Content::Real(f, _) => EvalValue::Float(f),
+        Content::Decimal(d, _) if is_integer => match i64::try_from(d.to_i128_rounded()) {
+            Ok(n) => EvalValue::Int(n.into()),
+            Err(_) => return too_large(),
+        },
+        Content::Decimal(d, _) => EvalValue::Decimal(d),
         Content::Text(s) if is_integer => match s.trim_ascii_start().parse::<i128>() {
             Ok(n) => EvalValue::Int(n),
             Err(_) => return Err(invalid("INTEGER")),
@@ -377,8 +397,22 @@ fn convert<'d>(node: impl Node<'d>, target: &Target, span: Span) -> Result<Value
             }
             EvalValue::Text(Cow::Owned(number.digits.to_owned()))
         }
+        // The part of a string that is a time is enough, but there has to be one.
+        Content::Text(s) if col_type == T::Time => match crate::temporal::parse_time(&s) {
+            Some(t) if t.micros.abs() < crate::temporal::MAX_TIME || !t.truncated => {
+                EvalValue::Time(t.micros)
+            }
+            _ => return Err(out_of_range(&def.name, span).into()),
+        },
         Content::Text(s) => EvalValue::Text(s),
     };
+    // MySQL only looks for the number of a member in short strings. A longer one that is no label is
+    // the empty member, without an error.
+    let longest = if col_type == T::Enum { 5 } else { 21 };
+    if is_member && matches!(&value, EvalValue::Text(s) if s.trim_end_matches(' ').len() > longest)
+    {
+        return Ok(coerce_for_column(value, def, 1, false)?);
+    }
     let stored = coerce_for_column(value, def, 1, true)
         .map_err(|_| Stop::Error(out_of_range(&def.name, span)))?;
     Ok(match stored {
@@ -441,6 +475,15 @@ impl Run {
                 }
             },
             [one] => match (convert(*one, &column.target, self.span), &column.on_error) {
+                // As in MySQL, a value that is no member is the empty one, unless errors are asked for.
+                (Err(Stop::Error(e)), On::Value(_))
+                    if def.col_type == ColumnType::Enum && e.errno != MANY_VALUES_ERRNO =>
+                {
+                    Ok(Value::Enum {
+                        idx: 0,
+                        label: Box::from(""),
+                    })
+                }
                 (Err(Stop::Error(_)), On::Value(value)) => Ok(value.clone()),
                 (result, _) => result,
             },
@@ -528,6 +571,10 @@ impl Run {
 
 const MAX_JSON_TABLE_ROWS: usize = 1_000_000;
 
+fn not_a_document(span: Span) -> SqlError {
+    SqlError::invalid_json_data_type("1 to function json_table", Some(span))
+}
+
 /// Rows between two checks for cancellation.
 const ROWS_PER_CHECK: usize = 256;
 
@@ -546,17 +593,18 @@ pub(super) fn rows(
             match (Run { span, rows: 0 }).table(&**s, &plan, ctx) {
                 Ok(rows) => return Ok(rows),
                 Err(Stop::Error(error)) => return Err(error),
-                Err(Stop::Malformed) => parse_json(s, Some(span))?,
+                Err(Stop::Malformed) => parse_document(s, Some(span))?,
             }
         }
         Some(Value::Text(s)) => {
             parse_json(s, Some(span)).map_err(|e| invalid_text("json_table", &e, span))?
         }
-        Some(_) => return Err(SqlError::invalid_json_data_type(Some(span))),
+        Some(Value::Bytes(_)) => return Err(SqlError::json_from_binary(Some(span))),
+        Some(_) => return Err(not_a_document(span)),
     };
     match (Run { span, rows: 0 }).table(&tree, &plan, ctx) {
         Ok(rows) => Ok(rows),
         Err(Stop::Error(error)) => Err(error),
-        Err(Stop::Malformed) => Err(SqlError::invalid_json_data_type(Some(span))),
+        Err(Stop::Malformed) => Err(not_a_document(span)),
     }
 }

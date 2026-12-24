@@ -36,6 +36,7 @@ mod stmt_env;
 pub mod storage;
 pub mod temporal;
 pub mod types;
+pub mod user_vars;
 
 pub use admin::{
     ArchiveDisableReport, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE, BackupManifest,

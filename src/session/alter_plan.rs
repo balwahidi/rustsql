@@ -28,6 +28,10 @@ fn changes_in_place(old: &ColumnDef, new: &ColumnDefAst<'_>) -> bool {
     if new.collation.is_some_and(|c| c != old.collation) {
         return false;
     }
+    // Fewer fraction digits round the times.
+    if new.temporal_fsp < old.temporal_fsp {
+        return false;
+    }
     match (old.col_type, new.col_type) {
         // Longer strings keep their length prefix below 256 bytes, or already have two bytes.
         (ColumnType::Varchar(a), ColumnType::Varchar(b)) => {

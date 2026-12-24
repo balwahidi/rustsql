@@ -13,7 +13,8 @@ const rnd = () => { st ^= st << 13; st >>>= 0; st ^= st >>> 17; st ^= st << 5; s
 const ri = (n) => Math.floor(rnd() * n);
 const pick = (a) => a[ri(a.length)];
 
-const STR = ['', 'a', 'A', 'b', 'ab', 'AB', 'aB', 'abc', 'abd', 'ß', 'ss', 'SS', 'aß', 'ass', 'é', 'e', 'E', 'É', 'ée', 'ee', '😀', '😀a', 'a😀', 'a ', 'a  ', 'ab ', ' a', 'z', 'zz', '1', '10', '2', 'a%', 'a_', 'İ', 'i', 'ǅ', 'ﬁ', 'fi', 'Ab c'];
+const STR = ['', 'a', 'A', 'b', 'ab', 'AB', 'aB', 'abc', 'abd', 'ß', 'ss', 'SS', 'aß', 'ass', 'é', 'e', 'E', 'É', 'ée', 'ee', '😀', '😀a', 'a😀', 'a ', 'a  ', 'ab ', ' a', 'z', 'zz', '1', '10', '2', 'a%', 'a_', 'İ', 'i', 'ǅ', 'ﬁ', 'fi', 'Ab c',
+  '-', '[', '_a', '`', 'a-b', 'ø', 'o', 'æ', 'ae', 'œ', 'ł', 'ı', 'Ж', 'ж', 'жи', 'Ω', 'ω', 'ς', 'σ', '가', '각', '가나', '\u1100\u1161', '日', '日本', 'カ', 'か', 'ｶ', '\uF900', '㌀', '½', 'ﷺ', '\u0301', 'e\u0301', 'a\u0000', '\u200B', '𠀀', '\uFFFD', '\u{1F1E6}'];
 const esc = (s) => s === null ? 'NULL' : "'" + s.replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
 const genS = () => rnd() < 0.12 ? null : (rnd() < 0.8 ? pick(STR) : pick(STR) + pick(STR));
 const genN = () => rnd() < 0.12 ? null : ri(12) - 3;

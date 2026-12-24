@@ -147,7 +147,6 @@ fn context(config: &SessionConfig) -> EvalCtx<'_> {
         active_views: &[],
         string_wire_params: &[],
         user_vars: None,
-        file_byte_vars: None,
         dml_target_db: None,
         live_database: None,
         database_collation: Collation::Utf8mb40900AiCi,

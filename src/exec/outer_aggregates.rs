@@ -21,6 +21,8 @@ pub(super) struct Marks {
     allowed: Cell<bool>,
     /// A subquery has an aggregate of this query.
     in_subquery: Cell<bool>,
+    /// The query has groups that MySQL keeps in a temporary table.
+    grouped: Cell<bool>,
 }
 
 impl QueryScope {
@@ -32,6 +34,47 @@ impl QueryScope {
     /// Whether a subquery has an aggregate of this query, as found by the validation.
     pub(super) fn aggregates_in_subquery(&self) -> bool {
         self.aggregates.in_subquery.get()
+    }
+
+    pub(super) fn keep_members(&self, stmt: &SelectStmt<'_>) {
+        let grouped =
+            !stmt.group_by.is_empty() && !stmt.rollup && !self.has_groups_in_key_order(stmt);
+        self.aggregates.grouped.set(grouped);
+    }
+
+    /// Whether a key has the rows of each group next to each other, so that MySQL needs no
+    /// temporary table for them.
+    fn has_groups_in_key_order(&self, stmt: &SelectStmt<'_>) -> bool {
+        let [table] = &self.tables[..] else {
+            return false;
+        };
+        let mut columns = Vec::with_capacity(stmt.group_by.len());
+        for expr in &stmt.group_by {
+            let ExprKind::Column {
+                schema,
+                table,
+                column,
+            } = &expr.kind
+            else {
+                return false;
+            };
+            match self.resolve_column(schema.as_deref(), table.as_ref(), column, "group statement")
+            {
+                Ok((_, position, _)) => columns.push(position),
+                Err(_) => return false,
+            }
+        }
+        table.schema.pk_cols().starts_with(&columns)
+            || table
+                .schema
+                .indexes
+                .iter()
+                .any(|index| index.is_plain_col_index() && index.columns.starts_with(&columns))
+    }
+
+    /// Whether an aggregate over a member of an `ENUM` or a `SET` keeps its number.
+    pub(super) fn keeps_members(&self) -> bool {
+        self.aggregates.grouped.get()
     }
 
     fn has_column(&self, column: &Expr<'_>) -> bool {

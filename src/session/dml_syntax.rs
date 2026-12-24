@@ -125,13 +125,24 @@ impl Session {
         let stored = rows.len() as u64;
         match rows.pop() {
             Some(row) => {
-                let mut vars = self.user_vars.borrow_mut();
-                for (name, value) in select.into.iter().zip(row) {
+                let ctx = self.make_eval_ctx();
+                for ((name, value), column) in select.into.iter().zip(row).zip(&columns) {
                     let value = match value {
-                        Value::Decimal(d) => Value::Decimal(d.unhidden()),
-                        other => other,
+                        Value::DateTime(_) | Value::Time(_) => {
+                            Value::Text(temporal_text(&value_to_eval_val(value), column.decimals))
+                        }
+                        value => value,
                     };
-                    vars.insert(name.to_ascii_lowercase(), value);
+                    let collation = match column.col_type {
+                        ColumnType::Bit(_)
+                        | ColumnType::Date
+                        | ColumnType::DateTime
+                        | ColumnType::Timestamp
+                        | ColumnType::Time => Some(DerivedCollation::numeric()),
+                        _ => Collation::from_wire_id(column.collation_id)
+                            .map(|c| DerivedCollation::new(c, Coercibility::Implicit)),
+                    };
+                    ctx.set_user_var(name, value, collation);
                 }
             }
             None => self.last_warnings.push(WarningEntry {

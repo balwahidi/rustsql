@@ -2038,7 +2038,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             active_views: &[],
             string_wire_params: &[],
             user_vars: None,
-            file_byte_vars: None,
             dml_target_db: Some(sim_db.as_str()),
             live_database: None,
             database_collation: catalog.database_collation(&sim_db),

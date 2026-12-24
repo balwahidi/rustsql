@@ -39,8 +39,9 @@ use crate::catalog::{
     validate_drop_database_fk_safety, validate_table_name,
 };
 use crate::catalog::{IndexAlgorithm, IndexExtra};
-use crate::collation::{ALL_COLLATIONS, Collation};
+use crate::collation::{ALL_COLLATIONS, Coercibility, Collation, DerivedCollation};
 use crate::error::{ErrorCategory, Span, SqlError};
+use crate::user_vars::UserVars;
 mod alter_plan;
 mod alter_syntax;
 mod column_extra;
@@ -56,6 +57,7 @@ pub(crate) use alter_plan::{
     check_algorithm_and_lock, implicit_default, in_session_zone, number_rows, plan_alter,
     stored_backfill,
 };
+mod key_text;
 mod lock_alias;
 mod trigger_access;
 mod upsert_names;
@@ -100,7 +102,9 @@ use crate::spill::{
     MAX_SORT_BUFFER_SIZE, MAX_TMP_TABLE_SIZE, MIN_SORT_BUFFER_SIZE, MIN_TMP_TABLE_SIZE, SpillArena,
 };
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
-use crate::storage::format::{MAX_KEY_BYTES, StorageError, decode_u64_key, next_prefix_key};
+use crate::storage::format::{
+    MAX_DECLARED_KEY_BYTES, MAX_KEY_BYTES, StorageError, decode_u64_key, next_prefix_key,
+};
 use crate::storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, MetadataWriteGuard,
     SchemaReadGuard, SchemaWriteGuard, TableLockKey, TableLockManager, TableLockMode,
@@ -1960,7 +1964,7 @@ pub struct Session {
     /// Lets the next `SELECT` leave its rows as text.
     text_rows: Option<TextRows>,
     // Block B6: session-scoped `@var` user variables (lowercase keys).
-    user_vars: RefCell<HashMap<String, Value>>,
+    user_vars: RefCell<UserVars>,
     /// The statements of `PREPARE`, by their names in lower case.
     sql_prepared: HashMap<String, dml_forms::SqlPrepared>,
     /// Temporarily holds the live session database when executing a prepared statement whose
@@ -2101,7 +2105,7 @@ impl Session {
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
             text_rows: None,
-            user_vars: RefCell::new(HashMap::new()),
+            user_vars: RefCell::new(UserVars::default()),
             sql_prepared: HashMap::new(),
             live_database_override: None,
             table_lock_owner_id: 0,
@@ -2154,7 +2158,7 @@ impl Session {
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
             text_rows: None,
-            user_vars: RefCell::new(HashMap::new()),
+            user_vars: RefCell::new(UserVars::default()),
             sql_prepared: HashMap::new(),
             live_database_override: None,
             table_lock_owner_id: 0,
@@ -2237,7 +2241,7 @@ impl Session {
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
             text_rows: None,
-            user_vars: RefCell::new(HashMap::new()),
+            user_vars: RefCell::new(UserVars::default()),
             sql_prepared: HashMap::new(),
             live_database_override: None,
             table_lock_owner_id,
@@ -2518,7 +2522,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -5709,7 +5712,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -5895,7 +5897,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(chain.outer_view_db.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -6044,7 +6045,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -6879,7 +6879,8 @@ impl Session {
                 // atomically so any error (including after inline `:=` mutations) leaves zero
                 // partial state!
                 enum EvaluatedAssign<'a> {
-                    UserVar(String, Value),
+                    /// The variable, and the one that holds its new value meanwhile.
+                    UserVar(&'a str, String),
                     SysVar {
                         scope: SetScope,
                         name: &'a str,
@@ -6897,22 +6898,29 @@ impl Session {
                                 SetAssignmentTarget::UserVar(name),
                                 SetAssignmentValue::Expr(expr),
                             ) => {
-                                let val =
-                                    self.eval_tableless_expr(expr, params, "field list", false)?;
-                                evaluated
-                                    .push(EvaluatedAssign::UserVar(name.to_ascii_lowercase(), val));
+                                // The variables change when all values are known.
+                                let new_value = format!("\0{}", evaluated.len());
+                                let assign = Expr {
+                                    kind: ExprKind::AssignUserVar {
+                                        name: new_value.as_str().into(),
+                                        value: Box::new(expr.clone()),
+                                    },
+                                    span: expr.span,
+                                };
+                                self.eval_tableless_expr(&assign, params, "field list", false)?;
+                                evaluated.push(EvaluatedAssign::UserVar(name, new_value));
                             }
                             (SetAssignmentTarget::UserVar(name), SetAssignmentValue::Ident(w)) => {
-                                evaluated.push(EvaluatedAssign::UserVar(
-                                    name.to_ascii_lowercase(),
-                                    Value::Text(w.as_ref().to_owned()),
-                                ));
+                                let new_value = format!("\0{}", evaluated.len());
+                                let word = Value::Text(w.as_ref().to_owned());
+                                self.make_eval_ctx().set_user_var(&new_value, word, None);
+                                evaluated.push(EvaluatedAssign::UserVar(name, new_value));
                             }
                             (SetAssignmentTarget::UserVar(name), SetAssignmentValue::Default) => {
-                                evaluated.push(EvaluatedAssign::UserVar(
-                                    name.to_ascii_lowercase(),
-                                    Value::Null,
-                                ));
+                                let new_value = format!("\0{}", evaluated.len());
+                                self.make_eval_ctx()
+                                    .set_user_var(&new_value, Value::Null, None);
+                                evaluated.push(EvaluatedAssign::UserVar(name, new_value));
                             }
                             (
                                 SetAssignmentTarget::SysVar {
@@ -6952,12 +6960,14 @@ impl Session {
                         Vec::new();
                     let mut staged_persist_writes: Vec<crate::runtime_config::DynamicGlobalValue> =
                         Vec::new();
-                    let mut user_var_writes: Vec<(String, Value)> = Vec::new();
+                    let mut user_var_writes = Vec::new();
                     let mut stored_global_writes = Vec::new();
 
                     for entry in evaluated {
                         match entry {
-                            EvaluatedAssign::UserVar(key, val) => user_var_writes.push((key, val)),
+                            EvaluatedAssign::UserVar(name, new_value) => {
+                                user_var_writes.push((name, new_value));
+                            }
                             EvaluatedAssign::SysVar {
                                 scope: SetScope::Session,
                                 name,
@@ -7133,13 +7143,8 @@ impl Session {
                     self.autocommit = staged_autocommit;
                     if !user_var_writes.is_empty() {
                         let mut vars = self.user_vars.borrow_mut();
-                        for (key, val) in user_var_writes {
-                            // As in MySQL, a variable keeps every digit of a quotient.
-                            let val = match val {
-                                Value::Decimal(d) => Value::Decimal(d.unhidden()),
-                                other => other,
-                            };
-                            vars.insert(key, val);
+                        for (name, new_value) in user_var_writes {
+                            vars.rename(&new_value, name);
                         }
                     }
                     Ok(())
@@ -7419,7 +7424,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -8332,7 +8336,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &self.active_string_wire_params,
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: Collation::Utf8mb4Bin,
@@ -10740,7 +10743,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -10976,7 +10978,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -11808,7 +11809,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -12060,7 +12060,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -12145,7 +12144,6 @@ impl Session {
                     active_views: &[],
                     string_wire_params: &[],
                     user_vars: Some(&self.user_vars),
-                    file_byte_vars: None,
                     dml_target_db: None,
                     live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                     database_collation: db_coll,
@@ -12291,7 +12289,6 @@ impl Session {
                                 active_views: &[],
                                 string_wire_params: &[],
                                 user_vars: Some(&self.user_vars),
-                                file_byte_vars: None,
                                 dml_target_db: None,
                                 live_database: self
                                     .live_database_override
@@ -12361,7 +12358,6 @@ impl Session {
                                 active_views: &[],
                                 string_wire_params: &[],
                                 user_vars: Some(&self.user_vars),
-                                file_byte_vars: None,
                                 dml_target_db: None,
                                 live_database: self
                                     .live_database_override
@@ -13003,7 +12999,6 @@ impl Session {
                 active_views: &active_views,
                 string_wire_params: &[],
                 user_vars: None,
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: cat.database_collation(&target.db),
@@ -13660,7 +13655,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -14799,10 +14793,8 @@ impl Session {
             let mut warnings: Vec<WarningEntry> = Vec::new();
             let mut decoded_bytes: usize = 0;
             let num_insert_cols = plan.insert_col_indices.len();
-            let file_byte_vars = RefCell::new(HashSet::new());
             let mut ctx = self.make_eval_ctx();
             ctx.dml_target_db = Some(&plan.target_db);
-            ctx.file_byte_vars = Some(&file_byte_vars);
             ctx.now_utc_us = now_utc_us;
             let defaults_only = plan.set_slots.is_empty()
                 && plan
@@ -14884,11 +14876,7 @@ impl Session {
                                 row_vals[*col_slot] = load_field_for_column(val, col)?;
                             }
                             LoadDataSlot::UserVar(var_key) => {
-                                let is_raw = matches!(val, Value::Bytes(_));
-                                ctx.set_user_var(var_key, val);
-                                if is_raw {
-                                    file_byte_vars.borrow_mut().insert(var_key.clone());
-                                }
+                                ctx.set_user_var(var_key, val, None);
                             }
                         }
                     }
@@ -15254,7 +15242,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -15373,7 +15360,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -15509,7 +15495,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -15871,7 +15856,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(meta.db_name.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -16107,7 +16091,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -16231,7 +16214,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -16288,7 +16270,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -20441,7 +20422,6 @@ fn bind_view_filter_correlations(
         active_views: &[],
         string_wire_params: &[],
         user_vars: None,
-        file_byte_vars: None,
         dml_target_db: Some(from_db),
         live_database: None,
         database_collation: base_schema.default_collation,
@@ -22695,7 +22675,16 @@ fn validate_key_column_type(col: &ColumnDef, span: Option<Span>) -> Result<(), S
     }
 }
 
+/// How much a key part counts for [`MAX_KEY_BYTES`].
 fn estimate_index_col_bytes(col_type: ColumnType, prefix_len: Option<u32>) -> usize {
+    let characters = match (col_type, prefix_len) {
+        (ColumnType::Char(n) | ColumnType::Varchar(n), None)
+        | (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Some(n)) => n as usize,
+        _ => 0,
+    };
+    if characters.saturating_mul(4) > MAX_DECLARED_KEY_BYTES {
+        return MAX_KEY_BYTES + 1;
+    }
     // Account conservatively for 1-byte NULL tag, escaping/sort-key growth, and 2-byte terminator.
     match prefix_len {
         None => match col_type {
@@ -22860,7 +22849,7 @@ pub(crate) fn validate_index_key_parts(
     if kind == IndexKind::BTree && has_prefix_or_expr {
         let total_budget = byte_budget.saturating_add(estimate_table_locator_bytes(schema));
         if total_budget > MAX_KEY_BYTES {
-            return Err(SqlError::key_too_long(MAX_KEY_BYTES, first_span));
+            return Err(SqlError::key_too_long(MAX_DECLARED_KEY_BYTES, first_span));
         }
     }
 
@@ -23444,12 +23433,10 @@ fn validate_schema_key_uniqueness(
             if let Some(pk) = crate::storage::encode_raw_pk(schema, row).map_err(SqlError::from)?
                 && !seen.insert(pk)
             {
-                let disp = pk_cols
-                    .iter()
-                    .map(|&c| row[c].to_string())
-                    .collect::<Vec<_>>()
-                    .join("-");
-                return Err(SqlError::duplicate_primary_key(&schema.name, &disp));
+                return Err(SqlError::duplicate_primary_key(
+                    &schema.name,
+                    &key_text::primary_key(schema, row),
+                ));
             }
         }
     }
@@ -23462,7 +23449,7 @@ fn validate_schema_key_uniqueness(
             let (prefix, has_null) =
                 encode_index_prefix_for_def(schema, idx, row).map_err(SqlError::from)?;
             if !has_null && !seen.insert(prefix) {
-                let disp = format_index_key_display(schema, idx, row);
+                let disp = key_text::index_key(schema, idx, row);
                 return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
             }
         }
@@ -23899,21 +23886,6 @@ fn build_validated_index_def(
     })
 }
 
-fn format_index_tuple_display(row: &[Value], cols: &[usize]) -> String {
-    cols.iter()
-        .map(|&c| row[c].to_string())
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-fn format_index_key_display(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> String {
-    if !idx.is_plain_col_index() {
-        idx.render_key_parts_sql(schema)
-    } else {
-        format_index_tuple_display(row, &idx.columns)
-    }
-}
-
 pub(crate) fn validate_unique_backfill_rows(
     schema: &TableSchema,
     index: &IndexDef,
@@ -23929,7 +23901,7 @@ pub(crate) fn validate_unique_backfill_rows(
                 .map_err(SqlError::from)?;
         // MySQL 8.4: multiple NULLs in any unique-index key part are allowed!
         if !has_null && !seen.insert(prefix) {
-            let disp = format_index_key_display(schema, index, row);
+            let disp = key_text::index_key(schema, index, row);
             return Err(SqlError::duplicate_key(&schema.name, &index.name, &disp));
         }
     }
@@ -24409,6 +24381,7 @@ fn parent_has_tuple_persistent(
         pcol_indices.push(idx);
     }
     if pcol_indices.len() == 1
+        && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
         && let Ok(raw_pk) = encode_raw_pk_val(&pschema.columns[pcol_indices[0]], &tuple[0])
@@ -24418,6 +24391,7 @@ fn parent_has_tuple_persistent(
             .map_err(SqlError::from);
     }
     if !pcol_indices.is_empty()
+        && pschema.has_usable_pk()
         && pschema.pk_cols() == pcol_indices.as_slice()
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
     {
@@ -24473,6 +24447,10 @@ fn coerce_for_alter_column(
     let val = if matches!(val, Value::DateTime(_) | Value::Time(_)) && stores_times_as_text(col) {
         let value = sql_value_to_eval_value(val.clone());
         text = Value::Text(temporal_text(&value, from.temporal_fsp));
+        &text
+    } else if from.zerofill && stores_times_as_text(col) {
+        // As in MySQL, the zeros become part of the string.
+        text = Value::Text(from.format_value_text(val));
         &text
     } else {
         val
@@ -25055,7 +25033,7 @@ pub(crate) fn plan_modify_or_change_column(
                     byte_budget.saturating_add(estimate_table_locator_bytes(&new_schema));
                 if total_budget > MAX_KEY_BYTES {
                     return Err(SqlError::key_too_long(
-                        MAX_KEY_BYTES,
+                        MAX_DECLARED_KEY_BYTES,
                         Some(new_col_ast.name.span),
                     ));
                 }
@@ -25115,7 +25093,7 @@ pub(crate) fn plan_modify_or_change_column(
             if !seen_pks.insert(pk) {
                 return Err(SqlError::duplicate_primary_key(
                     &new_schema.name,
-                    &format_index_tuple_display(row, new_schema.pk_cols()),
+                    &key_text::primary_key(&new_schema, row),
                 ));
             }
         }
@@ -28569,7 +28547,7 @@ fn validate_set_null_unique_and_keys(
                 && !has_null
                 && !seen.insert(prefix)
             {
-                let disp = format_index_key_display(schema, idx, new_row);
+                let disp = key_text::index_key(schema, idx, new_row);
                 return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
             }
         }
@@ -30169,7 +30147,7 @@ fn stage_one_insert_row<'a>(
     {
         return Err(SqlError::duplicate_primary_key(
             &schema.name,
-            &format_index_tuple_display(&row, schema.pk_cols()),
+            &key_text::primary_key(schema, &row),
         ));
     }
 
@@ -30186,7 +30164,7 @@ fn stage_one_insert_row<'a>(
             build_secondary_index_key_for_def(layout_mode, schema, idx, &row, dummy_rid)
                 .map_err(SqlError::from)?;
         if idx.unique && !has_null && check_intra_batch_dups && !batch_uniques[i].insert(prefix) {
-            let disp = format_index_key_display(schema, idx, &row);
+            let disp = key_text::index_key(schema, idx, &row);
             return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
         }
     }
@@ -30819,7 +30797,7 @@ fn exec_insert_in_memory(
                 else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
-                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -30965,7 +30943,7 @@ fn exec_insert_in_memory(
                 }
                 return Err(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &format_index_tuple_display(row, schema.pk_cols()),
+                    &key_text::primary_key(&schema, row),
                 ));
             }
             for (i, idx) in schema.indexes.iter().enumerate() {
@@ -30981,7 +30959,7 @@ fn exec_insert_in_memory(
                     return Err(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
-                        &format_index_key_display(&schema, idx, row),
+                        &key_text::index_key(&schema, idx, row),
                     ));
                 }
             }
@@ -31054,7 +31032,7 @@ fn exec_insert_ignore_in_memory(
                 {
                     pre_dup = Some(SqlError::duplicate_primary_key(
                         &schema.name,
-                        &format_index_tuple_display(&proposed_row, schema.pk_cols()),
+                        &key_text::primary_key(schema, &proposed_row),
                     ));
                 }
                 if pre_dup.is_none() {
@@ -31069,7 +31047,7 @@ fn exec_insert_ignore_in_memory(
                             pre_dup = Some(SqlError::duplicate_key(
                                 &schema.name,
                                 &idx.name,
-                                &format_index_key_display(schema, idx, &proposed_row),
+                                &key_text::index_key(schema, idx, &proposed_row),
                             ));
                             break;
                         }
@@ -31123,7 +31101,7 @@ fn exec_insert_ignore_in_memory(
                 }
                 dup_err = Some(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &format_index_tuple_display(&proposed_row, schema.pk_cols()),
+                    &key_text::primary_key(schema, &proposed_row),
                 ));
             }
             if dup_err.is_none() {
@@ -31143,7 +31121,7 @@ fn exec_insert_ignore_in_memory(
                         dup_err = Some(SqlError::duplicate_key(
                             &schema.name,
                             &idx.name,
-                            &format_index_key_display(schema, idx, &proposed_row),
+                            &key_text::index_key(schema, idx, &proposed_row),
                         ));
                         break;
                     }
@@ -31823,7 +31801,7 @@ fn exec_insert_persistent(
                 else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
-                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -31955,7 +31933,7 @@ fn exec_insert_persistent(
             }
             return Err(SqlError::duplicate_primary_key(
                 &schema.name,
-                &format_index_tuple_display(row, schema.pk_cols()),
+                &key_text::primary_key(&schema, row),
             ));
         }
         for (i, idx) in schema.indexes.iter().enumerate() {
@@ -31976,7 +31954,7 @@ fn exec_insert_persistent(
                 return Err(SqlError::duplicate_key(
                     &schema.name,
                     &idx.name,
-                    &format_index_key_display(&schema, idx, row),
+                    &key_text::index_key(&schema, idx, row),
                 ));
             }
         }
@@ -32047,7 +32025,7 @@ fn exec_insert_ignore_persistent(
             {
                 pre_dup = Some(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &format_index_tuple_display(&proposed_row, schema.pk_cols()),
+                    &key_text::primary_key(schema, &proposed_row),
                 ));
             }
             if pre_dup.is_none() {
@@ -32067,7 +32045,7 @@ fn exec_insert_ignore_persistent(
                         pre_dup = Some(SqlError::duplicate_key(
                             &schema.name,
                             &idx.name,
-                            &format_index_key_display(schema, idx, &proposed_row),
+                            &key_text::index_key(schema, idx, &proposed_row),
                         ));
                         break;
                     }
@@ -32120,7 +32098,7 @@ fn exec_insert_ignore_persistent(
             }
             dup_err = Some(SqlError::duplicate_primary_key(
                 &schema.name,
-                &format_index_tuple_display(&proposed_row, schema.pk_cols()),
+                &key_text::primary_key(schema, &proposed_row),
             ));
         }
         if dup_err.is_none() {
@@ -32144,7 +32122,7 @@ fn exec_insert_ignore_persistent(
                     dup_err = Some(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
-                        &format_index_key_display(schema, idx, &proposed_row),
+                        &key_text::index_key(schema, idx, &proposed_row),
                     ));
                     break;
                 }
@@ -32806,7 +32784,6 @@ where
     if !pk_changed_any && !has_unique {
         return Ok(());
     }
-    let pk_cols = schema.pk_cols();
     let mut vacated_pk: HashSet<&'a [u8]> = HashSet::new();
     let mut occupied_pk: HashSet<&'a [u8]> = HashSet::new();
     let mut vacated_uniques: Vec<HashSet<Vec<u8>>> = if has_unique {
@@ -32833,7 +32810,7 @@ where
             if collides {
                 return Err(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &format_index_tuple_display(item.new_row, pk_cols),
+                    &key_text::primary_key(schema, item.new_row),
                 ));
             }
             if !occupied_pk.remove(old_pk) {
@@ -32866,7 +32843,7 @@ where
                         return Err(SqlError::duplicate_key(
                             &schema.name,
                             &idx.name,
-                            &format_index_key_display(schema, idx, item.new_row),
+                            &key_text::index_key(schema, idx, item.new_row),
                         ));
                     }
                 }
@@ -32924,7 +32901,7 @@ where
             {
                 return Err(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &format_index_tuple_display(it.new_row, pk_cols),
+                    &key_text::primary_key(schema, it.new_row),
                 ));
             }
         }
@@ -32967,7 +32944,7 @@ where
                     return Err(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
-                        &format_index_key_display(schema, idx, new_row),
+                        &key_text::index_key(schema, idx, new_row),
                     ));
                 }
             }
@@ -35089,7 +35066,7 @@ fn exec_insert_ignore_concurrent(
                     {
                         pre_dup = Some(SqlError::duplicate_primary_key(
                             &schema.name,
-                            &format_index_tuple_display(&proposed_row, schema.pk_cols()),
+                            &key_text::primary_key(schema, &proposed_row),
                         ));
                     }
                     if pre_dup.is_none() {
@@ -35115,7 +35092,7 @@ fn exec_insert_ignore_concurrent(
                                 pre_dup = Some(SqlError::duplicate_key(
                                     &schema.name,
                                     &idx.name,
-                                    &format_index_key_display(schema, idx, &proposed_row),
+                                    &key_text::index_key(schema, idx, &proposed_row),
                                 ));
                                 break;
                             }
@@ -35214,7 +35191,7 @@ fn exec_insert_ignore_concurrent(
                         }
                         IgnoreProbe::SkipWithWarning(SqlError::duplicate_primary_key(
                             &schema.name,
-                            &format_index_tuple_display(&proposed_row, schema.pk_cols()),
+                            &key_text::primary_key(schema, &proposed_row),
                         ))
                     } else {
                         let mut dup_err: Option<SqlError> = None;
@@ -35245,7 +35222,7 @@ fn exec_insert_ignore_concurrent(
                                 dup_err = Some(SqlError::duplicate_key(
                                     &schema.name,
                                     &idx.name,
-                                    &format_index_key_display(schema, idx, &proposed_row),
+                                    &key_text::index_key(schema, idx, &proposed_row),
                                 ));
                                 break;
                             }
@@ -35884,7 +35861,7 @@ fn exec_insert_concurrent(
                 let QueryOutput::Rows { columns, mut rows } = out else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
-                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
                     rows,
@@ -36055,7 +36032,7 @@ fn exec_insert_concurrent(
                         }
                         return Err(SqlError::duplicate_primary_key(
                             &schema.name,
-                            &format_index_tuple_display(&entry.row, schema.pk_cols()),
+                            &key_text::primary_key(&schema, &entry.row),
                         ));
                     }
                     for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -36083,7 +36060,7 @@ fn exec_insert_concurrent(
                             return Err(SqlError::duplicate_key(
                                 &schema.name,
                                 &idx.name,
-                                &format_index_key_display(&schema, idx, &entry.row),
+                                &key_text::index_key(&schema, idx, &entry.row),
                             ));
                         }
                     }
@@ -36765,7 +36742,7 @@ fn exec_insert_concurrent(
                             {
                                 return Err(SqlError::duplicate_primary_key(
                                     &schema.name,
-                                    &format_index_tuple_display(&updated_row, schema.pk_cols()),
+                                    &key_text::primary_key(&schema, &updated_row),
                                 ));
                             }
                             if unique_changed {
@@ -36788,8 +36765,7 @@ fn exec_insert_concurrent(
                                             &excluded,
                                         )?
                                     {
-                                        let disp =
-                                            format_index_key_display(&schema, idx, &updated_row);
+                                        let disp = key_text::index_key(&schema, idx, &updated_row);
                                         return Err(SqlError::duplicate_key(
                                             &schema.name,
                                             &idx.name,
@@ -38724,6 +38700,7 @@ fn parent_has_tuple_concurrent(
         return Ok(false);
     };
     if pcol_indices.len() == 1
+        && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
         && let Ok(raw_pk) = encode_raw_pk_val(&pschema.columns[pcol_indices[0]], &tuple[0])
@@ -38732,6 +38709,7 @@ fn parent_has_tuple_concurrent(
         return pk_exists_in_concurrent_tx(cat, tx, ptid, &pkey, &raw_pk, &empty_excl);
     }
     if !pcol_indices.is_empty()
+        && pschema.has_usable_pk()
         && pschema.pk_cols() == pcol_indices.as_slice()
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
     {
@@ -40775,7 +40753,7 @@ fn exec_locking_select_general(
     // commits while we wait on a row lock (`sc.mvcc().visible_seq()` advances), we can cleanly
     // re-materialize CTEs against the freshly committed state without double-applying `@var :=`
     // assignments; when no concurrent commit occurs, CTEs stay materialized once across passes.
-    let saved_user_vars: Option<HashMap<String, Value>> = if !stmt.ctes.is_empty() {
+    let saved_user_vars: Option<UserVars> = if !stmt.ctes.is_empty() {
         ctx.user_vars.map(|uv| uv.borrow().clone())
     } else {
         None
@@ -45337,7 +45315,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &[],
             user_vars: None,
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: None,
             database_collation: self.active_database_collation(),
@@ -45999,6 +45976,7 @@ impl Session {
                     let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
                         zero_div_warn: env.zero_div_warn,
                         zero_div_error: env.zero_div_error,
+                        time_truncate: env.time_truncate,
                         ..crate::stmt_env::get()
                     });
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
@@ -46084,11 +46062,14 @@ impl Session {
                             }
                             TriggerSetTarget::UserVar { name, value, .. } => {
                                 self.check_trigger_expr_privileges(value)?;
-                                let val =
-                                    self.eval_trigger_scalar_expr(value, "trigger SET", false)?;
-                                self.user_vars
-                                    .borrow_mut()
-                                    .insert(name.to_ascii_lowercase(), val);
+                                let assign = Expr {
+                                    kind: ExprKind::AssignUserVar {
+                                        name: name.as_ref().into(),
+                                        value: Box::new(value.clone()),
+                                    },
+                                    span: value.span,
+                                };
+                                self.eval_trigger_scalar_expr(&assign, "trigger SET", false)?;
                             }
                             TriggerSetTarget::New {
                                 column,
@@ -46715,7 +46696,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -46876,7 +46856,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &self.active_string_wire_params,
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: Some(target_db),
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -46902,7 +46881,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -47244,7 +47222,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -47552,7 +47529,7 @@ impl Session {
                         if !rows.is_empty() && columns.len() != target_indices.len() {
                             return Err(SqlError::column_count_mismatch(1));
                         }
-                        assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                        assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                         rows
                     }
                 }
@@ -47591,23 +47568,13 @@ impl Session {
                 for (idx, mut vals) in raw_rows.into_iter().enumerate() {
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
-                        let file_byte_vars = RefCell::new(
-                            input
-                                .names
-                                .iter()
-                                .zip(&row)
-                                .filter(|(_, value)| matches!(value, Value::Bytes(_)))
-                                .map(|(name, _)| name.clone())
-                                .collect(),
-                        );
                         add_load_payload_bytes(&mut prepared_bytes, &row)?;
-                        sess.user_vars
-                            .borrow_mut()
-                            .extend(input.names.iter().cloned().zip(row));
                         let mut ctx = sess.make_eval_ctx();
+                        for (name, value) in input.names.iter().zip(row) {
+                            ctx.set_user_var(name, value, None);
+                        }
                         ctx.now_utc_us = input.now_utc_us;
                         ctx.dml_target_db = Some(&input.plan.target_db);
-                        ctx.file_byte_vars = Some(&file_byte_vars);
                         apply_load_assignments(input.stmt, input.plan, &mut vals, idx + 1, ctx)?;
                         add_load_payload_bytes(&mut prepared_bytes, &vals)?;
                     }
@@ -48100,7 +48067,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -48247,7 +48213,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -48403,7 +48368,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -48848,7 +48812,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &sess.active_string_wire_params,
                 user_vars: Some(&sess.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: sess.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -49627,7 +49590,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &sess.active_string_wire_params,
                 user_vars: Some(&sess.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: sess.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,

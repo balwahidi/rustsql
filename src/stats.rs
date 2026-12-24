@@ -301,6 +301,19 @@ fn canonical_stats_key(val: &Value, collation: Collation) -> Vec<u8> {
     key
 }
 
+impl TableStats {
+    /// Sorts the bounds of the histograms of texts again, after their collation changed its order.
+    pub(crate) fn sort_bounds(&mut self, schema: &TableSchema) {
+        for (column, stats) in schema.columns.iter().zip(&mut self.columns) {
+            if !column.collation.is_binary() {
+                stats
+                    .histogram_bounds
+                    .sort_by(|a, b| cmp_stats_values(a, b, column.collation));
+            }
+        }
+    }
+}
+
 fn cmp_stats_values(a: &Value, b: &Value, collation: Collation) -> Ordering {
     // Handle NaN deterministically so slice::sort_by always obeys strict weak ordering.
     match (a, b) {

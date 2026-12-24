@@ -91,6 +91,7 @@ pub(super) fn decode(
             comment: reader.text()?,
             charset: reader.collation()?,
             indexes: Vec::new(),
+            ..TableExtra::default()
         };
         for _ in 0..reader.number(4)? {
             let name = reader.text()?;

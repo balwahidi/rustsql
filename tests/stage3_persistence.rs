@@ -1324,13 +1324,13 @@ fn persistent_pk_update_collision_and_key_too_large_fail_atomically() {
             }
         );
 
-        // VARCHAR primary key > MAX_KEY_BYTES (1536) fails closed with ErrorCategory::Storage
+        // VARCHAR primary key > MAX_KEY_BYTES (3500) fails closed with ErrorCategory::Storage
         // BEFORE mutating earlier rows in a multi-row INSERT!
         session
-            .execute_one("CREATE TABLE wide_pk (k VARCHAR(2048) PRIMARY KEY, v INT NOT NULL);")
+            .execute_one("CREATE TABLE wide_pk (k VARCHAR(4096) PRIMARY KEY, v INT NOT NULL);")
             .unwrap();
         let ok_key = "valid-key".to_owned();
-        let huge_key = "K".repeat(1600);
+        let huge_key = "K".repeat(3600);
         let err = session
             .execute_with_params(
                 "INSERT INTO wide_pk (k, v) VALUES (?, 1), (?, 2);",

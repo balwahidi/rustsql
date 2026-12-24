@@ -38,6 +38,8 @@ pub(super) struct ArgType<'e, 'a> {
     pub collation: DerivedCollation,
     /// Fractional digits of a temporal argument.
     pub fsp: u8,
+    /// The format of `STR_TO_DATE`, if it is constant.
+    pub format: Option<String>,
 }
 
 impl ArgType<'_, '_> {
@@ -258,6 +260,8 @@ pub(super) trait CompiledArgs<'a> {
     fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError>;
     /// The enclosing query.
     fn outer(&self) -> Option<&OuterCtx<'_>>;
+    /// The digits of an argument that is a `ZEROFILL` column.
+    fn zerofill(&self, i: usize) -> Option<u8>;
     /// The type of a result that is one of the arguments from `first` on.
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError>;
 }
@@ -309,7 +313,15 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         Ok(self.string_operand(i, v))
     }
 
-    fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
+    pub(super) fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
+        if let Some(compiled) = self.compiled
+            && matches!(v, EvalValue::Int(_) | EvalValue::UInt(_))
+        {
+            return match compiled.zerofill(i) {
+                Some(width) => zerofill::fill(v, width),
+                None => v,
+            };
+        }
         let subq = self.subq.as_deref();
         as_string_operand(
             &self.args[i],
@@ -343,7 +355,14 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         digits: Digits,
     ) -> Result<EvalValue<'a>, SqlError> {
         if let Some(compiled) = self.compiled {
-            if !is_converted(&value) {
+            if !is_converted(&value)
+                && !is_of_another_kind(
+                    &value,
+                    (first..self.args.len())
+                        .filter(|&i| i != chosen && !is_plain_literal(&self.args[i]))
+                        .map(|i| compiled.collation(i)),
+                )
+            {
                 return Ok(value);
             }
             let result = compiled.result_type(first, digits)?;
@@ -385,7 +404,11 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
 
     /// The string form of the value of argument `i`.
     pub(super) fn text_of(&self, i: usize, v: &EvalValue<'_>) -> String {
-        if let EvalValue::DateTime(_) | EvalValue::Time(_) = v {
+        if let EvalValue::DateTime(_)
+        | EvalValue::Time(_)
+        | EvalValue::Int(_)
+        | EvalValue::UInt(_) = v
+        {
             let text = self.string_operand(i, v.clone());
             return argument_text(&self.args[i], &text).into_owned();
         }

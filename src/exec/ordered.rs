@@ -628,7 +628,9 @@ fn keys_of(bt: &BoundTable) -> Vec<Key> {
 /// Whether rows that agree on `cols` are one row.
 fn identifies_a_row(schema: &TableSchema, cols: &BTreeSet<usize>) -> bool {
     let pk_cols = schema.pk_cols();
-    (!pk_cols.is_empty() && pk_cols.iter().all(|c| cols.contains(c)))
+    (!pk_cols.is_empty()
+        && schema.repeated_rows().is_empty()
+        && pk_cols.iter().all(|c| cols.contains(c)))
         || schema.indexes.iter().any(|idx| {
             idx.unique
                 && !idx.has_expr_part()
@@ -687,6 +689,7 @@ fn key_range(
     if key.index.is_none() && schema.pk_cols().len() == 1 {
         let col = &schema.columns[key.cols[0]];
         let bound = |limit: Option<&(Value, bool)>| match limit {
+            Some((v, _)) if !can_bound(col, v) => None,
             Some((v, inclusive)) => encode_raw_pk_val(col, v)
                 .ok()
                 .map(|k| Some((k, *inclusive))),
@@ -709,6 +712,9 @@ fn key_range(
     }
     let col = &schema.columns[key.cols[fixed]];
     let with = |value: &Value| {
+        if !can_bound(col, value) {
+            return None;
+        }
         let mut k = prefix.clone();
         encode_index_col(&mut k, col, value).ok().map(|()| k)
     };

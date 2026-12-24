@@ -116,13 +116,8 @@ fn add_primary_key(
         }
         let key = crate::storage::encode_raw_pk(&keyed, row).map_err(SqlError::from)?;
         if !seen.insert(key) {
-            let shown = keyed
-                .pk_columns
-                .iter()
-                .map(|&c| row[c].to_string())
-                .collect::<Vec<_>>()
-                .join("-");
-            return Err(SqlError::duplicate_key(&keyed.name, "PRIMARY", &shown));
+            let shown = super::key_text::primary_key(&keyed, row);
+            return Err(SqlError::duplicate_primary_key(&keyed.name, &shown));
         }
     }
     Ok(Reshape::Rows(keyed, rows))

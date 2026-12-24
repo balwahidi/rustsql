@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::catalog::{ColumnDef, IndexDef, IndexKeyPart};
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, SqlError};
+use crate::storage::text_key::{chars, text_key};
 use crate::types::{
     ColumnType, DecimalVal, MAX_DECIMAL_SCALE, Value, bit_to_be_bytes, format_time_fsp,
     normalize_f32, normalize_f64,
@@ -31,12 +32,18 @@ pub const SUPERBLOCK_MAGIC_OFFSET: usize = 32;
 pub const SUPERBLOCK_VERSION_OFFSET: usize = 40;
 pub const SUPERBLOCK_PAGE_SIZE_OFFSET: usize = 44;
 
-/// Maximum B+ tree key length in bytes (guarantees >= 5 internal keys or >= 2 max inline leaf
-/// cells per 8 KiB page so every node split always succeeds).
-pub const MAX_KEY_BYTES: usize = 1536;
+/// The longest key that an index may be defined for, in bytes of its columns.
+pub const MAX_DECLARED_KEY_BYTES: usize = 3072;
+
+/// Maximum B+ tree key length in bytes, with what separates the columns of a key and with the locator
+/// of its row. An 8 KiB page has room for two of the largest cells, so every node split succeeds.
+pub const MAX_KEY_BYTES: usize = 3500;
 
 /// Values larger than this threshold spill into `PageType::Overflow` page chains.
 pub const MAX_INLINE_VALUE_BYTES: usize = 2000;
+
+/// So do the values of longer keys if both have more bytes than this.
+pub const MAX_INLINE_CELL_BYTES: usize = 3536;
 
 /// Prefix bytes stored inline inside the leaf cell when a value overflows.
 pub const OVERFLOW_INLINE_PREFIX: usize = 128;
@@ -1113,7 +1120,7 @@ pub fn encode_index_col_with_prefix(
                 None => s.as_str(),
             };
             out.push(INDEX_NON_NULL_PREFIX);
-            let key = collation.sort_key(truncated);
+            let key = text_key(collation, truncated, chars(col_type, prefix_len));
             encode_escaped_bytes(out, key.as_ref());
             Ok(())
         }

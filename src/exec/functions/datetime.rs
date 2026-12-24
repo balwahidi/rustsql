@@ -697,11 +697,13 @@ pub(in crate::exec) struct DateFormat {
     /// Whether the result has a date and a time.
     date: bool,
     time: bool,
+    /// Whether the time has fraction digits.
+    micro: bool,
 }
 
 impl DateFormat {
-    /// The parts of a format that is not a literal do not decide the type of the result.
-    pub(in crate::exec) fn new(format: &str, is_literal: bool) -> Self {
+    /// The parts of a format that is not constant do not decide the type of the result.
+    pub(in crate::exec) fn new(format: &str, is_constant: bool) -> Self {
         let mut parts = Vec::with_capacity(format.len());
         let mut chars = format.chars();
         while let Some(c) = chars.next() {
@@ -713,12 +715,17 @@ impl DateFormat {
                 c => FormatPart::Literal(c),
             });
         }
-        let (date, time, _) = if is_literal {
+        let (date, time, micro) = if is_constant {
             format_kinds(format)
         } else {
             (true, true, true)
         };
-        Self { parts, date, time }
+        Self {
+            parts,
+            date,
+            time,
+            micro,
+        }
     }
 
     /// `STR_TO_DATE(value, format)`
@@ -760,6 +767,9 @@ impl DateFormat {
                 let mut s = format!("{:04}-{:02}-{:02}", p.year, p.month, p.day);
                 if self.time {
                     let _ = write!(s, " {:02}:{:02}:{:02}", p.hour, p.minute, p.second);
+                    if self.micro {
+                        let _ = write!(s, ".{:06}", p.micro);
+                    }
                 }
                 text_value(s)
             }
@@ -932,8 +942,39 @@ fn eval_str_to_date<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue
     if matches!(value, EvalValue::Null) || matches!(fmt, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
-    let is_literal = matches!(call.args[1].kind, ExprKind::StrLit(_));
-    Ok(DateFormat::new(&eval_value_text(&fmt), is_literal).read(&value, call.ctx))
+    let is_constant = matches!(call.args[1].kind, ExprKind::StrLit(_))
+        || constant_format(&call.args[1], call.ctx, call.params).is_some();
+    Ok(DateFormat::new(&eval_value_text(&fmt), is_constant).read(&value, call.ctx))
+}
+
+/// The format of a `STR_TO_DATE` that is the same for all rows, which decides the type.
+pub(in crate::exec) fn constant_format(
+    expr: &Expr<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Option<String> {
+    if let ExprKind::StrLit(s) = &expr.kind {
+        return Some(s.to_string());
+    }
+    // `(SELECT '%Y')` is its result.
+    if let ExprKind::ScalarSubquery(query) = &expr.kind
+        && let QueryBody::Select(select) = &**query
+        && let SelectStmt {
+            from: None,
+            where_clause: None,
+            having: None,
+            limit: None,
+            ..
+        } = &**select
+        && let [SelectProjectionItem::Expr { expr, .. }] = select.projection.as_slice()
+    {
+        return constant_format(expr, ctx, params);
+    }
+    if scan::varies(expr) || scan::expr_any(expr, &|k| matches!(k, ExprKind::Placeholder(_))) {
+        return None;
+    }
+    let value = eval_scalar_expr_with_store(expr, None, ctx, params, "field list", false).ok()?;
+    (value != Value::Null).then(|| eval_value_to_string(&value_to_eval(&value)))
 }
 
 fn eval_format<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
@@ -1636,9 +1677,14 @@ fn now<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlErro
 // Casts and precision
 // ---------------------------------------------------------------------------
 
-/// `us` rounded half away from zero to `fsp` digits.
+/// `us` rounded half away from zero to `fsp` digits, or cut in the mode
+/// `TIME_TRUNCATE_FRACTIONAL`.
 pub(in crate::exec) fn round_to(us: i64, fsp: u8) -> i64 {
     let step = 10i64.pow(6 - u32::from(fsp.min(6)));
+    let env = crate::stmt_env::get();
+    if env.time_truncate && !env.stored_expression {
+        return us - us % step;
+    }
     let half = if us < 0 { -(step / 2) } else { step / 2 };
     (us + half) / step * step
 }
@@ -2072,10 +2118,8 @@ pub(super) const FUNCTIONS: &[Function] = &[
         2,
         2,
         |a| {
-            let (date, time, micro) = match &a[1].expr.kind {
-                ExprKind::StrLit(s) => format_kinds(s),
-                _ => (true, true, true),
-            };
+            let format = a[1].format.as_deref();
+            let (date, time, micro) = format.map_or((true, true, true), format_kinds);
             let fsp = if micro { 6 } else { 0 };
             Ok(match (date, time) {
                 (_, false) => date_type()?,
