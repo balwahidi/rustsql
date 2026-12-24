@@ -7404,7 +7404,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             } else {
                 ""
             };
-            let col_list = idx.render_key_parts_sql(&schema);
+            let col_list = idx.render_key_parts_sql(schema);
             let _ = writeln!(
                 out,
                 "CREATE {prefix_kw}INDEX {} ON {} ({col_list});",

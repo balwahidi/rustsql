@@ -34749,6 +34749,8 @@ fn eval_hash_probe_keys(
     Ok(())
 }
 
+// The merge of two branches that each added a parameter.
+#[allow(clippy::too_many_arguments)]
 fn execute_base_access(
     store: &mut QueryStore<'_>,
     bt: &BoundTable,

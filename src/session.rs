@@ -2898,7 +2898,7 @@ impl Session {
                 self.record_error_warning(&err);
                 return Err(err);
             }
-            let _stmt_table_locks = match self.acquire_stmt_table_locks(&stmt) {
+            let _stmt_table_locks = match self.acquire_stmt_table_locks(stmt) {
                 Ok(g) => g,
                 Err(err) => {
                     self.last_info = None;
