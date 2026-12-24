@@ -279,9 +279,11 @@ pub(super) fn eval_row_reading_columns(
             if col.auto_increment {
                 make_zero_int_for_col(col.col_type)
             } else if is_required_column(schema, idx) {
-                ignored_default(col).unwrap_or(Value::Null)
+                omitted_default(col).unwrap_or(Value::Null)
             } else {
-                schema.column_default(idx).cloned().unwrap_or(Value::Null)
+                schema
+                    .column_default(idx)
+                    .map_or(Value::Null, Cow::into_owned)
             }
         })
         .collect();
@@ -421,7 +423,7 @@ impl Session {
         };
         self.last_info = Some(format!(
             "Records: {records}  Duplicates: {duplicates}  Warnings: {}",
-            self.last_warnings.len()
+            self.last_warnings.len() + crate::stmt_env::warning_count()
         ));
     }
 }

@@ -132,10 +132,13 @@ pub(super) fn literal_default(
 ) -> Result<EvalValue<'static>, SqlError> {
     let column = &schema.columns[index];
     if let Some(value) = schema.column_default(index) {
-        return Ok(value_to_eval(value).into_owned());
+        return Ok(value_to_eval(&value).into_owned());
     }
     if column.default_expr().is_some() {
         return Err(no_default_function(span));
+    }
+    if column.has_no_default() {
+        return Err(has_no_default(column, span));
     }
     if column.auto_increment {
         return Ok(EvalValue::Int(0));

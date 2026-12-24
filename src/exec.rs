@@ -5,14 +5,14 @@ mod choices;
 mod column_rules;
 mod conditions;
 mod constants;
-mod convert;
+pub(crate) mod convert;
 mod correlated;
 mod default_exprs;
 mod derived;
 mod first_rows;
 mod functions;
 mod hints;
-mod ignore;
+pub(crate) mod ignore;
 mod json_table;
 pub(crate) mod lock_clauses;
 mod non_strict;
@@ -36,7 +36,7 @@ mod written_tables;
 pub use written_tables::NamedColumn;
 
 use self::conditions::Conditions;
-pub(crate) use self::ignore::{coerce_dml, ignored_default};
+pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
 pub use self::param_types::ParamType;
 pub(crate) use self::param_types::bind_param_types;
@@ -5350,6 +5350,7 @@ pub fn coerce_for_column(
     row_num: usize,
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
+    let val = convert::for_time_column(val, col, row_num, strict_mode);
     if strict_mode {
         return coerce_column_value(val, col, row_num, true);
     }
@@ -5735,7 +5736,8 @@ fn coerce_to_column_type(
             };
             if col.col_type == ColumnType::Timestamp
                 && strict_mode
-                && !(1_000_000..=TIMESTAMP_MAX_US).contains(&us)
+                && !(1_000_000..=TIMESTAMP_MAX_US)
+                    .contains(&us.saturating_sub(crate::stmt_env::tz_offset_us()))
             {
                 return Err(SqlError::new(
                     ErrorCategory::TypeError,
@@ -15017,7 +15019,7 @@ fn number_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> 
     }))
 }
 
-fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
+pub(crate) fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
     match val {
         Value::Null => EvalValue::Null,
         Value::TinyInt(v) => EvalValue::Int(i128::from(*v)),

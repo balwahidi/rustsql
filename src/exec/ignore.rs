@@ -29,6 +29,7 @@ pub fn coerce_dml(
     if !ctx.config.functions.ignores_errors() {
         return coerce_for_column(val, col, row_num, strict_mode);
     }
+    let val = super::convert::for_time_column(val, col, row_num, false);
     let error = match coerce_for_column(val.clone(), col, row_num, true) {
         Ok(value) => return Ok(value),
         Err(error) => error,
@@ -91,6 +92,15 @@ pub fn ignored_default(col: &ColumnDef) -> Option<Value> {
     coerce_for_column(zero, col, 1, true).ok()
 }
 
+/// What a column without a default stores when nothing names it and the statement goes on.
+pub fn omitted_default(col: &ColumnDef) -> Option<Value> {
+    if col.not_null {
+        ignored_default(col)
+    } else {
+        Some(Value::Null)
+    }
+}
+
 /// The error for a string that a column of numbers cannot take.
 pub(super) fn no_number(text: &str, col: &ColumnDef, row_num: usize) -> SqlError {
     match numeric_kind(col.col_type) {
@@ -127,7 +137,7 @@ fn numeric_kind(col_type: ColumnType) -> Option<&'static str> {
 }
 
 /// The longest start of `text` that reads as a number.
-fn numeric_prefix(text: &str) -> &str {
+pub(crate) fn numeric_prefix(text: &str) -> &str {
     let text = text.trim();
     let bytes = text.as_bytes();
     let digits = |from: usize| {
