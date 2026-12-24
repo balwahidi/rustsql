@@ -2554,7 +2554,7 @@ fn round2_audit_regressions() {
         );
     }
 
-    // #6: Composite UNIQUE (a, (LOWER(b))) duplicate-key 1062 message includes expression key part.
+    // #6: Composite UNIQUE (a, (LOWER(b))) duplicate-key 1062 message shows the value of the expression.
     {
         let mut s = Session::new();
         exec_ok(
@@ -2571,21 +2571,14 @@ fn round2_audit_regressions() {
             .execute_one("INSERT INTO r2_comp VALUES (2, 10, 'HELLO')")
             .unwrap_err();
         assert_eq!(err.errno, 1062, "unexpected err: {err:?}");
-        assert!(
-            err.message.to_ascii_lowercase().contains("lower"),
-            "1062 message should include expression part, got: {}",
-            err.message
-        );
+        let expected = "Duplicate entry '10-hello' for key 'r2_comp.uq_ab'";
+        assert_eq!(err.message, expected);
         exec_ok(&mut s, "INSERT INTO r2_comp VALUES (2, 10, 'World')");
         let err_upd = s
             .execute_one("UPDATE r2_comp SET b = 'hello' WHERE id = 2")
             .unwrap_err();
         assert_eq!(err_upd.errno, 1062, "unexpected err: {err_upd:?}");
-        assert!(
-            err_upd.message.to_ascii_lowercase().contains("lower"),
-            "UPDATE 1062 message should include expression part, got: {}",
-            err_upd.message
-        );
+        assert_eq!(err_upd.message, expected);
     }
 
     // #7: admin::preview_alter rewrites generated column and functional index expr_sql on RENAME.
@@ -2619,7 +2612,7 @@ fn round2_audit_regressions() {
         assert!(p_tbl.safe_to_execute, "{p_tbl:?}");
     }
 
-    // #8: ROUND(d, -(-2)) preserves decimal scale 2 (no false 1062) and validate_schema_key_uniqueness uses prefix display.
+    // #8: ROUND(d, -(-2)) preserves decimal scale 2 (no false 1062) and validate_schema_key_uniqueness shows the prefix of the value.
     {
         let mut s = Session::new();
         exec_ok(&mut s, "CREATE DATABASE r2f");
@@ -2656,10 +2649,9 @@ fn round2_audit_regressions() {
             .execute_one("ALTER TABLE r2_pfx_coll CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
             .unwrap_err();
         assert_eq!(err_coll.errno, 1062, "unexpected err: {err_coll:?}");
-        assert!(
-            err_coll.message.contains("`s`(2)"),
-            "expected prefix display `s`(2), got: {}",
-            err_coll.message
+        assert_eq!(
+            err_coll.message,
+            "Duplicate entry 'AB' for key 'r2_pfx_coll.uq_pfx'"
         );
     }
 }

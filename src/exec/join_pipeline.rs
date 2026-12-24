@@ -1895,6 +1895,7 @@ pub(super) fn run_join<'q>(
                         .is_none_or(|(_, has_local, has_history, _)| !has_local && !has_history);
                     let reads_entries = *covering
                         && unchanged
+                        && !read_log::recording()
                         && matches!(env.store, QueryStore::Persistent { .. })
                         && key_elsewhere(&bt.table_name).is_none()
                         && !bt.schema.has_virtual_column();

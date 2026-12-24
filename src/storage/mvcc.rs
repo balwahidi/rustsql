@@ -786,6 +786,13 @@ struct JournalEntry {
     prev: Option<RowMutation>,
 }
 
+impl WriteBufferSavepoint {
+    /// Where the changes after it begin, for [`TxWriteBuffer::first_changes`].
+    pub fn mark(&self) -> usize {
+        self.journal_len
+    }
+}
+
 impl JournalEntry {
     fn approx_bytes(&self) -> usize {
         self.prev
@@ -1191,12 +1198,40 @@ impl TxWriteBuffer {
         self.forget_journal_if_unused();
     }
 
-    /// Rolls back ONLY the changes and newly-acquired locks of the failing statement, keeping all
-    /// earlier statements in the same transaction completely intact.
-    pub fn rollback_statement(&mut self, tx_id: u64, lock_mgr: &RowLockManager) {
-        let Some(sp) = self.savepoint.take() else {
-            return;
-        };
+    /// Where the changes of the active statement begin, for [`Self::first_changes`].
+    pub fn statement_mark(&self) -> Option<usize> {
+        let savepoint = self.savepoint.as_ref()?;
+        (!savepoint.was_empty).then_some(savepoint.journal_len)
+    }
+
+    /// Keys of the rows of a table that were as committed at `mark`, or at the start of the
+    /// transaction, and are not any more.
+    pub fn first_changes(&self, table_id: u32, mark: Option<usize>) -> Vec<Vec<u8>> {
+        let committed = |key: &&Vec<u8>| !is_synthetic_heap_key(key);
+        match mark {
+            Some(mark) => (self.journal.iter().skip(mark))
+                .filter(|entry| entry.table_id == table_id && entry.prev.is_none())
+                .map(|entry| &entry.key)
+                .filter(committed)
+                .cloned()
+                .collect(),
+            None => (self.tables.get(&table_id).into_iter())
+                .flat_map(BTreeMap::keys)
+                .filter(committed)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Undoes the changes of the active statement so that it can run again. It keeps its locks.
+    pub fn restart_statement(&mut self) {
+        if let Some(sp) = self.savepoint.take() {
+            self.undo_statement(&sp);
+            self.savepoint = Some(sp);
+        }
+    }
+
+    fn undo_statement(&mut self, sp: &LogicalStatementSavepoint) {
         if sp.was_empty {
             self.tables.clear();
             self.indexes
@@ -1208,9 +1243,18 @@ impl TxWriteBuffer {
         } else {
             self.undo_to(sp.journal_len);
         }
-        self.forget_journal_if_unused();
         self.approx_bytes = sp.prev_approx_bytes;
         self.next_heap_seq = sp.prev_next_heap_seq;
+    }
+
+    /// Rolls back ONLY the changes and newly-acquired locks of the failing statement, keeping all
+    /// earlier statements in the same transaction completely intact.
+    pub fn rollback_statement(&mut self, tx_id: u64, lock_mgr: &RowLockManager) {
+        let Some(sp) = self.savepoint.take() else {
+            return;
+        };
+        self.undo_statement(&sp);
+        self.forget_journal_if_unused();
         for lk in sp.stmt_acquired_locks.iter().rev() {
             lock_mgr.release_key(tx_id, lk);
         }

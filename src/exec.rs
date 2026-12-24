@@ -15,6 +15,7 @@ mod ordered;
 pub(crate) mod other_tables;
 mod outer_aggregates;
 mod param_types;
+pub(crate) mod read_log;
 mod result_type;
 mod rollup;
 mod row_subquery;
@@ -29,6 +30,7 @@ pub(crate) use self::ignore::{coerce_dml, ignored_default};
 pub use self::json_table::JsonTablePlan;
 pub use self::param_types::ParamType;
 pub(crate) use self::param_types::bind_param_types;
+use self::read_log::RowLimits;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
@@ -840,6 +842,9 @@ impl<'a> QueryStore<'a> {
         else {
             return Ok(None);
         };
+        if read_log::recording() {
+            return Ok(None);
+        }
         let roots = store
             .resolve_pk_lookup(*overlay, name)
             .map_err(SqlError::from)?;
@@ -892,6 +897,9 @@ impl<'a> QueryStore<'a> {
         else {
             return Ok(None);
         };
+        if read_log::recording() {
+            return Ok(None);
+        }
         let roots = store
             .resolve_sec_lookup(*overlay, name, idx_pos)
             .map_err(SqlError::from)?;
@@ -1057,6 +1065,7 @@ impl<'a> QueryStore<'a> {
         {
             return row;
         }
+        read_log::note_key(name, raw_pk);
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)? {
             if has_local
                 && let Some(wb) = snap.write_buf
@@ -1228,6 +1237,19 @@ impl<'a> QueryStore<'a> {
             )
         }) {
             return rows;
+        }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit,
+            };
+            let all = start.is_none() && end.is_none();
+            return log.read(self, name, all, limits, |store, l| {
+                store.pk_range_projected(
+                    name, start, start_inc, end, end_inc, false, l.needed, l.filter, l.limit,
+                )
+            });
         }
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
@@ -1485,6 +1507,35 @@ impl<'a> QueryStore<'a> {
         }) {
             return rows;
         }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit: limit.filter(|_| !prefix_group_limit),
+            };
+            let all = start.is_none() && end.is_none();
+            return log.read(self, name, all, limits, |store, l| {
+                // Without the filter, a limit of rows for each value is not one of rows read.
+                let limit = if prefix_group_limit && l.filter == filter {
+                    limit
+                } else {
+                    l.limit
+                };
+                store.sec_range_projected(
+                    name,
+                    idx_pos,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    false,
+                    l.needed,
+                    l.filter,
+                    limit,
+                    prefix_group_limit,
+                )
+            });
+        }
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1569,6 +1620,22 @@ impl<'a> QueryStore<'a> {
         }) {
             return count;
         }
+        if read_log::recording() {
+            let rows = self.sec_range_projected(
+                name,
+                idx_pos,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                false,
+                Some(0),
+                None,
+                None,
+                false,
+            )?;
+            return Ok(rows.len() as u64);
+        }
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1620,6 +1687,20 @@ impl<'a> QueryStore<'a> {
         }) {
             return count;
         }
+        if read_log::recording() {
+            let rows = self.pk_range_projected(
+                name,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                false,
+                Some(0),
+                None,
+                None,
+            )?;
+            return Ok(rows.len() as u64);
+        }
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
         {
@@ -1661,6 +1742,29 @@ impl<'a> QueryStore<'a> {
         }) {
             return hits;
         }
+        let hits = self.fulltext_hits(name, idx_pos, query, mode, ctx)?;
+        if read_log::recording()
+            && let Some(schema) = self.table_schema(name)
+        {
+            if read_log::has_row_keys(schema) {
+                for (_, row, _) in &hits {
+                    read_log::note_row(name, schema, row)?;
+                }
+            } else {
+                read_log::note_whole(name);
+            }
+        }
+        Ok(hits)
+    }
+
+    fn fulltext_hits(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        query: &str,
+        mode: FulltextMode,
+        ctx: EvalCtx<'_>,
+    ) -> Result<Vec<fulltext::FulltextHit>, SqlError> {
         let mut cancel_check = || {
             ctx.check_cancelled()
                 .map_err(|_| StorageError::QueryCancelled)
@@ -1816,6 +1920,16 @@ impl<'a> QueryStore<'a> {
             s.full_scan_projected(key, needed_mask, filter, limit)
         }) {
             return rows;
+        }
+        if let Some(log) = read_log::pause() {
+            let limits = RowLimits {
+                needed: needed_mask,
+                filter,
+                limit,
+            };
+            return log.read(self, name, true, limits, |store, l| {
+                store.full_scan_projected(name, l.needed, l.filter, l.limit)
+            });
         }
         let zoned = self.zoned_schema(name)?;
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?

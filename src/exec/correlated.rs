@@ -575,6 +575,10 @@ impl CorrelatedQuery {
                 return None;
             }
             state.next_hash_check = check_at * 2;
+            // It would read, and lock, more than the statement needs.
+            if read_log::recording() {
+                return None;
+            }
             let max_rows = (state.runs * HASH_ROWS_PER_PROBE) as usize;
             let bt = &self.scope.tables[0];
             let seen = sq

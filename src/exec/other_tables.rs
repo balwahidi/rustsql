@@ -212,6 +212,8 @@ fn read_elsewhere<T>(
 ) -> Result<T, SqlError> {
     let mut result = Err(SqlError::unknown_table(key, None));
     if let Some(other) = other_tables() {
+        // Nobody else sees the rows of a temporary table: they need no locks.
+        let _paused = read_log::pause();
         other.read(&mut |store| {
             result = f(store, key);
             Ok(())
