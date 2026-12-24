@@ -14503,7 +14503,13 @@ fn eval_scalar_func<'a>(
             }
             let s = eval_value_to_string(&v);
             // One character for one, as MySQL maps them: `ß` has no single upper case.
-            let out = if matches!(func, ScalarFunc::Lower) {
+            let out = if s.is_ascii() {
+                if matches!(func, ScalarFunc::Lower) {
+                    s.to_ascii_lowercase()
+                } else {
+                    s.to_ascii_uppercase()
+                }
+            } else if matches!(func, ScalarFunc::Lower) {
                 s.chars()
                     .map(|c| c.to_lowercase().next().unwrap_or(c))
                     .collect()
