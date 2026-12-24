@@ -8,7 +8,7 @@ const PORT = +opt('--port', 34130);
 const SEED = +opt('--seed', 1);
 const ROUNDS = +opt('--rounds', 10);
 const NQ = +opt('--queries', 150);
-const KINDS = opt('--kinds', 'mixed,simple,join,group,window,setop,sub,derived,rcte,dml,natural').split(',');
+const KINDS = opt('--kinds', 'mixed,simple,join,group,window,setop,sub,derived,rcte,dml,natural,cond,nested,setnest,rollup,frame,dmlsub').split(',');
 const OUT = opt('--out', __dirname + '/fuzz_' + PORT + '_' + SEED + '.jsonl');
 const PREP = !args.includes('--noprep');
 
@@ -27,23 +27,33 @@ const DOM = {
   date: () => pick(['2024-01-01', '2024-02-29', '2023-12-31', '2024-03-15', '2024-01-02']),
   dbl: () => pick([-1.5, 0, 1, 2, 2.5, 10]),
   dt: () => pick(['2024-01-01 00:00:00', '2024-02-29 12:30:00', '2023-12-31 23:59:59', '2024-01-01 00:00:01']),
+  uns: () => pick(['0', '1', '2', '3', '255', '18446744073709551615']),
+  time: () => pick(['00:00:00', '12:30:00', '-01:00:00', '23:59:59', '100:00:00']),
+  year: () => pick([2023, 2024, 1999, 2000]),
+  set: () => pick(['', 'a', 'b', 'a,b', 'c', 'a,c']),
+  bin: () => pick(['a', 'A', '', 'ab', '5', '2024-01-01']),
+  bit: () => pick([0, 1, 2, 5]),
+  flt: () => pick([-1.5, 0, 0.5, 1, 2, 2.25]),
 };
 const TABLES = {
   t1: [['id', 'int', 'INT NOT NULL PRIMARY KEY'], ['a', 'int', 'INT'], ['b', 'str', 'VARCHAR(12)'], ['c', 'dec', 'DECIMAL(6,2)'], ['d', 'date', 'DATE'], ['e', 'int', 'INT NOT NULL']],
   t2: [['id', 'int', 'INT NOT NULL PRIMARY KEY'], ['a', 'int', 'INT'], ['x', 'int', 'INT'], ['s', 'str', 'VARCHAR(12) COLLATE utf8mb4_0900_ai_ci'], ['f', 'dbl', 'DOUBLE'], ['en', 'en', "ENUM('z','a','M','b')"]],
   t3: [['k', 'int', 'INT NOT NULL PRIMARY KEY'], ['a', 'int', 'INT'], ['b', 'str', 'VARCHAR(12) COLLATE utf8mb4_general_ci'], ['g', 'dec', 'DECIMAL(10,2)'], ['h', 'dt', 'DATETIME']],
+  // types that the other tables do not have; only the later kinds use it
+  t4: [['id', 'int', 'INT NOT NULL PRIMARY KEY'], ['a', 'int', 'SMALLINT'], ['u', 'uns', 'BIGINT UNSIGNED'], ['tm', 'time', 'TIME'], ['ts', 'dt', 'TIMESTAMP NULL'], ['y', 'year', 'YEAR'], ['st', 'set', "SET('a','b','c')"], ['vb', 'bin', 'VARBINARY(12)'], ['bt', 'bit', 'BIT(4)'], ['fl', 'flt', 'FLOAT'], ['ch', 'str', 'CHAR(10)']],
 };
 const INDEX_POOL = {
   t1: [['a'], ['b'], ['c'], ['d'], ['a', 'b'], ['e', 'a'], ['b', 'a'], ['e'], ['c', 'd']],
   t2: [['a'], ['x'], ['s'], ['a', 'x'], ['x', 'a'], ['f']],
   t3: [['a'], ['b'], ['g'], ['a', 'b'], ['h'], ['b', 'g']],
+  t4: [['a'], ['u'], ['tm'], ['ts'], ['y'], ['vb'], ['ch'], ['a', 'u'], ['y', 'a'], ['fl']],
 };
 function sqlLit(v) { if (v === null) return 'NULL'; if (typeof v === 'number') return String(v); return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'"; }
 function genData() {
   const big = chance(0.35);
   const data = {};
   for (const [t, cols] of Object.entries(TABLES)) {
-    const n = big ? (t === 't3' ? ri(30) + 5 : 70 + ri(60)) : (chance(0.08) ? 0 : 1 + ri(9));
+    const n = big ? (t === 't3' || t === 't4' ? ri(30) + 5 : 70 + ri(60)) : (chance(0.08) ? 0 : 1 + ri(9));
     const rows = [];
     for (let i = 0; i < n; i++) {
       rows.push(cols.map(([name, ty, decl], ci) => {
@@ -63,18 +73,21 @@ function genData() {
     for (let i = 0; i < k; i++) { const c = pick(INDEX_POOL[t]); if (!idx[t].some(o => o.join() === c.join())) idx[t].push(c); }
   }
   const uniq = {};
-  return { data, idx, big };
+  // With two collations most comparisons between tables are errors, so many rounds have one.
+  return { data, idx, big, oneColl: chance(0.7) };
 }
 function ddl(sch, withIdx) {
   const out = [];
   for (const [t, cols] of Object.entries(TABLES)) {
-    const defs = cols.map(([n, , d]) => `${n} ${d}`);
+    const defs = cols.map(([n, , d]) => `${n} ${sch.oneColl ? d.replace('utf8mb4_general_ci', 'utf8mb4_0900_ai_ci') : d}`);
     if (withIdx) sch.idx[t].forEach((c, i) => defs.push(`KEY i_${t}_${i} (${c.join(',')})`));
     out.push(`CREATE TABLE ${t} (${defs.join(', ')})`);
     for (let i = 0; i < sch.data[t].length; i += 30) out.push(`INSERT INTO ${t} VALUES ` + sch.data[t].slice(i, i + 30).map(r => '(' + r.map(sqlLit).join(',') + ')').join(','));
   }
   out.push('CREATE VIEW v1 AS SELECT id, a, b, c FROM t1 WHERE e >= 1');
   out.push('CREATE VIEW v2 AS SELECT a, COUNT(*) AS n, SUM(x) AS sx FROM t2 GROUP BY a');
+  out.push('CREATE VIEW v3 AS SELECT id, a, b FROM t1 UNION ALL SELECT k, a, b COLLATE utf8mb4_0900_ai_ci FROM t3');
+  out.push('CREATE VIEW v4 AS SELECT p.id, p.a, p.b, r.x, r.s FROM t1 p LEFT JOIN t2 r ON p.a = r.a WHERE EXISTS (SELECT 1 FROM t3 q WHERE q.a = p.a)');
   return out;
 }
 
@@ -614,7 +627,222 @@ function genMixed() {
   const q = N(`SELECT ${scope.map(c => c.ref).slice(0, 3).join(', ')}, $0 FROM ${from} WHERE $1`, cond(), cond());
   return { q: { raw: q }, ordered: false };
 }
-const GENS = { mixed: genMixed, simple: () => genSimple(2), join: () => genSimple(3), group: genGroup, window: genWindow, setop: genSetop, sub: genSub, derived: genDerived, rcte: genRcte, dml: genDml, natural: genNatural };
+
+// ---------------- wider kinds ----------------
+const T1234 = ['t1', 't2', 't3', 't4'];
+const VIEWS = {
+  v1: [['id', 'int'], ['a', 'int'], ['b', 'str'], ['c', 'dec']],
+  v2: [['a', 'int'], ['n', 'int'], ['sx', 'int']],
+  v3: [['id', 'int'], ['a', 'int'], ['b', 'str']],
+  v4: [['id', 'int'], ['a', 'int'], ['b', 'str'], ['x', 'int'], ['s', 'str']],
+};
+const colsAny = (al, t) => VIEWS[t] ? VIEWS[t].map(([n, ty]) => ({ ref: `${al}.${n}`, ty, name: n })) : colsOf(al, t);
+const keyOf = (t) => VIEWS[t] ? VIEWS[t][0][0] : TABLES[t][0][0];
+const ALLTY = ['int', 'str', 'dec', 'date', 'dt', 'dbl', 'uns', 'time', 'year', 'set', 'bin', 'bit', 'flt', 'en'];
+// An operand of any type: a column, a literal, or a function whose result type depends on its arguments.
+function anyVal(scope, d) {
+  const col = () => pick(scope).ref;
+  const lit = () => pick([() => litOf(pick(['int', 'str', 'dec', 'date', 'dt', 'time'])), () => L(pick([0, 1, 2, 2024, 20240101, 1.5])), () => L(pick(['1', '2.0', '01', '2024', '12:30:00', '1abc', ' 2', 'a']))])();
+  if (d <= 0 || chance(0.4)) return chance(0.7) ? col() : lit();
+  const v = () => anyVal(scope, d - 1);
+  return pick([
+    () => N('COALESCE($0, $1)', v(), v()), () => N('COALESCE($0, $1, $2)', v(), v(), v()),
+    () => N('IFNULL($0, $1)', v(), v()), () => N('NULLIF($0, $1)', v(), v()),
+    () => N('IF($0, $1, $2)', cond(scope, d - 1), v(), v()),
+    () => N('CASE WHEN $0 THEN $1 ELSE $2 END', cond(scope, d - 1), v(), v()),
+    () => N('CASE $0 WHEN $1 THEN $2 ELSE $3 END', v(), v(), v(), v()),
+    () => N(`${pick(['GREATEST', 'LEAST'])}($0, $1)`, v(), v()),
+    () => N('CAST($0 AS CHAR(20))', v()), () => N(`CAST($0 AS ${pick(['SIGNED', 'DECIMAL(10,2)', 'DOUBLE'])})`, col()),
+    () => N('DATE_ADD($0, INTERVAL $1 DAY)', expr(scope, 'date', 0), L(pick([-1, 0, 1]))),
+    () => N('DATE($0)', expr(scope, 'dt', 0)), () => N('($0 + $1)', v(), v()), () => N('($0 * 1)', v()), () => N('CONCAT($0, $1)', v(), L(pick(['', 'a']))),
+    () => N('(-$0)', expr(scope, 'int', 0)), () => expr(scope, pick(['int', 'str', 'dec', 'date']), 1),
+    () => N('$0 COLLATE utf8mb4_bin', expr(scope, 'str', 0)),
+  ])();
+}
+// A subquery without outer columns, of one value.
+function plainSub(kind) {
+  const t = pick(T1234), al = 's' + (++ALIAS), s = colsOf(al, t), c = pick(s).ref;
+  if (kind === 'set') return N(`(SELECT ${c} FROM ${t} ${al}${chance(0.5) ? ` WHERE ${pick(s).ref} IS NOT NULL` : ''})`);
+  return N(`(SELECT ${pick(['MIN', 'MAX'])}(${c}) FROM ${t} ${al}${chance(0.3) ? ` WHERE ${al}.${TABLES[t][0][0]} < ${ri(6)}` : ''})`);
+}
+function corrSub(scope, kind) {
+  const t = pick(T1234.concat('v1', 'v2', 'v3', 'v4')), al = 's' + (++ALIAS), s = colsAny(al, t), c = pick(s);
+  const eqs = s.flatMap(i => scope.filter(o => o.ty === i.ty).map(o => [i.ref, o.ref]));
+  const eq = () => { const [i, o] = eqs.length ? pick(eqs) : [pick(s).ref, pick(scope).ref]; return chance(0.5) ? `${i} = ${o}` : `${o} = ${i}`; };
+  let w = chance(0.85) ? N(eq()) : N(`${pick(s).ref} ${pick(CMP)} ${pick(scope).ref}`);
+  if (chance(0.2)) w = N('$0 AND $1', w, N(eq()));
+  if (chance(0.35)) w = N('$0 AND $1', w, cond(chance(0.5) ? s : s.concat(scope), 0));
+  // a second level that sees both
+  if (subDepth < 1 && chance(0.25)) { subDepth++; w = N('$0 AND $1', w, inSub(s.concat(scope))); subDepth--; }
+  if (kind === 'exists') return N(`(SELECT ${pick(['1', '*', c.ref])} FROM ${t} ${al} WHERE $0)`, w);
+  if (kind === 'set') {
+    const x = ri(8);
+    if (x === 0) return N(`(SELECT ${c.ref} FROM ${t} ${al} WHERE $0 UNION ${pick(['', 'ALL '])}SELECT ${c.ref} FROM ${t} ${al} WHERE $1)`, w, N(eq()));
+    if (x === 1) return N(`(SELECT ${pick(['MIN', 'MAX', 'COUNT'])}(${c.ref}) FROM ${t} ${al} WHERE $0)`, w);
+    if (x === 2) return N(`(SELECT ${pick(['MIN', 'MAX', 'COUNT'])}(${c.ref}) FROM ${t} ${al} WHERE $0 GROUP BY ${pick(s).ref})`, w);
+    if (x === 3) return N(`(SELECT DISTINCT ${c.ref} FROM ${t} ${al} WHERE $0)`, w);
+    if (x === 4) return N(`(SELECT $0 FROM ${t} ${al} WHERE $1)`, anyVal(s.concat(scope), 1), w);
+    return N(`(SELECT ${c.ref} FROM ${t} ${al} WHERE $0)`, w);
+  }
+  const x = ri(6);
+  if (x === 0) return N(`(SELECT ${c.ref} FROM ${t} ${al} WHERE $0 ORDER BY ${s.map(z => z.ref + (chance(0.4) ? ' DESC' : '')).slice(0, 3).join(', ')}, ${c.ref} LIMIT 1)`, w);
+  if (x === 1) return N(`(SELECT ${pick(['MIN', 'MAX', 'SUM', 'COUNT'])}($0) FROM ${t} ${al} WHERE $1)`, expr(s.concat(scope), 'int', 1), w);
+  if (x === 2) return N(`(SELECT COUNT(DISTINCT ${c.ref}) FROM ${t} ${al} WHERE $0)`, w);
+  if (x === 3) return N(`(SELECT MAX(z.q) FROM (SELECT ${c.ref} AS q FROM ${t} ${al} WHERE $0) z)`, w);
+  return N(`(SELECT ${pick(['MIN', 'MAX', 'COUNT', 'SUM'])}(${c.ref}) FROM ${t} ${al} WHERE $0)`, w);
+}
+function inSub(scope) {
+  return pick([
+    () => N(`${pick(['', 'NOT '])}EXISTS $0`, corrSub(scope, 'exists')),
+    () => N(`$0 ${pick(['', 'NOT '])}IN $1`, chance(0.7) ? pick(scope).ref : anyVal(scope, 1), corrSub(scope, 'set')),
+    () => N(`$0 ${pick(['', 'NOT '])}IN $1`, chance(0.7) ? pick(scope).ref : anyVal(scope, 1), plainSub('set')),
+    () => N(`$0 ${pick(CMP.slice(0, 6))} ${pick(['ANY', 'ALL'])} $1`, chance(0.7) ? pick(scope).ref : anyVal(scope, 1), chance(0.5) ? plainSub('set') : corrSub(scope, 'set')),
+    () => N(`$0 ${pick(CMP)} $1`, chance(0.7) ? pick(scope).ref : anyVal(scope, 1), corrSub(scope, 'one')),
+    () => N(`$0 ${pick(CMP)} $1`, chance(0.5) ? pick(scope).ref : anyVal(scope, 1), plainSub('one')),
+    () => N(`$0 ${pick(['', 'NOT '])}BETWEEN $1 AND $2`, anyVal(scope, 1), plainSub('one'), chance(0.5) ? plainSub('one') : anyVal(scope, 0)),
+  ])();
+}
+let CONDSUB = 0.12;
+function cond(scope, d) {
+  if (d > 0 && chance(0.3)) return pick([
+    () => N('($0 AND $1)', cond(scope, d - 1), cond(scope, d - 1)), () => N('($0 OR $1)', cond(scope, d - 1), cond(scope, d - 1)),
+    () => N('($0 XOR $1)', cond(scope, d - 1), cond(scope, d - 1)), () => N('(NOT ($0))', cond(scope, d - 1)),
+    () => N(`(($0) IS ${pick(['', 'NOT '])}${pick(['TRUE', 'FALSE', 'UNKNOWN', 'NULL'])})`, cond(scope, d - 1)),
+    () => N('(($0) = $1)', cond(scope, d - 1), L(pick([0, 1]))),
+  ])();
+  const v = () => anyVal(scope, d);
+  if (SUBQ_ALLOWED && subDepth < 1 && chance(CONDSUB)) { subDepth++; const r = inSub(scope); subDepth--; return N('($0)', r); }
+  return pick([
+    () => N(`($0 ${pick(['', 'NOT '])}IN (${Array.from({ length: pick([1, 2, 3, 5]) }, (_, i) => '$' + (i + 1)).join(', ')}))`, v(), v(), v(), v(), v(), v()),
+    () => { const ty = pick(['int', 'str', 'dec', 'date', 'dt', 'time']); return N(`($0 ${pick(['', 'NOT '])}IN ($1, $2, $3, $4, $5))`, v(), litOf(ty), litOf(ty), litOf(ty), litOf(ty), litOf(ty)); },
+    () => N(`($0 ${pick(['', 'NOT '])}BETWEEN $1 AND $2)`, v(), v(), v()),
+    () => { const ty = pick(['int', 'str', 'dec', 'date', 'dt', 'time']); return N(`($0 ${pick(['', 'NOT '])}BETWEEN $1 AND $2)`, v(), litOf(ty), litOf(ty)); },
+    () => N(`($0 ${pick(CMP)} $1)`, v(), v()),
+    () => N(`($0 IS ${pick(['', 'NOT '])}NULL)`, v()),
+    () => N(`($0 ${pick(['', 'NOT '])}LIKE $1)`, v(), L(pick(['a%', '%1%', '2024%', '_', '%', '%:00']))),
+    () => N(`($0 ${pick(['', 'NOT '])}REGEXP $1)`, v(), L(pick(['^a', '1', '^2024', '[ab]$']))),
+    () => N('$0', v()),
+  ])();
+}
+// The same condition selected and used as the filter.
+function genCond() {
+  const t = pick(T1234.concat('t4', 'v1', 'v3', 'v4')), s = colsAny('m', t), c = cond(s, 2);
+  const w = chance(0.4) ? c : cond(s, 2);
+  const how = rnd();
+  if (how < 0.15) return { q: { raw: N(`SELECT COUNT(*), COUNT($0), SUM(($0)) FROM ${t} m WHERE $1`, c, w) }, ordered: true };
+  if (how < 0.3) return { q: { raw: N(`SELECT ($0) AS g, COUNT(*) FROM ${t} m WHERE $1 GROUP BY g`, c, w) }, ordered: false };
+  if (how < 0.4) { const t2 = pick(T1234), s2 = colsOf('n', t2); const both = s.concat(s2); return { q: { raw: N(`SELECT m.${keyOf(t)}, n.${keyOf(t2)}, $0 FROM ${t} m ${pick(['JOIN', 'LEFT JOIN'])} ${t2} n ON $1 WHERE $2`, cond(both, 1), cond(both, 1), cond(both, 1)) }, ordered: false }; }
+  return { q: { raw: N(`SELECT m.${keyOf(t)} AS k, $0 AS c FROM ${t} m WHERE $1`, c, w) }, ordered: false };
+}
+// Correlated subqueries in every clause.
+function genNested() {
+  const t = pick(T1234.concat('v1', 'v2', 'v3', 'v4')), s = colsAny('m', t), k = `m.${keyOf(t)}`;
+  const one = () => corrSub(s, 'one');
+  return pick([
+    () => ({ q: { raw: N(`SELECT ${k} AS k, $0 AS c FROM ${t} m WHERE $1`, one(), inSub(s)) }, ordered: false }),
+    () => ({ q: { raw: N(`SELECT ${k} AS k FROM ${t} m WHERE $0 ${pick(['AND', 'OR'])} $1`, inSub(s), inSub(s)) }, ordered: false }),
+    () => ({ q: { raw: N(`SELECT ${k} AS k FROM ${t} m WHERE NOT ($0 ${pick(['AND', 'OR'])} $1)`, inSub(s), cond(s, 1)) }, ordered: false }),
+    () => ({ q: { raw: N(`SELECT $0 AS g, COUNT(*) AS n FROM ${t} m GROUP BY g`, one()) }, ordered: false }),
+    () => ({ q: { raw: N(`SELECT ${k} AS k, $0 AS c FROM ${t} m ORDER BY c${chance(0.5) ? ' DESC' : ''}, k`, one()) }, ordered: !VIEWS[t] }),
+    () => { const t2 = pick(T1234), s2 = colsOf('n', t2); return { q: { raw: N(`SELECT ${k} AS k, n.${keyOf(t2)} AS k2 FROM ${t} m ${pick(['JOIN', 'LEFT JOIN', 'RIGHT JOIN'])} ${t2} n ON ${colOf(s, 'int')} = ${colOf(s2, 'int')} AND $0 WHERE $1`, cond(s.concat(s2), 0), inSub(s.concat(s2))) }, ordered: false }; },
+    () => { const t2 = pick(T1234), s2 = colsOf('n', t2); return { q: { raw: N(`SELECT ${k} AS k, n.${keyOf(t2)} AS k2 FROM ${t} m ${pick(['JOIN', 'LEFT JOIN'])} ${t2} n ON ${colOf(s, 'int')} = ${colOf(s2, 'int')} AND $0`, inSub(s.concat(s2))) }, ordered: false }; },
+    () => ({ q: { raw: N(`SELECT ${colOf(s, 'int')} AS g, SUM($0) AS n, MAX($1) AS x FROM ${t} m GROUP BY g HAVING $2`, one(), one(), N(`COUNT(*) ${pick(['>', '<', '<>'])} $0`, plainSub('one'))) }, ordered: false }),
+    () => ({ q: { raw: N(`WITH c AS (SELECT ${colOf(s, 'int')} AS p, COUNT(*) AS n FROM ${t} m GROUP BY p) SELECT ${k} AS k, (SELECT MAX(c.n) FROM c WHERE c.p = ${colOf(s, 'int')}) AS x FROM ${t} m WHERE ${colOf(s, 'int')} ${pick(['', 'NOT '])}IN (SELECT p FROM c WHERE n ${pick(['>', '='])} ${1 + ri(2)}${chance(0.5) ? ` AND c.p = ${colOf(s, 'int')}` : ''})`) }, ordered: false }),
+    () => ({ q: { raw: N(`SELECT ${k} AS k, d.q FROM ${t} m ${pick(['JOIN', 'LEFT JOIN'])} LATERAL (SELECT $0 AS q) d ON ${pick(['TRUE', 'd.q IS NOT NULL', `d.q = ${colOf(s, 'int')}`])}`, one()) }, ordered: false }),
+    () => { const cs = [pick(s).ref, pick(s).ref]; const u = pick(T1234), us = colsOf('u', u); const cu = cs.map(c => { const ty = s.find(z => z.ref === c).ty; return colOf(us, ty) || pick(us).ref; }); return { q: { raw: N(`SELECT ${k} AS k FROM ${t} m WHERE (${cs.join(', ')}) ${pick(['', 'NOT '])}IN (SELECT ${cu.join(', ')} FROM ${u} u${chance(0.4) ? ' WHERE $0' : ''})`, cond(us.concat(s), 0)) }, ordered: false }; },
+  ])();
+}
+// Set operations in derived tables, CTEs, subqueries and views.
+function genSetNest() {
+  const inner = () => { const g = genSetop(); return g.q.raw; };
+  const width = (n) => { const m = render(n, null); return (m.match(/AS c\d/g) || []).reduce((a, x) => Math.max(a, +x.slice(4) + 1), 1); };
+  const body = inner(), w = width(body);
+  const cols = Array.from({ length: w }, (_, i) => 'd.c' + i), scope = cols.map((r, i) => ({ ref: r, ty: pick(['int', 'str', 'dec']) }));
+  const prev = SUBQ_ALLOWED; SUBQ_ALLOWED = false;
+  const wh = cond(scope, 1); SUBQ_ALLOWED = prev;
+  return pick([
+    () => ({ q: { raw: N(`SELECT ${cols.join(', ')} FROM ($0) d WHERE $1`, body, wh) }, ordered: false }),
+    () => ({ q: { raw: N(`SELECT ${cols[0]} AS g, COUNT(*) FROM ($0) d GROUP BY g`, body) }, ordered: false }),
+    () => ({ q: { raw: N(`WITH d AS ($0) SELECT * FROM d WHERE $1 ${pick(['UNION', 'UNION ALL', 'EXCEPT', 'INTERSECT'])} SELECT * FROM d`, body, wh) }, ordered: false }),
+    () => { const t = pick(T1234), s = colsOf('m', t); return { q: { raw: N(`SELECT m.${keyOf(t)} AS k FROM ${t} m WHERE ${pick(s).ref} ${pick(['', 'NOT '])}IN (SELECT ${cols[0]} FROM ($0) d)`, body) }, ordered: false }; },
+    () => { const t = pick(T1234), s = colsOf('m', t); return { q: { raw: N(`SELECT m.${keyOf(t)} AS k, d.c0 FROM ${t} m ${pick(['LEFT JOIN', 'JOIN'])} ($0) d ON ${pick(s).ref} = d.c0`, body) }, ordered: false }; },
+    () => ({ q: { raw: N(`SELECT COUNT(*), COUNT(DISTINCT ${cols[0]}), MIN(${cols[w - 1]}) FROM ($0) d WHERE $1`, body, wh) }, ordered: true }),
+  ])();
+}
+function genRollup() {
+  const t = pick(T1234.concat('v1', 'v4')), s = colsAny('m', t);
+  const ng = 1 + ri(3), gs = Array.from({ length: ng }, () => chance(0.8) ? pick(s).ref : render(anyVal(s, 1), null)).filter((g, i, a) => a.indexOf(g) === i);
+  const num = colOf(s, 'int');
+  const agg = () => pick(['COUNT(*)', `SUM(${num})`, `COUNT(DISTINCT ${pick(s).ref})`, `MIN(${pick(s).ref})`, `MAX(${pick(s).ref})`, `AVG(${num})`]);
+  const sel = gs.map((g, i) => `${g} AS g${i}`).concat([`${agg()} AS a0`, `${agg()} AS a1`], gs.map((g, i) => `GROUPING(${g}) AS r${i}`));
+  const having = chance(0.6) ? ' HAVING ' + pick([`GROUPING(${pick(gs)}) = ${ri(2)}`, `COUNT(*) > ${ri(3)}`, `g0 IS ${pick(['', 'NOT '])}NULL`, `a0 ${pick(['>', '<=', '<>'])} ${ri(3)}`, `${gs[0]} IS NULL`, `SUM(${num}) > ${ri(5)} OR g0 IS NULL`, `NOT (a1 IS NULL)`, `r0 = 1 OR a0 > 1`]) : '';
+  const order = chance(0.4) ? ' ORDER BY ' + sel.map((_, i) => (i + 1) + (chance(0.3) ? ' DESC' : '')).join(', ') + (chance(0.4) ? ` LIMIT ${1 + ri(6)}` : '') : '';
+  return { q: { raw: N(`SELECT ${sel.join(', ')} FROM ${t} m${chance(0.4) ? ' WHERE $0' : ''} GROUP BY ${gs.join(', ')} WITH ROLLUP${having}${order}`, cond(s, 0)) }, ordered: !!order };
+}
+function genFrame() {
+  const t = pick(T1234.concat('v1', 'v3')), s = colsAny('m', t), k = `m.${keyOf(t)}`;
+  const uniq = t === 'v3' ? [k, 'm.a', 'm.b'] : [k];
+  const frame = (o) => {
+    const isDate = o && ['date', 'dt'].includes(o.ty), isNum = o && ['int', 'dec', 'dbl', 'flt', 'uns', 'year'].includes(o.ty);
+    const range = (isDate || isNum) && chance(0.5);
+    const off = () => range ? (isDate ? `INTERVAL ${ri(3)} ${pick(['DAY', 'MONTH', 'YEAR', 'HOUR'])}` : String(pick([0, 1, 2, 1.5, 10]))) : String(ri(4));
+    const pts = [() => ['UNBOUNDED PRECEDING', 0], () => [off() + ' PRECEDING', 1], () => ['CURRENT ROW', 2], () => [off() + ' FOLLOWING', 3], () => ['UNBOUNDED FOLLOWING', 4]];
+    let a = pick(pts.slice(0, 4))(), b = pick(pts.slice(1))(); if (a[1] > b[1]) [a, b] = [b, a];
+    if (a[1] === 4) a = ['CURRENT ROW', 2]; if (b[1] === 0) b = ['CURRENT ROW', 2];
+    return ` ${range ? 'RANGE' : 'ROWS'} BETWEEN ${a[0]} AND ${b[0]}`;
+  };
+  const items = uniq.map((u, i) => `${u} AS u${i}`);
+  for (let i = 0; i < 1 + ri(3); i++) {
+    const o = pick(s), part = chance(0.5) ? `PARTITION BY ${chance(0.8) ? pick(s).ref : render(anyVal(s, 1), null)} ` : '';
+    const num = colOf(s, pick(['int', 'dec', 'dbl', 'uns', 'flt'])) || colOf(s, 'int');
+    const peers = `ORDER BY ${o.ref}${chance(0.4) ? ' DESC' : ''}`, total = `${peers}, ${uniq.join(', ')}`;
+    const f = frame(o), isRange = f.startsWith(' RANGE');
+    items.push(pick([
+      () => `${pick(['SUM', 'AVG', 'COUNT', 'MIN', 'MAX'])}(${num}) OVER (${part}${isRange ? peers : total}${f})`,
+      () => `${pick(['MIN', 'MAX', 'COUNT'])}(${pick(s).ref}) OVER (${part}${isRange ? peers : total}${f})`,
+      () => `${pick(['FIRST_VALUE', 'LAST_VALUE'])}(${pick(s).ref}) OVER (${part}${total}${isRange ? '' : f})`,
+      () => `NTH_VALUE(${pick(s).ref}, ${1 + ri(3)}) OVER (${part}${total}${isRange ? '' : f})`,
+      () => `NTILE(${1 + ri(4)}) OVER (${part}${total})`,
+      () => `${pick(['RANK', 'DENSE_RANK', 'CUME_DIST', 'PERCENT_RANK'])}() OVER (${part}${peers})`,
+      () => `${pick(['LAG', 'LEAD'])}(${pick(s).ref}, ${ri(3)}) OVER (${part}${total})`,
+      () => `${pick(['STDDEV_POP', 'VAR_SAMP', 'BIT_OR', 'BIT_XOR', 'BIT_AND'])}(${colOf(s, 'int')}) OVER (${part}${isRange ? peers : total}${f})`,
+      () => `SUM(${num}) OVER w + ROW_NUMBER() OVER (w ${uniq.length > 1 ? 'ROWS UNBOUNDED PRECEDING' : ''})`,
+    ])() + ` AS w${i}`);
+  }
+  const named = items.some(i => i.includes('OVER w')) ? ` WINDOW w AS (PARTITION BY ${pick(s).ref} ORDER BY ${uniq.join(', ')})` : '';
+  const where = chance(0.4) ? ' WHERE $0' : '', w = cond(s, 0);
+  const x = ri(5);
+  if (x === 0) return { q: { raw: N(`SELECT * FROM (SELECT ${items.join(', ')} FROM ${t} m${where}${named}) d WHERE d.w0 ${pick(['>', '=', '<>', '<'])} ${ri(4)}`, w) }, ordered: false };
+  if (x === 1) { const g = pick(s).ref, n = colOf(s, 'int'); return { q: { raw: N(`SELECT ${g} AS g, COUNT(*) AS n, SUM(COUNT(*)) OVER (ORDER BY COUNT(*) ${pick(['RANGE', 'RANGE'])} BETWEEN ${ri(3)} PRECEDING AND CURRENT ROW) AS w0, RANK() OVER (ORDER BY MAX(${n})) AS w1 FROM ${t} m${where} GROUP BY ${g}${chance(0.4) ? ' HAVING COUNT(*) > 1' : ''}`, w) }, ordered: false }; }
+  return { q: { raw: N(`SELECT ${items.join(', ')} FROM ${t} m${where}${named} ORDER BY ${uniq.map((_, i) => 'u' + i).join(', ')}`, w) }, ordered: uniq.length === 1 };
+}
+function genDmlSub() {
+  const s1 = colsOf('p', 't1'), s2 = colsOf('r', 't2'), s3 = colsOf('w', 't3');
+  // MySQL does not read the table it changes in a subquery (1093), and reads it fine through a derived table.
+  const sub = (scope, kind) => { const save = ALIAS; for (;;) { const n = corrSub(scope, kind), txt = render(n, null); if (!/\bt1\b|\bv\d\b/.test(txt)) return n; ALIAS = save; } };
+  const cnd = (scope) => { for (;;) { const n = chance(0.5) ? cond(scope, 1) : N(`${pick(['', 'NOT '])}EXISTS $0`, sub(scope, 'exists')), txt = render(n, null); if (!/\bt1\b|\bv\d\b/.test(txt)) return n; } };
+  const inS = (scope) => N(`${pick(scope).ref} ${pick(['', 'NOT '])}IN $0`, sub(scope, 'set'));
+  const n = pick([
+    () => N('UPDATE t1 p SET p.a = $0 WHERE $1', sub(s1, 'one'), cnd(s1)),
+    () => N('UPDATE t1 p SET p.b = $0, p.e = p.e + 1 WHERE $1', sub(s1, 'one'), inS(s1)),
+    () => N(`UPDATE t1 p SET p.c = (SELECT COUNT(*) FROM t2 z WHERE z.a = p.a), p.a = p.a + 1 WHERE $0 ORDER BY p.id LIMIT ${1 + ri(5)}`, cnd(s1)),
+    () => N('DELETE FROM p USING t1 p WHERE $0', inS(s1)),
+    () => N('DELETE p FROM t1 p WHERE $0 AND $1', cnd(s1), inS(s1)),
+    () => N(`UPDATE t1 p ${pick(['JOIN', 'LEFT JOIN'])} (SELECT a, MAX(x) AS mx, COUNT(*) AS n FROM t2 GROUP BY a) d ON p.a = d.a SET p.e = IFNULL(d.n, 50), p.c = d.mx WHERE $0`, cnd(s1)),
+    () => N(`UPDATE t1 p ${pick(['JOIN', 'LEFT JOIN'])} t3 w ON p.a = w.k SET p.b = w.b, p.d = w.h, p.c = w.g WHERE $0`, cnd(s1.concat(s3))),
+    () => N(`UPDATE t1 p LEFT JOIN t2 r ON p.id = r.id SET p.a = r.x, r.x = p.e WHERE $0`, cnd(s1.concat(s2))),
+    () => N(`DELETE p FROM t1 p LEFT JOIN t2 r ON p.a = r.a LEFT JOIN t3 w ON w.a = r.x WHERE $0`, cnd(s1.concat(s2, s3))),
+    () => N(`DELETE p, r FROM t1 p RIGHT JOIN t2 r ON p.a = r.a WHERE $0`, cnd(s1.concat(s2))),
+    () => N(`DELETE p FROM t1 p JOIN (SELECT a FROM t2 WHERE x > ${ri(4)} ${pick(['UNION', 'UNION ALL', 'EXCEPT', 'INTERSECT'])} SELECT a FROM t3) d ON p.a = d.a`),
+    () => N(`DELETE FROM t1 WHERE a ${pick(['', 'NOT '])}IN (SELECT q.a FROM (SELECT a FROM t1 WHERE e > ${ri(3)}) q)`),
+    () => N(`INSERT INTO t1 (id, a, b, e) SELECT 5000 + ROW_NUMBER() OVER (ORDER BY d.a, d.b), d.a, d.b, 1 FROM (SELECT a, b FROM t3 ${pick(['UNION', 'UNION ALL'])} SELECT x, s FROM t2) d`),
+    () => N(`INSERT INTO t1 (id, a, e) SELECT p.id, (SELECT MAX(z.x) FROM t2 z WHERE z.a = p.a), p.e FROM t1 p WHERE $0 ON DUPLICATE KEY UPDATE a = VALUES(a), e = t1.e + 1`, cnd(s1)),
+    () => N(`UPDATE v1 m SET m.a = ${pick(['m.a + 1', 'm.id', 'NULL'])} WHERE $0`, (() => { const s = colsAny('m', 'v1'); return N('$0', cnd(s)); })()),
+    () => N('DELETE m FROM v1 m WHERE $0', cnd(colsAny('m', 'v1'))),
+  ])();
+  return { q: { raw: n }, ordered: false, dml: true };
+}
+const GENS = { cond: genCond, nested: genNested, setnest: genSetNest, rollup: genRollup, frame: genFrame, dmlsub: genDmlSub, mixed: genMixed, simple: () => genSimple(2), join: () => genSimple(3), group: genGroup, window: genWindow, setop: genSetop, sub: genSub, derived: genDerived, rcte: genRcte, dml: genDml, natural: genNatural };
 
 // ---------------- execution ----------------
 const norm = (v) => v === null || v === undefined ? null : Buffer.isBuffer(v) ? v.toString('utf8') : typeof v === 'object' ? JSON.stringify(v) : String(v);
@@ -648,6 +876,11 @@ function compare(m, r, ordered) {
     return out.join('\n');
   };
   if (canon(m.rows) === canon(r.rows)) return 'FORMAT';
+  // values equal under a case-insensitive collation: either server may print any of them
+  {
+    const fold = (rows) => { const l = rows.map(x => JSON.stringify(x).toLowerCase()); if (!ordered) l.sort(); return l.join('\n'); };
+    if (fold(m.rows) === fold(r.rows)) return 'CASE';
+  }
   {
     const x = m.rows.slice(), y = r.rows.slice();
     if (!ordered) { const key = (row) => JSON.stringify(row.map(v => v !== null && isNum(v) ? Number(v).toFixed(2) : v)); x.sort((p, q) => key(p) < key(q) ? -1 : 1); y.sort((p, q) => key(p) < key(q) ? -1 : 1); }
@@ -658,8 +891,11 @@ function compare(m, r, ordered) {
   return 'VALUES';
 }
 
+// MySQL's semi-join gives wrong rows for some outer joins, so its sessions run without it (--semijoin keeps it).
 async function connect(cfg, db) {
-  return mysql.createConnection({ ...cfg, database: db, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, connectTimeout: 60000 });
+  const c = await mysql.createConnection({ ...cfg, database: db, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, connectTimeout: 60000 });
+  if (cfg === MY && !args.includes('--semijoin')) await c.query("SET SESSION optimizer_switch = 'semijoin=off'");
+  return c;
 }
 const MY = { host: '127.0.0.1', port: +(process.env.MYSQL_PORT || 33984), user: 'root', password: process.env.MYSQL_PASSWORD || '', charset: 'utf8mb4_bin' };
 const RS = { host: '127.0.0.1', port: PORT, user: 'app', password: 'auditpass', charset: 'utf8mb4_bin' };
@@ -692,7 +928,7 @@ async function teardown(conns) {
   for (const k of ['my', 'ni', 'ix', 'an', 'sp', 'adminM', 'adminR']) conns[k].destroy();
 }
 
-module.exports = { render, sqlLit, ddl, exec, compare, connect, MY, RS, TABLES };
+module.exports = { render, sqlLit, ddl, exec, compare, connect, setup, teardown, MY, RS, TABLES };
 
 if (require.main === module) (async () => {
   const stats = {};
@@ -718,7 +954,7 @@ if (require.main === module) (async () => {
       stats[kind].n++;
       const report = (variant, cls, m, r, extra) => {
         mism++; stats[kind].mism++;
-        out.write(JSON.stringify({ round, qi, kind, variant, cls, sql, m: m.rows ? m.rows.slice(0, 8) : m, mn: m.rows?.length, r: r.rows ? r.rows.slice(0, 8) : r, rn: r.rows?.length, sch, ...extra }) + '\n');
+        out.write(JSON.stringify({ round, qi, kind, variant, cls, sql, m: m.rows ? m.rows.slice(0, 8) : m, mn: m.rows?.length, r: r.rows ? r.rows.slice(0, 8) : r, rn: r.rows?.length, node, ordered: g.ordered, dml: g.dml, fixStar: g.fixStar, sch, ...extra }) + '\n');
       };
       if (g.dml) {
         const tabs = ['t1', 't2'];
