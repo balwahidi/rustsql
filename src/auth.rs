@@ -2831,11 +2831,12 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
     use crate::lexer::{Lexer, TokenKind};
 
-    let might_have_secret = sql
-        .as_bytes()
-        .windows(8)
-        .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"));
-    if !might_have_secret {
+    let might_have_secret = |text: &str| {
+        text.as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"))
+    };
+    if !might_have_secret(sql) {
         return Cow::Borrowed(sql);
     }
     // Redacting needs all tokens at once, which for a huge statement is many times its size.
@@ -2868,6 +2869,18 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
     while i < tokens.len() {
         match &tokens[i].kind {
+            // `PREPARE <name> FROM '<statement with a password>'`.
+            TokenKind::Word(w)
+                if w.eq_ignore_ascii_case("PREPARE")
+                    && tokens.get(i + 3).is_some_and(
+                        |t| matches!(&t.kind, TokenKind::StrLit(text) if might_have_secret(text)),
+                    ) =>
+            {
+                let source = tokens[i + 3].span;
+                redact_ranges.push((source.start, source.end));
+                i += 4;
+                continue;
+            }
             // `SET PASSWORD [FOR user] = <secret> [REPLACE <old>] ...` anywhere in the token
             // stream (including multi-statement batches like `SELECT 1; SET PASSWORD = 'secret'`).
             TokenKind::Word(w)
@@ -3716,6 +3729,17 @@ mod tests {
         // Normal SELECT referencing a column named `password` is preserved untouched.
         let benign = "SELECT id, password FROM accounts WHERE id = 1";
         assert_eq!(sanitize_sql_for_processlist(benign), benign);
+
+        // The text of a PREPARE is kept too, unless it may hold a password.
+        let benign = "PREPARE s FROM 'SELECT 1 /* pass */'";
+        assert_eq!(sanitize_sql_for_processlist(benign), benign);
+        for sql in [
+            "PREPARE s FROM 'CREATE USER u IDENTIFIED BY ''Hidden#1'''",
+            "SELECT 1; prepare s from 'SET PASSWORD = ''Hidden#1'''; EXECUTE s",
+        ] {
+            let redacted = sanitize_sql_for_processlist(sql);
+            assert!(!redacted.contains("Hidden#1"), "leaked: {redacted:?}");
+        }
 
         // Verify CancelGuard::set_command redacts automatically before storing in ProcessInfo!
         let reg = CancelRegistry::new();
