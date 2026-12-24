@@ -220,9 +220,9 @@ fn analyze_table_accuracy_metadata_invalidation_and_privs() {
         let (_, show_idx) = query_rows(s, "SHOW INDEXES FROM t");
         let grp_row = show_idx
             .iter()
-            .find(|r| val_to_string(&r[2]) == "idx_grp_opt" && r[4] == Value::BigInt(1))
+            .find(|r| val_to_string(&r[2]) == "idx_grp_opt" && r[3] == Value::BigInt(1))
             .expect("idx_grp_opt col 1");
-        assert_eq!(grp_row[7], Value::BigInt(4), "{backend}");
+        assert_eq!(grp_row[6], Value::BigInt(4), "{backend}");
 
         // Verify TableStats invalidates on DDL: TRUNCATE, ALTER, CREATE/DROP INDEX, RENAME, DROP.
         exec_ok(s, "TRUNCATE TABLE t");

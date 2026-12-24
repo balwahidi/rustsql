@@ -58,7 +58,10 @@ fn insert_forms_and_modifiers() {
     check(
         &mut s,
         &[
-            ("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)", "0/0/"),
+            (
+                "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+                "0/0/",
+            ),
             ("INSERT LOW_PRIORITY t (a) VALUE (1)", "1/1/"),
             ("INSERT HIGH_PRIORITY INTO t (a) VALUES ROW(2)", "1/2/"),
             ("INSERT DELAYED t (a) VALUES (3)", "1/3/"),
@@ -74,8 +77,14 @@ fn insert_forms_and_modifiers() {
                 "INSERT INTO t VALUES (1,5) AS v(x,y) ON DUPLICATE KEY UPDATE a=y+v.x",
                 "2/1/",
             ),
-            ("INSERT INTO t VALUES (1,5) AS v(x) ON DUPLICATE KEY UPDATE a=1", "E1353"),
-            ("INSERT INTO t VALUES (1,5) AS v(a,id) ON DUPLICATE KEY UPDATE a=a", "E1052"),
+            (
+                "INSERT INTO t VALUES (1,5) AS v(x) ON DUPLICATE KEY UPDATE a=1",
+                "E1353",
+            ),
+            (
+                "INSERT INTO t VALUES (1,5) AS v(a,id) ON DUPLICATE KEY UPDATE a=a",
+                "E1052",
+            ),
             ("SELECT a FROM t WHERE id=1", "6"),
             ("INSERT INTO t PARTITION (p0) VALUES (9,9)", "E1747"),
         ],
@@ -90,9 +99,18 @@ fn upsert_reads_the_columns_of_the_selected_tables() {
         &[
             ("CREATE TABLE t (id INT PRIMARY KEY, a INT)", "0/0/"),
             ("CREATE TABLE s (id INT PRIMARY KEY, a INT, b INT)", "0/0/"),
-            ("INSERT INTO t VALUES (1,10),(2,20)", "2/0/Records: 2  Duplicates: 0  Warnings: 0"),
-            ("INSERT INTO s VALUES (1,100,5),(2,200,6),(3,300,7)", "3/0/Records: 3  Duplicates: 0  Warnings: 0"),
-            ("INSERT INTO t (id,a) SELECT id, a FROM s ON DUPLICATE KEY UPDATE a=a+1", "E1052"),
+            (
+                "INSERT INTO t VALUES (1,10),(2,20)",
+                "2/0/Records: 2  Duplicates: 0  Warnings: 0",
+            ),
+            (
+                "INSERT INTO s VALUES (1,100,5),(2,200,6),(3,300,7)",
+                "3/0/Records: 3  Duplicates: 0  Warnings: 0",
+            ),
+            (
+                "INSERT INTO t (id,a) SELECT id, a FROM s ON DUPLICATE KEY UPDATE a=a+1",
+                "E1052",
+            ),
             (
                 "INSERT INTO t (id,a) SELECT id, a FROM s ON DUPLICATE KEY UPDATE a=b",
                 "5/0/Records: 3  Duplicates: 2  Warnings: 0",
@@ -114,9 +132,18 @@ fn ignore_turns_bad_values_and_broken_keys_into_warnings() {
         &mut s,
         &[
             ("CREATE TABLE p (id INT PRIMARY KEY)", "0/0/"),
-            ("CREATE TABLE c (id INT PRIMARY KEY, pid INT, v TINYINT, s VARCHAR(3), n INT NOT NULL, e ENUM('a','b'), FOREIGN KEY (pid) REFERENCES p (id))", "0/0/"),
-            ("INSERT INTO p VALUES (1),(2)", "2/0/Records: 2  Duplicates: 0  Warnings: 0"),
-            ("INSERT IGNORE c (id,pid,v,s,e) VALUES (1,1,999,'abcdef','zz')", "1/0/"),
+            (
+                "CREATE TABLE c (id INT PRIMARY KEY, pid INT, v TINYINT, s VARCHAR(3), n INT NOT NULL, e ENUM('a','b'), FOREIGN KEY (pid) REFERENCES p (id))",
+                "0/0/",
+            ),
+            (
+                "INSERT INTO p VALUES (1),(2)",
+                "2/0/Records: 2  Duplicates: 0  Warnings: 0",
+            ),
+            (
+                "INSERT IGNORE c (id,pid,v,s,e) VALUES (1,1,999,'abcdef','zz')",
+                "1/0/",
+            ),
         ],
     );
     assert_eq!(warnings(&s), [1364, 1264, 1265, 1265]);
@@ -129,14 +156,26 @@ fn ignore_turns_bad_values_and_broken_keys_into_warnings() {
                 "1/0/Records: 3  Duplicates: 2  Warnings: 2",
             ),
             ("INSERT IGNORE INTO c (id,pid,n) VALUES (4,2,'12x')", "1/0/"),
-            ("UPDATE IGNORE c SET id=id+1", "3/0/Rows matched: 3  Changed: 1  Warnings: 2"),
-            ("SELECT id,n FROM c ORDER BY id", "1,0;2,1;5,12"),
-            ("UPDATE IGNORE c SET pid=9 WHERE id=1", "1/0/Rows matched: 1  Changed: 0  Warnings: 1"),
+            (
+                "UPDATE IGNORE c SET id=id+1",
+                "3/0/Rows matched: 3  Changed: 2  Warnings: 1",
+            ),
+            ("SELECT id,n FROM c ORDER BY id", "1,0;3,1;5,12"),
+            (
+                "UPDATE IGNORE c SET pid=9 WHERE id=1",
+                "1/0/Rows matched: 1  Changed: 0  Warnings: 1",
+            ),
             ("DELETE IGNORE QUICK FROM p WHERE id>0", "0/0/"),
         ],
     );
     assert_eq!(warnings(&s), [1451, 1451]);
-    check(&mut s, &[("SELECT COUNT(*) FROM p", "2"), ("DELETE LOW_PRIORITY FROM p WHERE id=1", "E1451")]);
+    check(
+        &mut s,
+        &[
+            ("SELECT COUNT(*) FROM p", "2"),
+            ("DELETE LOW_PRIORITY FROM p WHERE id=1", "E1451"),
+        ],
+    );
 }
 
 #[test]
@@ -146,9 +185,15 @@ fn ignored_update_is_undone_row_by_row_in_a_transaction() {
         &mut s,
         &[
             ("CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE)", "0/0/"),
-            ("INSERT INTO t VALUES (1,1),(2,2),(3,30)", "3/0/Records: 3  Duplicates: 0  Warnings: 0"),
+            (
+                "INSERT INTO t VALUES (1,1),(2,2),(3,30)",
+                "3/0/Records: 3  Duplicates: 0  Warnings: 0",
+            ),
             ("BEGIN", "0/0/"),
-            ("UPDATE IGNORE t SET u=u+1", "3/0/Rows matched: 3  Changed: 2  Warnings: 1"),
+            (
+                "UPDATE IGNORE t SET u=u+1",
+                "3/0/Rows matched: 3  Changed: 2  Warnings: 1",
+            ),
             ("SELECT * FROM t ORDER BY id", "1,1;2,3;3,31"),
             ("ROLLBACK", "0/0/"),
             ("SELECT * FROM t ORDER BY id", "1,1;2,2;3,30"),
@@ -163,14 +208,23 @@ fn update_and_delete_rules() {
         &mut s,
         &[
             ("CREATE TABLE t (id INT PRIMARY KEY, a INT)", "0/0/"),
-            ("INSERT INTO t VALUES (1,1),(2,2),(3,3)", "3/0/Records: 3  Duplicates: 0  Warnings: 0"),
+            (
+                "INSERT INTO t VALUES (1,1),(2,2),(3,3)",
+                "3/0/Records: 3  Duplicates: 0  Warnings: 0",
+            ),
             ("UPDATE t SET a=(SELECT MAX(a) FROM t)", "E1093"),
             ("DELETE FROM t WHERE id IN (SELECT id FROM t)", "E1093"),
             ("INSERT INTO t VALUES (4,(SELECT MAX(a) FROM t))", "E1093"),
             ("UPDATE t SET a=COUNT(*)", "E1111"),
             ("DELETE FROM t AS x WHERE x.id=1", "1/0/"),
-            ("WITH c AS (SELECT 2 AS id) UPDATE t SET a=20 WHERE id IN (SELECT id FROM c)", "1/0/Rows matched: 1  Changed: 1  Warnings: 0"),
-            ("WITH c AS (SELECT 3 AS id) DELETE t FROM t JOIN c ON t.id=c.id", "1/0/"),
+            (
+                "WITH c AS (SELECT 2 AS id) UPDATE t SET a=20 WHERE id IN (SELECT id FROM c)",
+                "1/0/Rows matched: 1  Changed: 1  Warnings: 0",
+            ),
+            (
+                "WITH c AS (SELECT 3 AS id) DELETE t FROM t JOIN c ON t.id=c.id",
+                "1/0/",
+            ),
             ("SELECT * FROM t", "2,20"),
         ],
     );
@@ -182,30 +236,60 @@ fn select_forms() {
     check(
         &mut s,
         &[
-            ("CREATE TABLE t (id INT PRIMARY KEY, a INT, KEY ka (a))", "0/0/"),
-            ("INSERT INTO t VALUES (1,1),(2,1),(3,2)", "3/0/Records: 3  Duplicates: 0  Warnings: 0"),
-            ("SELECT STRAIGHT_JOIN HIGH_PRIORITY SQL_SMALL_RESULT SQL_BIG_RESULT SQL_BUFFER_RESULT DISTINCTROW a FROM t ORDER BY a", "1;2"),
-            ("SELECT x.id FROM t x STRAIGHT_JOIN t y ON x.id=y.id WHERE x.id=3", "3"),
-            ("SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 1,1", "2"),
+            (
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT, KEY ka (a))",
+                "0/0/",
+            ),
+            (
+                "INSERT INTO t VALUES (1,1),(2,1),(3,2)",
+                "3/0/Records: 3  Duplicates: 0  Warnings: 0",
+            ),
+            (
+                "SELECT STRAIGHT_JOIN HIGH_PRIORITY SQL_SMALL_RESULT SQL_BIG_RESULT SQL_BUFFER_RESULT DISTINCTROW a FROM t ORDER BY a",
+                "1;2",
+            ),
+            (
+                "SELECT x.id FROM t x STRAIGHT_JOIN t y ON x.id=y.id WHERE x.id=3",
+                "3",
+            ),
+            (
+                "SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 1,1",
+                "2",
+            ),
             ("SELECT FOUND_ROWS()", "3"),
             ("SELECT id FROM t FORCE INDEX (nope)", "E1176"),
-            ("SELECT id FROM t USE KEY (ka) FORCE INDEX (PRIMARY)", "E1221"),
-            ("SELECT id FROM t IGNORE INDEX FOR ORDER BY (PRIMARY) USE INDEX () WHERE id=2", "2"),
+            (
+                "SELECT id FROM t USE KEY (ka) FORCE INDEX (PRIMARY)",
+                "E1221",
+            ),
+            (
+                "SELECT id FROM t IGNORE INDEX FOR ORDER BY (PRIMARY) USE INDEX () WHERE id=2",
+                "2",
+            ),
             ("SELECT id FROM t x WHERE id=1 FOR UPDATE OF t", "E3568"),
-            ("SELECT id FROM t WHERE id=1 FOR SHARE OF t SKIP LOCKED", "1"),
+            (
+                "SELECT id FROM t WHERE id=1 FOR SHARE OF t SKIP LOCKED",
+                "1",
+            ),
             ("SELECT * FROM dual", "E1096"),
             ("SELECT /*+ BKA(t) */ id FROM t WHERE id=1", "1"),
         ],
     );
     assert_eq!(warnings(&s), []);
-    check(&mut s, &[("SELECT /*+ NOSUCH(t) */ id FROM t WHERE id=1", "1")]);
+    check(
+        &mut s,
+        &[("SELECT /*+ NOSUCH(t) */ id FROM t WHERE id=1", "1")],
+    );
     assert_eq!(warnings(&s), [1064]);
 }
 
 #[test]
 fn index_hints_reach_the_planner() {
     let mut s = new_session();
-    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, a INT, KEY ka (a))");
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, KEY ka (a))",
+    );
     run(&mut s, "INSERT INTO t VALUES (1,1),(2,2)");
     let key = |s: &mut Session, hint: &str| {
         let plan = run(s, &format!("EXPLAIN SELECT * FROM t {hint} WHERE a=1"));
@@ -222,8 +306,14 @@ fn prepare_execute_deallocate_do_and_call() {
     check(
         &mut s,
         &[
-            ("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)", "0/0/"),
-            ("PREPARE i FROM 'INSERT INTO t (a) VALUES (?)'", "0/0/Statement prepared"),
+            (
+                "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+                "0/0/",
+            ),
+            (
+                "PREPARE i FROM 'INSERT INTO t (a) VALUES (?)'",
+                "0/0/Statement prepared",
+            ),
             ("SET @a=7", "0/0/"),
             ("EXECUTE i USING @a", "1/1/"),
             ("EXECUTE i", "E1210"),
@@ -261,7 +351,11 @@ fn explain_of_data_changes_and_columns() {
     ] {
         let plan = run(&mut s, sql);
         let first: Vec<&str> = plan.split(';').next().unwrap().split(',').collect();
-        assert_eq!((first.len(), first[1], first[2]), (12, kind, "t"), "{sql}: {plan}");
+        assert_eq!(
+            (first.len(), first[1], first[2]),
+            (12, kind, "t"),
+            "{sql}: {plan}"
+        );
     }
     // Nothing was changed by explaining.
     check(

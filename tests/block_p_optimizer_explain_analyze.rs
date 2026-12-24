@@ -217,7 +217,8 @@ fn assert_explain_uses_hash_join(session: &mut Session, select_sql: &str, backen
     let (cols, rows) = query_cols_and_rows(session, &exp_sql);
     assert_eq!(cols.len(), 12, "[{backend}] expected 12 EXPLAIN cols");
     let has_hj = rows.iter().any(|r| {
-        r[11].as_str()
+        r[11]
+            .as_str()
             .is_some_and(|extra| extra.contains("Using join buffer (hash join)"))
     });
     assert!(
@@ -919,7 +920,8 @@ fn explain_traditional_tree_json_and_analyze_parity() {
             );
             assert!(
                 rows_def.iter().any(|r| {
-                    r[11].as_str()
+                    r[11]
+                        .as_str()
                         .is_some_and(|e| e.contains("Using join buffer (hash join)"))
                 }),
                 "[{backend}] expected hash join buffer in Traditional EXPLAIN for `{sql}`, got {rows_def:?}"
@@ -932,7 +934,8 @@ fn explain_traditional_tree_json_and_analyze_parity() {
         assert_eq!(anti_cols, TRADITIONAL_EXPLAIN_COLS);
         assert!(
             anti_rows.iter().any(|r| {
-                r[11].as_str()
+                r[11]
+                    .as_str()
                     .is_some_and(|e| e.contains("Not exists; Using join buffer (hash join)"))
             }),
             "[{backend}] expected Not exists + hash join in Traditional EXPLAIN, got {anti_rows:?}"
@@ -1797,7 +1800,8 @@ fn block_p_wire_protocol_and_prepared_explain() {
     assert_eq!(exp_cols, TRADITIONAL_EXPLAIN_COLS);
     assert!(
         exp_rows.iter().any(|r| {
-            r[11].as_deref()
+            r[11]
+                .as_deref()
                 .is_some_and(|e| e.contains("Using join buffer (hash join)"))
         }),
         "expected hash join in text EXPLAIN: {exp_rows:?}"
@@ -1887,7 +1891,8 @@ fn block_p_wire_protocol_and_prepared_explain() {
     assert_eq!(exp_ecols, TRADITIONAL_EXPLAIN_COLS);
     assert!(
         exp_bin_rows.iter().any(|r| {
-            r[11].as_deref()
+            r[11]
+                .as_deref()
                 .is_some_and(|e| e.contains("Using join buffer (hash join)"))
         }),
         "expected hash join in prepared Traditional EXPLAIN: {exp_bin_rows:?}"

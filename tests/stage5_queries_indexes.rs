@@ -293,7 +293,10 @@ fn e05_hybrid_rowid_wide_uuid_indexes_and_disk_size() {
         assert_eq!(exp_cov[0][4], Value::Text("ref".into()));
         assert_eq!(exp_cov[0][6], Value::Text("idx_c1".into()));
         assert!(
-            exp_cov[0][11].as_str().unwrap_or("").contains("Using index"),
+            exp_cov[0][11]
+                .as_str()
+                .unwrap_or("")
+                .contains("Using index"),
             "expected covering index scan: {:?}",
             exp_cov[0]
         );
@@ -911,7 +914,7 @@ fn explain_reports_const_ref_range_covering_join_and_all() {
 
     s.config_mut().force_full_scan = true;
     let r_forced = explain_rows(&mut s, "SELECT * FROM items WHERE id = 1;");
-    assert_eq!(r_forced[0][3], Value::Text("ALL".into()));
+    assert_eq!(r_forced[0][4], Value::Text("ALL".into()));
     assert_eq!(r_forced[0][5], Value::Null);
 }
 
@@ -1383,12 +1386,12 @@ fn stage5_queries_over_live_mysql_wire_protocol() {
         ) else {
             panic!("expected explain rows");
         };
-        assert_eq!(columns.len(), 10);
+        assert_eq!(columns.len(), 12);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0][3].as_deref(), Some("ref"));
-        assert_eq!(rows[0][5].as_deref(), Some("idx_cat"));
-        assert_eq!(rows[1][3].as_deref(), Some("ref"));
-        assert_eq!(rows[1][5].as_deref(), Some("idx_prod"));
+        assert_eq!(rows[0][4].as_deref(), Some("ref"));
+        assert_eq!(rows[0][6].as_deref(), Some("idx_cat"));
+        assert_eq!(rows[1][4].as_deref(), Some("ref"));
+        assert_eq!(rows[1][6].as_deref(), Some("idx_prod"));
 
         // 4. Error packet for NOT NULL violation over wire protocol (`1048 / 23000`).
         let WireReply::Err {

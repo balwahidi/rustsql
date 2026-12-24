@@ -6,9 +6,10 @@ use std::borrow::Cow;
 use super::{Parser, bare_select};
 use crate::ast::{
     CteDef, DeleteStmt, ExplainDml, ExplainOptions, Expr, ExprKind, Ident, IndexHint,
-    IndexHintKind, IndexHintScope, InsertMode, InsertSource, LimitClause, LimitParam, SetOpBranch,
-    SetOpKind, SetOpQuery, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrepareSource,
-    QualifiedTable, QueryBody, SelectProjectionItem, Statement, TableRef, TableSource,
+    IndexHintKind, IndexHintScope, InsertMode, InsertSource, LimitClause, LimitParam,
+    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrepareSource,
+    QualifiedTable, QueryBody, SelectProjectionItem, SetOpBranch, SetOpKind, SetOpQuery, Statement,
+    TableRef, TableSource,
 };
 use crate::error::{Span, SqlError};
 use crate::lexer::TokenKind;
