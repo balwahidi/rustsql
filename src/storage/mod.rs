@@ -1028,6 +1028,7 @@ impl PersistentStore {
         validate_archive(config.wal_archive_dir.as_deref())?;
 
         let effective_archive_dir = config.wal_archive_dir.clone();
+        wal::check_log_present(dir)?;
         let wal_store = FileWalStore::open(dir)?;
         let (mut store, _report) = Self::open_with_stores_inner(
             Box::new(page_store),
