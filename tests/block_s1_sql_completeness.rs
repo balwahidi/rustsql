@@ -1415,8 +1415,8 @@ fn s1_r1_track_b_regressions() {
         ] {
             assert_err_code(s, bad_sql, 1054, backend);
         }
-        // Qualified LHS in ON DUPLICATE KEY UPDATE is rejected at parse time (1064) as well as
-        // validated in rewrite_insert_for_view.
+        // A qualifier that names neither the target nor the row alias is an unknown column (1054),
+        // through a view as well.
         assert_err_code(
             s,
             "INSERT INTO v_acc (id, vname) VALUES (1, 'z') ON DUPLICATE KEY UPDATE bogus.vname = 'z';",
