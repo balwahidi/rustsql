@@ -3113,7 +3113,7 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             s.execute_one("CREATE TABLE bad_uv (id INT PRIMARY KEY, CHECK (id = @v));")
                 .unwrap_err()
                 .errno,
-            3814,
+            3816,
             "backend={backend}"
         );
 

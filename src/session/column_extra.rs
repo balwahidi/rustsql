@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::catalog::ColumnExtra;
-use crate::exec::expr_reads_columns;
+use crate::exec::{check_default_expr, expr_reads_columns};
 
 /// Checks the clauses of `column` and returns what the catalog has to keep of them.
 pub(crate) fn column_extra(
@@ -29,14 +29,14 @@ pub(crate) fn column_extra(
         if column.auto_increment {
             return Err(SqlError::invalid_default(name, span));
         }
+        check_default_expr(&default.expr, name)?;
         if expr_reads_columns(&default.expr) {
             return Err(SqlError::unsupported(
                 "DEFAULT expressions that read other columns are not supported",
                 span,
             ));
         }
-        // Unknown functions and the like are reported now, not at the first insert.
-        eval_single_table_expr_with_alias(&default.expr, None, None, None, ctx, &[], "default")?;
+        validate_single_table_expr(&default.expr, None, ctx, &[], "default value expression")?;
     }
     let extra = ColumnExtra {
         on_update_now: column.on_update_now.is_some(),

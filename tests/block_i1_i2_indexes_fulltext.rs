@@ -297,26 +297,27 @@ fn generated_columns_errors_and_dml_enforcement() {
         .unwrap()
         .with_runtime_config(rt_cfg);
 
-    // 3102: non-deterministic functions, subquery, aggregate, window, @var, @@sysvar, DEFAULT.
-    for bad_expr in [
-        "NOW()",
-        "RAND()",
-        "UUID()",
-        "LAST_INSERT_ID()",
-        "USER()",
-        "DATABASE()",
-        "VERSION()",
-        "SLEEP(0)",
-        "UNIX_TIMESTAMP()",
-        "(SELECT 1)",
-        "SUM(a)",
-        "ROW_NUMBER() OVER ()",
-        "@v",
-        "@@sql_mode",
-        "DEFAULT(a)",
+    // Functions 3763, a subquery 3102, an aggregate 1111, a window function 3593 and variables 3772,
+    // as MySQL 8.4.10. It accepts only the last one, DEFAULT(a).
+    for (bad_expr, code) in [
+        ("NOW()", 3763),
+        ("RAND()", 3763),
+        ("UUID()", 3763),
+        ("LAST_INSERT_ID()", 3763),
+        ("USER()", 3763),
+        ("DATABASE()", 3763),
+        ("VERSION()", 3763),
+        ("SLEEP(0)", 3763),
+        ("UNIX_TIMESTAMP()", 3763),
+        ("(SELECT 1)", 3102),
+        ("SUM(a)", 1111),
+        ("ROW_NUMBER() OVER ()", 3593),
+        ("@v", 3772),
+        ("@@sql_mode", 3772),
+        ("DEFAULT(a)", 3763),
     ] {
         let sql = format!("CREATE TABLE bad (id INT PRIMARY KEY, a INT, g INT AS ({bad_expr}))");
-        assert_err_code(&mut s, &sql, 3102);
+        assert_err_code(&mut s, &sql, code);
     }
 
     // 3106: DEFAULT / AUTO_INCREMENT / ON UPDATE on generated col, VIRTUAL in PK.
@@ -723,17 +724,18 @@ fn functional_indexes_explain_order_alter_and_dump() {
     let dumped_sql;
     {
         let mut s = Session::open(dir.path()).unwrap();
-        // Validation errors: 3757 (bare col, JSON, uncast BLOB), 3758 (nondeterministic/subquery/@var), 3759 (AUTO_INCREMENT).
+        // The codes of MySQL 8.4.10: 3762 (only a column), 3753 (JSON), 3757 (BLOB), 3758 (function),
+        // 3754 (AUTO_INCREMENT).
         exec_ok(
             &mut s,
             "CREATE TABLE bad_base (id INT PRIMARY KEY AUTO_INCREMENT, s VARCHAR(32), b BLOB, doc JSON)",
         );
-        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((s))", 3757);
-        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((doc))", 3757);
+        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((s))", 3762);
+        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((doc))", 3762);
         assert_err_code(
             &mut s,
             "CREATE INDEX ix ON bad_base ((JSON_EXTRACT(doc, '$.sku')))",
-            3757,
+            3753,
         );
         assert_err_code(
             &mut s,
@@ -741,7 +743,7 @@ fn functional_indexes_explain_order_alter_and_dump() {
             3757,
         );
         assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((RAND()))", 3758);
-        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((id + 1))", 3759);
+        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((id + 1))", 3754);
 
         // Create functional indexes: LOWER(email), JSON CAST, arithmetic (a + b).
         exec_ok(
@@ -1550,11 +1552,11 @@ fn fulltext_errors_and_restrictions() {
     // 1089: prefix length rejected on FULLTEXT.
     assert_err_code(&mut s, "CREATE FULLTEXT INDEX bad5 ON t (body(10))", 1089);
 
-    // MATCH disallowed in generated columns (3102), functional indexes (3758), CHECK (3814).
+    // MATCH disallowed in generated columns (3763), functional indexes (3758), CHECK (3814).
     assert_err_code(
         &mut s,
         "CREATE TABLE gbad (id INT PRIMARY KEY, body TEXT, FULLTEXT (body), s DOUBLE AS (MATCH(body) AGAINST('x')) STORED)",
-        3102,
+        3763,
     );
     assert_err_code(
         &mut s,

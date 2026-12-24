@@ -2585,6 +2585,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             } => {
                 let (built_parts, col_indices) = match crate::session::validate_index_key_parts(
                     &sim_schema,
+                    name.as_ref(),
                     key_parts,
                     *kind,
                     false,

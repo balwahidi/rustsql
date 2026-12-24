@@ -1287,16 +1287,6 @@ impl SqlError {
         )
     }
 
-    pub fn check_constraint_disallowed(name: &str, reason: &str, span: Option<Span>) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            3814,
-            "HY000",
-            format!("An expression of a check constraint '{name}' contains disallowed {reason}."),
-            span,
-        )
-    }
-
     pub fn column_check_references_other(name: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
@@ -1584,18 +1574,6 @@ impl SqlError {
         )
     }
 
-    pub fn generated_col_disallowed(column: &str, reason: &str, span: Option<Span>) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            3102,
-            "HY000",
-            format!(
-                "Expression of generated column '{column}' contains a disallowed function: {reason}."
-            ),
-            span,
-        )
-    }
-
     pub fn generated_col_value_not_allowed(column: &str, table: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
@@ -1618,22 +1596,22 @@ impl SqlError {
         )
     }
 
-    pub fn generated_col_dependency(column: &str, detail: &str, span: Option<Span>) -> Self {
+    pub fn generated_col_defined_later(span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
             3107,
             "HY000",
-            format!("Generated column '{column}' {detail}."),
+            "Generated column can refer only to generated columns defined prior to it.",
             span,
         )
     }
 
-    pub fn generated_col_drop_dep(column: &str, dep_col: &str, span: Option<Span>) -> Self {
+    pub fn generated_col_drop_dep(column: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
             3108,
             "HY000",
-            format!("Column '{column}' has a generated column dependency on '{dep_col}'."),
+            format!("Column '{column}' has a generated column dependency."),
             span,
         )
     }
@@ -1648,41 +1626,55 @@ impl SqlError {
         )
     }
 
-    pub fn functional_index_bad_type(message: impl Into<String>, span: Option<Span>) -> Self {
-        Self::new(ErrorCategory::Constraint, 3757, "HY000", message, span)
-    }
-
-    pub fn functional_index_disallowed(reason: &str, span: Option<Span>) -> Self {
+    pub fn functional_index_auto_inc(index: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
-            3758,
+            3754,
             "HY000",
-            format!("Expression of functional index contains a disallowed function: {reason}."),
+            format!("Functional index '{index}' cannot refer to an auto-increment column."),
             span,
         )
     }
 
-    pub fn functional_index_auto_inc(span: Option<Span>) -> Self {
+    pub fn functional_index_on_column(span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
-            3759,
+            3762,
             "HY000",
-            "Functional index cannot refer to auto-increment column.",
+            "Functional index on a column is not supported. Consider using a regular index \
+             instead.",
             span,
         )
     }
 
-    pub fn drop_column_used_by_functional_index(
-        column: &str,
-        index_name: &str,
-        span: Option<Span>,
-    ) -> Self {
+    pub fn functional_index_on_json(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3753,
+            "42000",
+            "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.",
+            span,
+        )
+    }
+
+    pub fn functional_index_on_blob(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3757,
+            "HY000",
+            "Cannot create a functional index on an expression that returns a BLOB or TEXT. \
+             Please consider using CAST.",
+            span,
+        )
+    }
+
+    pub fn drop_column_used_by_functional_index(column: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
             3837,
             "HY000",
             format!(
-                "Column '{column}' has a functional index dependency ('{index_name}') and cannot be dropped or renamed."
+                "Column '{column}' has a functional index dependency and cannot be dropped or renamed."
             ),
             span,
         )

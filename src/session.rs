@@ -22554,10 +22554,12 @@ fn estimate_table_locator_bytes(schema: &TableSchema) -> usize {
 
 pub(crate) fn validate_index_key_parts(
     schema: &TableSchema,
+    name: Option<&Ident<'_>>,
     key_parts_ast: &[IndexKeyPartAst<'_>],
     kind: IndexKind,
     no_backslash_escapes: bool,
 ) -> Result<(Vec<IndexKeyPart>, Vec<usize>), SqlError> {
+    let name = name.map_or("functional_index", |n| n.name.as_ref());
     let mut parts = Vec::with_capacity(key_parts_ast.len());
     let mut col_indices = Vec::new();
     let mut has_prefix_or_expr = false;
@@ -22653,8 +22655,8 @@ pub(crate) fn validate_index_key_parts(
                 has_prefix_or_expr = true;
                 let _refs = validate_deterministic_expr(
                     expr,
-                    schema,
-                    &DeterministicExprContext::FunctionalIndex,
+                    Some(schema),
+                    &DeterministicExprContext::FunctionalIndex(name),
                 )?;
                 let (inferred_type, collation) = infer_functional_index_expr_type(schema, expr)?;
                 byte_budget =
@@ -22763,26 +22765,12 @@ pub(crate) fn validate_all_generated_columns(
         let expr = crate::parser::parse_expr_standalone(&g.expr_sql, &cfg)?;
         let col_deps = validate_deterministic_expr(
             &expr,
-            schema,
+            Some(schema),
             &DeterministicExprContext::GeneratedCol(&col.name),
         )?;
         for &d in &col_deps {
-            if d == idx {
-                return Err(SqlError::generated_col_dependency(
-                    &col.name,
-                    "cannot refer to itself",
-                    span,
-                ));
-            }
-            if d > idx && schema.columns[d].is_generated() {
-                return Err(SqlError::generated_col_dependency(
-                    &col.name,
-                    &format!(
-                        "cannot refer to generated column '{}' defined later",
-                        schema.columns[d].name
-                    ),
-                    span,
-                ));
+            if d == idx || (d > idx && schema.columns[d].is_generated()) {
+                return Err(SqlError::generated_col_defined_later(span));
             }
         }
         deps[idx] = col_deps;
@@ -22793,20 +22781,15 @@ pub(crate) fn validate_all_generated_columns(
         u: usize,
         deps: &[Vec<usize>],
         state: &mut [u8],
-        schema: &TableSchema,
         span: Option<Span>,
     ) -> Result<(), SqlError> {
         state[u] = 1;
         for &v in &deps[u] {
             if state[v] == 1 {
-                return Err(SqlError::generated_col_dependency(
-                    &schema.columns[u].name,
-                    "contains a cyclic dependency",
-                    span,
-                ));
+                return Err(SqlError::generated_col_defined_later(span));
             }
             if state[v] == 0 {
-                dfs(v, deps, state, schema, span)?;
+                dfs(v, deps, state, span)?;
             }
         }
         state[u] = 2;
@@ -22814,7 +22797,7 @@ pub(crate) fn validate_all_generated_columns(
     }
     for i in 0..schema.columns.len() {
         if state[i] == 0 && schema.columns[i].is_generated() {
-            dfs(i, &deps, &mut state, schema, span)?;
+            dfs(i, &deps, &mut state, span)?;
         }
     }
     let pk_cols = schema.pk_cols();
@@ -23572,6 +23555,7 @@ fn validate_create_table_local<'a>(
     for tidx in &stmt.table_indexes {
         let (key_parts, col_indices) = validate_index_key_parts(
             &schema,
+            tidx.name.as_ref(),
             &tidx.key_parts,
             tidx.kind,
             ctx.config.no_backslash_escapes,
@@ -23698,8 +23682,13 @@ fn build_validated_index_def(
     if idx_name.eq_ignore_ascii_case("PRIMARY") || schema.find_index(idx_name).is_some() {
         return Err(SqlError::duplicate_key_name(idx_name, Some(stmt.name.span)));
     }
-    let (key_parts, cols) =
-        validate_index_key_parts(schema, &stmt.key_parts, stmt.kind, no_backslash_escapes)?;
+    let (key_parts, cols) = validate_index_key_parts(
+        schema,
+        Some(&stmt.name),
+        &stmt.key_parts,
+        stmt.kind,
+        no_backslash_escapes,
+    )?;
     Ok(IndexDef {
         name: idx_name.to_owned(),
         columns: cols,
@@ -23842,7 +23831,7 @@ fn build_index_def_for_alter(
     no_backslash_escapes: bool,
 ) -> Result<IndexDef, SqlError> {
     let (key_parts, cols) =
-        validate_index_key_parts(schema, key_parts_ast, kind, no_backslash_escapes)?;
+        validate_index_key_parts(schema, name, key_parts_ast, kind, no_backslash_escapes)?;
     let idx_name = match name {
         Some(ident) => {
             if ident.name.eq_ignore_ascii_case("PRIMARY")
@@ -23929,8 +23918,8 @@ fn validate_drop_column_safety(
     for chk in &schema.check_constraints {
         if check_constraint_references_column(&chk.expr_sql, &col_def.name) {
             return Err(SqlError::check_constraint_uses_column(
-                &col_def.name,
                 &chk.name,
+                &col_def.name,
                 Some(col_ident.span),
             ));
         }
@@ -23945,7 +23934,6 @@ fn validate_drop_column_safety(
         {
             return Err(SqlError::generated_col_drop_dep(
                 &col_def.name,
-                &other_col.name,
                 Some(col_ident.span),
             ));
         }
@@ -23958,7 +23946,6 @@ fn validate_drop_column_safety(
             {
                 return Err(SqlError::drop_column_used_by_functional_index(
                     &col_def.name,
-                    &idx.name,
                     Some(col_ident.span),
                 ));
             }
@@ -24842,8 +24829,8 @@ pub(crate) fn plan_modify_or_change_column(
                         let expr = crate::parser::parse_expr_standalone(expr_sql, &parse_cfg)?;
                         let _refs = validate_deterministic_expr(
                             &expr,
-                            &new_schema,
-                            &DeterministicExprContext::FunctionalIndex,
+                            Some(&new_schema),
+                            &DeterministicExprContext::FunctionalIndex(&idx.name),
                         )?;
                         let (new_ty, new_coll) =
                             infer_functional_index_expr_type(&new_schema, &expr)?;

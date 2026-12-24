@@ -35294,169 +35294,6 @@ pub fn execute_explain(
 // Block B5: CHECK Constraint Validation, Evaluation, and Column Rewriting
 // ============================================================================
 
-fn check_expr_disallowed_constructs(
-    expr: &Expr<'_>,
-    constraint_name: &str,
-    single_col_only: Option<&str>,
-    table_name: &str,
-) -> Result<(), SqlError> {
-    match &expr.kind {
-        ExprKind::NullLit
-        | ExprKind::BoolLit(_)
-        | ExprKind::IntLit(_)
-        | ExprKind::DecLit(_)
-        | ExprKind::StrLit(_)
-        | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _) => Ok(()),
-        ExprKind::Placeholder(_)
-        | ExprKind::SysVar { .. }
-        | ExprKind::UserVar(_)
-        | ExprKind::AssignUserVar { .. }
-        | ExprKind::CurrentUser
-        | ExprKind::SelectRef(_)
-        | ExprKind::ConnectionId
-        | ExprKind::ScalarSubquery(_)
-        | ExprKind::Exists { .. }
-        | ExprKind::InSubquery { .. }
-        | ExprKind::QuantifiedSubquery { .. }
-        | ExprKind::Aggregate { .. }
-        | ExprKind::GroupConcat { .. }
-        | ExprKind::Window { .. }
-        | ExprKind::DefaultVal
-        | ExprKind::MatchAgainst { .. } => Err(SqlError::check_constraint_disallowed(
-            constraint_name,
-            "expression",
-            Some(expr.span),
-        )),
-        ExprKind::Column {
-            schema,
-            table,
-            column,
-        } => {
-            if let Some(s) = schema {
-                let tname = table.as_ref().map_or("", |t| t.name.as_ref());
-                return Err(SqlError::unknown_column(
-                    &format!("{}.{}.{}", s.name, tname, column.name),
-                    "check constraint",
-                    Some(column.span),
-                ));
-            }
-            if let Some(t) = table
-                && !t.name.eq_ignore_ascii_case(table_name)
-            {
-                return Err(SqlError::unknown_column(
-                    &format!("{}.{}", t.name, column.name),
-                    "check constraint",
-                    Some(column.span),
-                ));
-            }
-            if let Some(allowed) = single_col_only
-                && !column.name.eq_ignore_ascii_case(allowed)
-            {
-                return Err(SqlError::column_check_references_other(
-                    constraint_name,
-                    Some(column.span),
-                ));
-            }
-            Ok(())
-        }
-        ExprKind::UnaryPos(e)
-        | ExprKind::UnaryNeg(e)
-        | ExprKind::UnaryBinary(e)
-        | ExprKind::Collate { expr: e, .. }
-        | ExprKind::ConvertUsing { expr: e, .. }
-        | ExprKind::Not(e)
-        | ExprKind::IsNull { expr: e, .. }
-        | ExprKind::Cast { expr: e, .. } => {
-            check_expr_disallowed_constructs(e, constraint_name, single_col_only, table_name)
-        }
-        ExprKind::Binary { left, right, .. } => {
-            check_expr_disallowed_constructs(left, constraint_name, single_col_only, table_name)?;
-            check_expr_disallowed_constructs(right, constraint_name, single_col_only, table_name)
-        }
-        ExprKind::DateAddSub { base, amount, .. } => {
-            check_expr_disallowed_constructs(base, constraint_name, single_col_only, table_name)?;
-            check_expr_disallowed_constructs(amount, constraint_name, single_col_only, table_name)
-        }
-        ExprKind::Between {
-            expr, low, high, ..
-        } => {
-            check_expr_disallowed_constructs(expr, constraint_name, single_col_only, table_name)?;
-            check_expr_disallowed_constructs(low, constraint_name, single_col_only, table_name)?;
-            check_expr_disallowed_constructs(high, constraint_name, single_col_only, table_name)
-        }
-        ExprKind::InList { expr, list, .. } => {
-            check_expr_disallowed_constructs(expr, constraint_name, single_col_only, table_name)?;
-            for item in list {
-                check_expr_disallowed_constructs(
-                    item,
-                    constraint_name,
-                    single_col_only,
-                    table_name,
-                )?;
-            }
-            Ok(())
-        }
-        ExprKind::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            check_expr_disallowed_constructs(expr, constraint_name, single_col_only, table_name)?;
-            check_expr_disallowed_constructs(
-                pattern,
-                constraint_name,
-                single_col_only,
-                table_name,
-            )?;
-            if let Some(esc) = escape {
-                check_expr_disallowed_constructs(
-                    esc,
-                    constraint_name,
-                    single_col_only,
-                    table_name,
-                )?;
-            }
-            Ok(())
-        }
-        ExprKind::Regexp { expr, pattern, .. } => {
-            check_expr_disallowed_constructs(expr, constraint_name, single_col_only, table_name)?;
-            check_expr_disallowed_constructs(pattern, constraint_name, single_col_only, table_name)
-        }
-        ExprKind::Case {
-            operand,
-            when_clauses,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                check_expr_disallowed_constructs(op, constraint_name, single_col_only, table_name)?;
-            }
-            for (c, r) in when_clauses {
-                check_expr_disallowed_constructs(c, constraint_name, single_col_only, table_name)?;
-                check_expr_disallowed_constructs(r, constraint_name, single_col_only, table_name)?;
-            }
-            if let Some(el) = else_expr {
-                check_expr_disallowed_constructs(el, constraint_name, single_col_only, table_name)?;
-            }
-            Ok(())
-        }
-        ExprKind::FuncCall { name, args } => {
-            if is_nondeterministic_func_name(name, args.len()) {
-                return Err(SqlError::check_constraint_disallowed(
-                    constraint_name,
-                    "function",
-                    Some(expr.span),
-                ));
-            }
-            for a in args {
-                check_expr_disallowed_constructs(a, constraint_name, single_col_only, table_name)?;
-            }
-            Ok(())
-        }
-    }
-}
-
 /// Returns `true` when `name(arg_count)` is a non-deterministic, session-dependent, or
 /// side-effecting function disallowed in generated columns, functional indexes, and CHECKs.
 pub(crate) fn is_nondeterministic_func_name(name: &str, arg_count: usize) -> bool {
@@ -35493,49 +35330,191 @@ pub(crate) fn is_nondeterministic_func_name(name: &str, arg_count: usize) -> boo
             | "DEFAULT"
             | "SLEEP"
             | "BENCHMARK"
+            | "LOAD_FILE"
+            | "ICU_VERSION"
     ) || (upper == "UNIX_TIMESTAMP" && arg_count == 0)
         || functions::lookup(name).is_some_and(|f| !f.check_ok || (f.volatile)(arg_count))
 }
 
-/// Validation target for the shared deterministic-expression validator.
+/// The clause of a table definition that an expression belongs to.
 pub(crate) enum DeterministicExprContext<'a> {
+    /// The name of the column.
     GeneratedCol(&'a str),
-    FunctionalIndex,
+    /// The name of the index, `functional_index` for one without a name.
+    FunctionalIndex(&'a str),
+    Check {
+        name: &'a str,
+        /// The column whose definition contains the constraint.
+        only_column: Option<&'a str>,
+    },
+    /// The name of the column.
+    Default(&'a str),
+}
+
+/// What such an expression may not contain.
+enum Disallowed<'e> {
+    Function(Cow<'e, str>),
+    /// Something that has no function name, such as a subquery.
+    Unnamed,
+    Variable,
+    Aggregate,
+    Window(&'static str),
+}
+
+/// The name MySQL's messages give to a function that is not allowed.
+fn disallowed_function_name(name: &str) -> Cow<'_, str> {
+    if resolve_scalar_func(name).is_none() && !is_nondeterministic_func_name(name, 0) {
+        return Cow::Owned(format!("`{name}`"));
+    }
+    let name = name.to_ascii_lowercase();
+    Cow::Borrowed(match name.as_str() {
+        "current_timestamp" | "localtime" | "localtimestamp" => "now",
+        "current_date" => "curdate",
+        "current_time" => "curtime",
+        "session_user" | "system_user" => "user",
+        "schema" => "database",
+        "version" => "version()",
+        "icu_version" => "icu_version()",
+        _ => return Cow::Owned(name),
+    })
 }
 
 impl DeterministicExprContext<'_> {
-    fn disallowed(&self, reason: &str, span: Span) -> SqlError {
+    fn allows_function(&self, name: &str, arg_count: usize) -> bool {
+        if resolve_scalar_func(name).is_none() && !name.eq_ignore_ascii_case("DEFAULT") {
+            return false;
+        }
         match self {
-            Self::GeneratedCol(col) => SqlError::generated_col_disallowed(col, reason, Some(span)),
-            Self::FunctionalIndex => SqlError::functional_index_disallowed(reason, Some(span)),
+            // A default is computed when the row is inserted, so it may differ for each row.
+            Self::Default(_) => ![
+                "LAST_INSERT_ID",
+                "ROW_COUNT",
+                "FOUND_ROWS",
+                "GET_LOCK",
+                "RELEASE_LOCK",
+                "RELEASE_ALL_LOCKS",
+                "IS_FREE_LOCK",
+                "IS_USED_LOCK",
+                "BENCHMARK",
+                "SLEEP",
+                "LOAD_FILE",
+                "VERSION",
+                "VALUES",
+                "SOURCE_POS_WAIT",
+                "MASTER_POS_WAIT",
+            ]
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(name)),
+            // With an argument its result depends on the time zone of the session.
+            _ if name.eq_ignore_ascii_case("UNIX_TIMESTAMP") => false,
+            _ => !is_nondeterministic_func_name(name, arg_count),
         }
     }
 
-    fn auto_inc(&self, span: Span) -> SqlError {
-        match self {
-            Self::GeneratedCol(col) => SqlError::generated_col_auto_inc(col, Some(span)),
-            Self::FunctionalIndex => SqlError::functional_index_auto_inc(Some(span)),
-        }
+    fn disallowed(&self, what: Disallowed<'_>, span: Span) -> SqlError {
+        let (errno, message) = match (self, what) {
+            (_, Disallowed::Aggregate) => return group_function_misuse(span),
+            (_, Disallowed::Window(name)) => (
+                3593,
+                format!("You cannot use the window function '{name}' in this context.'"),
+            ),
+            (Self::Check { name, .. }, Disallowed::Variable) => (
+                3816,
+                format!(
+                    "An expression of a check constraint '{name}' cannot refer to a user or \
+                     system variable."
+                ),
+            ),
+            (
+                Self::GeneratedCol(name) | Self::FunctionalIndex(name) | Self::Default(name),
+                Disallowed::Variable,
+            ) => (
+                3772,
+                format!(
+                    "Default value expression of column '{name}' cannot refer user or system \
+                     variables."
+                ),
+            ),
+            (Self::GeneratedCol(name), Disallowed::Function(f)) => (
+                3763,
+                format!(
+                    "Expression of generated column '{name}' contains a disallowed function: {f}."
+                ),
+            ),
+            (Self::GeneratedCol(name), Disallowed::Unnamed) => (
+                3102,
+                format!("Expression of generated column '{name}' contains a disallowed function."),
+            ),
+            (Self::FunctionalIndex(name), _) => (
+                3758,
+                format!("Expression of functional index '{name}' contains a disallowed function."),
+            ),
+            (Self::Check { name, .. }, Disallowed::Function(f)) => (
+                3814,
+                format!(
+                    "An expression of a check constraint '{name}' contains disallowed function: \
+                     {f}."
+                ),
+            ),
+            (Self::Check { name, .. }, Disallowed::Unnamed) => (
+                3815,
+                format!(
+                    "An expression of a check constraint '{name}' contains disallowed function."
+                ),
+            ),
+            (Self::Default(name), Disallowed::Function(f)) => (
+                3770,
+                format!(
+                    "Default value expression of column '{name}' contains a disallowed function: \
+                     {f}."
+                ),
+            ),
+            (Self::Default(name), Disallowed::Unnamed) => (
+                3769,
+                format!(
+                    "Default value expression of column '{name}' contains a disallowed function."
+                ),
+            ),
+        };
+        SqlError::new(
+            ErrorCategory::Constraint,
+            errno,
+            "HY000",
+            message,
+            Some(span),
+        )
     }
 
-    fn clause_label(&self) -> &'static str {
-        match self {
+    fn unknown_column(&self, column: &str, span: Span) -> SqlError {
+        let clause = match self {
             Self::GeneratedCol(_) => "generated column function",
-            Self::FunctionalIndex => "functional index",
-        }
+            Self::FunctionalIndex(_) => "functional index",
+            Self::Default(_) => "default value expression",
+            Self::Check { name, .. } => {
+                return SqlError::new(
+                    ErrorCategory::UnknownColumn,
+                    3820,
+                    "HY000",
+                    format!("Check constraint '{name}' refers to non-existing column '{column}'."),
+                    Some(span),
+                );
+            }
+        };
+        SqlError::unknown_column(column, clause, Some(span))
     }
 }
 
-/// Shared validator for Generated Columns (`3102`/`3109`) and Functional Indexes (`3758`/`3759`).
+/// Shared validator for the expressions of a table definition. `CHECK` constraints may read an
+/// `AUTO_INCREMENT` column, which MySQL refuses. Without a schema columns are not looked up.
 /// Returns deduplicated column indices referenced by `expr`.
 pub(crate) fn validate_deterministic_expr(
     expr: &Expr<'_>,
-    schema: &TableSchema,
+    schema: Option<&TableSchema>,
     ctx_kind: &DeterministicExprContext<'_>,
 ) -> Result<Vec<usize>, SqlError> {
     fn walk(
         expr: &Expr<'_>,
-        schema: &TableSchema,
+        schema: Option<&TableSchema>,
         ctx_kind: &DeterministicExprContext<'_>,
         refs: &mut Vec<usize>,
     ) -> Result<(), SqlError> {
@@ -35547,55 +35526,92 @@ pub(crate) fn validate_deterministic_expr(
             | ExprKind::StrLit(_)
             | ExprKind::HexLit(_)
             | ExprKind::BitLit(_, _) => Ok(()),
+            ExprKind::SysVar { .. } | ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => {
+                Err(ctx_kind.disallowed(Disallowed::Variable, expr.span))
+            }
+            ExprKind::Aggregate { args, .. } => {
+                for a in args {
+                    walk(a, schema, ctx_kind, refs)?;
+                }
+                Err(ctx_kind.disallowed(Disallowed::Aggregate, expr.span))
+            }
+            ExprKind::GroupConcat { exprs, .. } => {
+                for e in exprs {
+                    walk(e, schema, ctx_kind, refs)?;
+                }
+                Err(ctx_kind.disallowed(Disallowed::Aggregate, expr.span))
+            }
+            ExprKind::Window { func, args, .. } => {
+                for a in args {
+                    walk(a, schema, ctx_kind, refs)?;
+                }
+                Err(ctx_kind.disallowed(Disallowed::Window(func.name()), expr.span))
+            }
+            // A default is computed when the row is inserted, for the session that does it.
+            ExprKind::CurrentUser | ExprKind::ConnectionId
+                if matches!(ctx_kind, DeterministicExprContext::Default(_)) =>
+            {
+                Ok(())
+            }
+            ExprKind::CurrentUser => {
+                let name = Disallowed::Function("current_user".into());
+                Err(ctx_kind.disallowed(name, expr.span))
+            }
+            ExprKind::ConnectionId => {
+                let name = Disallowed::Function("connection_id".into());
+                Err(ctx_kind.disallowed(name, expr.span))
+            }
+            ExprKind::MatchAgainst { .. } => {
+                Err(ctx_kind.disallowed(Disallowed::Function("match".into()), expr.span))
+            }
             ExprKind::Placeholder(_)
-            | ExprKind::SysVar { .. }
-            | ExprKind::UserVar(_)
-            | ExprKind::AssignUserVar { .. }
-            | ExprKind::CurrentUser
-            | ExprKind::ConnectionId
             | ExprKind::ScalarSubquery(_)
             | ExprKind::Exists { .. }
             | ExprKind::InSubquery { .. }
             | ExprKind::QuantifiedSubquery { .. }
-            | ExprKind::Aggregate { .. }
-            | ExprKind::GroupConcat { .. }
-            | ExprKind::Window { .. }
             | ExprKind::DefaultVal
-            | ExprKind::SelectRef(_)
-            | ExprKind::MatchAgainst { .. } => {
-                Err(ctx_kind.disallowed("disallowed expression", expr.span))
-            }
+            | ExprKind::SelectRef(_) => Err(ctx_kind.disallowed(Disallowed::Unnamed, expr.span)),
             ExprKind::Column {
                 schema: q_schema,
                 table,
                 column,
             } => {
+                let Some(schema) = schema else {
+                    return Ok(());
+                };
                 if let Some(s) = q_schema {
                     let tname = table.as_ref().map_or("", |t| t.name.as_ref());
-                    return Err(SqlError::unknown_column(
+                    return Err(ctx_kind.unknown_column(
                         &format!("{}.{}.{}", s.name, tname, column.name),
-                        ctx_kind.clause_label(),
-                        Some(column.span),
+                        column.span,
                     ));
                 }
                 if let Some(t) = table
                     && !t.name.eq_ignore_ascii_case(&schema.name)
                 {
-                    return Err(SqlError::unknown_column(
-                        &format!("{}.{}", t.name, column.name),
-                        ctx_kind.clause_label(),
-                        Some(column.span),
-                    ));
+                    return Err(ctx_kind
+                        .unknown_column(&format!("{}.{}", t.name, column.name), column.span));
                 }
                 let Some((col_idx, col_def)) = schema.find_column(&column.name) else {
-                    return Err(SqlError::unknown_column(
-                        &column.name,
-                        ctx_kind.clause_label(),
-                        Some(column.span),
-                    ));
+                    return Err(ctx_kind.unknown_column(&column.name, column.span));
                 };
-                if col_def.auto_increment {
-                    return Err(ctx_kind.auto_inc(column.span));
+                match ctx_kind {
+                    DeterministicExprContext::GeneratedCol(name) if col_def.auto_increment => {
+                        return Err(SqlError::generated_col_auto_inc(name, Some(column.span)));
+                    }
+                    DeterministicExprContext::FunctionalIndex(name) if col_def.auto_increment => {
+                        return Err(SqlError::functional_index_auto_inc(name, Some(column.span)));
+                    }
+                    DeterministicExprContext::Check {
+                        name,
+                        only_column: Some(only),
+                    } if !column.name.eq_ignore_ascii_case(only) => {
+                        return Err(SqlError::column_check_references_other(
+                            name,
+                            Some(column.span),
+                        ));
+                    }
+                    _ => {}
                 }
                 if !refs.contains(&col_idx) {
                     refs.push(col_idx);
@@ -35669,8 +35685,9 @@ pub(crate) fn validate_deterministic_expr(
                 Ok(())
             }
             ExprKind::FuncCall { name, args } => {
-                if is_nondeterministic_func_name(name, args.len()) {
-                    return Err(ctx_kind.disallowed(name.as_ref(), expr.span));
+                if !ctx_kind.allows_function(name, args.len()) {
+                    let name = Disallowed::Function(disallowed_function_name(name));
+                    return Err(ctx_kind.disallowed(name, expr.span));
                 }
                 for a in args {
                     walk(a, schema, ctx_kind, refs)?;
@@ -35683,6 +35700,12 @@ pub(crate) fn validate_deterministic_expr(
     let mut refs = Vec::new();
     walk(expr, schema, ctx_kind, &mut refs)?;
     Ok(refs)
+}
+
+/// Refuses what a `DEFAULT (expr)` of `column` may not contain.
+pub(crate) fn check_default_expr(expr: &Expr<'_>, column: &str) -> Result<(), SqlError> {
+    validate_deterministic_expr(expr, None, &DeterministicExprContext::Default(column))?;
+    Ok(())
 }
 
 /// Returns deduplicated column indices referenced by `expr_sql` in `schema`.
@@ -35990,17 +36013,23 @@ pub(crate) fn canonical_expr_key_from_sql(expr_sql: &str, table_name: &str) -> O
     canonical_expr_key(&expr, table_name)
 }
 
+/// RustSQL computes index keys from fewer functions than MySQL.
+fn not_indexable(what: &str, span: Span) -> SqlError {
+    SqlError::unsupported(
+        format!("{what} is not supported in a functional index"),
+        Some(span),
+    )
+}
+
 /// Infers `(ColumnType, Collation)` for a functional index expression and rejects bare column
-/// refs, `JSON` return types, and uncast `BLOB` / unbounded `BINARY` return types (`3757`).
+/// refs (`3762`), `JSON` return types (`3753`), and uncast `BLOB` / unbounded `BINARY` return types
+/// (`3757`).
 pub(crate) fn infer_functional_index_expr_type(
     schema: &TableSchema,
     expr: &Expr<'_>,
 ) -> Result<(ColumnType, Collation), SqlError> {
     if matches!(&expr.kind, ExprKind::Column { .. }) {
-        return Err(SqlError::functional_index_bad_type(
-            "Functional index expression cannot be a bare column reference.",
-            Some(expr.span),
-        ));
+        return Err(SqlError::functional_index_on_column(Some(expr.span)));
     }
 
     #[derive(Clone, Copy)]
@@ -36774,16 +36803,10 @@ pub(crate) fn infer_functional_index_expr_type(
                         }
                         unify_branches(branches, schema.default_collation, expr.span)
                     }
-                    _ => Err(SqlError::functional_index_disallowed(
-                        &format!("unsupported function '{name}' in functional index"),
-                        Some(expr.span),
-                    )),
+                    _ => Err(not_indexable(&format!("The function '{name}'"), expr.span)),
                 }
             }
-            _ => Err(SqlError::functional_index_disallowed(
-                "disallowed expression",
-                Some(expr.span),
-            )),
+            _ => Err(not_indexable("This expression", expr.span)),
         }
     }
 
@@ -36798,14 +36821,8 @@ pub(crate) fn infer_functional_index_expr_type(
         Collation::Binary
     };
     match ty {
-        ColumnType::Json => Err(SqlError::functional_index_bad_type(
-            "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.",
-            Some(expr.span),
-        )),
-        ColumnType::Blob => Err(SqlError::functional_index_bad_type(
-            "Cannot create a functional index on a function that returns a BLOB value without an explicit length cast (use CAST(... AS CHAR(N)) or CAST(... AS BINARY(N))).",
-            Some(expr.span),
-        )),
+        ColumnType::Json => Err(SqlError::functional_index_on_json(Some(expr.span))),
+        ColumnType::Blob => Err(SqlError::functional_index_on_blob(Some(expr.span))),
         _ => Ok((ty, coll)),
     }
 }
@@ -37866,7 +37883,11 @@ pub fn validate_check_constraint_expr(
     single_col_only: Option<&str>,
 ) -> Result<String, SqlError> {
     let expr = parse_expr_standalone(expr_sql, ctx.config)?;
-    check_expr_disallowed_constructs(&expr, constraint_name, single_col_only, &schema.name)?;
+    let check = DeterministicExprContext::Check {
+        name: constraint_name,
+        only_column: single_col_only,
+    };
+    validate_deterministic_expr(&expr, Some(schema), &check)?;
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
     let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
     let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
@@ -37898,7 +37919,11 @@ pub fn validate_stored_check_constraint_expr(
         ..ctx
     };
     let expr = parse_expr_standalone(expr_sql, &canonical_cfg)?;
-    check_expr_disallowed_constructs(&expr, constraint_name, None, &schema.name)?;
+    let check = DeterministicExprContext::Check {
+        name: constraint_name,
+        only_column: None,
+    };
+    validate_deterministic_expr(&expr, Some(schema), &check)?;
     validate_single_table_expr(&expr, Some(schema), canonical_ctx, &[], "check constraint")?;
     Ok(())
 }
