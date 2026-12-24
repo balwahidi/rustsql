@@ -35874,18 +35874,30 @@ pub fn execute_explain_with_options(
             ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
         ];
 
+        // The table an `INSERT ... SELECT` writes and the rows it reads are not one union.
+        let parts: Vec<&QueryBody<'_>> = match (options.dml, body) {
+            (Some(ExplainDml::Insert | ExplainDml::Replace), QueryBody::Union(union)) => {
+                std::iter::once(&*union.first)
+                    .chain(union.branches.iter().map(|branch| &branch.body))
+                    .collect()
+            }
+            _ => vec![body],
+        };
         let mut next_id = 1i64;
-        let rows = explain_query_body_rows(
-            store,
-            body,
-            &mut next_id,
-            "SIMPLE",
-            None,
-            None,
-            ctx,
-            params,
-            0,
-        )?;
+        let mut rows = Vec::new();
+        for part in parts {
+            rows.extend(explain_query_body_rows(
+                store,
+                part,
+                &mut next_id,
+                "SIMPLE",
+                None,
+                None,
+                ctx,
+                params,
+                0,
+            )?);
+        }
 
         return Ok(QueryOutput::Rows {
             columns,
@@ -36005,10 +36017,6 @@ fn finish_explain_rows(mut rows: Vec<Vec<Value>>, dml: Option<ExplainDml>) -> Ve
         ExplainDml::Delete => "DELETE",
     };
     let insert = matches!(dml, ExplainDml::Insert | ExplainDml::Replace);
-    if insert {
-        // The row of the union of the table written and the rows read is not a step.
-        rows.retain(|row| !matches!(&row[2], Value::Text(table) if table.starts_with("<union")));
-    }
     for (i, row) in rows.iter_mut().enumerate() {
         if i == 0 {
             row[1] = Value::Text(name.to_owned());

@@ -7805,6 +7805,12 @@ impl Session {
             Ok((_, _, s)) => s,
             Err(err) => {
                 let Some((view_db, view)) = self.lookup_view_def_qualified(table)? else {
+                    if let Some(db) = table.schema_name()
+                        && !is_reserved_database_name(db)
+                        && !self.catalog().has_database(db)
+                    {
+                        return Err(SqlError::unknown_database(db, Some(table.span())));
+                    }
                     return Err(err);
                 };
                 let metas = self.infer_view_columns_in_session(&view_db, &view)?;

@@ -368,3 +368,23 @@ fn explain_of_data_changes_and_columns() {
         ],
     );
 }
+
+#[test]
+fn explain_of_insert_select_and_of_formats() {
+    let mut s = new_session();
+    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    let plan = run(&mut s, "EXPLAIN INSERT INTO t (a) SELECT a + 100 FROM t");
+    assert_eq!(plan.split(';').count(), 2, "{plan}");
+    for sql in [
+        "EXPLAIN FORMAT=TREE DELETE FROM t WHERE id=1",
+        "EXPLAIN ANALYZE UPDATE t SET a=0",
+    ] {
+        assert_eq!(
+            run(&mut s, sql),
+            "-> <not executable by iterator executor>\n",
+            "{sql}"
+        );
+    }
+    assert!(run(&mut s, "EXPLAIN FORMAT=TRADITIONAL DELETE FROM t").contains("DELETE"));
+    assert_eq!(run(&mut s, "EXPLAIN nodb.t"), "E1049");
+}

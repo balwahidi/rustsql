@@ -594,7 +594,13 @@ impl<'a> Parser<'a> {
         } else {
             explicit_format.map_or(ExplainFormat::Traditional, |(f, _)| f)
         };
-        if analyze
+        if let Some(explained) = self.parse_explain_dml(ExplainOptions {
+            analyze,
+            format,
+            dml: None,
+        })? {
+            Ok(explained)
+        } else if analyze
             || explicit_format.is_some()
             || self.at_query_start()
             || matches!(self.current.kind, TokenKind::LParen)
@@ -608,12 +614,6 @@ impl<'a> Parser<'a> {
                 },
                 body: Box::new(q),
             })
-        } else if let Some(explained) = self.parse_explain_dml(ExplainOptions {
-            analyze,
-            format,
-            dml: None,
-        })? {
-            Ok(explained)
         } else if self.consume_kw("FOR")? {
             self.expect_kw("CONNECTION")?;
             Err(self.unsupported_statement("EXPLAIN FOR CONNECTION", self.current.span))
