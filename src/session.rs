@@ -8236,7 +8236,7 @@ impl Session {
 
     fn exec_show_create_view(&self, target: &QualifiedTable<'_>) -> Result<QueryOutput, SqlError> {
         if let Some((_, view)) = self.lookup_view_def_qualified(target)? {
-            let ddl = view.render_create_view_ddl();
+            let ddl = view.show_create_view_ddl();
             return Ok(QueryOutput::Rows {
                 columns: vec![
                     ColumnMeta::new("View", "", ColumnType::Varchar(64), true, false),
@@ -16910,6 +16910,7 @@ fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
     } else {
         match schema.column_default(col_idx) {
             None | Some(Value::Null) => Value::Null,
+            Some(bits @ Value::Bit { .. }) => Value::Text(crate::catalog::format_sql_literal(bits)),
             Some(val) => Value::Text(val.to_string()),
         }
     }
@@ -22215,45 +22216,51 @@ fn build_information_schema_tables(
             Value::Null,
             Value::Text("OLD".to_owned()),
             Value::Text("NEW".to_owned()),
-            Value::DateTime(t.created_utc_us),
+            t.created(),
             Value::Text(t.sql_mode.clone()),
-            Value::Text(t.definer.clone()),
+            Value::Text(t.definer_account()),
             Value::Text(t.character_set_client.clone()),
             Value::Text(t.collation_connection.clone()),
             Value::Text(t.database_collation.clone()),
         ]);
     }
-    out.insert(
-        "TRIGGERS".to_owned(),
-        make_virtual_table(
-            "TRIGGERS",
-            &[
-                ("TRIGGER_CATALOG", ColumnType::Varchar(64), true),
-                ("TRIGGER_SCHEMA", ColumnType::Varchar(64), true),
-                ("TRIGGER_NAME", ColumnType::Varchar(64), true),
-                ("EVENT_MANIPULATION", ColumnType::Varchar(6), true),
-                ("EVENT_OBJECT_CATALOG", ColumnType::Varchar(64), true),
-                ("EVENT_OBJECT_SCHEMA", ColumnType::Varchar(64), true),
-                ("EVENT_OBJECT_TABLE", ColumnType::Varchar(64), true),
-                ("ACTION_ORDER", ColumnType::BigInt, true),
-                ("ACTION_CONDITION", ColumnType::Text, false),
-                ("ACTION_STATEMENT", ColumnType::Text, true),
-                ("ACTION_ORIENTATION", ColumnType::Varchar(3), true),
-                ("ACTION_TIMING", ColumnType::Varchar(6), true),
-                ("ACTION_REFERENCE_OLD_TABLE", ColumnType::Varchar(64), false),
-                ("ACTION_REFERENCE_NEW_TABLE", ColumnType::Varchar(64), false),
-                ("ACTION_REFERENCE_OLD_ROW", ColumnType::Varchar(3), true),
-                ("ACTION_REFERENCE_NEW_ROW", ColumnType::Varchar(3), true),
-                ("CREATED", ColumnType::DateTime, true),
-                ("SQL_MODE", ColumnType::Text, true),
-                ("DEFINER", ColumnType::Varchar(288), true),
-                ("CHARACTER_SET_CLIENT", ColumnType::Varchar(64), true),
-                ("COLLATION_CONNECTION", ColumnType::Varchar(64), true),
-                ("DATABASE_COLLATION", ColumnType::Varchar(64), true),
-            ],
-            trigger_rows,
-        ),
+    let mut triggers = make_virtual_table(
+        "TRIGGERS",
+        &[
+            ("TRIGGER_CATALOG", ColumnType::Varchar(64), true),
+            ("TRIGGER_SCHEMA", ColumnType::Varchar(64), true),
+            ("TRIGGER_NAME", ColumnType::Varchar(64), true),
+            ("EVENT_MANIPULATION", ColumnType::Varchar(6), true),
+            ("EVENT_OBJECT_CATALOG", ColumnType::Varchar(64), true),
+            ("EVENT_OBJECT_SCHEMA", ColumnType::Varchar(64), true),
+            ("EVENT_OBJECT_TABLE", ColumnType::Varchar(64), true),
+            ("ACTION_ORDER", ColumnType::BigInt, true),
+            ("ACTION_CONDITION", ColumnType::Text, false),
+            ("ACTION_STATEMENT", ColumnType::Text, true),
+            ("ACTION_ORIENTATION", ColumnType::Varchar(3), true),
+            ("ACTION_TIMING", ColumnType::Varchar(6), true),
+            ("ACTION_REFERENCE_OLD_TABLE", ColumnType::Varchar(64), false),
+            ("ACTION_REFERENCE_NEW_TABLE", ColumnType::Varchar(64), false),
+            ("ACTION_REFERENCE_OLD_ROW", ColumnType::Varchar(3), true),
+            ("ACTION_REFERENCE_NEW_ROW", ColumnType::Varchar(3), true),
+            ("CREATED", ColumnType::DateTime, true),
+            ("SQL_MODE", ColumnType::Text, true),
+            ("DEFINER", ColumnType::Varchar(288), true),
+            ("CHARACTER_SET_CLIENT", ColumnType::Varchar(64), true),
+            ("COLLATION_CONNECTION", ColumnType::Varchar(64), true),
+            ("DATABASE_COLLATION", ColumnType::Varchar(64), true),
+        ],
+        trigger_rows,
     );
+    if let Some(created) = triggers
+        .schema
+        .columns
+        .iter_mut()
+        .find(|c| c.name == "CREATED")
+    {
+        created.temporal_fsp = 2;
+    }
+    out.insert("TRIGGERS".to_owned(), triggers);
 
     out
 }
@@ -43929,7 +43936,7 @@ fn show_triggers_columns() -> Vec<ColumnMeta> {
         ColumnMeta::new("Table", "", ColumnType::Varchar(64), true, false),
         ColumnMeta::new("Statement", "", ColumnType::Text, true, false),
         ColumnMeta::new("Timing", "", ColumnType::Varchar(6), true, false),
-        ColumnMeta::new("Created", "", ColumnType::DateTime, true, false),
+        ColumnMeta::new("Created", "", ColumnType::DateTime, true, false).with_decimals(2),
         ColumnMeta::new("sql_mode", "", ColumnType::Text, true, false),
         ColumnMeta::new("Definer", "", ColumnType::Varchar(288), true, false),
         ColumnMeta::new(
@@ -43982,6 +43989,7 @@ fn show_create_trigger_columns() -> Vec<ColumnMeta> {
             true,
             false,
         ),
+        ColumnMeta::new("Created", "", ColumnType::DateTime, true, false).with_decimals(2),
     ]
 }
 
@@ -45127,6 +45135,7 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         let (_, trig) = self.resolve_trigger_def_qualified(target)?;
         let ddl = trig.render_create_trigger_ddl();
+        let created = trig.created();
         Ok(QueryOutput::Rows {
             columns: show_create_trigger_columns(),
             rows: vec![vec![
@@ -45136,6 +45145,7 @@ impl Session {
                 Value::Text(trig.character_set_client),
                 Value::Text(trig.collation_connection),
                 Value::Text(trig.database_collation),
+                created,
             ]],
         })
     }
@@ -45206,15 +45216,16 @@ impl Session {
         let mut rows: Vec<Vec<Value>> = trigs
             .into_iter()
             .map(|t| {
+                let (created, definer) = (t.created(), t.definer_account());
                 vec![
                     Value::Text(t.name),
                     Value::Text(t.event.as_sql_str().to_owned()),
                     Value::Text(t.table_name),
                     Value::Text(t.body_sql),
                     Value::Text(t.timing.as_sql_str().to_owned()),
-                    Value::DateTime(t.created_utc_us),
+                    created,
                     Value::Text(t.sql_mode),
-                    Value::Text(t.definer),
+                    Value::Text(definer),
                     Value::Text(t.character_set_client),
                     Value::Text(t.collation_connection),
                     Value::Text(t.database_collation),

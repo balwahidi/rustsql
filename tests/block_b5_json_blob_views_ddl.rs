@@ -1069,7 +1069,7 @@ fn views_ddl_expansion_info_schema_privileges_and_persistence_all_backends() {
         let scv = select_rows(s, "SHOW CREATE VIEW v_eng_renamed;");
         assert_eq!(scv[0][0], Value::Text("v_eng_renamed".into()));
         assert!(
-            matches!(&scv[0][1], Value::Text(ddl) if ddl.contains("CREATE VIEW") && ddl.contains("emp_id")),
+            matches!(&scv[0][1], Value::Text(ddl) if ddl.starts_with("CREATE ALGORITHM=UNDEFINED ") && ddl.contains("VIEW `v_eng_renamed` (`emp_id`")),
             "backend={backend}, ddl={:?}",
             scv[0][1]
         );

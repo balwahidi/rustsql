@@ -808,3 +808,112 @@ fn stored_expressions_refuse_constructs_with_the_codes_of_mysql() {
         ["1|1|36"]
     );
 }
+
+#[test]
+fn show_prints_triggers_views_and_defaults_like_mysql() {
+    let dir = TempDir::new("show");
+    let path = dir.join("data");
+    let check = |s: &mut Session| {
+        let triggers = rows(s, "SHOW TRIGGERS");
+        assert_eq!(triggers.len(), 2);
+        let first: Vec<&str> = triggers[0].split('|').collect();
+        assert_eq!(first[0], "tr1");
+        assert_eq!(first[7], "app@10.0.%");
+        // `Created` has two fraction digits. A `Value` has no precision, the column does.
+        assert!(first[5].ends_with("0000"), "{first:?}");
+        for sql in [
+            "SHOW TRIGGERS",
+            "SHOW CREATE TRIGGER tr1",
+            "SELECT CREATED FROM INFORMATION_SCHEMA.TRIGGERS",
+        ] {
+            let Ok(QueryOutput::Rows { columns, .. }) = s.execute_one(sql) else {
+                panic!("{sql}");
+            };
+            let created = columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case("created"));
+            assert_eq!(created.unwrap().decimals, 2, "{sql}");
+        }
+        assert_eq!(rows(s, "SHOW FULL TRIGGERS"), triggers);
+        assert_eq!(
+            rows(s, "SHOW TRIGGERS WHERE Definer = 'app@10.0.%'").len(),
+            2
+        );
+        assert_eq!(
+            rows(
+                s,
+                "SELECT DEFINER FROM INFORMATION_SCHEMA.TRIGGERS \
+                 WHERE TRIGGER_NAME = 'tr1'"
+            ),
+            ["app@10.0.%"]
+        );
+        let shown = rows(s, "SHOW CREATE TRIGGER `tr 2`");
+        let shown: Vec<&str> = shown[0].split('|').collect();
+        assert_eq!(
+            shown[2],
+            "CREATE DEFINER=`app`@`10.0.%` TRIGGER `tr 2` BEFORE UPDATE ON `t` \
+             FOR EACH ROW SET NEW.a = 'it''s'"
+        );
+        assert_eq!(shown[6], first[5]);
+
+        let view = |s: &mut Session, name: &str| {
+            let shown = rows(s, &format!("SHOW CREATE VIEW {name}"));
+            shown[0].split('|').nth(1).unwrap().to_owned()
+        };
+        assert_eq!(
+            view(s, "v1"),
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER \
+             VIEW `v1` AS SELECT a FROM t"
+        );
+        assert_eq!(
+            view(s, "v2"),
+            "CREATE ALGORITHM=TEMPTABLE DEFINER=`root`@`localhost` SQL SECURITY DEFINER \
+             VIEW `v2` (`x`,`y`) AS SELECT a, j FROM t"
+        );
+        let table = create_of(s, "t");
+        assert!(
+            table.contains("`j` json DEFAULT NULL,\n  `k` json NOT NULL,\n  `x` text,\n"),
+            "{table}"
+        );
+        assert_eq!(
+            rows(
+                s,
+                "SELECT COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_NAME = 't' AND COLUMN_NAME = 'b'"
+            ),
+            ["b'101'"]
+        );
+    };
+    {
+        let mut s = Session::open(&path).unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE t (a VARCHAR(20), j JSON, k JSON NOT NULL, x TEXT, \
+             b BIT(3) DEFAULT b'101')",
+        );
+        for sql in [
+            "CREATE DEFINER='app'@'10.0.%' TRIGGER tr1 BEFORE INSERT ON t \
+             FOR EACH ROW SET NEW.a = 'x'",
+            "CREATE DEFINER=`app`@`10.0.%` TRIGGER `tr 2` BEFORE UPDATE ON t \
+             FOR EACH ROW SET NEW.a = 'it''s'",
+            "CREATE VIEW v1 AS SELECT a FROM t",
+            "CREATE ALGORITHM=TEMPTABLE VIEW v2 (x, y) AS SELECT a, j FROM t",
+        ] {
+            run(&mut s, sql);
+        }
+        check(&mut s);
+        // What SHOW prints can be run again.
+        for (kind, name, column) in [
+            ("VIEW", "v1", 1),
+            ("VIEW", "v2", 1),
+            ("TRIGGER", "tr1", 2),
+            ("TRIGGER", "`tr 2`", 2),
+        ] {
+            let shown = rows(&mut s, &format!("SHOW CREATE {kind} {name}"));
+            let sql = shown[0].split('|').nth(column).unwrap().to_owned();
+            run(&mut s, &format!("DROP {kind} {name}"));
+            run(&mut s, &sql);
+        }
+    }
+    check(&mut reimport(&path, &dir.join("imported")));
+}

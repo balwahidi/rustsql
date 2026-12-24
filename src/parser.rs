@@ -5158,21 +5158,7 @@ impl<'a> Parser<'a> {
                 Ok(Statement::ShowCreateTable(table))
             }
         } else if self.consume_kw("TRIGGERS")? {
-            let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
-            let (like, where_clause) = if self.consume_kw("WHERE")? {
-                (None, Some(self.parse_expr()?))
-            } else {
-                (self.parse_optional_like_pattern()?, None)
-            };
-            Ok(Statement::ShowTriggers {
-                database,
-                like,
-                where_clause: where_clause.map(Box::new),
-            })
+            self.parse_show_triggers()
         } else if self.consume_kw("COLLATION")? {
             let like = self.parse_optional_like_pattern()?;
             Ok(Statement::ShowCollation { like })
@@ -5214,6 +5200,9 @@ impl<'a> Parser<'a> {
                     database,
                     like,
                 });
+            }
+            if full && self.consume_kw("TRIGGERS")? {
+                return self.parse_show_triggers();
             }
             if full && self.consume_kw("PROCESSLIST")? {
                 return Ok(Statement::ShowProcesslist { full: true });
@@ -5321,6 +5310,25 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.unexpected_token(expected)),
         }
+    }
+
+    /// The rest of `SHOW [FULL] TRIGGERS`.
+    fn parse_show_triggers(&mut self) -> Result<Statement<'a>, SqlError> {
+        let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        let (like, where_clause) = if self.consume_kw("WHERE")? {
+            (None, Some(self.parse_expr()?))
+        } else {
+            (self.parse_optional_like_pattern()?, None)
+        };
+        Ok(Statement::ShowTriggers {
+            database,
+            like,
+            where_clause: where_clause.map(Box::new),
+        })
     }
 
     fn parse_user_spec(&mut self) -> Result<UserSpec<'a>, SqlError> {
