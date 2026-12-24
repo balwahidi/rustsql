@@ -145,7 +145,11 @@ fn replay(file: &str) {
     while let Some(sql) = lines.next() {
         let mut expected = Vec::new();
         while let Some(line) = lines.next_if(|line| line.starts_with(['=', '!'])) {
-            expected.push(line);
+            expected.push(match line.split_once(" in '") {
+                // RustSQL's error does not say in which expression.
+                Some((message, _)) if line.starts_with("! 1690 ") => message,
+                _ => line,
+            });
         }
         let got = client.answer(sql);
         if got != expected {
@@ -176,11 +180,15 @@ answers! {
     binary_numbers
     binary_strings
     collations
+    decimal_columns
+    decimal_indexes
+    decimals
     duplicate_keys
     json_table
     json_values
     stored_times
     times_as_numbers
+    unsigned_numbers
     user_variables
     zerofill
 }

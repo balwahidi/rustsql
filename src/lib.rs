@@ -8,6 +8,7 @@ pub mod binary_proto;
 pub mod catalog;
 mod charset;
 pub mod collation;
+pub mod decimal;
 mod dump_text;
 pub mod error;
 pub mod exec;

@@ -1,6 +1,7 @@
 pub mod btree;
 mod check_table;
 mod column_extras;
+pub(crate) mod decimal_codec;
 pub mod format;
 mod index_rebuild;
 pub mod lock_mgr;
@@ -77,7 +78,7 @@ use crate::storage::wal::{
     ArchivingWalStore, FileWalStore, MemWalStore, RecoveryReport, WAL_HEADER_SIZE,
     WalArchiveConfig, WalHeader, WalStore,
 };
-use crate::types::{ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, Value};
+use crate::types::{ColumnType, MAX_DECIMAL_PRECISION, Value};
 
 const CATALOG_FORMAT_VERSION_V1: u32 = 1;
 const CATALOG_FORMAT_VERSION_V2: u32 = 2;
@@ -166,6 +167,7 @@ const DEF_TAG_YEAR: u8 = 16;
 const DEF_TAG_BIT: u8 = 17;
 const DEF_TAG_ENUM: u8 = 18;
 const DEF_TAG_SET: u8 = 19;
+const DEF_TAG_LONG_DECIMAL: u8 = 20;
 
 /// Lightweight resolved B+ tree root handle for hoisting PK lookup metadata out of join loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,19 +294,9 @@ pub fn encode_raw_pk_val(col: &ColumnDef, val: &Value) -> Result<Vec<u8>, Storag
         (ColumnType::Float, Value::Float32(k)) => Ok(encode_f32_key(*k).to_vec()),
         (ColumnType::Double, Value::Float(k)) => Ok(encode_f64_key(*k).to_vec()),
         (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
-            let unscaled = if d.scale() == scale {
-                d.unscaled()
-            } else {
-                d.rescale(precision, scale)
-                    .map_err(|reason| StorageError::CorruptPage {
-                        page_id: 0,
-                        reason: format!(
-                            "invalid primary key DECIMAL {d} for DECIMAL({precision},{scale}): {reason}"
-                        ),
-                    })?
-                    .unscaled()
-            };
-            Ok(encode_i128_key(unscaled).to_vec())
+            let mut key = Vec::with_capacity(decimal_codec::key_len(precision));
+            decimal_codec::append_key(&mut key, *d, precision, scale)?;
+            Ok(key)
         }
         (ColumnType::Date, Value::Date(days)) => Ok(encode_i32_key(*days).to_vec()),
         (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(us)) => {
@@ -356,10 +348,9 @@ pub fn decode_raw_pk(col: &ColumnDef, bytes: &[u8]) -> Result<Value, StorageErro
         | ColumnType::BigIntUnsigned => Ok(Value::UInt(decode_u64_key(bytes)?)),
         ColumnType::Float => Ok(Value::float32(decode_f32_key(bytes)?)),
         ColumnType::Double => Ok(Value::float(decode_f64_key(bytes)?)),
-        ColumnType::Decimal { scale, .. } => Ok(Value::Decimal(DecimalVal::new(
-            decode_i128_key(bytes)?,
-            scale,
-        ))),
+        ColumnType::Decimal { precision, scale } => Ok(Value::Decimal(decimal_codec::read_key(
+            bytes, precision, scale,
+        )?)),
         ColumnType::Date => Ok(Value::Date(decode_i32_key(bytes)?)),
         ColumnType::DateTime | ColumnType::Timestamp => Ok(Value::DateTime(decode_i64_key(bytes)?)),
         ColumnType::Time => Ok(Value::Time(decode_i64_key(bytes)?)),
@@ -501,14 +492,7 @@ pub fn encode_index_prefix_for_def(
                 inferred_type,
                 collation,
             } => {
-                let val = crate::exec::eval_index_expr_value(schema, row, expr_sql, *inferred_type)
-                    .map_err(|err| StorageError::CorruptPage {
-                        page_id: 0,
-                        reason: format!(
-                            "failed to evaluate functional index '{}' expression '{expr_sql}': {err}",
-                            idx.name
-                        ),
-                    })?;
+                let val = index_expr_value(schema, idx, row, expr_sql, *inferred_type)?;
                 if matches!(val, Value::Null) {
                     has_null = true;
                 }
@@ -517,6 +501,26 @@ pub fn encode_index_prefix_for_def(
         }
     }
     Ok((prefix, has_null))
+}
+
+fn index_expr_value(
+    schema: &TableSchema,
+    index: &IndexDef,
+    row: &[Value],
+    expr_sql: &str,
+    inferred_type: ColumnType,
+) -> Result<Value, StorageError> {
+    crate::exec::eval_index_expr_value(schema, row, expr_sql, inferred_type).map_err(|error| {
+        // Out of the range of the key's type; an expression has its own errors.
+        let is_out_of_range =
+            error.errno == 1264 || error.errno == 1690 && error.message.starts_with("DECIMAL");
+        let error = if is_out_of_range {
+            SqlError::functional_index_out_of_range(&index.name)
+        } else {
+            error
+        };
+        StorageError::IndexExpression(Box::new(error))
+    })
 }
 
 /// Builds `(full_secondary_key, column_prefix, has_null)` for any `IndexDef` (plain, prefix,
@@ -565,14 +569,7 @@ pub fn build_secondary_index_key_for_def(
                 inferred_type,
                 collation,
             } => {
-                let val = crate::exec::eval_index_expr_value(schema, row, expr_sql, *inferred_type)
-                    .map_err(|err| StorageError::CorruptPage {
-                        page_id: 0,
-                        reason: format!(
-                            "failed to evaluate functional index '{}' expression '{expr_sql}': {err}",
-                            idx.name
-                        ),
-                    })?;
+                let val = index_expr_value(schema, idx, row, expr_sql, *inferred_type)?;
                 if matches!(val, Value::Null) {
                     has_null = true;
                 }
@@ -7269,7 +7266,7 @@ fn decode_col_type_v8(
                 || precision_u32 == 0
                 || precision_u32 > u32::from(MAX_DECIMAL_PRECISION)
                 || scale_u32 > precision_u32
-                || scale_u32 > u32::from(MAX_DECIMAL_SCALE)
+                || scale_u32 > u32::from(decimal_codec::MAX_STORED_SCALE)
             {
                 return Err(corrupt(format!(
                     "invalid catalog DECIMAL({precision_u32}, {scale_u32}) for column '{cname}'"
@@ -8388,9 +8385,12 @@ fn encode_catalog_with_revision(
                     out.extend_from_slice(&bits.to_le_bytes());
                 }
                 Some(Value::Decimal(d)) => {
-                    out.push(DEF_TAG_DECIMAL);
-                    out.push(d.scale());
-                    out.extend_from_slice(&d.unscaled().to_le_bytes());
+                    out.push(if decimal_codec::is_long(*d) {
+                        DEF_TAG_LONG_DECIMAL
+                    } else {
+                        DEF_TAG_DECIMAL
+                    });
+                    decimal_codec::append(&mut out, *d);
                 }
                 Some(Value::Date(days)) => {
                     out.push(DEF_TAG_DATE);
@@ -8947,15 +8947,12 @@ fn decode_catalog(
                         Some(Value::Set { bits, label })
                     }
                     DEF_TAG_DECIMAL => {
-                        let b = read_exact_slice(&mut pos, 17)?;
-                        let scale = b[0];
-                        if scale > MAX_DECIMAL_SCALE {
-                            return Err(corrupt(format!(
-                                "invalid DECIMAL default scale {scale} in catalog table '{name}'"
-                            )));
-                        }
-                        let unscaled = i128::from_le_bytes(b[1..17].try_into().expect("16 bytes"));
-                        Some(Value::Decimal(DecimalVal::new(unscaled, scale)))
+                        let b = read_exact_slice(&mut pos, decimal_codec::SHORT_LEN)?;
+                        Some(Value::Decimal(decimal_codec::read(b)?))
+                    }
+                    DEF_TAG_LONG_DECIMAL => {
+                        let b = read_exact_slice(&mut pos, decimal_codec::LONG_LEN)?;
+                        Some(Value::Decimal(decimal_codec::read(b)?))
                     }
                     DEF_TAG_DATE => {
                         let b = read_exact_slice(&mut pos, 4)?;
@@ -9869,7 +9866,7 @@ mod tests {
             column_defaults: vec![
                 None,
                 Some(Value::TinyInt(1)),
-                Some(Value::Decimal(DecimalVal::new(1999, 2))),
+                Some(Value::Decimal(crate::types::DecimalVal::new(1999, 2))),
                 Some(Value::Date(d_val)),
                 Some(Value::DateTime(dt_val)),
                 None,

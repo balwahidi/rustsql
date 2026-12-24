@@ -342,7 +342,7 @@ fn sum_and_avg_of_exact_numbers_are_decimal() {
         ["5|1.6667"]
     );
     let (columns, _) = query(&mut s, "SELECT SUM(b) OVER (), AVG(b) OVER () FROM t");
-    assert_eq!(columns[0].col_type, decimal(38, 0));
+    assert_eq!(columns[0].col_type, decimal(41, 0));
     assert_eq!(columns[1].col_type, decimal(23, 4));
     assert_eq!(
         rows(
@@ -351,11 +351,15 @@ fn sum_and_avg_of_exact_numbers_are_decimal() {
         ),
         ["2|2.0000"]
     );
-    // FLOOR/CEIL of a short or computed DECIMAL stays an integer.
-    let (columns, _) = query(&mut s, "SELECT CEIL(COUNT(*) / 10), FLOOR(1.5) FROM t");
-    assert!(
-        columns.iter().all(|c| c.col_type == ColumnType::BigInt),
-        "{columns:?}"
+    // FLOOR/CEIL of a short DECIMAL is an integer.
+    let (columns, _) = query(
+        &mut s,
+        "SELECT CEIL(COUNT(*) / 10), FLOOR(1.5), CEIL(AVG(i)) FROM t",
+    );
+    let types: Vec<ColumnType> = columns.iter().map(|c| c.col_type).collect();
+    assert_eq!(
+        types,
+        [decimal(21, 0), ColumnType::BigInt, ColumnType::BigInt]
     );
     // Arithmetic on FLOAT columns is DOUBLE, not BIGINT.
     let (columns, _) = query(&mut s, "SELECT f + 1, f * 2, f - i, -f FROM t");

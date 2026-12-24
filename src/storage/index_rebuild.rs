@@ -239,6 +239,24 @@ enum Tree {
     Index(usize),
 }
 
+/// Gives the indexes on expressions the types that this build finds: older ones cut digits off, as
+/// of `a * b` for two `DECIMAL(10,2)`.
+fn infer_key_types(schema: &mut TableSchema) {
+    let mut indexes = std::mem::take(&mut schema.indexes);
+    for part in indexes.iter_mut().flat_map(|index| &mut index.key_parts) {
+        if let IndexKeyPart::Expr {
+            expr_sql,
+            inferred_type,
+            collation,
+        } = part
+            && let Ok(found) = crate::exec::index_expr_type(schema, expr_sql)
+        {
+            (*inferred_type, *collation) = found;
+        }
+    }
+    schema.indexes = indexes;
+}
+
 impl PersistentStore {
     /// Whether indexes still have the keys of an older build.
     pub(crate) fn has_old_index_keys(&self) -> bool {
@@ -275,6 +293,11 @@ impl PersistentStore {
                     trees.len()
                 ),
             );
+        }
+        if old.computed < INDEX_KEY_REVISION {
+            for entry in Arc::make_mut(&mut self.entries).values_mut() {
+                infer_key_types(&mut entry.schema);
+            }
         }
         for (table, tree) in &trees {
             self.rebuild_tree(table, *tree)?;
@@ -611,6 +634,63 @@ mod tests {
             ),
             ["Int(2)"]
         );
+    }
+
+    #[test]
+    fn indexes_on_decimal_expressions_get_all_digits() {
+        let dir = TempDir::new("decimal");
+        let mut session = Session::open(&dir.0).unwrap();
+        run(
+            &mut session,
+            "CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(10,2), b DECIMAL(10,2),
+             UNIQUE KEY p ((a * b)), KEY q ((a / 7)))",
+        );
+        run(
+            &mut session,
+            "INSERT INTO t VALUES (1, 1.11, 1.11), (2, 1.23, 1), (3, 1.11, 1.12), (4, 2, 2)",
+        );
+        drop(session);
+        // An older build took `DECIMAL(10,2)` for the type of both.
+        let mut store = PersistentStore::open(&dir.0).unwrap();
+        store.key_revisions.computed = 0;
+        let mut overlay = store.begin_overlay().unwrap();
+        let entries = Arc::make_mut(&mut overlay.staged_entries);
+        let mut found = Vec::new();
+        for index in &mut entries.get_mut("t").unwrap().schema.indexes {
+            for part in &mut index.key_parts {
+                let IndexKeyPart::Expr { inferred_type, .. } = part else {
+                    panic!("no expression");
+                };
+                found.push(std::mem::replace(
+                    inferred_type,
+                    ColumnType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                ));
+            }
+        }
+        let decimal = |precision, scale| ColumnType::Decimal { precision, scale };
+        assert_eq!(found, [decimal(20, 4), decimal(38, 30)]);
+        overlay.catalog_dirty = true;
+        store.persist_catalog_in_tx(&mut overlay).unwrap();
+        store.commit_overlay_owned(overlay).unwrap();
+        drop(store);
+
+        let mut session = Session::open(&dir.0).unwrap();
+        for (condition, ids) in [
+            ("p) WHERE a * b > 1.23 ORDER BY id", &[1, 3, 4][..]),
+            ("p) WHERE a * b = 1.2432", &[3]),
+            ("q) WHERE a / 7 > 0.1585 ORDER BY id", &[1, 2, 3, 4]),
+            ("q) WHERE a / 7 > 0.1586 ORDER BY id", &[2, 4]),
+        ] {
+            let sql = format!("SELECT id FROM t FORCE INDEX ({condition}");
+            let ids: Vec<String> = ids.iter().map(|id| format!("Int({id})")).collect();
+            assert_eq!(run(&mut session, &sql), ids, "{sql}");
+        }
+        drop(session);
+        let mut store = PersistentStore::open(&dir.0).unwrap();
+        assert_eq!(store.check_table("t").unwrap(), None);
     }
 
     /// Makes the texts of a table equal whose keys tell them apart, as the weights of an older build

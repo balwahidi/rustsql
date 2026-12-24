@@ -1020,7 +1020,12 @@ enum IntNode {
     },
     Abs(Box<IntNode>),
     /// `+`, `-`, `*` or `%`.
-    Arith(BinaryOp, Box<(IntNode, IntNode)>),
+    Arith {
+        op: BinaryOp,
+        operands: Box<(IntNode, IntNode)>,
+        /// Whether a result below zero is an error, which the general form reports.
+        unsigned: bool,
+    },
 }
 
 /// A value that an [`IntNode`] cannot work with: an overflow, a large unsigned number or something
@@ -1028,6 +1033,16 @@ enum IntNode {
 struct NotInt;
 
 impl IntNode {
+    /// Whether the result is a `BIGINT UNSIGNED`. A column with a value that is one is [`NotInt`].
+    const fn is_unsigned(&self) -> bool {
+        match self {
+            Self::DatePart(part, _) => matches!(part, DatePart::Year),
+            Self::Abs(operand) => operand.is_unsigned(),
+            Self::Arith { unsigned, .. } => *unsigned,
+            _ => false,
+        }
+    }
+
     fn eval(&self, row: &RowRef<'_>) -> Result<Option<i64>, NotInt> {
         match self {
             Self::Const(n) => Ok(Some(*n)),
@@ -1050,7 +1065,11 @@ impl IntNode {
                 Some(n) => n.checked_abs().map(Some).ok_or(NotInt),
                 None => Ok(None),
             },
-            Self::Arith(op, operands) => {
+            Self::Arith {
+                op,
+                operands,
+                unsigned,
+            } => {
                 let (Some(l), Some(r)) = (operands.0.eval(row)?, operands.1.eval(row)?) else {
                     return Ok(None);
                 };
@@ -1062,7 +1081,10 @@ impl IntNode {
                     BinaryOp::Mod => l.checked_rem(r),
                     _ => None,
                 };
-                result.map(Some).ok_or(NotInt)
+                result
+                    .filter(|&n| n >= 0 || !unsigned)
+                    .map(Some)
+                    .ok_or(NotInt)
             }
         }
     }
@@ -1284,6 +1306,7 @@ impl<'e> Node<'e> {
                 Ok(result.convert(value))
             }
             Self::Int(int, general) => match int.eval(row) {
+                Ok(Some(n)) if int.is_unsigned() => Ok(EvalValue::UInt(n as u64)),
                 Ok(Some(n)) => Ok(EvalValue::Int(n.into())),
                 Ok(None) => Ok(EvalValue::Null),
                 Err(NotInt) => general.eval(row, env),
@@ -1875,8 +1898,12 @@ impl<'c> Compiler<'c> {
                 right,
                 ..
             } => {
-                let operands = (self.int_node(left)?, self.int_node(right)?);
-                Some(IntNode::Arith(*op, Box::new(operands)))
+                let (left, right) = (self.int_node(left)?, self.int_node(right)?);
+                Some(IntNode::Arith {
+                    op: *op,
+                    unsigned: left.is_unsigned() || *op != BinaryOp::Mod && right.is_unsigned(),
+                    operands: Box::new((left, right)),
+                })
             }
             Node::Call(call) => {
                 if let Some(int) = self.int_call(call) {
@@ -2931,6 +2958,32 @@ fn append_int(n: i128, out: &mut Vec<u8>) {
     out.extend_from_slice(&n.to_be_bytes()[16 - len..]);
 }
 
+/// Appends the digits before the point like [`append_int`], and those after it like
+/// [`append_fraction`].
+fn append_long(number: DecimalVal, out: &mut Vec<u8>) {
+    const ZERO: u8 = 0x80;
+    let (whole, words) = number.floor_and_digits();
+    if let Some(n) = whole.small() {
+        append_int(n, out);
+    } else {
+        let mut bytes = whole.to_wide_bytes();
+        bytes.reverse();
+        let sign = if whole.is_negative() { 0xFF } else { 0 };
+        let digits = &bytes[bytes.iter().take_while(|&&b| b == sign).count()..];
+        let len = digits.len() as u8;
+        out.push(if whole.is_negative() {
+            ZERO - 1 - len
+        } else {
+            ZERO + len
+        });
+        out.extend_from_slice(digits);
+    }
+    for (i, word) in words.iter().enumerate() {
+        let more = i + 1 < words.len();
+        out.extend_from_slice(&(word << 1 | u32::from(more)).to_be_bytes());
+    }
+}
+
 /// Appends the digits after the point, `fraction` of `10^scale`: nine at a time, each time with a
 /// bit that says whether there are others than zeros to follow.
 fn append_fraction(mut fraction: u128, scale: u8, out: &mut Vec<u8>) {
@@ -3008,7 +3061,11 @@ pub(super) fn append_key(
             // Quotients are compared as they are shown.
             let d = d.rounded();
             let scale = d.scale();
-            let (whole, fraction) = match (i64::try_from(d.unscaled()), scale) {
+            let Some(n) = d.small().filter(|_| scale <= 38) else {
+                append_long(d, out);
+                return true;
+            };
+            let (whole, fraction) = match (i64::try_from(n), scale) {
                 (Ok(n), 0..=18) => {
                     let unit = 10i64.pow(u32::from(scale));
                     let (whole, fraction) = (n.div_euclid(unit), n.rem_euclid(unit));
@@ -3016,7 +3073,6 @@ pub(super) fn append_key(
                 }
                 _ => {
                     let unit = pow10_i128(scale);
-                    let n = d.unscaled();
                     (n.div_euclid(unit), n.rem_euclid(unit).unsigned_abs())
                 }
             };
@@ -3235,10 +3291,10 @@ impl<'p, 'e> Groups<'p, 'e> {
             match acc {
                 Accumulator::Count(n) => *n += 1,
                 Accumulator::Sum(sum) => {
-                    sum.add_eval(&value, "SUM", env.ctx, aggregate.expr.span)?;
+                    sum.add_eval(&value, env.ctx, aggregate.expr.span)?;
                 }
                 Accumulator::Avg(sum, n) => {
-                    if sum.add_eval(&value, "AVG", env.ctx, aggregate.expr.span)? {
+                    if sum.add_eval(&value, env.ctx, aggregate.expr.span)? {
                         *n += 1;
                     }
                 }

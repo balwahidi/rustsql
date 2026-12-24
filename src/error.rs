@@ -1276,6 +1276,16 @@ impl SqlError {
         )
     }
 
+    pub fn functional_index_out_of_range(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            3752,
+            "22003",
+            format!("Value is out of range for functional index '{name}' at row 1"),
+            None,
+        )
+    }
+
     pub fn check_constraint_violated(name: &str) -> Self {
         Self::new(
             ErrorCategory::Constraint,

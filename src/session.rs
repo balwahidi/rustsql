@@ -102,6 +102,7 @@ use crate::spill::{
     MAX_SORT_BUFFER_SIZE, MAX_TMP_TABLE_SIZE, MIN_SORT_BUFFER_SIZE, MIN_TMP_TABLE_SIZE, SpillArena,
 };
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
+use crate::storage::decimal_codec;
 use crate::storage::format::{
     MAX_DECLARED_KEY_BYTES, MAX_KEY_BYTES, StorageError, decode_u64_key, next_prefix_key,
 };
@@ -8352,9 +8353,9 @@ impl Session {
             Value::UInt(u) if u <= u64::from(u32::MAX) => u as u32,
             Value::BigInt(n) if n >= 0 && n <= i64::from(u32::MAX) => n as u32,
             Value::Decimal(d)
-                if d.scale() == 0 && d.unscaled() >= 0 && d.unscaled() <= i128::from(u32::MAX) =>
+                if d.scale() == 0 && (0..=i128::from(u32::MAX)).contains(&d.to_i128_rounded()) =>
             {
-                d.unscaled() as u32
+                d.to_i128_rounded() as u32
             }
             Value::Text(s) => match s.trim().parse::<u32>() {
                 Ok(n) => n,
@@ -17338,11 +17339,11 @@ const MAX_LONG_QUERY_TIME_US: u64 = 31_536_000 * 1_000_000;
 
 fn decimal_to_long_query_time_us(d: DecimalVal, span: Span) -> Result<u64, SqlError> {
     let reject = || SqlError::incorrect_value_type("long_query_time", Some(span));
-    if d.unscaled() < 0 {
+    if d.is_negative() {
         return Err(reject());
     }
     let scaled = d.rescale(38, 6).map_err(|_| reject())?;
-    let us_i128 = scaled.unscaled();
+    let us_i128 = scaled.small().ok_or_else(reject)?;
     if us_i128 < 0 || us_i128 > i128::from(MAX_LONG_QUERY_TIME_US) {
         return Err(reject());
     }
@@ -22695,7 +22696,7 @@ fn estimate_index_col_bytes(col_type: ColumnType, prefix_len: Option<u32>) -> us
                 .saturating_add((n as usize).saturating_mul(2))
                 .saturating_add(2),
             ColumnType::Text => MAX_KEY_BYTES.saturating_add(1),
-            ColumnType::Decimal { .. } => 17,
+            ColumnType::Decimal { precision, .. } => 1 + decimal_codec::key_len(precision),
             _ => 9,
         },
         Some(n) => match col_type {
@@ -22720,7 +22721,7 @@ fn estimate_table_locator_bytes(schema: &TableSchema) -> usize {
             (n as usize).saturating_mul(4).saturating_add(2)
         }
         ColumnType::Binary(n) | ColumnType::VarBinary(n) => (n as usize).saturating_add(2),
-        ColumnType::Decimal { .. } => 16,
+        ColumnType::Decimal { precision, .. } => decimal_codec::key_len(precision),
         _ => 8,
     };
     est.max(8)
@@ -44591,7 +44592,7 @@ fn value_is_truthy(v: &Value) -> bool {
         Value::UInt(u) => *u != 0,
         Value::Float32(f) => *f != 0.0,
         Value::Float(f) => *f != 0.0,
-        Value::Decimal(d) => d.unscaled() != 0,
+        Value::Decimal(d) => !d.is_zero(),
         Value::Date(d) => *d != 0,
         Value::DateTime(us) => *us != 0,
         Value::Time(us) => *us != 0,
@@ -44646,7 +44647,7 @@ fn value_as_i128(v: &Value) -> Option<i128> {
         Value::Int(n) => Some(i128::from(*n)),
         Value::BigInt(n) => Some(i128::from(*n)),
         Value::UInt(u) => Some(i128::from(*u)),
-        Value::Decimal(d) if d.scale() == 0 => Some(d.unscaled()),
+        Value::Decimal(d) if d.scale() == 0 => d.small(),
         Value::Text(s) => s.trim().parse::<i128>().ok(),
         _ => None,
     }

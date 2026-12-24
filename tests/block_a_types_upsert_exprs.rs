@@ -1304,7 +1304,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
     )[0];
     assert_eq!(
         ymd_date.as_slice(),
-        [Value::BigInt(2024), Value::BigInt(2), Value::BigInt(29)]
+        [Value::UInt(2024), Value::BigInt(2), Value::BigInt(29)]
     );
 
     let ymd_dt = &query_rows(
@@ -1313,7 +1313,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
     )[0];
     assert_eq!(
         ymd_dt.as_slice(),
-        [Value::BigInt(2026), Value::BigInt(12), Value::BigInt(17)]
+        [Value::UInt(2026), Value::BigInt(12), Value::BigInt(17)]
     );
 
     // Verify table-backed WHERE LIKE + YEAR/MONTH/DAY + DOUBLE / 0 -> NULL.
@@ -1335,7 +1335,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
         ),
         vec![vec![
             Value::Int(2),
-            Value::BigInt(2026),
+            Value::UInt(2026),
             Value::BigInt(12),
             Value::BigInt(17),
             Value::Null,

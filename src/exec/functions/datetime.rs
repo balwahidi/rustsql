@@ -151,16 +151,7 @@ fn split_number(v: &EvalValue<'_>) -> Option<(i128, u32)> {
         EvalValue::Bool(b) => Some((i128::from(*b), 0)),
         EvalValue::Year(y) => Some((i128::from(*y), 0)),
         EvalValue::Bit { value, .. } => Some((i128::from(*value), 0)),
-        EvalValue::Decimal(d) => {
-            let pow = 10i128.pow(u32::from(d.scale()));
-            let (int, frac) = (d.unscaled() / pow, (d.unscaled() % pow).unsigned_abs());
-            let micro = if d.scale() <= 6 {
-                frac * 10u128.pow(6 - u32::from(d.scale()))
-            } else {
-                frac / 10u128.pow(u32::from(d.scale()) - 6)
-            };
-            Some((int, micro as u32))
-        }
+        EvalValue::Decimal(d) => Some(d.whole_and_micros()),
         EvalValue::Float(f) => split_f64(*f),
         EvalValue::Float32(f) => split_f64(f64::from(*f)),
         _ => None,
@@ -1109,9 +1100,14 @@ fn date_part<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, S
         _ => None,
     };
     if let Some(micros) = micros {
-        let part = DatePart::of(call.name).and_then(|part| part.of_micros(micros));
-        if let Some(n) = part {
-            return Ok(EvalValue::Int(n.into()));
+        let part = DatePart::of(call.name);
+        if let Some(n) = part.and_then(|part| part.of_micros(micros)) {
+            // As in MySQL, only the year is unsigned.
+            return Ok(if part == Some(DatePart::Year) {
+                EvalValue::UInt(n as u64)
+            } else {
+                EvalValue::Int(n.into())
+            });
         }
     }
     let Some(p) = datetime_of(&value, call.ctx) else {
@@ -1120,7 +1116,7 @@ fn date_part<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, S
     let days = days_of(&p);
     let name = call.name.to_ascii_uppercase();
     Ok(match name.as_str() {
-        "YEAR" => EvalValue::Int(p.year.into()),
+        "YEAR" => EvalValue::UInt(p.year.into()),
         "MONTH" => EvalValue::Int(p.month.into()),
         "DAY" | "DAYOFMONTH" => EvalValue::Int(p.day.into()),
         "QUARTER" => EvalValue::Int(p.month.div_ceil(3).into()),
@@ -1908,7 +1904,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
         1,
         1,
         |_| {
-            let mut t = ResultType::int(4, false);
+            let mut t = ResultType::new(ColumnType::IntUnsigned, false).len(4);
             t.mysql_type = Some(13);
             Ok(t)
         },

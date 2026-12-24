@@ -6,11 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::catalog::TableSchema;
 use crate::collation::Collation;
+use crate::storage::decimal_codec::{self, LONG_LEN, SHORT_LEN};
 use crate::storage::format::StorageError;
-use crate::types::{
-    DecimalVal, MAX_DECIMAL_SCALE, Value, normalize_f32, normalize_f64,
-    sql_cmp_values_with_collation,
-};
+use crate::types::{Value, normalize_f32, normalize_f64, sql_cmp_values_with_collation};
 
 /// Maximum number of most-common values retained per column.
 pub const MAX_MCV_COUNT: usize = 16;
@@ -54,6 +52,7 @@ const SV_SET: u8 = 15;
 const SV_TEXT: u8 = 16;
 const SV_JSON: u8 = 17;
 const SV_BYTES: u8 = 18;
+const SV_LONG_DECIMAL: u8 = 19;
 
 /// Per-column statistical summary collected by `ANALYZE TABLE`.
 #[derive(Debug, Clone, PartialEq)]
@@ -256,10 +255,8 @@ fn canonical_stats_key(val: &Value, collation: Collation) -> Vec<u8> {
             key.extend_from_slice(&bits.to_le_bytes());
         }
         Value::Decimal(d) => {
-            let (m, s) = crate::hash_join::canonicalize_decimal(*d);
             key.push(3);
-            key.push(s);
-            key.extend_from_slice(&m.to_le_bytes());
+            decimal_codec::append(&mut key, d.normalized());
         }
         Value::Date(d) => {
             key.push(4);
@@ -894,12 +891,6 @@ fn read_i64(bytes: &[u8], pos: &mut usize, page_id: u32) -> Result<i64, StorageE
     ]))
 }
 
-fn read_i128(bytes: &[u8], pos: &mut usize, page_id: u32) -> Result<i128, StorageError> {
-    let b = read_bytes(bytes, pos, 16, page_id)?;
-    let arr: [u8; 16] = b.try_into().expect("slice len 16");
-    Ok(i128::from_le_bytes(arr))
-}
-
 fn read_bounded_utf8(
     bytes: &[u8],
     pos: &mut usize,
@@ -957,9 +948,12 @@ pub fn encode_stats_value(out: &mut Vec<u8>, val: &Value) -> Result<(), StorageE
             out.extend_from_slice(&normalize_f64(*v).to_bits().to_le_bytes());
         }
         Value::Decimal(d) => {
-            out.push(SV_DECIMAL);
-            out.push(d.scale());
-            out.extend_from_slice(&d.unscaled().to_le_bytes());
+            out.push(if decimal_codec::is_long(*d) {
+                SV_LONG_DECIMAL
+            } else {
+                SV_DECIMAL
+            });
+            decimal_codec::append(out, *d);
         }
         Value::Date(d) => {
             out.push(SV_DATE);
@@ -1039,16 +1033,14 @@ pub fn decode_stats_value(
         SV_FLOAT => Ok(Value::Float(normalize_f64(f64::from_bits(read_u64(
             bytes, pos, page_id,
         )?)))),
-        SV_DECIMAL => {
-            let scale = read_u8(bytes, pos, page_id)?;
-            if scale > MAX_DECIMAL_SCALE {
-                return Err(StorageError::CorruptPage {
-                    page_id,
-                    reason: format!("invalid decimal scale {scale} in catalog stats"),
-                });
-            }
-            let unscaled = read_i128(bytes, pos, page_id)?;
-            Ok(Value::Decimal(DecimalVal::new(unscaled, scale)))
+        SV_DECIMAL | SV_LONG_DECIMAL => {
+            let len = if tag == SV_DECIMAL {
+                SHORT_LEN
+            } else {
+                LONG_LEN
+            };
+            let number = read_bytes(bytes, pos, len, page_id)?;
+            Ok(Value::Decimal(decimal_codec::read(number)?))
         }
         SV_DATE => Ok(Value::Date(read_i32(bytes, pos, page_id)?)),
         SV_DATETIME => Ok(Value::DateTime(read_i64(bytes, pos, page_id)?)),
@@ -1394,6 +1386,7 @@ mod tests {
     use super::*;
     use crate::catalog::{ColumnDef, IndexDef, TableSchema};
     use crate::types::ColumnType;
+    use crate::types::DecimalVal;
 
     fn sample_schema() -> TableSchema {
         TableSchema {
@@ -1530,7 +1523,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_codec_round_trips_all_19_variants_and_truncates_utf8() {
+    fn stats_codec_round_trips_all_variants_and_truncates_utf8() {
         let long_utf8 = "é".repeat(50); // 100 bytes
         let values = vec![
             Value::Null,
@@ -1542,6 +1535,7 @@ mod tests {
             Value::Float32(1.5),
             Value::Float(-2.25),
             Value::Decimal(DecimalVal::new(12345, 2)),
+            Value::Decimal(DecimalVal::most(65, 30, true)),
             Value::Date(19000),
             Value::DateTime(1_700_000_000_000_000),
             Value::Time(-500_000),
@@ -1569,7 +1563,7 @@ mod tests {
         while pos < buf.len() {
             decoded.push(decode_stats_value(&buf, &mut pos, 0).unwrap());
         }
-        assert_eq!(decoded.len(), 19);
+        assert_eq!(decoded.len(), 20);
         for (orig, dec) in values.iter().zip(decoded.iter()) {
             assert_eq!(&truncate_stats_value(orig), dec);
         }

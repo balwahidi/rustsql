@@ -177,6 +177,10 @@ pub(super) fn literal_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalV
         EvalValue::Bytes(bytes) if is_hex_literal(expr) => {
             EvalValue::UInt(super::bytes_to_u64_be(&bytes).unwrap_or(0))
         }
+        // Unlike a column, `b'1'` is signed.
+        EvalValue::Bit { value, .. } if matches!(expr.kind, ExprKind::BitLit(..)) => {
+            i64::try_from(value).map_or(EvalValue::UInt(value), |n| EvalValue::Int(n.into()))
+        }
         other => other,
     }
 }
@@ -540,7 +544,7 @@ fn moment_other(
         return Ok(None);
     };
     let whole = match other {
-        EvalValue::Decimal(d) => d.unscaled() / 10i128.pow(u32::from(d.scale())),
+        EvalValue::Decimal(d) => d.to_i128_truncated(),
         EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
         v => exact_integer(v).unwrap_or(0),
     };
@@ -1076,9 +1080,8 @@ pub(super) fn stored_moment(value: &EvalValue<'_>) -> Option<i64> {
         EvalValue::Int(n) => (*n, 0),
         EvalValue::UInt(n) => (i128::from(*n), 0),
         EvalValue::Decimal(d) => {
-            let unit = 10i128.pow(u32::from(d.scale()));
-            let fraction = (d.unscaled() % unit) as f64 / unit as f64;
-            (d.unscaled() / unit, (fraction.abs() * 1e6).round() as u32)
+            let micros = (d.fraction().abs() * 1e6).round() as u32;
+            (d.to_i128_truncated(), micros)
         }
         EvalValue::Float(f) if f.is_finite() => {
             (f.trunc() as i128, (f.fract().abs() * 1e6).round() as u32)

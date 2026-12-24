@@ -30,6 +30,7 @@ use crate::session::SessionConfig;
 use crate::types::{ColumnType, LOB_LONG, LOB_MEDIUM, LOB_PLAIN, LOB_TINY, lob_class_for};
 
 mod ddl;
+mod type_size;
 use ddl::{
     ASCII_DEPRECATED, BINARY_DEPRECATED, NATIONAL_DEPRECATED, NumberModifiers, TableElements,
     TableOptions,
@@ -3171,7 +3172,7 @@ impl<'a> Parser<'a> {
                 columns.push(JsonTableColumn::Ordinality(name.name.into_owned()));
             } else {
                 let (col_type, fsp, _, _, members) =
-                    self.parse_column_type(&mut NumberModifiers::default())?;
+                    self.parse_column_type(&mut NumberModifiers::of(&name.name))?;
                 if self.consume_kw("COLLATE")? {
                     self.parse_word_or_str("collation name")?;
                 }
@@ -3323,7 +3324,7 @@ impl<'a> Parser<'a> {
         // `SERIAL` is `BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE`.
         let serial = self.consume_kw("SERIAL")?;
         let national = self.is_national_type()?;
-        let mut number = NumberModifiers::default();
+        let mut number = NumberModifiers::of(&name.name);
         let (mut col_type, temporal_fsp, display_width, zerofill, enum_values) = if serial {
             (ColumnType::BigIntUnsigned, 0, None, false, Vec::new())
         } else {
@@ -3951,49 +3952,8 @@ impl<'a> Parser<'a> {
             self.parse_number_modifiers(number)?;
             Ok((ColumnType::Double, 0, None, false, Vec::new()))
         } else if word == "DECIMAL" {
-            let (precision, scale) = if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let p_tok =
-                    self.expect_kind("DECIMAL precision", |k| matches!(k, TokenKind::IntLit(_)))?;
-                let TokenKind::IntLit(raw_p) = p_tok.kind else {
-                    unreachable!();
-                };
-                if raw_p == 0 || raw_p > u128::from(crate::types::MAX_DECIMAL_PRECISION) {
-                    return Err(SqlError::syntax(
-                        format!(
-                            "Invalid DECIMAL precision {raw_p}; expected 1..={}",
-                            crate::types::MAX_DECIMAL_PRECISION
-                        ),
-                        Some(p_tok.span),
-                    ));
-                }
-                let p = raw_p as u8;
-                let s = if matches!(self.current.kind, TokenKind::Comma) {
-                    self.advance()?;
-                    let s_tok =
-                        self.expect_kind("DECIMAL scale", |k| matches!(k, TokenKind::IntLit(_)))?;
-                    let TokenKind::IntLit(raw_s) = s_tok.kind else {
-                        unreachable!();
-                    };
-                    if raw_s > u128::from(p) || raw_s > u128::from(crate::types::MAX_DECIMAL_SCALE)
-                    {
-                        return Err(SqlError::syntax(
-                            format!(
-                                "Invalid DECIMAL scale {raw_s}; expected 0..={}",
-                                p.min(crate::types::MAX_DECIMAL_SCALE)
-                            ),
-                            Some(s_tok.span),
-                        ));
-                    }
-                    raw_s as u8
-                } else {
-                    0
-                };
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                (p, s)
-            } else {
-                (10, 0)
-            };
+            let owner = std::mem::take(&mut number.owner);
+            let (precision, scale) = self.parse_decimal_size(&owner)?;
             self.parse_number_modifiers(number)?;
             Ok((
                 ColumnType::Decimal { precision, scale },
@@ -4005,65 +3965,17 @@ impl<'a> Parser<'a> {
         } else if word == "DATE" {
             Ok((ColumnType::Date, 0, None, false, Vec::new()))
         } else if word == "DATETIME" {
-            let mut fsp_val = 0u8;
-            if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let tok = self.expect_kind("DATETIME fractional precision", |k| {
-                    matches!(k, TokenKind::IntLit(_))
-                })?;
-                let TokenKind::IntLit(fsp) = tok.kind else {
-                    unreachable!();
-                };
-                if fsp > 6 {
-                    return Err(SqlError::syntax(
-                        format!("Invalid DATETIME precision {fsp}; expected 0..=6"),
-                        Some(tok.span),
-                    ));
-                }
-                fsp_val = fsp as u8;
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            }
-            Ok((ColumnType::DateTime, fsp_val, None, false, Vec::new()))
+            let owner = std::mem::take(&mut number.owner);
+            let digits = self.parse_fraction_digits(&owner)?;
+            Ok((ColumnType::DateTime, digits, None, false, Vec::new()))
         } else if word == "TIMESTAMP" {
-            let mut fsp_val = 0u8;
-            if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let tok = self.expect_kind("TIMESTAMP fractional precision", |k| {
-                    matches!(k, TokenKind::IntLit(_))
-                })?;
-                let TokenKind::IntLit(fsp) = tok.kind else {
-                    unreachable!();
-                };
-                if fsp > 6 {
-                    return Err(SqlError::syntax(
-                        format!("Invalid TIMESTAMP precision {fsp}; expected 0..=6"),
-                        Some(tok.span),
-                    ));
-                }
-                fsp_val = fsp as u8;
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            }
-            Ok((ColumnType::Timestamp, fsp_val, None, false, Vec::new()))
+            let owner = std::mem::take(&mut number.owner);
+            let digits = self.parse_fraction_digits(&owner)?;
+            Ok((ColumnType::Timestamp, digits, None, false, Vec::new()))
         } else if word == "TIME" {
-            let mut fsp_val = 0u8;
-            if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let tok = self.expect_kind("TIME fractional precision", |k| {
-                    matches!(k, TokenKind::IntLit(_))
-                })?;
-                let TokenKind::IntLit(fsp) = tok.kind else {
-                    unreachable!();
-                };
-                if fsp > 6 {
-                    return Err(SqlError::syntax(
-                        format!("Invalid TIME precision {fsp}; expected 0..=6"),
-                        Some(tok.span),
-                    ));
-                }
-                fsp_val = fsp as u8;
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            }
-            Ok((ColumnType::Time, fsp_val, None, false, Vec::new()))
+            let owner = std::mem::take(&mut number.owner);
+            let digits = self.parse_fraction_digits(&owner)?;
+            Ok((ColumnType::Time, digits, None, false, Vec::new()))
         } else if word == "YEAR" {
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -7401,7 +7313,7 @@ impl<'a> Parser<'a> {
         let span = path.span;
         let literal = |kind| Expr { kind, span };
         let target = if self.consume_kw("RETURNING")? {
-            self.parse_cast_type()?
+            self.parse_cast_type(doc.span)?
         } else {
             CastType::Char(None)
         };
@@ -7779,7 +7691,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.expect_kind("','", |k| matches!(k, TokenKind::Comma))?;
                 }
-                let target = self.parse_cast_type()?;
+                let target = self.parse_cast_type(expr.span)?;
                 Ok(ExprKind::Cast {
                     expr: Box::new(expr),
                     target,
@@ -8207,11 +8119,22 @@ impl<'a> Parser<'a> {
                 self.leave_nesting();
                 let (name, args) = call_res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                return Ok(Expr {
-                    kind: ExprKind::FuncCall {
+                let kind = if name.eq_ignore_ascii_case("MOD") {
+                    let [left, right] = <[Expr<'_>; 2]>::try_from(args)
+                        .map_err(|_| SqlError::syntax("MOD has two arguments", Some(close.span)))?;
+                    ExprKind::Binary {
+                        op: BinaryOp::Mod,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    }
+                } else {
+                    ExprKind::FuncCall {
                         name: Cow::Borrowed(name),
                         args,
-                    },
+                    }
+                };
+                return Ok(Expr {
+                    kind,
                     span: Span::new(
                         fn_tok.span.start,
                         close.span.end,
@@ -8619,7 +8542,8 @@ impl<'a> Parser<'a> {
         Ok((spec, close.span))
     }
 
-    fn parse_cast_type(&mut self) -> Result<CastType, SqlError> {
+    /// `of` is where the expression is that gets the type.
+    fn parse_cast_type(&mut self, of: Span) -> Result<CastType, SqlError> {
         if self.consume_kw("YEAR")? {
             Ok(CastType::Year)
         } else if self.consume_kw("SIGNED")? {
@@ -8629,49 +8553,8 @@ impl<'a> Parser<'a> {
             let _ = self.consume_kw("INTEGER")? || self.consume_kw("INT")?;
             Ok(CastType::Unsigned)
         } else if self.consume_kw("DECIMAL")? || self.consume_kw("NUMERIC")? {
-            let (precision, scale) = if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let p_tok =
-                    self.expect_kind("DECIMAL precision", |k| matches!(k, TokenKind::IntLit(_)))?;
-                let TokenKind::IntLit(raw_p) = p_tok.kind else {
-                    unreachable!();
-                };
-                if raw_p == 0 || raw_p > u128::from(crate::types::MAX_DECIMAL_PRECISION) {
-                    return Err(SqlError::syntax(
-                        format!(
-                            "Invalid DECIMAL precision {raw_p}; expected 1..={}",
-                            crate::types::MAX_DECIMAL_PRECISION
-                        ),
-                        Some(p_tok.span),
-                    ));
-                }
-                let p = raw_p as u8;
-                let s = if matches!(self.current.kind, TokenKind::Comma) {
-                    self.advance()?;
-                    let s_tok =
-                        self.expect_kind("DECIMAL scale", |k| matches!(k, TokenKind::IntLit(_)))?;
-                    let TokenKind::IntLit(raw_s) = s_tok.kind else {
-                        unreachable!();
-                    };
-                    if raw_s > u128::from(p) || raw_s > u128::from(crate::types::MAX_DECIMAL_SCALE)
-                    {
-                        return Err(SqlError::syntax(
-                            format!(
-                                "Invalid DECIMAL scale {raw_s}; expected 0..={}",
-                                p.min(crate::types::MAX_DECIMAL_SCALE)
-                            ),
-                            Some(s_tok.span),
-                        ));
-                    }
-                    raw_s as u8
-                } else {
-                    0
-                };
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                (p, s)
-            } else {
-                (10, 0)
-            };
+            let owner = self.lexer.source().get(of.start..of.end).unwrap_or("");
+            let (precision, scale) = self.parse_decimal_size(owner)?;
             Ok(CastType::Decimal { precision, scale })
         } else if self.consume_kw("CHAR")?
             || self.consume_kw("NCHAR")?
@@ -8738,25 +8621,7 @@ impl<'a> Parser<'a> {
             };
             Ok(CastType::Binary(max_len))
         } else if self.consume_kw("TIME")? {
-            let mut fsp_val = 0u8;
-            if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let tok = self.expect_kind("TIME fractional precision", |k| {
-                    matches!(k, TokenKind::IntLit(_))
-                })?;
-                let TokenKind::IntLit(fsp) = tok.kind else {
-                    unreachable!();
-                };
-                if fsp > 6 {
-                    return Err(SqlError::syntax(
-                        format!("Invalid TIME precision {fsp}; expected 0..=6"),
-                        Some(tok.span),
-                    ));
-                }
-                fsp_val = fsp as u8;
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            }
-            Ok(CastType::Time(fsp_val))
+            Ok(CastType::Time(self.parse_fraction_digits("CAST")?))
         } else if self.consume_kw("DOUBLE")? {
             let _ = self.consume_kw("PRECISION")?;
             Ok(CastType::Double)
@@ -8765,25 +8630,7 @@ impl<'a> Parser<'a> {
         } else if self.consume_kw("DATE")? {
             Ok(CastType::Date)
         } else if self.consume_kw("DATETIME")? {
-            let mut precision = 0;
-            if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let tok = self.expect_kind("DATETIME fractional precision", |k| {
-                    matches!(k, TokenKind::IntLit(_))
-                })?;
-                let TokenKind::IntLit(fsp) = tok.kind else {
-                    unreachable!();
-                };
-                if fsp > 6 {
-                    return Err(SqlError::syntax(
-                        format!("Invalid DATETIME precision {fsp}; expected 0..=6"),
-                        Some(tok.span),
-                    ));
-                }
-                precision = fsp as u8;
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            }
-            Ok(CastType::DateTime(precision))
+            Ok(CastType::DateTime(self.parse_fraction_digits("CAST")?))
         } else if self.consume_kw("JSON")? {
             Ok(CastType::Json)
         } else {

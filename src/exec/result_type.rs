@@ -17,7 +17,10 @@ pub(super) enum CommonType {
     Text(Collation),
     /// With at least this many fraction digits.
     Decimal(u8, Digits),
-    Integer,
+    Integer {
+        unsigned: bool,
+        digits: Digits,
+    },
     /// A `DOUBLE`, or a `FLOAT` whose other branches are integers.
     Double {
         float: bool,
@@ -81,7 +84,10 @@ impl CommonType {
             },
             // A number and a date have only their text in common.
             ColumnType::Varchar(_) => Self::Text(session_connection_collation(ctx)),
-            col if col.is_integer() && digits == Digits::OfType => Self::Integer,
+            col if col.is_integer() => Self::Integer {
+                unsigned: is_unsigned_type(col),
+                digits,
+            },
             _ => Self::AsIs,
         })
     }
@@ -108,11 +114,32 @@ impl CommonType {
         match (self, value) {
             (Self::Text(collation), value) => as_text_result(value, collation),
             // `IF` and `CASE` keep the bits of a `BIT` branch.
-            (Self::Decimal(_, Digits::OfBranch), value @ EvalValue::Bit { .. }) => value,
             (
-                Self::Integer | Self::Decimal(..) | Self::Double { .. },
+                Self::Decimal(_, Digits::OfBranch)
+                | Self::Integer {
+                    digits: Digits::OfBranch,
+                    ..
+                },
+                value @ EvalValue::Bit { .. },
+            ) => value,
+            (
+                Self::Integer { .. } | Self::Decimal(..) | Self::Double { .. },
                 EvalValue::Bit { value, .. },
             ) => self.convert(EvalValue::UInt(value)),
+            // With a signed branch the result is signed, which arithmetic with it depends on.
+            (
+                Self::Integer {
+                    unsigned: false, ..
+                },
+                EvalValue::UInt(n),
+            ) => i64::try_from(n).map_or(EvalValue::UInt(n), |n| EvalValue::Int(n.into())),
+            (Self::Integer { unsigned, .. }, EvalValue::Year(year)) => {
+                if unsigned {
+                    EvalValue::UInt(year.into())
+                } else {
+                    EvalValue::Int(year.into())
+                }
+            }
             (
                 Self::Decimal(scale, digits),
                 value @ (EvalValue::Int(_)

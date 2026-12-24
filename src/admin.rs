@@ -31,6 +31,7 @@ use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
 };
+use crate::storage::decimal_codec;
 use crate::storage::format::{
     PAGE_SIZE, StorageError, Superblock, encode_index_prefix, encode_row,
 };
@@ -1116,8 +1117,9 @@ fn hash_value(hasher: &mut Sha256, val: &Value) {
             hasher.update([*v as u8]);
         }
         Value::Decimal(d) => {
-            hasher.update([6u8, d.scale()]);
-            hasher.update(d.unscaled().to_le_bytes());
+            let mut bytes = vec![6u8];
+            decimal_codec::append(&mut bytes, *d);
+            hasher.update(bytes);
         }
         Value::Date(days) => {
             hasher.update([7u8]);
@@ -1725,11 +1727,8 @@ fn verify_fk_inner(
                 }
                 FkColKeyMode::Decimal => {
                     if let Some(d) = v.as_decimal() {
-                        let (m, s) = crate::hash_join::canonicalize_decimal(d);
-                        let mut b = Vec::with_capacity(18);
-                        b.push(2u8);
-                        b.extend_from_slice(&m.to_le_bytes());
-                        b.push(s);
+                        let mut b = vec![2u8];
+                        decimal_codec::append(&mut b, d.normalized());
                         b
                     } else {
                         let mut h = Sha256::new();

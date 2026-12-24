@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
+use crate::decimal::WIDE_BYTES;
 use crate::error::{ErrorCategory, SqlError};
 use crate::hash_join::{HashJoinKey, HashJoinKeyPart};
 use crate::storage::format::MAX_VALUE_BYTES;
@@ -73,6 +74,7 @@ const TV_SET: u8 = 15;
 const TV_TEXT: u8 = 16;
 const TV_JSON: u8 = 17;
 const TV_BYTES: u8 = 18;
+const TV_LONG_DECIMAL: u8 = 19;
 
 fn out_of_sort_memory(msg: String) -> SqlError {
     SqlError::new(ErrorCategory::LimitExceeded, 1038, "HY001", msg, None)
@@ -861,10 +863,16 @@ pub fn encode_spill_row(out: &mut Vec<u8>, row: &[Value]) -> Result<(), SqlError
                         "invalid decimal scale {scale} in spill row"
                     )));
                 }
-                out.push(TV_DECIMAL);
-                out.push(scale);
-                out.push(d.shown_scale());
-                out.extend_from_slice(&d.unscaled().to_le_bytes());
+                match d.small() {
+                    Some(n) => {
+                        out.extend_from_slice(&[TV_DECIMAL, scale, d.shown_scale()]);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    None => {
+                        out.extend_from_slice(&[TV_LONG_DECIMAL, scale, d.shown_scale()]);
+                        out.extend_from_slice(&d.to_wide_bytes());
+                    }
+                }
             }
             Value::Date(d) => {
                 out.push(TV_DATE);
@@ -1015,7 +1023,7 @@ pub fn decode_spill_row(bytes: &[u8], pos: &mut usize) -> Result<Vec<Value>, Sql
                 let b: [u8; 8] = s_read(bytes, pos, 8)?.try_into().expect("len 8");
                 Value::Float(normalize_f64(f64::from_le_bytes(b)))
             }
-            TV_DECIMAL => {
+            TV_DECIMAL | TV_LONG_DECIMAL => {
                 let scale = s_read(bytes, pos, 1)?[0];
                 let shown = s_read(bytes, pos, 1)?[0];
                 if scale > MAX_DECIMAL_VALUE_SCALE || shown > scale {
@@ -1023,8 +1031,17 @@ pub fn decode_spill_row(bytes: &[u8], pos: &mut usize) -> Result<Vec<Value>, Sql
                         "invalid decimal scale {scale} in spill payload"
                     )));
                 }
-                let b: [u8; 16] = s_read(bytes, pos, 16)?.try_into().expect("len 16");
-                Value::Decimal(DecimalVal::with_shown(i128::from_le_bytes(b), scale, shown))
+                Value::Decimal(if tag == TV_DECIMAL {
+                    let b: [u8; 16] = s_read(bytes, pos, 16)?.try_into().expect("len 16");
+                    DecimalVal::with_shown(i128::from_le_bytes(b), scale, shown)
+                } else {
+                    let b = s_read(bytes, pos, WIDE_BYTES)?
+                        .try_into()
+                        .expect("its length");
+                    DecimalVal::from_wide_bytes(b, scale, shown).ok_or_else(|| {
+                        spill_io_err("invalid decimal in spill payload".to_owned())
+                    })?
+                })
             }
             TV_DATE => Value::Date(s_read_u32(bytes, pos)? as i32),
             TV_DATETIME => {
@@ -1484,9 +1501,9 @@ pub fn hash_join_key_u64(key: &HashJoinKey, depth: usize) -> u64 {
             mix_bytes(&[1]);
             mix_bytes(&v.to_le_bytes());
         }
-        HashJoinKeyPart::Decimal { mantissa, scale } => {
-            mix_bytes(&[2, *scale]);
-            mix_bytes(&mantissa.to_le_bytes());
+        HashJoinKeyPart::Decimal(number) => {
+            mix_bytes(&[2, number.scale()]);
+            mix_bytes(&number.to_wide_bytes());
         }
         HashJoinKeyPart::Float(bits) => {
             mix_bytes(&[3]);
@@ -1804,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn spill_codec_round_trips_all_19_value_variants() {
+    fn spill_codec_round_trips_all_value_variants() {
         let row = vec![
             Value::Null,
             Value::TinyInt(-12),
@@ -1815,6 +1832,7 @@ mod tests {
             Value::Float32(3.25),
             Value::Float(-0.0),
             Value::Decimal(DecimalVal::new(-123456, 3)),
+            Value::Decimal(DecimalVal::most(65, 30, true)),
             Value::Date(19500),
             Value::DateTime(1_700_000_000_000_123),
             Value::Time(-3_600_000_000),
@@ -1841,13 +1859,13 @@ mod tests {
         let mut pos = 0;
         let decoded = decode_spill_row(&buf, &mut pos).unwrap();
         assert_eq!(pos, buf.len());
-        assert_eq!(decoded.len(), 19);
+        assert_eq!(decoded.len(), 20);
         assert_eq!(decoded, row);
         // Verify Enum/Set labels preserved explicitly!
         assert!(
-            matches!(&decoded[14], Value::Enum { idx: 2, label } if label.as_ref() == "medium")
+            matches!(&decoded[15], Value::Enum { idx: 2, label } if label.as_ref() == "medium")
         );
-        assert!(matches!(&decoded[15], Value::Set { bits: 5, label } if label.as_ref() == "a,c"));
+        assert!(matches!(&decoded[16], Value::Set { bits: 5, label } if label.as_ref() == "a,c"));
     }
 
     #[test]

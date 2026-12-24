@@ -137,8 +137,8 @@ pub(super) fn of_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, Sql
         EvalValue::Float(f) => double(*f)?,
         EvalValue::Decimal(d) => {
             let d = d.unpadded();
-            match i64::try_from(d.unscaled()) {
-                Ok(n) if d.scale() == 0 => JsonValue::Int(n),
+            match d.small().and_then(|n| i64::try_from(n).ok()) {
+                Some(n) if d.scale() == 0 => JsonValue::Int(n),
                 _ => JsonValue::Decimal(d),
             }
         }

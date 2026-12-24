@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use crate::catalog::{ColumnDef, IndexDef, IndexKeyPart};
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, SqlError};
+use crate::storage::decimal_codec::{self, LONG_LEN, SHORT_LEN};
 use crate::storage::text_key::{chars, text_key};
 use crate::types::{
-    ColumnType, DecimalVal, MAX_DECIMAL_SCALE, Value, bit_to_be_bytes, format_time_fsp,
-    normalize_f32, normalize_f64,
+    ColumnType, DecimalVal, Value, bit_to_be_bytes, format_time_fsp, normalize_f32, normalize_f64,
 };
 
 /// Fixed 8 KiB on-disk page size selected in Gate B (E04/E05).
@@ -75,6 +75,8 @@ const VALUE_TAG_YEAR: u8 = 15;
 const VALUE_TAG_BIT: u8 = 16;
 const VALUE_TAG_ENUM: u8 = 17;
 const VALUE_TAG_SET: u8 = 18;
+/// A `DECIMAL` that is no `i128`, see [`decimal_codec`].
+const VALUE_TAG_LONG_DECIMAL: u8 = 19;
 
 /// Reconstructs the display label for a 1-based `ENUM` index from `col.enum_values`.
 pub fn reconstruct_enum_label(enum_values: &[String], idx: u16) -> Box<str> {
@@ -162,6 +164,8 @@ pub enum StorageError {
     WalHalted(String),
     DiskFull(String),
     QueryCancelled,
+    /// The expression of an index has no value for the row.
+    IndexExpression(Box<SqlError>),
 }
 
 impl fmt::Display for StorageError {
@@ -237,6 +241,7 @@ impl fmt::Display for StorageError {
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
             Self::QueryCancelled => write!(f, "Query execution was interrupted"),
+            Self::IndexExpression(error) => write!(f, "{error}"),
         }
     }
 }
@@ -263,6 +268,7 @@ impl From<StorageError> for SqlError {
                 SqlError::new(ErrorCategory::Storage, 1197, "HY000", err.to_string(), None)
             }
             StorageError::QueryCancelled => SqlError::query_interrupted(),
+            StorageError::IndexExpression(error) => *error,
             other => SqlError::storage(other.to_string()),
         }
     }
@@ -1057,21 +1063,8 @@ pub fn encode_index_col_with_prefix(
             Ok(())
         }
         (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
-            let unscaled = if d.scale() == scale {
-                d.unscaled()
-            } else {
-                d.rescale(precision, scale)
-                    .map_err(|reason| StorageError::CorruptPage {
-                        page_id: 0,
-                        reason: format!(
-                            "DECIMAL index value {d} cannot be rescaled to DECIMAL({precision},{scale}): {reason}"
-                        ),
-                    })?
-                    .unscaled()
-            };
             out.push(INDEX_NON_NULL_PREFIX);
-            out.extend_from_slice(&encode_i128_key(unscaled));
-            Ok(())
+            decimal_codec::append_key(out, *d, precision, scale)
         }
         (ColumnType::Date, Value::Date(days)) => {
             out.push(INDEX_NON_NULL_PREFIX);
@@ -1256,18 +1249,18 @@ pub fn decode_index_col_typed(
                 *pos = end;
                 Ok(Value::float(decode_f64_key(slice)?))
             }
-            ColumnType::Decimal { scale, .. } => {
-                let end = pos.checked_add(16).ok_or_else(|| {
+            ColumnType::Decimal { precision, scale } => {
+                let len = decimal_codec::key_len(precision);
+                let end = pos.checked_add(len).ok_or_else(|| {
                     corrupt("offset overflow decoding DECIMAL index col".to_owned())
                 })?;
                 let slice = bytes
                     .get(*pos..end)
                     .ok_or_else(|| corrupt("truncated DECIMAL in index key".to_owned()))?;
                 *pos = end;
-                Ok(Value::Decimal(DecimalVal::new(
-                    decode_i128_key(slice)?,
-                    scale,
-                )))
+                Ok(Value::Decimal(decimal_codec::read_key(
+                    slice, precision, scale,
+                )?))
             }
             ColumnType::Date => {
                 let end = pos
@@ -1412,8 +1405,8 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
             | ColumnType::Set => bytes
                 .get(..9)
                 .ok_or_else(|| corrupt("truncated 8B leading index column".to_owned())),
-            ColumnType::Decimal { .. } => bytes
-                .get(..17)
+            ColumnType::Decimal { precision, .. } => bytes
+                .get(..1 + decimal_codec::key_len(precision))
                 .ok_or_else(|| corrupt("truncated DECIMAL leading index column".to_owned())),
             ColumnType::Char(_)
             | ColumnType::Varchar(_)
@@ -1496,20 +1489,7 @@ pub fn encode_pk_locator(
             Ok(())
         }
         (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
-            let unscaled = if d.scale() == scale {
-                d.unscaled()
-            } else {
-                d.rescale(precision, scale)
-                    .map_err(|reason| StorageError::CorruptPage {
-                        page_id: 0,
-                        reason: format!(
-                            "DECIMAL PK locator {d} cannot be rescaled to DECIMAL({precision},{scale}): {reason}"
-                        ),
-                    })?
-                    .unscaled()
-            };
-            out.extend_from_slice(&encode_i128_key(unscaled));
-            Ok(())
+            decimal_codec::append_key(out, *d, precision, scale)
         }
         (ColumnType::Date, Value::Date(days)) => {
             out.extend_from_slice(&encode_i32_key(*days));
@@ -1641,16 +1621,16 @@ pub fn decode_pk_locator<'a>(
             *pos = end;
             Ok((Value::float(decode_f64_key(slice)?), Cow::Borrowed(slice)))
         }
-        ColumnType::Decimal { scale, .. } => {
+        ColumnType::Decimal { precision, scale } => {
             let end = pos
-                .checked_add(16)
+                .checked_add(decimal_codec::key_len(precision))
                 .ok_or_else(|| corrupt("offset overflow decoding DECIMAL PK locator".to_owned()))?;
             let slice = bytes
                 .get(*pos..end)
                 .ok_or_else(|| corrupt("truncated DECIMAL PK locator".to_owned()))?;
             *pos = end;
             Ok((
-                Value::Decimal(DecimalVal::new(decode_i128_key(slice)?, scale)),
+                Value::Decimal(decimal_codec::read_key(slice, precision, scale)?),
                 Cow::Borrowed(slice),
             ))
         }
@@ -1979,7 +1959,8 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             | Value::Time(_)
             | Value::Set { .. } => 9,
             Value::Bit { .. } => 10,
-            Value::Decimal(_) => 18,
+            Value::Decimal(d) if decimal_codec::is_long(*d) => 1 + LONG_LEN,
+            Value::Decimal(_) => 1 + SHORT_LEN,
             Value::Text(s) => 5 + s.len(),
             Value::Json(s) => 5 + s.len(),
             Value::Bytes(b) => 5 + b.len(),
@@ -2022,9 +2003,12 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
                 out.extend_from_slice(&normalize_f64(*v).to_bits().to_le_bytes());
             }
             Value::Decimal(d) => {
-                out.push(VALUE_TAG_DECIMAL);
-                out.push(d.scale());
-                out.extend_from_slice(&d.unscaled().to_le_bytes());
+                out.push(if decimal_codec::is_long(*d) {
+                    VALUE_TAG_LONG_DECIMAL
+                } else {
+                    VALUE_TAG_DECIMAL
+                });
+                decimal_codec::append(&mut out, *d);
             }
             Value::Date(days) => {
                 out.push(VALUE_TAG_DATE);
@@ -2372,7 +2356,7 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                 pos += 1;
                 Value::TinyInt(b as i8)
             }
-            VALUE_TAG_DECIMAL => {
+            VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL => {
                 if !matches!(col.col_type, ColumnType::Decimal { .. }) {
                     return Err(corrupt(format!(
                         "DECIMAL value decoded for non-DECIMAL column '{}'",
@@ -2380,20 +2364,13 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                     )));
                 }
                 let end = pos
-                    .checked_add(17)
+                    .checked_add(decimal_len(tag))
                     .ok_or_else(|| corrupt("offset overflow reading DECIMAL".to_owned()))?;
                 let slice = bytes
                     .get(pos..end)
                     .ok_or_else(|| corrupt(format!("truncated DECIMAL value at column {idx}")))?;
                 pos = end;
-                let scale = slice[0];
-                if scale > MAX_DECIMAL_SCALE {
-                    return Err(corrupt(format!(
-                        "invalid DECIMAL scale {scale} at column {idx}"
-                    )));
-                }
-                let unscaled = i128::from_le_bytes(slice[1..17].try_into().expect("16 bytes"));
-                Value::Decimal(DecimalVal::new(unscaled, scale))
+                Value::Decimal(decimal_codec::read(slice)?)
             }
             VALUE_TAG_DATE => {
                 if col.col_type != ColumnType::Date {
@@ -2578,7 +2555,8 @@ impl<'a> EncodedRow<'a> {
                 VALUE_TAG_BIGINT | VALUE_TAG_UINT | VALUE_TAG_FLOAT | VALUE_TAG_DATETIME
                 | VALUE_TAG_TIME | VALUE_TAG_SET => 8,
                 VALUE_TAG_BIT => 9,
-                VALUE_TAG_DECIMAL => 17,
+                VALUE_TAG_DECIMAL => SHORT_LEN,
+                VALUE_TAG_LONG_DECIMAL => LONG_LEN,
                 VALUE_TAG_TEXT | VALUE_TAG_JSON | VALUE_TAG_BYTES => {
                     4 + u32::from_le_bytes(payload(bytes, pos + 1, idx)?) as usize
                 }
@@ -2639,14 +2617,10 @@ impl<'a> EncodedRow<'a> {
                 value: u64::from_le_bytes(payload(bytes, at + 1, idx)?),
             },
             VALUE_TAG_DECIMAL => {
-                let scale = payload::<1>(bytes, at, idx)?[0];
-                if scale > MAX_DECIMAL_SCALE {
-                    return Err(corrupt_row(format!(
-                        "invalid DECIMAL scale {scale} at column {idx}"
-                    )));
-                }
-                let unscaled = i128::from_le_bytes(payload(bytes, at + 1, idx)?);
-                ValueRef::Decimal(DecimalVal::new(unscaled, scale))
+                ValueRef::Decimal(decimal_codec::read(&payload::<SHORT_LEN>(bytes, at, idx)?)?)
+            }
+            VALUE_TAG_LONG_DECIMAL => {
+                ValueRef::Decimal(decimal_codec::read(&payload::<LONG_LEN>(bytes, at, idx)?)?)
             }
             VALUE_TAG_TEXT => ValueRef::Text(text()?),
             VALUE_TAG_JSON => ValueRef::Json(text()?),
@@ -2760,9 +2734,9 @@ pub fn decode_row_projected(
                         .checked_add(9)
                         .ok_or_else(|| corrupt("offset overflow skipping BIT".to_owned()))?;
                 }
-                VALUE_TAG_DECIMAL => {
+                VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL => {
                     scan_pos = scan_pos
-                        .checked_add(17)
+                        .checked_add(decimal_len(tag))
                         .ok_or_else(|| corrupt("offset overflow skipping DECIMAL".to_owned()))?;
                 }
                 VALUE_TAG_TEXT | VALUE_TAG_JSON | VALUE_TAG_BYTES => {
@@ -3126,7 +3100,7 @@ pub fn decode_row_projected(
                     Value::Null
                 }
             }
-            VALUE_TAG_DECIMAL => {
+            VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL => {
                 if !matches!(col.col_type, ColumnType::Decimal { .. }) {
                     return Err(corrupt(format!(
                         "DECIMAL value decoded for non-DECIMAL column '{}'",
@@ -3134,21 +3108,14 @@ pub fn decode_row_projected(
                     )));
                 }
                 let end = pos
-                    .checked_add(17)
+                    .checked_add(decimal_len(tag))
                     .ok_or_else(|| corrupt("offset overflow reading DECIMAL".to_owned()))?;
                 let slice = bytes
                     .get(pos..end)
                     .ok_or_else(|| corrupt(format!("truncated DECIMAL value at column {idx}")))?;
                 pos = end;
-                let scale = slice[0];
-                if scale > MAX_DECIMAL_SCALE {
-                    return Err(corrupt(format!(
-                        "invalid DECIMAL scale {scale} at column {idx}"
-                    )));
-                }
                 if want {
-                    let unscaled = i128::from_le_bytes(slice[1..17].try_into().expect("16 bytes"));
-                    Value::Decimal(DecimalVal::new(unscaled, scale))
+                    Value::Decimal(decimal_codec::read(slice)?)
                 } else {
                     Value::Null
                 }
@@ -3557,23 +3524,18 @@ pub fn scan_raw_row_spans(
                 pos = end;
                 (s, end)
             }
-            VALUE_TAG_DECIMAL => {
+            VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL => {
                 if !matches!(col.col_type, ColumnType::Decimal { .. }) {
                     return Err(corrupt(format!(
                         "DECIMAL value decoded for non-DECIMAL column '{}'",
                         col.name
                     )));
                 }
-                let end = pos + 17;
-                if end > bytes.len() {
-                    return Err(corrupt(format!("truncated DECIMAL at column {idx}")));
-                }
-                if bytes[pos] > MAX_DECIMAL_SCALE {
-                    return Err(corrupt(format!(
-                        "invalid DECIMAL scale {} at column {idx}",
-                        bytes[pos]
-                    )));
-                }
+                let end = pos + decimal_len(tag);
+                let number = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated DECIMAL at column {idx}")))?;
+                decimal_codec::read(number)?;
                 let s = pos;
                 pos = end;
                 (s, end)
@@ -3827,10 +3789,9 @@ pub fn encode_raw_row_text_cells(
                 let v = crate::types::normalize_f64(f64::from_bits(bits));
                 write_mysql_lenenc_display(dst, v);
             }
-            VALUE_TAG_DECIMAL => {
-                let scale = slice[0];
-                let unscaled = i128::from_le_bytes(slice[1..17].try_into().expect("16 bytes"));
-                write_mysql_lenenc_display(dst, DecimalVal::new(unscaled, scale));
+            VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL => {
+                let number = decimal_codec::read(slice).expect("checked before");
+                write_mysql_lenenc_display(dst, number);
             }
             VALUE_TAG_DATE => {
                 let days = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
@@ -3881,6 +3842,15 @@ pub fn encode_raw_row_text_cells(
         }
     }
     Ok(())
+}
+
+/// The length of a `DECIMAL` after its tag.
+const fn decimal_len(tag: u8) -> usize {
+    if tag == VALUE_TAG_LONG_DECIMAL {
+        LONG_LEN
+    } else {
+        SHORT_LEN
+    }
 }
 
 /// Compares two raw-encoded same-column values using exact MySQL `ORDER BY` (`sql_cmp_values`)
@@ -3961,16 +3931,12 @@ pub fn compare_raw_encoded_col_with_collation(
             )));
             a.total_cmp(&b)
         }
-        (VALUE_TAG_DECIMAL, VALUE_TAG_DECIMAL) => {
-            let da = DecimalVal::new(
-                i128::from_le_bytes(bytes_a[1..17].try_into().expect("16 bytes")),
-                bytes_a[0],
-            );
-            let db = DecimalVal::new(
-                i128::from_le_bytes(bytes_b[1..17].try_into().expect("16 bytes")),
-                bytes_b[0],
-            );
-            da.cmp_numeric(db)
+        (
+            VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL,
+            VALUE_TAG_DECIMAL | VALUE_TAG_LONG_DECIMAL,
+        ) => {
+            let read = |bytes| decimal_codec::read(bytes).expect("checked before");
+            read(bytes_a).cmp_numeric(read(bytes_b))
         }
         (VALUE_TAG_TEXT, VALUE_TAG_TEXT) => {
             if collation.is_binary() {

@@ -72,13 +72,7 @@ pub(super) fn time(
         EvalValue::Int(n) => number(*n, 0.0),
         EvalValue::UInt(n) => number(i128::from(*n), 0.0),
         EvalValue::Bool(b) => number(i128::from(*b), 0.0),
-        EvalValue::Decimal(d) => {
-            let unit = 10i128.pow(u32::from(d.scale()));
-            number(
-                d.unscaled() / unit,
-                (d.unscaled() % unit) as f64 / unit as f64,
-            )
-        }
+        EvalValue::Decimal(d) => number(d.to_i128_truncated(), d.fraction()),
         EvalValue::Float(f) if f.is_finite() => number(f.trunc() as i128, f.fract()),
         EvalValue::Float32(f) if f.is_finite() => {
             let f = f64::from(*f);

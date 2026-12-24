@@ -160,6 +160,15 @@ fn is_strict(config: &SessionConfig) -> bool {
     config.strict_mode && !config.functions.ignores_errors()
 }
 
+/// The type and collation that the keys of an index on `expr_sql` have.
+pub(crate) fn index_expr_type(
+    schema: &TableSchema,
+    expr_sql: &str,
+) -> Result<(ColumnType, Collation), SqlError> {
+    let expr = crate::parser::parse_expr_standalone(expr_sql, &SessionConfig::default())?;
+    infer_functional_index_expr_type(schema, &expr)
+}
+
 /// Evaluates a functional index expression against a table row and coerces to `inferred_type`.
 pub(crate) fn eval_index_expr_value(
     schema: &TableSchema,

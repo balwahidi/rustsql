@@ -696,8 +696,8 @@ impl LimitParam {
                     Value::BigInt(n) => {
                         usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
                     }
-                    Value::Decimal(d) if d.scale() == 0 && d.unscaled() >= 0 => {
-                        usize::try_from(d.unscaled())
+                    Value::Decimal(d) if d.scale() == 0 && !d.is_negative() => {
+                        usize::try_from(d.to_i128_rounded())
                             .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
                     }
                     Value::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => {

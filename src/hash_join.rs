@@ -133,7 +133,7 @@ pub const fn hash_join_domain_with_collations(
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HashJoinKeyPart {
     Int(i128),
-    Decimal { mantissa: i128, scale: u8 },
+    Decimal(DecimalVal),
     Float(u64),
     Text(Vec<u8>),
     Bytes(Vec<u8>),
@@ -151,33 +151,14 @@ pub enum HashJoinKey {
     Composite(Vec<HashJoinKeyPart>),
 }
 
-/// Reduces a [`DecimalVal`] to its canonical `(mantissa, scale)` pair by
-/// stripping trailing fractional zeros and normalizing any zero value to `(0, 0)`.
-///
-/// Two decimals produce the same `(mantissa, scale)` pair if and only if they
-/// compare equal under [`DecimalVal::cmp_numeric`].
-#[inline]
-pub const fn canonicalize_decimal(d: DecimalVal) -> (i128, u8) {
-    let mut mantissa = d.unscaled();
-    let mut scale = d.scale();
-    if mantissa == 0 {
-        return (0, 0);
-    }
-    while scale > 0 && mantissa % 10 == 0 {
-        mantissa /= 10;
-        scale -= 1;
-    }
-    (mantissa, scale)
-}
-
 #[inline]
 fn canonicalize_int(val: &Value) -> Option<i128> {
     val.as_i128()
 }
 
 #[inline]
-fn canonicalize_decimal_value(val: &Value) -> Option<(i128, u8)> {
-    val.as_decimal().map(canonicalize_decimal)
+fn canonicalize_decimal_value(val: &Value) -> Option<DecimalVal> {
+    val.as_decimal().map(DecimalVal::normalized)
 }
 
 #[inline]
@@ -230,8 +211,7 @@ fn canonicalize_time(val: &Value) -> Option<i64> {
 pub fn canonicalize_hash_key_part(domain: HashJoinDomain, val: &Value) -> Option<HashJoinKeyPart> {
     match domain {
         HashJoinDomain::Int => canonicalize_int(val).map(HashJoinKeyPart::Int),
-        HashJoinDomain::Decimal => canonicalize_decimal_value(val)
-            .map(|(mantissa, scale)| HashJoinKeyPart::Decimal { mantissa, scale }),
+        HashJoinDomain::Decimal => canonicalize_decimal_value(val).map(HashJoinKeyPart::Decimal),
         HashJoinDomain::Float => canonicalize_float(val).map(HashJoinKeyPart::Float),
         HashJoinDomain::Text(coll) => {
             canonicalize_text_ref(val).map(|s| HashJoinKeyPart::Text(coll.sort_key(s).into_owned()))
@@ -347,7 +327,7 @@ impl RowIndexBucket {
 enum InnerMap {
     Int(FastMap<i128, RowIndexBucket>),
     Int2(FastMap<(i128, i128), RowIndexBucket>),
-    Decimal(FastMap<(i128, u8), RowIndexBucket>),
+    Decimal(FastMap<DecimalVal, RowIndexBucket>),
     Float(FastMap<u64, RowIndexBucket>),
     Text(FastMap<Vec<u8>, RowIndexBucket>),
     Bytes(FastMap<Vec<u8>, RowIndexBucket>),
@@ -920,35 +900,38 @@ mod tests {
     #[test]
     fn canonicalize_decimal_and_cross_numeric_equality() {
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1.50").unwrap()),
-            (15, 1)
+            DecimalVal::parse_str("1.50").unwrap().normalized(),
+            DecimalVal::new(15, 1)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1.5").unwrap()),
-            (15, 1)
+            DecimalVal::parse_str("1.5").unwrap().normalized(),
+            DecimalVal::new(15, 1)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1.000").unwrap()),
-            (1, 0)
+            DecimalVal::parse_str("1.000").unwrap().normalized(),
+            DecimalVal::new(1, 0)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("0.0000").unwrap()),
-            (0, 0)
+            DecimalVal::parse_str("0.0000").unwrap().normalized(),
+            DecimalVal::new(0, 0)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("-0.00").unwrap()),
-            (0, 0)
+            DecimalVal::parse_str("-0.00").unwrap().normalized(),
+            DecimalVal::new(0, 0)
         );
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("-2.500").unwrap()),
-            (-25, 1)
+            DecimalVal::parse_str("-2.500").unwrap().normalized(),
+            DecimalVal::new(-25, 1)
         );
         // Trailing integer zeros must not be stripped when scale == 0.
         assert_eq!(
-            canonicalize_decimal(DecimalVal::parse_str("1000.00").unwrap()),
-            (1000, 0)
+            DecimalVal::parse_str("1000.00").unwrap().normalized(),
+            DecimalVal::new(1000, 0)
         );
-        assert_eq!(canonicalize_decimal(DecimalVal::from_i128(1000)), (1000, 0));
+        assert_eq!(
+            DecimalVal::from_i128(1000).normalized(),
+            DecimalVal::new(1000, 0)
+        );
 
         assert_eq!(
             canonicalize_hash_key_part(

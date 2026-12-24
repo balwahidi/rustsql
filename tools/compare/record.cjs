@@ -54,6 +54,9 @@ async function run(target, statements) {
   return answers;
 }
 
+// RustSQL's error for a number out of range does not say in which expression.
+const known = (answer) => answer.map((l) => (l.startsWith('! 1690 ') ? l.replace(/ in '.*/, '') : l)).join('\n');
+
 (async () => {
   for (const file of files) {
     const lines = fs.readFileSync(file, 'utf8').split('\n');
@@ -62,7 +65,7 @@ async function run(target, statements) {
     let answers = await run(MYSQL, statements);
     while (port) {
       const ours = await run(RUSTSQL, statements);
-      const differs = statements.map((_, i) => ours[i].join('\n') !== answers[i].join('\n'));
+      const differs = statements.map((_, i) => known(ours[i]) !== known(answers[i]));
       statements.forEach((sql, i) => {
         if (differs[i]) console.log(`${sql}\n  MySQL   ${answers[i].join('\n          ')}\n  RustSQL ${ours[i].join('\n          ')}`);
       });

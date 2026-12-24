@@ -55,7 +55,7 @@ pub(super) fn state(
         EvalValue::Int(n) => Stat::Bits(*n as u64),
         EvalValue::UInt(n) => Stat::Bits(*n),
         EvalValue::Bit { value, .. } => Stat::Bits(*value),
-        EvalValue::Decimal(d) => Stat::Bits(d.to_i128_rounded() as u64),
+        EvalValue::Decimal(d) => Stat::Bits(d.to_bits()),
         v => Stat::Bits(functions::double_of(arg, v, ctx).round_ties_even() as i128 as u64),
     })
 }
