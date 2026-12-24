@@ -1045,7 +1045,7 @@ fn index_probe(bt: &BoundTable, keys: &[KeyTerm]) -> Option<IndexProbe> {
         .indexes
         .iter()
         .enumerate()
-        .filter(|(_, idx)| idx.is_plain_col_index())
+        .filter(|(i, idx)| idx.is_plain_col_index() && !bt.banned_access.contains(i))
         .map(|(i, idx)| (Some(i), leading(&idx.columns)));
     std::iter::once((None, pk))
         .chain(secondary)

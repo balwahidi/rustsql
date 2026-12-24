@@ -289,7 +289,8 @@ impl Scan<'_> {
             .filter(|&(_, has_local, has_history, _)| has_local || has_history)
             .map(|(table_id, _, has_history, snap)| {
                 Changes::new(table_id, has_history, snap, &self.bt.schema)
-            });
+            })
+            .transpose()?;
         let ranges: &[KeyRange] = match self.method {
             AccessMethod::FullScan | AccessMethod::CoveringPkScan => &whole_table,
             AccessMethod::PrimaryRange { ranges, .. } => ranges,
@@ -674,11 +675,11 @@ impl<'a> Changes<'a> {
         has_history: bool,
         snap: SnapshotReadCtx<'a>,
         schema: &TableSchema,
-    ) -> Self {
+    ) -> Result<Self, StorageError> {
         let mut rows = BTreeMap::new();
         if has_history {
             for (key, row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
-                let row = row.map(|r| crate::stmt_env::session_row(Some(&schema.columns), r));
+                let row = row.map(|r| session_row(Some(schema), r)).transpose()?;
                 rows.insert(key, row.map(Cow::Owned));
             }
         }
@@ -695,7 +696,7 @@ impl<'a> Changes<'a> {
             };
             rows.insert(key.clone(), row);
         }
-        Self(rows)
+        Ok(Self(rows))
     }
 }
 

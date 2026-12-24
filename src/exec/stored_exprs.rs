@@ -1,0 +1,328 @@
+//! The expressions that a table definition holds: generated columns and functional index parts.
+//!
+//! They are parsed once per thread. The value of one can depend on the session: on its time zone,
+//! as a `TIMESTAMP` is a different local time in each, on `div_precision_increment` and on
+//! `default_week_format`. A session sees its own values in virtual columns, as in MySQL. The keys of
+//! an index have to be the same whoever writes, updates or deletes the row, so they are computed
+//! with the default settings, in UTC. A session with other settings does not read such an index.
+//! (MySQL 8.4 writes the session's values into the index and corrupts it.)
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::*;
+use crate::stmt_env::{self, EnvGuard, StmtEnv};
+use crate::storage::format::StorageError;
+
+/// Parsed expressions that a thread keeps.
+const MAX_CACHED: usize = 1024;
+
+#[derive(Default)]
+struct Cache {
+    config: Option<Rc<SessionConfig>>,
+    parsed: HashMap<Box<str>, Rc<Expr<'static>>>,
+    /// The table whose rows were read or written last.
+    scope: Option<Rc<QueryScope>>,
+}
+
+thread_local! {
+    static CACHE: RefCell<Cache> = RefCell::default();
+}
+
+fn config() -> Rc<SessionConfig> {
+    CACHE.with_borrow_mut(|cache| {
+        let config = cache.config.get_or_insert_with(|| {
+            Rc::new(SessionConfig {
+                no_backslash_escapes: false,
+                ..SessionConfig::default()
+            })
+        });
+        Rc::clone(config)
+    })
+}
+
+/// The expression with the text `sql`, which is stored in standard escaping.
+pub(super) fn parsed(sql: &str) -> Result<Rc<Expr<'static>>, SqlError> {
+    if let Some(expr) = CACHE.with_borrow(|cache| cache.parsed.get(sql).cloned()) {
+        return Ok(expr);
+    }
+    let expr = Rc::new(parse_expr_standalone(sql, &config())?.into_owned());
+    CACHE.with_borrow_mut(|cache| {
+        if cache.parsed.len() >= MAX_CACHED {
+            cache.parsed.clear();
+        }
+        cache.parsed.insert(sql.into(), Rc::clone(&expr));
+    });
+    Ok(expr)
+}
+
+fn scope_of(schema: &TableSchema) -> Rc<QueryScope> {
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(scope) = &cache.scope
+            && scope.tables[0].schema == *schema
+        {
+            return Rc::clone(scope);
+        }
+        let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+        Rc::clone(cache.scope.insert(Rc::new(scope)))
+    })
+}
+
+fn eval(
+    scope: &QueryScope,
+    row: &[Value],
+    sql: &str,
+    label: &str,
+) -> Result<EvalValue<'static>, SqlError> {
+    let expr = parsed(sql)?;
+    let config = config();
+    let ctx = EvalCtx {
+        config: &config,
+        autocommit: true,
+        cancel_flag: None,
+        deadline: None,
+        last_insert_id: 0,
+        now_utc_us: 0,
+        active_views: &[],
+        string_wire_params: &[],
+        user_vars: None,
+        file_byte_vars: None,
+        dml_target_db: None,
+        live_database: None,
+        database_collation: Collation::Utf8mb40900AiCi,
+        spill_arena: None,
+        trigger_rows: None,
+        text_rows: None,
+    };
+    let value = eval_expr_inner(
+        &expr,
+        Some(scope),
+        EvalSource::Row(row),
+        None,
+        ctx,
+        &[],
+        label,
+    )?;
+    Ok(value.into_owned())
+}
+
+/// Evaluates a functional index expression against a table row and coerces to `inferred_type`.
+pub(crate) fn eval_index_expr_value(
+    schema: &TableSchema,
+    row: &[Value],
+    expr_sql: &str,
+    inferred_type: ColumnType,
+) -> Result<Value, SqlError> {
+    let raw = eval(&scope_of(schema), row, expr_sql, "functional index")?;
+    match raw {
+        EvalValue::Null => return Ok(Value::Null),
+        EvalValue::Enum { idx, label } if inferred_type == ColumnType::Enum => {
+            return Ok(Value::Enum {
+                idx,
+                label: label.into_owned().into_boxed_str(),
+            });
+        }
+        EvalValue::Set { bits, label } if inferred_type == ColumnType::Set => {
+            return Ok(Value::Set {
+                bits,
+                label: label.into_owned().into_boxed_str(),
+            });
+        }
+        _ => {}
+    }
+    let synth = ColumnDef {
+        name: expr_sql.to_owned(),
+        col_type: inferred_type,
+        // Evaluation already applied declared column or CAST precision.
+        temporal_fsp: 6,
+        not_null: false,
+        primary_key: false,
+        auto_increment: false,
+        default_current_timestamp: false,
+        default_current_timestamp_fsp: 0,
+        collation: Collation::Utf8mb4Bin,
+        zerofill: false,
+        display_width: None,
+        enum_values: Vec::new(),
+        generated: None,
+        extra: None,
+    };
+    coerce_for_column(raw, &synth, 1, true)
+}
+
+/// Computes all generated columns (`VIRTUAL` and `STORED`) in ascending column order so later
+/// generated columns observe earlier computed generated columns.
+pub(crate) fn compute_generated_columns(
+    schema: &TableSchema,
+    row: &mut [Value],
+    strict_mode: bool,
+) -> Result<(), SqlError> {
+    if !schema.has_generated_column() {
+        return Ok(());
+    }
+    let scope = scope_of(schema);
+    for (i, col) in schema.columns.iter().enumerate() {
+        if let Some(generated) = &col.generated {
+            let raw = eval(
+                &scope,
+                row,
+                &generated.expr_sql,
+                "generated column function",
+            )?;
+            row[i] = coerce_for_column(raw, col, 1, strict_mode)?;
+        }
+    }
+    Ok(())
+}
+
+/// Materializes `VIRTUAL` generated columns on read (only those set in `needed_mask` when provided).
+/// Skips `not_null` check during partial projection when base columns aren't requested.
+pub(crate) fn materialize_virtual_columns_storage(
+    schema: &TableSchema,
+    row: &mut [Value],
+    needed_mask: Option<u64>,
+) -> Result<(), StorageError> {
+    let scope = scope_of(schema);
+    for (i, col) in schema.columns.iter().enumerate() {
+        let Some(generated) = &col.generated else {
+            continue;
+        };
+        if !col.is_virtual() || needed_mask.is_some_and(|mask| i >= 64 || ((mask >> i) & 1) == 0) {
+            continue;
+        }
+        row[i] = eval(
+            &scope,
+            row,
+            &generated.expr_sql,
+            "generated column function",
+        )
+        .and_then(|raw| coerce_for_column(raw, col, 1, false))
+        .map_err(|err| StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "failed to compute virtual column '{}.{}' as '{}': {err}",
+                schema.name, col.name, generated.expr_sql
+            ),
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether the session's settings are those that index keys are computed with.
+fn is_default(env: StmtEnv) -> bool {
+    env.tz_offset_us == 0
+        && env.div_increment == StmtEnv::DEFAULT.div_increment
+        && env.week_format == StmtEnv::DEFAULT.week_format
+}
+
+/// Whether the expression can have another value than with the default settings.
+fn varies(schema: &TableSchema, sql: &str, env: StmtEnv) -> bool {
+    if env.div_increment != StmtEnv::DEFAULT.div_increment && sql.contains('/') {
+        return true;
+    }
+    if env.week_format != StmtEnv::DEFAULT.week_format && sql.to_ascii_uppercase().contains("WEEK")
+    {
+        return true;
+    }
+    let Ok(expr) = parsed(sql) else {
+        return true;
+    };
+    schema
+        .columns
+        .iter()
+        .filter(|col| expr_references_column(&expr, &col.name))
+        .any(|col| {
+            (env.tz_offset_us != 0 && col.col_type == ColumnType::Timestamp)
+                || column_varies(schema, col, env)
+        })
+}
+
+/// Whether `col` is computed when it is read, with another value than with the default settings.
+fn column_varies(schema: &TableSchema, col: &ColumnDef, env: StmtEnv) -> bool {
+    // An expression only uses generated columns before its own.
+    col.is_virtual()
+        && col
+            .generated
+            .as_ref()
+            .is_some_and(|generated| varies(schema, &generated.expr_sql, env))
+}
+
+/// Whether this session computes other keys for the index than the ones it holds.
+pub(super) fn index_varies(schema: &TableSchema, index: &IndexDef) -> bool {
+    let env = stmt_env::get();
+    !is_default(env)
+        && index.key_parts.iter().any(|part| match part {
+            IndexKeyPart::Column { col_idx, .. } => {
+                column_varies(schema, &schema.columns[*col_idx], env)
+            }
+            IndexKeyPart::Expr { expr_sql, .. } => varies(schema, expr_sql, env),
+        })
+}
+
+/// For an index that [varies](index_varies), `row` as the index sees it, and the settings to
+/// compute the key with, which apply until the guard is dropped.
+pub(crate) fn index_row(
+    schema: &TableSchema,
+    index: &IndexDef,
+    row: &[Value],
+) -> Result<Option<(Vec<Value>, EnvGuard)>, StorageError> {
+    if !index_varies(schema, index) {
+        return Ok(None);
+    }
+    let mut row = row.to_vec();
+    row_to_storage(schema, &mut row)?;
+    Ok(Some((row, stmt_env::enter(default_settings()))))
+}
+
+fn default_settings() -> StmtEnv {
+    StmtEnv {
+        tz_offset_us: 0,
+        div_increment: StmtEnv::DEFAULT.div_increment,
+        week_format: StmtEnv::DEFAULT.week_format,
+        ..stmt_env::get()
+    }
+}
+
+/// The virtual columns of which this session sees other values than the default ones.
+fn varying_columns(schema: &TableSchema) -> Option<u64> {
+    let env = stmt_env::get();
+    if is_default(env) || !schema.has_virtual_column() {
+        return None;
+    }
+    let columns = schema.columns.iter().take(64).enumerate();
+    let mask = columns
+        .filter(|(_, col)| column_varies(schema, col, env))
+        .fold(0, |mask, (i, _)| mask | 1 << i);
+    (mask != 0).then_some(mask)
+}
+
+/// Converts a whole row of session values to the form that is kept for all sessions, in place.
+pub(crate) fn row_to_storage(schema: &TableSchema, row: &mut [Value]) -> Result<(), StorageError> {
+    let varying = varying_columns(schema);
+    stmt_env::row_to_storage(&schema.columns, row);
+    if varying.is_some() {
+        let _guard = stmt_env::enter(default_settings());
+        materialize_virtual_columns_storage(schema, row, varying)?;
+    }
+    Ok(())
+}
+
+/// A row from the version store as the session sees it.
+pub(crate) fn session_row(
+    schema: Option<&TableSchema>,
+    mut row: Vec<Value>,
+) -> Result<Vec<Value>, StorageError> {
+    if let Some(schema) = schema {
+        stmt_env::row_to_session(&schema.columns, &mut row);
+        if let Some(varying) = varying_columns(schema) {
+            materialize_virtual_columns_storage(schema, &mut row, Some(varying))?;
+        }
+    }
+    Ok(row)
+}
+
+/// The table's columns, if rows from the version store look different in this session.
+pub(super) fn needs_session_row() -> bool {
+    !is_default(stmt_env::get())
+}

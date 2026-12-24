@@ -457,6 +457,8 @@ pub fn encode_index_prefix_for_def(
             reason: format!("FULLTEXT index '{}' has no B+ tree key", idx.name),
         });
     }
+    let own = crate::exec::index_row(schema, idx, row)?;
+    let row = own.as_ref().map_or(row, |(row, _)| row);
     if idx.is_plain_col_index() {
         return encode_index_prefix(row, &schema.columns, &idx.columns);
     }
@@ -519,6 +521,8 @@ pub fn build_secondary_index_key_for_def(
             reason: format!("FULLTEXT index '{}' has no B+ tree key", idx.name),
         });
     }
+    let own = crate::exec::index_row(schema, idx, row)?;
+    let row = own.as_ref().map_or(row, |(row, _)| row);
     if idx.is_plain_col_index() {
         return build_secondary_index_key(layout_mode, schema, &idx.columns, row, row_id);
     }
@@ -2555,7 +2559,7 @@ impl PersistentStore {
         }
 
         // The version store keeps rows in stored form, so that every session reads its own.
-        if crate::stmt_env::tz_offset_us() != 0 {
+        {
             for image in &mut before_images {
                 if let Some(row) = &mut image.prev_row
                     && let Some(entry) = overlay
@@ -2563,7 +2567,7 @@ impl PersistentStore {
                         .values()
                         .find(|e| e.table_id == image.table_id)
                 {
-                    crate::stmt_env::row_to_storage(&entry.schema.columns, row);
+                    crate::exec::row_to_storage(&entry.schema, row)?;
                 }
             }
         }
@@ -5321,7 +5325,7 @@ impl PersistentStore {
                 };
 
                 let mut stored = row.clone();
-                crate::stmt_env::row_to_storage(&entry.schema.columns, &mut stored);
+                crate::exec::row_to_storage(&entry.schema, &mut stored)?;
                 let encoded = encode_row_bytes_for_schema(&entry.schema, &stored);
                 let (new_root, existed) =
                     BTree::insert(&mut op, root, &primary_key, &encoded, false)?;
@@ -5477,7 +5481,7 @@ impl PersistentStore {
                 }
             }
             let mut stored = u.new_row.clone();
-            crate::stmt_env::row_to_storage(&entry.schema.columns, &mut stored);
+            crate::exec::row_to_storage(&entry.schema, &mut stored)?;
             let encoded_new = encode_row_bytes_for_schema(&entry.schema, &stored);
             match entry.layout_mode {
                 TableLayoutMode::Clustered => {

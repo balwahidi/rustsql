@@ -15,6 +15,7 @@ mod rollup;
 mod row_subquery;
 mod scan;
 mod sort;
+mod stored_exprs;
 mod text_rows;
 mod unique_rows;
 
@@ -108,6 +109,10 @@ use crate::types::{
 
 use self::result_type::{CommonType, Digits, as_result_type, is_not_text};
 mod join_pipeline;
+pub(crate) use self::stored_exprs::{
+    compute_generated_columns, eval_index_expr_value, index_row,
+    materialize_virtual_columns_storage, row_to_storage, session_row,
+};
 use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};
 
 /// Active trigger `NEW`/`OLD` row binding carried on `EvalCtx` during trigger validation and
@@ -1026,8 +1031,10 @@ impl<'a> QueryStore<'a> {
                 && let VersionLookup::Historical(opt) =
                     snap.mvcc.resolve_version(table_id, raw_pk, snap.snap_seq)
             {
-                let columns = self.zoned_columns(name)?;
-                return Ok(opt.map(|row| crate::stmt_env::session_row(columns.as_deref(), row)));
+                let columns = self.zoned_schema(name)?;
+                return Ok(opt
+                    .map(|row| session_row(columns.as_ref(), row))
+                    .transpose()?);
             }
         }
         match self {
@@ -1052,15 +1059,15 @@ impl<'a> QueryStore<'a> {
         self.pk_range_limit(name, start, start_inc, end, end_inc, covering_only, None)
     }
 
-    /// The columns of `name`, when rows from the version store need converting to the
+    /// The definition of `name`, when rows from the version store need converting to the
     /// session's time zone.
-    fn zoned_columns(&mut self, name: &str) -> Result<Option<Vec<ColumnDef>>, SqlError> {
-        if crate::stmt_env::tz_offset_us() == 0 {
+    fn zoned_schema(&mut self, name: &str) -> Result<Option<TableSchema>, SqlError> {
+        if !stored_exprs::needs_session_row() {
             return Ok(None);
         }
         Ok(self
             .snapshot_table_meta(name)?
-            .map(|(_, schema, _, _)| schema.columns.clone()))
+            .map(|(_, schema, _, _)| schema.clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1076,7 +1083,7 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<BTreeMap<Vec<u8>, Vec<Value>>, SqlError> {
-        let zoned = self.zoned_columns(name)?;
+        let zoned = self.zoned_schema(name)?;
         let base_rows = match self {
             Self::Persistent { store, .. } => store
                 .scan_committed_pk_range_keyed(name, start, start_inc, end, end_inc, None)
@@ -1092,7 +1099,10 @@ impl<'a> QueryStore<'a> {
         if has_hist {
             for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
                 if key_in_bounds(&k, start, start_inc, end, end_inc) {
-                    match opt_row.map(|r| crate::stmt_env::session_row(zoned.as_deref(), r)) {
+                    match opt_row
+                        .map(|r| session_row(zoned.as_ref(), r))
+                        .transpose()?
+                    {
                         Some(r) => {
                             map.insert(k, r);
                         }
@@ -1257,7 +1267,7 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        let zoned = self.zoned_columns(name)?;
+        let zoned = self.zoned_schema(name)?;
         let base_rows = match self {
             Self::Persistent { store, .. } => store
                 .scan_committed_secondary_keyed(name, idx_pos, start, start_inc, end, end_inc)
@@ -1286,7 +1296,7 @@ impl<'a> QueryStore<'a> {
             if has_hist {
                 match snap.mvcc.resolve_version(table_id, &ck, snap.snap_seq) {
                     VersionLookup::Historical(Some(r)) => {
-                        candidates.insert(ck, crate::stmt_env::session_row(zoned.as_deref(), r));
+                        candidates.insert(ck, session_row(zoned.as_ref(), r)?);
                     }
                     VersionLookup::Historical(None) => {}
                     VersionLookup::UseCurrent => {
@@ -1309,7 +1319,7 @@ impl<'a> QueryStore<'a> {
                     continue;
                 }
                 if let Some(old_row) = opt_row {
-                    let old_row = crate::stmt_env::session_row(zoned.as_deref(), old_row);
+                    let old_row = session_row(zoned.as_ref(), old_row)?;
                     candidates.insert(ck, old_row);
                 }
             }
@@ -1715,7 +1725,7 @@ impl<'a> QueryStore<'a> {
         filter: Option<RowColFilter>,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        let zoned = self.zoned_columns(name)?;
+        let zoned = self.zoned_schema(name)?;
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1745,7 +1755,10 @@ impl<'a> QueryStore<'a> {
             }
             if has_hist {
                 for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
-                    match opt_row.map(|r| crate::stmt_env::session_row(zoned.as_deref(), r)) {
+                    match opt_row
+                        .map(|r| session_row(zoned.as_ref(), r))
+                        .transpose()?
+                    {
                         Some(r) => {
                             map.insert(k, r);
                         }
@@ -19318,6 +19331,7 @@ pub fn plan_dml_row_ranges(
         has_pk_map,
     );
     scope.tables[0].table_stats = table_stats;
+    hints::ban_varying(&mut scope.tables[0]);
     let every_col: HashSet<usize> = (0..schema.columns.len()).collect();
     let bt = &scope.tables[0];
     // Reading the whole table reports an error in the clause for the right row, if at all.
@@ -36699,179 +36713,6 @@ pub(crate) fn infer_functional_index_expr_type(
     }
 }
 
-fn eval_single_row_expr(
-    schema: &TableSchema,
-    row: &[Value],
-    expr: &Expr<'_>,
-    label: &str,
-) -> Result<EvalValue<'static>, SqlError> {
-    let cfg = SessionConfig {
-        no_backslash_escapes: false,
-        ..SessionConfig::default()
-    };
-    let ctx = EvalCtx {
-        config: &cfg,
-        autocommit: true,
-        cancel_flag: None,
-        deadline: None,
-        last_insert_id: 0,
-        now_utc_us: 0,
-        active_views: &[],
-        string_wire_params: &[],
-        user_vars: None,
-        file_byte_vars: None,
-        dml_target_db: None,
-        live_database: None,
-        database_collation: Collation::Utf8mb40900AiCi,
-        spill_arena: None,
-        trigger_rows: None,
-        text_rows: None,
-    };
-    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
-    let ev = eval_expr_inner(
-        expr,
-        Some(&scope),
-        EvalSource::Row(row),
-        None,
-        ctx,
-        &[],
-        label,
-    )?;
-    Ok(ev.into_owned())
-}
-
-/// Evaluates a functional index expression against a table row and coerces to `inferred_type`.
-pub(crate) fn eval_index_expr_value(
-    schema: &TableSchema,
-    row: &[Value],
-    expr_sql: &str,
-    inferred_type: ColumnType,
-) -> Result<Value, SqlError> {
-    let cfg = SessionConfig {
-        no_backslash_escapes: false,
-        ..SessionConfig::default()
-    };
-    let expr = parse_expr_standalone(expr_sql, &cfg)?;
-    let raw = eval_single_row_expr(schema, row, &expr, "functional index")?;
-    if matches!(raw, EvalValue::Null) {
-        return Ok(Value::Null);
-    }
-    if inferred_type == ColumnType::Enum
-        && let EvalValue::Enum { idx, label } = raw
-    {
-        return Ok(Value::Enum {
-            idx,
-            label: label.into_owned().into_boxed_str(),
-        });
-    }
-    if inferred_type == ColumnType::Set
-        && let EvalValue::Set { bits, label } = raw
-    {
-        return Ok(Value::Set {
-            bits,
-            label: label.into_owned().into_boxed_str(),
-        });
-    }
-    let synth = ColumnDef {
-        name: expr_sql.to_owned(),
-        col_type: inferred_type,
-        // Evaluation already applied declared column or CAST precision.
-        temporal_fsp: 6,
-        not_null: false,
-        primary_key: false,
-        auto_increment: false,
-        default_current_timestamp: false,
-        default_current_timestamp_fsp: 0,
-        collation: Collation::Utf8mb4Bin,
-        zerofill: false,
-        display_width: None,
-        enum_values: Vec::new(),
-        generated: None,
-        extra: None,
-    };
-    coerce_for_column(raw, &synth, 1, true)
-}
-
-/// Computes all generated columns (`VIRTUAL` and `STORED`) in ascending column order so later
-/// generated columns observe earlier computed generated columns.
-pub(crate) fn compute_generated_columns(
-    schema: &TableSchema,
-    row: &mut [Value],
-    strict_mode: bool,
-) -> Result<(), SqlError> {
-    if !schema.has_generated_column() {
-        return Ok(());
-    }
-    let cfg = SessionConfig {
-        no_backslash_escapes: false,
-        ..SessionConfig::default()
-    };
-    for col_idx in 0..schema.columns.len() {
-        let Some(ref g) = schema.columns[col_idx].generated else {
-            continue;
-        };
-        let expr = parse_expr_standalone(&g.expr_sql, &cfg)?;
-        let raw = eval_single_row_expr(schema, row, &expr, "generated column function")?;
-        let coerced = coerce_for_column(raw, &schema.columns[col_idx], 1, strict_mode)?;
-        row[col_idx] = coerced;
-    }
-    Ok(())
-}
-
-/// Materializes `VIRTUAL` generated columns on read (only those set in `needed_mask` when provided).
-/// Skips `not_null` check during partial projection when base columns aren't requested.
-pub(crate) fn materialize_virtual_columns_storage(
-    schema: &TableSchema,
-    row: &mut [Value],
-    needed_mask: Option<u64>,
-) -> Result<(), StorageError> {
-    let cfg = SessionConfig {
-        no_backslash_escapes: false,
-        ..SessionConfig::default()
-    };
-    for col_idx in 0..schema.columns.len() {
-        let col = &schema.columns[col_idx];
-        let Some(ref g) = col.generated else {
-            continue;
-        };
-        if !matches!(g.storage, crate::catalog::GeneratedStorage::Virtual) {
-            continue;
-        }
-        if let Some(mask) = needed_mask
-            && (col_idx >= 64 || ((mask >> col_idx) & 1) == 0)
-        {
-            continue;
-        }
-        let expr =
-            parse_expr_standalone(&g.expr_sql, &cfg).map_err(|err| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!(
-                    "failed to parse virtual column '{}.{}' expression '{}': {err}",
-                    schema.name, col.name, g.expr_sql
-                ),
-            })?;
-        let raw = eval_single_row_expr(schema, row, &expr, "generated column function").map_err(
-            |err| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!(
-                    "failed to evaluate virtual column '{}.{}': {err}",
-                    schema.name, col.name
-                ),
-            },
-        )?;
-        let coerced =
-            coerce_for_column(raw, col, 1, false).map_err(|err| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!(
-                    "failed to coerce virtual column '{}.{}': {err}",
-                    schema.name, col.name
-                ),
-            })?;
-        row[col_idx] = coerced;
-    }
-    Ok(())
-}
-
 /// Validates a `CHECK (expr)` definition against `schema` (rejecting disallowed non-deterministic
 /// functions, subqueries, aggregates, placeholders, unknown columns, and cross-column refs in
 /// column-level constraints).
@@ -37988,7 +37829,7 @@ pub fn eval_check_constraints(
     };
     let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
     for chk in &schema.check_constraints {
-        let expr = parse_expr_standalone(&chk.expr_sql, &canonical_cfg)?;
+        let expr = stored_exprs::parsed(&chk.expr_sql)?;
         let res = eval_bool_inner(
             &expr,
             Some(&scope),

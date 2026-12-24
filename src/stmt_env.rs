@@ -137,20 +137,6 @@ pub fn row_to_session(columns: &[ColumnDef], row: &mut [Value]) {
     }
 }
 
-/// `row` as the version store keeps it: in stored form.
-pub fn stored_row(columns: &[ColumnDef], mut row: Vec<Value>) -> Vec<Value> {
-    row_to_storage(columns, &mut row);
-    row
-}
-
-/// A row from the version store as the session sees it.
-pub fn session_row(columns: Option<&[ColumnDef]>, mut row: Vec<Value>) -> Vec<Value> {
-    if let Some(columns) = columns {
-        row_to_session(columns, &mut row);
-    }
-    row
-}
-
 /// Whether stored bytes of this table may be used as they are.
 #[inline]
 pub fn stored_bytes_are_session_values(columns: &[ColumnDef]) -> bool {

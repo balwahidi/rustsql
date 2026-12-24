@@ -2953,71 +2953,10 @@ impl Session {
             && is_wire_text_select_candidate(s, self.config.database.as_deref())
             && let CatalogBackend::Shared(sc_ref) = &self.catalog
         {
-            self.last_info = None;
-            self.last_ok_insert_id = 0;
-            let ctx = self.make_eval_ctx();
-            if let Err(err) = ctx
-                .check_cancelled()
-                .and_then(|()| self.check_stmt_privileges(stmt))
-            {
-                self.record_error_warning(&err);
-                return Err(err);
-            }
-            let _stmt_table_locks = match self.acquire_stmt_table_locks(stmt) {
-                Ok(g) => g,
-                Err(err) => {
-                    self.last_info = None;
-                    self.record_error_warning(&err);
-                    return Err(err);
-                }
-            };
             let sc = sc_ref.clone();
-            let fast_res = {
-                let _schema_guard = sc.schema_lock().read();
-                let mut cat = sc.lock();
-                if sc.mvcc().has_no_retained_versions()
-                    && let Some(store) = cat.persistent_store_mut()
-                {
-                    try_execute_select_wire_text(store, s, ctx, &[])
-                } else {
-                    Ok(None)
-                }
-            };
-            match fast_res {
-                Ok(Some((columns, batch))) => {
-                    self.last_warnings.clear();
-                    return Ok(WireQueryOutput::WireTextRows { columns, batch });
-                }
-                Ok(None) => {
-                    let res = self.exec_query_stmt(QueryRef::Select(s), &[]);
-                    match &res {
-                        Ok(_) => self.last_warnings.clear(),
-                        Err(err) => {
-                            self.last_info = None;
-                            self.record_error_warning(err);
-                        }
-                    }
-                    return res.map(|out| match out {
-                        QueryOutput::Rows { columns, rows } => {
-                            WireQueryOutput::Rows { columns, rows }
-                        }
-                        QueryOutput::Exec {
-                            matched_rows,
-                            changed_rows,
-                            affected_rows,
-                        } => WireQueryOutput::Exec {
-                            matched_rows,
-                            changed_rows,
-                            affected_rows,
-                        },
-                    });
-                }
-                Err(err) => {
-                    self.last_info = None;
-                    self.record_error_warning(&err);
-                    return Err(err);
-                }
-            }
+            return self.with_stmt_env(client_rules::flags(stmt), |this| {
+                this.execute_wire_select(stmt, s, &sc)
+            });
         }
 
         self.execute_statement(stmt, &[]).map(|out| match out {
@@ -3032,6 +2971,80 @@ impl Session {
                 affected_rows,
             },
         })
+    }
+
+    /// The direct-to-wire path of [`Self::execute_wire_statement`], or the general one if the
+    /// query turns out not to be eligible.
+    fn execute_wire_select(
+        &mut self,
+        stmt: &Statement<'_>,
+        s: &SelectStmt<'_>,
+        sc: &SharedCatalog,
+    ) -> Result<WireQueryOutput, SqlError> {
+        self.last_info = None;
+        self.last_ok_insert_id = 0;
+        if let Err(err) = self
+            .make_eval_ctx()
+            .check_cancelled()
+            .and_then(|()| self.check_stmt_privileges(stmt))
+            .and_then(|()| self.apply_tx_rules(stmt))
+        {
+            self.record_error_warning(&err);
+            return Err(err);
+        }
+        let _stmt_table_locks = match self.acquire_stmt_table_locks(stmt) {
+            Ok(g) => g,
+            Err(err) => {
+                self.last_info = None;
+                self.record_error_warning(&err);
+                return Err(err);
+            }
+        };
+        let ctx = self.make_eval_ctx();
+        let fast_res = {
+            let _schema_guard = sc.schema_lock().read();
+            let mut cat = sc.lock();
+            if sc.mvcc().has_no_retained_versions()
+                && let Some(store) = cat.persistent_store_mut()
+            {
+                try_execute_select_wire_text(store, s, ctx, &[])
+            } else {
+                Ok(None)
+            }
+        };
+        match fast_res {
+            Ok(Some((columns, batch))) => {
+                self.last_warnings.clear();
+                Ok(WireQueryOutput::WireTextRows { columns, batch })
+            }
+            Ok(None) => {
+                let res = self.exec_query_stmt(QueryRef::Select(s), &[]);
+                match &res {
+                    Ok(_) => self.last_warnings.clear(),
+                    Err(err) => {
+                        self.last_info = None;
+                        self.record_error_warning(err);
+                    }
+                }
+                res.map(|out| match out {
+                    QueryOutput::Rows { columns, rows } => WireQueryOutput::Rows { columns, rows },
+                    QueryOutput::Exec {
+                        matched_rows,
+                        changed_rows,
+                        affected_rows,
+                    } => WireQueryOutput::Exec {
+                        matched_rows,
+                        changed_rows,
+                        affected_rows,
+                    },
+                })
+            }
+            Err(err) => {
+                self.last_info = None;
+                self.record_error_warning(&err);
+                Err(err)
+            }
+        }
     }
 
     pub fn execute_with_params(
@@ -15840,13 +15853,13 @@ impl Session {
                             .map_err(SqlError::from)?;
                         }
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        let mut stored_old = old_row.clone();
+                        crate::exec::row_to_storage(&meta.schema, &mut stored_old)
+                            .map_err(SqlError::from)?;
                         let before_image = BeforeImage {
                             table_id: meta.table_id,
                             key: raw_pk,
-                            prev_row: Some(crate::stmt_env::stored_row(
-                                &meta.schema.columns,
-                                old_row.clone(),
-                            )),
+                            prev_row: Some(stored_old),
                         };
                         store
                             .apply_row_updates_in_tx(

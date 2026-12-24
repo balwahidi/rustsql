@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 890 tests in 57 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 894 tests in 58 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -45,24 +45,25 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Known problems
 
-- An index over an expression or generated column that depends on a `TIMESTAMP` is computed in the
-  session's time zone. Sessions with different `time_zone` values can compute different keys for one
-  row, so an update or delete may miss the entry. Compute these in UTC, or reject such expressions as
-  MySQL does for time-zone dependent ones.
 - `LAG` and `LEAD` with a default print the digits of the value, not of the common type of both
   (`LAG(int_column, 1, 1.5)` gives `1`, MySQL gives `1.0`).
 - `SHOW TRIGGERS` quotes the definer and prints six fraction digits in `Created`, `SHOW CREATE VIEW`
   leaves out `ALGORITHM`, `DEFINER` and `SQL SECURITY`, and `SHOW CREATE TABLE` leaves out
   `DEFAULT NULL` for a `JSON` column.
-- Generated-column and index expressions are parsed again for every row
-  (`compute_generated_columns`, `materialize_virtual_columns_storage`, `eval_index_expr_value`).
+- A disallowed function in a generated column gives errno 3102; MySQL gives 3763 for functions, 3772
+  for variables, 1111 for aggregates and 3593 for window functions.
 - A trigger's `INSERT` path evaluates `VALUES` without the columns set earlier in the row.
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
 
 ## Not a problem
 
-- `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)`: the rows were right. MySQL 8.4.2 is wrong here
+- Indexes and virtual columns over a `TIMESTAMP`: MySQL 8.4 does accept them (only `UNIX_TIMESTAMP` is
+  refused), writes the keys in the session's time zone and ends with a corrupt index. Here the keys are
+  computed in UTC with the default settings, and a session for which they would differ does not read
+  that index (`src/exec/stored_exprs.rs`). An index that an older build filled from sessions with
+  different time zones has to be rebuilt once.
+- `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)`: the rows were right. MySQL 8.4.2 and 8.4.10 are wrong here
   unless `optimizer_switch='semijoin=off'`; all differences found by the random comparison went away
   with it. `tests/audit_result_types.rs` pins the correct rows. Run the comparison with semi-joins
   off, or it reports these again.
@@ -113,3 +114,9 @@ details.
 - How a replica gets its startup account.
 - The limits of 1,024 statements in a packet and 1,000,000 rows in a `LOAD DATA`.
 - The licence.
+- Collations, where a fix changes the keys of existing indexes. `utf8mb4_bin`, the default, is
+  `NO PAD` on purpose (`COMPATIBILITY.md`); in MySQL it is `PAD SPACE`, so `WHERE s = 'a '` also finds
+  `'a'` there. `utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_cs` and `utf8mb4_unicode_ci` sort punctuation and
+  symbols by code point and not by their UCA weights (`'a_b'` comes after `'a%'` here, before it in
+  MySQL). `utf8mb4_general_ci` sorts `[ \ ] ^ _` and the backtick before the letters (MySQL: after) and
+  takes `ø` as equal to `o`, as does `utf8mb4_unicode_ci`; in MySQL they differ.
