@@ -2055,7 +2055,13 @@ impl Table {
                     m.insert(key, ());
                 }
                 InMemIndexTree::Fulltext(m) => {
-                    fulltext::insert_doc(m, idx, fulltext::ignores_accents(&self.schema, idx), &primary_locator, &row)?;
+                    fulltext::insert_doc(
+                        m,
+                        idx,
+                        fulltext::ignores_accents(&self.schema, idx),
+                        &primary_locator,
+                        &row,
+                    )?;
                 }
             }
         }
@@ -2188,10 +2194,22 @@ impl Table {
                 InMemIndexTree::Fulltext(m) => {
                     let idx_def = &self.schema.indexes[i];
                     for (old_loc, old_row) in &ft_deletes[i] {
-                        fulltext::delete_doc(m, idx_def, fulltext::ignores_accents(&self.schema, idx_def), old_loc, old_row)?;
+                        fulltext::delete_doc(
+                            m,
+                            idx_def,
+                            fulltext::ignores_accents(&self.schema, idx_def),
+                            old_loc,
+                            old_row,
+                        )?;
                     }
                     for (new_loc, new_row) in &ft_inserts[i] {
-                        fulltext::insert_doc(m, idx_def, fulltext::ignores_accents(&self.schema, idx_def), new_loc, new_row)?;
+                        fulltext::insert_doc(
+                            m,
+                            idx_def,
+                            fulltext::ignores_accents(&self.schema, idx_def),
+                            new_loc,
+                            new_row,
+                        )?;
                     }
                 }
             }
@@ -2213,7 +2231,13 @@ impl Table {
             for (i, idx) in self.schema.indexes.iter().enumerate() {
                 if idx.is_fulltext() {
                     if let InMemIndexTree::Fulltext(m) = &mut self.secondary_indexes[i] {
-                        fulltext::delete_doc(m, idx, fulltext::ignores_accents(&self.schema, idx), primary_key, old_row)?;
+                        fulltext::delete_doc(
+                            m,
+                            idx,
+                            fulltext::ignores_accents(&self.schema, idx),
+                            primary_key,
+                            old_row,
+                        )?;
                     }
                     continue;
                 }
@@ -2243,7 +2267,13 @@ impl Table {
         let tree = if index.is_fulltext() {
             let mut m = BTreeMap::new();
             for (primary_key, row) in &self.rows {
-                fulltext::insert_doc(&mut m, &index, fulltext::ignores_accents(&self.schema, &index), primary_key, row)?;
+                fulltext::insert_doc(
+                    &mut m,
+                    &index,
+                    fulltext::ignores_accents(&self.schema, &index),
+                    primary_key,
+                    row,
+                )?;
             }
             InMemIndexTree::Fulltext(m)
         } else {
@@ -2419,7 +2449,13 @@ impl Table {
                                     scratch_row.push(val.clone());
                                 }
                             }
-                            fulltext::insert_doc(&mut m, &idx, fulltext::ignores_accents(&new_schema, &idx), primary_key, &scratch_row)?;
+                            fulltext::insert_doc(
+                                &mut m,
+                                &idx,
+                                fulltext::ignores_accents(&new_schema, &idx),
+                                primary_key,
+                                &scratch_row,
+                            )?;
                         }
                         InMemIndexTree::Fulltext(m)
                     } else {

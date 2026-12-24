@@ -17114,13 +17114,9 @@ fn eval_expr_with_upsert<'a>(
             );
             if !cache_hit {
                 let key = sq.store.table_key_of(bt.db_name.as_deref(), &bt.table_name);
-                let matched = sq.store.eval_fulltext_for_table(
-                    &key,
-                    idx_pos,
-                    &query_str,
-                    *mode,
-                    ctx,
-                )?;
+                let matched = sq
+                    .store
+                    .eval_fulltext_for_table(&key, idx_pos, &query_str, *mode, ctx)?;
                 let mut scores_by_doc: HashMap<Vec<Option<String>>, f64> =
                     HashMap::with_capacity(matched.len());
                 for (_, row, score) in matched {
@@ -19047,10 +19043,9 @@ fn table_has_unique_or_pk_on(bt: &BoundTable, cols: &HashSet<usize>) -> bool {
 }
 
 fn table_has_sec_index_leading_on(bt: &BoundTable, cols: &HashSet<usize>) -> bool {
-    bt.schema
-        .indexes
-        .iter()
-        .any(|idx| idx.is_plain_col_index() && idx.columns.first().is_some_and(|c| cols.contains(c)))
+    bt.schema.indexes.iter().any(|idx| {
+        idx.is_plain_col_index() && idx.columns.first().is_some_and(|c| cols.contains(c))
+    })
 }
 
 /// Computes a cost-based execution order for pure `INNER`/`CROSS` join queries.

@@ -4188,7 +4188,13 @@ impl PersistentStore {
                 root,
             };
             for (primary_key, row) in &decoded_rows {
-                fulltext::insert_doc(&mut ft, &index, fulltext::ignores_accents(&entry.schema, &index), primary_key, row)?;
+                fulltext::insert_doc(
+                    &mut ft,
+                    &index,
+                    fulltext::ignores_accents(&entry.schema, &index),
+                    primary_key,
+                    row,
+                )?;
             }
             ft.root
         } else {
@@ -4443,7 +4449,13 @@ impl PersistentStore {
                                 root: new_idx_root,
                             };
                             for (primary_key, row) in &rewritten_rows {
-                                fulltext::insert_doc(&mut ft, &idx, fulltext::ignores_accents(&new_schema, &idx), primary_key, row)?;
+                                fulltext::insert_doc(
+                                    &mut ft,
+                                    &idx,
+                                    fulltext::ignores_accents(&new_schema, &idx),
+                                    primary_key,
+                                    row,
+                                )?;
                             }
                             ft.root
                         } else {
@@ -4866,7 +4878,13 @@ impl PersistentStore {
                             pager: &mut op,
                             root: idx_roots[i],
                         };
-                        fulltext::insert_doc(&mut ft, idx, fulltext::ignores_accents(&new_schema, idx), &primary_key_written, row)?;
+                        fulltext::insert_doc(
+                            &mut ft,
+                            idx,
+                            fulltext::ignores_accents(&new_schema, idx),
+                            &primary_key_written,
+                            row,
+                        )?;
                         idx_roots[i] = ft.root;
                         continue;
                     }
@@ -5295,7 +5313,13 @@ impl PersistentStore {
                             pager: &mut op,
                             root: idx_roots[i],
                         };
-                        fulltext::insert_doc(&mut ft, idx_def, fulltext::ignores_accents(&entry.schema, idx_def), &primary_key, &row)?;
+                        fulltext::insert_doc(
+                            &mut ft,
+                            idx_def,
+                            fulltext::ignores_accents(&entry.schema, idx_def),
+                            &primary_key,
+                            &row,
+                        )?;
                         idx_roots[i] = ft.root;
                         continue;
                     }
@@ -5479,10 +5503,22 @@ impl PersistentStore {
                             root: idx_roots[i],
                         };
                         for (old_loc, old_row) in &ft_deletes[i] {
-                            fulltext::delete_doc(&mut ft, idx_def, fulltext::ignores_accents(&entry.schema, idx_def), old_loc, old_row)?;
+                            fulltext::delete_doc(
+                                &mut ft,
+                                idx_def,
+                                fulltext::ignores_accents(&entry.schema, idx_def),
+                                old_loc,
+                                old_row,
+                            )?;
                         }
                         for (new_loc, new_row) in &ft_inserts[i] {
-                            fulltext::insert_doc(&mut ft, idx_def, fulltext::ignores_accents(&entry.schema, idx_def), new_loc, new_row)?;
+                            fulltext::insert_doc(
+                                &mut ft,
+                                idx_def,
+                                fulltext::ignores_accents(&entry.schema, idx_def),
+                                new_loc,
+                                new_row,
+                            )?;
                         }
                         idx_roots[i] = ft.root;
                     }
@@ -5562,7 +5598,13 @@ impl PersistentStore {
                             pager: &mut op,
                             root: idx_roots[i],
                         };
-                        fulltext::delete_doc(&mut ft, idx_def, fulltext::ignores_accents(&entry.schema, idx_def), primary_key, old_row)?;
+                        fulltext::delete_doc(
+                            &mut ft,
+                            idx_def,
+                            fulltext::ignores_accents(&entry.schema, idx_def),
+                            primary_key,
+                            old_row,
+                        )?;
                         idx_roots[i] = ft.root;
                         continue;
                     }

@@ -25,7 +25,13 @@ use crate::ast::{
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
 use crate::catalog::{
-    Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction, SharedCatalog, SharedReadView, Table, TableSchema, ViewDef, encode_storage_table_key, is_reserved_database_name, resolve_database_in_set, resolve_table_key_ci_in_map, resolve_table_key_in_map, split_storage_table_key, validate_database_name, validate_drop_database_fk_safety, validate_table_name, GeneratedColDef, GeneratedStorage, IndexKeyPart, IndexKind, TriggerDef, drop_table_triggers_in_map, rename_table_triggers_in_map, table_has_triggers_in_map,
+    Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
+    GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, SharedCatalog,
+    SharedReadView, Table, TableSchema, TriggerDef, ViewDef, drop_table_triggers_in_map,
+    encode_storage_table_key, is_reserved_database_name, rename_table_triggers_in_map,
+    resolve_database_in_set, resolve_table_key_ci_in_map, resolve_table_key_in_map,
+    split_storage_table_key, table_has_triggers_in_map, validate_database_name,
+    validate_drop_database_fk_safety, validate_table_name,
 };
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
@@ -36,13 +42,35 @@ pub(crate) use column_extra::column_extra;
 use column_extra::{default_expr_value, stamp_on_update};
 mod dml_syntax;
 mod lock_alias;
+mod trigger_access;
 pub(crate) use alter_syntax::{Reshape, reshape};
 
 use crate::exec::{
-    BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, KeyRange, QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, TextRows, VirtualSchemas, check_constraint_references_column, classify_param_shapes, client_rows, coerce_for_column, eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store, eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store, execute_explain_with_options, execute_query_body, execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union, expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns, materialize_ctes_for_select, plan_dml_row_ranges, project_locked_rows, retain_matching_rows, rewrite_check_constraint_column, rewrite_check_constraint_table, sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr, validate_multi_table_expr_with_store, validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr, validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans, validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr, validate_upsert_expr, DeterministicExprContext, TriggerRowCtx, canonicalize_check_constraint_sql, compute_generated_columns, infer_functional_index_expr_type, materialize_virtual_columns_storage, validate_deterministic_expr,
+    BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
+    EvalValue, KeyRange, QueryScope, QueryStore, SnapshotReadCtx, StatementOutcome, TextRows,
+    TriggerRowCtx, VirtualSchemas, canonicalize_check_constraint_sql,
+    check_constraint_references_column, classify_param_shapes, client_rows, coerce_for_column,
+    compute_generated_columns, eval_check_constraints, eval_keyed_join_with_store,
+    eval_multi_table_expr_with_cache, eval_scalar_expr_with_store, eval_single_table_expr,
+    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
+    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
+    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    expr_has_subquery, freeze_view_definition_wildcards, infer_functional_index_expr_type,
+    infer_view_columns, materialize_ctes_for_select, materialize_virtual_columns_storage,
+    plan_dml_row_ranges, project_locked_rows, retain_matching_rows,
+    rewrite_check_constraint_column, rewrite_check_constraint_table,
+    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
+    try_extract_dml_point_pk, validate_check_constraint_expr, validate_deterministic_expr,
+    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
+    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
+    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
+    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
+    validate_stored_check_constraint_expr, validate_upsert_expr,
 };
 use crate::parser::{
-    enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count, parse_view_body, set_statement_height, statement_height, parse_trigger_body_standalone,
+    enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
+    parse_trigger_body_standalone, parse_view_body, set_statement_height, statement_height,
 };
 pub use crate::perf_schema::SessionStatusCounters;
 use crate::spill::{
@@ -52,7 +80,9 @@ use crate::spill::{
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{MAX_KEY_BYTES, StorageError, decode_u64_key, next_prefix_key};
 use crate::storage::lock_mgr::{
-    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, MetadataWriteGuard, SchemaReadGuard, SchemaWriteGuard, TryLockResult, TxLockToken, TxMetadataLocks, TableLockKey, TableLockManager, TableLockMode,
+    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, MetadataWriteGuard,
+    SchemaReadGuard, SchemaWriteGuard, TableLockKey, TableLockManager, TableLockMode,
+    TryLockResult, TxLockToken, TxMetadataLocks,
 };
 use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
@@ -3183,6 +3213,7 @@ impl Session {
                     this.check_cancelled_no_lock()
                         .and_then(|()| reject_unsupported_nested_locks(&stmt))
                         .and_then(|()| this.check_stmt_privileges(&stmt))?;
+                    let _stmt_table_locks = this.acquire_stmt_table_locks(&stmt)?;
                     this.exec_query_stmt_inner(QueryRef::Select(s), params, true)
                 } else {
                     this.execute_statement(&stmt, params).map(|o| (o, None))
@@ -36081,85 +36112,85 @@ fn delete_with_cascades_concurrent(
     ctx: EvalCtx<'_>,
     lock_timeout: Duration,
 ) -> Result<(), SqlError> {
-            let target_cks: HashSet<Vec<u8>> = to_delete.iter().map(|(ck, _)| ck.clone()).collect();
-            let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
-            let final_plan = loop {
-                enum DeleteCascadeProbe {
-                    FkLocks(Vec<(LockKey, LockMode)>),
-                    NeedLocks(Vec<(u32, Vec<u8>)>),
-                    Ready(ConcurrentDeleteFkPlan),
+    let target_cks: HashSet<Vec<u8>> = to_delete.iter().map(|(ck, _)| ck.clone()).collect();
+    let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
+    let final_plan = loop {
+        enum DeleteCascadeProbe {
+            FkLocks(Vec<(LockKey, LockMode)>),
+            NeedLocks(Vec<(u32, Vec<u8>)>),
+            Ready(ConcurrentDeleteFkPlan),
+        }
+        let probe = {
+            let mut cat = sc.lock();
+            tx.observe_staged_epoch(&cat);
+            let mut plan = plan_delete_with_fks_concurrent(
+                &mut cat,
+                sc,
+                tx,
+                table_id,
+                storage_key,
+                to_delete.clone(),
+                ctx,
+            )?;
+            let mut need_locks: Vec<(u32, Vec<u8>)> = Vec::new();
+            for &(tid, ref ck) in &plan.deletes {
+                let already_locked = is_synthetic_heap_key(ck)
+                    || (tid == table_id && target_cks.contains(ck))
+                    || tx.write_buf.get_mutation(tid, ck).is_some()
+                    || locked_extra.contains(&(tid, ck.clone()));
+                if !already_locked {
+                    need_locks.push((tid, ck.clone()));
                 }
-                let probe = {
-                    let mut cat = sc.lock();
-                    tx.observe_staged_epoch(&cat);
-                    let mut plan = plan_delete_with_fks_concurrent(
-                        &mut cat,
-                        sc,
-                        tx,
-                        table_id,
-                        storage_key,
-                        to_delete.clone(),
-                        ctx,
-                    )?;
-                    let mut need_locks: Vec<(u32, Vec<u8>)> = Vec::new();
-                    for &(tid, ref ck) in &plan.deletes {
-                        let already_locked = is_synthetic_heap_key(ck)
-                            || (tid == table_id && target_cks.contains(ck))
-                            || tx.write_buf.get_mutation(tid, ck).is_some()
-                            || locked_extra.contains(&(tid, ck.clone()));
-                        if !already_locked {
-                            need_locks.push((tid, ck.clone()));
-                        }
-                    }
-                    for &(tid, ref ck, _) in &plan.set_null_updates {
-                        let already_locked = is_synthetic_heap_key(ck)
-                            || (tid == table_id && target_cks.contains(ck))
-                            || tx.write_buf.get_mutation(tid, ck).is_some()
-                            || locked_extra.contains(&(tid, ck.clone()));
-                        if !already_locked {
-                            need_locks.push((tid, ck.clone()));
-                        }
-                    }
-                    if !plan.locks.is_empty() {
-                        DeleteCascadeProbe::FkLocks(std::mem::take(&mut plan.locks))
-                    } else if need_locks.is_empty() {
-                        DeleteCascadeProbe::Ready(plan)
-                    } else {
-                        need_locks.sort();
-                        need_locks.dedup();
-                        DeleteCascadeProbe::NeedLocks(need_locks)
-                    }
-                }; // Release L2 BEFORE acquiring L1!
-                match probe {
-                    DeleteCascadeProbe::Ready(plan) => break plan,
-                    DeleteCascadeProbe::FkLocks(locks) => {
-                        acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
-                    }
-                    DeleteCascadeProbe::NeedLocks(keys) => {
-                        for (child_tid, ck) in keys {
-                            if !is_synthetic_heap_key(&ck) {
-                                acquire_tx_lock(
-                                    tx,
-                                    sc,
-                                    LockKey::PrimaryRow {
-                                        table_id: child_tid,
-                                        key: ck.clone(),
-                                    },
-                                    lock_timeout,
-                                )?;
-                            }
-                            locked_extra.insert((child_tid, ck));
-                        }
-                    }
+            }
+            for &(tid, ref ck, _) in &plan.set_null_updates {
+                let already_locked = is_synthetic_heap_key(ck)
+                    || (tid == table_id && target_cks.contains(ck))
+                    || tx.write_buf.get_mutation(tid, ck).is_some()
+                    || locked_extra.contains(&(tid, ck.clone()));
+                if !already_locked {
+                    need_locks.push((tid, ck.clone()));
                 }
-            };
-            for (tid, ck, new_row) in final_plan.set_null_updates {
-                let is_synth = is_synthetic_heap_key(&ck);
-                tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
             }
-            for (tid, ck) in final_plan.deletes {
-                tx.write_buf.record_delete(tid, ck)?;
+            if !plan.locks.is_empty() {
+                DeleteCascadeProbe::FkLocks(std::mem::take(&mut plan.locks))
+            } else if need_locks.is_empty() {
+                DeleteCascadeProbe::Ready(plan)
+            } else {
+                need_locks.sort();
+                need_locks.dedup();
+                DeleteCascadeProbe::NeedLocks(need_locks)
             }
+        }; // Release L2 BEFORE acquiring L1!
+        match probe {
+            DeleteCascadeProbe::Ready(plan) => break plan,
+            DeleteCascadeProbe::FkLocks(locks) => {
+                acquire_tx_locks(tx, sc, locks, lock_timeout, ctx.cancel_flag)?;
+            }
+            DeleteCascadeProbe::NeedLocks(keys) => {
+                for (child_tid, ck) in keys {
+                    if !is_synthetic_heap_key(&ck) {
+                        acquire_tx_lock(
+                            tx,
+                            sc,
+                            LockKey::PrimaryRow {
+                                table_id: child_tid,
+                                key: ck.clone(),
+                            },
+                            lock_timeout,
+                        )?;
+                    }
+                    locked_extra.insert((child_tid, ck));
+                }
+            }
+        }
+    };
+    for (tid, ck, new_row) in final_plan.set_null_updates {
+        let is_synth = is_synthetic_heap_key(&ck);
+        tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
+    }
+    for (tid, ck) in final_plan.deletes {
+        tx.write_buf.record_delete(tid, ck)?;
+    }
     Ok(())
 }
 
@@ -36557,9 +36588,8 @@ fn exec_update_concurrent(
                     let (new_prefix, new_null) =
                         encode_index_prefix_for_def(&schema, idx, &u.new_row)
                             .map_err(SqlError::from)?;
-                    let (old_prefix, _) =
-                        encode_index_prefix_for_def(&schema, idx, &u.old_row)
-                            .map_err(SqlError::from)?;
+                    let (old_prefix, _) = encode_index_prefix_for_def(&schema, idx, &u.old_row)
+                        .map_err(SqlError::from)?;
                     // An entry the row keeps stays unlocked: child rows may hold it shared.
                     if !new_null && (u.pk_changed || new_prefix != old_prefix) {
                         extra_locks.push(LockKey::UniqueKey {
@@ -36862,13 +36892,9 @@ fn referenced_unique_indexes(
             if fk_index_covers(parent.pk_cols(), &cols) {
                 continue;
             }
-            if let Some(pos) = parent
-                .indexes
-                .iter()
-                .position(|i| {
-                    i.unique && i.is_plain_col_index() && fk_index_covers(&i.columns, &cols)
-                })
-                && !out.contains(&pos)
+            if let Some(pos) = parent.indexes.iter().position(|i| {
+                i.unique && i.is_plain_col_index() && fk_index_covers(&i.columns, &cols)
+            }) && !out.contains(&pos)
             {
                 out.push(pos);
             }
@@ -37084,16 +37110,12 @@ fn fk_reference_locks(
             continue;
         };
         let by_pk = fk_index_covers(parent.pk_cols(), &pcols);
-        let unique = parent
-            .indexes
-            .iter()
-            .enumerate()
-            .find(|(_, idx)| {
-                !by_pk
-                    && idx.unique
-                    && idx.is_plain_col_index()
-                    && fk_index_covers(&idx.columns, &pcols)
-            });
+        let unique = parent.indexes.iter().enumerate().find(|(_, idx)| {
+            !by_pk
+                && idx.unique
+                && idx.is_plain_col_index()
+                && fk_index_covers(&idx.columns, &pcols)
+        });
         let mut scanned = None;
         for tuple in tuples {
             if !by_pk && unique.is_none() {
@@ -37137,8 +37159,8 @@ fn fk_reference_locks(
                 probe[col] = value;
             }
             if let Some((idx_pos, idx)) = unique {
-                let (prefix, has_null) = encode_index_prefix_for_def(&parent, idx, &probe)
-                    .map_err(SqlError::from)?;
+                let (prefix, has_null) =
+                    encode_index_prefix_for_def(&parent, idx, &probe).map_err(SqlError::from)?;
                 if !has_null {
                     wanted.insert(LockKey::UniqueKey {
                         table_id: ptid,
@@ -44043,12 +44065,8 @@ impl Session {
                     },
                     None => DdlTargets::None,
                 };
-                let schema_write = lock_for_ddl(
-                    &sc,
-                    &self.config,
-                    self.cancel_flag.as_deref(),
-                    &targets,
-                )?;
+                let schema_write =
+                    lock_for_ddl(&sc, &self.config, self.cancel_flag.as_deref(), &targets)?;
                 let (was_removed, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -44479,6 +44497,31 @@ impl Session {
                     self.config.no_backslash_escapes =
                         trig.sql_mode.contains("NO_BACKSLASH_ESCAPES");
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
+                    // A BEFORE trigger reads the generated columns of the row as it now stands.
+                    // A value that cannot be computed yet is left to the write itself.
+                    if timing == TriggerTiming::Before
+                        && schema.has_generated_column()
+                        && let Some(row) = new_row.as_mut()
+                    {
+                        let mut computed = row.clone();
+                        if compute_generated_columns(schema, &mut computed, self.config.strict_mode)
+                            .is_ok()
+                        {
+                            *row = computed;
+                        }
+                    }
+                    if let Some(ref acct_store) = self.account_store
+                        && let Some(user) = self.config.current_user.as_deref()
+                    {
+                        trigger_access::check_row_access(
+                            acct_store,
+                            (user, &self.config.current_host),
+                            (target_db, &schema.name),
+                            &body,
+                            &trig.body_sql,
+                            self.config.no_backslash_escapes,
+                        )?;
+                    }
                     self.active_trigger_ctx = Some(TriggerRowCtx {
                         schema: Arc::clone(schema),
                         timing,
@@ -45091,6 +45134,43 @@ impl Session {
             }
         }
         Ok(conflicts)
+    }
+
+    /// The row under `key` as this transaction sees it now: a cascade of an earlier row of the
+    /// same statement may have changed or removed what the statement found.
+    fn row_now_in_active_tx(
+        &mut self,
+        storage_key: &str,
+        table_id: u32,
+        key: &[u8],
+        found: &[Value],
+    ) -> Result<Option<Vec<Value>>, SqlError> {
+        let state = &self.active_tx.as_ref().expect("active tx").state;
+        Ok(match state {
+            ActiveTxState::ReadOnly => Some(found.to_vec()),
+            ActiveTxState::InMemory { tables, .. } => tables
+                .get(storage_key)
+                .and_then(|table| table.rows.get(key).cloned()),
+            ActiveTxState::Persistent { overlay } => match &mut self.catalog {
+                CatalogBackend::Owned(cat) => cat
+                    .persistent_store_mut()
+                    .expect("persistent transaction")
+                    .get_row_in_tx(Some(overlay), storage_key, key)
+                    .map_err(SqlError::from)?,
+                CatalogBackend::Shared(_) => Some(found.to_vec()),
+            },
+            ActiveTxState::Concurrent(tx) => {
+                match tx
+                    .write_buf
+                    .table_mutations(table_id)
+                    .and_then(|rows| rows.get(key))
+                {
+                    Some(RowMutation::Upsert { row, .. }) => Some(row.clone()),
+                    Some(RowMutation::Delete) => None,
+                    None => Some(found.to_vec()),
+                }
+            }
+        })
     }
 
     fn delete_single_row_in_active_tx(
@@ -46980,7 +47060,12 @@ impl Session {
             sess.with_active_trigger_tables(vec![(db_ci.clone(), tname.clone())], |sess| {
                 let mut matched_rows = 0u64;
                 let mut changed_rows = 0u64;
-                for (old_ck, old_row) in matched {
+                for (old_ck, found) in matched {
+                    let Some(old_row) =
+                        sess.row_now_in_active_tx(&storage_key, table_id, &old_ck, &found)?
+                    else {
+                        continue;
+                    };
                     let mut new_row = old_row.clone();
                     let row_ctx = EvalCtx {
                         dml_target_db: Some(&target_db),
@@ -47118,7 +47203,12 @@ impl Session {
 
             sess.with_active_trigger_tables(vec![(db_ci.clone(), tname.clone())], |sess| {
                 let mut count = 0u64;
-                for (old_ck, old_row) in matched {
+                for (old_ck, found) in matched {
+                    let Some(old_row) =
+                        sess.row_now_in_active_tx(&storage_key, table_id, &old_ck, &found)?
+                    else {
+                        continue;
+                    };
                     if !trigs.before_delete.is_empty() {
                         let _ = sess.fire_triggers(
                             &target_db,
@@ -47174,10 +47264,9 @@ impl Session {
         let targets: Vec<(Option<&str>, &str)> = std::iter::once(&stmt.from)
             .chain(stmt.joins.iter().map(|join| &join.table))
             .filter_map(|table| match &table.source {
-                TableSource::Named { schema, name } => Some((
-                    schema.as_ref().map(|s| s.name.as_ref()),
-                    name.name.as_ref(),
-                )),
+                TableSource::Named { schema, name } => {
+                    Some((schema.as_ref().map(|s| s.name.as_ref()), name.name.as_ref()))
+                }
                 _ => None,
             })
             .collect();
@@ -47935,10 +48024,9 @@ impl Session {
         let targets: Vec<(Option<&str>, &str)> = std::iter::once(&stmt.from)
             .chain(stmt.joins.iter().map(|join| &join.table))
             .filter_map(|table| match &table.source {
-                TableSource::Named { schema, name } => Some((
-                    schema.as_ref().map(|s| s.name.as_ref()),
-                    name.name.as_ref(),
-                )),
+                TableSource::Named { schema, name } => {
+                    Some((schema.as_ref().map(|s| s.name.as_ref()), name.name.as_ref()))
+                }
                 _ => None,
             })
             .collect();

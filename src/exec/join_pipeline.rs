@@ -1175,7 +1175,8 @@ fn read_joined_table(
     let rows = match scan::read_table(env.store, &table, terms, table_env)? {
         Some(rows) => rows,
         None => {
-            let mut kept = execute_base_access(env.store, bt, method, needed, None, None, false, env.ctx)?;
+            let mut kept =
+                execute_base_access(env.store, bt, method, needed, None, None, false, env.ctx)?;
             for term in terms {
                 let mut failure = None;
                 kept.retain(|row| {

@@ -94,12 +94,7 @@ fn from_table<'a>(
         TableSource::Named { schema, name } => {
             let name = name.name.as_ref();
             let alias = table.alias.as_ref().map_or(name, |a| a.name.as_ref());
-            refs.push((
-                schema.as_ref().map(|s| s.name.as_ref()),
-                name,
-                alias,
-                write,
-            ));
+            refs.push((schema.as_ref().map(|s| s.name.as_ref()), name, alias, write));
         }
         TableSource::Derived(body) => from_query(body, refs),
     }

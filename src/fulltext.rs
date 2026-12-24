@@ -1135,9 +1135,15 @@ where
     R: FtKvReader + ?Sized,
     F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
 {
-    eval_query_expansion_with_cancel(kv, overlay, idx, accents, query, fetch_base_row, &mut || {
-        Ok(())
-    })
+    eval_query_expansion_with_cancel(
+        kv,
+        overlay,
+        idx,
+        accents,
+        query,
+        fetch_base_row,
+        &mut || Ok(()),
+    )
 }
 
 /// Evaluates `WITH QUERY EXPANSION` with cancellation polling.
@@ -1223,9 +1229,15 @@ where
     R: FtKvReader + ?Sized,
     F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
 {
-    eval_boolean_mode_with_cancel(kv, overlay, idx, accents, query, fetch_base_row, &mut || {
-        Ok(())
-    })
+    eval_boolean_mode_with_cancel(
+        kv,
+        overlay,
+        idx,
+        accents,
+        query,
+        fetch_base_row,
+        &mut || Ok(()),
+    )
 }
 
 /// Evaluates `IN BOOLEAN MODE` with cancellation polling.
@@ -1295,10 +1307,7 @@ where
 {
     /// The documents that match `clauses` together, with their scores: every required clause, or
     /// without one any optional clause, and no prohibited one.
-    fn group(
-        &mut self,
-        clauses: &[BooleanClause],
-    ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
+    fn group(&mut self, clauses: &[BooleanClause]) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
         let mut required: Option<BTreeMap<Vec<u8>, f64>> = None;
         let mut optional: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
         let mut prohibited: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -1358,8 +1367,7 @@ where
             } => {
                 let mut acc: Option<BTreeMap<Vec<u8>, u32>> = None;
                 for word in index_terms {
-                    let found =
-                        load_term_postings(self.kv, self.overlay, word, self.cancel_check)?;
+                    let found = load_term_postings(self.kv, self.overlay, word, self.cancel_check)?;
                     acc = Some(match acc {
                         None => found,
                         Some(mut all) => {
@@ -1503,7 +1511,8 @@ mod tests {
         };
 
         // Cross-column "database engine" must NOT match r1 (end of title + start of body)!
-        let res = eval_boolean_mode(&mut tree, None, &idx, false, "\"database engine\"", rows).unwrap();
+        let res =
+            eval_boolean_mode(&mut tree, None, &idx, false, "\"database engine\"", rows).unwrap();
         assert_eq!(res.keys().cloned().collect::<Vec<_>>(), vec![vec![2]]);
 
         // Prefix wildcard rust* matches both r1 ("rust") and r2 ("rustacean").
@@ -1543,9 +1552,14 @@ mod tests {
             BTreeMap::from([(synthetic, Some(seed))]),
             Some(8),
         );
-        let results = eval_query_expansion(&mut tree, Some(&overlay), &idx, false, "quantum", |_, loc| {
-            Ok((loc == [1]).then(|| related.clone()))
-        })
+        let results = eval_query_expansion(
+            &mut tree,
+            Some(&overlay),
+            &idx,
+            false,
+            "quantum",
+            |_, loc| Ok((loc == [1]).then(|| related.clone())),
+        )
         .unwrap();
         assert!(results.contains_key(&[1][..]));
     }
@@ -1632,7 +1646,8 @@ mod tests {
 
         // Duplicate +word +word and +word word produce identical score to single +word.
         let s_single = eval_boolean_mode(&mut tree, None, &idx, false, "+rust", rows).unwrap();
-        let s_dup = eval_boolean_mode(&mut tree, None, &idx, false, "+rust +rust rust", rows).unwrap();
+        let s_dup =
+            eval_boolean_mode(&mut tree, None, &idx, false, "+rust +rust rust", rows).unwrap();
         assert_eq!(s_single, s_dup);
 
         // Stopword-only -"to be" is symmetric with +"to be" (does not exclude r1).

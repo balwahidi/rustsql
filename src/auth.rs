@@ -89,10 +89,7 @@ impl Privilege {
 
     /// Global-only privileges that cannot be granted on `db.*` or `db.tbl`.
     pub const GLOBAL_ONLY: Self = Self(
-        Self::SUPER.0
-            | Self::REPLICATION_SLAVE.0
-            | Self::REPLICATION_CLIENT.0
-            | Self::SHUTDOWN.0,
+        Self::SUPER.0 | Self::REPLICATION_SLAVE.0 | Self::REPLICATION_CLIENT.0 | Self::SHUTDOWN.0,
     );
 
     /// All global privileges granted by `GRANT ALL [PRIVILEGES] ON *.*`
