@@ -27,7 +27,8 @@ pub(super) enum Native<'e> {
         length: Option<i128>,
     },
     /// `STR_TO_DATE` with a literal format.
-    StrToDate(Node<'e>, DateFormat),
+    /// `STR_TO_DATE`, with a buffer for text that is put together first.
+    StrToDate(Node<'e>, DateFormat, RefCell<String>),
 }
 
 impl Compiler<'_> {
@@ -138,7 +139,8 @@ impl Compiler<'_> {
                     ExprKind::StrLit(format) => {
                         let format = DateFormat::new(format, true);
                         let text = call.args.swap_remove(0);
-                        Native::StrToDate(self.string_operand(&call.exprs[0], text, false), format)
+                        let text = self.string_operand(&call.exprs[0], text, false);
+                        Native::StrToDate(text, format, RefCell::default())
                     }
                     _ => return Node::Call(Box::new(call)),
                 }
@@ -168,6 +170,24 @@ impl Compiler<'_> {
             _ => None,
         }
     }
+}
+
+/// Adds the arguments of `CONCAT` to `out`. Returns `false` if the result is `NULL`.
+fn join(
+    args: &[(Node<'_>, &Expr<'_>)],
+    is_binary: bool,
+    out: &mut Joined,
+    row: &RowRef<'_>,
+    env: &Env<'_>,
+) -> Result<bool, SqlError> {
+    for (node, expr) in args {
+        if !push_argument(node, expr, row, env, out, is_binary)?
+            || functions::over_max_packet(env.ctx, "concat", out.len() as u128)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A branch whose value becomes the type `result`, which can be done now for a constant.
@@ -200,12 +220,8 @@ impl Native<'_> {
                 is_binary,
             } => {
                 let mut out = Joined::Text(String::with_capacity(*room));
-                for (node, expr) in args {
-                    if !push_argument(node, expr, row, env, &mut out, *is_binary)?
-                        || functions::over_max_packet(env.ctx, "concat", out.len() as u128)
-                    {
-                        return Ok(EvalValue::Null);
-                    }
+                if !join(args, *is_binary, &mut out, row, env)? {
+                    return Ok(EvalValue::Null);
                 }
                 Ok(out.into_value())
             }
@@ -217,7 +233,31 @@ impl Native<'_> {
                 EvalValue::Null => Ok(EvalValue::Null),
                 value => Ok(substring(value, *position, *length)),
             },
-            Self::StrToDate(text, format) => Ok(format.read(&text.eval(row, env)?, env.ctx)),
+            Self::StrToDate(text, format, buffer) => {
+                if let Node::Native(native, _) = text
+                    && let Self::Concat {
+                        args, is_binary, ..
+                    } = &**native
+                    && let Ok(mut buffer) = buffer.try_borrow_mut()
+                {
+                    let mut out = std::mem::take(&mut *buffer);
+                    out.clear();
+                    let mut out = Joined::Text(out);
+                    if !join(args, *is_binary, &mut out, row, env)? {
+                        return Ok(EvalValue::Null);
+                    }
+                    return Ok(match out {
+                        Joined::Text(text) => {
+                            let value = EvalValue::Text(Cow::Borrowed(&text));
+                            let date = format.read(&value, env.ctx);
+                            *buffer = text;
+                            date
+                        }
+                        bytes => format.read(&bytes.into_value(), env.ctx),
+                    });
+                }
+                Ok(format.read(&text.eval(row, env)?, env.ctx))
+            }
             Self::Round {
                 column,
                 digits,

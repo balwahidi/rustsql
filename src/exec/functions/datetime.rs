@@ -659,10 +659,13 @@ impl Rest<'_> {
     /// Reads one of `names`, in full or, if `len` is not 0, its first `len` letters.
     fn word(&mut self, names: &[&str], len: usize) -> Option<u32> {
         let text = self.0.as_bytes();
+        let first = text.first()?.to_ascii_uppercase();
         let found = names.iter().position(|name| {
             let len = if len == 0 { name.len() } else { len };
-            text.get(..len)
-                .is_some_and(|start| start.eq_ignore_ascii_case(&name.as_bytes()[..len]))
+            (name.as_bytes()[0] == first)
+                && text
+                    .get(..len)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(&name.as_bytes()[..len]))
         })?;
         let len = if len == 0 { names[found].len() } else { len };
         self.0 = &self.0[len..];
