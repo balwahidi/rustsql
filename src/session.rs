@@ -44070,6 +44070,29 @@ impl Session {
                 };
                 let schema_write =
                     lock_for_ddl(&sc, &self.config, self.cancel_flag.as_deref(), &targets)?;
+                // The privilege check ran before this wait, and the name may have moved to a
+                // trigger on another table since.
+                if let Some(store) = self.account_store.as_ref()
+                    && let Some(user) = self.config.current_user.as_deref()
+                {
+                    let on = {
+                        let cat = sc.lock();
+                        cat.resolve_database(req_db).and_then(|db| {
+                            cat.get_trigger_in_db(&db, name.table_name())
+                                .map(|trigger| (db.clone(), trigger.table_name.clone()))
+                        })
+                    };
+                    if let Some((db, table)) = on {
+                        store.check_privilege(
+                            user,
+                            &self.config.current_host,
+                            Some(&db),
+                            Some(&table),
+                            Privilege::TRIGGER,
+                            "TRIGGER",
+                        )?;
+                    }
+                }
                 let (was_removed, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
