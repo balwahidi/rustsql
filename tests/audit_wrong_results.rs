@@ -1,0 +1,529 @@
+//! Queries that once gave wrong rows. All expected results come from MySQL 8.4.
+
+use rustsql::{QueryOutput, Session, SessionConfig, SharedCatalog, Value};
+
+fn session(catalog: &SharedCatalog, database: Option<&str>) -> Session {
+    let config = SessionConfig {
+        database: database.map(str::to_owned),
+        max_sql_bytes: 1 << 20,
+        ..SessionConfig::default()
+    };
+    Session::with_shared_catalog(config, catalog.clone())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("x{digits}")
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::Bytes(bytes) => hex(bytes),
+        Value::Bit { value, width } => {
+            hex(&value.to_be_bytes()[8 - usize::from(width.div_ceil(8))..])
+        }
+        value => value.to_string(),
+    }
+}
+
+/// Runs a statement and joins the values with `|` and the rows with `;`, or gives `E<errno>`.
+fn run(session: &mut Session, sql: &str) -> String {
+    match session.execute_one(sql) {
+        Ok(QueryOutput::Rows { rows, .. }) => rows
+            .iter()
+            .map(|row| row.iter().map(text).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>()
+            .join(";"),
+        Ok(QueryOutput::Exec { affected_rows, .. }) => format!("OK {affected_rows}"),
+        Err(e) => format!("E{}", e.errno),
+    }
+}
+
+/// Runs statements in a new database and compares every result.
+fn check(cases: &[(&str, &str)]) {
+    let catalog = SharedCatalog::new();
+    run(
+        &mut session(&catalog, None),
+        "CREATE DATABASE IF NOT EXISTS app COLLATE utf8mb4_0900_ai_ci",
+    );
+    let mut session = session(&catalog, Some("app"));
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(sql, expected)| {
+            let got = run(&mut session, sql);
+            (got != *expected).then(|| format!("{sql}\n  MySQL:   {expected}\n  RustSQL: {got}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_binary_string_is_the_number_that_its_characters_spell() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT, vb VARBINARY(12), y YEAR, KEY (vb))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 5, '5', 2005), (2, 0, 'a', 1999), (3, 1, '', 2000), (4, 12, '12abc', NULL)",
+            "OK 4",
+        ),
+        ("SELECT id FROM t WHERE vb ORDER BY id", "1;4"),
+        ("SELECT id FROM t WHERE NOT vb ORDER BY id", "2;3"),
+        (
+            "SELECT vb + 0, vb * 2, vb / 2, -vb, vb DIV 2, vb % 4, vb | 0, IF(vb, 1, 0), vb IS TRUE FROM t ORDER BY id",
+            "5|10|2.5|-5|2|1|5|1|1;0|0|0|0|0|0|0|0|0;0|0|0|0|0|0|0|0|0;12|24|6|-12|6|0|12|1|1",
+        ),
+        (
+            "SELECT CAST(vb AS SIGNED), CAST(vb AS DOUBLE), CAST(vb AS DECIMAL(5,1)) FROM t WHERE id = 1",
+            "5|5|5.0",
+        ),
+        ("SELECT id FROM t WHERE vb = n ORDER BY id", "1;2;4"),
+        (
+            "SELECT id FROM t WHERE n IN (SELECT vb FROM t) ORDER BY id",
+            "1;2;4",
+        ),
+        (
+            "SELECT id FROM t WHERE vb IN (SELECT n FROM t WHERE n > 1) ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM t WHERE vb > ALL (SELECT n FROM t WHERE n < 3) ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM t WHERE vb < (SELECT MAX(n) FROM t WHERE n < 6) ORDER BY id",
+            "2;3",
+        ),
+        (
+            "SELECT id FROM t WHERE y > (SELECT MAX(vb) FROM t WHERE id < 2) ORDER BY id",
+            "1;2;3",
+        ),
+        (
+            "SELECT x + 0, x = 5 FROM (SELECT UNHEX('35') AS x) d",
+            "5|1",
+        ),
+    ]);
+}
+
+#[test]
+fn a_hexadecimal_literal_is_the_number_of_its_bytes() {
+    check(&[
+        (
+            "SELECT 0x35 + 0, -0x35, 0x35 | 0, IF(0x30, 1, 0), CAST(0x35 AS SIGNED), 0x35 = 53, 53 IN (0x35, 1), COALESCE(0x35, 1) + 0",
+            "53|-53|53|1|53|1|1|5",
+        ),
+        (
+            "SELECT x + 0, x = 53, x = 5 FROM (SELECT 0x35 AS x) d",
+            "5|0|1",
+        ),
+        ("SELECT (SELECT 0x35) + 0, (SELECT 0x35) = 53", "53|1"),
+        (
+            "SELECT 0x313233343536373839 + 0, CAST(0x313233343536373839 AS SIGNED), IF(0x313233343536373839, 1, 0)",
+            "0|0|0",
+        ),
+        (
+            "SELECT 5 IN (UNHEX('35')), 5 IN (UNHEX('35'), 7), UNHEX('35') BETWEEN 5 AND 5, 53 IN (0x35), 0x35 BETWEEN 53 AND 53, 53 BETWEEN 0x35 AND 0x35",
+            "1|1|1|1|1|1",
+        ),
+        (
+            "SELECT 0x35 IN (SELECT 53), 53 IN (SELECT 0x35), 5 IN (SELECT 0x35), 53 = ANY (SELECT 0x35), 0x35 = ANY (SELECT 53), 0x35 = (SELECT 53)",
+            "1|1|0|1|1|1",
+        ),
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT, dc DECIMAL(10,2), db DOUBLE, y YEAR, bt BIT(16), vb VARBINARY(12), s VARCHAR(10), en ENUM('5','a'))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 0x35, 0x35, 0x35, 0x07D0, 0x35, 0x35, 0x35, 0x35)",
+            "OK 1",
+        ),
+        ("SELECT * FROM t", "1|53|53.00|53|2000|x0035|x35|5|5"),
+        (
+            "INSERT INTO t (id, n, dc, db, y, vb) SELECT 2, vb, vb, vb, NULL, vb FROM t WHERE id = 1",
+            "OK 1",
+        ),
+        ("SELECT id, n, dc, db FROM t WHERE id = 2", "2|5|5.00|5"),
+        ("UPDATE t SET n = vb, dc = vb, db = vb WHERE id = 1", "OK 1"),
+        ("SELECT id, n, dc, db FROM t WHERE id = 1", "1|5|5.00|5"),
+        (
+            "UPDATE t SET n = 0x36, dc = 0x36, db = x'36' WHERE id = 1",
+            "OK 1",
+        ),
+        ("SELECT id, n, dc, db FROM t WHERE id = 1", "1|54|54.00|54"),
+        (
+            "UPDATE t x JOIN t y ON y.id = 2 SET x.n = y.vb WHERE x.id = 1",
+            "OK 1",
+        ),
+        ("SELECT n FROM t WHERE id = 1", "5"),
+        ("UPDATE t SET n = IF(1, 0x36, 0) WHERE id = 1", "OK 1"),
+        ("SELECT n FROM t WHERE id = 1", "6"),
+        (
+            "INSERT INTO t (id, n) VALUES (1, 1) ON DUPLICATE KEY UPDATE n = CONCAT(vb, '7')",
+            "OK 2",
+        ),
+        ("SELECT n FROM t WHERE id = 1", "57"),
+        ("SELECT id FROM t WHERE n = UNHEX('35')", "2"),
+    ]);
+}
+
+#[test]
+fn functions_read_binary_strings_and_literals_as_numbers() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, vb VARBINARY(12), s VARCHAR(12))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '5', '5'), (2, '2.5x', '2.5x'), (3, '', '')",
+            "OK 3",
+        ),
+        (
+            "SELECT CHAR(0x41, 0x42), CHAR(vb), CHAR(0xff USING utf8mb4) FROM t",
+            "x4142|x05|NULL;x4142|x02|NULL;x4142|x00|NULL",
+        ),
+        (
+            "SELECT SQRT(0x31), MOD(0x35, 7), POW(0x02, 0x03), SIGN(0x35), TRUNCATE(0x35, 0), ABS(0x35), ROUND(0x35)",
+            "7|4|8|1|53|53|53",
+        ),
+        (
+            "SELECT SQRT(vb), MOD(vb, 3), POW(vb, 2), SIGN(vb), TRUNCATE(vb, 1), TRUNCATE(s, 1), ABS(vb), ROUND(vb) FROM t",
+            "2.23606797749979|2|25|1|5|5|5|5;1.5811388300841898|2.5|6.25|1|2.5|2.5|2.5|2;0|0|0|0|0|0|0|0",
+        ),
+        (
+            "SELECT SUBSTRING('abcdef', 0x02), LEFT('abcdef', 0x03), REPEAT('a', 0x02), LPAD('a', 0x04, 'x'), SPACE(0x02), SUBSTRING('abcdef', 0x02, 0x03), LOCATE('a', 'aba', 0x02)",
+            "bcdef|abc|aa|xxxa|  |bcd|3",
+        ),
+        (
+            "SELECT SUBSTRING('abcdefg', vb), LEFT('abcdef', vb), RIGHT('abcdef', s), REPEAT('a', vb), LPAD('a', vb, 'x') FROM t",
+            "efg|abcde|bcdef|aaaaa|xxxxa;bcdefg|ab|ef|aa|xa;||||",
+        ),
+        (
+            "SELECT CONV(0x35, 16, 10), CONV(vb, 16, 10), OCT(vb) FROM t WHERE id < 3",
+            "53|5|5;53|2|2",
+        ),
+        (
+            "SELECT FROM_UNIXTIME(0x35) = FROM_UNIXTIME(53), SEC_TO_TIME(0x35), MAKEDATE(2024, 0x05), MAKETIME(0x05, 0x05, 0x05), PERIOD_ADD(202401, 0x05)",
+            "1|00:00:53|2024-01-05|05:05:05|202406",
+        ),
+        (
+            "SELECT '2024-01-01' + INTERVAL 0x05 DAY, '2024-01-01' + INTERVAL vb DAY FROM t WHERE id = 1",
+            "2024-01-06|2024-01-06",
+        ),
+        (
+            "SELECT ELT(0x01, 'a', 'b'), ELT(vb, 'a', 'b', 'c', 'd', 'e'), FIELD(0x35, 53, 5), FIELD(vb, 5), INTERVAL(0x35, 1, 60) FROM t WHERE id = 1",
+            "a|e|1|1|1",
+        ),
+        (
+            "SELECT FORMAT(0x35, 2), FORMAT(vb, 2), INET_NTOA(0x0A010203), BIT_COUNT(0x35), WEEK('2024-06-01', 0x01) FROM t WHERE id = 1",
+            "53.00|5.00|10.1.2.3|4|22",
+        ),
+    ]);
+}
+
+#[test]
+fn only_midnight_is_a_false_time() {
+    check(&[
+        ("CREATE TABLE t (id INT PRIMARY KEY, tm TIME(2))", "OK 0"),
+        (
+            "INSERT INTO t VALUES (1, '00:00:00'), (2, '12:30:00'), (3, '00:00:00.40'), (4, '-01:00:00'), (5, NULL)",
+            "OK 5",
+        ),
+        ("SELECT id FROM t WHERE tm ORDER BY id", "2;3;4"),
+        ("SELECT id FROM t WHERE NOT tm ORDER BY id", "1"),
+        ("SELECT id FROM t WHERE tm AND id > 0 ORDER BY id", "2;3;4"),
+        (
+            "SELECT tm IS TRUE, IF(tm, 1, 0), tm AND 1, tm OR 0, CASE WHEN tm THEN 1 ELSE 0 END, CAST(tm AS DOUBLE), CAST(tm AS SIGNED) FROM t ORDER BY id",
+            "0|0|0|0|0|0|0;1|1|1|1|1|123000|123000;1|1|1|1|1|0.4|0;1|1|1|1|1|-10000|-10000;0|0|NULL|NULL|0|NULL|NULL",
+        ),
+    ]);
+}
+
+#[test]
+fn enum_and_set_columns_compare_by_label() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, a ENUM('x','y','z'), b ENUM('z','y','x'), c SET('p','q'), d SET('q','p'), KEY (a), KEY (b))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 'x', 'x', 'p', 'p'), (2, 'y', 'y', 'q', 'q'), (3, 'z', 'x', 'p,q', 'p'), (4, 'x', 'z', '', 'p,q')",
+            "OK 4",
+        ),
+        ("SELECT id FROM t WHERE a = b ORDER BY id", "1;2"),
+        ("SELECT id FROM t WHERE a > b ORDER BY id", "3"),
+        ("SELECT id FROM t WHERE c = d ORDER BY id", "1;2"),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON x.a = y.b ORDER BY 1, 2",
+            "1|1;1|3;2|2;3|4;4|1;4|3",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON x.c = y.d ORDER BY 1, 2",
+            "1|1;1|3;2|2",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x LEFT JOIN t y ON x.a = y.b AND y.id < 3 ORDER BY 1, 2",
+            "1|1;2|2;3|NULL;4|1",
+        ),
+        (
+            "SELECT id FROM t WHERE a = (SELECT b FROM t WHERE id = 1) ORDER BY id",
+            "1;4",
+        ),
+        (
+            "SELECT id FROM t WHERE a IN (SELECT b FROM t WHERE id < 3) ORDER BY id",
+            "1;2;4",
+        ),
+        (
+            "SELECT id FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.b = x.a AND y.id > 2) ORDER BY id",
+            "1;3;4",
+        ),
+        (
+            "SELECT id, NULLIF(a, b), CASE a WHEN b THEN 1 ELSE 0 END, a IN (b, 'q'), a BETWEEN b AND b FROM t ORDER BY id",
+            "1|NULL|1|1|1;2|NULL|1|1|1;3|z|0|0|0;4|x|0|0|0",
+        ),
+        (
+            "SELECT ROW(a, 1) = ROW(b, 1), (a, id) IN (SELECT b, id FROM t) FROM t ORDER BY id",
+            "1|1;1|1;0|0;0|0",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON x.a < y.a ORDER BY 1, 2",
+            "1|2;1|3;2|3;4|2;4|3",
+        ),
+        ("SELECT id FROM t WHERE b < 'y' ORDER BY id", "1;3"),
+        ("SELECT b FROM t ORDER BY b, id", "z;y;x;x"),
+        (
+            "SELECT a, COUNT(*) FROM (SELECT a FROM t UNION ALL SELECT b FROM t) u GROUP BY a ORDER BY a",
+            "x|4;y|2;z|2",
+        ),
+        (
+            "SELECT a FROM t EXCEPT SELECT b FROM t WHERE id = 1 ORDER BY 1",
+            "y;z",
+        ),
+        (
+            "SELECT a FROM t INTERSECT SELECT b FROM t ORDER BY 1",
+            "x;y;z",
+        ),
+        ("SELECT b FROM t UNION SELECT b FROM t ORDER BY b", "x;y;z"),
+        ("SELECT b FROM t UNION SELECT NULL ORDER BY b", "NULL;z;y;x"),
+        ("SELECT COALESCE(b, a) x FROM t ORDER BY x, id", "x;x;y;z"),
+        (
+            "CREATE TABLE r AS SELECT a FROM t UNION ALL SELECT b FROM t",
+            "OK 8",
+        ),
+        (
+            "SELECT a, COUNT(*) FROM r GROUP BY a ORDER BY a",
+            "x|4;y|2;z|2",
+        ),
+        (
+            "CREATE TABLE r2 AS SELECT b FROM t UNION SELECT NULL",
+            "OK 4",
+        ),
+        ("SELECT b FROM r2 WHERE b = 'x'", "x"),
+    ]);
+}
+
+#[test]
+fn unary_plus_keeps_the_type() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(10), n INT, u BIGINT UNSIGNED, d DATE)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, '7a', 7, 18446744073709551615, '2024-01-01'), (2, '', NULL, 0, NULL)",
+            "OK 2",
+        ),
+        (
+            "SELECT id, +s, +n, +u, +d FROM t ORDER BY id",
+            "1|7a|7|18446744073709551615|2024-01-01;2||NULL|0|NULL",
+        ),
+        (
+            "CREATE TABLE r AS SELECT +s a, +n b, +u c, +d d FROM t",
+            "OK 2",
+        ),
+        (
+            "SELECT * FROM r ORDER BY c",
+            "|NULL|0|NULL;7a|7|18446744073709551615|2024-01-01",
+        ),
+        ("SELECT id FROM t WHERE +s = '7a'", "1"),
+    ]);
+}
+
+#[test]
+fn bit_operators_work_on_the_bytes_of_binary_strings() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, a VARBINARY(8), b BINARY(2), s VARCHAR(8))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, x'0F35', x'FF0F', '12'), (2, x'01', x'0000', '7'), (3, NULL, NULL, NULL), (4, '', 'ab', '')",
+            "OK 4",
+        ),
+        (
+            "SELECT id, a & b FROM t WHERE id IN (1, 3)",
+            "1|x0f05;3|NULL",
+        ),
+        (
+            "SELECT id, a | b, a ^ b, ~a, a << 1, a >> 9, a << 100, ~b, b >> 1, ~s, s | 1 FROM t WHERE id = 1",
+            "1|xff3f|xf03a|xf0ca|x1e6a|x0007|x0000|x00f0|x7f87|18446744073709551603|13",
+        ),
+        ("SELECT a & b FROM t WHERE id = 2", "E3513"),
+        (
+            "SELECT id, a & a, ~a, a << 3, HEX(a << 3) FROM t ORDER BY id",
+            "1|x0f35|xf0ca|x79a8|79A8;2|x01|xfe|x08|08;3|NULL|NULL|NULL|NULL;4|x|x|x|",
+        ),
+        (
+            "SELECT a & 0x0F0F, 0x0F0F | a FROM t WHERE id = 1",
+            "x0f05|x0f3f",
+        ),
+        ("SELECT a & 0x0F FROM t WHERE id = 1", "E3513"),
+        (
+            "SELECT 0x0F & 0x35, 0x0F | UNHEX('35'), ~0x0F, 0x0F << 1, 1 << 0x02, _binary'a' | _binary'b'",
+            "5|x3f|18446744073709551600|30|4|x63",
+        ),
+        (
+            "SELECT INET6_NTOA(INET6_ATON('10.1.2.3') & INET6_ATON('255.255.0.0'))",
+            "10.1.0.0",
+        ),
+        ("SELECT id FROM t WHERE a & b = x'0F05'", "E3513"),
+        ("SELECT id FROM t WHERE HEX(a & a) = '0F35'", "1"),
+        ("SELECT BIT_COUNT(a & b) FROM t WHERE id = 1", "6"),
+    ]);
+}
+
+#[test]
+fn bits_next_to_numbers_are_numbers() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, b1 BIT(1), bt BIT(12), n INT, c DECIMAL(5,2), f DOUBLE, y YEAR, u BIGINT UNSIGNED)",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 1, 5, 1, 1.5, 2.5, 2024, 7), (2, 0, 0, 0, 0, 0, 2000, 0), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            "OK 3",
+        ),
+        (
+            "SELECT COALESCE(b1, 0), IFNULL(b1, 0), COALESCE(bt, c), COALESCE(bt, f), COALESCE(bt, y), COALESCE(bt, u) FROM t ORDER BY id",
+            "1|1|5.00|5|5|5;0|0|0.00|0|0|0;0|0|NULL|NULL|NULL|NULL",
+        ),
+        (
+            "SELECT CONCAT(COALESCE(b1, 0), '!'), COALESCE(b1, 0) + 1, IF(COALESCE(b1, 0), 'y', 'n') FROM t ORDER BY id",
+            "1!|2|y;0!|1|n;0!|1|n",
+        ),
+        (
+            "SELECT bt FROM t UNION ALL SELECT n FROM t",
+            "5;0;NULL;1;0;NULL",
+        ),
+        (
+            "SELECT bt FROM t UNION ALL SELECT c FROM t",
+            "5.00;0.00;NULL;1.50;0.00;NULL",
+        ),
+        (
+            "SELECT bt FROM t UNION ALL SELECT f FROM t",
+            "5;0;NULL;2.5;0;NULL",
+        ),
+        (
+            "SELECT COALESCE(b1, 0) k, COUNT(*) FROM t GROUP BY k ORDER BY k",
+            "0|2;1|1",
+        ),
+        (
+            "SELECT bt FROM t UNION ALL SELECT b1 FROM t",
+            "x0005;x0000;NULL;x0001;x0000;NULL",
+        ),
+        (
+            "SELECT COALESCE(bt, n), COALESCE(n, bt), COALESCE(b1, u) FROM t ORDER BY id",
+            "5|1|1;0|0|0;NULL|NULL|NULL",
+        ),
+        ("SELECT id FROM t WHERE COALESCE(bt, n) = 5", "1"),
+    ]);
+}
+
+#[test]
+fn between_compares_its_operands_in_one_way() {
+    check(&[
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(10), d DATE, h DATETIME, tm TIME, en ENUM('5','x'), c DECIMAL(6,2), KEY (n), KEY (s), KEY (d))",
+            "OK 0",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 5, '10', '2024-01-01', '2024-01-01 00:00:00', '10:00:00', '5', 7.5), (2, 20, '9abc', '2023-06-01', '2023-06-01 12:00:00', '09:00:00', 'x', 20), (3, 7, '2023-12-31', '2023-12-31', NULL, NULL, 'x', NULL), (4, NULL, NULL, NULL, '2023-01-01 00:00:00', '23:00:00', NULL, 1)",
+            "OK 4",
+        ),
+        (
+            "SELECT id, n BETWEEN s AND 100, s BETWEEN n AND 100, s BETWEEN n AND '9', '10' BETWEEN n AND s, '7' BETWEEN 5 AND '10', 7 BETWEEN '5' AND '10' FROM t ORDER BY id",
+            "1|0|1|0|1|1|1;2|1|0|0|0|1|1;3|0|0|0|1|1|1;4|NULL|NULL|NULL|NULL|1|1",
+        ),
+        (
+            "SELECT id, s BETWEEN 1 AND '5', s BETWEEN '1' AND 5, s NOT BETWEEN 1 AND '5' FROM t ORDER BY id",
+            "1|0|0|1;2|0|0|1;3|0|0|1;4|NULL|NULL|NULL",
+        ),
+        ("SELECT id FROM t WHERE s BETWEEN 1 AND '5' ORDER BY id", ""),
+        (
+            "SELECT id FROM t WHERE s BETWEEN '1' AND 50 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE s NOT BETWEEN '1' AND 50 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id FROM t WHERE n BETWEEN '5' AND '10' ORDER BY id",
+            "1;3",
+        ),
+        (
+            "SELECT id FROM t WHERE n BETWEEN '5' AND c ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE d BETWEEN '2023-06-01' AND h ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE '2023-7-1' BETWEEN d AND h ORDER BY id",
+            "",
+        ),
+        (
+            "SELECT id FROM t WHERE '2023-7-1' NOT BETWEEN h AND d ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT id FROM t WHERE en BETWEEN 1 AND 1 ORDER BY id", "1"),
+        (
+            "SELECT id FROM t WHERE en BETWEEN '5' AND '9' ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM t WHERE tm BETWEEN '9:00:00' AND '10:00:00' ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON x.s BETWEEN y.n AND 11 ORDER BY 1, 2",
+            "1|1;1|3;2|1;2|3",
+        ),
+        (
+            "SELECT id, COALESCE(n, s) BETWEEN 5 AND '7', IF(id < 3, n, s) BETWEEN '10' AND '3' FROM t ORDER BY id",
+            "1|1|0;2|0|1;3|1|1;4|NULL|NULL",
+        ),
+        (
+            "SELECT id FROM t WHERE s BETWEEN '3' AND 50 ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE s NOT BETWEEN '3' AND 50 ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT id, s BETWEEN '3' AND n, s BETWEEN 3 AND '20', '9' BETWEEN n AND '10', '9' BETWEEN '10' AND n FROM t ORDER BY id",
+            "1|0|1|1|0;2|1|1|0|0;3|0|0|1|0;4|NULL|NULL|NULL|0",
+        ),
+        (
+            "SELECT x.id, y.id FROM t x JOIN t y ON x.s BETWEEN '3' AND y.n ORDER BY 1, 2",
+            "1|2;2|2",
+        ),
+        (
+            "SELECT id, s BETWEEN n AND d, n BETWEEN s AND d, s BETWEEN tm AND 20240101 FROM t ORDER BY id",
+            "1|1|0|0;2|0|1|0;3|1|0|NULL;4|NULL|NULL|NULL",
+        ),
+        ("SELECT id FROM t WHERE n BETWEEN s AND d ORDER BY id", "2"),
+    ]);
+}

@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::ast::{BinaryOp, Expr, ExprKind, QueryBody, SelectProjectionItem};
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{
@@ -117,6 +117,62 @@ pub(super) fn string_of<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
         ),
         EvalValue::RawStringBytes(b) => Some(String::from_utf8_lossy(b)),
         _ => None,
+    }
+}
+
+/// The string that a value is in numeric context, a binary string included. A hexadecimal literal
+/// is a number there, see [`literal_number`].
+pub(super) fn numeric_text<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
+    match value {
+        EvalValue::Bytes(b) => Some(String::from_utf8_lossy(b)),
+        other => string_of(other),
+    }
+}
+
+/// Whether an operand is `0x35`, or `(SELECT 0x35)`, which MySQL replaces with it.
+pub(super) fn is_hex_literal(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::HexLit(_) => true,
+        ExprKind::UnaryPos(operand) => is_hex_literal(operand),
+        ExprKind::ScalarSubquery(query) => hex_literal_of(query).is_some(),
+        _ => false,
+    }
+}
+
+/// The literal of `SELECT 0x35`.
+pub(super) fn hex_literal_of<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Expr<'e>> {
+    let QueryBody::Select(stmt) = query else {
+        return None;
+    };
+    match stmt.projection.as_slice() {
+        [SelectProjectionItem::Expr { expr, .. }]
+            if stmt.from.is_none()
+                && stmt.where_clause.is_none()
+                && stmt.having.is_none()
+                && stmt.limit.is_none() =>
+        {
+            matches!(expr.kind, ExprKind::HexLit(_)).then_some(expr)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a value is an integer, a `DECIMAL`, a `DOUBLE` or the like.
+pub(super) fn is_plain_number(value: &EvalValue<'_>) -> bool {
+    let mut kinds = Kinds::default();
+    kinds.add(value);
+    kinds.number
+}
+
+/// `0x35` where a number is expected is 53, unlike a stored binary string, which is the number
+/// that its characters spell. A literal of more than 8 bytes is 0.
+#[inline]
+pub(super) fn literal_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
+    match value {
+        EvalValue::Bytes(bytes) if is_hex_literal(expr) => {
+            EvalValue::UInt(super::bytes_to_u64_be(&bytes).unwrap_or(0))
+        }
+        other => other,
     }
 }
 
@@ -539,7 +595,7 @@ fn ordered(
         }
         EvalValue::DateTime(micros) => moment_other(*micros, false, r, ctx, span)?,
         EvalValue::Time(time) => time_other(*time, r, collation, ctx, span)?,
-        EvalValue::Year(year) => match string_of(r) {
+        EvalValue::Year(year) => match numeric_text(r) {
             Some(text) => Some(total(f64::from(*year), double_of_text(&text, ctx, span)?)),
             None => double(r).map(|n| total(f64::from(*year), n)),
         },
@@ -547,24 +603,18 @@ fn ordered(
     })
 }
 
-/// How values of different types compare. `None` if MySQL has no rule for the pair.
-/// A hex constant is a string next to an `ENUM` or `SET`, and a number next to a `YEAR` or `BIT`.
-fn hex_order(hex: &EvalValue<'_>, other: &EvalValue<'_>) -> Option<Ordering> {
-    let EvalValue::Bytes(bytes) = hex else {
-        return None;
-    };
-    match other {
-        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
-            Some(bytes.as_ref().cmp(label.as_bytes()))
-        }
-        EvalValue::Year(_) | EvalValue::Bit { .. } => {
-            let number = i128::from(super::bytes_to_u64_be(bytes)?);
-            numbers(&EvalValue::Int(number), other)
-        }
+/// A binary string next to an `ENUM` or `SET` compares with its label.
+fn label_order(bytes: &EvalValue<'_>, other: &EvalValue<'_>) -> Option<Ordering> {
+    match (bytes, other) {
+        (
+            EvalValue::Bytes(bytes) | EvalValue::RawStringBytes(bytes),
+            EvalValue::Enum { label, .. } | EvalValue::Set { label, .. },
+        ) => Some(bytes.as_ref().cmp(label.as_bytes())),
         _ => None,
     }
 }
 
+/// How values of different types compare. `None` if MySQL has no rule for the pair.
 pub(super) fn mixed_order(
     l: &EvalValue<'_>,
     r: &EvalValue<'_>,
@@ -584,19 +634,19 @@ pub(super) fn mixed_order(
     {
         return Ok(Some(collation.cmp_str(a, b)));
     }
-    if let Some(order) = hex_order(l, r) {
+    if let Some(order) = label_order(l, r) {
         return Ok(Some(order));
     }
-    if let Some(order) = hex_order(r, l) {
+    if let Some(order) = label_order(r, l) {
         return Ok(Some(order.reverse()));
     }
-    if let (Some(a), Some(b)) = (string_of(l), string_of(r)) {
+    if let (Some(a), Some(b)) = (numeric_text(l), numeric_text(r)) {
         return Ok(Some(collation.cmp_str(&a, &b)));
     }
-    if let Some(text) = string_of(r) {
+    if let Some(text) = numeric_text(r) {
         return number_text(l, &text, ctx, span);
     }
-    if let Some(text) = string_of(l) {
+    if let Some(text) = numeric_text(l) {
         return Ok(number_text(r, &text, ctx, span)?.map(Ordering::reverse));
     }
     Ok(numbers(l, r))
@@ -611,8 +661,11 @@ pub(super) fn numeric_operand<'a>(
     span: Span,
 ) -> Result<EvalValue<'a>, SqlError> {
     Ok(match value {
-        EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
-            let text = string_of(&value).unwrap_or_default();
+        EvalValue::Text(_)
+        | EvalValue::Json(_)
+        | EvalValue::RawStringBytes(_)
+        | EvalValue::Bytes(_) => {
+            let text = numeric_text(&value).unwrap_or_default();
             EvalValue::Float(double_of_text(&text, ctx, span)?)
         }
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => temporal_number(&value),
@@ -825,35 +878,130 @@ pub(super) fn invalid_temporal(
     }
 }
 
-/// `BETWEEN` compares its three operands in one way: a string value next to a numeric bound makes
-/// all of them numbers, and next to a date bound all of them dates.
+/// What the operands of a `BETWEEN` are compared as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BetweenAs {
+    Numbers,
+    Moments,
+    Strings,
+}
+
+/// The kinds of values among the operands of a `BETWEEN`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Kinds {
+    number: bool,
+    date: bool,
+    time: bool,
+    string: bool,
+}
+
+impl Kinds {
+    pub(super) fn add(&mut self, value: &EvalValue<'_>) {
+        match value {
+            EvalValue::Null => {}
+            EvalValue::Date(_) | EvalValue::DateTime(_) => self.date = true,
+            EvalValue::Time(_) => self.time = true,
+            EvalValue::Text(_)
+            | EvalValue::Json(_)
+            | EvalValue::Bytes(_)
+            | EvalValue::RawStringBytes(_)
+            | EvalValue::Enum { .. }
+            | EvalValue::Set { .. } => self.string = true,
+            _ => self.number = true,
+        }
+    }
+
+    /// The kind that an operand which is `NULL` has by its type.
+    pub(super) fn add_type(&mut self, col: ColumnType) {
+        match col {
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => self.date = true,
+            ColumnType::Time => self.time = true,
+            ColumnType::Decimal { .. }
+            | ColumnType::Float
+            | ColumnType::Double
+            | ColumnType::Year
+            | ColumnType::Bit(_) => self.number = true,
+            col if col.is_integer() => self.number = true,
+            _ => self.string = true,
+        }
+    }
+
+    pub(super) fn has_number(self) -> bool {
+        self.number
+    }
+
+    pub(super) fn are_mixed(self) -> bool {
+        self.common().is_some()
+    }
+
+    /// How values of different kinds compare. `None` if they are of one kind.
+    fn common(self) -> Option<BetweenAs> {
+        let Self {
+            number,
+            date,
+            time,
+            string,
+        } = self;
+        match (number, date) {
+            _ if u8::from(number) + u8::from(date) + u8::from(time) + u8::from(string) < 2 => None,
+            (true, _) => Some(BetweenAs::Numbers),
+            (false, true) => Some(BetweenAs::Moments),
+            (false, false) => Some(BetweenAs::Strings),
+        }
+    }
+}
+
+/// `BETWEEN` compares its three operands in one way. If one of them is a number, all are numbers,
+/// otherwise if one is a date all are dates, and otherwise all are strings. `kinds` has the kinds
+/// of all operands.
 pub(super) fn between_operands<'a>(
-    value: &mut EvalValue<'a>,
-    low: &mut EvalValue<'a>,
-    high: &mut EvalValue<'a>,
+    operands: [&mut EvalValue<'a>; 3],
+    kinds: Kinds,
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<(), SqlError> {
-    if string_of(value).is_none() {
+    let Some(common) = kinds.common() else {
         return Ok(());
-    }
-    let temporal = |v: &EvalValue<'_>| matches!(v, EvalValue::Date(_) | EvalValue::DateTime(_));
-    if temporal(low) || temporal(high) {
-        for operand in [value, low, high] {
-            if let Some(text) = string_of(operand)
-                && let Some(m) = parse_moment(&text)
-            {
-                *operand = EvalValue::DateTime(m.micros);
+    };
+    for operand in operands {
+        let value = std::mem::replace(operand, EvalValue::Null);
+        *operand = match (common, value) {
+            (_, EvalValue::Null) => EvalValue::Null,
+            (BetweenAs::Numbers, EvalValue::Enum { idx, .. }) => EvalValue::Int(idx.into()),
+            (BetweenAs::Numbers, EvalValue::Set { bits, .. }) => EvalValue::UInt(bits),
+            (BetweenAs::Numbers, value) => numeric_operand(value, ctx, span)?,
+            (BetweenAs::Moments, value @ (EvalValue::Date(_) | EvalValue::DateTime(_))) => value,
+            (BetweenAs::Moments, EvalValue::Time(time)) => EvalValue::DateTime(today(time, ctx)),
+            (BetweenAs::Moments, value) => {
+                let text = text_next_to_temporal(&value).unwrap_or_default();
+                let moment = parse_moment(&text);
+                if moment.as_ref().is_none_or(|m| m.truncated) {
+                    truncated(ctx, format!("Incorrect datetime value: '{text}'"), span)?;
+                }
+                // What is no date is before all dates.
+                EvalValue::DateTime(moment.map_or(i64::MIN, |m| m.micros))
             }
-        }
-    } else if is_number(low) || is_number(high) {
-        for operand in [value, low, high] {
-            if let Some(text) = string_of(operand) {
-                *operand = EvalValue::Float(double_of_text(&text, ctx, span)?);
+            (BetweenAs::Strings, EvalValue::Time(time)) => {
+                EvalValue::Text(Cow::Owned(format_time(time)))
             }
-        }
+            (BetweenAs::Strings, value) => value,
+        };
     }
     Ok(())
+}
+
+/// Whether a column of this type reads the constants of a `BETWEEN` as values of its own type.
+pub(super) fn reads_constants(col: ColumnType) -> bool {
+    col.is_integer()
+        || matches!(
+            col,
+            ColumnType::Year
+                | ColumnType::Bit(_)
+                | ColumnType::Date
+                | ColumnType::DateTime
+                | ColumnType::Timestamp
+                | ColumnType::Time
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -888,7 +1036,14 @@ pub(super) fn stored_moment(value: &EvalValue<'_>) -> Option<i64> {
 /// column is its text, and a date next to a number column is the number that its digits spell.
 pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_>) {
     match (&*value, column) {
-        (EvalValue::Time(time), EvalValue::Text(_)) => {
+        (
+            EvalValue::Time(time),
+            EvalValue::Text(_)
+            | EvalValue::Enum { .. }
+            | EvalValue::Set { .. }
+            | EvalValue::Bytes(_)
+            | EvalValue::RawStringBytes(_),
+        ) => {
             *value = EvalValue::Text(Cow::Owned(format_time(*time)));
         }
         (EvalValue::Date(_) | EvalValue::DateTime(_), column)
@@ -901,22 +1056,22 @@ pub(super) fn beside_column<'a>(value: &mut EvalValue<'a>, column: &EvalValue<'_
     }
 }
 
-/// What a comparison makes of one operand because of the other one: a stored binary string next
-/// to a number is read as a string, and a constant next to a `YEAR` as a year.
+/// What a comparison makes of one operand because of the other one: a hexadecimal literal next to
+/// a number is a number, and a constant next to a `YEAR` is read as a year.
 pub(super) fn beside<'a>(
     expr: &Expr<'_>,
     constant: bool,
     value: &mut EvalValue<'a>,
     other: &EvalValue<'_>,
 ) {
-    if matches!(value, EvalValue::Bytes(_))
-        && is_number(other)
-        && !matches!(expr.kind, ExprKind::HexLit(_))
+    if is_number(other)
+        && matches!(value, EvalValue::Bytes(_))
+        && !matches!(other, EvalValue::Enum { .. } | EvalValue::Set { .. })
     {
-        if let EvalValue::Bytes(bytes) = std::mem::replace(value, EvalValue::Null) {
-            *value = EvalValue::RawStringBytes(bytes);
-        }
-    } else if constant
+        let bytes = std::mem::replace(value, EvalValue::Null);
+        *value = literal_number(expr, bytes);
+    }
+    if constant
         && matches!(other, EvalValue::Year(_))
         && let (Some(year), _) = converted(ColumnType::Year, value)
     {

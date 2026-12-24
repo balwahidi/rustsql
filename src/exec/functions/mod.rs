@@ -295,6 +295,12 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         )
     }
 
+    /// The value of an argument that is a number: a hexadecimal literal is the number of its bytes.
+    pub(super) fn number(&mut self, i: usize) -> Result<EvalValue<'a>, SqlError> {
+        let value = self.value(i)?;
+        Ok(convert::literal_number(&self.args[i], value))
+    }
+
     pub(super) fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError> {
         match self.compiled {
             Some(compiled) => compiled.collation(i),
@@ -310,7 +316,7 @@ impl<'a> Call<'_, 'a, '_, '_, '_> {
         digits: Digits,
     ) -> Result<EvalValue<'a>, SqlError> {
         if let Some(compiled) = self.compiled {
-            if !is_not_text(&value) {
+            if !is_converted(&value) {
                 return Ok(value);
             }
             return Ok(compiled.result_type(first, digits)?.convert(value));
@@ -455,6 +461,9 @@ pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx
                 .collect();
             return digits.parse().unwrap_or(0.0);
         }
+        EvalValue::Bytes(literal) => {
+            return bytes_to_u64_be(literal).unwrap_or(0) as f64;
+        }
         v => return eval_as_f64(v).unwrap_or(0.0),
     }
     let text = argument_text(arg, v);
@@ -478,7 +487,7 @@ pub(super) fn numeric_argument<'a>(
 ) -> EvalValue<'a> {
     match v {
         EvalValue::Bytes(ref b) if is_number_literal(arg) => {
-            EvalValue::UInt(b.iter().fold(0, |acc, &b| acc << 8 | u64::from(b)))
+            EvalValue::UInt(bytes_to_u64_be(b).unwrap_or(0))
         }
         EvalValue::Text(_)
         | EvalValue::Json(_)

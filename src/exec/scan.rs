@@ -1018,6 +1018,8 @@ enum Pred<'e> {
         value: Node<'e>,
         low: Node<'e>,
         high: Node<'e>,
+        /// The operands are of one kind in every row.
+        one_kind: bool,
         collation: Collation,
         span: Span,
         expr: Option<Whole<'e>>,
@@ -1246,18 +1248,32 @@ impl Pred<'_> {
                 value,
                 low,
                 high,
+                one_kind,
                 collation,
                 span,
                 expr,
             } => {
                 let mut value = value.eval(row, env)?;
                 let (mut low, mut high) = (low.eval(row, env)?, high.eval(row, env)?);
+                let mut kinds = convert::Kinds::default();
+                if !one_kind {
+                    for operand in [&value, &low, &high] {
+                        kinds.add(operand);
+                    }
+                }
                 if let Some(whole) = expr
-                    && (mixes_kinds(&value, &low) || mixes_kinds(&value, &high))
+                    && (kinds.are_mixed()
+                        || matches!(low, EvalValue::Null)
+                        || matches!(high, EvalValue::Null))
                 {
                     return whole.positive(row, env);
                 }
-                convert::between_operands(&mut value, &mut low, &mut high, env.ctx, *span)?;
+                convert::between_operands(
+                    [&mut value, &mut low, &mut high],
+                    kinds,
+                    env.ctx,
+                    *span,
+                )?;
                 let cmp = |bound, op| {
                     compare_eval_values_collated(&value, bound, op, *collation, env.ctx, *span)
                 };
@@ -1294,6 +1310,14 @@ impl Pred<'_> {
             Self::Member(membership) => membership.eval(row, env)?,
             Self::Interpreted(expr) => interpret_condition(expr, row, env)?,
         })
+    }
+}
+
+/// The node of an operand that is computed with, where a hexadecimal literal is a number.
+fn numeric_node<'e>(expr: &Expr<'_>, node: Node<'e>) -> Node<'e> {
+    match node {
+        Node::Const(value) => Node::Const(convert::literal_number(expr, value)),
+        node => node,
     }
 }
 
@@ -1708,8 +1732,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(self.general_node(left)?),
-                right: Box::new(self.general_node(right)?),
+                left: Box::new(numeric_node(left, self.general_node(left)?)),
+                right: Box::new(numeric_node(right, self.general_node(right)?)),
                 span: expr.span,
             }),
             ExprKind::Binary {
@@ -1718,8 +1742,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Divide {
                 op: *op,
-                left: Box::new(self.node(left)?),
-                right: Box::new(self.node(right)?),
+                left: Box::new(numeric_node(left, self.node(left)?)),
+                right: Box::new(numeric_node(right, self.node(right)?)),
                 span: expr.span,
             }),
             ExprKind::Collate { expr: operand, .. }
@@ -1738,7 +1762,9 @@ impl<'c> Compiler<'c> {
             }
             ExprKind::FuncCall { name, args }
                 if Operator::from_name(name).is_some_and(Operator::is_compiled)
-                    && matches!(args.len(), 1 | 2) =>
+                    && matches!(args.len(), 1 | 2)
+                    // What a hexadecimal literal is depends on the other operand.
+                    && !args.iter().any(|a| matches!(a.kind, ExprKind::HexLit(_))) =>
             {
                 Some(Node::Operator {
                     op: Operator::from_name(name)?,
@@ -1824,6 +1850,7 @@ impl<'c> Compiler<'c> {
 
     fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
         if let Some(value) = self.constant(expr) {
+            let value = convert::literal_number(expr, value);
             return eval_truth(&value, self.env.ctx, expr.span)
                 .ok()
                 .map(Pred::Const);
@@ -1910,16 +1937,23 @@ impl<'c> Compiler<'c> {
                 let value = self.node(value)?;
                 let (low_expr, high_expr) = (low, high);
                 let (mut low, mut high) = (self.node(low)?, self.node(high)?);
-                if [&low, &high].iter().any(|bound| {
-                    self.is_binary_next_to_number(&value, bound)
-                        || self.is_binary_next_to_number(bound, &value)
-                }) {
+                let mixed = if self
+                    .column_type(&value)
+                    .is_some_and(convert::reads_constants)
+                    && !expr_has_any_column(low_expr)
+                    && !expr_has_any_column(high_expr)
+                {
+                    self.convert_constant(low_expr, &mut low, &value);
+                    self.convert_constant(high_expr, &mut high, &value);
+                    Some(false)
+                } else {
+                    self.are_mixed_kinds(&[&value, &low, &high])
+                };
+                if mixed == Some(true) {
                     return self
                         .needs_only_the_row(expr)
                         .then_some(Pred::Interpreted(expr));
                 }
-                self.convert_constant(low_expr, &mut low, &value);
-                self.convert_constant(high_expr, &mut high, &value);
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -1938,6 +1972,7 @@ impl<'c> Compiler<'c> {
                         value,
                         low,
                         high,
+                        one_kind: mixed == Some(false),
                         collation,
                         span: expr.span,
                     },
@@ -2117,6 +2152,10 @@ impl<'c> Compiler<'c> {
         let (Node::Const(value), Some(col_type)) = (&mut *constant, self.column_type(other)) else {
             return;
         };
+        if col_type.is_number() || matches!(col_type, ColumnType::Year | ColumnType::Bit(_)) {
+            let literal = std::mem::replace(value, EvalValue::Null);
+            *value = convert::literal_number(expr, literal);
+        }
         // A `YEAR` reads any constant as a year, which the comparison itself does not.
         let whole = col_type != ColumnType::Year;
         if let convert::ForColumn::As(converted) = convert::for_column(col_type, value, whole) {
@@ -2137,6 +2176,21 @@ impl<'c> Compiler<'c> {
             (self.column_type(left), self.column_type(right)),
             (Some(a), Some(b)) if temporal(a) != temporal(b)
         )
+    }
+
+    /// Whether the columns and constants among `operands` are of different kinds, as a string and
+    /// a number are. `None` if that depends on the row.
+    fn are_mixed_kinds(&self, operands: &[&Node<'_>]) -> Option<bool> {
+        let mut kinds = convert::Kinds::default();
+        let mut all_known = true;
+        for operand in operands {
+            match (operand, self.column_type(operand)) {
+                (Node::Const(value), _) if !matches!(value, EvalValue::Null) => kinds.add(value),
+                (_, Some(col)) => kinds.add_type(col),
+                _ => all_known = false,
+            }
+        }
+        (all_known || kinds.are_mixed()).then(|| kinds.are_mixed())
     }
 
     /// Whether a binary column is compared with a number, which the interpreter does.

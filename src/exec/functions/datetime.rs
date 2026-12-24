@@ -1189,7 +1189,7 @@ fn makedate<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, Sq
 
 fn maketime<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
     let (hour, minute) = (int_value(call, 0)?, int_value(call, 1)?);
-    let second = call.value(2)?;
+    let second = call.number(2)?;
     let (Some(hour), Some(minute)) = (hour, minute) else {
         return Ok(EvalValue::Null);
     };
@@ -1217,7 +1217,7 @@ fn maketime<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, Sq
 }
 
 fn sec_to_time<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
-    let value = call.value(0)?;
+    let value = call.number(0)?;
     let micros = match &value {
         EvalValue::Null => return Ok(EvalValue::Null),
         v => match split_number(v) {
@@ -1281,7 +1281,7 @@ fn period<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlE
 const MAX_UNIX_US: i64 = 32_536_771_199_999_999;
 
 fn from_unixtime<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
-    let value = call.value(0)?;
+    let value = call.number(0)?;
     let fmt = if call.args.len() > 1 {
         Some(call.value(1)?)
     } else {

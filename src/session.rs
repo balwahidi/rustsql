@@ -8534,8 +8534,8 @@ impl Session {
                 let col_defs: Vec<ColumnDef> = metas
                     .into_iter()
                     .map(|m| ColumnDef {
+                        col_type: m.column_type(),
                         name: m.name,
-                        col_type: m.col_type,
                         temporal_fsp: if matches!(
                             m.col_type,
                             ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
@@ -29412,7 +29412,8 @@ fn sql_value_to_eval_value(val: Value) -> EvalValue<'static> {
         },
         Value::Text(s) => EvalValue::Text(Cow::Owned(s)),
         Value::Json(s) => EvalValue::Json(Cow::Owned(s.into_string())),
-        Value::Bytes(b) => EvalValue::Bytes(Cow::Owned(b.into_vec())),
+        // A stored binary string is no hexadecimal literal: a numeric column reads its characters.
+        Value::Bytes(b) => EvalValue::RawStringBytes(Cow::Owned(b.into_vec())),
     }
 }
 
@@ -29764,7 +29765,7 @@ fn compute_upsert_updated_row(
                 params,
             )?;
             coerce_dml(
-                eval_val,
+                crate::exec::to_store(&assign.value, eval_val),
                 &schema.columns[col_idx],
                 row_num,
                 strict_mode,
@@ -30072,6 +30073,7 @@ fn stage_and_validate_insert_rows(
                             resolve_insert_default_eval_value(schema, col_idx, ctx)
                         } else {
                             eval_single_table_expr(expr, None, None, ctx, params, "field list")
+                                .map(|value| crate::exec::to_store(expr, value))
                         }
                     },
                 );
@@ -30112,7 +30114,15 @@ fn stage_and_validate_insert_rows(
                 if vals.len() != target_indices.len() {
                     return Err(SqlError::column_count_mismatch(row_num));
                 }
-                let eval_iter = vals.into_iter().map(|v| Ok(sql_value_to_eval_value(v)));
+                let eval_iter = vals.into_iter().map(|v| {
+                    Ok(match v {
+                        // A value of a `VALUES` list may be a hexadecimal literal.
+                        Value::Bytes(b) if !matches!(stmt.source, InsertSource::Query(_)) => {
+                            EvalValue::Bytes(Cow::Owned(b.into_vec()))
+                        }
+                        v => sql_value_to_eval_value(v),
+                    })
+                });
                 staged_rows.push(stage_one_insert_row(
                     schema,
                     layout_mode,
@@ -33305,7 +33315,7 @@ fn apply_set_assignments(
                 )?,
             };
             coerce_dml(
-                value,
+                crate::exec::to_store(&assign.value, value),
                 &schema.columns[col_idx],
                 row_num,
                 ctx.config.strict_mode,
@@ -41303,7 +41313,7 @@ fn evaluate_multi_update_rows(
                         &mut sq_cache,
                     )?;
                     coerce_dml(
-                        eval_val,
+                        crate::exec::to_store(&assign.value, eval_val),
                         &bt.schema.columns[col_idx],
                         row_num,
                         strict_mode,

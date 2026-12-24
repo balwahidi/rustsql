@@ -107,7 +107,7 @@ use crate::types::{
     truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
-use self::result_type::{CommonType, Digits, as_result_type, is_not_text};
+use self::result_type::{CommonType, Digits, as_result_type, is_converted};
 mod join_pipeline;
 pub(crate) use self::stored_exprs::{
     compute_generated_columns, eval_index_expr_value, index_row,
@@ -2883,7 +2883,7 @@ fn schema_from_column_metas(
         }
         col_defs.push(ColumnDef {
             name: col.name.clone(),
-            col_type: col.col_type,
+            col_type: col.column_type(),
             temporal_fsp: if matches!(
                 col.col_type,
                 ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
@@ -4580,6 +4580,20 @@ fn incorrect_temporal(
     )
 }
 
+/// The value of `expr` as a column stores it: only a hexadecimal literal or a parameter gives a
+/// numeric column the number of its bytes, any other binary string the number that its characters
+/// spell.
+pub(crate) fn to_store<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
+    match value {
+        EvalValue::Bytes(bytes)
+            if !matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::Placeholder(_)) =>
+        {
+            EvalValue::RawStringBytes(bytes)
+        }
+        other => other,
+    }
+}
+
 pub fn coerce_for_column(
     val: EvalValue<'_>,
     col: &ColumnDef,
@@ -4619,6 +4633,13 @@ fn coerce_to_column_type(
         } else {
             Ok(Value::Null)
         };
+    }
+
+    if let EvalValue::RawStringBytes(bytes) = &val
+        && (col.col_type.is_number() || col.col_type == ColumnType::Year)
+    {
+        let text = EvalValue::Text(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()));
+        return coerce_to_column_type(text, col, row_num, strict_mode);
     }
 
     match col.col_type {
@@ -4930,6 +4951,10 @@ fn coerce_to_column_type(
                     parse_year_i64(i64::try_from(u).unwrap_or(-1)).map_err(|_| ())
                 }
                 EvalValue::Text(ref s) => parse_year_str(s).map_err(|_| ()),
+                EvalValue::Bytes(ref bytes) => bytes_to_u64_be(bytes)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .and_then(|n| parse_year_i64(n).ok())
+                    .ok_or(()),
                 EvalValue::Date(d) => {
                     let (y, _, _) = days_to_ymd(d);
                     if y == 0 || (1901..=2155).contains(&y) {
@@ -9964,11 +9989,15 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
     if types.iter().all(|t| matches!(t, ColumnType::Json)) {
         return ColumnType::Json;
     }
-    if types.iter().all(|t| matches!(t, ColumnType::Enum)) {
-        return ColumnType::Enum;
+    // Two columns may have different members, so what they have in common is their labels.
+    if let [only @ (ColumnType::Enum | ColumnType::Set)] = types {
+        return *only;
     }
-    if types.iter().all(|t| matches!(t, ColumnType::Set)) {
-        return ColumnType::Set;
+    if types
+        .iter()
+        .all(|t| matches!(t, ColumnType::Enum | ColumnType::Set))
+    {
+        return ColumnType::Varchar(255);
     }
     if types.iter().all(|t| matches!(t, ColumnType::Time)) {
         return ColumnType::Time;
@@ -9987,6 +10016,29 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
             .unwrap_or(1)
             .clamp(1, 64);
         return ColumnType::Bit(max_w);
+    }
+    let is_bit = |t: &ColumnType| matches!(t, ColumnType::Bit(_));
+    if types.iter().any(is_bit)
+        && types
+            .iter()
+            .all(|t| is_bit(t) || t.is_number() || matches!(t, ColumnType::Year))
+    {
+        // Next to a number, a `BIT` is the number of its bits.
+        let unsigned = types
+            .iter()
+            .all(|&t| is_bit(&t) || is_unsigned_type(t) || t == ColumnType::Year);
+        let numbers: Vec<ColumnType> = types
+            .iter()
+            .map(|&t| match t {
+                ColumnType::Bit(_) if unsigned => ColumnType::BigIntUnsigned,
+                ColumnType::Bit(width) => ColumnType::Decimal {
+                    precision: width.clamp(1, MAX_DECIMAL_PRECISION),
+                    scale: 0,
+                },
+                t => t,
+            })
+            .collect();
+        return merge_column_types(&numbers);
     }
     if types.iter().all(|t| {
         matches!(
@@ -10561,22 +10613,30 @@ fn infer_expr_type(
             "Select item reference outside its select list",
             Some(expr.span),
         )),
-        ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
+        ExprKind::UnaryPos(e) => {
+            let (col, not_null) =
+                infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
+            let col = match col {
+                ColumnType::Enum => ColumnType::BigInt,
+                ColumnType::Set => ColumnType::BigIntUnsigned,
+                col => col,
+            };
+            Ok((col, not_null))
+        }
+        ExprKind::UnaryNeg(e) => {
             let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
-            let negate = matches!(expr.kind, ExprKind::UnaryNeg(_));
             let out_ct = match ct {
                 _ if is_approximate_type(ct) => ColumnType::Double,
                 ColumnType::Decimal { precision, scale } => {
                     ColumnType::Decimal { precision, scale }
                 }
                 // `-18446744073709551615` is too small for `BIGINT`.
-                _ if negate && matches!(e.kind, ExprKind::IntLit(n) if n > 1i128 << 63) => {
+                _ if matches!(e.kind, ExprKind::IntLit(n) if n > 1i128 << 63) => {
                     ColumnType::Decimal {
                         precision: 20,
                         scale: 0,
                     }
                 }
-                _ if !negate && is_unsigned_type(ct) => ColumnType::BigIntUnsigned,
                 _ => ColumnType::BigInt,
             };
             Ok((out_ct, nn))
@@ -10676,7 +10736,7 @@ fn infer_expr_type(
                         .iter()
                         .map(|a| infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth))
                         .collect::<Result<Vec<_>, _>>()?;
-                    Ok(op.result_type(&types))
+                    Ok(op.result_type(args, &types))
                 }
                 ScalarFunc::Coalesce => {
                     let refs: Vec<&Expr<'_>> = args.iter().collect();
@@ -11332,6 +11392,7 @@ fn derive_collation(
             collation: *collation,
             coercibility: Coercibility::Explicit,
         }),
+        ExprKind::UnaryPos(e) => Ok(derive!(e)),
         ExprKind::UnaryBinary(_) => Ok(DerivedCollation {
             collation: Collation::Binary,
             coercibility: Coercibility::Implicit,
@@ -11480,8 +11541,18 @@ fn derive_collation(
                 | ScalarFunc::JsonContainsPath
                 | ScalarFunc::Strcmp
                 | ScalarFunc::FindInSet
-                | ScalarFunc::Field
-                | ScalarFunc::Operator(_) => Ok(numeric),
+                | ScalarFunc::Field => Ok(numeric),
+                ScalarFunc::Operator(op) => {
+                    let operands = args
+                        .iter()
+                        .map(|a| derive_collation(a, scope, aliases, ctx, runtime))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(if op.gives_bytes(args, &operands) {
+                        DerivedCollation::new(Collation::Binary, Coercibility::Coercible)
+                    } else {
+                        numeric
+                    })
+                }
                 ScalarFunc::Registry(f) => functions::result_collation(
                     f,
                     args.len(),
@@ -11830,14 +11901,17 @@ fn compare_eval_values_collated(
         (EvalValue::Int(a), EvalValue::Bit { value: b, .. }) => a.cmp(&i128::from(*b)),
         (EvalValue::Bit { value: a, .. }, EvalValue::UInt(b)) => a.cmp(b),
         (EvalValue::UInt(a), EvalValue::Bit { value: b, .. }) => a.cmp(b),
-        (EvalValue::Enum { idx: a, .. }, EvalValue::Enum { idx: b, .. }) => a.cmp(b),
+        // The members of two columns need not have the same index, so their labels are compared.
+        (EvalValue::Enum { label: a, .. }, EvalValue::Enum { label: b, .. })
+        | (EvalValue::Set { label: a, .. }, EvalValue::Set { label: b, .. }) => {
+            collation.cmp_str(a, b)
+        }
         (EvalValue::Enum { idx: a, .. }, EvalValue::Int(b)) => i128::from(*a).cmp(b),
         (EvalValue::Int(a), EvalValue::Enum { idx: b, .. }) => a.cmp(&i128::from(*b)),
         (EvalValue::Enum { idx: a, .. }, EvalValue::UInt(b)) => u64::from(*a).cmp(b),
         (EvalValue::UInt(a), EvalValue::Enum { idx: b, .. }) => a.cmp(&u64::from(*b)),
         (EvalValue::Enum { label: a, .. }, EvalValue::Text(b)) => collation.cmp_str(a, b),
         (EvalValue::Text(a), EvalValue::Enum { label: b, .. }) => collation.cmp_str(a, b),
-        (EvalValue::Set { bits: a, .. }, EvalValue::Set { bits: b, .. }) => a.cmp(b),
         (EvalValue::Set { bits: a, .. }, EvalValue::Int(b)) => i128::from(*a).cmp(b),
         (EvalValue::Int(a), EvalValue::Set { bits: b, .. }) => a.cmp(&i128::from(*b)),
         (EvalValue::Set { bits: a, .. }, EvalValue::UInt(b)) => a.cmp(b),
@@ -11927,54 +12001,6 @@ fn compare_eval_values_collated(
         (EvalValue::Text(a), EvalValue::Bytes(b) | EvalValue::RawStringBytes(b)) => {
             a.as_bytes().cmp(b.as_ref())
         }
-        (EvalValue::Bytes(a), EvalValue::Int(b)) => match bytes_to_u64_be(a) {
-            Some(u) => i128::from(u).cmp(b),
-            None => Ordering::Greater,
-        },
-        (EvalValue::Int(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
-            Some(u) => a.cmp(&i128::from(u)),
-            None => Ordering::Less,
-        },
-        (EvalValue::Bytes(a), EvalValue::Bool(b)) => match bytes_to_u64_be(a) {
-            Some(u) => i128::from(u).cmp(&i128::from(*b)),
-            None => Ordering::Greater,
-        },
-        (EvalValue::Bool(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
-            Some(u) => i128::from(*a).cmp(&i128::from(u)),
-            None => Ordering::Less,
-        },
-        (EvalValue::Bytes(a), EvalValue::UInt(b)) => match bytes_to_u64_be(a) {
-            Some(u) => u.cmp(b),
-            None => Ordering::Greater,
-        },
-        (EvalValue::UInt(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
-            Some(u) => a.cmp(&u),
-            None => Ordering::Less,
-        },
-        (EvalValue::Bytes(a), EvalValue::Float32(b)) => match bytes_to_u64_be(a) {
-            Some(u) => compare_u64_f64(u, f64::from(*b)),
-            None => Ordering::Greater,
-        },
-        (EvalValue::Float32(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
-            Some(u) => compare_u64_f64(u, f64::from(*a)).reverse(),
-            None => Ordering::Less,
-        },
-        (EvalValue::Bytes(a), EvalValue::Float(b)) => match bytes_to_u64_be(a) {
-            Some(u) => normalize_f64(u as f64).total_cmp(&normalize_f64(*b)),
-            None => Ordering::Greater,
-        },
-        (EvalValue::Float(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
-            Some(u) => normalize_f64(*a).total_cmp(&normalize_f64(u as f64)),
-            None => Ordering::Less,
-        },
-        (EvalValue::Bytes(a), EvalValue::Decimal(b)) => match bytes_to_u64_be(a) {
-            Some(u) => DecimalVal::from_i128(i128::from(u)).cmp_numeric(*b),
-            None => Ordering::Greater,
-        },
-        (EvalValue::Decimal(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
-            Some(u) => a.cmp_numeric(DecimalVal::from_i128(i128::from(u))),
-            None => Ordering::Less,
-        },
         (EvalValue::Json(a), EvalValue::Json(b)) => json_compare_str(a, b),
         (EvalValue::Json(a), other) => {
             let ja = parse_json(a, Some(span))?;
@@ -12346,29 +12372,12 @@ fn eval_cast_to_i128(
             _ if !strict_mode => Ok(0),
             _ => Err(SqlError::invalid_cast_value(target_label, s, Some(span))),
         },
-        EvalValue::RawStringBytes(_) => Err(SqlError::invalid_cast_value(
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => eval_cast_to_i128(
+            &EvalValue::Text(String::from_utf8_lossy(b)),
             target_label,
-            "<binary>",
-            Some(span),
-        )),
-        EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
-            Some(u) => Ok(i128::from(u)),
-            None => {
-                if let Ok(s) = std::str::from_utf8(b) {
-                    eval_cast_to_i128(
-                        &EvalValue::Text(Cow::Borrowed(s)),
-                        target_label,
-                        strict_mode,
-                        span,
-                    )
-                } else {
-                    Err(SqlError::scalar_out_of_range(
-                        format!("{target_label} value is out of range"),
-                        Some(span),
-                    ))
-                }
-            }
-        },
+            strict_mode,
+            span,
+        ),
         EvalValue::Text(s) => {
             let trimmed = s.trim();
             if let Ok(n) = trimmed.parse::<i128>() {
@@ -12555,22 +12564,10 @@ fn eval_cast_value(
                         .map_err(|_| SqlError::invalid_cast_value("DECIMAL", &inner, Some(span)))?,
                     _ => return Err(SqlError::invalid_cast_value("DECIMAL", s, Some(span))),
                 },
-                EvalValue::RawStringBytes(_) => {
-                    return Err(SqlError::invalid_cast_value(
-                        "DECIMAL",
-                        "<binary>",
-                        Some(span),
-                    ));
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+                    let text = EvalValue::Text(Cow::Owned(String::from_utf8_lossy(b).into_owned()));
+                    return eval_cast_value(text, target, ctx, span);
                 }
-                EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
-                    Some(u) => DecimalVal::from_i128(i128::from(u)),
-                    None => {
-                        return Err(SqlError::scalar_out_of_range(
-                            format!("DECIMAL({precision},{scale}) value is out of range"),
-                            Some(span),
-                        ));
-                    }
-                },
                 EvalValue::Text(s) => {
                     if let Ok(d) = DecimalVal::parse_str(s) {
                         d
@@ -12632,7 +12629,11 @@ fn eval_cast_value(
             EvalValue::Bit { value, .. } => Ok(EvalValue::Float(normalize_f64(*value as f64))),
             EvalValue::Enum { idx, .. } => Ok(EvalValue::Float(f64::from(*idx))),
             EvalValue::Set { bits, .. } => Ok(EvalValue::Float(normalize_f64(*bits as f64))),
-            EvalValue::Time(us) => Ok(EvalValue::Float(normalize_f64(*us as f64 / 1_000_000.0))),
+            // `12:30:00` is the number 123000.
+            EvalValue::Time(_) => match convert::numeric_operand(val.clone(), ctx, span)? {
+                EvalValue::Decimal(d) => Ok(EvalValue::Float(d.to_f64())),
+                number => Ok(eval_as_f64(&number).map_or(EvalValue::Null, EvalValue::Float)),
+            },
             EvalValue::Bool(b) => Ok(EvalValue::Float(f64::from(u8::from(*b)))),
             EvalValue::Decimal(d) => Ok(EvalValue::Float(normalize_f64(d.to_f64()))),
             EvalValue::Date(days) => {
@@ -12662,18 +12663,10 @@ fn eval_cast_value(
                 },
                 _ => Err(SqlError::invalid_cast_value("DOUBLE", s, Some(span))),
             },
-            EvalValue::RawStringBytes(_) => Err(SqlError::invalid_cast_value(
-                "DOUBLE",
-                "<binary>",
-                Some(span),
-            )),
-            EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
-                Some(u) => Ok(EvalValue::Float(normalize_f64(u as f64))),
-                None => Err(SqlError::scalar_out_of_range(
-                    "DOUBLE value is out of range",
-                    Some(span),
-                )),
-            },
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+                let text = EvalValue::Text(Cow::Owned(String::from_utf8_lossy(b).into_owned()));
+                eval_cast_value(text, target, ctx, span)
+            }
             EvalValue::Text(s) => match s.trim().parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok(EvalValue::Float(normalize_f64(f))),
                 _ => Err(SqlError::invalid_cast_value("DOUBLE", s, Some(span))),
@@ -12774,7 +12767,12 @@ fn build_cached_in_set(
                 Some(_) => Some(CachedInFamily::Mixed),
             };
         }
-        if set.insert(GroupKey::with_collation(v.clone(), collation)) {
+        let key = match &v {
+            // Another column may have other members, so what counts is the label.
+            Value::Enum { label, .. } | Value::Set { label, .. } => Value::Text(label.to_string()),
+            v => v.clone(),
+        };
+        if set.insert(GroupKey::with_collation(key, collation)) {
             values.push(v);
         }
     }
@@ -12826,15 +12824,9 @@ fn eval_in_set(
                 value: *value,
                 width: *width,
             }),
-            EvalValue::Enum { idx, label } => Some(Value::Enum {
-                idx: *idx,
-                label: label.as_ref().to_owned().into_boxed_str(),
-            }),
-            EvalValue::Set { bits, label } => Some(Value::Set {
-                bits: *bits,
-                label: label.as_ref().to_owned().into_boxed_str(),
-            }),
-            EvalValue::Text(s) => Some(Value::Text(s.as_ref().to_owned())),
+            EvalValue::Text(s)
+            | EvalValue::Enum { label: s, .. }
+            | EvalValue::Set { label: s, .. } => Some(Value::Text(s.as_ref().to_owned())),
             EvalValue::Json(s) => Some(Value::Json(s.as_ref().to_owned().into_boxed_str())),
             EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
                 Some(Value::Bytes(b.as_ref().to_vec().into_boxed_slice()))
@@ -13025,6 +13017,23 @@ fn eval_exists_subquery(
     Ok(exists)
 }
 
+/// The set of `(SELECT 0x35)`, which next to a number is the number of its bytes.
+fn literal_set(query: &QueryBody<'_>, beside: &EvalValue<'_>) -> Option<CachedInSet> {
+    let expr = convert::hex_literal_of(query).filter(|_| convert::is_plain_number(beside))?;
+    let bytes = match &expr.kind {
+        ExprKind::HexLit(bytes) => EvalValue::Bytes(Cow::Borrowed(bytes.as_ref())),
+        _ => return None,
+    };
+    let EvalValue::UInt(number) = convert::literal_number(expr, bytes) else {
+        return None;
+    };
+    Some(build_cached_in_set(
+        vec![vec![Value::UInt(number)]],
+        DerivedCollation::numeric(),
+        Collation::Binary,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_in_subquery(
     lhs: &EvalValue<'_>,
@@ -13047,6 +13056,9 @@ fn eval_in_subquery(
     };
     if sq.depth + 1 > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(Some(expr_span)));
+    }
+    if let Some(set) = literal_set(query, lhs) {
+        return eval_in_set(lhs, &set, negated, ctx, expr_span);
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
@@ -13211,6 +13223,9 @@ fn eval_quantified_subquery(
     };
     if sq.depth + 1 > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(Some(expr_span)));
+    }
+    if let Some(set) = literal_set(query, lhs) {
+        return eval_quantified_set(lhs, op, quantifier, &set, expr_span, ctx);
     }
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
@@ -13648,9 +13663,42 @@ fn eval_bool_with_upsert(
                 Collation::Utf8mb4Bin
             };
             let (mut v, mut lo, mut hi) = (v, lo, hi);
-            conform((target, &mut v), (low, &mut lo));
-            conform((target, &mut v), (high, &mut hi));
-            convert::between_operands(&mut v, &mut lo, &mut hi, ctx, expr.span)?;
+            if matches!(target.kind, ExprKind::Column { .. })
+                && !expr_has_any_column(low)
+                && !expr_has_any_column(high)
+                && matches!(
+                    v,
+                    EvalValue::Int(_)
+                        | EvalValue::UInt(_)
+                        | EvalValue::Year(_)
+                        | EvalValue::Bit { .. }
+                        | EvalValue::Date(_)
+                        | EvalValue::DateTime(_)
+                        | EvalValue::Time(_)
+                )
+            {
+                conform((target, &mut v), (low, &mut lo));
+                conform((target, &mut v), (high, &mut hi));
+            } else {
+                let mut kinds = convert::Kinds::default();
+                for (operand, value) in [(target, &v), (low, &lo), (high, &hi)] {
+                    if !matches!(value, EvalValue::Null) {
+                        // A hexadecimal literal is a string here.
+                        kinds.add(value);
+                    } else if matches!(operand.kind, ExprKind::Column { .. })
+                        && let Ok((col, _)) =
+                            infer_expr_type(operand, scope, None, None, None, ctx, params, 0)
+                    {
+                        kinds.add_type(col);
+                    }
+                }
+                if kinds.has_number() {
+                    v = convert::literal_number(target, v);
+                    lo = convert::literal_number(low, lo);
+                    hi = convert::literal_number(high, hi);
+                }
+                convert::between_operands([&mut v, &mut lo, &mut hi], kinds, ctx, expr.span)?;
+            }
             let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, coll, ctx, expr.span)?;
             let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, coll, ctx, expr.span)?;
             let res = ge.and(le);
@@ -13786,6 +13834,7 @@ fn eval_bool_with_upsert(
             } else {
                 operand_collation(target, scope, aliases, ctx, params, &mut subq)?
             };
+            let lhs = literal_beside(target, lhs, query, scope, ctx, params, &mut subq);
             eval_in_subquery(
                 &lhs, lhs_coll, query, *negated, expr.span, scope, src, ctx, params, subq,
             )
@@ -13831,6 +13880,7 @@ fn eval_bool_with_upsert(
             } else {
                 operand_collation(target, scope, aliases, ctx, params, &mut subq)?
             };
+            let lhs = literal_beside(target, lhs, query, scope, ctx, params, &mut subq);
             eval_quantified_subquery(
                 &lhs,
                 lhs_coll,
@@ -14067,13 +14117,42 @@ fn eval_bool_with_upsert(
             reject_invalid_temporal((left, &l), (right, &r), ctx)?;
             compare_eval_values_collated(&l, &r, *op, coll, ctx, expr.span)
         }
-        _ => eval_truth(
-            &eval_expr_with_upsert(
+        _ => {
+            let value = eval_expr_with_upsert(
                 expr, scope, src, aliases, ctx, params, context, upsert, subq,
-            )?,
-            ctx,
-            expr.span,
-        ),
+            )?;
+            eval_truth(&convert::literal_number(expr, value), ctx, expr.span)
+        }
+    }
+}
+
+/// A hexadecimal literal compared with the result of a subquery is a number if the result is.
+fn literal_beside<'a>(
+    expr: &Expr<'_>,
+    value: EvalValue<'a>,
+    query: &QueryBody<'_>,
+    scope: Option<&QueryScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
+) -> EvalValue<'a> {
+    let Some(sq) = subq
+        .as_deref_mut()
+        .filter(|_| convert::is_hex_literal(expr))
+    else {
+        return value;
+    };
+    let parent = sq.outer.map(OuterScope::Ctx);
+    let child = scope.map(|scope| OuterScope::Scope {
+        scope,
+        parent: parent.as_ref(),
+    });
+    let outer = child.as_ref().or(parent.as_ref());
+    match infer_query_body_columns(sq.store, query, ctx, params, outer, sq.ctes, sq.depth + 1) {
+        Ok(columns) if matches!(columns.as_slice(), [c] if c.meta.col_type.is_number()) => {
+            convert::literal_number(expr, value)
+        }
+        _ => value,
     }
 }
 
@@ -14136,7 +14215,7 @@ fn reject_invalid_temporal(
 
 /// Whether a value counts as true in a condition.
 fn eval_truth(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<TriBool, SqlError> {
-    if let Some(text) = convert::string_of(value) {
+    if let Some(text) = convert::numeric_text(value) {
         return Ok(TriBool::from_bool(
             convert::double_of_text(&text, ctx, span)? != 0.0,
         ));
@@ -14158,9 +14237,12 @@ fn number_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> 
         EvalValue::Float32(f) => *f != 0.0,
         EvalValue::Float(f) => *f != 0.0,
         EvalValue::Decimal(d) => !d.is_zero(),
-        EvalValue::Bytes(b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
-        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => true,
-        EvalValue::Text(_) | EvalValue::Json(_) | EvalValue::RawStringBytes(_) => {
+        EvalValue::Date(_) | EvalValue::DateTime(_) => true,
+        EvalValue::Time(us) => *us != 0,
+        EvalValue::Bytes(_)
+        | EvalValue::Text(_)
+        | EvalValue::Json(_)
+        | EvalValue::RawStringBytes(_) => {
             return Err(SqlError::type_error(
                 "Boolean expression expected",
                 Some(span),
@@ -14215,7 +14297,6 @@ fn eval_as_f64(val: &EvalValue<'_>) -> Option<f64> {
         EvalValue::Bit { value, .. } => Some(*value as f64),
         EvalValue::Enum { idx, .. } => Some(f64::from(*idx)),
         EvalValue::Set { bits, .. } => Some(*bits as f64),
-        EvalValue::Bytes(b) => bytes_to_u64_be(b).map(|u| u as f64),
         _ => None,
     }
 }
@@ -14231,7 +14312,6 @@ fn eval_as_decimal(val: &EvalValue<'_>) -> Option<DecimalVal> {
         EvalValue::Bit { value, .. } => Some(DecimalVal::from_i128(i128::from(*value))),
         EvalValue::Enum { idx, .. } => Some(DecimalVal::from_i128(i128::from(*idx))),
         EvalValue::Set { bits, .. } => Some(DecimalVal::from_i128(i128::from(*bits))),
-        EvalValue::Bytes(b) => bytes_to_u64_be(b).map(|u| DecimalVal::from_i128(i128::from(u))),
         _ => None,
     }
 }
@@ -14246,7 +14326,6 @@ fn eval_as_i128(val: &EvalValue<'_>) -> Option<i128> {
         EvalValue::Bit { value, .. } => Some(i128::from(*value)),
         EvalValue::Enum { idx, .. } => Some(i128::from(*idx)),
         EvalValue::Set { bits, .. } => Some(i128::from(*bits)),
-        EvalValue::Bytes(b) => bytes_to_u64_be(b).map(i128::from),
         _ => None,
     }
 }
@@ -14427,7 +14506,7 @@ fn eval_scalar_func<'a>(
                 }
                 values.push(call.value(i)?);
             }
-            op.apply(&values, &collations, span)
+            op.apply(&op.operands(args, values), &collations, span)
         }
         ScalarFunc::Coalesce => {
             for i in 0..args.len() {
@@ -14465,7 +14544,7 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::If => {
-            let cond = call.value(0)?;
+            let cond = convert::literal_number(&args[0], call.value(0)?);
             let is_true = match cond {
                 EvalValue::Null => false,
                 EvalValue::Bool(b) => b,
@@ -14478,7 +14557,8 @@ fn eval_scalar_func<'a>(
                 EvalValue::Float32(f) => f != 0.0,
                 EvalValue::Float(f) => f != 0.0,
                 EvalValue::Decimal(d) => !d.is_zero(),
-                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => true,
+                EvalValue::Date(_) | EvalValue::DateTime(_) => true,
+                EvalValue::Time(us) => us != 0,
                 EvalValue::Text(ref s) => parse_leading_f64_mysql(s) != 0.0,
                 EvalValue::Json(ref s) => match parse_json(s, None) {
                     Ok(JsonValue::Bool(b)) => b,
@@ -14487,8 +14567,9 @@ fn eval_scalar_func<'a>(
                     Ok(JsonValue::Null) => false,
                     _ => true,
                 },
-                EvalValue::Bytes(ref b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
-                EvalValue::RawStringBytes(_) => false,
+                EvalValue::Bytes(ref b) | EvalValue::RawStringBytes(ref b) => {
+                    parse_leading_f64_mysql(&String::from_utf8_lossy(b)) != 0.0
+                }
             };
             let val = call.value(if is_true { 1 } else { 2 })?;
             call.result(val, 1, Digits::OfBranch)
@@ -14597,11 +14678,8 @@ fn eval_scalar_func<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let pos = eval_to_int_arg(&pos_val, args[1].span)?;
-            let len_opt = match len_val {
-                Some(ref lv) => Some(eval_to_int_arg(lv, args[2].span)?),
-                None => None,
-            };
+            let pos = call.integer(1, &pos_val);
+            let len_opt = len_val.as_ref().map(|len| call.integer(2, len));
             if pos == 0 {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
@@ -14644,7 +14722,7 @@ fn eval_scalar_func<'a>(
             if matches!(s_val, EvalValue::Null) || matches!(n_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let n = eval_to_int_arg(&n_val, args[1].span)?;
+            let n = call.integer(1, &n_val);
             if n <= 0 {
                 return Ok(EvalValue::Text(Cow::Borrowed("")));
             }
@@ -14699,7 +14777,7 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Null);
             }
             const MAX_PAD_LEN: i128 = 16_777_216;
-            let target_i128 = eval_to_int_arg(&len_val, args[1].span)?;
+            let target_i128 = call.integer(1, &len_val);
             if !(0..=MAX_PAD_LEN).contains(&target_i128) {
                 return Ok(EvalValue::Null);
             }
@@ -14761,7 +14839,7 @@ fn eval_scalar_func<'a>(
             let needle = eval_value_to_string(&sub_val);
             let haystack = eval_value_to_string(&str_val);
             let pos = match pos_val {
-                Some(ref pv) => eval_to_int_arg(pv, args[2].span)?,
+                Some(ref pv) => call.integer(2, pv),
                 None => 1,
             };
             if pos < 1 {
@@ -14821,7 +14899,10 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Int(0));
             }
             for i in 0..args.len() - 1 {
-                let cand = call.value(i + 1)?;
+                let mut needle = needle.clone();
+                let mut cand = call.value(i + 1)?;
+                convert::beside(&args[0], false, &mut needle, &cand);
+                convert::beside(&args[i + 1], false, &mut cand, &needle);
                 if !matches!(cand, EvalValue::Null)
                     && compare_eval_values_collated(&needle, &cand, BinaryOp::Eq, coll, ctx, span)?
                         .is_true()
@@ -14843,7 +14924,7 @@ fn eval_scalar_func<'a>(
             }
             let s = eval_value_to_string(&s_val);
             let delim = eval_value_to_string(&d_val);
-            let count = eval_to_int_arg(&c_val, args[2].span)?;
+            let count = call.integer(2, &c_val);
             if delim.is_empty() || count == 0 {
                 return Ok(EvalValue::Text(Cow::Owned(String::new())));
             }
@@ -14933,7 +15014,8 @@ fn eval_scalar_func<'a>(
             }
             let d: i32 = match d_val {
                 None => 0,
-                Some(ref dv) => eval_to_int_arg(dv, args[1].span)?
+                Some(ref dv) => call
+                    .integer(1, dv)
                     .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
                     as i32,
             };
@@ -15067,8 +15149,8 @@ fn eval_scalar_func<'a>(
             }
         }
         ScalarFunc::Mod => {
-            let l = call.value(0)?;
-            let r = call.value(1)?;
+            let l = convert::literal_number(&args[0], call.value(0)?);
+            let r = convert::literal_number(&args[1], call.value(1)?);
             eval_modulo(l, r, ctx, span)
         }
         ScalarFunc::RegexpLike => {
@@ -15996,7 +16078,8 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                eval_arithmetic(*op, l, r, ctx, expr.span)
+                let l = convert::literal_number(left, l);
+                eval_arithmetic(*op, l, convert::literal_number(right, r), ctx, expr.span)
             }
             BinaryOp::Div => {
                 let l = eval_expr_with_upsert(
@@ -16013,7 +16096,8 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                eval_division(l, r, ctx, expr.span)
+                let l = convert::literal_number(left, l);
+                eval_division(l, convert::literal_number(right, r), ctx, expr.span)
             }
             BinaryOp::Mod => {
                 let l = eval_expr_with_upsert(
@@ -16030,7 +16114,8 @@ fn eval_expr_with_upsert<'a>(
                 let r = eval_expr_with_upsert(
                     right, scope, src, aliases, ctx, params, context, upsert, subq,
                 )?;
-                eval_modulo(l, r, ctx, expr.span)
+                let l = convert::literal_number(left, l);
+                eval_modulo(l, convert::literal_number(right, r), ctx, expr.span)
             }
             BinaryOp::Eq
             | BinaryOp::Neq
@@ -16123,6 +16208,7 @@ fn eval_expr_with_upsert<'a>(
             let amt_val = eval_expr_with_upsert(
                 amount, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
+            let amt_val = convert::literal_number(amount, amt_val);
             Ok(functions::datetime::date_add(
                 &base_val, &amt_val, *unit, *add, ctx,
             ))
@@ -16162,32 +16248,14 @@ fn apply_to_operand<'a>(
                 Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&value))))
             }
         }
-        // `+x` is `x`, also when `x` is a string.
-        ExprKind::UnaryPos(_) => match value {
-            EvalValue::Int(n) => Ok(EvalValue::Int(n)),
-            EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
-            EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
-            EvalValue::Bit { value, .. } => Ok(EvalValue::UInt(value)),
-            EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(i128::from(idx))),
-            EvalValue::Set { bits, .. } => Ok(EvalValue::UInt(bits)),
-            EvalValue::Float32(f) => Ok(EvalValue::Float(f64::from(f))),
-            EvalValue::Float(f) => Ok(EvalValue::Float(f)),
-            EvalValue::Decimal(d) => Ok(EvalValue::Decimal(d)),
-            EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
-            EvalValue::Bytes(b) => bytes_to_u64_be(&b)
-                .map(|u| EvalValue::Int(i128::from(u)))
-                .ok_or_else(|| {
-                    SqlError::scalar_out_of_range("Numeric value out of range", Some(expr.span))
-                }),
-            EvalValue::Null => Ok(EvalValue::Null),
-            value @ (EvalValue::Date(_)
-            | EvalValue::DateTime(_)
-            | EvalValue::Time(_)
-            | EvalValue::Text(_)
-            | EvalValue::Json(_)
-            | EvalValue::RawStringBytes(_)) => Ok(value),
-        },
+        // `+x` is `x`, except that an `ENUM` or a `SET` becomes its number.
+        ExprKind::UnaryPos(_) => Ok(match value {
+            EvalValue::Enum { idx, .. } => EvalValue::Int(idx.into()),
+            EvalValue::Set { bits, .. } => EvalValue::UInt(bits),
+            value => value,
+        }),
         ExprKind::UnaryNeg(_) => {
+            let value = convert::literal_number(operand, value);
             match convert::numeric_operand(value, ctx, expr.span)? {
                 // Beyond `BIGINT` on either side the result is a `DECIMAL`, as in MySQL.
                 EvalValue::Int(n) => n
@@ -16211,15 +16279,11 @@ fn apply_to_operand<'a>(
                     SqlError::scalar_out_of_range("Decimal negation overflow", Some(expr.span))
                 }),
                 EvalValue::Bool(b) => Ok(EvalValue::Int(-i128::from(b))),
-                EvalValue::Bytes(b) => bytes_to_u64_be(&b)
-                    .map(|u| EvalValue::Int(-i128::from(u)))
-                    .ok_or_else(|| {
-                        SqlError::scalar_out_of_range("Numeric value out of range", Some(expr.span))
-                    }),
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
                 | EvalValue::Time(_)
+                | EvalValue::Bytes(_)
                 | EvalValue::Text(_)
                 | EvalValue::Json(_)
                 | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -16241,6 +16305,15 @@ fn apply_to_operand<'a>(
             let value =
                 if matches!(target, CastType::Char(_)) && matches!(value, EvalValue::Float(_)) {
                     EvalValue::Text(Cow::Owned(argument_text(operand, &value).into_owned()))
+                } else if matches!(
+                    target,
+                    CastType::Signed
+                        | CastType::Unsigned
+                        | CastType::Decimal { .. }
+                        | CastType::Double
+                        | CastType::Year
+                ) {
+                    convert::literal_number(operand, value)
                 } else {
                     value
                 };
@@ -24719,7 +24792,12 @@ fn merge_union_column_metas(
             }
         }
         let all_untyped_null = typed.is_empty();
-        let col_type = merge_column_types(&typed);
+        let merged = merge_column_types(&typed);
+        // The labels of several `ENUM` columns, see `ColumnMeta::column_type`.
+        let same = |of: ColumnType| typed.iter().all(|&t| t == of);
+        let labels = branches.iter().any(|br| br[col_idx].meta.has_labels())
+            || (typed.len() > 1 && (same(ColumnType::Enum) || same(ColumnType::Set)));
+        let col_type = if labels { typed[0] } else { merged };
         let mut meta = ColumnMeta::new(
             first_col.meta.name.clone(),
             "",
@@ -24727,6 +24805,10 @@ fn merge_union_column_metas(
             all_not_null && !all_untyped_null,
             false,
         );
+        if labels {
+            meta.is_enum = false;
+            meta.is_set = false;
+        }
         if matches!(
             col_type,
             ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
@@ -26360,6 +26442,7 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::Float32(v) => Value::float(f64::from(v)),
             Value::Year(y) => Value::float(f64::from(y)),
             Value::Decimal(d) => Value::float(d.to_f64()),
+            Value::Bit { value, .. } => Value::float(value as f64),
             other => other,
         },
         ColumnType::Decimal { precision, scale } => match val {
@@ -26382,6 +26465,9 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
                 .rescale(precision, scale)
                 .map_or(val, Value::Decimal),
             Value::Decimal(d) => d.rescale(precision, scale).map_or(val, Value::Decimal),
+            Value::Bit { value, .. } => DecimalVal::from_i128(i128::from(value))
+                .rescale(precision, scale)
+                .map_or(val, Value::Decimal),
             other => other,
         },
         ColumnType::DateTime | ColumnType::Timestamp => match val {
@@ -26390,6 +26476,7 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
         },
         ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Text => match val {
             Value::Text(_) => val,
+            Value::Bit { value, .. } => Value::Text(value.to_string()),
             other => Value::Text(eval_value_to_string(&value_to_eval(&other))),
         },
         ColumnType::BigIntUnsigned
@@ -26402,6 +26489,7 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::Int(v) if v >= 0 => Value::UInt(v as u64),
             Value::BigInt(v) if v >= 0 => Value::UInt(v as u64),
             Value::Year(y) => Value::UInt(u64::from(y)),
+            Value::Bit { value, .. } => Value::UInt(value),
             other => other,
         },
         ColumnType::SmallInt => match val {
@@ -26426,11 +26514,11 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::Year(y) => Value::Float32(f32::from(y)),
             other => other,
         },
-        ColumnType::Time
-        | ColumnType::Year
-        | ColumnType::Bit(_)
-        | ColumnType::Enum
-        | ColumnType::Set => val,
+        ColumnType::Bit(width) => match val {
+            Value::Bit { value, .. } => Value::Bit { value, width },
+            other => other,
+        },
+        ColumnType::Time | ColumnType::Year | ColumnType::Enum | ColumnType::Set => val,
         ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => match val {
             Value::Bytes(_) => val,
             other => Value::Bytes(
@@ -26457,7 +26545,7 @@ fn coerce_union_rows(rows: &mut [Vec<Value>], columns: &[ColumnMeta]) {
     for row in rows {
         for (cell, meta) in row.iter_mut().zip(columns.iter()) {
             let v = std::mem::replace(cell, Value::Null);
-            *cell = coerce_union_value(v, meta.col_type);
+            *cell = coerce_union_value(v, meta.column_type());
         }
     }
 }

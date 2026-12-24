@@ -186,7 +186,7 @@ pub(super) fn eval_row_reading_columns(
         } else {
             let value =
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;
-            sql_value_to_eval_value(value.to_sql_value(expr.span)?)
+            crate::exec::to_store(expr, value).into_owned()
         };
         if !matches!(value, EvalValue::Null) {
             row[col_idx] = coerce_for_column(
