@@ -253,3 +253,21 @@ fn a_parameter_next_to_a_date_that_is_no_date_matches_nothing() {
         }
     }
 }
+
+#[test]
+fn a_recursive_column_is_as_wide_as_its_anchor_string_and_any_width_for_a_parameter() {
+    let (_dir, sc) = database();
+    let mut s = session(&sc, false);
+    let sql = |anchor: &str| {
+        format!(
+            "WITH RECURSIVE r(s, n) AS (SELECT {anchor}, 0 UNION ALL \
+             SELECT CONCAT(s, 'a'), n + 1 FROM r WHERE n < 1) SELECT n FROM r ORDER BY n"
+        )
+    };
+    assert_eq!(answer(&mut s, &sql("''")), "E1406");
+    let got = s.execute_with_params(&sql("?"), &[Value::Text(String::new())]);
+    assert!(
+        matches!(&got, Ok(QueryOutput::Rows { rows, .. }) if rows.len() == 2),
+        "{got:?}"
+    );
+}

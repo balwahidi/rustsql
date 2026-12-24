@@ -20977,6 +20977,34 @@ fn split_recursive_cte_union<'a, 'b>(
     Ok((u, first_sel.as_ref(), flat_branches, rec_start))
 }
 
+/// The widths that the non-recursive part gives the columns of a recursive CTE: an empty string
+/// has no room for anything, and a parameter any string at all.
+fn widen_recursive_anchor(
+    metas: &mut [ColumnMeta],
+    branches: &[Vec<TypedCol>],
+    anchors: &[&SelectStmt<'_>],
+) {
+    for (i, meta) in metas.iter_mut().enumerate() {
+        let parameter = anchors.iter().any(|select| {
+            matches!(
+                select.projection.get(i),
+                Some(SelectProjectionItem::Expr { expr, .. })
+                    if matches!(expr.kind, ExprKind::Placeholder(_))
+            )
+        });
+        if parameter && matches!(meta.col_type, ColumnType::Varchar(_) | ColumnType::Char(_)) {
+            meta.col_type = ColumnType::Text;
+        } else if parameter && matches!(meta.col_type, ColumnType::VarBinary(_)) {
+            meta.col_type = ColumnType::Blob;
+        } else if branches
+            .iter()
+            .all(|cols| cols[i].meta.col_type == ColumnType::Varchar(0))
+        {
+            meta.col_type = ColumnType::Varchar(0);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_or_infer_recursive_cte(
     store: &QueryStore<'_>,
@@ -21074,6 +21102,10 @@ fn validate_or_infer_recursive_cte(
 
     let anchor_merged = merge_union_column_metas(&anchor_branch_cols, false)?;
     let mut anchor_metas: Vec<ColumnMeta> = anchor_merged.iter().map(|c| c.meta.clone()).collect();
+    let anchors: Vec<&SelectStmt<'_>> = std::iter::once(first_sel)
+        .chain(flat_branches[..rec_start].iter().map(|branch| branch.1))
+        .collect();
+    widen_recursive_anchor(&mut anchor_metas, &anchor_branch_cols, &anchors);
     let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
     let anchor_schema = build_cte_schema(cte, &anchor_metas)?;
 
