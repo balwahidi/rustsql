@@ -4479,6 +4479,22 @@ impl SharedCatalog {
         self.schema_version.fetch_add(1, Ordering::Release);
     }
 
+    /// Builds indexes again whose keys an older build computed. No statement may write meanwhile.
+    pub(crate) fn rebuild_old_indexes(&self) -> Result<(), SqlError> {
+        let _schema = self.schema_lock.write();
+        let _checkpoint = self.checkpoint_gate.write();
+        let _gate = self.write_gate.acquire();
+        let mut catalog = self.lock();
+        if let Some(store) = catalog.persistent_store_mut()
+            && store.has_old_index_keys()
+        {
+            store.rebuild_old_indexes()?;
+            catalog.bump_schema_version();
+            self.bump_schema_version();
+        }
+        Ok(())
+    }
+
     pub fn stats_version(&self) -> u64 {
         self.stats_version.load(Ordering::Acquire)
     }

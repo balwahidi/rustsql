@@ -2263,6 +2263,8 @@ impl ReplicaController {
             forget_replica_state(dir);
         }
         self.catalog.clear_auto_inc();
+        // The primary may have been an older build. The server is still read-only.
+        self.catalog.rebuild_old_indexes()?;
         self.runtime_config.clear_for_promotion()?;
         self.metrics.set_is_replica(false);
         self.metrics.set_connected(false);

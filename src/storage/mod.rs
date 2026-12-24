@@ -2,6 +2,7 @@ pub mod btree;
 mod check_table;
 mod column_extras;
 pub mod format;
+mod index_rebuild;
 pub mod lock_mgr;
 pub mod mvcc;
 pub(crate) mod ordered;
@@ -12,6 +13,7 @@ mod table_extras;
 pub mod tx;
 pub mod wal;
 
+use index_rebuild::INDEX_KEY_REVISION;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -97,6 +99,8 @@ const CATALOG_EXT_COLUMN_ATTRS: u16 = 0x0008;
 const CATALOG_EXT_TRIGGERS: u16 = 0x0010;
 /// Table comments, legacy character sets, index attributes and `DOUBLE(M,D)`.
 const CATALOG_EXT_TABLE_ATTRS: u16 = 0x0020;
+/// Only with indexes whose keys are computed: the `INDEX_KEY_REVISION` that they were built with.
+const CATALOG_EXT_INDEX_KEYS: u16 = 0x0040;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -852,6 +856,8 @@ pub struct PersistentStore {
     table_stats: Arc<BTreeMap<String, TableStats>>,
     default_db: Option<String>,
     databases_explicit: bool,
+    /// Older than `INDEX_KEY_REVISION` until `rebuild_old_indexes` has run.
+    index_key_revision: u32,
     pending_drop_roots: Vec<u32>,
     /// Publish epoch after which no new read view can reach a page of `pending_drop_roots`.
     pending_drops_epoch: u64,
@@ -1116,6 +1122,9 @@ impl PersistentStore {
                 )?;
             }
         }
+        if !store.standby_mode {
+            store.rebuild_old_indexes()?;
+        }
 
         Ok(store)
     }
@@ -1328,6 +1337,7 @@ impl PersistentStore {
             table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
+            index_key_revision: decoded.index_key_revision,
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -1372,6 +1382,7 @@ impl PersistentStore {
             table_stats: Arc::clone(&self.table_stats),
             default_db: self.default_db.clone(),
             databases_explicit: self.databases_explicit,
+            index_key_revision: self.index_key_revision,
             pending_drop_roots: Vec::new(),
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -1432,6 +1443,7 @@ impl PersistentStore {
             table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
+            index_key_revision: decoded.index_key_revision,
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
@@ -5790,7 +5802,7 @@ impl PersistentStore {
         ) {
             INVALID_PAGE_ID
         } else {
-            let payload = encode_catalog(
+            let payload = encode_catalog_with_revision(
                 &overlay.staged_entries,
                 &overlay.staged_pending_drops,
                 &overlay.staged_views,
@@ -5800,6 +5812,7 @@ impl PersistentStore {
                 &overlay.staged_database_collations,
                 overlay.staged_databases_explicit,
                 &overlay.staged_table_stats,
+                self.index_key_revision,
             )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
@@ -6120,6 +6133,7 @@ impl PersistentStore {
             self.table_stats = Arc::new(decoded.table_stats);
             self.default_db = decoded.default_db;
             self.databases_explicit = decoded.databases_explicit;
+            self.index_key_revision = decoded.index_key_revision;
             self.pending_drop_roots = decoded.pending_drop_roots;
         }
         Ok(catalog_touched)
@@ -7165,6 +7179,7 @@ struct DecodedCatalog {
     table_stats: BTreeMap<String, TableStats>,
     default_db: Option<String>,
     databases_explicit: bool,
+    index_key_revision: u32,
 }
 
 impl DecodedCatalog {
@@ -7181,6 +7196,7 @@ impl DecodedCatalog {
             table_stats: BTreeMap::new(),
             default_db: None,
             databases_explicit: false,
+            index_key_revision: INDEX_KEY_REVISION,
         }
     }
 }
@@ -7350,6 +7366,7 @@ fn encode_catalog_ext_tlvs(
     out: &mut Vec<u8>,
     entries: &BTreeMap<String, CatalogEntry>,
     triggers: &BTreeMap<String, TriggerDef>,
+    index_key_revision: u32,
 ) -> Result<(), StorageError> {
     let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
 
@@ -7552,6 +7569,12 @@ fn encode_catalog_ext_tlvs(
         sections.push((CATALOG_EXT_TABLE_ATTRS, buf));
     }
 
+    // 0x0040: an older build refuses the section, and would write keys that do not match.
+    if index_rebuild::any_computed(entries) {
+        let revision = index_key_revision.to_le_bytes().to_vec();
+        sections.push((CATALOG_EXT_INDEX_KEYS, revision));
+    }
+
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
     for (tag, payload) in sections {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -7573,7 +7596,7 @@ fn decode_catalog_ext_tlvs(
     ver: u32,
     default_db: Option<&str>,
     catalog_root: u32,
-) -> Result<(), StorageError> {
+) -> Result<Option<u32>, StorageError> {
     let corrupt = |reason: String| StorageError::CorruptPage {
         page_id: catalog_root,
         reason,
@@ -7619,6 +7642,7 @@ fn decode_catalog_ext_tlvs(
         )));
     }
     let mut seen_tags = HashSet::with_capacity(sec_count);
+    let mut index_key_revision = None;
     for _ in 0..sec_count {
         let tag_b = read_from!(bytes, pos, 2)?;
         let tag = u16::from_le_bytes([tag_b[0], tag_b[1]]);
@@ -7948,6 +7972,16 @@ fn decode_catalog_ext_tlvs(
             CATALOG_EXT_TABLE_ATTRS => {
                 table_extras::decode(payload, &mut tp, entries, catalog_root)?;
             }
+            CATALOG_EXT_INDEX_KEYS => {
+                let b = read_from!(payload, &mut tp, 4)?;
+                let revision = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if revision > INDEX_KEY_REVISION {
+                    return Err(corrupt(format!(
+                        "index keys of revision {revision} are from a newer version of RustSQL"
+                    )));
+                }
+                index_key_revision = Some(revision);
+            }
             CATALOG_EXT_TRIGGERS if ver >= CATALOG_FORMAT_VERSION_V12 => {
                 let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
                 let cnt_b = read_from!(payload, &mut tp, 4)?;
@@ -8096,7 +8130,7 @@ fn decode_catalog_ext_tlvs(
             )));
         }
     }
-    Ok(())
+    Ok(index_key_revision)
 }
 
 fn validate_catalog_post_tlvs(
@@ -8132,6 +8166,7 @@ fn validate_catalog_post_tlvs(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn encode_catalog(
     entries: &BTreeMap<String, CatalogEntry>,
@@ -8143,6 +8178,33 @@ fn encode_catalog(
     database_collations: &BTreeMap<String, Collation>,
     databases_explicit: bool,
     table_stats: &BTreeMap<String, TableStats>,
+) -> Result<Vec<u8>, StorageError> {
+    encode_catalog_with_revision(
+        entries,
+        pending_drop_roots,
+        views,
+        triggers,
+        default_db,
+        databases,
+        database_collations,
+        databases_explicit,
+        table_stats,
+        INDEX_KEY_REVISION,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_catalog_with_revision(
+    entries: &BTreeMap<String, CatalogEntry>,
+    pending_drop_roots: &[u32],
+    views: &BTreeMap<String, ViewDef>,
+    triggers: &BTreeMap<String, TriggerDef>,
+    default_db: Option<&str>,
+    databases: &BTreeSet<String>,
+    database_collations: &BTreeMap<String, Collation>,
+    databases_explicit: bool,
+    table_stats: &BTreeMap<String, TableStats>,
+    index_key_revision: u32,
 ) -> Result<Vec<u8>, StorageError> {
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
@@ -8463,7 +8525,7 @@ fn encode_catalog(
     }
 
     // Catalog v11/v12+: extensible TLV section directory (generated cols, non-plain index meta, comments, triggers).
-    encode_catalog_ext_tlvs(&mut out, entries, triggers)?;
+    encode_catalog_ext_tlvs(&mut out, entries, triggers, index_key_revision)?;
 
     Ok(out)
 }
@@ -9408,8 +9470,9 @@ fn decode_catalog(
     }
 
     let mut triggers = BTreeMap::new();
+    let mut index_key_revision = None;
     if ver >= CATALOG_FORMAT_VERSION_V11 {
-        decode_catalog_ext_tlvs(
+        index_key_revision = decode_catalog_ext_tlvs(
             bytes,
             &mut pos,
             &mut entries,
@@ -9421,6 +9484,11 @@ fn decode_catalog(
     }
 
     validate_catalog_post_tlvs(&entries, catalog_root)?;
+    let index_key_revision = match index_key_revision {
+        Some(revision) => revision,
+        None if index_rebuild::any_computed(&entries) => 0,
+        None => INDEX_KEY_REVISION,
+    };
 
     if pos != bytes.len() {
         return Err(corrupt(format!(
@@ -9438,6 +9506,7 @@ fn decode_catalog(
         table_stats,
         default_db,
         databases_explicit,
+        index_key_revision,
     })
 }
 

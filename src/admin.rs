@@ -66,8 +66,11 @@ pub const BACKUP_FORMAT_VERSION_V1: u32 = 1;
 /// Legacy Block A–B3 backup manifest format version (Block A+ flags + composite PK digest).
 pub const BACKUP_FORMAT_VERSION_V2: u32 = 2;
 
-/// Current backup manifest JSON schema version (collision-free multi-DB table digest keys).
-pub const BACKUP_FORMAT_VERSION: u32 = 3;
+/// Backup manifest format with collision-free multi-DB table digest keys.
+pub const BACKUP_FORMAT_VERSION_V3: u32 = 3;
+/// Current backup manifest format: row digests leave out `VIRTUAL` columns, which are computed when
+/// a row is read and can have other values in a later version.
+pub const BACKUP_FORMAT_VERSION: u32 = 4;
 
 /// Maximum SQL statement byte budget used during logical dump import. A dump writes binary values
 /// in hex, so the statement for a value the server took is up to twice as long as the value.
@@ -1528,6 +1531,15 @@ fn compute_table_digests_for_version(
             hash_logical_schema(&schema)
         };
         let mut rows = scan_catalog_table_rows(catalog, &name)?;
+        if format_version > BACKUP_FORMAT_VERSION_V3 && schema.has_virtual_column() {
+            for row in &mut rows {
+                for (value, column) in row.iter_mut().zip(&schema.columns) {
+                    if column.is_virtual() {
+                        *value = Value::Null;
+                    }
+                }
+            }
+        }
         rows.sort();
 
         let mut rh = Sha256::new();
@@ -1541,16 +1553,8 @@ fn compute_table_digests_for_version(
         }
         let rows_sha256 = hex_lower(&rh.finalize());
 
-        let digest_key = if format_version <= BACKUP_FORMAT_VERSION_V2 {
-            match name.split_once(TABLE_KEY_SEP) {
-                Some((db, tbl)) => format!("{db}.{tbl}"),
-                None => name.clone(),
-            }
-        } else {
-            format_storage_key_for_stats(&name)
-        };
         digests.insert(
-            digest_key,
+            table_digest_key(&name, format_version),
             TableDigest {
                 schema_sha256,
                 rows_sha256,
@@ -1560,6 +1564,48 @@ fn compute_table_digests_for_version(
     }
 
     Ok(digests)
+}
+
+/// The digests of the tables, if they are the ones of the backup.
+fn check_table_digests(
+    catalog: &mut Catalog,
+    manifest: &BackupManifest,
+    what: &str,
+) -> Result<BTreeMap<String, TableDigest>, SqlError> {
+    let mut actual = compute_table_digests_for_version(catalog, manifest.format_version)?;
+    if manifest.format_version <= BACKUP_FORMAT_VERSION_V3 {
+        // These include the values that the older version computed for `VIRTUAL` columns. The rows
+        // themselves are also covered by the checksum of the database file.
+        let names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
+        for name in names {
+            if !catalog.get_schema(&name)?.has_virtual_column() {
+                continue;
+            }
+            let key = table_digest_key(&name, manifest.format_version);
+            if let (Some(actual), Some(expected)) =
+                (actual.get_mut(&key), manifest.table_digests.get(&key))
+            {
+                actual.rows_sha256.clone_from(&expected.rows_sha256);
+            }
+        }
+    }
+    if actual != manifest.table_digests {
+        return Err(SqlError::storage(format!(
+            "{what} table schema/row digests do not match backup manifest"
+        )));
+    }
+    Ok(actual)
+}
+
+fn table_digest_key(name: &str, format_version: u32) -> String {
+    if format_version <= BACKUP_FORMAT_VERSION_V2 {
+        match name.split_once(TABLE_KEY_SEP) {
+            Some((db, tbl)) => format!("{db}.{tbl}"),
+            None => name.to_owned(),
+        }
+    } else {
+        format_storage_key_for_stats(name)
+    }
 }
 
 /// Verifies every declared foreign key across all tables in `catalog`.
@@ -4280,6 +4326,7 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
     };
     if format_version != BACKUP_FORMAT_VERSION_V1
         && format_version != BACKUP_FORMAT_VERSION_V2
+        && format_version != BACKUP_FORMAT_VERSION_V3
         && format_version != BACKUP_FORMAT_VERSION
     {
         return Err(SqlError::storage(format!(
@@ -5744,13 +5791,7 @@ pub fn restore_backup(
         let mut catalog = Catalog::open(work)?;
         catalog.verify_integrity().map_err(SqlError::from)?;
         let broken = broken_foreign_keys(&mut catalog, None)?;
-        let actual_digests =
-            compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
-        if actual_digests != manifest.table_digests {
-            return Err(SqlError::storage(
-                "restored database table schema/row digests do not match backup manifest",
-            ));
-        }
+        let actual_digests = check_table_digests(&mut catalog, &manifest, "restored database")?;
         let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
         if actual_total_rows != manifest.total_rows {
             return Err(SqlError::storage(format!(
@@ -5920,13 +5961,7 @@ pub fn seed_replica_from_backup(
         }
         ro_catalog.verify_integrity().map_err(SqlError::from)?;
         let broken = broken_foreign_keys(&mut ro_catalog, None)?;
-        let actual_digests =
-            compute_table_digests_for_version(&mut ro_catalog, manifest.format_version)?;
-        if actual_digests != manifest.table_digests {
-            return Err(SqlError::storage(
-                "replica seed table schema/row digests do not match backup manifest",
-            ));
-        }
+        let actual_digests = check_table_digests(&mut ro_catalog, &manifest, "replica seed")?;
         let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
         if actual_total_rows != manifest.total_rows {
             return Err(SqlError::storage(format!(
@@ -9151,6 +9186,51 @@ mod tests {
         assert!(v1_rep.verified);
         let restored = restore_backup(bkp_v1.path(), restore_v1.path()).expect("restore v1");
         assert_eq!(restored.total_rows, 2);
+    }
+
+    /// An older version may have computed other values for `VIRTUAL` columns than this one.
+    #[test]
+    fn older_backups_with_virtual_columns_restore() {
+        let src = TestTempDir::new("virtual_src");
+        let bkp = TestTempDir::new("virtual_bkp");
+        let dst = TestTempDir::new("virtual_dst");
+        let refused = TestTempDir::new("virtual_refused");
+        let mut session = Session::open(src.path()).unwrap();
+        for sql in [
+            "CREATE TABLE v (id INT PRIMARY KEY, d INT AS (id * 2) VIRTUAL, KEY d (d))",
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "INSERT INTO v (id) VALUES (1), (2)",
+            "INSERT INTO p VALUES (1)",
+        ] {
+            session.execute_one(sql).unwrap();
+        }
+        session.flush().unwrap();
+        drop(session);
+        let mut manifest = backup_data_dir(src.path(), bkp.path()).unwrap();
+        let mut catalog = Catalog::open(src.path()).unwrap();
+        let old = compute_table_digests_for_version(&mut catalog, BACKUP_FORMAT_VERSION_V3);
+        drop(catalog);
+        let old = old.unwrap();
+        // Only the table with the computed column has another digest than in the current format.
+        assert_eq!(old["p"], manifest.table_digests["p"]);
+        assert_ne!(old["v"], manifest.table_digests["v"]);
+        manifest.format_version = BACKUP_FORMAT_VERSION_V3;
+        manifest.table_digests = old;
+        let write = |manifest: &BackupManifest| {
+            let json = serialize_manifest_json(manifest);
+            fs::write(bkp.path().join(BACKUP_MANIFEST_FILE), json).unwrap();
+        };
+        let other = "0".repeat(64);
+        manifest.table_digests.get_mut("v").unwrap().rows_sha256 = other.clone();
+        write(&manifest);
+        assert_eq!(
+            restore_backup(bkp.path(), dst.path()).unwrap().total_rows,
+            3
+        );
+        manifest.table_digests.get_mut("p").unwrap().rows_sha256 = other;
+        write(&manifest);
+        let err = restore_backup(bkp.path(), refused.path()).unwrap_err();
+        assert!(err.message.contains("digests do not match"), "{err}");
     }
 
     #[test]
