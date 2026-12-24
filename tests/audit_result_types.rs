@@ -1,6 +1,7 @@
 //! The one result type of `COALESCE`, `IFNULL`, `IF` and `CASE`, and outer joins on conditions with
 //! subqueries. The expected results come from MySQL 8.4.
 
+use rustsql::session::WireQueryOutput;
 use rustsql::{QueryOutput, Session, SessionConfig, Value};
 
 fn rows(s: &mut Session, sql: &str) -> Vec<String> {
@@ -189,4 +190,41 @@ fn right_join_on_a_subquery_that_matches_nothing_extends_every_row() {
             ),
         ],
     );
+}
+
+/// `YEAR()` is announced as a `YEAR`, for which a prepared statement sends two bytes. It sent eight, so
+/// clients read the columns after it from the wrong place.
+#[test]
+fn prepared_statements_send_a_year_in_two_bytes() {
+    let mut s = session(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, d DATE, y YEAR)",
+        "INSERT INTO t VALUES (1, '2024-03-05', 1999)",
+    ]);
+    let sql = "SELECT YEAR(d), id, y, YEAR(NULL), MONTH(d) FROM t";
+    let (_, columns) = s.prepare_statement(sql).unwrap();
+    let QueryOutput::Rows { rows, .. } = s.execute_one(sql).unwrap() else {
+        panic!("no rows");
+    };
+    let sent = rustsql::binary_proto::encode_binary_row(&columns, &rows[0]);
+    let mut expected = vec![0, 1 << 5]; // the header, and one NULL
+    expected.extend(2024u16.to_le_bytes());
+    expected.extend(1i32.to_le_bytes());
+    expected.extend(1999u16.to_le_bytes());
+    assert_eq!(sent[..expected.len()], expected);
+    assert_eq!(sent[expected.len()], 3, "the month");
+}
+
+/// Rows written as text in UTF-8 cannot go to a client that wants another character set.
+#[test]
+fn rows_for_another_character_set_are_left_to_be_converted() {
+    let mut s = session(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, b VARCHAR(9))",
+        "INSERT INTO t VALUES (1, 'é')",
+    ]);
+    let sql = "SELECT b FROM t";
+    let sent = s.execute_one_wire(sql).unwrap();
+    assert!(matches!(sent, WireQueryOutput::WireTextRows { .. }));
+    s.execute_one("SET character_set_results = latin1").unwrap();
+    let sent = s.execute_one_wire(sql).unwrap();
+    assert!(matches!(sent, WireQueryOutput::Rows { .. }));
 }

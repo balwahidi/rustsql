@@ -1,8 +1,11 @@
 //! Result rows in the form in which the text protocol sends them. A query without groups is written
 //! in this form while its rows are read, without values in between.
 
+use std::cell::RefMut;
+
 use super::*;
 use crate::protocol::{write_lenenc_int, write_lenenc_str};
+use crate::row_stream::RowStream;
 use crate::types::{
     DecimalVal, MICROS_PER_DAY, datetime_to_ymdhms_us, format_date, format_datetime,
     format_time_fsp,
@@ -10,16 +13,34 @@ use crate::types::{
 
 /// Where a query may leave its rows as text.
 #[derive(Debug, Default)]
-pub struct TextRows(RefCell<Option<WireTextRowBatch>>);
+pub struct TextRows {
+    batch: RefCell<Option<WireTextRowBatch>>,
+    /// Takes rows that are in their final order while the query runs.
+    stream: RefCell<Option<RowStream>>,
+}
 
 impl TextRows {
-    /// The rows, if the query left them here.
-    pub fn into_batch(self) -> Option<WireTextRowBatch> {
-        self.0.into_inner()
+    pub(crate) fn new(stream: Option<RowStream>) -> Self {
+        Self {
+            batch: RefCell::default(),
+            stream: RefCell::new(stream),
+        }
+    }
+
+    /// The rows, if the query left them here, and the stream, if some have gone there.
+    pub(crate) fn into_parts(self) -> (Option<WireTextRowBatch>, Option<RowStream>) {
+        let stream = self.stream.into_inner();
+        (self.batch.into_inner(), stream.filter(RowStream::has_begun))
+    }
+
+    /// The stream, if no result has been begun there.
+    pub(super) fn stream(&self) -> Option<RefMut<'_, RowStream>> {
+        let stream = self.stream.try_borrow_mut().ok()?;
+        RefMut::filter_map(stream, |s| s.as_mut().filter(|s| !s.has_begun())).ok()
     }
 
     pub(super) fn set(&self, batch: WireTextRowBatch) {
-        self.0.replace(Some(batch));
+        self.batch.replace(Some(batch));
     }
 }
 

@@ -881,3 +881,62 @@ fn load_data_takes_long_rows_and_large_files() {
         Ok(vec![vec!["21".to_owned(), "20".to_owned()]])
     );
 }
+
+// ---------------------------------------------------------------------------
+// Results that are sent while the query runs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn large_results_arrive_whole_and_a_slow_client_holds_up_nobody() {
+    const ROWS: usize = 6000;
+    let server = server(None);
+    let mut c = Client::connect(server.port());
+    let mut other = Client::connect(server.port());
+    assert_eq!(
+        c.query("CREATE TABLE big (id INT PRIMARY KEY, pad VARCHAR(300), n INT)"),
+        OK
+    );
+    let pad = |i: usize| format!("{i}-").repeat(40);
+    let values: Vec<String> = (0..ROWS)
+        .map(|i| format!("({i},'{}',{})", pad(i), i % 7))
+        .collect();
+    for part in values.chunks(1000) {
+        let sql = format!("INSERT INTO big VALUES {}", part.join(","));
+        assert_eq!(c.query(&sql), OK);
+    }
+    let expected = |ids: &mut dyn Iterator<Item = usize>| -> Reply {
+        Ok(ids
+            .map(|i| vec![i.to_string(), pad(i), (i % 7).to_string()])
+            .collect())
+    };
+    assert!(c.query("SELECT * FROM big") == expected(&mut (0..ROWS)));
+    assert_eq!(c.query("SELECT ROW_COUNT(), FOUND_ROWS()"), {
+        Ok(vec![vec!["-1".to_owned(), ROWS.to_string()]])
+    });
+    let some = c.query("SELECT * FROM big WHERE n <> 3 LIMIT 3000 OFFSET 1500");
+    assert!(some == expected(&mut (0..ROWS).filter(|i| i % 7 != 3).skip(1500).take(3000)));
+
+    // About 60 MB, which no socket buffer holds. The client does not read them for now.
+    let sql = "SELECT id, REPEAT(pad, 50) FROM big";
+    c.command(COM_QUERY, sql.as_bytes());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(other.query("UPDATE big SET n = 100 WHERE id = 5999"), OK);
+    assert_eq!(other.query("DROP TABLE IF EXISTS nothing"), OK);
+    let all = c.reply(false).unwrap();
+    assert_eq!(all.len(), ROWS);
+    assert!(
+        all.iter()
+            .enumerate()
+            .all(|(i, row)| row[1] == pad(i).repeat(50))
+    );
+
+    // An error comes after the rows before it, and the connection goes on.
+    let sql = "SELECT pad, 9223372036854770807 + id FROM big";
+    assert_eq!(c.query(sql), Err(1690));
+    assert_eq!(c.query("SELECT 1"), one(1));
+
+    // The server notices a client that has gone, and serves the others.
+    c.command(COM_QUERY, b"SELECT id, REPEAT(pad, 50) FROM big");
+    drop(c);
+    assert_eq!(other.query("SELECT COUNT(*) FROM big"), one(ROWS));
+}

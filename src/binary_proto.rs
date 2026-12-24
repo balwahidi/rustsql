@@ -932,7 +932,12 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
         if matches!(val, Value::Null) {
             continue;
         }
-        match col.col_type {
+        // `YEAR()` is computed as an integer but announced as a year, which has two bytes.
+        let col_type = match col.mysql_type {
+            MYSQL_TYPE_YEAR => ColumnType::Year,
+            _ => col.col_type,
+        };
+        match col_type {
             ColumnType::TinyInt => {
                 let v: i8 = val
                     .as_i128()

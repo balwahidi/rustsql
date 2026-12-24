@@ -88,6 +88,7 @@ use crate::parser::{
     parse_trigger_body_standalone, parse_view_body, set_statement_height, statement_height,
 };
 pub use crate::perf_schema::SessionStatusCounters;
+use crate::row_stream::RowStream;
 use crate::spill::{
     DEFAULT_MAX_SPILL_BYTES, DEFAULT_SORT_BUFFER_SIZE, DEFAULT_TMP_TABLE_SIZE,
     MAX_SORT_BUFFER_SIZE, MAX_TMP_TABLE_SIZE, MIN_SORT_BUFFER_SIZE, MIN_TMP_TABLE_SIZE, SpillArena,
@@ -2930,11 +2931,23 @@ impl Session {
     /// Executes one `COM_QUERY` statement, taking the zero-allocation direct-to-wire streaming path
     /// for eligible autocommit single-table indexed `SELECT`s on clean committed persistent storage.
     pub fn execute_one_wire(&mut self, sql: &str) -> Result<WireQueryOutput, SqlError> {
+        self.execute_one_wire_to(sql, None).0
+    }
+
+    /// The same, but rows may go to `stream` while the query runs. If any have, it is returned, also
+    /// after an error, and the output has no rows.
+    pub(crate) fn execute_one_wire_to(
+        &mut self,
+        sql: &str,
+        stream: Option<RowStream>,
+    ) -> (Result<WireQueryOutput, SqlError>, Option<RowStream>) {
         self.sync_live_observability_config();
         let embedded_start = self.observability.is_none().then(Instant::now);
         self.config.functions.begin_statement(self.last_insert_id);
-        let res = self.execute_one_wire_inner(sql);
+        let (res, stream) = self.execute_one_wire_inner(sql, stream);
+        let sent = stream.as_ref().map_or(0, RowStream::rows);
         self.end_function_statement(match &res {
+            Ok(_) if sent > 0 => StatementOutcome::Rows(sent),
             Ok(WireQueryOutput::Rows { rows, .. }) => StatementOutcome::Rows(rows.len() as u64),
             Ok(WireQueryOutput::WireTextRows { batch, .. }) => {
                 StatementOutcome::Rows(batch.rows.len() as u64)
@@ -2947,34 +2960,45 @@ impl Session {
         if let Some(t0) = embedded_start {
             self.record_embedded_query(sql, t0, res.is_err());
         }
-        res
+        (res, stream)
     }
 
-    fn execute_one_wire_inner(&mut self, sql: &str) -> Result<WireQueryOutput, SqlError> {
+    fn execute_one_wire_inner(
+        &mut self,
+        sql: &str,
+        stream: Option<RowStream>,
+    ) -> (Result<WireQueryOutput, SqlError>, Option<RowStream>) {
         let stmt = match parse_statement(sql, &self.config) {
             Ok(s) => s,
             Err(err) => {
                 self.last_info = None;
                 self.record_error_warning(&err);
-                return Err(err);
+                return (Err(err), None);
             }
         };
+        // Text for a client with another character set has to be converted, which needs the values.
         self.text_rows = matches!(
             &stmt,
-            Statement::Select(s) if s.lock.is_none() && dml_forms::is_plain_select(s)
+            Statement::Select(s) if s.lock.is_none()
+                && dml_forms::is_plain_select(s)
+                && self.results_charset().is_none()
         )
-        .then(TextRows::default);
+        .then(|| TextRows::new(stream));
         let result = self.execute_wire_statement(&stmt);
         if result.is_ok() && sql.contains("/*+") {
             self.warn_unknown_optimizer_hint(sql);
         }
-        let text = self.text_rows.take().and_then(TextRows::into_batch);
-        match (result, text) {
+        let (text, stream) = match self.text_rows.take() {
+            Some(text) => text.into_parts(),
+            None => (None, None),
+        };
+        let result = match (result, text) {
             (Ok(WireQueryOutput::Rows { columns, .. }), Some(batch)) => {
                 Ok(WireQueryOutput::WireTextRows { columns, batch })
             }
             (result, _) => result,
-        }
+        };
+        (result, stream)
     }
 
     fn execute_wire_statement(

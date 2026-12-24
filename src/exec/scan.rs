@@ -605,6 +605,8 @@ impl Scan<'_> {
         };
         let env = &compiler.env;
         let mut rows = ProjectedRows::new(&plan, env.ctx);
+        // `run` either visits no row or all that are wanted.
+        rows.send_at_once();
         let mut added = Added::More;
         let (mut read, mut kept) = (0, 0);
         let scanned = self.run(store, env.ctx, compiler.width(), &mut |row| {

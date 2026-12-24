@@ -22,6 +22,7 @@ use crate::log;
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
 };
+use crate::row_stream::{ResultFormat, RowStream};
 use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
@@ -786,7 +787,7 @@ pub fn write_packet<W: Write>(writer: &mut W, mut seq: u8, payload: &[u8]) -> io
 /// little-endian payload length in place to avoid an intermediate payload `Vec`.
 /// Falls back to multi-packet splitting via `write_packet` when the payload
 /// reaches `MAX_MYSQL_PACKET_CHUNK` (`0xFFFFFF` bytes).
-fn write_packet_in_place(
+pub(crate) fn write_packet_in_place(
     out_buf: &mut Vec<u8>,
     seq: u8,
     encode_fn: impl FnOnce(&mut Vec<u8>),
@@ -1378,6 +1379,62 @@ fn session_status_flags(session: &Session) -> u16 {
     flags
 }
 
+/// Writes what comes before the rows of a result.
+pub(crate) fn write_result_head(
+    out_buf: &mut Vec<u8>,
+    mut seq: u8,
+    columns: &[ColumnMeta],
+    schema: &str,
+    deprecate_eof: bool,
+    status_flags: u16,
+    binary_results: bool,
+) -> u8 {
+    seq = write_packet_in_place(out_buf, seq, |buf| {
+        write_lenenc_int(buf, columns.len() as u64);
+    });
+
+    for col in columns {
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
+        });
+    }
+
+    if !deprecate_eof {
+        // NEVER set SERVER_MORE_RESULTS_EXISTS on the column-definition EOF packet.
+        let eof = encode_eof_packet(0, status_flags);
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        });
+    }
+    seq
+}
+
+/// Writes what comes after the rows of a result.
+fn write_result_end(
+    out_buf: &mut Vec<u8>,
+    seq: u8,
+    deprecate_eof: bool,
+    status_flags: u16,
+    more_results: bool,
+) -> u8 {
+    let final_status = if more_results {
+        status_flags | SERVER_MORE_RESULTS_EXISTS
+    } else {
+        status_flags
+    };
+    if deprecate_eof {
+        let term = encode_resultset_ok_terminator(final_status, 0);
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&term);
+        })
+    } else {
+        let eof = encode_eof_packet(0, final_status);
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_text_resultset_into(
     out_buf: &mut Vec<u8>,
@@ -1397,23 +1454,15 @@ fn write_text_resultset_into(
         .min(256 * 1024);
     out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
 
-    seq = write_packet_in_place(out_buf, seq, |buf| {
-        write_lenenc_int(buf, columns.len() as u64);
-    });
-
-    for col in columns {
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
-        });
-    }
-
-    if !deprecate_eof {
-        // NEVER set SERVER_MORE_RESULTS_EXISTS on the column-definition EOF packet.
-        let eof = encode_eof_packet(0, status_flags);
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        });
-    }
+    seq = write_result_head(
+        out_buf,
+        seq,
+        columns,
+        schema,
+        deprecate_eof,
+        status_flags,
+        binary_results,
+    );
 
     for row in rows {
         seq = write_packet_in_place(out_buf, seq, |buf| {
@@ -1421,22 +1470,7 @@ fn write_text_resultset_into(
         });
     }
 
-    let final_status = if more_results {
-        status_flags | SERVER_MORE_RESULTS_EXISTS
-    } else {
-        status_flags
-    };
-    if deprecate_eof {
-        let term = encode_resultset_ok_terminator(final_status, 0);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&term);
-        })
-    } else {
-        let eof = encode_eof_packet(0, final_status);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        })
-    }
+    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1458,23 +1492,15 @@ fn write_text_resultset_from_wire_batch_into(
         .saturating_add(batch.rows.len().saturating_mul(4));
     out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
 
-    seq = write_packet_in_place(out_buf, seq, |buf| {
-        write_lenenc_int(buf, columns.len() as u64);
-    });
-
-    for col in columns {
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
-        });
-    }
-
-    if !deprecate_eof {
-        // NEVER set SERVER_MORE_RESULTS_EXISTS on the column-definition EOF packet.
-        let eof = encode_eof_packet(0, status_flags);
-        seq = write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        });
-    }
+    seq = write_result_head(
+        out_buf,
+        seq,
+        columns,
+        schema,
+        deprecate_eof,
+        status_flags,
+        binary_results,
+    );
 
     for &(start, len) in &batch.rows {
         let payload = &batch.arena[start..start + len];
@@ -1491,22 +1517,7 @@ fn write_text_resultset_from_wire_batch_into(
         }
     }
 
-    let final_status = if more_results {
-        status_flags | SERVER_MORE_RESULTS_EXISTS
-    } else {
-        status_flags
-    };
-    if deprecate_eof {
-        let term = encode_resultset_ok_terminator(final_status, 0);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&term);
-        })
-    } else {
-        let eof = encode_eof_packet(0, final_status);
-        write_packet_in_place(out_buf, seq, |buf| {
-            buf.extend_from_slice(&eof);
-        })
-    }
+    write_result_end(out_buf, seq, deprecate_eof, status_flags, more_results)
 }
 
 /// Fast zero-alloc check for whether a single SQL statement begins with `LOAD` (skipping leading
@@ -1607,12 +1618,15 @@ pub struct ClientSocket {
     pub(crate) tcp: TcpStream,
     read_timeout: Option<Duration>,
     login_deadline: Option<Instant>,
+    /// Another handle on the same socket, for rows that are sent while a query runs.
+    for_rows: Option<Arc<TcpStream>>,
 }
 
 impl ClientSocket {
     pub(crate) fn new(tcp: TcpStream, login_deadline: Instant) -> Self {
         Self {
             read_timeout: tcp.read_timeout().ok().flatten(),
+            for_rows: None,
             tcp,
             login_deadline: Some(login_deadline),
         }
@@ -1620,6 +1634,7 @@ impl ClientSocket {
 
     pub(crate) fn logged_in(&mut self) {
         self.login_deadline = None;
+        self.for_rows = self.tcp.try_clone().ok().map(Arc::new);
     }
 
     fn set_read_timeout(&mut self, timeout: Option<Duration>) {
@@ -1688,6 +1703,15 @@ impl ConnStream {
         match self {
             Self::Plain(socket) => socket,
             Self::Tls(tls) => &mut tls.sock,
+        }
+    }
+
+    /// Where rows can go while a query runs. What goes over TLS has to be encrypted first, which only
+    /// this stream can do.
+    fn for_rows(&self) -> Option<Arc<TcpStream>> {
+        match self {
+            Self::Plain(socket) => socket.for_rows.clone(),
+            Self::Tls(_) => None,
         }
     }
 
@@ -1877,6 +1901,16 @@ impl Drop for ConnMetricsGuard<'_> {
     }
 }
 
+fn result_format(session: &Session, deprecate_eof: bool) -> ResultFormat {
+    let config = session.config();
+    ResultFormat {
+        schema: config.database.clone().unwrap_or_default(),
+        deprecate_eof,
+        status_flags: session_status_flags(session),
+        binary_results: config.character_set_results.eq_ignore_ascii_case("binary"),
+    }
+}
+
 /// Handles one `COM_QUERY` command (single-statement or `CLIENT_MULTI_STATEMENTS` batch,
 /// including `LOAD DATA LOCAL INFILE` `0xFB` exchange). Returns `false` when the connection must
 /// be closed immediately (I/O error, kill, or mid-stream framing abort).
@@ -2009,6 +2043,7 @@ fn handle_com_query(
 
         let t0 = Instant::now();
         let lock_wait_before = session.session_lock_wait_us();
+        let mut sent_rows: Option<RowStream> = None;
         let exec_res = if let Some(ld) = local_load_stmt {
             let deadline = session.compute_deadline();
             match session.prepare_load_data_local(&ld) {
@@ -2300,11 +2335,22 @@ fn handle_com_query(
                 }
             }
         } else {
-            session.execute_one_wire(stmt_sql)
+            // What is in `out_buf` has to arrive first.
+            let socket = conn.for_rows().filter(|_| out_buf.is_empty());
+            let to_client = socket.map(|socket| {
+                RowStream::new(socket, result_format(session, deprecate_eof), next_seq)
+            });
+            let (result, stream) = session.execute_one_wire_to(stmt_sql, to_client);
+            // Before anything was sent, an error needs nothing but its own packet.
+            sent_rows = stream.filter(|s| result.is_ok() || s.bytes_sent() > 0);
+            result
         };
 
         let duration_us = t0.elapsed().as_micros() as u64;
-        let (rows_sent, rows_affected, errno) = wire_output_accounting(&exec_res);
+        let (mut rows_sent, rows_affected, errno) = wire_output_accounting(&exec_res);
+        if let Some(stream) = &sent_rows {
+            rows_sent = stream.rows();
+        }
         record_query_observability(
             observability,
             session,
@@ -2328,7 +2374,22 @@ fn handle_com_query(
             && multi_enabled
             && crate::lexer::take_next_statement_for_exec(remaining, nbe_after).is_some();
 
+        let has_sent_rows = sent_rows.is_some();
+        if let Some(stream) = sent_rows {
+            let sent = stream.bytes_sent();
+            observability.record_bytes_out(sent);
+            session.record_bytes_sent(sent);
+            if stream.is_broken() {
+                keep_open = false;
+                break;
+            }
+            (*out_buf, next_seq) = stream.into_rest();
+        }
         match exec_res {
+            Ok(_) if has_sent_rows => {
+                let status = session_status_flags(session);
+                next_seq = write_result_end(out_buf, next_seq, deprecate_eof, status, more_results);
+            }
             Ok(WireQueryOutput::Exec { affected_rows, .. }) => {
                 let mut status = session_status_flags(session);
                 if more_results {
