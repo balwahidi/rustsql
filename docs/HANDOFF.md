@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 902 tests in 59 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 915 tests in 60 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -53,6 +53,11 @@ report and notes on how the code works are in `docs/audit/`.
 - A disallowed function in a generated column gives errno 3102; MySQL gives 3763 for functions, 3772
   for variables, 1111 for aggregates and 3593 for window functions.
 - A trigger's `INSERT` path evaluates `VALUES` without the columns set earlier in the row.
+- `SELECT` on a view is enough for `SHOW CREATE VIEW` and `EXPLAIN`; MySQL refuses with 1142 and 1345.
+- A command that starts with a wrong sequence id is accepted (MySQL: 1156).
+- `rustsql backup` makes its directory with mode 0755 and its manifest with 0644, and
+  `rustsql dump --output` its file with 0644. The data files in a backup are 0600.
+- If saving a change of the accounts fails, it stays in memory (found by reading, not reproduced).
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
 
@@ -109,7 +114,6 @@ details.
 
 ## Not done
 
-- A security review of authentication, privileges, TLS and hostile input.
 - Limits on page memory, and the remaining places that hold the catalog lock for long.
 - `README.md` and `CHANGELOG.md` for the merged features.
 - Runs on macOS and Windows, and power-loss evidence.
@@ -119,6 +123,15 @@ details.
 - How a replica gets its startup account.
 - The limits of 1,024 statements in a packet and 1,000,000 rows in a `LOAD DATA`.
 - The licence.
+- Whether one row that breaks a foreign key may stop a backup. An account that can write to one table
+  can make such a row with `SET foreign_key_checks = 0`, and then `BACKUP DATABASE`, `rustsql backup` and
+  a point-in-time restore past that row fail for the whole server. The check is deliberate
+  (`docs/BLOCK_R1_PITR_PLAN.md`). Suggestion: report the rows and go on.
+- The memory limit of a query. It is 16 GiB, not the 1 GiB that `src/spill.rs` describes, and results
+  of functions such as `REPEAT` are not counted, so one query can use up the machine's memory.
+- Rights of accounts: `GRANT OPTION` on `*.*` stands for `CREATE USER`, so its holder can change the
+  password of any account without `SUPER`; every account may use the configured default database; the
+  stored password hashes have no salt; no connection is kept free for an administrator.
 - Collations, where a fix changes the keys of existing indexes. `utf8mb4_bin`, the default, is
   `NO PAD` on purpose (`COMPATIBILITY.md`); in MySQL it is `PAD SPACE`, so `WHERE s = 'a '` also finds
   `'a'` there. `utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_cs` and `utf8mb4_unicode_ci` sort punctuation and
