@@ -122,7 +122,7 @@ Comparisons and conversions between strings, numbers, dates, times, `YEAR`, `ENU
 | `CREATE TABLE ... [IGNORE \| REPLACE] [AS] SELECT` | **Passing** | Atomic: a failing query leaves no table. Copied columns keep their definition; computed `DECIMAL` columns may have a larger precision than in MySQL, and some computed columns differ in length or nullability. |
 | `ALTER VIEW`, `DROP TABLES` | **Passing** | |
 | `CHECK` / `OPTIMIZE` / `REPAIR` / `CHECKSUM TABLE` | **Passing** | `CHECK` verifies the B+ trees, rows, primary key map and index entries of a table on disk (every depth option does this). `OPTIMIZE` rewrites the table and analyzes it. `REPAIR` answers as InnoDB does. `CHECKSUM` values are not those of MySQL. |
-| `TEMPORARY` tables | **Unsupported** | |
+| `CREATE`/`DROP TEMPORARY TABLE` | **Passing** | `IF NOT EXISTS`, `LIKE` and `AS SELECT`; `ALTER TABLE`, `CREATE`/`DROP INDEX`, `TRUNCATE`, `SHOW CREATE TABLE`, `SHOW COLUMNS`, `DESCRIBE` and every statement that reads or changes rows. The table belongs to its session, hides a table or view of the same name, does not commit the transaction and ends with the session or `COM_RESET_CONNECTION`. It is kept in memory, not in the catalog or the log, and the temporary tables of a session may take up to 1 GiB, or `tmp_table_size` if that is larger (`1114 / HY000` beyond it), where MySQL writes them to disk. As in MySQL: a statement can open each temporary table once (`1137`), no foreign keys or `FULLTEXT` indexes, no view or trigger on one, `ROLLBACK` undoes its rows but not its creation (warnings `1751` and `1752`), the privilege is `CREATE TEMPORARY TABLES` on the database, and it can be changed in a `READ ONLY` transaction and on a read-only server. |
 | `RENAME TABLE t1 TO t2 [, ...]` | **Passing** | Atomic catalog rename updating referencing constraints. Renames views too, inside their database (`1450` across databases). |
 | `CHECK (<expr>) [ENFORCED]` constraints | **Passing** | Inline column-level and table-level `CHECK` constraints enforced on `INSERT`, `UPDATE`, `REPLACE`, and `ALTER TABLE` (`3819 / HY000`); `NOT ENFORCED` is explicitly rejected (`1235 / 42000`). |
 | `FOREIGN KEY (<cols>) REFERENCES <parent>(<cols>)` | **Passing** | Single-column and composite FKs with `ON DELETE` and `ON UPDATE` actions: `RESTRICT`, `CASCADE`, `NO ACTION`, and `SET NULL` (enforces child `1452 / 23000` and parent `1451 / 23000`; respects `SET foreign_key_checks = 0`). Under concurrent transactions a child write holds a shared lock on the referenced primary or unique key until it commits, so a parent delete or re-key waits and then re-checks; `RESTRICT` also waits for an uncommitted removal of the last matching child. Unlike MySQL 8.4's default, a referenced key that is not unique is accepted; concurrent deletes of two parent rows that share such a value are not serialized. An `INSERT IGNORE` of an existing parent key waits for transactions that hold child rows of it (MySQL does not), and a failed statement gives up its parent locks as it does its other row locks (InnoDB keeps them). |
@@ -262,6 +262,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1102` | `42000` | `Incorrect database name` |
 | `1109` | `42S02` | `Unknown table in MULTI DELETE` |
 | `1110` | `42000` | Column specified twice in `INSERT` |
+| `1114` | `HY000` | The temporary tables of a session take too much memory |
 | `1115` | `42000` | Unknown or unsupported character set (`utf8mb4`, `utf8mb3`, `latin1`, `ascii` and `binary` are accepted) |
 | `1117` | `HY000` | More than 1,017 columns in a table |
 | `1136` | `21S01` | `Column count doesn't match value count` |
@@ -318,6 +319,9 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1422` | `HY000` | Explicit or implicit commit is not allowed in stored function or trigger |
 | `1423` | `HY000` | `Field of view '<db>.<v>' underlying table doesn't have a default value` |
 | `1116` | `HY000` | `Too many tables` (more than 61 tables in a join) |
+| `1137` | `HY000` | A statement opens a temporary table more than once |
+| `1144` | `42000` | `GRANT` or `REVOKE` of a privilege that does not exist for a single table |
+| `1352` / `1361` | `HY000` | View or trigger on a temporary table |
 | `1435` | `HY000` | Trigger in wrong schema (also cross-DB rename of table with triggers) |
 | `1436` | `HY000` | `Thread stack overrun` (expression deeper than 2,500 levels) |
 | `1442` | `HY000` | Can't update table in stored function/trigger because it is already used by the invoking statement |
@@ -333,7 +337,9 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1644` | `45000` | Unhandled user-defined exception condition (`SIGNAL SQLSTATE`; custom `MYSQL_ERRNO` supported) |
 | `1690` | `22003` | `BIGINT`, `BIGINT UNSIGNED` or `DOUBLE` value is out of range (arithmetic overflow, unsigned underflow) |
 | `1701` | `42000` | Cannot `TRUNCATE` a table referenced in a foreign key constraint |
+| `1751` / `1752` | `HY000` | *(Warning)* `ROLLBACK` leaves the creation or removal of a temporary table |
 | `1791` | `HY000` | Unknown `EXPLAIN` format name |
+| `1796` | `HY000` | `FULLTEXT` index on a temporary table |
 | `1819` | `HY000` | Password does not satisfy policy (empty password rejected) |
 | `1822` | `HY000` | Foreign key referenced column missing |
 | `1824` | `HY000` | Foreign key referenced parent table missing |

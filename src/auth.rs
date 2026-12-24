@@ -71,6 +71,7 @@ impl Privilege {
     /// Global only. `ALL PRIVILEGES` on `*.*` includes it.
     pub const SHUTDOWN: Self = Self(1 << 13);
     pub const TRIGGER: Self = Self(1 << 10);
+    pub const CREATE_TEMPORARY_TABLES: Self = Self(1 << 20);
     pub const REPLICATION_SLAVE: Self = Self(1 << 11);
     pub const REPLICATION_CLIENT: Self = Self(1 << 12);
 
@@ -84,7 +85,8 @@ impl Privilege {
             | Self::ALTER.0
             | Self::DROP.0
             | Self::INDEX.0
-            | Self::TRIGGER.0,
+            | Self::TRIGGER.0
+            | Self::CREATE_TEMPORARY_TABLES.0,
     );
 
     /// Global-only privileges that cannot be granted on `db.*` or `db.tbl`.
@@ -147,6 +149,7 @@ impl Privilege {
                 PrivilegeKind::Super => Self::SUPER,
                 PrivilegeKind::Shutdown => Self::SHUTDOWN,
                 PrivilegeKind::Trigger => Self::TRIGGER,
+                PrivilegeKind::CreateTemporaryTables => Self::CREATE_TEMPORARY_TABLES,
                 PrivilegeKind::ReplicationSlave => Self::REPLICATION_SLAVE,
                 PrivilegeKind::ReplicationClient => Self::REPLICATION_CLIENT,
                 PrivilegeKind::All => Self::ALL,
@@ -156,6 +159,17 @@ impl Privilege {
             mask |= Self::GRANT_OPTION;
         }
         mask
+    }
+
+    /// Refuses the privileges that MySQL has only for databases when `table` is one.
+    pub(crate) fn check_table_scope(
+        kinds: &[PrivilegeKind],
+        table: Option<&str>,
+    ) -> Result<(), SqlError> {
+        if table.is_some() && kinds.contains(&PrivilegeKind::CreateTemporaryTables) {
+            return Err(SqlError::illegal_grant(None));
+        }
+        Ok(())
     }
 
     /// Scope-aware conversion of parsed SQL `PrivilegeKind` tokens, rejecting global-only
@@ -182,6 +196,7 @@ impl Privilege {
                 PrivilegeKind::GrantOption => Self::GRANT_OPTION,
                 PrivilegeKind::Usage => Self::NONE,
                 PrivilegeKind::Trigger => Self::TRIGGER,
+                PrivilegeKind::CreateTemporaryTables => Self::CREATE_TEMPORARY_TABLES,
                 PrivilegeKind::Shutdown => {
                     if !is_global {
                         return Err(global_privilege_scope_error(span));
@@ -283,6 +298,10 @@ impl Privilege {
             (Privilege::DROP, "DROP"),
             (Privilege::INDEX, "INDEX"),
             (Privilege::SHUTDOWN, "SHUTDOWN"),
+            (
+                Privilege::CREATE_TEMPORARY_TABLES,
+                "CREATE TEMPORARY TABLES",
+            ),
             (Privilege::TRIGGER, "TRIGGER"),
             (Privilege::REPLICATION_SLAVE, "REPLICATION SLAVE"),
             (Privilege::REPLICATION_CLIENT, "REPLICATION CLIENT"),
@@ -1960,7 +1979,13 @@ impl AccountStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let acct = self.session_account(&guard.accounts, username, host);
-        acct.is_some_and(|a| !a.effective_privs(Some(db), Some(table)).is_empty())
+        acct.is_some_and(|a| {
+            let privs = a.effective_privs(Some(db), Some(table));
+            // The right to create temporary tables shows no other tables.
+            !privs
+                .difference(Privilege::CREATE_TEMPORARY_TABLES)
+                .is_empty()
+        })
     }
 
     /// Returns true if `user@host` has any privilege on database `db` (global, DB-level, or on
@@ -2438,6 +2463,23 @@ fn read_len_str(data: &[u8], pos: &mut usize) -> io::Result<String> {
 /// The bits `ALL PRIVILEGES` had up to auth file V2 (`SELECT` to `INDEX`).
 const ALL_BEFORE_V3: u32 = 0xff;
 
+/// Ends a V3 file whose writer knew `CREATE TEMPORARY TABLES`. Older builds refuse it.
+const TEMPORARY_TABLES_TAG: u8 = 4;
+
+/// `ALL PRIVILEGES` of a file without [`TEMPORARY_TABLES_TAG`] includes the later privilege.
+fn with_temporary_tables(accounts: &mut AccountMap) {
+    let new = Privilege::CREATE_TEMPORARY_TABLES;
+    let all_before = Privilege::ALL_OBJECT.difference(new);
+    for account in accounts.values_mut() {
+        let masks = std::iter::once(&mut account.global_privs)
+            .chain(account.db_privs.values_mut())
+            .chain(account.table_privs.values_mut());
+        for mask in masks.filter(|mask| mask.contains(all_before)) {
+            *mask |= new;
+        }
+    }
+}
+
 fn decode_privilege_bits(raw: u32, version: u32, global: bool) -> io::Result<Privilege> {
     let valid_mask = Privilege::ALL_WITH_GRANT.bits() | Privilege::SUPER.bits();
     if version >= AUTH_FILE_VERSION && (raw & !valid_mask) != 0 {
@@ -2502,6 +2544,7 @@ fn encode_accounts_versioned(
                 }
             }
         }
+        body.push(TEMPORARY_TABLES_TAG);
     }
 
     let mut crc = Crc32Hasher::new();
@@ -2729,6 +2772,9 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
                 acct.require_tls = req;
             }
         }
+        if body[pos..] == [TEMPORARY_TABLES_TAG] {
+            return Ok((accounts, version));
+        }
         if pos != body.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2737,6 +2783,7 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
         }
     }
 
+    with_temporary_tables(&mut accounts);
     Ok((accounts, version))
 }
 

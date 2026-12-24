@@ -101,6 +101,8 @@ pub enum Statement<'a> {
     CreateTable(Box<CreateTableStmt<'a>>),
     DropTable {
         if_exists: bool,
+        /// `DROP TEMPORARY TABLE`: only tables of the session.
+        temporary: bool,
         tables: Vec<QualifiedTable<'a>>,
     },
     TruncateTable {
@@ -376,6 +378,7 @@ pub enum PrivilegeKind {
     Update,
     Delete,
     Create,
+    CreateTemporaryTables,
     Alter,
     Drop,
     Index,
@@ -1054,6 +1057,8 @@ pub struct TableIndexAst<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStmt<'a> {
     pub if_not_exists: bool,
+    /// `CREATE TEMPORARY TABLE`: a table of the session.
+    pub temporary: bool,
     pub table: QualifiedTable<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
     pub table_pk: Vec<Ident<'a>>,
@@ -2427,6 +2432,7 @@ impl CreateTableStmt<'_> {
     pub fn into_owned(self) -> CreateTableStmt<'static> {
         CreateTableStmt {
             if_not_exists: self.if_not_exists,
+            temporary: self.temporary,
             table: self.table.into_owned(),
             columns: self
                 .columns
@@ -3035,8 +3041,13 @@ impl Statement<'_> {
                 name: name.into_owned(),
             },
             Self::CreateTable(s) => Statement::CreateTable(Box::new(s.into_owned())),
-            Self::DropTable { if_exists, tables } => Statement::DropTable {
+            Self::DropTable {
                 if_exists,
+                temporary,
+                tables,
+            } => Statement::DropTable {
+                if_exists,
+                temporary,
                 tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
             },
             Self::TruncateTable { table } => Statement::TruncateTable {

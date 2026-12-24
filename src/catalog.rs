@@ -2878,6 +2878,71 @@ impl Default for Catalog {
     }
 }
 
+/// Tables without a server around them: the temporary tables of a session.
+#[derive(Debug, Clone)]
+pub(crate) struct MemoryTables {
+    /// By their storage keys for the default database [`DEFAULT_DATABASE`].
+    pub(crate) tables: BTreeMap<String, Table>,
+    pub(crate) databases: BTreeSet<String>,
+    pub(crate) database_collations: BTreeMap<String, Collation>,
+    pub(crate) table_stats: BTreeMap<String, TableStats>,
+    next_table_id: u32,
+}
+
+impl Default for MemoryTables {
+    fn default() -> Self {
+        Self {
+            tables: BTreeMap::new(),
+            databases: BTreeSet::new(),
+            database_collations: BTreeMap::new(),
+            table_stats: BTreeMap::new(),
+            next_table_id: 1,
+        }
+    }
+}
+
+impl Catalog {
+    /// A catalog of `stored` alone.
+    pub(crate) fn from_memory(stored: MemoryTables) -> Self {
+        Self {
+            inner: CatalogInner::InMemory {
+                tables: stored.tables,
+                views: BTreeMap::new(),
+                triggers: BTreeMap::new(),
+                databases: stored.databases,
+                database_collations: stored.database_collations,
+                table_stats: stored.table_stats,
+                default_db: None,
+                databases_explicit: true,
+                next_table_id: stored.next_table_id,
+            },
+            schema_version: 1,
+            stats_version: 1,
+        }
+    }
+
+    /// What [`Self::from_memory`] was given, with the changes since.
+    pub(crate) fn into_memory(self) -> MemoryTables {
+        match self.inner {
+            CatalogInner::InMemory {
+                tables,
+                databases,
+                database_collations,
+                table_stats,
+                next_table_id,
+                ..
+            } => MemoryTables {
+                tables,
+                databases,
+                database_collations,
+                table_stats,
+                next_table_id,
+            },
+            CatalogInner::Persistent(_) => MemoryTables::default(),
+        }
+    }
+}
+
 impl Catalog {
     /// Creates an empty in-memory catalog.
     pub fn new() -> Self {
@@ -4455,20 +4520,28 @@ impl SharedCatalog {
         let guard = self.lock();
         // Pages and `visible_seq` are published together under `L2`.
         let visible_seq = self.mvcc.visible_seq();
-        let state = match guard.persistent_store() {
-            Some(store) => {
-                let (epoch, versions) = store.pager().register_read_view();
-                let pages = ReadViewPages {
-                    catalog: self.clone(),
-                    epoch,
-                    versions,
-                };
-                let reader = store.frozen_reader(Box::new(pages));
-                SharedReadState::Frozen(Box::new(Catalog::from_persistent_store(reader)))
-            }
+        let state = match self.frozen_pages(&guard) {
+            Some(pages) => SharedReadState::Frozen(Box::new(pages)),
             None => SharedReadState::Locked(guard),
         };
         SharedReadView { state, visible_seq }
+    }
+
+    /// The committed pages of this moment, or `None` for a catalog in memory.
+    pub(crate) fn open_frozen_pages(&self) -> Option<Catalog> {
+        self.frozen_pages(&self.lock())
+    }
+
+    fn frozen_pages(&self, catalog: &Catalog) -> Option<Catalog> {
+        let store = catalog.persistent_store()?;
+        let (epoch, versions) = store.pager().register_read_view();
+        let pages = ReadViewPages {
+            catalog: self.clone(),
+            epoch,
+            versions,
+        };
+        let reader = store.frozen_reader(Box::new(pages));
+        Some(Catalog::from_persistent_store(reader))
     }
 
     /// Per-table metadata locks. Taken before `L0`, never while holding any other lock.

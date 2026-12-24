@@ -51,6 +51,9 @@ impl QueryStore<'_> {
         table: &str,
         read: &IndexRead<'_>,
     ) -> Result<IndexBatch, SqlError> {
+        if let Some(batch) = self.elsewhere(table, |s, key| s.read_index(key, read)) {
+            return batch;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => store
                 .read_index_in_tx(*overlay, table, read)
@@ -66,6 +69,9 @@ impl QueryStore<'_> {
 
     /// Number of rows of `table`, cheaply enough to bound how much of an index is worth reading.
     fn primary_entries(&mut self, table: &str) -> Result<u64, SqlError> {
+        if let Some(count) = self.elsewhere(table, |s, key| s.primary_entries(key)) {
+            return count;
+        }
         match self {
             Self::Persistent { store, overlay, .. } => store
                 .primary_entries_in_tx(*overlay, table)
@@ -83,6 +89,13 @@ impl IndexCursor {
         store: &mut QueryStore<'_>,
         mut spec: CursorSpec,
     ) -> Result<Option<Self>, SqlError> {
+        if key_elsewhere(&spec.table).is_some() {
+            return Ok((!store.has_changes(&spec.table)?).then_some(Self {
+                spec,
+                done: false,
+                merge: None,
+            }));
+        }
         let changes = store.snapshot_change_flags(&spec.table)?;
         let Some((table_id, has_local, has_history, snap)) =
             changes.filter(|&(_, local, history, _)| local || history)
@@ -1522,12 +1535,7 @@ fn shown_read(store: &mut QueryStore<'_>, q: &Select<'_>) -> Result<Option<Read>
         Some(Summary::Values(_, plan)) => Some(Read::SkipScan(plan)),
     };
     // With uncommitted or newer versions of its rows the table is not skip-scanned.
-    if matches!(read, Some(Read::SkipScan(_)))
-        && matches!(
-            store.snapshot_change_flags(&q.table().table_name)?,
-            Some((_, local, history, _)) if local || history
-        )
-    {
+    if matches!(read, Some(Read::SkipScan(_))) && store.has_changes(&q.table().table_name)? {
         return Ok(None);
     }
     Ok(read)
