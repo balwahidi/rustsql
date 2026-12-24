@@ -16871,6 +16871,28 @@ fn binary_width(arg: &Expr<'_>, scope: Option<&QueryScope>) -> Option<u32> {
     }
 }
 
+/// A `?` in a place that takes a whole number. Drivers also send one as a double or a string.
+fn whole_parameter<'v>(expr: &Expr<'_>, v: EvalValue<'v>) -> Result<EvalValue<'v>, SqlError> {
+    if !matches!(expr.kind, ExprKind::Placeholder(..)) {
+        return Ok(v);
+    }
+    let n = match &v {
+        EvalValue::Float(f) if f.fract() == 0.0 && f.abs() < 9e18 => Some(*f as i128),
+        EvalValue::Float(_) => None,
+        EvalValue::Text(s) => s.parse::<i128>().ok(),
+        _ => return Ok(v),
+    };
+    n.map(EvalValue::Int).ok_or_else(|| {
+        SqlError::new(
+            ErrorCategory::TypeError,
+            1210,
+            "HY000",
+            "Incorrect arguments to mysqld_stmt_execute".to_owned(),
+            Some(expr.span),
+        )
+    })
+}
+
 /// The argument of `NTILE` or `NTH_VALUE`: a positive integer known before the rows are read,
 /// or `NULL`.
 fn positive_argument(
@@ -16894,7 +16916,7 @@ fn positive_argument(
     ) {
         return Err(wrong());
     }
-    match eval_expr_with_upsert(
+    let value = eval_expr_with_upsert(
         arg,
         None,
         EvalSource::Row(&[]),
@@ -16904,7 +16926,8 @@ fn positive_argument(
         "field list",
         None,
         None,
-    )? {
+    )?;
+    match whole_parameter(arg, value)? {
         EvalValue::Null => Ok(None),
         EvalValue::Int(n) if n > 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
         EvalValue::UInt(n) if n > 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
@@ -29369,7 +29392,7 @@ fn eval_rows_offset(
         params,
         "window frame",
     )?;
-    let n = match ev {
+    let n = match whole_parameter(expr, ev)? {
         EvalValue::Null => {
             return Err(SqlError::window_frame_error(
                 "Window frame offset cannot be NULL",

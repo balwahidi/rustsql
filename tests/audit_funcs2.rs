@@ -514,3 +514,26 @@ fn encryption_compression_and_strings() {
         ],
     );
 }
+
+/// Drivers send a whole number as a double or a string.
+#[test]
+fn whole_numbers_of_windows_as_parameters() {
+    let mut s = Session::new();
+    for sql in [
+        "CREATE TABLE w (x INT PRIMARY KEY)",
+        "INSERT INTO w VALUES (1),(2),(4)",
+    ] {
+        s.execute_one(sql).unwrap();
+    }
+    let rows = "SELECT SUM(x) OVER (ORDER BY x ROWS ? PRECEDING) FROM w";
+    let tile = "SELECT NTILE(?) OVER (ORDER BY x) FROM w";
+    let text = || Value::Text("2".into());
+    for (sql, param) in [(rows, Value::Float(1.0)), (tile, text())] {
+        s.execute_with_params(sql, &[param])
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    }
+    let e = s
+        .execute_with_params(tile, &[Value::Float(1.5)])
+        .unwrap_err();
+    assert_eq!(e.errno, 1210);
+}
