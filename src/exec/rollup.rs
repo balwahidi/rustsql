@@ -92,10 +92,10 @@ fn group_keys<'a>(stmt: &SelectStmt<'a>) -> Vec<Expr<'a>> {
 
 /// Rewrites `expr` for the level at which `rolled` keys are left out.
 fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<(), SqlError> {
-    let is_rolled = |e: &Expr<'a>| {
-        keys[keys.len() - rolled..]
-            .iter()
-            .any(|key| same_expr(key, e))
+    // Whether a key is left out, or `None` if `e` is not a key.
+    let rolled_key = |e: &Expr<'a>| {
+        let at = keys.iter().position(|key| same_expr(key, e))?;
+        Some(at >= keys.len() - rolled)
     };
     match &expr.kind {
         ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => return Ok(()),
@@ -108,7 +108,7 @@ fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<
         ExprKind::FuncCall { name, args } if name.eq_ignore_ascii_case("GROUPING") => {
             let mut bits = 0i128;
             for (i, arg) in args.iter().enumerate() {
-                if !keys.iter().any(|key| same_expr(key, arg)) {
+                let Some(is_rolled) = rolled_key(arg) else {
                     return Err(SqlError::new(
                         ErrorCategory::TypeError,
                         3602,
@@ -119,8 +119,8 @@ fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<
                         ),
                         Some(arg.span),
                     ));
-                }
-                bits = (bits << 1) | i128::from(is_rolled(arg));
+                };
+                bits = (bits << 1) | i128::from(is_rolled);
             }
             if args.is_empty() || args.len() > 63 {
                 return Err(SqlError::syntax(
@@ -133,11 +133,15 @@ fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<
         }
         _ => {}
     }
-    if is_rolled(expr) {
-        expr.kind = ExprKind::NullLit;
-        return Ok(());
+    match rolled_key(expr) {
+        Some(true) => {
+            expr.kind = ExprKind::NullLit;
+            Ok(())
+        }
+        // `-a` keeps its value at a level that groups by it and leaves out `a`.
+        Some(false) => Ok(()),
+        None => expr.for_each_child_mut(&mut |child| rewrite(child, keys, rolled)),
     }
-    expr.for_each_child_mut(&mut |child| rewrite(child, keys, rolled))
 }
 
 /// `stmt` grouping by all but the last `rolled` keys, without what applies to the merged rows.
