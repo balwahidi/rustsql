@@ -83,6 +83,18 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 
 ---
 
+### Comparing and converting values of different types
+
+Comparisons and conversions between strings, numbers, dates, times, `YEAR`, `ENUM`, `SET`, `BIT`, `JSON` and hex literals follow MySQL 8.4: a string next to a number is read as `DOUBLE` (warning `1292` if only a part of it is a number, an error in a statement that writes in strict mode), a constant next to a date column is read as a date, and indexes give the same rows as a table scan. `INSERT` accepts the relaxed date and time formats of MySQL. Known differences:
+
+- `BETWEEN` whose three operands are a mix of a date, time, `ENUM`, `SET` or `JSON` value with numbers and strings.
+- A constant string that is no date fails with `1525` only when a row is compared with it, not when the statement is prepared; dates with a zero month or day do not exist.
+- MySQL's answers for a `BIT` or `YEAR` column can depend on whether an index is used; RustSQL gives the answer of the table scan.
+- A `TIME` or binary column next to a string or number column in `IN (SELECT ...)` or a join, and `JSON` next to a number, date or hex literal.
+- `IN (SELECT ...)` between a string column and a number column compares every pair, so it is slow on large sets; joins hash them.
+- A bare `?` in the select list keeps the type of the value that is bound, and `LIMIT ?` rejects `NULL` and text that is no number.
+- `LIMIT` inside an `IN`, `ANY` or `ALL` subquery, which MySQL refuses with `1235`, is answered; so is a subquery that reads the table being updated, which MySQL refuses with `1093`.
+
 ## 3. SQL Statements & Clauses
 
 ### Multi-Database DDL

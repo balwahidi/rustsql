@@ -4519,7 +4519,7 @@ pub fn coerce_for_column(
                     let raw = eval_as_f64(&val)
                         .and_then(convert::time_of_number)
                         .unwrap_or(0);
-                    convert::round_to_fsp(raw, col.temporal_fsp)
+                    truncate_time_us_to_fsp(raw, col.temporal_fsp)
                 }
                 EvalValue::Text(ref s) => {
                     let raw = parse_time_str(s).map_err(|reason| {
@@ -4538,7 +4538,7 @@ pub fn coerce_for_column(
                             )
                         }
                     })?;
-                    convert::round_to_fsp(raw, col.temporal_fsp)
+                    truncate_time_us_to_fsp(raw, col.temporal_fsp)
                 }
                 _ => {
                     return Err(SqlError::new(
@@ -4597,10 +4597,7 @@ pub fn coerce_for_column(
             None => Err(incorrect_temporal("date", &val, col, row_num)),
         },
         ColumnType::DateTime | ColumnType::Timestamp => {
-            let Some(us) = convert::stored_moment(&val)
-                .map(|us| convert::round_to_fsp(us, col.temporal_fsp))
-                .filter(|&us| us < END_OF_TIME_US)
-            else {
+            let Some(us) = convert::stored_moment(&val).filter(|&us| us < END_OF_TIME_US) else {
                 return Err(incorrect_temporal("datetime", &val, col, row_num));
             };
             if col.col_type == ColumnType::Timestamp

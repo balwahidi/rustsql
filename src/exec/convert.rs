@@ -854,13 +854,6 @@ pub(super) fn between_operands<'a>(
 // Values stored in date and time columns
 // ---------------------------------------------------------------------------
 
-/// Rounds microseconds to `fsp` fraction digits, half away from zero, as a column stores them.
-pub(super) fn round_to_fsp(micros: i64, fsp: u8) -> i64 {
-    let step = 10i64.pow(u32::from(6u8.saturating_sub(fsp)));
-    let half = if micros < 0 { -(step / 2) } else { step / 2 };
-    micros.saturating_add(half) / step * step
-}
-
 /// The date and time that a string or a number gives a column. `None` if it is none, or if only a
 /// part of it could be read.
 pub(super) fn stored_moment(value: &EvalValue<'_>) -> Option<i64> {

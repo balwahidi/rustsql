@@ -186,29 +186,6 @@ fn assert_hash_join_oracle_eq(session: &mut Session, sql: &str, backend: &str) -
     opt_rows
 }
 
-fn assert_hash_join_oracle_err(session: &mut Session, sql: &str, backend: &str) {
-    session.config_mut().force_full_scan = false;
-    let opt_err = match session.execute_one(sql) {
-        Ok(out) => panic!("[{backend}] expected error (opt) for `{sql}`, got {out:?}"),
-        Err(err) => err,
-    };
-    session.config_mut().force_full_scan = true;
-    let scan_err = match session.execute_one(sql) {
-        Ok(out) => panic!("[{backend}] expected error (full_scan) for `{sql}`, got {out:?}"),
-        Err(err) => err,
-    };
-    session.config_mut().force_full_scan = false;
-
-    assert_eq!(
-        opt_err.errno, scan_err.errno,
-        "[{backend}] error parity mismatch for `{sql}`: opt={opt_err:?} vs scan={scan_err:?}"
-    );
-    assert_eq!(
-        opt_err.category, scan_err.category,
-        "[{backend}] error category mismatch for `{sql}`: opt={opt_err:?} vs scan={scan_err:?}"
-    );
-}
-
 fn assert_explain_uses_hash_join(session: &mut Session, select_sql: &str, backend: &str) {
     session.config_mut().force_full_scan = false;
     let exp_sql = format!("EXPLAIN {select_sql}");
@@ -578,8 +555,7 @@ fn hash_join_differential_oracle_all_types_and_join_kinds() {
             "[{backend}] TEXT == BLOB match"
         );
 
-        // VARCHAR vs INT: numeric string matches equally on both paths, non-numeric string
-        // raises the exact same runtime TypeError on both paths!
+        // VARCHAR vs INT: strings match as numbers, equally on both paths.
         exec_ok(s, "CREATE TABLE vc_num (id INT PRIMARY KEY, k VARCHAR(16))");
         exec_ok(s, "CREATE TABLE vc_bad (id INT PRIMARY KEY, k VARCHAR(16))");
         exec_ok(s, "INSERT INTO vc_num VALUES (1, '1'), (2, '2'), (3, NULL)");
@@ -589,7 +565,8 @@ fn hash_join_differential_oracle_all_types_and_join_kinds() {
             "SELECT vc_num.id, int1_t.id FROM vc_num JOIN int1_t ON vc_num.k = int1_t.k",
             backend,
         );
-        assert_hash_join_oracle_err(
+        // MySQL reads 'not_a_number' as 0 with a warning, so it matches the key 0.
+        assert_hash_join_oracle_eq(
             s,
             "SELECT vc_bad.id, int1_t.id FROM vc_bad JOIN int1_t ON vc_bad.k = int1_t.k",
             backend,
