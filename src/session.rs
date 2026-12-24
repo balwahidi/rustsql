@@ -23389,12 +23389,27 @@ fn existing_table(
     })
 }
 
+/// A table of InnoDB has at most 1,017 columns.
+fn check_column_count(columns: usize) -> Result<(), SqlError> {
+    if columns > 1_017 {
+        return Err(SqlError::new(
+            ErrorCategory::LimitExceeded,
+            1117,
+            "HY000",
+            "Too many columns",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 fn validate_create_table_local<'a>(
     stmt: &CreateTableStmt<'a>,
     db_coll: Collation,
     ctx: EvalCtx<'_>,
 ) -> Result<(TableSchema, Vec<ForeignKeyAst<'a>>), SqlError> {
     validate_table_name(stmt.table.table_name(), Some(stmt.table.span()))?;
+    check_column_count(stmt.columns.len())?;
     let mut seen_cols: Vec<String> = Vec::with_capacity(stmt.columns.len());
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(stmt.columns.len());
     let mut column_defaults: Vec<Option<Value>> = Vec::with_capacity(stmt.columns.len());
@@ -25379,6 +25394,7 @@ fn exec_alter_table_action_persistent(
                 Ok(0)
             }
             AlterTableAction::AddColumn(col_ast) => {
+                check_column_count(schema.columns.len() + 1)?;
                 let col_name = col_ast.name.name.as_ref();
                 if schema.find_column(col_name).is_some() {
                     return Err(SqlError::duplicate_column(
@@ -26440,6 +26456,7 @@ fn exec_alter_table_action_in_memory(
                 Ok(0)
             }
             AlterTableAction::AddColumn(col_ast) => {
+                check_column_count(schema.columns.len() + 1)?;
                 let col_name = col_ast.name.name.as_ref();
                 if schema.find_column(col_name).is_some() {
                     return Err(SqlError::duplicate_column(

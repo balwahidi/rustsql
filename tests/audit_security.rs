@@ -596,3 +596,22 @@ fn outfile_is_not_readable_for_everyone() {
     }
     assert_eq!(mode(&out.join("one.txt")), 0o640);
 }
+
+/// InnoDB's limit. Without one, the check for equal names takes time quadratic in a number that the
+/// client chooses.
+#[test]
+fn a_table_has_at_most_1017_columns() {
+    let mut s = Session::with_shared_catalog(SessionConfig::default(), SharedCatalog::new());
+    let columns = |n: usize| {
+        let columns: Vec<String> = (0..n).map(|i| format!("c{i} INT")).collect();
+        columns.join(", ")
+    };
+    ok(&mut s, "CREATE DATABASE d");
+    ok(&mut s, &format!("CREATE TABLE d.t ({})", columns(1017)));
+    for sql in [
+        "ALTER TABLE d.t ADD COLUMN x INT",
+        &format!("CREATE TABLE d.u ({})", columns(1018)),
+    ] {
+        denied(&mut s, sql, 1117, "Too many columns");
+    }
+}
