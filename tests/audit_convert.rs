@@ -187,6 +187,17 @@ fn keys_are_found_with_constants_of_other_types() {
 }
 
 #[test]
+fn a_string_with_a_date_keeps_it_and_a_column_may_be_named_by_a_string() {
+    check(&[
+        (
+            "SELECT ADDTIME('2024-03-15 13:45:30', '1:00:00') = '2024-03-15 14:45:30'",
+            "1",
+        ),
+        ("SELECT 5 AS 'quoted alias'", "5"),
+    ]);
+}
+
+#[test]
 fn dates_and_times_are_stored_from_the_formats_mysql_reads() {
     check(&[
         ("CREATE TABLE t (i INT, d DATE, dt DATETIME, tm TIME)", "OK"),

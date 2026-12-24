@@ -43,8 +43,8 @@ use crate::explain::{
     render_explain_tree,
 };
 use crate::hash_join::{
-    HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, should_use_top_k,
-    top_k_sort_in_place,
+    HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, numeric_join_domain,
+    should_use_top_k, top_k_sort_in_place,
 };
 use crate::json::{
     JsonKey, JsonModifyMode, JsonValue, json_compare, json_compare_str, json_contains,
@@ -415,6 +415,11 @@ fn extract_raw_col_filter_for_table(
 }
 
 #[inline]
+/// The number that a string stands for next to a number.
+pub(crate) fn string_as_double(text: &str) -> f64 {
+    convert::number_prefix(text).value
+}
+
 fn value_matches_hash_domain(domain: HashJoinDomain, val: &Value) -> bool {
     match val {
         Value::Null => true,
@@ -437,6 +442,7 @@ fn value_matches_hash_domain(domain: HashJoinDomain, val: &Value) -> bool {
             HashJoinDomain::Bytes => matches!(val, Value::Bytes(_) | Value::Text(_)),
             HashJoinDomain::Temporal => matches!(val, Value::Date(_) | Value::DateTime(_)),
             HashJoinDomain::Time => matches!(val, Value::Time(_)),
+            HashJoinDomain::Numeric => !matches!(val, Value::Bytes(_)),
         },
     }
 }
@@ -15357,6 +15363,14 @@ fn eval_scalar_func<'a>(
             } else {
                 -delta
             };
+            // A string that starts with a date stays a date and a time.
+            let v1 = match convert::string_of(&v1) {
+                Some(text) if text.trim().trim_start_matches('-').contains('-') => {
+                    convert::parse_moment(&text)
+                        .map_or(v1, |moment| EvalValue::DateTime(moment.micros))
+                }
+                _ => v1,
+            };
             match v1 {
                 EvalValue::DateTime(dt) => Ok(EvalValue::DateTime(dt.saturating_add(signed_delta))),
                 EvalValue::Date(d) => Ok(EvalValue::DateTime(
@@ -20351,12 +20365,15 @@ fn plan_join_step<'a>(
                 inner_coll_opt.map_or(Collation::Utf8mb4Bin, |d| d.collation),
                 inner_coll_opt.map_or(Coercibility::Implicit, |d| d.coercibility),
             )
+            .or_else(|| numeric_join_domain(outer_type, inner_type))
         {
+            // Equal keys of this domain do not show that the term is true.
+            let lossy = domain == HashJoinDomain::Numeric;
             let duplicate_exact = outer_col_global.is_some()
                 && hash_keys.iter().any(|k| {
                     k.inner_col_idx == local_idx && k.outer_col_global == outer_col_global
                 });
-            if duplicate_exact {
+            if duplicate_exact && !lossy {
                 if let Some(w_idx) = from_where_idx {
                     from_where_terms.push(w_idx);
                 } else {
@@ -20374,7 +20391,8 @@ fn plan_join_step<'a>(
                     inner_label,
                     from_where: !from_on,
                 });
-                if let Some(w_idx) = from_where_idx {
+                if lossy {
+                } else if let Some(w_idx) = from_where_idx {
                     from_where_terms.push(w_idx);
                 } else {
                     on_keys_matched_count += 1;

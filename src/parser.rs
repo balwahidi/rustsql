@@ -433,6 +433,24 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The name of a column of a result, which may also be written as a string.
+    fn try_parse_column_alias(&mut self) -> Result<Option<Ident<'a>>, SqlError> {
+        let after_as = self.consume_kw("AS")?;
+        if let TokenKind::StrLit(name) = &self.current.kind {
+            let alias = Ident {
+                name: name.clone(),
+                quoted: true,
+                span: self.current.span,
+            };
+            self.advance()?;
+            return Ok(Some(alias));
+        }
+        if after_as {
+            return self.parse_ident().map(Some);
+        }
+        self.try_parse_optional_alias()
+    }
+
     fn parse_stmt(&mut self) -> Result<Statement<'a>, SqlError> {
         match self.current.kind {
             TokenKind::Word(w) if self.word_starts_query(w) => self.parse_query_statement(),
@@ -2103,7 +2121,7 @@ impl<'a> Parser<'a> {
                                 let expr = self.parse_expr_with_lhs(lhs)?;
                                 let item_end = expr.span.end;
                                 let raw_text = self.lexer.source()[item_start..item_end].trim();
-                                let alias = self.try_parse_optional_alias()?;
+                                let alias = self.try_parse_column_alias()?;
                                 projection.push(SelectProjectionItem::Expr {
                                     expr,
                                     alias,
@@ -2129,7 +2147,7 @@ impl<'a> Parser<'a> {
                             let expr = self.parse_expr_with_lhs(lhs)?;
                             let item_end = expr.span.end;
                             let raw_text = self.lexer.source()[item_start..item_end].trim();
-                            let alias = self.try_parse_optional_alias()?;
+                            let alias = self.try_parse_column_alias()?;
                             projection.push(SelectProjectionItem::Expr {
                                 expr,
                                 alias,
@@ -2142,7 +2160,7 @@ impl<'a> Parser<'a> {
                     let expr = self.parse_expr()?;
                     let item_end = expr.span.end;
                     let raw_text = self.lexer.source()[item_start..item_end].trim();
-                    let mut alias = self.try_parse_optional_alias()?;
+                    let mut alias = self.try_parse_column_alias()?;
                     if alias.is_none()
                         && matches!(expr.kind, ExprKind::StrLit(_))
                         && let Some((end, first)) = &self.joined_literal

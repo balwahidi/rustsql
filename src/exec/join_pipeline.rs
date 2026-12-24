@@ -1552,7 +1552,9 @@ pub(super) fn run_join<'q>(
                     from_where_terms,
                 } => {
                     let mut rows = load(env, &mut build, &mut stats)?;
-                    let float = keys.iter().any(|k| k.domain == HashJoinDomain::Float);
+                    let float = keys.iter().any(|k| {
+                        matches!(k.domain, HashJoinDomain::Float | HashJoinDomain::Numeric)
+                    });
                     let typed_inner = !float && is_typed_table(bt);
                     let mut build_cols: Vec<usize> = keys.iter().map(|k| k.inner_col_idx).collect();
                     let mut probe_cols: Option<Vec<usize>> =
