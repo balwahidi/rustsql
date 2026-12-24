@@ -713,13 +713,8 @@ fn import_reports_what_it_cannot_load() {
         BEFORE INSERT ON `t` FOR EACH ROW BEGIN SET @a = 1; SET @b = 2; END */;;\n\
         DELIMITER ;\n";
     let mut session = Session::new();
-    let err = import_logical_sql(&mut session, trigger).unwrap_err();
-    assert!(err.message.contains("line 3: TRIGGER"), "{err}");
-    assert!(err.message.contains("--skip-triggers"), "{err}");
-    assert!(
-        session.execute_one("SELECT * FROM t").is_err(),
-        "nothing ran"
-    );
+    import_logical_sql(&mut session, trigger).unwrap();
+    assert!(session.execute_one("INSERT INTO t VALUES (1)").is_ok());
 
     for (sql, what) in [
         (

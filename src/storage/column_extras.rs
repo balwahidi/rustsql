@@ -1,4 +1,5 @@
-//! The catalog section (V11+) for columns that have a `ColumnExtra`.
+//! The catalog TLV section for `ON UPDATE CURRENT_TIMESTAMP` and `DEFAULT (expr)`. Column
+//! comments are in their own section.
 
 use std::collections::BTreeMap;
 
@@ -8,10 +9,17 @@ use crate::catalog::ColumnExtra;
 const ON_UPDATE_NOW: u8 = 1;
 const HAS_DEFAULT_EXPR: u8 = 2;
 
+fn has_attrs(extra: &ColumnExtra) -> bool {
+    extra.on_update_now || extra.default_expr.is_some()
+}
+
 pub(super) fn any(entries: &BTreeMap<String, CatalogEntry>) -> bool {
-    entries
-        .values()
-        .any(|e| e.schema.columns.iter().any(|c| c.extra.is_some()))
+    entries.values().any(|e| {
+        e.schema
+            .columns
+            .iter()
+            .any(|c| c.extra.as_deref().is_some_and(has_attrs))
+    })
 }
 
 fn put_text(out: &mut Vec<u8>, text: &str) -> Result<(), StorageError> {
@@ -37,6 +45,7 @@ pub(super) fn encode(
                 .iter()
                 .enumerate()
                 .filter_map(move |(i, c)| c.extra.as_deref().map(|extra| (key, i, extra)))
+                .filter(|(_, _, extra)| has_attrs(extra))
         })
         .collect();
     out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
@@ -54,7 +63,6 @@ pub(super) fn encode(
         if let Some(expr) = &extra.default_expr {
             put_text(out, expr)?;
         }
-        put_text(out, &extra.comment)?;
     }
     Ok(())
 }
@@ -103,16 +111,13 @@ pub(super) fn decode(
         } else {
             None
         };
-        let comment = text()?;
         let column = entries
             .get_mut(&key)
             .and_then(|e| e.schema.columns.get_mut(index))
             .ok_or_else(corrupt)?;
-        column.extra = Some(Box::new(ColumnExtra {
-            on_update_now: flags & ON_UPDATE_NOW != 0,
-            default_expr,
-            comment,
-        }));
+        let extra = column.extra.get_or_insert_with(Default::default);
+        extra.on_update_now = flags & ON_UPDATE_NOW != 0;
+        extra.default_expr = default_expr;
     }
     Ok(())
 }
@@ -143,26 +148,26 @@ mod tests {
     }
 
     #[test]
-    fn only_tables_with_extras_need_the_new_catalog_version() {
+    fn extras_are_read_back() {
         assert_eq!(
             version_and_comment("plain", "CREATE TABLE t (a INT)"),
-            (10, String::new())
+            (12, String::new())
         );
         assert_eq!(
             version_and_comment("comment", "CREATE TABLE t (a INT COMMENT 'x')"),
-            (11, "x".to_owned())
+            (12, "x".to_owned())
         );
     }
 
     #[test]
     fn a_newer_catalog_version_is_refused_by_name() {
-        let error = decode_catalog(&12u32.to_le_bytes(), 8, 1)
+        let error = decode_catalog(&13u32.to_le_bytes(), 8, 1)
             .err()
             .expect("refused");
         assert!(
             error
                 .to_string()
-                .contains("unsupported catalog payload version 12"),
+                .contains("unsupported catalog payload version 13"),
             "{error}"
         );
     }

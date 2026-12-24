@@ -1151,6 +1151,7 @@ fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Expr<'e>)) {
         | ExprKind::SelectRef(_)
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
+        ExprKind::MatchAgainst { query, .. } => f(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -1323,6 +1324,8 @@ impl<'c> Compiler<'c> {
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
                     | ExprKind::SelectRef(_)
+                    // Needs the index, not only the row.
+                    | ExprKind::MatchAgainst { .. }
             ) || matches!(kind, ExprKind::FuncCall { name, args }
                 if functions::is_volatile(name, args.len()))
         });
@@ -1359,6 +1362,8 @@ impl<'c> Compiler<'c> {
                     | ExprKind::QuantifiedSubquery { .. }
                     | ExprKind::DefaultVal
                     | ExprKind::SelectRef(_)
+                    // Needs the index, not only the row.
+                    | ExprKind::MatchAgainst { .. }
             )
         }) && collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new())
             .is_ok()
@@ -2421,6 +2426,10 @@ pub(super) fn scan_base_table<'e>(
     text: Option<TextOutput<'_>>,
     env: Env<'_>,
 ) -> Result<Option<Scanned<'e>>, SqlError> {
+    // Virtual columns are computed when rows are decoded, which the compiled scan skips.
+    if scan.bt.schema.has_virtual_column() {
+        return Ok(None);
+    }
     let is_table_scan = matches!(
         scan.method,
         AccessMethod::FullScan | AccessMethod::CoveringPkScan | AccessMethod::PrimaryRange { .. }
@@ -2561,6 +2570,10 @@ pub(super) fn read_table(
     terms: &[&Expr<'_>],
     env: Env<'_>,
 ) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
+    // Virtual columns are computed when rows are decoded, which the compiled scan skips.
+    if scan.bt.schema.has_virtual_column() {
+        return Ok(None);
+    }
     let compiler = Compiler::new(env);
     let Some(filter) = compiler.filter(None, terms) else {
         return Ok(None);

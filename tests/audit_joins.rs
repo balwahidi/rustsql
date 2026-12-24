@@ -73,7 +73,7 @@ fn join_result_over_the_memory_limit_fails_instead_of_growing() {
             Ok(QueryOutput::Rows { rows, .. }) => panic!("{sql}: returned {} rows", rows.len()),
             Ok(other) => panic!("{sql}: {other:?}"),
         };
-        assert_eq!((err.errno, err.sqlstate), (1038, "HY001"), "{sql}: {err:?}");
+        assert_eq!((err.errno, err.sqlstate.as_ref()), (1038, "HY001"), "{sql}: {err:?}");
         assert!(err.message.contains("memory"), "{sql}: {err:?}");
     }
     // The session is usable afterwards and the charge was released.
@@ -413,7 +413,7 @@ fn rows_that_a_statement_keeps_count_for_its_memory_limit() {
             Ok(QueryOutput::Rows { rows, .. }) => panic!("{sql}: returned {} rows", rows.len()),
             Ok(other) => panic!("{sql}: {other:?}"),
         };
-        assert_eq!((err.errno, err.sqlstate), (1038, "HY001"), "{sql}: {err:?}");
+        assert_eq!((err.errno, err.sqlstate.as_ref()), (1038, "HY001"), "{sql}: {err:?}");
     }
     assert_eq!(text(&rows(&mut s, "SELECT COUNT(*) FROM t")), ["100"]);
 }
@@ -455,7 +455,7 @@ fn check_table_limit(mut s: Session) {
         format!("DELETE t1 FROM {}", tables(1, 62)),
     ] {
         let err = s.execute_one(&sql).expect_err(&sql);
-        assert_eq!((err.errno, err.sqlstate), (1116, "HY000"), "{sql}: {err:?}");
+        assert_eq!((err.errno, err.sqlstate.as_ref()), (1116, "HY000"), "{sql}: {err:?}");
     }
 }
 

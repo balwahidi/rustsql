@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::catalog::ViewDef;
+use crate::catalog::{TriggerDef, ViewDef};
 use crate::collation::Collation;
 use crate::stats::TableStats;
 use crate::storage::CatalogEntry;
@@ -171,6 +171,7 @@ struct StatementSavepoint {
     prev_superblock_dirty: bool,
     prev_entries: Arc<BTreeMap<String, CatalogEntry>>,
     prev_views: Arc<BTreeMap<String, ViewDef>>,
+    prev_triggers: Arc<BTreeMap<String, TriggerDef>>,
     prev_databases: Arc<BTreeSet<String>>,
     prev_database_collations: Arc<BTreeMap<String, Collation>>,
     prev_table_stats: Arc<BTreeMap<String, TableStats>>,
@@ -194,6 +195,7 @@ pub struct OverlaySavepoint {
     superblock_dirty: bool,
     staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
     staged_views: Arc<BTreeMap<String, ViewDef>>,
+    staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     staged_databases: Arc<BTreeSet<String>>,
     staged_database_collations: Arc<BTreeMap<String, Collation>>,
     staged_table_stats: Arc<BTreeMap<String, TableStats>>,
@@ -214,6 +216,7 @@ pub struct TxOverlay {
     pub superblock_dirty: bool,
     pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
     pub staged_views: Arc<BTreeMap<String, ViewDef>>,
+    pub staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     pub staged_databases: Arc<BTreeSet<String>>,
     pub staged_database_collations: Arc<BTreeMap<String, Collation>>,
     pub staged_table_stats: Arc<BTreeMap<String, TableStats>>,
@@ -233,6 +236,7 @@ impl TxOverlay {
         base_superblock: Superblock,
         base_entries: Arc<BTreeMap<String, CatalogEntry>>,
         base_views: Arc<BTreeMap<String, ViewDef>>,
+        base_triggers: Arc<BTreeMap<String, TriggerDef>>,
         base_databases: Arc<BTreeSet<String>>,
         base_database_collations: Arc<BTreeMap<String, Collation>>,
         base_table_stats: Arc<BTreeMap<String, TableStats>>,
@@ -248,6 +252,7 @@ impl TxOverlay {
             superblock_dirty: false,
             staged_entries: base_entries,
             staged_views: base_views,
+            staged_triggers: base_triggers,
             staged_databases: base_databases,
             staged_database_collations: base_database_collations,
             staged_table_stats: base_table_stats,
@@ -276,6 +281,7 @@ impl TxOverlay {
             prev_superblock_dirty: self.superblock_dirty,
             prev_entries: Arc::clone(&self.staged_entries),
             prev_views: Arc::clone(&self.staged_views),
+            prev_triggers: Arc::clone(&self.staged_triggers),
             prev_databases: Arc::clone(&self.staged_databases),
             prev_database_collations: Arc::clone(&self.staged_database_collations),
             prev_table_stats: Arc::clone(&self.staged_table_stats),
@@ -313,6 +319,7 @@ impl TxOverlay {
         self.superblock_dirty = sp.prev_superblock_dirty;
         self.staged_entries = sp.prev_entries;
         self.staged_views = sp.prev_views;
+        self.staged_triggers = sp.prev_triggers;
         self.staged_databases = sp.prev_databases;
         self.staged_database_collations = sp.prev_database_collations;
         self.staged_table_stats = sp.prev_table_stats;
@@ -340,6 +347,7 @@ impl TxOverlay {
             superblock_dirty: self.superblock_dirty,
             staged_entries: Arc::clone(&self.staged_entries),
             staged_views: Arc::clone(&self.staged_views),
+            staged_triggers: Arc::clone(&self.staged_triggers),
             staged_databases: Arc::clone(&self.staged_databases),
             staged_database_collations: Arc::clone(&self.staged_database_collations),
             staged_table_stats: Arc::clone(&self.staged_table_stats),
@@ -359,6 +367,7 @@ impl TxOverlay {
         self.superblock_dirty = sp.superblock_dirty;
         self.staged_entries = Arc::clone(&sp.staged_entries);
         self.staged_views = Arc::clone(&sp.staged_views);
+        self.staged_triggers = Arc::clone(&sp.staged_triggers);
         self.staged_databases = Arc::clone(&sp.staged_databases);
         self.staged_database_collations = Arc::clone(&sp.staged_database_collations);
         self.staged_table_stats = Arc::clone(&sp.staged_table_stats);

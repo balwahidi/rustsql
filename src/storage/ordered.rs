@@ -7,7 +7,9 @@ use std::ops::Bound;
 use super::*;
 use crate::catalog::Table;
 use crate::storage::btree::{ScanBounds, ScanStep};
-use crate::storage::format::{decode_index_col, decode_row_projected, next_prefix_key};
+use crate::storage::format::{
+    decode_index_col, decode_row_projected, decode_secondary_index_key, next_prefix_key,
+};
 
 /// Whether a stored row, given in its encoded form, may be wanted.
 pub(crate) type RowTest<'a> = &'a dyn Fn(&[u8], &[ColumnDef]) -> bool;
@@ -412,9 +414,16 @@ pub(crate) fn read_index_in_memory(
         take(batch, key, row)
     };
     batch.skipped = match (read.index, &table.pk_map) {
-        (Some(i), _) => walk_memory(&table.secondary_indexes[i], read, |key, ()| {
-            take_entry(&mut batch, key, &[])
-        })?,
+        (Some(i), _) => {
+            // Only plain indexes are read in order, and those are B-trees.
+            let Some(tree) = table.secondary_indexes[i].as_btree() else {
+                return Err(StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: "ordered read of an index that is not a B-tree".to_owned(),
+                });
+            };
+            walk_memory(tree, read, |key, ()| take_entry(&mut batch, key, &[]))?
+        }
         (None, Some(pk_map)) => {
             walk_memory(pk_map, read, |key, rid| take_entry(&mut batch, key, rid))?
         }

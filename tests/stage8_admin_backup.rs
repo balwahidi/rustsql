@@ -831,8 +831,8 @@ fn logical_dump_import_roundtrip_and_unsupported_clause_rejection() {
 CREATE TABLE should_not_exist (id INT PRIMARY KEY);\n\
 /*!50003 SET @OLD_SQL_MODE=@@SQL_MODE */;\n\
 LOCK TABLES `should_not_exist` WRITE;\n\
-CREATE TABLE legacy (id INT PRIMARY KEY, body VARCHAR(64), FULLTEXT KEY ft_body (body)) ENGINE=MyISAM;\n\
-CREATE TRIGGER trg_audit AFTER INSERT ON should_not_exist FOR EACH ROW INSERT INTO legacy VALUES (1, 'x');\n\
+CREATE TABLE legacy (id INT PRIMARY KEY, body VARCHAR(64), SPATIAL KEY sp_body (body)) ENGINE=MyISAM;\n\
+ALTER TRIGGER trg_audit;\n\
 ALTER VIEW v_legacy AS SELECT id FROM legacy;\n\
 CREATE PROCEDURE sp_noop() BEGIN END;\n\
 CREATE FUNCTION fn_one() RETURNS INT RETURN 1;\n\
@@ -851,7 +851,7 @@ CREATE TABLE geo (id INT PRIMARY KEY, g VARCHAR(16), SPATIAL INDEX sp_g (g)) PAR
         clauses.iter().all(|&(_, line)| line != 2 && line != 3),
         "clauses={clauses:?}"
     );
-    assert!(clauses.contains(&("FULLTEXT", 4)), "clauses={clauses:?}");
+    assert!(clauses.contains(&("SPATIAL", 4)), "clauses={clauses:?}");
     assert!(
         clauses.contains(&("ENGINE=MyISAM", 4)),
         "clauses={clauses:?}"
@@ -1083,14 +1083,14 @@ INSERT INTO ledger (id, acct_id, tag) VALUES (10, 1, 'pay'), (11, 2, 'fee');\n";
     // Bad dump rejected by CLI `--check-only`!
     fs::write(
         &bad_dump_file,
-        "CREATE TABLE x (id INT PRIMARY KEY) ENGINE=MyISAM;\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW SELECT 1;\n",
+        "CREATE TABLE x (id INT PRIMARY KEY) ENGINE=MyISAM;\nCREATE PROCEDURE sp_noop() BEGIN END;\n",
     )
     .unwrap();
     let bad_imp_check = run_cli(&["import", "--check-only", "--input", bad_dump_str], None);
     assert!(!bad_imp_check.status.success());
     let bad_imp_stdout = String::from_utf8(bad_imp_check.stdout).unwrap();
     assert!(bad_imp_stdout.contains("ENGINE=MyISAM"));
-    assert!(bad_imp_stdout.contains("TRIGGER"));
+    assert!(bad_imp_stdout.contains("PROCEDURE"));
 
     // 7. Corrupt DB copy: `check` fails closed AND `doctor` flags CORRUPT_STORAGE read-only without mutating!
     fs::copy(

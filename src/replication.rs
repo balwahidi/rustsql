@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -28,7 +28,7 @@ use rustls::{
 use rustls_pemfile::Item;
 use rustls_pki_types::{CertificateDer, ServerName};
 
-use crate::auth::AccountStore;
+use crate::auth::{AccountStore, ClientCertInfo, ReplicationAuthError, normalize_ip};
 use crate::catalog::SharedCatalog;
 use crate::error::{ErrorCategory, SqlError};
 use crate::protocol::compute_caching_sha2_scramble;
@@ -296,6 +296,8 @@ pub struct ReplicaConfig {
     pub username: String,
     password: String,
     pub tls_ca_path: Option<PathBuf>,
+    pub tls_client_cert_path: Option<PathBuf>,
+    pub tls_client_key_path: Option<PathBuf>,
     pub replica_id: String,
 }
 
@@ -306,6 +308,8 @@ impl fmt::Debug for ReplicaConfig {
             .field("username", &self.username)
             .field("password", &"<redacted>")
             .field("tls_ca_path", &self.tls_ca_path)
+            .field("tls_client_cert_path", &self.tls_client_cert_path)
+            .field("tls_client_key_path", &self.tls_client_key_path)
             .field("replica_id", &self.replica_id)
             .finish()
     }
@@ -325,12 +329,24 @@ impl ReplicaConfig {
             username: username.into(),
             password: password.into(),
             tls_ca_path: None,
+            tls_client_cert_path: None,
+            tls_client_key_path: None,
             replica_id: id,
         }
     }
 
     pub fn with_tls_ca(mut self, path: impl Into<PathBuf>) -> Self {
         self.tls_ca_path = Some(path.into());
+        self
+    }
+
+    pub fn with_tls_client_cert(
+        mut self,
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+    ) -> Self {
+        self.tls_client_cert_path = Some(cert_path.into());
+        self.tls_client_key_path = Some(key_path.into());
         self
     }
 
@@ -342,6 +358,16 @@ impl ReplicaConfig {
 
 /// Loads a `rustls::ClientConfig` trusting only the PEM CA certificates inside `ca_path`.
 pub fn load_tls_client_config_from_ca_pem(ca_path: &Path) -> io::Result<Arc<RustlsClientConfig>> {
+    load_tls_client_config_with_ca_and_client_auth(ca_path, None, None)
+}
+
+/// Loads a `rustls::ClientConfig` trusting `ca_path` and optionally presenting a client
+/// certificate chain and private key for mTLS replication authentication.
+pub fn load_tls_client_config_with_ca_and_client_auth(
+    ca_path: &Path,
+    client_cert_path: Option<&Path>,
+    client_key_path: Option<&Path>,
+) -> io::Result<Arc<RustlsClientConfig>> {
     let pem = fs::read(ca_path)?;
     let mut reader = Cursor::new(pem);
     let mut roots = RootCertStore::empty();
@@ -361,11 +387,25 @@ pub fn load_tls_client_config_from_ca_pem(ca_path: &Path) -> io::Result<Arc<Rust
         ));
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = RustlsClientConfig::builder_with_provider(provider)
+    let builder = RustlsClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let cfg = match (client_cert_path, client_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let (certs, key) = crate::binary_proto::parse_certs_and_key_files(cert_path, key_path)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "both replica TLS client certificate and private key must be provided together",
+            ));
+        }
+    };
     Ok(Arc::new(cfg))
 }
 
@@ -394,6 +434,13 @@ impl ReplStream {
 
     fn is_tls(&self) -> bool {
         !matches!(self, Self::Plain(_))
+    }
+
+    fn peer_client_cert_info(&self) -> Option<ClientCertInfo> {
+        match self {
+            Self::ServerTls(s) => crate::binary_proto::extract_peer_client_cert_info(&s.conn),
+            Self::Plain(_) | Self::ClientTls(_) => None,
+        }
     }
 
     fn shutdown(&mut self) {
@@ -743,13 +790,33 @@ impl ReplicationServer {
         tls_config: Option<Arc<RustlsServerConfig>>,
         shutdown: Arc<AtomicBool>,
     ) -> io::Result<Self> {
+        Self::bind_on(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            max_replicas,
+            catalog,
+            accounts,
+            tls_config,
+            shutdown,
+        )
+    }
+
+    pub fn bind_on(
+        bind_ip: IpAddr,
+        port: u16,
+        max_replicas: usize,
+        catalog: SharedCatalog,
+        accounts: AccountStore,
+        tls_config: Option<Arc<RustlsServerConfig>>,
+        shutdown: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         if max_replicas == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "max_replicas must be at least 1",
             ));
         }
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+        let listener = TcpListener::bind(SocketAddr::new(bind_ip, port))?;
         let local_addr = listener.local_addr()?;
         let tls_enabled = tls_config.is_some();
         let peers: Arc<Mutex<HashMap<u64, ReplicaPeerEntry>>> =
@@ -873,7 +940,10 @@ impl ReplicationServer {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));
+        let _ = TcpStream::connect_timeout(
+            &crate::server::wakeup_connect_addr(self.local_addr),
+            Duration::from_millis(250),
+        );
         if let Some(h) = self
             .accept_thread
             .lock()
@@ -1058,30 +1128,50 @@ fn serve_primary_replica(
         }
     };
 
-    let (authed, auth_stage2) =
-        match accounts.authenticate_super_with_stage2(&username, &nonce, &scramble) {
-            Ok(pair) => pair,
-            Err(false) => {
-                send_error(
-                    &mut stream,
-                    ReplErrorCode::AuthFailed,
-                    "authentication failed for replication user",
-                    &metrics,
-                );
-                stream.shutdown();
-                return;
-            }
-            Err(true) => {
-                send_error(
-                    &mut stream,
-                    ReplErrorCode::Forbidden,
-                    "replication user requires global SUPER privilege",
-                    &metrics,
-                );
-                stream.shutdown();
-                return;
-            }
-        };
+    // Extract peer client certificate info AFTER `read_frame_capped(FRAME_CLIENT_AUTH)` returns
+    // so TLS 1.3 post-handshake client Certificate messages have completed.
+    let client_cert_info = stream.peer_client_cert_info();
+    let peer_ip = normalize_ip(peer_addr.ip());
+    let (authed, auth_stage2) = match accounts.authenticate_replication_connection(
+        &username,
+        peer_ip,
+        &nonce,
+        &scramble,
+        is_tls,
+        client_cert_info.as_ref(),
+    ) {
+        Ok(pair) => pair,
+        Err(ReplicationAuthError::BadCredentials) => {
+            send_error(
+                &mut stream,
+                ReplErrorCode::AuthFailed,
+                "authentication failed for replication user",
+                &metrics,
+            );
+            stream.shutdown();
+            return;
+        }
+        Err(ReplicationAuthError::TlsRequired) => {
+            send_error(
+                &mut stream,
+                ReplErrorCode::Forbidden,
+                "replication user does not satisfy TLS/X509 requirement",
+                &metrics,
+            );
+            stream.shutdown();
+            return;
+        }
+        Err(ReplicationAuthError::MissingPrivilege) => {
+            send_error(
+                &mut stream,
+                ReplErrorCode::Forbidden,
+                "replication user requires global REPLICATION SLAVE or SUPER privilege",
+                &metrics,
+            );
+            stream.shutdown();
+            return;
+        }
+    };
     if expected_tid != primary_tid {
         send_error(
             &mut stream,
@@ -1242,10 +1332,13 @@ fn serve_primary_replica(
                 Ok(WalReplicaRead::AtEnd { .. }) => {
                     // Wait for WAL advance or send heartbeat + poll ack.
                     if last_heartbeat.elapsed() >= REPL_HEARTBEAT_INTERVAL {
-                        if !accounts.verify_super_unchanged(
+                        if !accounts.verify_replication_unchanged(
                             &authed.username,
                             &authed.host,
+                            Some(peer_ip),
                             &auth_stage2,
+                            is_tls,
+                            client_cert_info.as_ref(),
                         ) {
                             send_error(
                                 &mut stream,
@@ -1326,8 +1419,15 @@ fn serve_primary_replica(
             }
         };
 
-        // Re-verify SUPER privilege & credential digest before emitting every WAL chunk.
-        if !accounts.verify_super_unchanged(&authed.username, &authed.host, &auth_stage2) {
+        // Re-verify replication privilege, credential digest, and RequireTls before emitting every WAL chunk.
+        if !accounts.verify_replication_unchanged(
+            &authed.username,
+            &authed.host,
+            Some(peer_ip),
+            &auth_stage2,
+            is_tls,
+            client_cert_info.as_ref(),
+        ) {
             send_error(
                 &mut stream,
                 ReplErrorCode::Forbidden,
@@ -2196,7 +2296,11 @@ impl ReplicaController {
         let mut first_attempt = true;
 
         let tls_client_cfg = match cfg.tls_ca_path.as_deref() {
-            Some(path) => match load_tls_client_config_from_ca_pem(path) {
+            Some(path) => match load_tls_client_config_with_ca_and_client_auth(
+                path,
+                cfg.tls_client_cert_path.as_deref(),
+                cfg.tls_client_key_path.as_deref(),
+            ) {
                 Ok(c) => Some(c),
                 Err(e) => {
                     self.set_last_error(Some(format!("TLS CA load failed: {e}")));

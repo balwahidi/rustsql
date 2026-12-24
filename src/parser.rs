@@ -4,19 +4,21 @@ use std::collections::HashSet;
 
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
-    ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DefaultExprAst,
-    DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
-    GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
-    JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt,
-    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
-    SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
-    UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnit, WindowFunc, WindowSpec,
+    ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt,
+    CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt, DropIndexStmt, ExplainFormat,
+    ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode, GeneratedColAst, GrantTarget,
+    Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt,
+    IntervalUnit, JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode,
+    LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt,
+    OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
+    SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget,
+    SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection,
+    Statement, SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef,
+    TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
+    TriggerTiming, UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound,
+    WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
-use crate::catalog::OnDeleteAction;
+use crate::catalog::{GeneratedStorage, IndexKind, OnDeleteAction};
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
@@ -96,6 +98,22 @@ pub fn parse_expr_standalone<'a>(
 }
 
 /// Parses a standalone SQL query body (`SELECT` / `WITH` / `UNION`) for persisted `VIEW` expansion.
+/// Parses a standalone trigger body (either a single statement or `BEGIN ... END`) into owned AST.
+pub fn parse_trigger_body_standalone(
+    body_sql: &str,
+    config: &SessionConfig,
+) -> Result<Vec<TriggerStmt<'static>>, SqlError> {
+    let mut parser = Parser::new(body_sql, config)?;
+    let (stmts, _) = parser.parse_trigger_body()?;
+    if matches!(parser.current.kind, TokenKind::Semicolon) {
+        parser.advance()?;
+    }
+    if !matches!(parser.current.kind, TokenKind::Eof) {
+        return Err(parser.unexpected_token("end of trigger body"));
+    }
+    Ok(stmts.into_iter().map(TriggerStmt::into_owned).collect())
+}
+
 pub fn parse_query_body_standalone<'a>(
     sql: &'a str,
     config: &SessionConfig,
@@ -182,6 +200,8 @@ struct Parser<'a> {
     peeked: Option<Token<'a>>,
     last_token_end: usize,
     /// Query blocks (subqueries, derived tables, CTEs) allowed inside each other.
+    current_exec_comment: Option<usize>,
+    last_token_exec_comment: Option<usize>,
     max_nesting: usize,
     query_depth: usize,
     /// Parser recursion depth.
@@ -229,6 +249,8 @@ impl<'a> Parser<'a> {
             into_allowed: false,
             windows: Vec::new(),
             window_names_used: false,
+            current_exec_comment: lexer.exec_comment_offset(),
+            last_token_exec_comment: None,
             lexer,
             current,
             peeked: None,
@@ -248,10 +270,12 @@ impl<'a> Parser<'a> {
 
     fn advance(&mut self) -> Result<Token<'a>, SqlError> {
         self.last_token_end = self.current.span.end;
+        self.last_token_exec_comment = self.current_exec_comment;
         let next = match self.peeked.take() {
             Some(tok) => tok,
             None => self.lexer.next_token()?,
         };
+        self.current_exec_comment = self.lexer.exec_comment_offset();
         Ok(std::mem::replace(&mut self.current, next))
     }
 
@@ -681,9 +705,22 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("TABLE") {
             self.parse_create_table_body()
                 .map(|s| Statement::CreateTable(Box::new(s)))
+        } else if self.is_kw("TRIGGER") {
+            self.parse_create_trigger_body(None, start_span)
+                .map(|t| Statement::CreateTrigger(Box::new(t)))
+        } else if self.is_kw("DEFINER") {
+            let definer = self.parse_optional_definer()?;
+            if self.is_kw("TRIGGER") {
+                self.parse_create_trigger_body(definer, start_span)
+                    .map(|t| Statement::CreateTrigger(Box::new(t)))
+            } else if self.is_kw("SQL") || self.is_kw("VIEW") {
+                self.parse_create_view_body(false, start_span)
+                    .map(|v| Statement::CreateView(Box::new(v)))
+            } else {
+                Err(self.unexpected_token("TRIGGER or VIEW"))
+            }
         } else if self.is_kw("OR")
             || self.is_kw("ALGORITHM")
-            || self.is_kw("DEFINER")
             || self.is_kw("SQL")
             || self.is_kw("VIEW")
         {
@@ -695,7 +732,7 @@ impl<'a> Parser<'a> {
             };
             self.parse_create_view_body(or_replace, start_span)
                 .map(|v| Statement::CreateView(Box::new(v)))
-        } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") {
+        } else if self.is_kw("UNIQUE") || self.is_kw("FULLTEXT") || self.is_kw("INDEX") {
             self.parse_create_index_body().map(Statement::CreateIndex)
         } else if self.is_kw("USER") {
             // Stage 7:
@@ -704,9 +741,360 @@ impl<'a> Parser<'a> {
             Err(err)
         } else {
             Err(self.unexpected_token(
-                "DATABASE, SCHEMA, TABLE, VIEW, OR REPLACE VIEW, UNIQUE, INDEX, or USER",
+                "DATABASE, SCHEMA, TABLE, VIEW, OR REPLACE VIEW, TRIGGER, UNIQUE, FULLTEXT, INDEX, or USER",
             ))
         }
+    }
+
+    fn parse_optional_definer(&mut self) -> Result<Option<TriggerDefiner<'a>>, SqlError> {
+        if !self.consume_kw("DEFINER")? {
+            return Ok(None);
+        }
+        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+        if self.consume_kw("CURRENT_USER")? {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok(Some(TriggerDefiner::CurrentUser))
+        } else {
+            let user = self.parse_user_spec()?;
+            Ok(Some(TriggerDefiner::User(user)))
+        }
+    }
+
+    fn parse_create_trigger_body(
+        &mut self,
+        definer: Option<TriggerDefiner<'a>>,
+        start_span: Span,
+    ) -> Result<CreateTriggerStmt<'a>, SqlError> {
+        self.expect_kw("TRIGGER")?;
+        let if_not_exists = if self.consume_kw("IF")? {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_qualified_table()?;
+        let timing = if self.consume_kw("BEFORE")? {
+            TriggerTiming::Before
+        } else if self.consume_kw("AFTER")? {
+            TriggerTiming::After
+        } else {
+            return Err(self.unexpected_token("BEFORE or AFTER"));
+        };
+        let event = if self.consume_kw("INSERT")? {
+            TriggerEvent::Insert
+        } else if self.consume_kw("UPDATE")? {
+            TriggerEvent::Update
+        } else if self.consume_kw("DELETE")? {
+            TriggerEvent::Delete
+        } else {
+            return Err(self.unexpected_token("INSERT, UPDATE, or DELETE"));
+        };
+        self.expect_kw("ON")?;
+        let table = self.parse_qualified_table()?;
+        self.expect_kw("FOR")?;
+        self.expect_kw("EACH")?;
+        self.expect_kw("ROW")?;
+        let order = if self.consume_kw("FOLLOWS")? {
+            Some(TriggerOrder::Follows(self.parse_ident()?))
+        } else if self.consume_kw("PRECEDES")? {
+            Some(TriggerOrder::Precedes(self.parse_ident()?))
+        } else {
+            None
+        };
+        let (body, body_sql) = self.parse_trigger_body()?;
+        Ok(CreateTriggerStmt {
+            definer,
+            if_not_exists,
+            name,
+            timing,
+            event,
+            table,
+            order,
+            body,
+            body_sql,
+            span: start_span,
+        })
+    }
+
+    fn parse_trigger_body(&mut self) -> Result<(Vec<TriggerStmt<'a>>, Cow<'a, str>), SqlError> {
+        let body_start = self.current.span.start;
+        let opening_comment = self.current_exec_comment;
+        let stmts = if self.is_kw("BEGIN") && !matches!(self.peek()?.kind, TokenKind::Semicolon) {
+            self.advance()?;
+            let mut body = Vec::new();
+            while !self.is_kw("END") {
+                if matches!(self.current.kind, TokenKind::Eof) {
+                    return Err(self.unexpected_token("END"));
+                }
+                let s = self.parse_trigger_stmt()?;
+                body.push(s);
+                self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+            }
+            self.expect_kw("END")?;
+            body
+        } else {
+            vec![self.parse_trigger_stmt()?]
+        };
+        let body = self.lexer.source()[body_start..self.last_token_end].trim();
+        let closing_comment = self.last_token_exec_comment;
+        let body_sql = if opening_comment == closing_comment {
+            Cow::Borrowed(body)
+        } else {
+            // Keep clipped executable comments balanced when the body is parsed again.
+            let prefix = if opening_comment.is_some() {
+                "/*! "
+            } else {
+                ""
+            };
+            let suffix = if closing_comment.is_some() { " */" } else { "" };
+            Cow::Owned(format!("{prefix}{body}{suffix}"))
+        };
+        if !body_sql.contains("/*!") {
+            return Ok((stmts, body_sql));
+        }
+        // Store the executed token stream so a logical dump needs no version directives.
+        let mut lexer = Lexer::new(&body_sql, self.lexer.no_backslash_escapes());
+        let mut sql = String::new();
+        let mut prev_end = 0;
+        loop {
+            let token = lexer.next_token()?;
+            if matches!(token.kind, TokenKind::Eof) {
+                break;
+            }
+            if !sql.is_empty() && token.span.start != prev_end {
+                sql.push(' ');
+            }
+            sql.push_str(&body_sql[token.span.start..token.span.end]);
+            prev_end = token.span.end;
+        }
+        Ok((stmts, Cow::Owned(sql)))
+    }
+
+    fn parse_trigger_stmt(&mut self) -> Result<TriggerStmt<'a>, SqlError> {
+        let sp = self.current.span;
+        if self.is_kw("CREATE")
+            || self.is_kw("DROP")
+            || self.is_kw("ALTER")
+            || self.is_kw("TRUNCATE")
+            || self.is_kw("RENAME")
+            || self.is_kw("BEGIN")
+            || self.is_kw("START")
+            || self.is_kw("COMMIT")
+            || self.is_kw("ROLLBACK")
+            || self.is_kw("SAVEPOINT")
+            || self.is_kw("RELEASE")
+            || self.is_kw("LOCK")
+            || self.is_kw("UNLOCK")
+            || self.is_kw("USE")
+        {
+            return Err(SqlError::commit_not_allowed_in_trigger(Some(sp)));
+        }
+        if self.consume_kw("SET")? {
+            if self.is_kw("GLOBAL")
+                || self.is_kw("SESSION")
+                || self.is_kw("LOCAL")
+                || self.is_kw("TRANSACTION")
+                || matches!(self.current.kind, TokenKind::AtAt)
+            {
+                return Err(SqlError::commit_not_allowed_in_trigger(Some(sp)));
+            }
+            let mut items = Vec::new();
+            loop {
+                let item_sp = self.current.span;
+                if matches!(self.current.kind, TokenKind::At) {
+                    let (name, _) = self.parse_user_var_name()?;
+                    self.expect_kind("'=' or ':='", |k| {
+                        matches!(k, TokenKind::Eq | TokenKind::ColonEq)
+                    })?;
+                    let value = self.parse_expr()?;
+                    items.push(TriggerSetTarget::UserVar {
+                        name,
+                        value,
+                        span: item_sp,
+                    });
+                } else if self.consume_kw("NEW")? {
+                    self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+                    let column = self.parse_ident()?;
+                    self.expect_kind("'=' or ':='", |k| {
+                        matches!(k, TokenKind::Eq | TokenKind::ColonEq)
+                    })?;
+                    let value = self.parse_expr()?;
+                    items.push(TriggerSetTarget::New {
+                        column,
+                        value,
+                        span: item_sp,
+                    });
+                } else if self.consume_kw("OLD")? {
+                    self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+                    let column = self.parse_ident()?;
+                    self.expect_kind("'=' or ':='", |k| {
+                        matches!(k, TokenKind::Eq | TokenKind::ColonEq)
+                    })?;
+                    let _ = self.parse_expr()?;
+                    items.push(TriggerSetTarget::Old {
+                        column,
+                        span: item_sp,
+                    });
+                } else {
+                    return Err(SqlError::commit_not_allowed_in_trigger(Some(item_sp)));
+                }
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
+                }
+            }
+            return Ok(TriggerStmt::Set(items));
+        }
+        if self.consume_kw("IF")? {
+            if self.depth >= self.max_nesting {
+                return Err(SqlError::limit_exceeded(
+                    format!("IF nesting exceeds maximum depth of {}", self.max_nesting),
+                    Some(sp),
+                ));
+            }
+            self.enter_nesting(sp)?;
+            let res = (|| {
+                let mut branches = Vec::new();
+                let cond = self.parse_expr()?;
+                self.expect_kw("THEN")?;
+                let mut stmts = Vec::new();
+                while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
+                    if matches!(self.current.kind, TokenKind::Eof) {
+                        return Err(self.unexpected_token("END IF"));
+                    }
+                    stmts.push(self.parse_trigger_stmt()?);
+                    self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+                }
+                if stmts.is_empty() {
+                    return Err(self.unexpected_token("statement inside IF branch"));
+                }
+                branches.push((cond, stmts));
+                while self.consume_kw("ELSEIF")? {
+                    let ec = self.parse_expr()?;
+                    self.expect_kw("THEN")?;
+                    let mut estmts = Vec::new();
+                    while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
+                        if matches!(self.current.kind, TokenKind::Eof) {
+                            return Err(self.unexpected_token("END IF"));
+                        }
+                        estmts.push(self.parse_trigger_stmt()?);
+                        self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+                    }
+                    if estmts.is_empty() {
+                        return Err(self.unexpected_token("statement inside ELSEIF branch"));
+                    }
+                    branches.push((ec, estmts));
+                }
+                let else_body = if self.consume_kw("ELSE")? {
+                    let mut estmts = Vec::new();
+                    while !self.is_kw("END") {
+                        if matches!(self.current.kind, TokenKind::Eof) {
+                            return Err(self.unexpected_token("END IF"));
+                        }
+                        estmts.push(self.parse_trigger_stmt()?);
+                        self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+                    }
+                    if estmts.is_empty() {
+                        return Err(self.unexpected_token("statement inside ELSE branch"));
+                    }
+                    estmts
+                } else {
+                    Vec::new()
+                };
+                self.expect_kw("END")?;
+                self.expect_kw("IF")?;
+                Ok(TriggerStmt::If {
+                    branches,
+                    else_body,
+                    span: sp,
+                })
+            })();
+            self.leave_nesting();
+            return res;
+        }
+        if self.consume_kw("SIGNAL")? {
+            self.expect_kw("SQLSTATE")?;
+            let _ = self.consume_kw("VALUE")?;
+            let state_tok = self.advance()?;
+            let raw_state = match state_tok.kind {
+                TokenKind::StrLit(s) => s.into_owned(),
+                _ => {
+                    return Err(SqlError::syntax(
+                        "Expected 5-character SQLSTATE string literal",
+                        Some(state_tok.span),
+                    ));
+                }
+            };
+            let upper = raw_state.to_ascii_uppercase();
+            if upper.len() != 5
+                || !upper.bytes().all(|b| b.is_ascii_alphanumeric())
+                || upper.starts_with("00")
+            {
+                return Err(SqlError::bad_sqlstate(&raw_state, Some(state_tok.span)));
+            }
+            let mut message_text = None;
+            let mut mysql_errno = None;
+            if self.consume_kw("SET")? {
+                loop {
+                    if self.consume_kw("MESSAGE_TEXT")? {
+                        if message_text.is_some() {
+                            return Err(SqlError::syntax(
+                                "Duplicate condition information item 'MESSAGE_TEXT'",
+                                Some(self.current.span),
+                            ));
+                        }
+                        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                        message_text = Some(self.parse_expr()?);
+                    } else if self.consume_kw("MYSQL_ERRNO")? {
+                        if mysql_errno.is_some() {
+                            return Err(SqlError::syntax(
+                                "Duplicate condition information item 'MYSQL_ERRNO'",
+                                Some(self.current.span),
+                            ));
+                        }
+                        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                        mysql_errno = Some(self.parse_expr()?);
+                    } else {
+                        return Err(self.unexpected_token("MESSAGE_TEXT or MYSQL_ERRNO"));
+                    }
+                    if matches!(self.current.kind, TokenKind::Comma) {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            return Ok(TriggerStmt::Signal {
+                sqlstate: Cow::Owned(upper),
+                message_text,
+                mysql_errno,
+                span: sp,
+            });
+        }
+        if self.is_kw("INSERT") {
+            return Ok(TriggerStmt::Dml(Box::new(Statement::Insert(Box::new(
+                self.parse_insert(InsertMode::Normal)?,
+            )))));
+        }
+        if self.is_kw("REPLACE") {
+            return Ok(TriggerStmt::Dml(Box::new(Statement::Insert(Box::new(
+                self.parse_insert(InsertMode::Replace)?,
+            )))));
+        }
+        if self.is_kw("UPDATE") {
+            return Ok(TriggerStmt::Dml(Box::new(self.parse_update()?)));
+        }
+        if self.is_kw("DELETE") {
+            return Ok(TriggerStmt::Dml(Box::new(self.parse_delete()?)));
+        }
+        Err(self.unexpected_token(
+            "trigger body statement (SET, IF, SIGNAL, INSERT, REPLACE, UPDATE, or DELETE)",
+        ))
     }
 
     fn parse_create_view_body(
@@ -827,7 +1215,9 @@ impl<'a> Parser<'a> {
 
     fn parse_drop(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("DROP")?;
-        if let Some(err) = self.stored_program_error() {
+        if !self.is_kw("TRIGGER")
+            && let Some(err) = self.stored_program_error()
+        {
             return Err(err);
         }
         if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
@@ -875,6 +1265,16 @@ impl<'a> Parser<'a> {
                 }
             }
             return Ok(Statement::DropView { if_exists, views });
+        }
+        if self.consume_kw("TRIGGER")? {
+            let if_exists = if self.consume_kw("IF")? {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_qualified_table()?;
+            return Ok(Statement::DropTrigger { if_exists, name });
         }
         // Stage 7:
         if self.is_kw("USER") {
@@ -1032,15 +1432,29 @@ impl<'a> Parser<'a> {
                     let chk = self.parse_check_constraint(cname, start_span)?;
                     AlterTableAction::AddCheck(chk)
                 } else if self.is_kw("UNIQUE") {
-                    let _ = self.advance()?;
+                    let span = self.advance()?.span;
+                    if self.is_kw("FULLTEXT") {
+                        return Err(SqlError::incorrect_usage(
+                            "UNIQUE",
+                            "FULLTEXT",
+                            Some(self.current.span),
+                        ));
+                    }
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
-                    let columns = self.parse_ident_list_parens()?;
+                    let key_parts = self.parse_index_key_parts_parens()?;
                     AlterTableAction::AddIndex {
                         name: cname,
-                        columns,
+                        key_parts,
                         unique: true,
-                        span: start_span,
+                        kind: IndexKind::BTree,
+                        span,
                     }
+                } else if self.is_kw("FULLTEXT") {
+                    return Err(SqlError::incorrect_usage(
+                        "CONSTRAINT",
+                        "FULLTEXT",
+                        Some(self.current.span),
+                    ));
                 } else {
                     return Err(self.unexpected_token("FOREIGN KEY, CHECK, or UNIQUE"));
                 }
@@ -1054,24 +1468,49 @@ impl<'a> Parser<'a> {
                 let start_span = self.current.span;
                 let chk = self.parse_check_constraint(None, start_span)?;
                 AlterTableAction::AddCheck(chk)
-            } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") || self.is_kw("KEY") {
+            } else if self.is_kw("UNIQUE")
+                || self.is_kw("FULLTEXT")
+                || self.is_kw("INDEX")
+                || self.is_kw("KEY")
+            {
                 let start_span = self.current.span;
                 let unique = self.consume_kw("UNIQUE")?;
-                if unique {
+                let fulltext = self.consume_kw("FULLTEXT")?;
+                if unique && fulltext {
+                    return Err(SqlError::incorrect_usage(
+                        "UNIQUE",
+                        "FULLTEXT",
+                        Some(start_span),
+                    ));
+                }
+                if fulltext && self.is_kw("UNIQUE") {
+                    return Err(SqlError::incorrect_usage(
+                        "FULLTEXT",
+                        "UNIQUE",
+                        Some(self.current.span),
+                    ));
+                }
+                if unique || fulltext {
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
                 } else {
                     self.advance()?; // INDEX or KEY
                 }
-                let name = if matches!(self.current.kind, TokenKind::LParen) {
+                let name = if matches!(self.current.kind, TokenKind::LParen) || self.is_kw("USING")
+                {
                     None
                 } else {
                     Some(self.parse_ident()?)
                 };
-                let columns = self.parse_ident_list_parens()?;
+                let key_parts = self.parse_index_key_parts_parens()?;
                 AlterTableAction::AddIndex {
                     name,
-                    columns,
+                    key_parts,
                     unique,
+                    kind: if fulltext {
+                        IndexKind::Fulltext
+                    } else {
+                        IndexKind::BTree
+                    },
                     span: start_span,
                 }
             } else {
@@ -1549,32 +1988,48 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create_index_body(&mut self) -> Result<CreateIndexStmt<'a>, SqlError> {
+        let start_span = self.current.span;
         let unique = self.consume_kw("UNIQUE")?;
+        let fulltext = self.consume_kw("FULLTEXT")?;
+        if unique && fulltext {
+            return Err(SqlError::incorrect_usage(
+                "UNIQUE",
+                "FULLTEXT",
+                Some(start_span),
+            ));
+        }
+        if fulltext && self.is_kw("UNIQUE") {
+            return Err(SqlError::incorrect_usage(
+                "FULLTEXT",
+                "UNIQUE",
+                Some(self.current.span),
+            ));
+        }
         self.expect_kw("INDEX")?;
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
         let table = self.parse_qualified_table()?;
-        let columns = self.parse_ident_list_parens()?;
+        let key_parts = self.parse_index_key_parts_parens()?;
         Ok(CreateIndexStmt {
             name,
             table,
-            columns,
+            key_parts,
             unique,
+            kind: if fulltext {
+                IndexKind::Fulltext
+            } else {
+                IndexKind::BTree
+            },
         })
     }
 
     fn unsupported_column_attribute(&self) -> Option<SqlError> {
-        let what = if self.is_kw("GENERATED") || self.is_kw("AS") {
-            "Generated columns"
-        } else if self.is_kw("INVISIBLE") {
-            "Invisible columns"
-        } else {
-            return None;
-        };
-        Some(SqlError::unsupported(
-            format!("{what} not supported"),
-            Some(self.current.span),
-        ))
+        self.is_kw("INVISIBLE").then(|| {
+            SqlError::unsupported(
+                "Invisible columns not supported",
+                Some(self.current.span),
+            )
+        })
     }
 
     /// `ENCRYPTION [=] 'N'` of `CREATE DATABASE`; data at rest is never encrypted.
@@ -1649,6 +2104,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        self.consume_index_options()?;
+        Ok(cols)
+    }
+
+    /// Index options, none of which changes a result.
+    fn consume_index_options(&mut self) -> Result<(), SqlError> {
         loop {
             if self.consume_kw("USING")? {
                 if !(self.consume_kw("BTREE")? || self.consume_kw("HASH")?) {
@@ -1666,9 +2127,68 @@ impl<'a> Parser<'a> {
                     matches!(k, TokenKind::IntLit(_))
                 })?;
             } else if !(self.consume_kw("VISIBLE")? || self.consume_kw("INVISIBLE")?) {
-                return Ok(cols);
+                return Ok(());
             }
         }
+    }
+
+    fn parse_index_key_parts_parens(&mut self) -> Result<Vec<IndexKeyPartAst<'a>>, SqlError> {
+        if self.is_kw("USING") {
+            self.consume_index_options()?;
+        }
+        self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+        let mut parts = Vec::with_capacity(2);
+        loop {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                let open = self.advance()?;
+                let expr_start = self.current.span.start;
+                self.enter_nesting(open.span)?;
+                let expr_res = self.parse_expr();
+                self.leave_nesting();
+                let expr = expr_res?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                let expr_sql = self
+                    .lexer
+                    .source()
+                    .get(expr_start..close.span.start)
+                    .unwrap_or("")
+                    .trim();
+                let _ = self.consume_kw("ASC")? || self.consume_kw("DESC")?;
+                parts.push(IndexKeyPartAst::Expr {
+                    expr,
+                    expr_sql: Cow::Borrowed(expr_sql),
+                    span: open.span,
+                });
+            } else {
+                let ident = self.parse_ident()?;
+                let prefix_len = if matches!(self.current.kind, TokenKind::LParen) {
+                    self.advance()?;
+                    let tok = self.expect_kind("prefix length integer", |k| {
+                        matches!(k, TokenKind::IntLit(_))
+                    })?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    if n == 0 || n > u128::from(u32::MAX) {
+                        return Err(SqlError::wrong_sub_part_key(Some(tok.span)));
+                    }
+                    self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                    Some(n as u32)
+                } else {
+                    None
+                };
+                let _ = self.consume_kw("ASC")? || self.consume_kw("DESC")?;
+                parts.push(IndexKeyPartAst::Column { ident, prefix_len });
+            }
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        self.consume_index_options()?;
+        Ok(parts)
     }
 
     fn parse_ident_list_parens(&mut self) -> Result<Vec<Ident<'a>>, SqlError> {
@@ -2766,14 +3286,28 @@ impl<'a> Parser<'a> {
                     table_pk = pk_cols;
                 } else if self.is_kw("UNIQUE") {
                     let start_span = self.advance()?.span;
+                    if self.is_kw("FULLTEXT") {
+                        return Err(SqlError::incorrect_usage(
+                            "UNIQUE",
+                            "FULLTEXT",
+                            Some(self.current.span),
+                        ));
+                    }
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
-                    let idx_cols = self.parse_key_definition()?;
+                    let key_parts = self.parse_index_key_parts_parens()?;
                     table_indexes.push(TableIndexAst {
                         name: cname,
-                        columns: idx_cols,
+                        key_parts,
                         unique: true,
+                        kind: IndexKind::BTree,
                         span: start_span,
                     });
+                } else if self.is_kw("FULLTEXT") {
+                    return Err(SqlError::incorrect_usage(
+                        "CONSTRAINT",
+                        "FULLTEXT",
+                        Some(self.current.span),
+                    ));
                 } else {
                     return Err(self.unexpected_token("FOREIGN KEY, CHECK, PRIMARY KEY, or UNIQUE"));
                 }
@@ -2790,24 +3324,49 @@ impl<'a> Parser<'a> {
                     return Err(SqlError::multiple_primary_keys(Some(span)));
                 }
                 table_pk = pk_cols;
-            } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") || self.is_kw("KEY") {
+            } else if self.is_kw("UNIQUE")
+                || self.is_kw("FULLTEXT")
+                || self.is_kw("INDEX")
+                || self.is_kw("KEY")
+            {
                 let start_span = self.current.span;
                 let unique = self.consume_kw("UNIQUE")?;
-                if unique {
+                let fulltext = self.consume_kw("FULLTEXT")?;
+                if unique && fulltext {
+                    return Err(SqlError::incorrect_usage(
+                        "UNIQUE",
+                        "FULLTEXT",
+                        Some(start_span),
+                    ));
+                }
+                if fulltext && self.is_kw("UNIQUE") {
+                    return Err(SqlError::incorrect_usage(
+                        "FULLTEXT",
+                        "UNIQUE",
+                        Some(self.current.span),
+                    ));
+                }
+                if unique || fulltext {
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
                 } else {
                     self.advance()?; // INDEX or KEY
                 }
-                let name = if matches!(self.current.kind, TokenKind::LParen) {
+                let name = if matches!(self.current.kind, TokenKind::LParen) || self.is_kw("USING")
+                {
                     None
                 } else {
                     Some(self.parse_ident()?)
                 };
-                let idx_cols = self.parse_key_definition()?;
+                let key_parts = self.parse_index_key_parts_parens()?;
                 table_indexes.push(TableIndexAst {
                     name,
-                    columns: idx_cols,
+                    key_parts,
                     unique,
+                    kind: if fulltext {
+                        IndexKind::Fulltext
+                    } else {
+                        IndexKind::BTree
+                    },
                     span: start_span,
                 });
             } else {
@@ -2985,6 +3544,7 @@ impl<'a> Parser<'a> {
         let mut col_charset: Option<(String, Span)> = None;
         let mut col_collation: Option<(Collation, String, Span)> = None;
         let mut col_binary_attr_span: Option<Span> = None;
+        let mut generated: Option<GeneratedColAst<'a>> = None;
 
         loop {
             if self.is_kw("CHARACTER") {
@@ -3102,7 +3662,15 @@ impl<'a> Parser<'a> {
                         default_value = Some(self.parse_default_literal()?);
                     }
                 }
-            } else if self.consume_kw("ON")? {
+            } else if self.is_kw("ON") {
+                let on_span = self.advance()?.span;
+                if generated.is_some() {
+                    self.expect_kw("UPDATE")?;
+                    return Err(SqlError::generated_col_unsupported(
+                        "ON UPDATE",
+                        Some(on_span),
+                    ));
+                }
                 on_update_now = Some(self.parse_on_update_now()?);
             } else if self.is_kw("REFERENCES") {
                 let ref_span = self.advance()?.span;
@@ -3139,11 +3707,50 @@ impl<'a> Parser<'a> {
             } else if self.is_kw("CHECK") {
                 let start_span = self.current.span;
                 checks.push(self.parse_check_constraint(None, start_span)?);
+            } else if self.is_kw("GENERATED") || self.is_kw("AS") {
+                let gen_span = self.current.span;
+                if generated.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate generated column definition",
+                        Some(gen_span),
+                    ));
+                }
+                if self.consume_kw("GENERATED")? {
+                    self.expect_kw("ALWAYS")?;
+                }
+                self.expect_kw("AS")?;
+                let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+                let expr_start = self.current.span.start;
+                self.enter_nesting(open.span)?;
+                let expr_res = self.parse_expr();
+                self.leave_nesting();
+                let expr = expr_res?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                let expr_sql = self
+                    .lexer
+                    .source()
+                    .get(expr_start..close.span.start)
+                    .unwrap_or("")
+                    .trim();
+                let storage = if self.consume_kw("STORED")? {
+                    GeneratedStorage::Stored
+                } else {
+                    let _ = self.consume_kw("VIRTUAL")?;
+                    GeneratedStorage::Virtual
+                };
+                generated = Some(GeneratedColAst {
+                    expr,
+                    expr_sql: Cow::Borrowed(expr_sql),
+                    storage,
+                });
             } else {
                 break;
             }
         }
 
+        if generated.is_some() && on_update_now.is_some() {
+            return Err(SqlError::generated_col_unsupported("ON UPDATE", None));
+        }
         if !col_type.is_text_like() {
             if let Some((_, kw_span)) = &col_charset {
                 return Err(SqlError::syntax(
@@ -3224,6 +3831,7 @@ impl<'a> Parser<'a> {
             zerofill,
             display_width,
             enum_values,
+            generated,
         })
     }
 
@@ -4514,6 +5122,9 @@ impl<'a> Parser<'a> {
             if self.consume_kw("VIEW")? {
                 let view = self.parse_qualified_table()?;
                 Ok(Statement::ShowCreateView(view))
+            } else if self.consume_kw("TRIGGER")? {
+                let trigger = self.parse_qualified_table()?;
+                Ok(Statement::ShowCreateTrigger(trigger))
             } else if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
                 let db = self.parse_ident()?;
                 Ok(Statement::ShowCreateDatabase(db))
@@ -4522,6 +5133,22 @@ impl<'a> Parser<'a> {
                 let table = self.parse_qualified_table()?;
                 Ok(Statement::ShowCreateTable(table))
             }
+        } else if self.consume_kw("TRIGGERS")? {
+            let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            let (like, where_clause) = if self.consume_kw("WHERE")? {
+                (None, Some(self.parse_expr()?))
+            } else {
+                (self.parse_optional_like_pattern()?, None)
+            };
+            Ok(Statement::ShowTriggers {
+                database,
+                like,
+                where_clause: where_clause.map(Box::new),
+            })
         } else if self.consume_kw("COLLATION")? {
             let like = self.parse_optional_like_pattern()?;
             Ok(Statement::ShowCollation { like })
@@ -4638,7 +5265,7 @@ impl<'a> Parser<'a> {
             Ok(Statement::ShowTableStatus { database, like })
         } else {
             Err(SqlError::unsupported(
-                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW TABLES, SHOW TABLE STATUS, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS, SHOW VARIABLES, SHOW STATUS",
+                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW CREATE TRIGGER, SHOW TABLES, SHOW TABLE STATUS, SHOW TRIGGERS, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS, SHOW VARIABLES, SHOW STATUS",
                 Some(self.current.span),
             ))
         }
@@ -4714,6 +5341,86 @@ impl<'a> Parser<'a> {
         Ok((pw, tok.span))
     }
 
+    fn parse_require_dn_clauses(
+        &mut self,
+        allow_initial_and: bool,
+    ) -> Result<(Option<String>, Option<String>), SqlError> {
+        let mut issuer: Option<String> = None;
+        let mut subject: Option<String> = None;
+        let mut need_clause = false;
+        let mut first = true;
+        loop {
+            if self.consume_kw("AND")? {
+                if need_clause || (first && !allow_initial_and) {
+                    return Err(self.unexpected_token("ISSUER or SUBJECT"));
+                }
+                need_clause = true;
+            }
+            first = false;
+            if self.consume_kw("ISSUER")? {
+                if issuer.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate ISSUER clause in REQUIRE specification",
+                        Some(self.current.span),
+                    ));
+                }
+                let tok = self.expect_kind("issuer DN string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                crate::auth::validate_dn_string(&s, "REQUIRE ISSUER")
+                    .map_err(|msg| SqlError::syntax(msg, Some(tok.span)))?;
+                issuer = Some(s.into_owned());
+                need_clause = false;
+            } else if self.consume_kw("SUBJECT")? {
+                if subject.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate SUBJECT clause in REQUIRE specification",
+                        Some(self.current.span),
+                    ));
+                }
+                let tok = self.expect_kind("subject DN string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                crate::auth::validate_dn_string(&s, "REQUIRE SUBJECT")
+                    .map_err(|msg| SqlError::syntax(msg, Some(tok.span)))?;
+                subject = Some(s.into_owned());
+                need_clause = false;
+            } else if need_clause {
+                return Err(self.unexpected_token("ISSUER or SUBJECT"));
+            } else {
+                break;
+            }
+        }
+        Ok((issuer, subject))
+    }
+
+    fn parse_optional_require_tls(&mut self) -> Result<Option<crate::ast::RequireTls>, SqlError> {
+        if !self.consume_kw("REQUIRE")? {
+            return Ok(None);
+        }
+        if self.consume_kw("NONE")? {
+            return Ok(Some(crate::ast::RequireTls::None));
+        }
+        if self.consume_kw("SSL")? {
+            return Ok(Some(crate::ast::RequireTls::Ssl));
+        }
+        if self.consume_kw("X509")? {
+            let (issuer, subject) = self.parse_require_dn_clauses(true)?;
+            return Ok(Some(crate::ast::RequireTls::X509 { issuer, subject }));
+        }
+        if self.is_kw("ISSUER") || self.is_kw("SUBJECT") {
+            let (issuer, subject) = self.parse_require_dn_clauses(false)?;
+            return Ok(Some(crate::ast::RequireTls::X509 { issuer, subject }));
+        }
+        Err(self.unexpected_token("NONE, SSL, X509, ISSUER, or SUBJECT"))
+    }
+
     fn parse_create_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("USER")?;
         let if_not_exists = if self.consume_kw("IF")? {
@@ -4725,11 +5432,15 @@ impl<'a> Parser<'a> {
         };
         let user = self.parse_user_spec()?;
         let (password, password_span) = self.parse_identified_by_password()?;
+        let require_tls = self
+            .parse_optional_require_tls()?
+            .unwrap_or(crate::ast::RequireTls::None);
         Ok(Statement::CreateUser {
             if_not_exists,
             user,
             password,
             password_span,
+            require_tls,
         })
     }
 
@@ -4742,12 +5453,22 @@ impl<'a> Parser<'a> {
             false
         };
         let user = self.parse_user_spec()?;
-        let (password, password_span) = self.parse_identified_by_password()?;
+        let (password, password_span) = if self.is_kw("IDENTIFIED") {
+            let (pw, sp) = self.parse_identified_by_password()?;
+            (Some(pw), Some(sp))
+        } else {
+            (None, None)
+        };
+        let require_tls = self.parse_optional_require_tls()?;
+        if password.is_none() && require_tls.is_none() {
+            return Err(self.unexpected_token("IDENTIFIED or REQUIRE"));
+        }
         Ok(Statement::AlterUser {
             if_exists,
             user,
             password,
             password_span,
+            require_tls,
         })
     }
 
@@ -4791,12 +5512,22 @@ impl<'a> Parser<'a> {
                 PrivilegeKind::Super
             } else if self.consume_kw("SHUTDOWN")? {
                 PrivilegeKind::Shutdown
+            } else if self.consume_kw("TRIGGER")? {
+                PrivilegeKind::Trigger
+            } else if self.consume_kw("REPLICATION")? {
+                if self.consume_kw("SLAVE")? {
+                    PrivilegeKind::ReplicationSlave
+                } else if self.consume_kw("CLIENT")? {
+                    PrivilegeKind::ReplicationClient
+                } else {
+                    return Err(self.unexpected_token("SLAVE or CLIENT"));
+                }
             } else if self.consume_kw("GRANT")? {
                 self.expect_kw("OPTION")?;
                 PrivilegeKind::GrantOption
             } else {
                 return Err(self.unexpected_token(
-                    "privilege name (ALL, SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, USAGE)",
+                    "privilege name (ALL, SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, USAGE, SUPER, REPLICATION SLAVE, REPLICATION CLIENT)",
                 ));
             };
             privs.push(p);
@@ -6388,6 +7119,97 @@ impl<'a> Parser<'a> {
             return Ok(Expr {
                 kind: ExprKind::BoolLit(false),
                 span: tok.span,
+            });
+        }
+        // MATCH (c1, c2, ...) AGAINST (<expr> [IN NATURAL LANGUAGE MODE [WITH QUERY EXPANSION] | IN BOOLEAN MODE | WITH QUERY EXPANSION])
+        if self.is_kw("MATCH") {
+            let match_tok = self.advance()?;
+            self.enter_nesting(match_tok.span)?;
+            let parsed: Result<
+                (Vec<ColumnRefAst<'a>>, Box<Expr<'a>>, FulltextMode, Span),
+                SqlError,
+            > = (|| {
+                self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+                let mut columns = Vec::with_capacity(2);
+                loop {
+                    let first = self.parse_ident()?;
+                    let col_ref = if matches!(self.current.kind, TokenKind::Dot) {
+                        self.advance()?;
+                        let second = self.parse_ident()?;
+                        if matches!(self.current.kind, TokenKind::Dot) {
+                            self.advance()?;
+                            let third = self.parse_ident()?;
+                            ColumnRefAst {
+                                schema: Some(first),
+                                table: Some(second),
+                                column: third,
+                            }
+                        } else {
+                            ColumnRefAst {
+                                schema: None,
+                                table: Some(first),
+                                column: second,
+                            }
+                        }
+                    } else {
+                        ColumnRefAst {
+                            schema: None,
+                            table: None,
+                            column: first,
+                        }
+                    };
+                    columns.push(col_ref);
+                    if matches!(self.current.kind, TokenKind::Comma) {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                self.expect_kw("AGAINST")?;
+                self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+                let query = Box::new(self.parse_additive()?);
+                let mode = if self.consume_kw("IN")? {
+                    if self.consume_kw("NATURAL")? {
+                        self.expect_kw("LANGUAGE")?;
+                        self.expect_kw("MODE")?;
+                        if self.consume_kw("WITH")? {
+                            self.expect_kw("QUERY")?;
+                            self.expect_kw("EXPANSION")?;
+                            FulltextMode::NaturalLanguageQueryExpansion
+                        } else {
+                            FulltextMode::NaturalLanguage
+                        }
+                    } else if self.consume_kw("BOOLEAN")? {
+                        self.expect_kw("MODE")?;
+                        FulltextMode::Boolean
+                    } else {
+                        return Err(self.unexpected_token("NATURAL LANGUAGE MODE or BOOLEAN MODE"));
+                    }
+                } else if self.consume_kw("WITH")? {
+                    self.expect_kw("QUERY")?;
+                    self.expect_kw("EXPANSION")?;
+                    FulltextMode::QueryExpansion
+                } else {
+                    FulltextMode::NaturalLanguage
+                };
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                Ok((columns, query, mode, close.span))
+            })();
+            self.leave_nesting();
+            let (columns, query, mode, close_span) = parsed?;
+            return Ok(Expr {
+                kind: ExprKind::MatchAgainst {
+                    columns,
+                    query,
+                    mode,
+                },
+                span: Span::new(
+                    match_tok.span.start,
+                    close_span.end,
+                    match_tok.span.line,
+                    match_tok.span.column,
+                ),
             });
         }
         // CASE [operand] WHEN cond THEN res ... [ELSE default] END
