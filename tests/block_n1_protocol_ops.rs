@@ -727,10 +727,29 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         vec![vec![Some("0".into())]]
     );
 
-    // 8. Post-EOF parse/constraint error returns normal ERR AND keeps connection alive.
+    // 8. LOCAL turns the error of a value into a warning (as MySQL 8.4.10 does), because the
+    // server cannot stop the client.
     let bad = b"bad_int\tName\tn\tt\n";
     let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[bad]);
+    match msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 1);
+            assert!(info.ends_with("Warnings: 1"), "{info}");
+        }
+        other => panic!("expected OK, got {other:?}"),
+    }
+    assert_eq!(
+        c_local.query_rows("SELECT name FROM items WHERE id = 0"),
+        vec![vec![Some("Name".into())]]
+    );
+    // An error that is left after the data is sent as one, and the connection goes on.
+    c_local.query_ok(
+        "CREATE TRIGGER refuse BEFORE INSERT ON items FOR EACH ROW SIGNAL SQLSTATE '45000'",
+    );
+    let row = b"77\tName\tn\tt\n";
+    let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[row]);
     assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
+    c_local.query_ok("DROP TRIGGER refuse");
     assert_eq!(
         c_local.query_rows("SELECT 42"),
         vec![vec![Some("42".into())]]
