@@ -937,8 +937,87 @@ fn get_format<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, 
 // Parts of a date or time
 // ---------------------------------------------------------------------------
 
+/// A number that a function such as `YEAR` takes from a date and time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::exec) enum DatePart {
+    Year,
+    Month,
+    Day,
+    Quarter,
+    DayOfYear,
+    DayOfWeek,
+    Weekday,
+    ToDays,
+    Hour,
+    Minute,
+    Second,
+}
+
+impl DatePart {
+    pub(in crate::exec) fn of(function: &str) -> Option<Self> {
+        const PARTS: [(&str, DatePart); 12] = [
+            ("YEAR", DatePart::Year),
+            ("MONTH", DatePart::Month),
+            ("DAY", DatePart::Day),
+            ("DAYOFMONTH", DatePart::Day),
+            ("QUARTER", DatePart::Quarter),
+            ("DAYOFYEAR", DatePart::DayOfYear),
+            ("DAYOFWEEK", DatePart::DayOfWeek),
+            ("WEEKDAY", DatePart::Weekday),
+            ("TO_DAYS", DatePart::ToDays),
+            ("HOUR", DatePart::Hour),
+            ("MINUTE", DatePart::Minute),
+            ("SECOND", DatePart::Second),
+        ];
+        let known = PARTS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(function));
+        known.map(|&(_, part)| part)
+    }
+
+    /// The part of a time in microseconds since 1970 from the year 1 to 9999, `None` outside.
+    #[inline]
+    pub(in crate::exec) fn of_micros(self, us: i64) -> Option<i64> {
+        let days = us.div_euclid(MICROS_PER_DAY);
+        let seconds = || us.rem_euclid(MICROS_PER_DAY) / MICROS_PER_SEC;
+        if !(MIN_DAY..=MAX_DAY).contains(&days) {
+            return None;
+        }
+        let ymd = || days_to_ymd(days as i32);
+        Some(match self {
+            Self::Year => ymd().0.into(),
+            Self::Month => ymd().1.into(),
+            Self::Day => ymd().2.into(),
+            Self::Quarter => ymd().1.div_ceil(3).into(),
+            Self::DayOfYear => days - i64::from(ymd_to_days(ymd().0, 1, 1)?) + 1,
+            Self::DayOfWeek => (weekday_of(days) + 1) % 7 + 1,
+            Self::Weekday => weekday_of(days),
+            Self::ToDays => days + EPOCH_DAY,
+            Self::Hour => seconds() / 3600,
+            Self::Minute => seconds() / 60 % 60,
+            Self::Second => seconds() % 60,
+        })
+    }
+}
+
+/// `0001-01-01` and `9999-12-31` in days since 1970.
+const MIN_DAY: i64 = -719_162;
+const MAX_DAY: i64 = 2_932_896;
+
 fn date_part<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
-    let Some(p) = datetime_arg(call, 0)? else {
+    let value = call.value(0)?;
+    let micros = match value {
+        EvalValue::Date(d) => Some(i64::from(d) * MICROS_PER_DAY),
+        EvalValue::DateTime(us) => Some(us),
+        _ => None,
+    };
+    if let Some(micros) = micros {
+        let part = DatePart::of(call.name).and_then(|part| part.of_micros(micros));
+        if let Some(n) = part {
+            return Ok(EvalValue::Int(n.into()));
+        }
+    }
+    let Some(p) = datetime_of(&value, call.ctx) else {
         return Ok(EvalValue::Null);
     };
     let days = days_of(&p);

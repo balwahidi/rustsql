@@ -144,7 +144,7 @@ function genDml(nextId) {
     const adminM = await connect(MY), adminR = await connect(RS);
     for (const [key, cfg, admin, withIdx] of [['my', MY, adminM, true], ['ni', RS, adminR, false], ['ix', RS, adminR, true], ['an', RS, adminR, true]]) {
       await admin.query(`DROP DATABASE IF EXISTS ${names[key]}`);
-      await admin.query(`CREATE DATABASE ${names[key]}`);
+      await admin.query(`CREATE DATABASE ${names[key]} COLLATE utf8mb4_0900_ai_ci`);
       const c = await connect(cfg, names[key]);
       await c.query(create('t', idxT, withIdx));
       await c.query(create('u', idxU, withIdx));

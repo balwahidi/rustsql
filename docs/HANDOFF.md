@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 894 tests in 58 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 902 tests in 59 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -56,8 +56,13 @@ report and notes on how the code works are in `docs/audit/`.
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
 
+- `LOCATE('é', 'aE')` gives 2; MySQL gives 0, because it compares parts of the same length in bytes.
+
 ## Not a problem
 
+- `SELECT id AS b ... FROM v GROUP BY b`, where the view or derived table `v` also has a column `b`:
+  RustSQL groups by the column, as for a table and as MySQL documents. MySQL 8.4.10 gives the same
+  warning (1052) for both but groups by the alias when `v` is a view.
 - Indexes and virtual columns over a `TIMESTAMP`: MySQL 8.4 does accept them (only `UNIX_TIMESTAMP` is
   refused), writes the keys in the session's time zone and ends with a corrupt index. Here the keys are
   computed in UTC with the default settings, and a session for which they would differ does not read

@@ -6834,21 +6834,14 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                         return Ok(false);
                     }
                 }
-                let (vals, loc) = decode_secondary_index_key_for_def(
+                let mut row = vec![Value::Null; entry.schema.columns.len()];
+                decode_index_row(
                     sec_key,
                     &entry.schema.columns,
-                    idx_def,
-                    clustered_pk_col,
+                    &idx_def.columns,
+                    clustered_pk_col.and(entry.schema.pk_index),
+                    &mut row,
                 )?;
-                let mut row = vec![Value::Null; entry.schema.columns.len()];
-                for (&col_idx, val) in idx_def.columns.iter().zip(vals) {
-                    row[col_idx] = val;
-                }
-                if let (Some(pk_col), DecodedLocator::Clustered { pk_val, .. }) =
-                    (entry.schema.pk_index, loc)
-                {
-                    row[pk_col] = pk_val;
-                }
                 out.push(row);
                 if let Some(lim) = limit {
                     if prefix_group_limit {

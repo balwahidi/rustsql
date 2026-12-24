@@ -64,9 +64,9 @@ use crate::hash_join::{
     should_use_top_k, top_k_sort_in_place,
 };
 use crate::json::{
-    JsonKey, JsonModifyMode, JsonValue, json_compare, json_compare_str, json_contains,
-    json_extract, json_modify, json_node_keys, json_node_length, json_remove, parse_json,
-    parse_json_path, require_single_target_path,
+    JsonKey, JsonModifyMode, JsonValue, cached_json_path, json_compare, json_compare_str,
+    json_contains, json_extract, json_modify, json_node_keys, json_node_length, json_remove,
+    parse_json, parse_json_path, require_single_target_path, text_at_path,
 };
 use crate::lexer::{Lexer, TokenKind};
 use crate::parser::{
@@ -14730,9 +14730,8 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Instr => {
-            let c0 = call.collation(0)?;
-            let c1 = call.collation(1)?;
-            let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
+            // As in MySQL, the string that is searched decides, whatever the other one has.
+            let coll = call.collation(0)?.collation;
             let str_val = call.value(0)?;
             let sub_val = call.value(1)?;
             if matches!(str_val, EvalValue::Null) || matches!(sub_val, EvalValue::Null) {
@@ -14745,9 +14744,8 @@ fn eval_scalar_func<'a>(
             ))
         }
         ScalarFunc::Locate => {
-            let c0 = call.collation(0)?;
-            let c1 = call.collation(1)?;
-            let coll = resolve_binary_collation(c1, c0, Some(span))?.collation;
+            // As in MySQL, the string that is searched decides, whatever the other one has.
+            let coll = call.collation(1)?.collation;
             let sub_val = call.value(0)?;
             let str_val = call.value(1)?;
             let pos_val = match args.get(2) {
@@ -15200,6 +15198,22 @@ fn eval_scalar_func<'a>(
             if matches!(doc_val, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
+            if let ([_, path_expr], EvalValue::Json(text)) = (args, &doc_val) {
+                let pv = call.value(1)?;
+                if matches!(pv, EvalValue::Null) {
+                    return Ok(EvalValue::Null);
+                }
+                let path = cached_json_path(&eval_value_text(&pv), Some(path_expr.span))?;
+                let found = match text {
+                    Cow::Borrowed(text) => text_at_path(text, &path).map(|v| v.map(Cow::Borrowed)),
+                    Cow::Owned(text) => {
+                        text_at_path(text, &path).map(|v| v.map(|v| Cow::Owned(v.to_owned())))
+                    }
+                };
+                if let Some(found) = found {
+                    return Ok(found.map_or(EvalValue::Null, EvalValue::Json));
+                }
+            }
             let doc = eval_to_json_doc(&doc_val, "json_extract", 1, args[0].span)?;
             let mut paths = Vec::with_capacity(args.len() - 1);
             for (i, path_expr) in args.iter().enumerate().skip(1) {
@@ -15220,6 +15234,11 @@ fn eval_scalar_func<'a>(
             let v = call.value(0)?;
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
+                // Canonical text: a string without escapes is what is between the quotes.
+                EvalValue::Json(s) if !s.starts_with('"') => Ok(EvalValue::Text(s)),
+                EvalValue::Json(Cow::Borrowed(s)) if s.len() >= 2 && !s.contains('\\') => {
+                    Ok(EvalValue::Text(Cow::Borrowed(&s[1..s.len() - 1])))
+                }
                 EvalValue::Json(s) => match parse_json(&s, Some(args[0].span)) {
                     Ok(JsonValue::String(inner)) => Ok(EvalValue::Text(Cow::Owned(inner))),
                     Ok(_) => Ok(EvalValue::Text(Cow::Owned(s.into_owned()))),
@@ -28125,11 +28144,11 @@ fn execute_select_once(
         if let Some(tel) = telemetry.as_deref_mut() {
             tel.used_streaming_agg = aggregates.is_some();
         }
-        let groups: Vec<Vec<Vec<Value>>> = if let Some(groups) = folded_groups {
+        let mut groups: scan::GroupRows = if let Some(groups) = folded_groups {
             groups
         } else if stmt.group_by.is_empty() {
             // Ungrouped aggregate ALWAYS yields exactly 1 group (even on 0 input rows!).
-            vec![combined_rows]
+            scan::GroupRows::All(vec![combined_rows])
         } else if let Some(arena) = ctx.spill_arena
             && estimate_rows_bytes(&combined_rows)
                 > ctx
@@ -28196,7 +28215,7 @@ fn execute_select_once(
                 },
                 || ctx.check_cancelled(),
             )?;
-            out_groups
+            scan::GroupRows::All(out_groups)
         } else {
             let mut map: BTreeMap<Vec<GroupKey>, Vec<Vec<Value>>> = BTreeMap::new();
             for (row_idx, row) in combined_rows.into_iter().enumerate() {
@@ -28231,7 +28250,7 @@ fn execute_select_once(
                 }
                 map.entry(gkey).or_default().push(row);
             }
-            map.into_values().collect()
+            scan::GroupRows::All(map.into_values().collect())
         };
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_grp) {
             tel.group_agg = Some(OpTiming::from_elapsed(
@@ -28245,11 +28264,11 @@ fn execute_select_once(
             && !plan.has_window
         {
             let mut surviving = 0usize;
-            for (grp_idx, group_rows) in groups.iter().enumerate() {
+            for grp_idx in 0..groups.len() {
                 if (grp_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let src = EvalSource::Group(group_rows);
+                let src = EvalSource::Group(groups.get(grp_idx));
                 if let Some(ref h) = stmt.having {
                     let mut sq = SubqueryExecCtx {
                         store,
@@ -28296,15 +28315,14 @@ fn execute_select_once(
 
         // Numbers of the groups that `HAVING` keeps, for finding their aggregates.
         let mut kept_numbers: Option<Vec<usize>> = None;
-        let surviving_groups: Vec<Vec<Vec<Value>>> = if let Some(ref h) = stmt.having {
+        let mut surviving_groups: scan::GroupRows = if let Some(ref h) = stmt.having {
             let t_hav = collect_timing.then(Instant::now);
-            let mut kept = Vec::with_capacity(groups.len());
             let numbers = kept_numbers.insert(Vec::new());
-            for (grp_idx, group_rows) in groups.into_iter().enumerate() {
+            for grp_idx in 0..groups.len() {
                 if (grp_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let src = EvalSource::group(&group_rows, aggregates, grp_idx);
+                let src = EvalSource::group(groups.get(grp_idx), aggregates, grp_idx);
                 let mut sq = SubqueryExecCtx {
                     store,
                     outer: outer_ctx,
@@ -28326,18 +28344,18 @@ fn execute_select_once(
                 )?
                 .is_true()
                 {
-                    kept.push(group_rows);
                     numbers.push(grp_idx);
                 }
             }
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_hav) {
                 tel.having_filter = Some(OpTiming::from_elapsed(
                     start.elapsed(),
-                    kept.len() as u64,
+                    numbers.len() as u64,
                     1,
                 ));
             }
-            kept
+            groups.keep(numbers);
+            groups
         } else {
             groups
         };
@@ -28345,8 +28363,9 @@ fn execute_select_once(
         let win_results = if plan.has_window {
             let t_win = collect_timing.then(Instant::now);
             let sources: Vec<BaseEvalSource<'_>> = surviving_groups
+                .all()
                 .iter()
-                .map(|g| BaseEvalSource::Group(g.as_slice()))
+                .map(|g| BaseEvalSource::Group(g))
                 .collect();
             let wr = evaluate_windows(
                 &expanded,
@@ -28385,14 +28404,14 @@ fn execute_select_once(
         rows_with_keys.reserve(surviving_groups.len());
         for iter_idx in 0..surviving_groups.len() {
             let grp_idx = win_order.map_or(iter_idx, |p| p[iter_idx]);
-            let group_rows = &surviving_groups[grp_idx];
+            let group_rows = surviving_groups.get(grp_idx);
             // Stage 7:
             if (iter_idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
             let src = if let Some(ref wr) = win_results {
                 EvalSource::Windowed {
-                    base: BaseEvalSource::Group(group_rows.as_slice()),
+                    base: BaseEvalSource::Group(group_rows),
                     window: WindowLookup {
                         results: wr,
                         row_idx: grp_idx,
@@ -29842,7 +29861,7 @@ fn cmp_value_to_range_bound(val: &Value, bound: RangeBoundVal) -> Ordering {
 fn window_frame_bounds(
     frame: ResolvedWindowFrame,
     i: usize,
-    items: &[(usize, Vec<Value>)],
+    items: &[(usize, &[Value])],
     dir: SortDirection,
     nn_start: usize,
     nn_end: usize,
@@ -30347,134 +30366,85 @@ fn evaluate_windows<'a>(
             "field list"
         };
 
-        // 1. Partition row/group indices 0..N by `PARTITION BY` in ascending partition-key order
-        //    (matching MySQL 8.4 window sorting).
-        let partitions: Vec<Vec<usize>> = if over.partition_by.is_empty() {
-            vec![(0..n).collect()]
-        } else {
-            let columns: Vec<Option<usize>> = over
-                .partition_by
-                .iter()
-                .map(|e| window_column(e, scope))
-                .collect();
-            let mut pkeys: Vec<Vec<Value>> = Vec::with_capacity(n);
-            for (row_idx, &src_base) in sources.iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let mut pkey = Vec::with_capacity(over.partition_by.len());
-                for (pexpr, column) in over.partition_by.iter().zip(&columns) {
-                    if let (BaseEvalSource::Row(row), &Some(column)) = (src_base, column) {
-                        pkey.push(row[column].clone());
-                        continue;
-                    }
-                    let mut sq = SubqueryExecCtx {
-                        store,
-                        outer: outer_ctx,
-                        ctes: active_ctes,
-                        depth,
-                        cache: subq_cache,
-                        uncorrelated,
-                    };
-                    pkey.push(eval_projected_with_subq(
-                        pexpr,
-                        scope,
-                        src_base.into_eval_source(),
-                        win_aliases,
-                        ctx,
-                        params,
-                        eval_ctx_name,
-                        Some(&mut sq),
-                    )?);
-                }
-                pkeys.push(pkey);
+        // 1. The keys of every row, one after the other: those of `PARTITION BY`, then `ORDER BY`.
+        let parts = over.partition_by.len();
+        let key_exprs: Vec<(&Expr<'_>, Option<usize>)> = over
+            .partition_by
+            .iter()
+            .chain(over.order_by.iter().map(|ob| &ob.expr))
+            .map(|e| (e, window_column(e, scope)))
+            .collect();
+        let width = key_exprs.len();
+        let mut keys: Vec<Value> = Vec::with_capacity(n.saturating_mul(width));
+        for (row_idx, &src_base) in sources.iter().enumerate() {
+            if width == 0 {
+                break;
             }
-            let mut terms = Vec::with_capacity(over.partition_by.len());
-            for pexpr in &over.partition_by {
-                let collation = infer_expr_collation(pexpr, scope, win_aliases, ctx)?.collation;
-                terms.push((SortDirection::Asc, collation));
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
             }
-            let sorted = sort::sort_rows(n, &terms, None, ctx, |row, term| &pkeys[row][term])?;
-            let order: Vec<usize> = match sorted {
+            for &(expr, column) in &key_exprs {
+                if let (BaseEvalSource::Row(row), Some(column)) = (src_base, column) {
+                    keys.push(row[column].clone());
+                    continue;
+                }
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: outer_ctx,
+                    ctes: active_ctes,
+                    depth,
+                    cache: subq_cache,
+                    uncorrelated,
+                };
+                keys.push(eval_projected_with_subq(
+                    expr,
+                    scope,
+                    src_base.into_eval_source(),
+                    win_aliases,
+                    ctx,
+                    params,
+                    eval_ctx_name,
+                    Some(&mut sq),
+                )?);
+            }
+        }
+        let keys_of = |row: usize| &keys[row * width..(row + 1) * width];
+
+        // 2. Sort the rows by partition (ascending, as MySQL 8.4 does) and then by `ORDER BY`.
+        //    Rows that are equal keep their order.
+        let mut terms = Vec::with_capacity(width);
+        for pexpr in &over.partition_by {
+            let collation = infer_expr_collation(pexpr, scope, win_aliases, ctx)?.collation;
+            terms.push((SortDirection::Asc, collation));
+        }
+        let dir_colls = order_specs(&over.order_by, scope, win_aliases, ctx)?;
+        terms.extend_from_slice(&dir_colls);
+        let has_win_order = width > 0;
+        let order: Vec<usize> = if has_win_order {
+            match sort::sort_rows(n, &terms, None, ctx, |row, term| &keys_of(row)[term])? {
                 Some(sorted) => sorted.order.into_iter().map(|row| row as usize).collect(),
                 None => {
                     let mut order: Vec<usize> = (0..n).collect();
-                    order.sort_by(|&a, &b| compare_order_keys(&pkeys[a], &pkeys[b], &terms));
+                    order.sort_by(|&a, &b| compare_order_keys(keys_of(a), keys_of(b), &terms));
                     order
                 }
-            };
-            order
-                .chunk_by(|&a, &b| {
-                    compare_order_keys(&pkeys[a], &pkeys[b], &terms) == Ordering::Equal
-                })
-                .map(<[usize]>::to_vec)
-                .collect()
-        };
-
-        let dir_colls = order_specs(&over.order_by, scope, win_aliases, ctx)?;
-        let order_columns: Vec<Option<usize>> = over
-            .order_by
-            .iter()
-            .map(|ob| window_column(&ob.expr, scope))
-            .collect();
-        let has_win_order = !over.partition_by.is_empty() || !over.order_by.is_empty();
-        let mut win_perm: Vec<usize> = if has_win_order {
-            Vec::with_capacity(n)
+            }
         } else {
-            Vec::new()
+            (0..n).collect()
         };
 
-        // 2. Sort each partition stably by `ORDER BY` and evaluate the window function.
-        for part in partitions {
+        // 3. Evaluate the window function for each partition.
+        let same_partition = |&a: &usize, &b: &usize| {
+            let (a, b) = (&keys_of(a)[..parts], &keys_of(b)[..parts]);
+            compare_order_keys(a, b, &terms[..parts]) == Ordering::Equal
+        };
+        for part in order.chunk_by(same_partition) {
             ctx.check_cancelled()?;
             let len = part.len();
-            let mut items: Vec<(usize, Vec<Value>)> = Vec::with_capacity(len);
-            if over.order_by.is_empty() {
-                for row_idx in part {
-                    items.push((row_idx, Vec::new()));
-                }
-            } else {
-                for (p_i, row_idx) in part.into_iter().enumerate() {
-                    if (p_i & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    let mut keys = Vec::with_capacity(over.order_by.len());
-                    for (ob, column) in over.order_by.iter().zip(&order_columns) {
-                        if let (BaseEvalSource::Row(row), &Some(column)) =
-                            (sources[row_idx], column)
-                        {
-                            keys.push(row[column].clone());
-                            continue;
-                        }
-                        let mut sq = SubqueryExecCtx {
-                            store,
-                            outer: outer_ctx,
-                            ctes: active_ctes,
-                            depth,
-                            cache: subq_cache,
-                            uncorrelated,
-                        };
-                        let kv = eval_projected_with_subq(
-                            &ob.expr,
-                            scope,
-                            sources[row_idx].into_eval_source(),
-                            win_aliases,
-                            ctx,
-                            params,
-                            eval_ctx_name,
-                            Some(&mut sq),
-                        )?;
-                        keys.push(kv);
-                    }
-                    items.push((row_idx, keys));
-                }
-                if items.len() > 1 {
-                    items.sort_by(|a, b| compare_order_keys(&a.1, &b.1, &dir_colls));
-                }
-            }
-            if has_win_order {
-                win_perm.extend(items.iter().map(|&(row_idx, _)| row_idx));
-            }
+            let items: Vec<(usize, &[Value])> = part
+                .iter()
+                .map(|&row_idx| (row_idx, &keys_of(row_idx)[parts..]))
+                .collect();
 
             match func {
                 WindowFunc::RowNumber => {
@@ -30486,7 +30456,7 @@ fn evaluate_windows<'a>(
                     let mut cur_rank: i64 = 1;
                     for i in 0..len {
                         if i > 0
-                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                            && compare_order_keys(items[i - 1].1, items[i].1, &dir_colls)
                                 != Ordering::Equal
                         {
                             cur_rank = (i + 1) as i64;
@@ -30498,7 +30468,7 @@ fn evaluate_windows<'a>(
                     let mut cur_rank: i64 = 1;
                     for i in 0..len {
                         if i > 0
-                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                            && compare_order_keys(items[i - 1].1, items[i].1, &dir_colls)
                                 != Ordering::Equal
                         {
                             cur_rank += 1;
@@ -30510,7 +30480,7 @@ fn evaluate_windows<'a>(
                     let mut rank = 0usize;
                     for i in 0..len {
                         if i > 0
-                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                            && compare_order_keys(items[i - 1].1, items[i].1, &dir_colls)
                                 != Ordering::Equal
                         {
                             rank = i;
@@ -30528,7 +30498,7 @@ fn evaluate_windows<'a>(
                     while start < len {
                         let mut end = start + 1;
                         while end < len
-                            && compare_order_keys(&items[start].1, &items[end].1, &dir_colls)
+                            && compare_order_keys(items[start].1, items[end].1, &dir_colls)
                                 == Ordering::Equal
                         {
                             end += 1;
@@ -30678,11 +30648,8 @@ fn evaluate_windows<'a>(
                         while start < len {
                             let mut end = start;
                             while end + 1 < len
-                                && compare_order_keys(
-                                    &items[start].1,
-                                    &items[end + 1].1,
-                                    &dir_colls,
-                                ) == Ordering::Equal
+                                && compare_order_keys(items[start].1, items[end + 1].1, &dir_colls)
+                                    == Ordering::Equal
                             {
                                 end += 1;
                             }
@@ -31314,7 +31281,7 @@ fn evaluate_windows<'a>(
 
         values.insert(expr_ptr_key(win_expr), out_vals);
         if has_win_order {
-            last_order = Some(win_perm);
+            last_order = Some(order);
         }
     }
 

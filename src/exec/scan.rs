@@ -10,6 +10,8 @@
 
 pub(super) mod batches;
 mod cases;
+mod group_rows;
+mod key_table;
 mod known_values;
 mod membership;
 pub(super) mod projection;
@@ -18,9 +20,13 @@ use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use self::cases::{Cases, InList};
+use self::group_rows::FirstRows;
+pub(super) use self::group_rows::GroupRows;
+use self::key_table::KeyTable;
 use self::known_values::KnownValues;
 use self::membership::{Candidate, Membership};
 use self::projection::{Added, Output, Projected, ProjectedRows, Projection};
+use super::functions::datetime::DatePart;
 use super::operators::Operator;
 use super::*;
 use crate::collation::LikePattern;
@@ -29,7 +35,7 @@ use crate::regex::CompiledRegex;
 use crate::storage::format::{
     EncodedRow, INVALID_PAGE_ID, ValueRef, decode_row_projected, reconstruct_set_label,
 };
-use crate::types::MAX_DECIMAL_VALUE_SCALE;
+use crate::types::{MAX_DECIMAL_VALUE_SCALE, MICROS_PER_DAY};
 
 /// Rows between two checks for cancellation.
 const CANCEL_CHECK_ROWS: u64 = 256;
@@ -86,6 +92,29 @@ impl<'a> RowRef<'a> {
             Cells::Encoded { row, .. } => match row.column(idx) {
                 Ok(ValueRef::Null) => Ok(None),
                 Ok(ValueRef::Int(n)) => Ok(Some(n)),
+                _ => Err(NotInt),
+            },
+        }
+    }
+
+    /// A date, or a date and time in the session's time zone, in microseconds since 1970.
+    #[inline]
+    fn micros(&self, idx: usize) -> Result<Option<i64>, NotInt> {
+        let days = |d: i32| i64::from(d) * MICROS_PER_DAY;
+        match &self.cells {
+            Cells::Values(values) => match values[idx] {
+                Value::Null => Ok(None),
+                Value::Date(d) => Ok(Some(days(d))),
+                Value::DateTime(us) => Ok(Some(us)),
+                _ => Err(NotInt),
+            },
+            Cells::Encoded { row, columns, .. } => match row.column(idx) {
+                Ok(ValueRef::Null) => Ok(None),
+                Ok(ValueRef::Date(d)) => Ok(Some(days(d))),
+                Ok(ValueRef::DateTime(us)) => {
+                    let col_type = columns[idx].col_type;
+                    Ok(Some(crate::storage::format::session_us(col_type, us)))
+                }
                 _ => Err(NotInt),
             },
         }
@@ -898,6 +927,8 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
 enum IntNode {
     Const(i64),
     Column(usize),
+    /// `YEAR` and the like of a date column.
+    DatePart(DatePart, usize),
     Arith(BinaryOp, Box<(IntNode, IntNode)>),
 }
 
@@ -910,6 +941,10 @@ impl IntNode {
         match self {
             Self::Const(n) => Ok(Some(*n)),
             Self::Column(idx) => row.int(*idx),
+            Self::DatePart(part, idx) => match row.micros(*idx)? {
+                Some(us) => part.of_micros(us).map(Some).ok_or(NotInt),
+                None => Ok(None),
+            },
             Self::Arith(op, operands) => {
                 let (Some(l), Some(r)) = (operands.0.eval(row)?, operands.1.eval(row)?) else {
                     return Ok(None);
@@ -923,6 +958,21 @@ impl IntNode {
                 result.map(Some).ok_or(NotInt)
             }
         }
+    }
+}
+
+/// An `IN` or `BETWEEN` as it stands in the statement, with its `NOT`.
+#[derive(Clone, Copy)]
+struct Whole<'e> {
+    expr: &'e Expr<'e>,
+    negated: bool,
+}
+
+impl Whole<'_> {
+    /// The result without the `NOT`, which the predicate around this one adds.
+    fn positive(self, row: &RowRef<'_>, env: &Env<'_>) -> Result<TriBool, SqlError> {
+        let result = interpret_condition(self.expr, row, env)?;
+        Ok(if self.negated { result.not() } else { result })
     }
 }
 
@@ -970,9 +1020,9 @@ enum Pred<'e> {
         high: Node<'e>,
         collation: Collation,
         span: Span,
-        expr: Option<&'e Expr<'e>>,
+        expr: Option<Whole<'e>>,
     },
-    In(Node<'e>, InList, Option<&'e Expr<'e>>),
+    In(Node<'e>, InList, Option<Whole<'e>>),
     Like {
         value: Node<'e>,
         pattern: LikePattern,
@@ -1202,10 +1252,10 @@ impl Pred<'_> {
             } => {
                 let mut value = value.eval(row, env)?;
                 let (mut low, mut high) = (low.eval(row, env)?, high.eval(row, env)?);
-                if let Some(expr) = expr
+                if let Some(whole) = expr
                     && (mixes_kinds(&value, &low) || mixes_kinds(&value, &high))
                 {
-                    return interpret_condition(expr, row, env);
+                    return whole.positive(row, env);
                 }
                 convert::between_operands(&mut value, &mut low, &mut high, env.ctx, *span)?;
                 let cmp = |bound, op| {
@@ -1216,7 +1266,7 @@ impl Pred<'_> {
             Self::In(value, list, expr) => {
                 let value = value.eval(row, env)?;
                 match expr {
-                    Some(expr) if list.mixes_kinds(&value) => interpret_condition(expr, row, env)?,
+                    Some(whole) if list.mixes_kinds(&value) => whole.positive(row, env)?,
                     _ => list.has(&value, env.ctx)?,
                 }
             }
@@ -1530,7 +1580,7 @@ impl<'c> Compiler<'c> {
     fn node<'e>(&self, expr: &'e Expr<'e>) -> Option<Node<'e>> {
         let node = self.general_node(expr)?;
         Some(match node {
-            Node::Arith { .. } => match self.int_node(&node) {
+            Node::Arith { .. } | Node::Call(_) => match self.int_node(&node) {
                 Some(int) => Node::Int(int, Box::new(node)),
                 None => node,
             },
@@ -1551,6 +1601,27 @@ impl<'c> Compiler<'c> {
                 let operands = (self.int_node(left)?, self.int_node(right)?);
                 Some(IntNode::Arith(*op, Box::new(operands)))
             }
+            Node::Call(call) => {
+                let (part, idx) = match (call.args.as_slice(), call.exprs) {
+                    ([Node::Column(idx)], _) => (DatePart::of(call.name)?, idx),
+                    ([_, Node::Column(idx)], [unit, _])
+                        if call.name.eq_ignore_ascii_case("EXTRACT") =>
+                    {
+                        let ExprKind::StrLit(unit) = &unit.kind else {
+                            return None;
+                        };
+                        (DatePart::of(unit)?, idx)
+                    }
+                    _ => return None,
+                };
+                let (_, column) = find_col_def_by_global(self.env.scope, *idx)?;
+                matches!(
+                    column.col_type,
+                    ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                )
+                .then_some(IntNode::DatePart(part, *idx))
+            }
+            Node::Int(_, general) => self.int_node(general),
             _ => None,
         }
     }
@@ -1858,7 +1929,12 @@ impl<'c> Compiler<'c> {
                         Some(Pred::IntRange { high, .. }),
                     ) => Pred::IntRange { column, low, high },
                     _ => Pred::Between {
-                        expr: self.by_expression(expr, &[&value, &low, &high]),
+                        expr: self
+                            .by_expression(expr, &[&value, &low, &high])
+                            .map(|expr| Whole {
+                                expr,
+                                negated: *negated,
+                            }),
                         value,
                         low,
                         high,
@@ -1902,7 +1978,10 @@ impl<'c> Compiler<'c> {
                     items.push(constant);
                 }
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
-                    let by_expression = self.by_expression(expr, &[&node]);
+                    let by_expression = self.by_expression(expr, &[&node]).map(|expr| Whole {
+                        expr,
+                        negated: *negated,
+                    });
                     Pred::In(
                         node,
                         InList::new(items, collation, expr.span),
@@ -2483,9 +2562,9 @@ pub(super) struct Groups<'p, 'e> {
     plan: &'p GroupPlan<'e>,
     key: Vec<u8>,
     key_kinds: Vec<Option<KeyKind>>,
-    numbers: FastMap<Box<[u8]>, u32>,
+    numbers: KeyTable,
     /// The first row of each group.
-    first_rows: Vec<Vec<Value>>,
+    first_rows: FirstRows,
     /// The accumulators of the first group, then those of the second, and so on.
     accumulators: Vec<Accumulator>,
     /// For each aggregate.
@@ -2496,7 +2575,7 @@ pub(super) struct Groups<'p, 'e> {
 /// Groups with their aggregates computed, sorted by group key.
 pub(super) struct GroupedRows {
     /// The first row of each group; the only group of a query without `GROUP BY` can have none.
-    pub(super) first_rows: Vec<Vec<Vec<Value>>>,
+    pub(super) first_rows: GroupRows,
     pub(super) aggregates: WindowResults,
     /// To be kept as long as the rest.
     pub(super) memory: Charge,
@@ -2511,8 +2590,8 @@ impl<'p, 'e> Groups<'p, 'e> {
             plan,
             key: Vec::new(),
             key_kinds: vec![None; plan.keys.len()],
-            numbers: FastMap::default(),
-            first_rows: Vec::new(),
+            numbers: KeyTable::default(),
+            first_rows: FirstRows::default(),
             accumulators: Vec::new(),
             seen: plan
                 .aggregates
@@ -2551,7 +2630,7 @@ impl<'p, 'e> Groups<'p, 'e> {
     /// then of no use.
     pub(super) fn add(&mut self, row: &RowRef<'_>, env: &Env<'_>) -> Result<bool, SqlError> {
         let group = if self.plan.keys.is_empty() {
-            if self.first_rows.is_empty() {
+            if self.first_rows.len() == 0 {
                 self.first_rows.push(row.to_values()?);
             }
             0
@@ -2562,25 +2641,23 @@ impl<'p, 'e> Groups<'p, 'e> {
                     return Ok(false);
                 }
             }
-            match self.numbers.get(self.key.as_slice()) {
-                Some(&group) => group,
-                None => {
-                    let Ok(group) = u32::try_from(self.first_rows.len()) else {
-                        return Ok(false);
-                    };
-                    let first_row = row.to_values()?;
-                    self.memory.add(
-                        self.key.len()
-                            + TABLE_ENTRY_BYTES
-                            + estimate_row_bytes(&first_row)
-                            + self.plan.aggregates.len() * size_of::<Accumulator>(),
-                    )?;
-                    self.numbers.insert(self.key.as_slice().into(), group);
-                    self.first_rows.push(first_row);
-                    self.start_accumulators();
-                    group
+            let Some((group, is_new)) = self.numbers.insert(&self.key) else {
+                return Ok(false);
+            };
+            if is_new {
+                let first_row = row.to_values()?;
+                self.memory.add(
+                    self.key.len()
+                        + KeyTable::ENTRY_BYTES
+                        + estimate_row_bytes(&first_row)
+                        + self.plan.aggregates.len() * size_of::<Accumulator>(),
+                )?;
+                if !self.first_rows.push(first_row) {
+                    return Ok(false);
                 }
+                self.start_accumulators();
             }
+            group
         };
         let aggregates = &self.plan.aggregates;
         let start = group as usize * aggregates.len();
@@ -2674,8 +2751,12 @@ impl<'p, 'e> Groups<'p, 'e> {
 
     pub(super) fn finish(self) -> Result<GroupedRows, SqlError> {
         let grouped = !self.plan.keys.is_empty();
-        let mut order: Vec<(Box<[u8]>, u32)> = self.numbers.into_iter().collect();
-        order.sort_unstable();
+        let order = if grouped {
+            self.numbers.sorted()
+        } else {
+            (0..self.first_rows.len() as u32).collect()
+        };
+        drop(self.numbers);
         let mut accumulators: Vec<Option<Accumulator>> =
             self.accumulators.into_iter().map(Some).collect();
         let aggregates = &self.plan.aggregates;
@@ -2704,25 +2785,22 @@ impl<'p, 'e> Groups<'p, 'e> {
             let column = if grouped {
                 order
                     .iter()
-                    .map(|&(_, group)| result(group as usize))
+                    .map(|&group| result(group as usize))
                     .collect::<Result<_, _>>()?
             } else {
                 vec![result(0)?]
             };
             values.insert(expr_ptr_key(aggregate.expr), column);
         }
-        let mut first_rows = self.first_rows;
-        let first_rows = if grouped {
-            order
-                .iter()
-                .map(|&(_, group)| vec![std::mem::take(&mut first_rows[group as usize])])
-                .collect()
-        } else {
-            vec![first_rows]
-        };
+        let mut rows = GroupRows::first(self.first_rows, order);
+        if !grouped {
+            // One group, which can be without a row.
+            let row = rows.all().iter().flatten().cloned().collect();
+            rows = GroupRows::All(vec![row]);
+        }
         Ok(GroupedRows {
             memory: self.memory,
-            first_rows,
+            first_rows: rows,
             aggregates: WindowResults {
                 values,
                 last_order: None,

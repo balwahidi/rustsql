@@ -669,7 +669,7 @@ async function setup(sch, names) {
   const adminM = await connect(MY), adminR = await connect(RS);
   const mk = async (key, cfg, admin, db, withIdx) => {
     await admin.query(`DROP DATABASE IF EXISTS ${db}`);
-    await admin.query(`CREATE DATABASE ${db}`);
+    await admin.query(`CREATE DATABASE ${db} COLLATE utf8mb4_0900_ai_ci`);
     const c = await connect(cfg, db);
     for (const s of ddl(sch, withIdx)) await c.query(s);
     conns[key] = c;

@@ -1,6 +1,9 @@
 //! Pure-Rust, zero-dependency RFC 8259 JSON parser, MySQL 8.4 canonical serializer,
 //! total-order comparator, JSONPath engine, and JSON SQL function helpers.
 
+mod text_path;
+pub use self::text_path::{cached_json_path, text_at_path};
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
