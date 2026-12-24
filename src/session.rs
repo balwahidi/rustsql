@@ -64,21 +64,23 @@ use crate::exec::{
     check_constraint_references_column, classify_param_shapes, client_rows, coerce_dml,
     coerce_for_column, compute_generated_columns, eval_check_constraints,
     eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
-    eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
-    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
-    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
-    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    eval_scoped_expr, eval_single_table_expr, eval_single_table_expr_with_alias,
+    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
+    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
+    execute_explain_with_options, execute_query_body, execute_select,
+    execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, plan_dml_row_ranges, project_locked_rows,
     retain_matching_rows, rewrite_check_constraint_column, rewrite_check_constraint_table,
-    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
-    try_extract_dml_point_pk, validate_check_constraint_expr, validate_deterministic_expr,
-    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
-    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
-    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
-    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
-    validate_stored_check_constraint_expr, validate_upsert_expr,
+    rows_are_in_stored_form, single_table_scope, sort_keyed_join_rows_for_select, sql_like_match,
+    try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
+    validate_deterministic_expr, validate_multi_table_expr_with_store,
+    validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
+    validate_single_table_expr, validate_single_table_expr_with_alias,
+    validate_single_table_where_collecting_outer_spans, validate_single_table_where_with_store,
+    validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr,
+    validate_upsert_expr,
 };
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -98,7 +100,7 @@ use crate::storage::lock_mgr::{
 };
 use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, KeyBounds, ReadViewGuard, RowMutation, TxWriteBuffer,
-    WriteBufferSavepoint, is_synthetic_heap_key,
+    WriteBufferSavepoint, is_synthetic_heap_key, synthetic_heap_seq,
 };
 use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
@@ -15834,7 +15836,7 @@ impl Session {
                     let mut new_row = old_row.clone();
                     apply_set_assignments(
                         &meta.schema,
-                        None,
+                        &single_table_scope(&meta.schema, None, ctx),
                         &target_cols,
                         &stmt.assignments,
                         &mut new_row,
@@ -33296,7 +33298,7 @@ struct PreparedUpdate {
 #[allow(clippy::too_many_arguments)] // the statement parts plus the evaluation context
 fn apply_set_assignments(
     schema: &TableSchema,
-    alias: Option<&str>,
+    scope: &QueryScope,
     target_cols: &[usize],
     assignments: &[crate::ast::Assignment<'_>],
     row: &mut [Value],
@@ -33322,15 +33324,7 @@ fn apply_set_assignments(
                 Some(subquery) if expr_has_subquery(&assign.value) => {
                     sql_value_to_eval_value(subquery(i, &assign.value, row)?)
                 }
-                _ => eval_single_table_expr_with_alias(
-                    &assign.value,
-                    Some(schema),
-                    alias,
-                    Some(&*row),
-                    ctx,
-                    params,
-                    "field list",
-                )?,
+                _ => eval_scoped_expr(&assign.value, scope, row, ctx, params, "field list")?,
             };
             coerce_dml(
                 value,
@@ -33386,12 +33380,13 @@ fn prepare_updates(
 
     let mut prepared = Vec::with_capacity(matched.len());
     let mut pk_changed_any = false;
+    let scope = single_table_scope(schema, alias, ctx);
 
     for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
         apply_set_assignments(
             schema,
-            alias,
+            &scope,
             &target_cols,
             &stmt.assignments,
             &mut new_row,
@@ -36915,8 +36910,8 @@ impl DmlRowSource<'_> {
         };
         // The row id is only known of rows without a primary key. New rows come last.
         let row_id = (self.layout_mode == TableLayoutMode::RowId).then(|| {
-            if is_synthetic_heap_key(ck) {
-                1 << 63 | decode_u64_key(&ck[1..]).unwrap_or_default()
+            if let Some(seq) = synthetic_heap_seq(ck) {
+                1 << 63 | seq
             } else if self.schema.has_pk() {
                 1 << 63
             } else {
@@ -37597,6 +37592,7 @@ fn exec_update_concurrent(
     )?;
 
     // 4. Evaluate SET assignments & coerce values (zero locks held).
+    let scope = single_table_scope(&schema, alias, ctx);
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
 
     // `SET` subqueries read the latest committed rows, all before any row is written.
@@ -37624,7 +37620,7 @@ fn exec_update_concurrent(
                         let mut new_row = old_row.clone();
                         apply_set_assignments(
                             &schema,
-                            alias,
+                            &scope,
                             &target_cols,
                             &stmt.assignments,
                             &mut new_row,
@@ -37657,7 +37653,7 @@ fn exec_update_concurrent(
                     let mut new_row = old_row.clone();
                     apply_set_assignments(
                         &schema,
-                        alias,
+                        &scope,
                         &target_cols,
                         &stmt.assignments,
                         &mut new_row,
@@ -37841,6 +37837,12 @@ fn exec_update_concurrent(
             }
             if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
                 record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
+            } else if !pk_changed_any && rows_are_in_stored_form(&schema) {
+                // The rows are as they were when they got locked.
+                for u in prepared.into_iter().filter(|u| u.changed) {
+                    tx.write_buf
+                        .record_update(table_id, u.new_ck, u.old_row, u.new_row)?;
+                }
             } else {
                 record_concurrent_updates_to_write_buf(tx, table_id, prepared)?;
             }
@@ -48308,7 +48310,7 @@ impl Session {
                     };
                     apply_set_assignments(
                         &schema,
-                        alias,
+                        &single_table_scope(&schema, alias, row_ctx),
                         &target_cols,
                         &eff_stmt.assignments,
                         &mut new_row,

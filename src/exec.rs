@@ -5569,6 +5569,28 @@ pub fn eval_single_table_expr_with_alias<'a>(
     eval_expr_inner(expr, scope.as_deref(), src, None, ctx, params, context)
 }
 
+/// The scope that expressions over the rows of one table are evaluated in.
+pub fn single_table_scope(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    ctx: EvalCtx<'_>,
+) -> std::rc::Rc<QueryScope> {
+    stored_exprs::row_scope(target_db(ctx), schema, alias)
+}
+
+/// [`eval_single_table_expr_with_alias`] for many rows with one [`single_table_scope`].
+pub fn eval_scoped_expr<'a>(
+    expr: &'a Expr<'a>,
+    scope: &QueryScope,
+    row: &'a [Value],
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+    context: &str,
+) -> Result<EvalValue<'a>, SqlError> {
+    let src = EvalSource::Row(row);
+    eval_expr_inner(expr, Some(scope), src, None, ctx, params, context)
+}
+
 pub fn eval_single_table_where_with_alias(
     expr: &Expr<'_>,
     schema: &TableSchema,

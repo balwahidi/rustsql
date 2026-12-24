@@ -4048,12 +4048,14 @@ impl Catalog {
                         RowMutation::Upsert {
                             row,
                             is_synthetic_heap: true,
+                            ..
                         } => {
                             heap_inserts.push(row.clone());
                         }
                         RowMutation::Upsert {
                             row,
                             is_synthetic_heap: false,
+                            ..
                         } => {
                             if let Some(old_row) = table.rows.get(canonical_key).cloned()
                                 && old_row != *row

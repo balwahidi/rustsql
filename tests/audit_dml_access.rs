@@ -457,6 +457,216 @@ fn limit_with_an_index_matches_a_sorted_list() {
     }
 }
 
+/// Statements of a transaction, of which some fail half-way, against a plain map: the rows after
+/// each of them, after going back to a savepoint, and after the commit or rollback, read through
+/// the table and through both of its indexes.
+#[test]
+fn transactions_match_a_model() {
+    type Model = std::collections::BTreeMap<i64, (i64, i64)>;
+    const KEYS: [&str; 3] = [
+        "id INT PRIMARY KEY",
+        "id INT NOT NULL, x INT NOT NULL DEFAULT 1, PRIMARY KEY (x, id)",
+        "id INT NOT NULL, KEY (id)",
+    ];
+
+    fn check(s: &mut Session, model: &Model, after: &str) {
+        let ints = |row: Vec<Value>| -> Vec<i64> {
+            let int = |v: &Value| v.to_string().parse().unwrap();
+            row.iter().map(int).collect()
+        };
+        for from in ["", " WHERE u >= 0", " WHERE v >= 0"] {
+            let sql = format!("SELECT id, u, v FROM t{from} ORDER BY id");
+            let got: Vec<_> = rows(s, &sql).into_iter().map(ints).collect();
+            let want: Vec<_> = model.iter().map(|(&id, &(u, v))| vec![id, u, v]).collect();
+            assert_eq!(got, want, "{sql} after {after}");
+        }
+    }
+
+    for (kind, key) in KEYS.into_iter().enumerate() {
+        let dir = TempDir::new();
+        for (sc, stored) in [
+            (SharedCatalog::open(&dir.0).unwrap(), true),
+            (SharedCatalog::new(), false),
+        ] {
+            let s = &mut session(&sc, false);
+            exec(
+                s,
+                &format!("CREATE TABLE t ({key}, u INT, v INT, UNIQUE KEY (u), KEY (v))"),
+            );
+            // A statement fails when nothing is left of the changes, but the savepoint has some.
+            exec(s, "BEGIN");
+            exec(s, "INSERT INTO t (id, u, v) VALUES (1, 1, 1)");
+            exec(s, "SAVEPOINT a");
+            exec(s, "DELETE FROM t WHERE id = 1");
+            let twice = "INSERT INTO t (id, u, v) VALUES (2, 5, 1), (3, 5, 1)";
+            assert_eq!(outcome(s, twice), "error 1062");
+            exec(s, "ROLLBACK TO a");
+            exec(s, "COMMIT");
+            check(s, &Model::from([(1, (1, 1))]), "a savepoint");
+            exec(s, "DELETE FROM t");
+
+            let mut r = Rng(0x51ed_270b + kind as u64);
+            let mut model = Model::new();
+            let (mut next_u, mut failed) = (0i64, 0);
+            for _ in 0..60 {
+                let mut now = model.clone();
+                let mut savepoint: Option<Model> = None;
+                exec(s, "BEGIN");
+                for _ in 0..1 + r.below(8) {
+                    // Few rows, so that a transaction changes some of them again and again.
+                    let (from, n) = (r.below(40) as i64, r.below(10) as i64);
+                    let to = from + n;
+                    let taken = now.values().nth(r.below(60) as usize);
+                    let u = taken.map_or(0, |row| row.0);
+                    let used_by = now.iter().find(|(_, row)| row.0 == u).map(|(&id, _)| id);
+                    let in_range: Vec<i64> = now.range(from..=to).map(|(&id, _)| id).collect();
+                    let mut next = now.clone();
+                    let (sql, fits, changed) = match r.below(8) {
+                        // The last row may repeat a unique value.
+                        0..=2 => {
+                            let free = (0i64..).filter(|id| !now.contains_key(id));
+                            let mut values = Vec::new();
+                            for id in free.take(n as usize + 1) {
+                                next_u += 1;
+                                let last = values.len() as i64 == n;
+                                let row = (if last { u } else { next_u }, id % 7);
+                                values.push(format!("({id}, {}, {})", row.0, row.1));
+                                next.insert(id, row);
+                            }
+                            let sql =
+                                format!("INSERT INTO t (id, u, v) VALUES {}", values.join(", "));
+                            (sql, used_by.is_none(), n + 1)
+                        }
+                        // One of the rows may take the unique value of another one.
+                        3 | 4 => {
+                            for id in &in_range {
+                                let row = next.get_mut(id).unwrap();
+                                *row = (if *id == to { u } else { row.0 }, row.1 + 1);
+                            }
+                            let sql = format!(
+                                "UPDATE t SET v = v + 1, u = IF(id = {to}, {u}, u) \
+                                 WHERE id BETWEEN {from} AND {to}"
+                            );
+                            let takes = now.contains_key(&to);
+                            let fits = !takes || used_by.is_none_or(|id| id == to);
+                            (sql, fits, in_range.len() as i64)
+                        }
+                        5 => {
+                            let mut changed = 0;
+                            for row in next.values_mut().filter(|row| row.1 == n) {
+                                row.1 = n + 1;
+                                changed += 1;
+                            }
+                            (
+                                format!("UPDATE t SET v = v + 1 WHERE v = {n}"),
+                                true,
+                                changed,
+                            )
+                        }
+                        6 => {
+                            next.retain(|id, _| !(from..=to).contains(id));
+                            let sql = format!("DELETE FROM t WHERE id BETWEEN {from} AND {to}");
+                            (sql, true, in_range.len() as i64)
+                        }
+                        _ => {
+                            if let Some(before) = savepoint.take() {
+                                exec(s, "ROLLBACK TO a");
+                                now = before;
+                            } else {
+                                exec(s, "SAVEPOINT a");
+                                savepoint = Some(now.clone());
+                            }
+                            check(s, &now, "a savepoint");
+                            continue;
+                        }
+                    };
+                    if fits {
+                        match exec(s, &sql) {
+                            QueryOutput::Exec { affected_rows, .. } => {
+                                assert_eq!(affected_rows as i64, changed, "{sql}");
+                            }
+                            other => panic!("{sql}: {other:?}"),
+                        }
+                        now = next;
+                    } else {
+                        assert_eq!(outcome(s, &sql), "error 1062", "{sql}");
+                        failed += 1;
+                    }
+                    check(s, &now, &sql);
+                }
+                if r.below(4) == 0 {
+                    exec(s, "ROLLBACK");
+                } else {
+                    exec(s, "COMMIT");
+                    model = now;
+                }
+                check(s, &model, "the transaction");
+            }
+            assert!(failed > 10, "{failed}");
+            if stored {
+                let found = rows(s, "CHECK TABLE t");
+                assert_eq!(
+                    found[0].last(),
+                    Some(&Value::Text("OK".to_owned())),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A primary key of nine bytes from 0xFF on is a value like any other. It was taken for the mark of a
+/// new row without a key, so that these rows were neither locked nor changed.
+#[test]
+fn rows_with_any_binary_primary_key_are_locked_and_changed() {
+    const KEYS: &str = "(0xFF0102030405060708, 1), (0xFFFFFFFFFFFFFFFFFF, 1), (0xFF01, 1)";
+    let dir = TempDir::new();
+    for sc in [SharedCatalog::open(&dir.0).unwrap(), SharedCatalog::new()] {
+        let s = &mut session(&sc, false);
+        let expect = |s: &mut Session, sql: &str, expected: [i32; 3]| {
+            let expected = expected.map(|n| vec![Value::Int(n)]);
+            assert_eq!(rows(s, sql), expected, "{sql}");
+        };
+        let changed = |s: &mut Session, sql: &str, expected: u64| match exec(s, sql) {
+            QueryOutput::Exec { affected_rows, .. } => assert_eq!(affected_rows, expected, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        };
+        exec(
+            s,
+            "CREATE TABLE b (k VARBINARY(20) PRIMARY KEY, v INT, KEY (v))",
+        );
+        exec(s, &format!("INSERT INTO b VALUES {KEYS}"));
+        changed(s, "UPDATE b SET v = 2", 3);
+        changed(s, "UPDATE b SET v = v + 1 WHERE v = 2 LIMIT 3", 3);
+        changed(s, "UPDATE b SET v = 5 WHERE k = 0xFF0102030405060708", 1);
+        expect(s, "SELECT v FROM b ORDER BY k", [3, 5, 3]);
+        expect(
+            s,
+            "SELECT v FROM b WHERE v > 0 ORDER BY k FOR UPDATE",
+            [3, 5, 3],
+        );
+
+        exec(s, "BEGIN");
+        exec(s, "SELECT v FROM b FOR UPDATE");
+        let other = &mut session(&sc, false);
+        exec(other, "SET SESSION innodb_lock_wait_timeout = 1");
+        assert_eq!(
+            outcome(other, "UPDATE b SET v = 9 WHERE k = 0xFFFFFFFFFFFFFFFFFF"),
+            "error 1205"
+        );
+        changed(s, "DELETE FROM b", 3);
+        exec(s, "ROLLBACK");
+        changed(
+            s,
+            "INSERT INTO b VALUES (0xFF0102030405060708, 1) ON DUPLICATE KEY UPDATE v = 7",
+            2,
+        );
+        changed(s, "REPLACE INTO b VALUES (0xFFFFFFFFFFFFFFFFFF, 8)", 2);
+        expect(s, "SELECT v FROM b ORDER BY k", [3, 7, 8]);
+        changed(s, "DELETE FROM b WHERE v > 6", 2);
+    }
+}
+
 #[test]
 fn selective_dml_does_not_read_the_whole_table() {
     let dir = TempDir::new();

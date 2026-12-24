@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::catalog::TableSchema;
 use crate::error::SqlError;
@@ -156,35 +157,42 @@ impl MvccState {
             .min(self.visible_seq)
     }
 
-    /// Records the row of `before` as commit `commit_seq` found it, and returns its key.
-    fn retain_version(
+    /// Keeps the versions that commit `commit_seq` replaces. Returns the keys of its rows.
+    fn retain_versions(
         &mut self,
-        before: BeforeImage,
+        before_images: Vec<BeforeImage>,
         commit_seq: u64,
         wal_commit_lsn: u64,
-    ) -> (u32, Arc<[u8]>) {
-        let approx_bytes = estimate_undo_entry_bytes(before.key.len(), &before.prev_row);
-        let key: Arc<[u8]> = before.key.into();
-        let chain = self
-            .chains
-            .entry(before.table_id)
-            .or_default()
-            .entry(Arc::clone(&key))
-            .or_insert_with(|| RowVersionChain {
-                latest_commit_seq: 0,
-                undo: VecDeque::with_capacity(1),
-            });
-        chain.undo.push_back(UndoEntry {
-            prev_commit_seq: chain.latest_commit_seq,
-            prev_row: before.prev_row,
-            replaced_at_seq: commit_seq,
-            wal_commit_lsn,
-            approx_bytes,
-        });
-        chain.latest_commit_seq = commit_seq;
-        self.retained_undo_entries += 1;
-        self.retained_undo_bytes += approx_bytes;
-        (before.table_id, key)
+    ) -> Vec<(u32, Arc<[u8]>)> {
+        let mut keys = Vec::with_capacity(before_images.len());
+        let mut images = before_images.into_iter().peekable();
+        // The rows of a table come together.
+        while let Some(table_id) = images.peek().map(|image| image.table_id) {
+            let rows = self.chains.entry(table_id).or_default();
+            rows.reserve(images.len());
+            while let Some(before) = images.next_if(|image| image.table_id == table_id) {
+                let approx_bytes = estimate_undo_entry_bytes(before.key.len(), &before.prev_row);
+                let key: Arc<[u8]> = before.key.into();
+                let chain = rows
+                    .entry(Arc::clone(&key))
+                    .or_insert_with(|| RowVersionChain {
+                        latest_commit_seq: 0,
+                        undo: VecDeque::with_capacity(1),
+                    });
+                chain.undo.push_back(UndoEntry {
+                    prev_commit_seq: chain.latest_commit_seq,
+                    replaced_at_seq: commit_seq,
+                    wal_commit_lsn,
+                    prev_row: before.prev_row,
+                    approx_bytes,
+                });
+                chain.latest_commit_seq = commit_seq;
+                self.retained_undo_entries += 1;
+                self.retained_undo_bytes += approx_bytes;
+                keys.push((table_id, key));
+            }
+        }
+        keys
     }
 }
 
@@ -351,15 +359,9 @@ impl MvccVersionStore {
         let commit_seq = st.next_commit_seq;
         st.next_commit_seq += 1;
 
-        let mut keys = Vec::with_capacity(before_images.len());
-        let mut touched_set: HashSet<u32> = HashSet::new();
-
-        for bi in before_images {
-            touched_set.insert(bi.table_id);
-            keys.push(st.retain_version(bi, commit_seq, wal_commit_lsn));
-        }
-
+        let touched_set: HashSet<u32> = before_images.iter().map(|image| image.table_id).collect();
         let touched_tables: Vec<u32> = touched_set.into_iter().collect();
+        let keys = st.retain_versions(before_images, commit_seq, wal_commit_lsn);
         st.staged_undo_queue.push_back(StagedCommitRecord {
             wal_commit_lsn,
             commit_seq,
@@ -464,13 +466,12 @@ impl MvccVersionStore {
         st.next_commit_seq += 1;
 
         let need_undo = !st.active_snapshots.is_empty();
-        for bi in before_images {
+        for bi in &before_images {
             let entry = st.table_published_seq.entry(bi.table_id).or_insert(0);
             *entry = (*entry).max(commit_seq);
-
-            if need_undo {
-                st.retain_version(bi, commit_seq, 0);
-            }
+        }
+        if need_undo {
+            st.retain_versions(before_images, commit_seq, 0);
         }
 
         st.visible_seq = st.visible_seq.max(commit_seq);
@@ -688,6 +689,9 @@ pub enum RowMutation {
     Upsert {
         row: Vec<Value>,
         is_synthetic_heap: bool,
+        /// The committed row that this one replaces, where that is known. No other transaction has
+        /// changed it since, as this one has it locked.
+        replaces: Option<Vec<Value>>,
     },
     /// Logical delete of an existing committed/staged row.
     Delete,
@@ -707,6 +711,8 @@ struct LogicalStatementSavepoint {
     journal_len: usize,
     prev_approx_bytes: usize,
     prev_next_heap_seq: u64,
+    /// Nothing was buffered or marked before. Then the way back needs no journal.
+    was_empty: bool,
     /// Row/unique locks newly acquired ONLY during this statement (released if statement errors!).
     stmt_acquired_locks: Vec<LockKey>,
 }
@@ -811,9 +817,14 @@ pub struct TxWriteBuffer {
     journal_users: Arc<()>,
     /// Built when first asked for.
     indexes: Mutex<HashMap<IndexId, BufferedIndex>>,
+    /// Size of all rows kept for [`RowMutation::Upsert::replaces`]. It does not count for `max_bytes`.
+    replaced_bytes: usize,
     /// The rows are values of the session, seen with these settings.
     settings: RowSettings,
 }
+
+/// Largest total size of the replaced rows that a transaction keeps, to not read them again.
+const MAX_REPLACED_ROW_BYTES: usize = 8 << 20;
 
 impl Default for TxWriteBuffer {
     fn default() -> Self {
@@ -833,6 +844,7 @@ impl TxWriteBuffer {
             journal_bytes: 0,
             journal_users: Arc::new(()),
             indexes: Mutex::new(HashMap::new()),
+            replaced_bytes: 0,
             settings: RowSettings::of(stmt_env::get()),
         }
     }
@@ -871,12 +883,15 @@ impl TxWriteBuffer {
         let kept = self.journal.iter_mut().filter_map(|e| e.prev.as_mut());
         let mut converted = converted.into_iter();
         for mutation in buffered.chain(kept) {
-            if let RowMutation::Upsert { row, .. } = mutation
+            if let RowMutation::Upsert { row, replaces, .. } = mutation
                 && let Some(new) = converted.next()
             {
                 *row = new;
+                // It is in stored form, which the new values may not be. The commit reads it again.
+                *replaces = None;
             }
         }
+        self.replaced_bytes = 0;
         self.indexes
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1098,6 +1113,7 @@ impl TxWriteBuffer {
             journal_len: self.journal.len(),
             prev_approx_bytes: self.approx_bytes,
             prev_next_heap_seq: self.next_heap_seq,
+            was_empty: self.is_empty() && !self.has_savepoints(),
             stmt_acquired_locks: Vec::new(),
         });
     }
@@ -1130,7 +1146,17 @@ impl TxWriteBuffer {
         let Some(sp) = self.savepoint.take() else {
             return;
         };
-        self.undo_to(sp.journal_len);
+        if sp.was_empty {
+            self.tables.clear();
+            self.indexes
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            self.journal.clear();
+            self.journal_bytes = 0;
+        } else {
+            self.undo_to(sp.journal_len);
+        }
         self.forget_journal_if_unused();
         self.approx_bytes = sp.prev_approx_bytes;
         self.next_heap_seq = sp.prev_next_heap_seq;
@@ -1150,12 +1176,39 @@ impl TxWriteBuffer {
         let new_mut = RowMutation::Upsert {
             row,
             is_synthetic_heap,
+            replaces: None,
         };
         self.apply_mutation(table_id, key, Some(new_mut))
     }
 
-    /// Allocates a tx-local synthetic 9-byte key `[0xFF, seq_u64_be]` (never colliding with 8-byte
-    /// real RowIDs) for an uncommitted heap-table `INSERT` and buffers it.
+    /// Buffers the update of a row that is in the table, or already buffered. The transaction has
+    /// held the exclusive lock on it since `old_row` was read, and `old_row` is in stored form.
+    pub fn record_update(
+        &mut self,
+        table_id: u32,
+        key: Vec<u8>,
+        old_row: Vec<Value>,
+        row: Vec<Value>,
+    ) -> Result<(), SqlError> {
+        let is_synthetic_heap = is_synthetic_heap_key(&key);
+        let mut replaces = None;
+        if self.get_mutation(table_id, &key).is_none() {
+            let bytes = self.replaced_bytes + estimate_row_bytes(&old_row);
+            if bytes <= MAX_REPLACED_ROW_BYTES {
+                self.replaced_bytes = bytes;
+                replaces = Some(old_row);
+            }
+        }
+        let new_mut = RowMutation::Upsert {
+            row,
+            is_synthetic_heap,
+            replaces,
+        };
+        self.apply_mutation(table_id, key, Some(new_mut))
+    }
+
+    /// Allocates a tx-local synthetic key (see [`synthetic_heap_seq`]) for an uncommitted heap-table
+    /// `INSERT` and buffers it.
     pub fn record_synthetic_heap_insert(
         &mut self,
         table_id: u32,
@@ -1163,8 +1216,9 @@ impl TxWriteBuffer {
     ) -> Result<Vec<u8>, SqlError> {
         let seq = self.next_heap_seq;
         self.next_heap_seq = self.next_heap_seq.saturating_add(1);
-        let mut key = Vec::with_capacity(9);
-        key.push(0xFF);
+        let tag = synthetic_key_tag();
+        let mut key = Vec::with_capacity(tag.len() + 8);
+        key.extend_from_slice(tag);
         key.extend_from_slice(&seq.to_be_bytes());
         self.record_upsert(table_id, key.clone(), row, true)?;
         Ok(key)
@@ -1216,7 +1270,8 @@ impl TxWriteBuffer {
             }));
         }
 
-        if self.savepoint.is_some() || self.has_savepoints() {
+        let can_fail = self.savepoint.as_ref().is_some_and(|sp| !sp.was_empty);
+        if can_fail || self.has_savepoints() {
             let prev = self.put(table_id, key.clone(), new_val);
             let entry = JournalEntry {
                 table_id,
@@ -1233,9 +1288,29 @@ impl TxWriteBuffer {
     }
 }
 
-/// Returns `true` if `key` is a 9-byte synthetic heap insert key.
+/// Starts the synthetic keys, behind all row ids. A primary key can be any bytes, so no value of one
+/// may be known to look like this.
+fn synthetic_key_tag() -> &'static [u8; 17] {
+    static TAG: OnceLock<[u8; 17]> = OnceLock::new();
+    TAG.get_or_init(|| {
+        let mut tag = [0xFF; 17];
+        for half in tag[1..].chunks_exact_mut(8) {
+            half.copy_from_slice(&RandomState::new().hash_one(0u8).to_be_bytes());
+        }
+        tag
+    })
+}
+
+/// The number of a row that the transaction has added to a table without a primary key, from its
+/// synthetic key. It gets its row id at commit.
+pub fn synthetic_heap_seq(key: &[u8]) -> Option<u64> {
+    let seq = key.strip_prefix(synthetic_key_tag())?;
+    seq.try_into().map(u64::from_be_bytes).ok()
+}
+
+/// Whether `key` is that of a new row that has no row id yet.
 pub fn is_synthetic_heap_key(key: &[u8]) -> bool {
-    key.len() == 9 && key[0] == 0xFF
+    synthetic_heap_seq(key).is_some()
 }
 
 #[cfg(test)]

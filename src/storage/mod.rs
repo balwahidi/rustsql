@@ -47,7 +47,7 @@ pub use crate::storage::wal::{
 
 use crate::collation::Collation;
 use crate::stats::{TableStats, decode_table_stats_section, encode_table_stats_section};
-use crate::storage::btree::{BTree, BTreeStats};
+use crate::storage::btree::{BTree, BTreeStats, ScanBounds, ScanStep};
 use crate::storage::format::{
     DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
     PageType, RawColSpan, RowColFilter, StorageError, Superblock,
@@ -2372,19 +2372,27 @@ impl PersistentStore {
             }
             Ok(out)
         } else {
-            let raw_entries = BTree::scan_range_limit(
+            let bounds = ScanBounds {
+                lower: start,
+                lower_inclusive: start_inc,
+                upper: end,
+                upper_inclusive: end_inc,
+            };
+            let limit = limit.map(|n| n as u64);
+            let mut out = Vec::new();
+            let root = entry.root_page_id;
+            BTree::scan_ordered(
                 &mut self.pager,
-                entry.root_page_id,
-                start,
-                start_inc,
-                end,
-                end_inc,
+                root,
+                bounds,
+                false,
+                0,
                 limit,
+                |key, raw| {
+                    out.push((key.to_vec(), decode_row_for_schema(raw, &entry.schema)?));
+                    Ok(ScanStep::Next)
+                },
             )?;
-            let mut out = Vec::with_capacity(raw_entries.len());
-            for (k, val_bytes) in raw_entries {
-                out.push((k, decode_row_for_schema(&val_bytes, &entry.schema)?));
-            }
             Ok(out)
         }
     }
@@ -2516,6 +2524,8 @@ impl PersistentStore {
             };
 
             // The old rows are first needed for the indexes, and then become the before images.
+            // Their canonical keys are only listed where these are not those of the primary tree.
+            let has_pk_map = entry.pk_index_root_page != INVALID_PAGE_ID;
             let mut delete_keys: Vec<Vec<u8>> = Vec::new();
             let mut deletes: Vec<KeyedRow> = Vec::new();
             let mut update_keys: Vec<Vec<u8>> = Vec::new();
@@ -2528,22 +2538,33 @@ impl PersistentStore {
                 let mut lookup = KeyedRowLookup::new(entry);
                 let has_pk = entry.schema.has_pk();
                 for (key, mutation) in key_muts {
-                    let new_row = match mutation {
+                    let (new_row, known) = match mutation {
                         // Has no row id yet.
                         RowMutation::Upsert {
                             row,
                             is_synthetic_heap: true,
+                            ..
                         } if !has_pk => {
                             heap_inserts.push((None, row));
                             continue;
                         }
-                        RowMutation::Upsert { row, .. } => Some(row),
-                        RowMutation::Delete => None,
+                        RowMutation::Upsert { row, replaces, .. } => (Some(row), replaces),
+                        RowMutation::Delete => (None, None),
                     };
-                    match (lookup.get(&mut reader, &key)?, new_row) {
+                    let existing = match known {
+                        Some(old_row) if !has_pk_map => Some((None, old_row)),
+                        _ => lookup.get(&mut reader, &key)?,
+                    };
+                    match (existing, new_row) {
                         (Some((_, old_row)), Some(new_row)) if old_row == new_row => {}
-                        (Some((old_primary_key, old_row)), Some(new_row)) => {
-                            update_keys.push(key);
+                        (Some((row_id, old_row)), Some(new_row)) => {
+                            let old_primary_key = match row_id {
+                                Some(row_id) => {
+                                    update_keys.push(key);
+                                    row_id
+                                }
+                                None => key,
+                            };
                             updates.push(RowUpdateOp {
                                 old_primary_key,
                                 old_row,
@@ -2551,10 +2572,11 @@ impl PersistentStore {
                                 changed: true,
                             });
                         }
-                        (Some(existing), None) => {
+                        (Some((Some(row_id), old_row)), None) => {
                             delete_keys.push(key);
-                            deletes.push(existing);
+                            deletes.push((row_id, old_row));
                         }
+                        (Some((None, old_row)), None) => deletes.push((key, old_row)),
                         (None, Some(new_row)) if has_pk => {
                             before_images.push(image(key.clone(), None));
                             inserts.push((Some(key), new_row));
@@ -2589,9 +2611,10 @@ impl PersistentStore {
             // The version store keeps rows in stored form, so that every session reads its own.
             let old_rows = deletes
                 .into_iter()
-                .map(|(_, old_row)| old_row)
-                .chain(updates.into_iter().map(|u| u.old_row));
-            for (key, mut old_row) in delete_keys.into_iter().chain(update_keys).zip(old_rows) {
+                .chain(updates.into_iter().map(|u| (u.old_primary_key, u.old_row)));
+            let mut canonical_keys = delete_keys.into_iter().chain(update_keys);
+            for (primary_key, mut old_row) in old_rows {
+                let key = canonical_keys.next().unwrap_or(primary_key);
                 crate::exec::row_to_storage(&entry.schema, &mut old_row)?;
                 before_images.push(image(key, Some(old_row)));
             }
@@ -6489,8 +6512,12 @@ fn get_keyed_row_by_pk_with_pager<P: PageAccess + ?Sized>(
     entry: &CatalogEntry,
     raw_pk: &[u8],
 ) -> Result<Option<KeyedRow>, StorageError> {
-    KeyedRowLookup::new(entry).get(pager, raw_pk)
+    let row = KeyedRowLookup::new(entry).get(pager, raw_pk)?;
+    Ok(row.map(|(row_id, row)| (row_id.unwrap_or_else(|| raw_pk.to_vec()), row)))
 }
+
+/// A row, and its key in the primary tree where that is not the canonical key.
+type FoundRow = (Option<Vec<u8>>, Vec<Value>);
 
 /// Reads rows of one table by canonical key (primary key, or row id without one), fastest in key
 /// order. The table must not change in between.
@@ -6509,14 +6536,13 @@ impl<'a> KeyedRowLookup<'a> {
         }
     }
 
-    /// The row and its key in the primary tree.
     fn get<P: PageAccess + ?Sized>(
         &mut self,
         pager: &mut P,
         canonical_key: &[u8],
-    ) -> Result<Option<KeyedRow>, StorageError> {
+    ) -> Result<Option<FoundRow>, StorageError> {
         let entry = self.entry;
-        let primary_key = if entry.pk_index_root_page != INVALID_PAGE_ID {
+        let row_id = if entry.pk_index_root_page != INVALID_PAGE_ID {
             let found = BTree::get_with_leaf_hint(
                 pager,
                 entry.pk_index_root_page,
@@ -6524,21 +6550,21 @@ impl<'a> KeyedRowLookup<'a> {
                 &mut self.pk_map_hint,
                 |row_id| Ok(row_id.to_vec()),
             )?;
-            let Some(row_id) = found else {
+            if found.is_none() {
                 return Ok(None);
-            };
-            row_id
+            }
+            found
         } else {
-            canonical_key.to_vec()
+            None
         };
         let row = BTree::get_with_leaf_hint(
             pager,
             entry.root_page_id,
-            &primary_key,
+            row_id.as_deref().unwrap_or(canonical_key),
             &mut self.leaf_hint,
             |raw| decode_row_for_schema(raw, &entry.schema),
         )?;
-        Ok(row.map(|row| (primary_key, row)))
+        Ok(row.map(|row| (row_id, row)))
     }
 }
 
