@@ -44824,15 +44824,7 @@ impl Session {
                 TriggerDef::format_definer(spec.username.as_ref(), dh)
             }
         };
-        let mut modes = Vec::new();
-        if self.config.strict_mode {
-            modes.push("STRICT_TRANS_TABLES");
-        }
-        modes.push("NO_ENGINE_SUBSTITUTION");
-        if self.config.no_backslash_escapes {
-            modes.push("NO_BACKSLASH_ESCAPES");
-        }
-        let sql_mode = modes.join(",");
+        let sql_mode = self.config.effective_sql_mode();
         let created_utc_us = self.config.now_us();
         let collation_connection = self.config.collation_connection.clone();
         let order_owned: Option<(bool, String)> = match &ct.order {
@@ -45479,13 +45471,13 @@ impl Session {
         let prev_user = self.config.current_user.clone();
         let prev_host = self.config.current_host.clone();
         let prev_db = self.config.database.clone();
-        let prev_strict = self.config.strict_mode;
-        let prev_no_bs = self.config.no_backslash_escapes;
+        let prev_modes = self.config.saved_sql_modes();
         let prev_collation = self.config.collation_connection.clone();
         let prev_last_insert_id = self.last_insert_id;
         let prev_last_ok_insert_id = self.last_ok_insert_id;
         let prev_trigger_ctx = self.active_trigger_ctx.take();
         let prev_omitted = self.trigger_stack.active_omitted.take();
+        let prev_rules = self.config.functions.write_rules();
         self.trigger_stack.active_omitted = omitted_no_default;
         self.trigger_stack.depth += 1;
 
@@ -45506,10 +45498,13 @@ impl Session {
                     self.config
                         .collation_connection
                         .clone_from(&trig.collation_connection);
-                    self.config.strict_mode = trig.sql_mode.contains("STRICT_TRANS_TABLES")
-                        || trig.sql_mode.contains("STRICT_ALL_TABLES");
-                    self.config.no_backslash_escapes =
-                        trig.sql_mode.contains("NO_BACKSLASH_ESCAPES");
+                    self.config.set_stored_sql_modes(&trig.sql_mode);
+                    let env = self.config.stmt_env(true);
+                    let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
+                        zero_div_warn: env.zero_div_warn,
+                        zero_div_error: env.zero_div_error,
+                        ..crate::stmt_env::get()
+                    });
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
                     // A BEFORE trigger reads the generated columns of the row as it now stands.
                     // A value that cannot be computed yet is left to the write itself.
@@ -45553,9 +45548,9 @@ impl Session {
         self.config.current_user = prev_user;
         self.config.current_host = prev_host;
         self.config.database = prev_db;
-        self.config.strict_mode = prev_strict;
-        self.config.no_backslash_escapes = prev_no_bs;
+        self.config.restore_sql_modes(prev_modes);
         self.config.collation_connection = prev_collation;
+        self.config.functions.set_write_rules(prev_rules);
         self.last_insert_id = prev_last_insert_id;
         self.last_ok_insert_id = prev_last_ok_insert_id;
         self.active_trigger_ctx = prev_trigger_ctx;
@@ -45568,6 +45563,10 @@ impl Session {
 
     fn exec_trigger_stmts(&mut self, stmts: &[TriggerStmt<'_>]) -> Result<(), SqlError> {
         for s in stmts {
+            // The mode the trigger was created with counts, and an `IGNORE` of another statement
+            // does not.
+            let rules = (self.config.strict_mode, false);
+            self.config.functions.set_write_rules(rules);
             match s {
                 TriggerStmt::Set(items) => {
                     for it in items {

@@ -885,3 +885,54 @@ fn a_joined_update_computes_generated_columns_from_the_new_timestamp() {
         ],
     );
 }
+
+#[test]
+fn a_trigger_has_the_mode_it_was_created_with() {
+    let mut s = new_session();
+    let trigger = "CREATE TRIGGER a BEFORE INSERT ON t FOR EACH ROW \
+                   INSERT INTO l VALUES (NEW.id, CAST(NEW.s AS SIGNED))";
+    let with_ignore = "CREATE TRIGGER a BEFORE INSERT ON t FOR EACH ROW \
+                       INSERT IGNORE INTO l VALUES (NEW.id, NEW.s)";
+    let cases = [
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(10), n TINYINT)",
+            "0/0/",
+        ),
+        (
+            "CREATE TABLE l (id INT PRIMARY KEY, n TINYINT NOT NULL)",
+            "0/0/",
+        ),
+        // The `IGNORE` of the outer statement is for its own values only.
+        (trigger, "0/0/"),
+        ("INSERT IGNORE INTO t VALUES (1, '5x', 3)", "E1292"),
+        ("INSERT IGNORE INTO t VALUES (2, '500', 3)", "E1264"),
+        ("INSERT IGNORE INTO t VALUES (3, NULL, 3)", "E1048"),
+        ("INSERT IGNORE INTO t VALUES (4, '5', 300)", "1/0/"),
+        ("SET sql_mode = ''", "0/0/"),
+        ("INSERT INTO t VALUES (5, '5x', 3)", "E1292"),
+        ("INSERT INTO t VALUES (6, '6', 300)", "1/0/"),
+        ("DROP TRIGGER a", "0/0/"),
+        (trigger, "0/0/"),
+        ("SET sql_mode = 'STRICT_TRANS_TABLES'", "0/0/"),
+        ("INSERT INTO t VALUES (7, '700x', 3)", "1/0/"),
+        ("INSERT INTO t VALUES (8, '8', 300)", "E1264"),
+        (
+            "INSERT INTO t VALUES (8, '8', CAST('3x' AS SIGNED))",
+            "E1292",
+        ),
+        ("DROP TRIGGER a", "0/0/"),
+        (with_ignore, "0/0/"),
+        ("INSERT INTO t VALUES (9, '900', 300)", "E1264"),
+        (
+            "INSERT INTO t VALUES (9, '900', CAST('3x' AS SIGNED))",
+            "E1292",
+        ),
+        (
+            "INSERT INTO t VALUES (9, '900', 9), (10, '10', 10)",
+            "E1264",
+        ),
+        ("SELECT * FROM t", "4,5,127;6,6,127;7,700x,3"),
+        ("SELECT * FROM l", "4,5;6,6;7,127"),
+    ];
+    check(&mut s, &cases);
+}

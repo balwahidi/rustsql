@@ -7568,16 +7568,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 active_db = Some(tdb.to_owned());
             }
             out.push('\n');
-            let mode = if trig
-                .sql_mode
-                .split(',')
-                .any(|mode| mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
-            {
-                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES"
-            } else {
-                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION"
-            };
-            let _ = writeln!(out, "SET SESSION sql_mode='{mode}';");
+            let _ = writeln!(out, "SET SESSION sql_mode='{}';", trig.sql_mode);
             if let Some(collation) =
                 crate::collation::Collation::from_name(&trig.collation_connection)
                     .filter(|c| c.charset_name() == "utf8mb4")
@@ -8088,6 +8079,11 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
                 batch_open = true;
                 (batched, batched_bytes) = (0, 0);
             }
+            if matches!(parsed, Statement::CreateTrigger(_)) {
+                // A trigger keeps the mode of the file.
+                let modes = session.config().sql_modes;
+                session.config_mut().set_sql_modes(modes);
+            }
             let mut result = session.execute_statement(&parsed, &[]);
             // Too large to share a transaction: commit the others and run it on its own.
             if batch_open && result.as_ref().is_err_and(|err| err.errno == 1197) {
@@ -8100,7 +8096,9 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
             match parsed {
                 Statement::CreateTable(_) => report.tables_created += 1,
                 Statement::CreateIndex(_) => report.indexes_created += 1,
-                Statement::Set(_) => session.config_mut().strict_mode = true,
+                Statement::Set(_) | Statement::CreateTrigger(_) => {
+                    session.config_mut().strict_mode = true;
+                }
                 Statement::Insert(_) => {
                     if let QueryOutput::Exec { affected_rows, .. } = out {
                         report.rows_inserted = report.rows_inserted.saturating_add(affected_rows);

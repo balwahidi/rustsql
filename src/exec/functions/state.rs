@@ -330,6 +330,19 @@ impl SessionFunctions {
         self.data().strict_writes = strict;
     }
 
+    /// Whether bad values fail and whether `IGNORE` turns such errors into warnings.
+    pub(crate) fn write_rules(&self) -> (bool, bool) {
+        let data = self.data();
+        (data.strict_writes, data.ignores_errors)
+    }
+
+    /// The statements of a trigger have rules of their own.
+    pub(crate) fn set_write_rules(&self, (strict, ignores): (bool, bool)) {
+        let mut data = self.data();
+        data.strict_writes = strict;
+        data.ignores_errors = ignores;
+    }
+
     pub(crate) fn strict_writes(&self) -> bool {
         // `IGNORE` turns these errors into warnings.
         let data = self.data();

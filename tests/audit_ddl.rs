@@ -918,3 +918,57 @@ fn show_prints_triggers_views_and_defaults_like_mysql() {
     }
     check(&mut reimport(&path, &dir.join("imported")));
 }
+
+#[test]
+fn a_trigger_keeps_all_its_sql_modes() {
+    const DIVISION: &str = "NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO";
+    let modes = [
+        "a|PIPES_AS_CONCAT".to_owned(),
+        format!("b|ANSI_QUOTES,STRICT_ALL_TABLES,{DIVISION}"),
+        "c|NO_AUTO_VALUE_ON_ZERO".to_owned(),
+    ];
+    let check = |s: &mut Session| {
+        assert_eq!(
+            rows(
+                s,
+                "SELECT TRIGGER_NAME, SQL_MODE FROM INFORMATION_SCHEMA.TRIGGERS ORDER BY 1"
+            ),
+            modes
+        );
+        run(s, "SET sql_mode = ''");
+        run(s, "INSERT INTO t VALUES (1, 'a', 1)");
+        assert_eq!(errno(s, "UPDATE t SET n = 0"), 1365);
+        run(s, "UPDATE t SET n = 2");
+        assert_eq!(rows(s, "SELECT * FROM t"), ["1|q|2"]);
+        assert_eq!(rows(s, "SELECT * FROM ai"), ["0|1"]);
+        // The session has its own modes again.
+        assert_eq!(
+            rows(s, "SELECT @@sql_mode, 'a' || 'b', \"a\", 1 / 0"),
+            ["|0|a|NULL"]
+        );
+        run(s, &format!("SET sql_mode = 'STRICT_ALL_TABLES,{DIVISION}'"));
+        run(s, "INSERT INTO t VALUES (2, 'b', 1)");
+        assert_eq!(errno(s, "INSERT INTO t VALUES (3, 'b', 1 / 0)"), 1365);
+        assert_eq!(rows(s, "SELECT * FROM t"), ["1|q|2", "2|bx|NULL"]);
+    };
+    let dir = TempDir::new("trigger_modes");
+    let path = dir.join("data");
+    let mut s = Session::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), n INT)",
+        "CREATE TABLE ai (id INT PRIMARY KEY AUTO_INCREMENT, t INT)",
+        "SET sql_mode = 'PIPES_AS_CONCAT'",
+        "CREATE TRIGGER a BEFORE INSERT ON t FOR EACH ROW \
+         SET NEW.s = NEW.s || 'x', NEW.n = 1 / 0",
+        &format!("SET sql_mode = 'STRICT_ALL_TABLES,ANSI_QUOTES,{DIVISION}'"),
+        "CREATE TRIGGER b BEFORE UPDATE ON t FOR EACH ROW \
+         SET NEW.\"s\" = 'q', NEW.n = 4 / NEW.n",
+        "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'",
+        "CREATE TRIGGER c AFTER UPDATE ON t FOR EACH ROW INSERT INTO ai VALUES (0, NEW.id)",
+    ] {
+        run(&mut s, sql);
+    }
+    drop(s);
+    check(&mut reimport(&path, &dir.join("copy")));
+    check(&mut Session::open(&path).unwrap());
+}
