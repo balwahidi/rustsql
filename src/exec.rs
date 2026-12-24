@@ -13310,6 +13310,20 @@ fn eval_quantified_subquery(
     }
 }
 
+/// Whether a subquery can have another value for each row because of user variables. One that reads
+/// a table and assigns none is still run once: a variable rarely changes in the middle of a query.
+fn follows_user_variables(query: &QueryBody<'_>) -> bool {
+    let reads_only_variables = |stmt: &SelectStmt<'_>| {
+        stmt.from.is_none()
+            && stmt.projection.iter().any(|item| {
+                matches!(item, SelectProjectionItem::Expr { expr, .. }
+                    if scan::expr_any(expr, &|kind| matches!(kind, ExprKind::UserVar(_))))
+            })
+    };
+    query_body_has_user_var_assign(query)
+        || matches!(query, QueryBody::Select(stmt) if reads_only_variables(stmt))
+}
+
 fn collect_uncorrelated_in_expr(
     expr: &Expr<'_>,
     store: &QueryStore<'_>,
@@ -13322,6 +13336,7 @@ fn collect_uncorrelated_in_expr(
     match &expr.kind {
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
             if depth < ctx.config.max_nesting
+                && !follows_user_variables(q)
                 && validate_query_body_inner(store, q, ctx, params, None, ctes, depth + 1).is_ok()
             {
                 out.insert((expr.span.start, expr.span.end));
@@ -13335,6 +13350,7 @@ fn collect_uncorrelated_in_expr(
         } => {
             collect_uncorrelated_in_expr(lhs, store, ctes, ctx, params, depth, out);
             if depth < ctx.config.max_nesting
+                && !follows_user_variables(query)
                 && validate_query_body_inner(store, query, ctx, params, None, ctes, depth + 1)
                     .is_ok()
             {

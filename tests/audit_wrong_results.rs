@@ -527,3 +527,26 @@ fn between_compares_its_operands_in_one_way() {
         ("SELECT id FROM t WHERE n BETWEEN s AND d ORDER BY id", "2"),
     ]);
 }
+
+#[test]
+fn subqueries_follow_user_variables() {
+    check(&[
+        ("CREATE TABLE t (id INT PRIMARY KEY, a INT)", "OK 0"),
+        ("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)", "OK 3"),
+        ("SET @x = 0", "OK 0"),
+        (
+            "SELECT id, (SELECT @x := @x + id) FROM t ORDER BY id",
+            "1|1;2|3;3|6",
+        ),
+        (
+            "SELECT id, (SELECT @x := id), (SELECT @x) FROM t ORDER BY id",
+            "1|1|1;2|2|2;3|3|3",
+        ),
+        (
+            "SELECT id, (SELECT @x := x.id FROM t x WHERE x.id = 2) FROM t ORDER BY id",
+            "1|2;2|2;3|2",
+        ),
+        ("SET @x = 20", "OK 0"),
+        ("SELECT id FROM t WHERE a >= (SELECT @x) ORDER BY id", "2;3"),
+    ]);
+}
