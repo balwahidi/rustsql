@@ -7,6 +7,10 @@ use super::scan::expr_any;
 use super::*;
 use std::cell::{Cell, RefCell};
 
+/// Every common table expression is compared with every other one, so more than this many would take
+/// longer than what leaving columns out can save.
+const MAX_CTES: usize = 64;
+
 /// `stmt` with `NULL` in place of the columns that it does not use, or `None` if there are none or
 /// that is not certain.
 pub(super) fn without_unused_columns<'a>(
@@ -50,7 +54,7 @@ pub(super) fn without_unused_columns<'a>(
                 table.source = TableSource::Derived(Box::new(body));
             }
         }
-    } else if !has_derived {
+    } else if !has_derived && stmt.ctes.len() <= MAX_CTES {
         for (n, cte) in stmt.ctes.iter().enumerate() {
             let name = cte.name.name.as_ref();
             let used_by_another = (stmt.ctes[n + 1..].iter())
