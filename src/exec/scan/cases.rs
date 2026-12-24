@@ -122,6 +122,7 @@ impl<'e> InList<'e> {
             EvalValue::Text(text) => whole_moment(text),
             _ => None,
         });
+        self.has_special |= convert::is_own_number(target);
         self.operands = Some(InOperands {
             target,
             list,
@@ -218,6 +219,7 @@ fn needed_values<'p>(
 ) -> bool {
     match pred {
         Pred::And(left, right) => needed_values(left, add) && needed_values(right, add),
+        Pred::All(filter) => filter.0.iter().all(|pred| needed_values(pred, add)),
         Pred::IntRange { column, low, high } => {
             if low == high {
                 add(*column, EvalValue::Int(*low), Collation::Utf8mb4Bin);
@@ -245,7 +247,7 @@ fn needed_values<'p>(
         }
         Pred::IsNull(Node::Column(_)) => true,
         Pred::Not(inner) => match &**inner {
-            Pred::And(..) => false,
+            Pred::And(..) | Pred::All(_) => false,
             inner => needed_values(inner, &mut |_, _, _| ()),
         },
         _ => false,

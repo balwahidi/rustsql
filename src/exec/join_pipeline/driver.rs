@@ -131,8 +131,12 @@ impl<'e, 's> Driver<'e, 's> {
                         .min(BATCH_ROWS as u64);
                     let found = cursor.next_rows(env.store, Some(entries), Some(&may_match))?;
                     self.read += found.read;
+                    let have_passed = filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.have_passed(found.rows.len()));
                     for row in found.rows {
                         let matches = match &filter {
+                            Some(_) if have_passed => true,
                             Some(filter) => filter.matches(&row)?,
                             None => meets(env, terms, scope, &row)?,
                         };

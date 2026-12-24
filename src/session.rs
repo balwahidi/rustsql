@@ -50,6 +50,7 @@ mod column_extra;
 mod constraint_names;
 mod create_like;
 mod ctas;
+mod ctas_types;
 mod key_lengths;
 mod maintenance;
 mod metadata_access;
@@ -79,6 +80,7 @@ mod upsert_rows;
 mod used_tables;
 mod view_access;
 mod view_names;
+mod view_writes;
 pub(crate) use alter_syntax::{Reshape, reshape};
 use constraint_names::{check_constraint_names, check_renamed_constraints, name_foreign_keys};
 pub(crate) use key_lengths::limit_index;
@@ -6291,7 +6293,10 @@ impl Session {
                 res
             }
             Statement::MultiUpdate(mu) => {
-                let res = self.multi_table_change(stmt, |s| s.exec_multi_update_stmt(mu, params));
+                let res = self.multi_table_change(stmt, |s| {
+                    let of_tables = s.multi_update_of_tables(mu, params)?;
+                    s.exec_multi_update_stmt(of_tables.as_ref().unwrap_or(mu), params)
+                });
                 if let Ok(QueryOutput::Exec {
                     matched_rows,
                     changed_rows,
@@ -6305,9 +6310,10 @@ impl Session {
                 res
             }
             Statement::Delete(d) => self.exec_delete_stmt(d, params),
-            Statement::MultiDelete(md) => {
-                self.multi_table_change(stmt, |s| s.exec_multi_delete_stmt(md, params))
-            }
+            Statement::MultiDelete(md) => self.multi_table_change(stmt, |s| {
+                let of_tables = s.multi_delete_of_tables(md, params)?;
+                s.exec_multi_delete_stmt(of_tables.as_ref().unwrap_or(md), params)
+            }),
             Statement::Set(s) => self.exec_set(s, params),
             Statement::ShowWarnings => unreachable!(),
             Statement::ShowCreateTable(target) => self.exec_show_create_table(target),
@@ -14668,11 +14674,21 @@ impl Session {
         )
     }
 
-    fn validate_multi_update_prepare(
+    /// Runs `run` with the names in a multi-table `UPDATE` or `DELETE` resolved.
+    fn with_multi_dml_scope<T>(
         &mut self,
-        stmt: &MultiUpdateStmt<'_>,
+        from: &TableRef<'_>,
+        joins: &[JoinClause<'_>],
+        assignments: &[Assignment<'_>],
+        where_clause: Option<&Expr<'_>>,
         params: &[Value],
-    ) -> Result<(), SqlError> {
+        run: impl FnOnce(
+            QueryScope,
+            &QueryStore<'_>,
+            EvalCtx<'_>,
+            UserTableFilter<'_>,
+        ) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
             config: &self.config,
@@ -14692,12 +14708,7 @@ impl Session {
             text_rows: None,
             trigger_rows: self.active_trigger_ctx.as_ref(),
         };
-        let needs = self.multi_dml_virtual_schema_needs(
-            &stmt.from,
-            &stmt.joins,
-            &stmt.assignments,
-            stmt.where_clause.as_ref(),
-        );
+        let needs = self.multi_dml_virtual_schema_needs(from, joins, assignments, where_clause);
         let perf_schema_denied = !self.caller_is_super_or_admin();
         let perf_tables = (needs.perf && !perf_schema_denied)
             .then(crate::perf_schema::build_performance_schema_empty_tables);
@@ -14708,24 +14719,10 @@ impl Session {
             perf_tables.as_ref(),
             perf_schema_denied,
         );
-        let run = |qs: &QueryStore<'_>| -> Result<(), SqlError> {
-            let scope = validate_multi_table_join_scope(
-                qs,
-                &stmt.from,
-                &stmt.joins,
-                stmt.where_clause.as_ref(),
-                ctx,
-                params,
-            )?;
-            let _ = resolve_multi_update_targets(
-                &scope,
-                &stmt.assignments,
-                qs,
-                ctx,
-                params,
-                Some(user_filter),
-            )?;
-            Ok(())
+        let run = |qs: &QueryStore<'_>| -> Result<T, SqlError> {
+            let scope =
+                validate_multi_table_join_scope(qs, from, joins, where_clause, ctx, params)?;
+            run(scope, qs, ctx, user_filter)
         };
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
@@ -14804,139 +14801,58 @@ impl Session {
         }
     }
 
+    fn validate_multi_update_prepare(
+        &mut self,
+        stmt: &MultiUpdateStmt<'_>,
+        params: &[Value],
+    ) -> Result<(), SqlError> {
+        let of_tables = self.multi_update_of_tables(stmt, params)?;
+        let stmt = of_tables.as_ref().unwrap_or(stmt);
+        self.with_multi_dml_scope(
+            &stmt.from,
+            &stmt.joins,
+            &stmt.assignments,
+            stmt.where_clause.as_ref(),
+            params,
+            |scope, qs, ctx, user_filter| {
+                resolve_multi_update_targets(
+                    &scope,
+                    &stmt.assignments,
+                    qs,
+                    ctx,
+                    params,
+                    Some(user_filter),
+                )
+                .map(drop)
+            },
+        )
+    }
+
     fn validate_multi_delete_prepare(
         &mut self,
         stmt: &MultiDeleteStmt<'_>,
         params: &[Value],
     ) -> Result<(), SqlError> {
-        let deadline = self.compute_deadline();
-        let ctx = EvalCtx {
-            config: &self.config,
-            autocommit: self.autocommit,
-            cancel_flag: self.cancel_flag.as_deref(),
-            deadline,
-            last_insert_id: self.last_insert_id,
-            now_utc_us: self.config.now_us(),
-            active_views: &[],
-            string_wire_params: &self.active_string_wire_params,
-            user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
-            dml_target_db: None,
-            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
-            database_collation: self.active_database_collation(),
-            spill_arena: None,
-            text_rows: None,
-            trigger_rows: self.active_trigger_ctx.as_ref(),
-        };
-        let needs = self.multi_dml_virtual_schema_needs(
+        let of_tables = self.multi_delete_of_tables(stmt, params)?;
+        let stmt = of_tables.as_ref().unwrap_or(stmt);
+        self.with_multi_dml_scope(
             &stmt.from,
             &stmt.joins,
             &[],
             stmt.where_clause.as_ref(),
-        );
-        let perf_schema_denied = !self.caller_is_super_or_admin();
-        let perf_tables = (needs.perf && !perf_schema_denied)
-            .then(crate::perf_schema::build_performance_schema_empty_tables);
-        let user_filter = UserTableFilter::new(
-            self.account_store.as_ref(),
-            &self.config,
-            needs.info,
-            perf_tables.as_ref(),
-            perf_schema_denied,
-        );
-        let run = |qs: &QueryStore<'_>| -> Result<(), SqlError> {
-            let scope = validate_multi_table_join_scope(
-                qs,
-                &stmt.from,
-                &stmt.joins,
-                stmt.where_clause.as_ref(),
-                ctx,
-                params,
-            )?;
-            let _ = resolve_multi_delete_targets(
-                &scope,
-                &stmt.from,
-                &stmt.joins,
-                &stmt.targets,
-                ctx.config.database.as_deref(),
-            )?;
-            Ok(())
-        };
-        match &mut self.catalog {
-            CatalogBackend::Shared(sc) => {
-                let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
-                let mut cat = sc.open_read_view();
-                with_catalog_query_store(
-                    &mut cat,
-                    None,
-                    needs.info,
-                    Some(user_filter),
-                    Some(ctx),
-                    |qs| run(qs),
+            params,
+            |scope, _, ctx, _| {
+                let active_db = ctx.config.database.as_deref();
+                resolve_multi_delete_targets(
+                    &scope,
+                    &stmt.from,
+                    &stmt.joins,
+                    &stmt.targets,
+                    active_db,
                 )
-            }
-            CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
-                Some(ActiveTxState::InMemory { tables, .. }) => {
-                    let (_, views, dbs_set, default_db) =
-                        cat.in_memory_all_parts().expect("in-memory catalog");
-                    let info_tables = build_in_memory_info_schema_opt_with_stats(
-                        needs.info,
-                        tables,
-                        Some(views),
-                        dbs_set,
-                        cat.in_memory_database_collations(),
-                        default_db,
-                        Some(ctx),
-                        Some(user_filter),
-                        true,
-                        cat.in_memory_table_stats(),
-                    );
-                    let qs = QueryStore::InMemory {
-                        tables,
-                        views: Some(views),
-                        databases: dbs_set,
-                        default_db,
-                        snapshot: None,
-                        virtual_schemas: make_virtual_schemas(
-                            info_tables.as_ref(),
-                            Some(user_filter),
-                        ),
-                        table_stats: None,
-                    };
-                    run(&qs)
-                }
-                Some(ActiveTxState::Persistent { overlay }) => {
-                    let store = cat.persistent_store_mut().expect("persistent catalog");
-                    let info_tables = build_persistent_info_schema_opt(
-                        needs.info,
-                        store,
-                        Some(overlay),
-                        Some(ctx),
-                        Some(user_filter),
-                        true,
-                    )?;
-                    let qs = QueryStore::Persistent {
-                        store,
-                        overlay: Some(overlay),
-                        snapshot: None,
-                        virtual_schemas: make_virtual_schemas(
-                            info_tables.as_ref(),
-                            Some(user_filter),
-                        ),
-                    };
-                    run(&qs)
-                }
-                _ => with_catalog_query_store(
-                    cat,
-                    None,
-                    needs.info,
-                    Some(user_filter),
-                    Some(ctx),
-                    |qs| run(qs),
-                ),
+                .map(drop)
             },
-        }
+        )
     }
 
     fn exec_multi_update_stmt(
@@ -23709,6 +23625,8 @@ fn coerce_for_alter_column(
 }
 
 pub(crate) type ModifyPlanResult = (TableSchema, Vec<Vec<Value>>, u64, Option<(String, String)>);
+/// The latest version of some rows by key, or `None` for those that are gone.
+type LatestRows = BTreeMap<Vec<u8>, Option<Vec<Value>>>;
 type RowDelta = (Vec<Value>, Vec<Value>);
 type TableRowUpdates = BTreeMap<Vec<u8>, RowDelta>;
 type FkCascadeUpdateMap = BTreeMap<String, TableRowUpdates>;
@@ -35878,8 +35796,9 @@ impl DmlRowSource<'_> {
         &self,
         tx: &ConcurrentTx,
         sc: &SharedCatalog,
-        latest: &BTreeMap<Vec<u8>, Option<Vec<Value>>>,
+        latest: &LatestRows,
         stop_after: Option<usize>,
+        order_by: &[OrderByItem<'_>],
     ) -> Result<(Vec<KeyedRow>, u64), SqlError> {
         let ranges = self.where_clause.and_then(|w| {
             plan_dml_row_ranges(
@@ -35892,6 +35811,10 @@ impl DmlRowSource<'_> {
                 self.params,
             )
         });
+        let is_in_order = order_by.is_empty()
+            || ranges.as_ref().is_none_or(|found| found.idx_pos.is_none())
+                && self.is_order_of_keys(order_by);
+        let stop_after = stop_after.filter(|_| is_in_order);
         tx.await_seen_commits(sc);
         let mut view = sc.open_read_view();
         if self.has_subquery {
@@ -36017,7 +35940,8 @@ impl DmlRowSource<'_> {
                         .map(|r| r.row)
                         .filter(|(ck, _)| !is_split || taken.insert(ck.clone()))
                         .collect();
-                    let matched = self.filter(tx, sc, &mut view, &mut cache, rows)?;
+                    let wanted = stop_after.map(|limit| (limit - found, latest));
+                    let matched = self.filter(tx, sc, &mut view, &mut cache, rows, wanted)?;
                     found += matched
                         .iter()
                         .filter(|(ck, _)| !latest.contains_key(ck))
@@ -36066,10 +35990,21 @@ impl DmlRowSource<'_> {
                 .into_iter()
                 .filter_map(|(ck, row)| row.map(|row| (ck, row))),
         );
-        let mut out = self.filter(tx, sc, &mut view, &mut cache, rows)?;
+        let mut out = self.filter(tx, sc, &mut view, &mut cache, rows, None)?;
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
         Ok((out, seen_at))
+    }
+
+    /// Whether `order_by` names the first columns of the primary key.
+    fn is_order_of_keys(&self, order_by: &[OrderByItem<'_>]) -> bool {
+        let keys = self.schema.pk_cols();
+        order_by.len() <= keys.len() && order_by.iter().zip(keys).all(|(item, &key)| {
+            let name = &self.schema.columns[key].name;
+            item.direction == crate::ast::SortDirection::Asc
+                && matches!(&item.expr.kind, ExprKind::Column { schema: None, table: None, column }
+                        if column.name.eq_ignore_ascii_case(name))
+        })
     }
 
     /// The place of a row in index `idx_pos`, or `None` for the order of canonical keys.
@@ -36225,7 +36160,8 @@ impl DmlRowSource<'_> {
         Ok((rows, true))
     }
 
-    /// Keeps the rows that match the `WHERE` clause.
+    /// Keeps the rows that match the `WHERE` clause, up to the last one that `wanted` asks for: so
+    /// many rows that are not in the map.
     fn filter(
         &self,
         tx: &ConcurrentTx,
@@ -36233,7 +36169,15 @@ impl DmlRowSource<'_> {
         view: &mut SharedReadView<'_>,
         cache: &mut DmlSubqueryCache,
         mut rows: Vec<KeyedRow>,
+        wanted: Option<(usize, &LatestRows)>,
     ) -> Result<Vec<KeyedRow>, SqlError> {
+        let mut found = 0;
+        let mut is_last = |ck: &Vec<u8>| {
+            wanted.is_some_and(|(wanted, others)| {
+                found += usize::from(!others.contains_key(ck));
+                found >= wanted
+            })
+        };
         let Some(w) = self.where_clause else {
             return Ok(rows);
         };
@@ -36241,7 +36185,15 @@ impl DmlRowSource<'_> {
             return Ok(rows);
         }
         if !self.has_subquery {
-            retain_matching_rows(w, self.schema, self.alias, &mut rows, self.ctx, self.params)?;
+            retain_matching_rows(
+                w,
+                self.schema,
+                self.alias,
+                &mut rows,
+                self.ctx,
+                self.params,
+                is_last,
+            )?;
             return Ok(rows);
         }
         self.with_query_store(tx, sc, view, |qs, w| {
@@ -36257,7 +36209,11 @@ impl DmlRowSource<'_> {
                     self.params,
                     cache,
                 )? {
+                    let is_last = is_last(&ck);
                     out.push((ck, row));
+                    if is_last {
+                        break;
+                    }
                 }
             }
             Ok(out)
@@ -36377,7 +36333,6 @@ impl DmlRowSource<'_> {
             return Ok(Vec::new());
         }
         let mut locked: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let stop_after = order_by.is_empty().then_some(limit);
         loop {
             let latest: BTreeMap<_, _> = if locked.is_empty() {
                 BTreeMap::new()
@@ -36386,7 +36341,7 @@ impl DmlRowSource<'_> {
                     .into_iter()
                     .collect()
             };
-            let (mut selected, seen_at) = self.find(tx, sc, &latest, stop_after)?;
+            let (mut selected, seen_at) = self.find(tx, sc, &latest, Some(limit), order_by)?;
             if order_by.is_empty() {
                 // Prefer rows that are locked already, so that no more than needed get locked.
                 selected.sort_by_key(|(ck, _)| !locked.contains(ck));
@@ -36456,7 +36411,7 @@ impl DmlRowSource<'_> {
             return self.select_and_lock_limited(tx, sc, order_by, limit, lock_mode, lock_timeout);
         }
 
-        let (candidates, seen_at) = self.find(tx, sc, &BTreeMap::new(), None)?;
+        let (candidates, seen_at) = self.find(tx, sc, &BTreeMap::new(), None, &[])?;
         let mut memory = crate::memory::charge();
         let bytes = |(ck, row): &KeyedRow| ck.len() + estimate_row_bytes(row);
         memory.add(candidates.iter().map(bytes).sum())?;
@@ -36483,7 +36438,7 @@ impl DmlRowSource<'_> {
             }
             let mut view = sc.open_read_view();
             let mut cache = DmlSubqueryCache::new();
-            rows.extend(self.filter(tx, sc, &mut view, &mut cache, changed)?);
+            rows.extend(self.filter(tx, sc, &mut view, &mut cache, changed, None)?);
             rows.sort_by(|a, b| a.0.cmp(&b.0));
         }
         sort_and_limit_dml_rows_with_alias(
@@ -39582,11 +39537,12 @@ fn evaluate_multi_update_rows(
     qs: &mut QueryStore<'_>,
     scope: &QueryScope,
     jrows: &[crate::exec::KeyedJoinRow],
-    assignments: &[Assignment<'_>],
+    stmt: &MultiUpdateStmt<'_>,
     targets: &[(usize, usize)],
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(PendingTableUpdates, u64, u64), SqlError> {
+    let assignments = &stmt.assignments;
     let strict_mode = ctx.config.strict_mode;
     let mut pending: PendingTableUpdates = BTreeMap::new();
     let mut sq_cache = DmlSubqueryCache::new();
@@ -39713,6 +39669,7 @@ fn evaluate_multi_update_rows(
                 }
             }
             check_index_parts(&bt.schema, &slot_new, ctx.config)?;
+            view_writes::check_new_row(qs, &stmt.view_checks, bt, &slot_new, ctx)?;
             matched_rows += 1;
             if slot_new != before_slot {
                 changed_rows += 1;
@@ -41067,15 +41024,7 @@ fn exec_multi_update_in_memory(
         )?;
         let targets =
             resolve_multi_update_targets(&scope, &stmt.assignments, &qs, ctx, params, user_filter)?;
-        evaluate_multi_update_rows(
-            &mut qs,
-            &scope,
-            &jrows,
-            &stmt.assignments,
-            &targets,
-            ctx,
-            params,
-        )?
+        evaluate_multi_update_rows(&mut qs, &scope, &jrows, stmt, &targets, ctx, params)?
     };
 
     let pending = temp_tables::update_temporary_rows(pending, ctx)?;
@@ -41243,15 +41192,7 @@ fn exec_multi_update_persistent(
         )?;
         let targets =
             resolve_multi_update_targets(&scope, &stmt.assignments, &qs, ctx, params, user_filter)?;
-        evaluate_multi_update_rows(
-            &mut qs,
-            &scope,
-            &jrows,
-            &stmt.assignments,
-            &targets,
-            ctx,
-            params,
-        )?
+        evaluate_multi_update_rows(&mut qs, &scope, &jrows, stmt, &targets, ctx, params)?
     };
 
     let pending = temp_tables::update_temporary_rows(pending, ctx)?;
@@ -41497,13 +41438,7 @@ fn exec_multi_update_concurrent(
                     }
 
                     let (pending, matched_rows, changed_rows) = evaluate_multi_update_rows(
-                        qs,
-                        &scope,
-                        &jrows,
-                        &stmt.assignments,
-                        &targets,
-                        ctx,
-                        params,
+                        qs, &scope, &jrows, stmt, &targets, ctx, params,
                     )?;
                     Ok(MultiUpdateProbe::Ready(pending, matched_rows, changed_rows))
                 },
@@ -47145,7 +47080,7 @@ impl Session {
                         old_ck,
                         old_row.clone(),
                         new_row,
-                        &[],
+                        &view_writes::checks_of_table(&stmt.view_checks, &tdb, &schema.name),
                     )?;
                     matched_rows = matched_rows.saturating_add(1);
                     if chg {
