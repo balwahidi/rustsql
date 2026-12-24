@@ -52,7 +52,8 @@ When `rustsql` opens a `--data-dir` after an abrupt process crash (`SIGKILL` / `
    - Only transactions terminated by a valid `Commit` frame enter the replay set; uncommitted frames are discarded.
    - If scanning encounters a bad or short record at offset `pos`, RustSQL performs a **lookahead scan** through the remainder of `rustsql.wal` and cross-checks against Page 0's `Superblock.checkpoint_lsn`:
      - **Clean tail truncation:** If the trailing bytes are an incomplete final write (short header/payload, trailing zeros, or torn final uncommitted frame) AND **zero** valid subsequent frames exist, recovery truncates cleanly at `last_valid_commit_end`.
-     - **Interior corruption:** If **any** valid frame exists after the damaged region, or if `max_valid_wal_lsn < Superblock.checkpoint_lsn` within the same `wal_generation`, recovery **fails closed** with `CorruptWal`.
+     - **Last commit torn out of order:** A power failure during the sync of the last commit can leave any of its sectors unwritten while later ones are on disk. If the damaged frame has a sector that is still all zero where the frame needs other bytes, and every valid frame after it belongs to that one last transaction, recovery truncates before that transaction. It was never acknowledged. (When several transactions were written with that one sync and one of the later ones is intact, recovery cannot tell this from damage to a durable commit, and fails closed.)
+     - **Interior corruption:** Otherwise, if **any** valid frame exists after the damaged region, or if `max_valid_wal_lsn < Superblock.checkpoint_lsn` within the same `wal_generation`, recovery **fails closed** with `CorruptWal`.
 3. **Double-Crash-Safe Replay Order:**
    1. Replays all committed redo frames to `rustsql.db` in LSN order (always overwriting any torn 4 KiB half-page in `rustsql.db` from the WAL Full-Page Image).
    2. Aligns `rustsql.db` to `Superblock.total_pages * 8192` if a prior checkpoint file extension was interrupted.
@@ -72,6 +73,8 @@ When `rustsql` opens a `--data-dir` after an abrupt process crash (`SIGKILL` / `
 RustSQL **intentionally refuses destructive automatic repair**. Silently discarding an interior corrupt WAL record or skipping a corrupt B+ tree leaf can silently drop acknowledged commits or desynchronize secondary indexes from primary rows.
 
 A data directory whose `rustsql.db` is missing or empty while its log, accounts or archive settings remain is refused as well, and left as it is: restore it from a backup. The exception is a log that was never recycled and still holds every commit; the database is then rebuilt from it.
+
+A database that was in use but whose `rustsql.wal` is missing is refused too: the commits since the last checkpoint were in that file. Put the file back, or restore a backup. To give those commits up and open the database as of its last checkpoint, create an empty `rustsql.wal`. (With a WAL archive the directory still opens, and the log's numbering goes on from the archive.) A `rustsql.wal` that starts later than `rustsql.db` ends, such as an old copy of the database beside a newer log, is refused with `CorruptWal`: `commits are missing`.
 
 ### Storage Error Reference
 
