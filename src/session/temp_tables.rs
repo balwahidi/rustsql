@@ -870,10 +870,10 @@ impl Session {
                 if c.kind == IndexKind::Fulltext {
                     return Some(Err(no_fulltext()));
                 }
-                self.rebuild_temporary(&c.table, |s| s.exec_create_index_stmt(c))
+                self.rebuild_temporary(&c.table, |s| s.create_index(c))
             }
             Statement::DropIndex(d) if on(&d.table) => {
-                self.rebuild_temporary(&d.table, |s| s.exec_drop_index_stmt(d))
+                self.rebuild_temporary(&d.table, |s| s.drop_index(d))
             }
             Statement::ShowCreateTable(table) if on(table) => {
                 let output = self.run_on_temporary(&[], |s| s.exec_show_create_table(table));

@@ -416,6 +416,14 @@ impl SessionFunctions {
         }
     }
 
+    /// A warning that a statement gives once, whatever the number of its rows.
+    pub(crate) fn warn_once(&self, code: u16, message: String) {
+        let known = (code, message);
+        if !self.data().warnings.contains(&known) {
+            self.warn(known.0, known.1);
+        }
+    }
+
     /// After the evaluation of something that can [`Self::warn`].
     pub(crate) fn check_failure(&self, span: Span) -> Result<(), SqlError> {
         if !self.0.failed.load(Ordering::Relaxed) {

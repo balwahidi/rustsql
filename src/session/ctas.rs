@@ -299,7 +299,7 @@ fn derive_column(
             .filter(|(called, _)| table.is_none_or(|t| called.eq_ignore_ascii_case(t)))
             .filter_map(|(_, schema)| {
                 let (index, definition) = schema.find_column(column)?;
-                Some((definition, schema.column_default(index)))
+                Some((definition, schema.stored_default(index)))
             });
         found.next()
     });

@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::ast::{BinaryOp, Expr, ExprKind, QueryBody, SelectProjectionItem};
+use crate::catalog::ColumnDef;
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{
@@ -697,9 +698,94 @@ fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
     }
 }
 
+/// The value that a column for dates or times is to store: a `TIME` is that time of today, and a date
+/// is midnight. As in MySQL, losing a time of day, or the date of a string, gives a note.
+pub(super) fn for_time_column<'a>(
+    value: EvalValue<'a>,
+    col: &ColumnDef,
+    row: usize,
+    strict: bool,
+) -> EvalValue<'a> {
+    const SECOND: i64 = 1_000_000;
+    // The seconds are rounded first, so the last half second of a day is the next day.
+    let has_time = |us: i64| (us + SECOND / 2).rem_euclid(MICROS_PER_DAY) >= SECOND;
+    let relevant = match (&value, col.col_type) {
+        // A year is read from the digits.
+        (EvalValue::Time(_), ColumnType::Year) => {
+            return time_for_number_column(value, ColumnType::BigInt);
+        }
+        (EvalValue::Text(text), ColumnType::Date | ColumnType::Time) => text.len() > 10,
+        (EvalValue::Int(n), ColumnType::Date) => *n > 99_999_999,
+        (EvalValue::UInt(n), ColumnType::Date) => *n > 99_999_999,
+        (EvalValue::Decimal(_) | EvalValue::Float(_), ColumnType::Date) => true,
+        (EvalValue::Time(_), ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp)
+        | (EvalValue::DateTime(_), ColumnType::Date)
+        | (EvalValue::Date(_), ColumnType::Time) => true,
+        _ => false,
+    };
+    if !relevant {
+        return value;
+    }
+    let lost = |text: String| {
+        if crate::stmt_env::get().stored_expression {
+            return;
+        }
+        let (code, message) = if strict {
+            (
+                1292,
+                format!(
+                    "Incorrect {} value: '{text}' for column '{}' at row {row}",
+                    if col.col_type == ColumnType::Time {
+                        "time"
+                    } else {
+                        "date"
+                    },
+                    col.name
+                ),
+            )
+        } else {
+            (
+                1265,
+                format!("Data truncated for column '{}' at row {row}", col.name),
+            )
+        };
+        crate::stmt_env::note(code, message);
+    };
+    match value {
+        EvalValue::Date(_) => EvalValue::Time(0),
+        EvalValue::Time(time) => {
+            let now = crate::stmt_env::get().now_us;
+            if col.col_type == ColumnType::Date {
+                lost(format_time(time / SECOND * SECOND));
+            }
+            EvalValue::DateTime(now - now.rem_euclid(MICROS_PER_DAY) + time)
+        }
+        other => {
+            let Some(us) = stored_moment(&other) else {
+                return other;
+            };
+            if col.col_type == ColumnType::Time || has_time(us) {
+                lost(match &other {
+                    EvalValue::Text(text) => text.to_string(),
+                    EvalValue::Int(n) => n.to_string(),
+                    EvalValue::UInt(n) => n.to_string(),
+                    EvalValue::Decimal(n) => n.to_string(),
+                    EvalValue::Float(n) => crate::types::format_f64(*n),
+                    _ => format_datetime(us.div_euclid(SECOND) * SECOND),
+                });
+            }
+            if col.col_type == ColumnType::Time {
+                EvalValue::Time(us.rem_euclid(MICROS_PER_DAY))
+            } else {
+                EvalValue::Date((us + SECOND / 2).div_euclid(MICROS_PER_DAY) as i32)
+            }
+        }
+    }
+}
+
 /// A time as the number that a column of type `col` stores for it. A column for whole numbers takes
 /// the nearest second, so `23:59:59.6` on the last day of a year is the next year.
-pub(super) fn time_for_number_column<'a>(value: EvalValue<'a>, col: ColumnType) -> EvalValue<'a> {
+pub(crate) fn time_for_number_column<'a>(value: EvalValue<'a>, col: ColumnType) -> EvalValue<'a> {
     const SECOND: i64 = 1_000_000;
     let whole = match col {
         ColumnType::Float | ColumnType::Double | ColumnType::Decimal { .. } => false,

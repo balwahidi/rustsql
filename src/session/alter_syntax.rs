@@ -39,7 +39,7 @@ fn move_column(
     moved.columns = order.iter().map(|&i| schema.columns[i].clone()).collect();
     moved.column_defaults = order
         .iter()
-        .map(|&i| schema.column_default(i).cloned())
+        .map(|&i| schema.stored_default(i).cloned())
         .collect();
     moved.pk_index = schema.pk_index.map(|i| new_position[i]);
     for column in &mut moved.pk_columns {
@@ -98,7 +98,7 @@ fn add_primary_key(
         columns.push(index);
         keyed.columns[index].primary_key = true;
         keyed.columns[index].not_null = true;
-        if matches!(keyed.column_default(index), Some(Value::Null)) {
+        if matches!(keyed.stored_default(index), Some(Value::Null)) {
             keyed.column_defaults[index] = None;
         }
     }
@@ -177,9 +177,11 @@ pub(crate) fn reshape(
             let value = match default {
                 Some(expr) => Some(evaluate_column_default(expr, column, ctx)?),
                 None => None,
-            }
-            .filter(|value| !matches!(value, Value::Null));
+            };
             let mut changed = schema.clone();
+            let column = &mut changed.columns[index];
+            let value = stored_default(column, value, ctx);
+            column.set_no_default(default.is_none() && default_expr.is_none() && !column.not_null);
             changed.column_defaults.resize(changed.columns.len(), None);
             changed.column_defaults[index] = value;
             changed.columns[index].default_current_timestamp = false;
