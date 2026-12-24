@@ -21,7 +21,7 @@ use crate::error::SqlError;
 use crate::exec::EvalCtx;
 use crate::lexer::split_statements;
 use crate::parser::parse_statement;
-use crate::session::{implicit_default, Reshape, column_extra, reshape};
+use crate::session::{Reshape, column_extra, implicit_default, reshape};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,

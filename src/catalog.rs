@@ -725,9 +725,7 @@ impl TableSchema {
             return;
         }
         let extra = self.extra.get_or_insert_default();
-        extra
-            .indexes
-            .retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        extra.indexes.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         if value != IndexExtra::default() {
             extra.indexes.push((name.to_owned(), value));
         }

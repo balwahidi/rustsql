@@ -7,7 +7,8 @@ use crate::catalog::{IndexAlgorithm, IndexExtra, legacy_charset, legacy_collatio
 pub(super) const ASCII_DEPRECATED: &str = "'ASCII' is deprecated and will be removed in a future release. Please use CHARACTER SET charset_name instead";
 pub(super) const BINARY_DEPRECATED: &str = "'BINARY as attribute of a type' is deprecated and will be removed in a future release. Please use a CHARACTER SET clause with _bin collation instead";
 pub(super) const NATIONAL_DEPRECATED: &str = "NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.";
-const UTF8MB3_DEPRECATED: &str = "'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead";
+const UTF8MB3_DEPRECATED: &str =
+    "'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead";
 const WIDTH_DEPRECATED: &str =
     "Integer display width is deprecated and will be removed in a future release.";
 const ZEROFILL_DEPRECATED: &str = "The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.";
@@ -199,7 +200,10 @@ impl<'a> Parser<'a> {
     }
 
     /// One column, key or constraint of a table definition.
-    pub(super) fn parse_table_element(&mut self, into: &mut TableElements<'a>) -> Result<(), SqlError> {
+    pub(super) fn parse_table_element(
+        &mut self,
+        into: &mut TableElements<'a>,
+    ) -> Result<(), SqlError> {
         let start_span = self.current.span;
         let constraint = self.consume_kw("CONSTRAINT")?;
         let cname = if constraint
@@ -226,7 +230,8 @@ impl<'a> Parser<'a> {
             }
             into.table_pk = key.columns;
             into.primary_extra = key.extra;
-        } else if self.is_kw("UNIQUE") || (!constraint && (self.is_kw("INDEX") || self.is_kw("KEY")))
+        } else if self.is_kw("UNIQUE")
+            || (!constraint && (self.is_kw("INDEX") || self.is_kw("KEY")))
         {
             let unique = self.consume_kw("UNIQUE")?;
             let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
@@ -388,10 +393,8 @@ impl<'a> Parser<'a> {
 
     /// Whether a query comes next in parentheses, not a list of columns.
     pub(super) fn starts_query_in_parens(&mut self) -> Result<bool, SqlError> {
-        Ok(matches!(
-            self.peek()?.kind,
-            TokenKind::LParen
-        ) || matches!(self.peek()?.kind, TokenKind::Word(w)
+        Ok(matches!(self.peek()?.kind, TokenKind::LParen)
+            || matches!(self.peek()?.kind, TokenKind::Word(w)
                 if ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|kw| w.eq_ignore_ascii_case(kw))))
     }
 
@@ -444,7 +447,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-        actions.extend(elements.columns.into_iter().map(AlterTableAction::AddColumn));
+        actions.extend(
+            elements
+                .columns
+                .into_iter()
+                .map(AlterTableAction::AddColumn),
+        );
         if let Some(first) = elements.table_pk.first() {
             let span = first.span;
             actions.push(AlterTableAction::AddPrimaryKey {
@@ -501,7 +509,8 @@ impl<'a> Parser<'a> {
             )
         } else if self.is_kw("CHECK") {
             AlterTableAction::AddCheck(self.parse_check_constraint(cname, start_span)?)
-        } else if self.is_kw("UNIQUE") || (!constraint && (self.is_kw("INDEX") || self.is_kw("KEY")))
+        } else if self.is_kw("UNIQUE")
+            || (!constraint && (self.is_kw("INDEX") || self.is_kw("KEY")))
         {
             let unique = self.consume_kw("UNIQUE")?;
             let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
@@ -563,9 +572,11 @@ impl<'a> Parser<'a> {
             tables.push(self.parse_qualified_table()?);
         }
         // Every check is a full one, so the depth options change nothing.
-        while ["QUICK", "FAST", "MEDIUM", "EXTENDED", "CHANGED", "USE_FRM", "FOR", "UPGRADE"]
-            .iter()
-            .any(|kw| self.is_kw(kw))
+        while [
+            "QUICK", "FAST", "MEDIUM", "EXTENDED", "CHANGED", "USE_FRM", "FOR", "UPGRADE",
+        ]
+        .iter()
+        .any(|kw| self.is_kw(kw))
         {
             self.advance()?;
         }
@@ -573,9 +584,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `ALGORITHM`, `LOCK`, if one comes next.
-    pub(super) fn parse_algorithm_or_lock(
-        &mut self,
-    ) -> Result<Option<AlterOption<'a>>, SqlError> {
+    pub(super) fn parse_algorithm_or_lock(&mut self) -> Result<Option<AlterOption<'a>>, SqlError> {
         let algorithm = self.is_kw("ALGORITHM");
         if !algorithm && !self.is_kw("LOCK") {
             return Ok(None);
@@ -767,10 +776,7 @@ impl<'a> Parser<'a> {
             ("SERIAL", ""),
             ("", ""),
         ];
-        let Some((word, mut name)) = NAMES
-            .into_iter()
-            .find(|(word, _)| self.is_kw(word))
-        else {
+        let Some((word, mut name)) = NAMES.into_iter().find(|(word, _)| self.is_kw(word)) else {
             return Ok("");
         };
         self.advance()?;
@@ -801,10 +807,11 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "CHAR" | "CHARACTER" | "NCHAR" => {
-                if self.consume_kw("VARYING")? || (word == "NCHAR" && self.consume_kw("VARCHAR")?) {
-                    name = "VARCHAR";
-                }
+            "CHAR" | "CHARACTER" | "NCHAR"
+                if self.consume_kw("VARYING")?
+                    || (word == "NCHAR" && self.consume_kw("VARCHAR")?) =>
+            {
+                name = "VARCHAR";
             }
             _ => {}
         }

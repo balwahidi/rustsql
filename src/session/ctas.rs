@@ -184,7 +184,14 @@ impl Session {
             .iter()
             .enumerate()
             .map(|(position, meta)| {
-                derive_column(&source.query, &tables, &columns, position, meta, table_collation)
+                derive_column(
+                    &source.query,
+                    &tables,
+                    &columns,
+                    position,
+                    meta,
+                    table_collation,
+                )
             })
             .collect();
         Ok((derived, rows))
@@ -282,8 +289,10 @@ fn derive_column(
         name: meta.name.clone(),
         col_type,
         temporal_fsp: match col_type {
-            ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time => {
-                if meta.decimals <= 6 { meta.decimals } else { 0 }
+            ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+                if meta.decimals <= 6 =>
+            {
+                meta.decimals
             }
             _ => 0,
         },

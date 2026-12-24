@@ -12,18 +12,18 @@ use std::time::{Duration, Instant};
 
 use crate::ast::TableOp;
 use crate::ast::{
-    AlterOption, AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
-    CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr,
-    ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource, InsertStmt, JoinClause,
-    JoinType, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
-    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
-    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
-    SetAssignmentTarget, SetAssignmentValue, SetOpQuery, SetScope, SetStmt, Statement,
-    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption, WindowFrameOffset,
+    AlterOption, AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, CreateIndexStmt,
+    CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat,
+    ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource,
+    InsertStmt, JoinClause, JoinType, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget,
+    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
+    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    SelectProjectionItem, SelectStmt, SetAssignmentTarget, SetAssignmentValue, SetOpQuery,
+    SetScope, SetStmt, Statement, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
+    ViewCheckOption, WindowFrameOffset,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
-use crate::catalog::{IndexAlgorithm, IndexExtra};
 use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
     OnDeleteAction, SharedCatalog, SharedReadView, Table, TableSchema, ViewDef,
@@ -31,6 +31,7 @@ use crate::catalog::{
     resolve_table_key_ci_in_map, resolve_table_key_in_map, split_storage_table_key,
     validate_database_name, validate_drop_database_fk_safety, validate_table_name,
 };
+use crate::catalog::{IndexAlgorithm, IndexExtra};
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 mod alter_plan;
@@ -5712,9 +5713,7 @@ impl Session {
             }
             Statement::ShowIndexes { table } => self.exec_show_indexes(table),
             Statement::AnalyzeTable { tables, .. } => self.exec_analyze_table(tables),
-            Statement::TableMaintenance { op, tables } => {
-                self.exec_table_maintenance(*op, tables)
-            }
+            Statement::TableMaintenance { op, tables } => self.exec_table_maintenance(*op, tables),
             Statement::ShowDatabases { like } => Ok(self.exec_show_databases(like.as_deref())),
             Statement::ShowVariables { global, like } => {
                 Ok(self.exec_show_variables(*global, like.as_deref()))
@@ -8694,7 +8693,8 @@ impl Session {
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
         }
-        let collation = collation.unwrap_or_else(|| self.with_catalog(|c| c.database_collation(db)));
+        let collation =
+            collation.unwrap_or_else(|| self.with_catalog(|c| c.database_collation(db)));
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 cat.set_database_collation(db, collation, span)?;
@@ -9681,7 +9681,12 @@ impl Session {
                             )
                             .is_some()
                         {
-                            return existing_table(stmt, &table_name, sql_notes, &mut self.last_warnings);
+                            return existing_table(
+                                stmt,
+                                &table_name,
+                                sql_notes,
+                                &mut self.last_warnings,
+                            );
                         }
                         let dbs_snap = overlay.staged_databases.clone();
                         let schema = finalize_create_table_fks(
@@ -9756,7 +9761,12 @@ impl Session {
                         if cat.has_table(&target.storage_key)
                             || cat.has_view_in_db(&target.db, &base_schema.name)
                         {
-                            return existing_table(stmt, &table_name, sql_notes, &mut self.last_warnings);
+                            return existing_table(
+                                stmt,
+                                &table_name,
+                                sql_notes,
+                                &mut self.last_warnings,
+                            );
                         }
                         let schema = finalize_create_table_fks(
                             &target.db,
@@ -11155,10 +11165,7 @@ impl Session {
                 if let Some((tid, next_ai)) = auto_inc_sync {
                     // `AUTO_INCREMENT = n` may also lower the counter.
                     if stmt.actions.iter().any(|a| {
-                        matches!(
-                            a,
-                            AlterTableAction::Option(AlterOption::AutoIncrement(_))
-                        )
+                        matches!(a, AlterTableAction::Option(AlterOption::AutoIncrement(_)))
                     }) {
                         sc.set_auto_inc(tid, next_ai);
                     } else if next_ai > 1 {
@@ -20651,9 +20658,9 @@ fn validate_drop_column_safety(
     eff_default: &str,
     existing_rows: &[Vec<Value>],
 ) -> Result<usize, SqlError> {
-    let (col_idx, col_def) = schema.find_column(col_ident.name.as_ref()).ok_or_else(|| {
-        SqlError::unknown_index(col_ident.name.as_ref(), Some(col_ident.span))
-    })?;
+    let (col_idx, col_def) = schema
+        .find_column(col_ident.name.as_ref())
+        .ok_or_else(|| SqlError::unknown_index(col_ident.name.as_ref(), Some(col_ident.span)))?;
     if schema.columns.len() <= 1 {
         return Err(SqlError::cannot_drop_all_columns(Some(col_ident.span)));
     }
@@ -21018,7 +21025,10 @@ fn coerce_for_alter_column(
     }
     // A column with a character set of its own is checked like any stored value.
     if let ColumnType::Varchar(max_chars) = col.col_type
-        && col.extra.as_ref().is_none_or(|e| e.legacy_collation.is_none())
+        && col
+            .extra
+            .as_ref()
+            .is_none_or(|e| e.legacy_collation.is_none())
     {
         let s = match val {
             Value::Text(s) => s.clone(),
@@ -21439,13 +21449,22 @@ pub(crate) fn plan_modify_or_change_column(
         validate_stored_check_constraint_expr(&chk.name, &chk.expr_sql, &new_schema, ctx)?;
     }
 
+    let retyped = old_col.col_type != new_col_def.col_type;
     // Convert all existing rows atomically (any conversion/NULL/CHECK error aborts cleanly!).
     let mut new_rows = Vec::with_capacity(existing_rows.len());
     let mut max_ai_val: u64 = 0;
     for (idx, mut row) in existing_rows.into_iter().enumerate() {
         let row_num = idx + 1;
         row[col_idx] =
-            coerce_for_alter_column(&row[col_idx], &new_col_def, row_num, ctx.config.strict_mode)?;
+            coerce_for_alter_column(&row[col_idx], &new_col_def, row_num, ctx.config.strict_mode)
+                // A NULL that also changes type is a failed conversion to MySQL.
+                .map_err(|err| {
+                    if err.errno == 1138 && retyped {
+                        SqlError::data_truncated(&new_col_def.name, row_num)
+                    } else {
+                        err
+                    }
+                })?;
         eval_check_constraints(&new_schema, &row, ctx, None)?;
         if new_col_def.auto_increment
             && let Some(v) = row[col_idx].as_u64()
@@ -21814,7 +21833,7 @@ fn exec_alter_table_persistent(
                 .map_err(SqlError::from)?;
         }
     }
-    let affected = if plan.copies { row_count as u64 } else { 0 };
+    let affected = if plan.copies { row_count } else { 0 };
     Ok((affected, storage_key))
 }
 
@@ -22692,11 +22711,7 @@ fn exec_alter_table_in_memory(
         return Err(SqlError::unknown_table(table_name, Some(table_span)));
     };
     let row_count = table.row_count() as u64;
-    let plan = plan_alter(
-        &table.schema,
-        &stmt.actions,
-        ctx.config.foreign_key_checks,
-    )?;
+    let plan = plan_alter(&table.schema, &stmt.actions, ctx.config.foreign_key_checks)?;
     let snapshot = if plan.actions.len() > 1 {
         Some(tables.clone())
     } else {

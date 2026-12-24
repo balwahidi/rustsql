@@ -1,7 +1,6 @@
 pub mod btree;
-mod column_extras;
 mod check_table;
-mod table_extras;
+mod column_extras;
 pub mod format;
 pub mod lock_mgr;
 pub mod mvcc;
@@ -9,6 +8,7 @@ pub(crate) mod ordered;
 pub mod pager;
 pub mod replwal;
 pub mod standby;
+mod table_extras;
 pub mod tx;
 pub mod wal;
 

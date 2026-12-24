@@ -965,7 +965,11 @@ fn reshaped_tables_after_a_restart() {
     exec_ok(&mut s, "INSERT INTO t (id) VALUES (5)");
     check(&mut s, &[("SELECT a, q FROM t WHERE id = 5", "9|7")]);
     let created = text(&mut s, "SHOW CREATE TABLE t");
-    for part in ["PRIMARY KEY (`id`)", "KEY `kb` (`a`)", "`a` int DEFAULT '9'"] {
+    for part in [
+        "PRIMARY KEY (`id`)",
+        "KEY `kb` (`a`)",
+        "`a` int DEFAULT '9'",
+    ] {
         assert!(created.contains(part), "{part} missing in {created}");
     }
     let _ = std::fs::remove_dir_all(&dir);

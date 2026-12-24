@@ -541,11 +541,9 @@ fn multi_action_alter_table_prisma_dependent_renames_and_atomicity() {
 
         // MySQL 8.4: the actions of one statement name the columns as they were before it.
         assert_eq!(
-            s.execute_one(
-                "ALTER TABLE User ADD COLUMN score INT, RENAME COLUMN score TO points"
-            )
-            .unwrap_err()
-            .errno,
+            s.execute_one("ALTER TABLE User ADD COLUMN score INT, RENAME COLUMN score TO points")
+                .unwrap_err()
+                .errno,
             1054
         );
         // Chained dependent actions: ADD COLUMN -> ADD INDEX -> ADD CHECK, then RENAME and MODIFY.

@@ -3,18 +3,18 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use crate::ast::{
-    AggFunc, AlterAlgorithm, AlterLock, AlterOption, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
-    ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DefaultExprAst,
-    DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
-    GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
-    JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt,
-    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
-    SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
-    UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnit, WindowFunc, WindowSpec,
+    AggFunc, AlterAlgorithm, AlterLock, AlterOption, AlterTableAction, AlterTableStmt, Assignment,
+    BinaryOp, CastType, CheckConstraintAst, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
+    CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt, DropIndexStmt, ExplainFormat,
+    ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InlineForeignKeyAst,
+    InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause, JoinType, LimitClause,
+    LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
+    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
+    SetAssignment, SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery,
+    SetScope, SetStmt, SortDirection, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
+    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption, WindowFrame,
+    WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{
     IndexExtra, OnDeleteAction, legacy_charset, legacy_collation as legacy_collation_of,
@@ -635,8 +635,7 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs)
-                    {
+                    if !is_database_charset(&cs) {
                         return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
                     }
                     db_charset = Some((cs.to_ascii_lowercase(), cs_span));
@@ -645,8 +644,7 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs)
-                    {
+                    if !is_database_charset(&cs) {
                         return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
                     }
                     db_charset = Some((cs.to_ascii_lowercase(), cs_span));
@@ -669,7 +667,11 @@ impl<'a> Parser<'a> {
             if let (Some((cs, _)), Some((coll, coll_name, coll_span))) =
                 (&db_charset, &db_collation)
             {
-                let norm = if cs.starts_with("utf8") { "utf8mb4" } else { cs.as_str() };
+                let norm = if cs.starts_with("utf8") {
+                    "utf8mb4"
+                } else {
+                    cs.as_str()
+                };
                 if coll.charset_name() != norm {
                     return Err(SqlError::collation_charset_mismatch(
                         coll_name,
@@ -938,8 +940,7 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs)
-                    {
+                    if !is_database_charset(&cs) {
                         return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
                     }
                     charset = Some(cs.to_ascii_lowercase());
@@ -949,8 +950,7 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs)
-                    {
+                    if !is_database_charset(&cs) {
                         return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
                     }
                     charset = Some(cs.to_ascii_lowercase());
@@ -975,7 +975,11 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
             }
             if let (Some(cs), Some((coll, coll_name, coll_span))) = (&charset, &collation) {
-                let norm = if cs.starts_with("utf8") { "utf8mb4" } else { cs.as_str() };
+                let norm = if cs.starts_with("utf8") {
+                    "utf8mb4"
+                } else {
+                    cs.as_str()
+                };
                 if coll.charset_name() != norm {
                     return Err(SqlError::collation_charset_mismatch(
                         coll_name,
@@ -1008,7 +1012,10 @@ impl<'a> Parser<'a> {
         let mut actions = Vec::new();
         // `ALTER TABLE t` alone changes nothing.
         let empty = matches!(self.current.kind, TokenKind::Eof | TokenKind::Semicolon);
-        while !empty {
+        loop {
+            if empty {
+                break;
+            }
             if self.consume_kw("ADD")? {
                 if self.parse_add_column_list(&mut actions)? {
                     if !matches!(self.current.kind, TokenKind::Comma) {
@@ -2910,7 +2917,11 @@ impl<'a> Parser<'a> {
             let (legacy, _, coll) = legacy_collation_of(binary.as_deref().unwrap_or(default))
                 .expect("every legacy charset has its collations");
             legacy_collation = Some(legacy);
-            col_collation = Some((coll, legacy.to_owned(), col_binary_attr_span.unwrap_or(name.span)));
+            col_collation = Some((
+                coll,
+                legacy.to_owned(),
+                col_binary_attr_span.unwrap_or(name.span),
+            ));
         }
         let mut final_collation = col_collation.map(|(c, _, _)| c);
         if final_collation.is_none() && col_binary_attr_span.is_some() {
@@ -3204,8 +3215,8 @@ impl<'a> Parser<'a> {
         } else if word == "DOUBLE" {
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
-                let p_tok = self
-                    .expect_kind("DOUBLE precision", |k| matches!(k, TokenKind::IntLit(_)))?;
+                let p_tok =
+                    self.expect_kind("DOUBLE precision", |k| matches!(k, TokenKind::IntLit(_)))?;
                 let TokenKind::IntLit(p) = p_tok.kind else {
                     unreachable!();
                 };

@@ -6,16 +6,8 @@ use crate::collation::Collation;
 /// `CHARACTER SET` other than `utf8mb4` and `binary`: values are stored as UTF-8, checked against
 /// the character set, and compared with the nearest `utf8mb4` collation.
 pub const LEGACY_COLLATIONS: [(&str, &str, Collation); 8] = [
-    (
-        "utf8mb3_general_ci",
-        "utf8mb3",
-        Collation::Utf8mb4GeneralCi,
-    ),
-    (
-        "utf8mb3_unicode_ci",
-        "utf8mb3",
-        Collation::Utf8mb4UnicodeCi,
-    ),
+    ("utf8mb3_general_ci", "utf8mb3", Collation::Utf8mb4GeneralCi),
+    ("utf8mb3_unicode_ci", "utf8mb3", Collation::Utf8mb4UnicodeCi),
     ("utf8mb3_bin", "utf8mb3", Collation::Utf8mb4Bin),
     ("ascii_general_ci", "ascii", Collation::Utf8mb4GeneralCi),
     ("ascii_bin", "ascii", Collation::Utf8mb4Bin),

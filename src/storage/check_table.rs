@@ -15,7 +15,9 @@ impl PersistentStore {
             .clone();
         let mut pager = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, &overlay);
         let mut roots = vec![entry.root_page_id];
-        roots.extend((entry.pk_index_root_page != INVALID_PAGE_ID).then_some(entry.pk_index_root_page));
+        roots.extend(
+            (entry.pk_index_root_page != INVALID_PAGE_ID).then_some(entry.pk_index_root_page),
+        );
         roots.extend(entry.schema.indexes.iter().map(|index| index.root_page_id));
         for root in roots {
             BTree::verify_integrity(&mut pager, root)?;

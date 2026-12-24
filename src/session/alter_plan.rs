@@ -30,7 +30,7 @@ fn changes_in_place(old: &ColumnDef, new: &ColumnDefAst<'_>) -> bool {
     match (old.col_type, new.col_type) {
         // Longer strings keep their length prefix below 256 bytes, or already have two bytes.
         (ColumnType::Varchar(a), ColumnType::Varchar(b)) => {
-            b >= a && ((b as u32 * 4 <= 255) || (a as u32 * 4 > 255))
+            b >= a && ((b * 4 <= 255) || (a * 4 > 255))
         }
         (ColumnType::Enum, ColumnType::Enum) | (ColumnType::Set, ColumnType::Set) => {
             new.enum_values.starts_with(&old.enum_values)
@@ -360,11 +360,7 @@ pub(crate) fn implicit_default(column: &ColumnDef) -> Result<Value, SqlError> {
         }
         ColumnType::Enum => Value::Enum {
             idx: 1,
-            label: column
-                .enum_values
-                .first()
-                .map_or("", String::as_str)
-                .into(),
+            label: column.enum_values.first().map_or("", String::as_str).into(),
         },
         ColumnType::Set => Value::Set {
             bits: 0,
@@ -373,10 +369,7 @@ pub(crate) fn implicit_default(column: &ColumnDef) -> Result<Value, SqlError> {
         ColumnType::Json => Value::Json("null".into()),
         ColumnType::Time => Value::Time(0),
         ColumnType::Year => Value::Year(0),
-        ColumnType::Bit(width) => Value::Bit {
-            value: 0,
-            width: width as u8,
-        },
+        ColumnType::Bit(width) => Value::Bit { value: 0, width },
         _ if column.col_type.is_text_like() => Value::Text(String::new()),
         ColumnType::Binary(n) => Value::Bytes(vec![0; n as usize].into_boxed_slice()),
         ColumnType::VarBinary(_) | ColumnType::Blob => Value::Bytes(Box::default()),

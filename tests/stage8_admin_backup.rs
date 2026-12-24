@@ -120,7 +120,10 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
         // 1. Preview unsafe NOT NULL ADD COLUMN without DEFAULT on non-empty table.
         let unsafe_preview = s
             .with_catalog_mut(|cat| {
-                preview_alter(cat, "ALTER TABLE products ADD COLUMN bad_col DATETIME NOT NULL;")
+                preview_alter(
+                    cat,
+                    "ALTER TABLE products ADD COLUMN bad_col DATETIME NOT NULL;",
+                )
             })
             .unwrap();
         assert!(!unsafe_preview.safe_to_execute);
@@ -252,12 +255,13 @@ fn alter_table_add_drop_rename_index_and_migration_preview() {
                 .any(|w| w.contains("idx_price"))
         );
         let drop_out = s.execute_one(drop_sql).unwrap();
+        // MySQL 8.4 drops the column in place and reports no rows.
         assert_eq!(
             drop_out,
             QueryOutput::Exec {
-                matched_rows: 4,
-                changed_rows: 4,
-                affected_rows: 4,
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
             }
         );
         assert_eq!(

@@ -111,10 +111,7 @@ impl Session {
         Ok(())
     }
 
-    fn check_one_table(
-        &mut self,
-        table: &QualifiedTable<'_>,
-    ) -> Result<Option<String>, SqlError> {
+    fn check_one_table(&mut self, table: &QualifiedTable<'_>) -> Result<Option<String>, SqlError> {
         // A view is checked by reading its definition.
         let session_db = self.config.database.clone();
         if self
