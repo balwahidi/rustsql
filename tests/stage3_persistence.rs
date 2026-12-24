@@ -848,6 +848,12 @@ fn corrupt_pages_and_unknown_versions_fail_closed() {
     let clone_db = |label: &str, bytes: &[u8]| -> TempDir {
         let d = TempDir::new(label);
         fs::write(d.db_path(), bytes).unwrap();
+        // A database without its log is refused before its pages are looked at.
+        fs::copy(
+            base_dir.path().join("rustsql.wal"),
+            d.path().join("rustsql.wal"),
+        )
+        .unwrap();
         d
     };
 

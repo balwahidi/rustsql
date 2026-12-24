@@ -42,8 +42,8 @@ use crate::storage::pager::{
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, FileWalStore, PitrRecoveryReport, PitrTarget,
     RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore,
-    inspect_wal_bytes, list_archived_segments, mark_wal_archive, prune_wal_archive,
-    read_wal_archive_marker, verify_wal_archive,
+    check_log_present, inspect_wal_bytes, list_archived_segments, mark_wal_archive,
+    prune_wal_archive, read_wal_archive_marker, verify_wal_archive,
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
@@ -996,6 +996,7 @@ fn open_readonly_catalog_internal(
         )));
     }
 
+    check_log_present(dir).map_err(SqlError::from)?;
     let wal_store = ReadOnlyFileWalStore::open_if_exists(&dir.join(WAL_FILE_NAME))?;
     let page_store = ReadOnlyFileOverlayPageStore::new(db_file, base_raw_len, lock_file);
     let (store, report) = PersistentStore::open_with_stores(
@@ -4573,6 +4574,7 @@ pub fn backup_data_dir_with_report(
     } else {
         check_restore_marker(src, false)?;
         _source_lock = acquire_shared_dir_lock(src)?;
+        check_log_present(src)?;
     }
 
     // 2. Copy rustsql.db and rustsql.wal into fresh backup_dir and hash every copied file.
@@ -5733,6 +5735,10 @@ pub fn restore_backup(
     for filename in manifest.file_sha256.keys() {
         copy_and_sync_file(&src.join(filename), &work.join(filename))?;
     }
+    // A backup made without a log needs none: its digests, checked below, are of the database file.
+    if !manifest.file_sha256.contains_key(WAL_FILE_NAME) {
+        write_fresh_wal_header(work, manifest.wal_generation.unwrap_or(1))?;
+    }
     sync_dir_if_unix(work)?;
 
     // 3. Open staged catalog (running full WAL recovery), verify page/B+tree/index integrity,
@@ -5897,6 +5903,9 @@ pub fn seed_replica_from_backup(
     if manifest.file_sha256.contains_key("rustsql.auth") {
         fs::remove_file(&copied_auth).map_err(|err| SqlError::storage(err.to_string()))?;
     }
+    if !manifest.file_sha256.contains_key(WAL_FILE_NAME) {
+        write_fresh_wal_header(work, wal_gen)?;
+    }
     sync_dir_if_unix(work)?;
 
     // 3. Verify integrity, foreign keys, and digests strictly read-only via
@@ -5931,7 +5940,7 @@ pub fn seed_replica_from_backup(
         (actual_digests, actual_total_rows, broken)
     };
 
-    // 4. Verify staged WAL file (if present) still matches manifest wal_generation and DB timeline
+    // 4. Verify staged WAL file still matches manifest wal_generation and DB timeline
     //    matches manifest timeline_id, then publish atomically.
     let db_sb = read_db_superblock(&work.join(DB_FILE_NAME))?;
     let expected_tid = manifest
@@ -5946,16 +5955,11 @@ pub fn seed_replica_from_backup(
             "replica seed timeline mismatch: database has '{db_tid}', manifest has '{expected_tid}'"
         )));
     }
-    let work_wal = work.join(WAL_FILE_NAME);
-    if work_wal.exists() {
-        let disk_gen = read_wal_file_generation(&work_wal)?.unwrap_or(0);
-        if disk_gen != wal_gen {
-            return Err(SqlError::storage(format!(
-                "replica seed WAL generation mismatch: rustsql.wal has {disk_gen}, manifest has {wal_gen}"
-            )));
-        }
-    } else {
-        write_fresh_wal_header(work, wal_gen)?;
+    let disk_gen = read_wal_file_generation(&work.join(WAL_FILE_NAME))?.unwrap_or(0);
+    if disk_gen != wal_gen {
+        return Err(SqlError::storage(format!(
+            "replica seed WAL generation mismatch: rustsql.wal has {disk_gen}, manifest has {wal_gen}"
+        )));
     }
     // A replica directory from the start: it must not open writable except through promotion.
     crate::storage::standby::write_standby_marker(

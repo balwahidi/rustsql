@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use crate::catalog::TableSchema;
 use crate::error::SqlError;
@@ -224,6 +224,10 @@ fn estimate_undo_entry_bytes(key_len: usize, prev_row: &Option<Vec<Value>>) -> u
 #[derive(Debug)]
 pub struct MvccVersionStore {
     state: RwLock<MvccState>,
+    /// Woken after staged commits were published or given up. The mutex guards no data; it is
+    /// never held while `L2` is taken.
+    publish_lock: Mutex<()>,
+    published: Condvar,
 }
 
 impl Default for MvccVersionStore {
@@ -240,6 +244,8 @@ impl MvccVersionStore {
     pub fn with_max_undo_bytes(max_undo_bytes: usize) -> Self {
         Self {
             state: RwLock::new(MvccState::new(max_undo_bytes)),
+            publish_lock: Mutex::new(()),
+            published: Condvar::new(),
         }
     }
 
@@ -249,6 +255,45 @@ impl MvccVersionStore {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .visible_seq
+    }
+
+    /// Sequence of the newest commit, which may still wait for its log sync.
+    pub fn staged_seq(&self) -> u64 {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        st.next_commit_seq - 1
+    }
+
+    /// Waits until new snapshots contain every commit up to `seq`, or none is staged any more
+    /// because they were given up. The thread that publishes needs `L2`, so never call this with
+    /// `L2` held.
+    pub fn wait_published(&self, seq: u64) {
+        let settled = || {
+            let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            st.visible_seq >= seq || st.staged_undo_queue.is_empty()
+        };
+        if settled() {
+            return;
+        }
+        let mut guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !settled() {
+            guard = self
+                .published
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn wake_publish_waiters(&self) {
+        // Taken so that no waiter is between its check and its wait.
+        drop(
+            self.publish_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        self.published.notify_all();
     }
 
     /// Returns `true` when there are neither active undo chains nor in-flight staged ELR commits,
@@ -405,6 +450,8 @@ impl MvccVersionStore {
             Some(64)
         };
         purge_locked(&mut st, budget);
+        drop(st);
+        self.wake_publish_waiters();
     }
 
     /// Atomically unwinds EVERY un-synced staged commit on `AbortDiskFull` or `Halt` under `L2 -> L2.5`.
@@ -440,6 +487,8 @@ impl MvccVersionStore {
             }
         }
         st.next_commit_seq = st.visible_seq + 1;
+        drop(st);
+        self.wake_publish_waiters();
     }
 
     /// Drops per-table published-sequence metadata after `DROP TABLE` completes under exclusive
@@ -572,6 +621,8 @@ impl MvccVersionStore {
         st.staged_undo_queue.clear();
         st.retained_undo_entries = 0;
         st.retained_undo_bytes = 0;
+        drop(st);
+        self.wake_publish_waiters();
     }
 }
 
@@ -1309,5 +1360,29 @@ mod tests {
 
         let custom = MvccVersionStore::with_max_undo_bytes(16_384);
         assert_eq!(custom.metrics().max_undo_bytes, 16_384);
+    }
+
+    #[test]
+    fn a_waiter_goes_on_once_its_commit_is_published_or_given_up() {
+        for give_up in [false, true] {
+            let mvcc = Arc::new(MvccVersionStore::new());
+            assert_eq!(mvcc.stage_commit(10, Vec::new()), 1);
+            assert_eq!(mvcc.stage_commit(20, Vec::new()), 2);
+            assert_eq!(mvcc.staged_seq(), 2);
+            mvcc.wait_published(0);
+            let waiter = {
+                let mvcc = Arc::clone(&mvcc);
+                std::thread::spawn(move || mvcc.wait_published(2))
+            };
+            mvcc.publish_synced_lsns(&[10]);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waiter.is_finished());
+            if give_up {
+                mvcc.rollback_all_staged();
+            } else {
+                mvcc.publish_synced_lsns(&[20]);
+            }
+            waiter.join().unwrap();
+        }
     }
 }
