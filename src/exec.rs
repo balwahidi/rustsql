@@ -3240,6 +3240,8 @@ struct WindowResults {
     last_order: Option<Vec<usize>>,
     /// These are the aggregates of groups of which only the first row was kept.
     are_aggregates: bool,
+    /// Groups with a `GROUP_CONCAT` that was cut, and the warnings about them.
+    cut_texts: Vec<(usize, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -16088,6 +16090,12 @@ fn eval_expr_with_upsert<'a>(
             order_by,
             separator,
         } => {
+            if let EvalSource::Windowed { window, .. } = src
+                && window.results.are_aggregates
+                && let Some(value) = src.window_value(expr)
+            {
+                return Ok(value_to_eval(value));
+            }
             let Some(group_rows) = src.group_rows() else {
                 return Err(group_function_misuse(expr.span));
             };
@@ -17049,16 +17057,19 @@ fn eval_group_concat(
             first = false;
         }
     }
-    let max_len = crate::stmt_env::get().group_concat_max_len;
-    if out.len() > max_len {
-        let mut end = max_len;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
+    if cut_group_concat(&mut out, crate::stmt_env::get().group_concat_max_len) {
         crate::stmt_env::warn(1260, "Row was cut by GROUP_CONCAT()");
     }
     Ok(EvalValue::Text(Cow::Owned(out)))
+}
+
+/// Cuts a `GROUP_CONCAT` that is too long. Returns whether it was.
+fn cut_group_concat(text: &mut String, max_len: usize) -> bool {
+    let is_long = text.len() > max_len;
+    if is_long {
+        text.truncate(text.floor_char_boundary(max_len));
+    }
+    is_long
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -27003,6 +27014,7 @@ fn execute_select_inner(
         });
     }
     let mut joined_rows = JoinedRows::MayReduce;
+    let warnings = crate::stmt_env::warning_count();
     loop {
         let found = execute_select_once(
             store,
@@ -27020,6 +27032,7 @@ fn execute_select_inner(
             return Ok(found);
         }
         joined_rows = JoinedRows::Keep;
+        crate::stmt_env::keep_warnings(warnings);
         if let Some(telemetry) = telemetry.as_deref_mut() {
             *telemetry = QueryExecTelemetry::default();
         }
@@ -27789,12 +27802,12 @@ fn execute_select_once(
         .min(ctx.config.max_heap_table_size);
     // Rows are projected one at a time where nothing needs them all.
     let mut projects = !plan.has_group_or_agg
-        && !plan.has_window
         && exists_target_rows.is_none()
         && !query_has_user_var_assign
         && *joined_rows == JoinedRows::MayReduce;
     let output = Output {
         stmt,
+        has_window: plan.has_window,
         items: &expanded,
         columns: &columns,
         aliases: &aliases,
@@ -28001,7 +28014,9 @@ fn execute_select_once(
         };
         let group_plan =
             if row_by_row && plan.has_group_or_agg && *joined_rows == JoinedRows::MayReduce {
+                // The general path holds all joined rows in memory, which is more than their texts.
                 scan::GroupPlan::new(&scan::Compiler::new(row_env), stmt, &expanded)
+                    .map(scan::GroupPlan::with_texts_in_memory)
             } else {
                 None
             };
@@ -28079,6 +28094,9 @@ fn execute_select_once(
             if projected.sorted {
                 tel.sort = timing();
                 tel.used_top_k_sort = projected.used_top_k;
+            }
+            if plan.has_window {
+                tel.window = timing();
             }
             if stmt.distinct {
                 tel.distinct = timing();
@@ -28359,6 +28377,12 @@ fn execute_select_once(
         } else {
             groups
         };
+        for (group, warning) in aggregates.map_or(&[][..], |a| &a.cut_texts) {
+            let is_kept = |numbers: &Vec<usize>| numbers.binary_search(group).is_ok();
+            if kept_numbers.as_ref().is_none_or(is_kept) {
+                crate::stmt_env::warn(1260, warning.as_str());
+            }
+        }
 
         let win_results = if plan.has_window {
             let t_win = collect_timing.then(Instant::now);
@@ -31289,6 +31313,7 @@ fn evaluate_windows<'a>(
         values,
         last_order,
         are_aggregates: false,
+        cut_texts: Vec::new(),
     })
 }
 

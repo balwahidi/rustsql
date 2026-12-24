@@ -10,16 +10,19 @@
 
 pub(super) mod batches;
 mod cases;
+mod concat;
 mod group_rows;
 mod key_table;
 mod known_values;
 mod membership;
 pub(super) mod projection;
+mod windows;
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use self::cases::{Cases, InList};
+use self::concat::{Concat, Texts};
 use self::group_rows::FirstRows;
 pub(super) use self::group_rows::GroupRows;
 use self::key_table::KeyTable;
@@ -32,10 +35,11 @@ use super::*;
 use crate::collation::LikePattern;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::regex::CompiledRegex;
+use crate::stmt_env;
 use crate::storage::format::{
     EncodedRow, INVALID_PAGE_ID, ValueRef, decode_row_projected, reconstruct_set_label,
 };
-use crate::types::{MAX_DECIMAL_VALUE_SCALE, MICROS_PER_DAY};
+use crate::types::MICROS_PER_DAY;
 
 /// Rows between two checks for cancellation.
 const CANCEL_CHECK_ROWS: u64 = 256;
@@ -567,8 +571,11 @@ impl Scan<'_> {
         if !scanned || added == Added::Unsupported {
             return Ok(None);
         }
+        let Some(projected) = rows.finish(env)? else {
+            return Ok(None);
+        };
         Ok(Some(Scanned {
-            rows: ScannedRows::Projected(rows.finish(env.ctx)?),
+            rows: ScannedRows::Projected(projected),
             unchecked: Vec::new(),
             read,
             kept,
@@ -1454,6 +1461,12 @@ pub(super) struct Compiler<'c> {
     width: std::cell::Cell<usize>,
     /// Subqueries that have been run because their value is the same for every row.
     subqueries: RefCell<HashMap<usize, (EvalValue<'static>, DerivedCollation)>>,
+    /// Where a row has the result of a window function, by the address of its expression.
+    windows: HashMap<usize, usize>,
+    /// Columns that compiled expressions read directly.
+    columns: RefCell<BTreeSet<usize>>,
+    /// Some expression has been left to the interpreter, which reads other columns.
+    interprets: std::cell::Cell<bool>,
 }
 
 impl<'c> Compiler<'c> {
@@ -1462,6 +1475,17 @@ impl<'c> Compiler<'c> {
             env,
             width: std::cell::Cell::new(0),
             subqueries: RefCell::default(),
+            windows: HashMap::new(),
+            columns: RefCell::default(),
+            interprets: std::cell::Cell::new(false),
+        }
+    }
+
+    /// A compiler for what is computed after window functions, given where a row has their results.
+    fn after_windows(env: Env<'c>, windows: HashMap<usize, usize>) -> Self {
+        Self {
+            windows,
+            ..Self::new(env)
         }
     }
 
@@ -1502,6 +1526,7 @@ impl<'c> Compiler<'c> {
 
     fn column(&self, idx: usize) -> Node<'static> {
         self.width.set(self.width.get().max(idx + 1));
+        self.columns.borrow_mut().insert(idx);
         Node::Column(idx)
     }
 
@@ -1555,15 +1580,30 @@ impl<'c> Compiler<'c> {
         .map(EvalValue::into_owned)
     }
 
+    fn interpreted<'e>(&self, expr: &'e Expr<'e>) -> Node<'e> {
+        self.interprets.set(true);
+        Node::Interpreted(expr)
+    }
+
+    fn interpreted_pred<'e>(&self, expr: &'e Expr<'e>) -> Pred<'e> {
+        self.interprets.set(true);
+        Pred::Interpreted(expr)
+    }
+
     /// Whether the interpreter can evaluate `expr` from the row alone.
     fn needs_only_the_row(&self, expr: &Expr<'_>) -> bool {
+        self.needs_only_the_row_and(expr, false)
+    }
+
+    /// The same with the results of window functions, if `windows` is set.
+    fn needs_only_the_row_and(&self, expr: &Expr<'_>, windows: bool) -> bool {
         !expr_any(expr, &|kind| {
-            matches!(
-                kind,
-                ExprKind::AssignUserVar { .. }
+            matches!(kind, ExprKind::Window { .. } if !windows)
+                || matches!(
+                    kind,
+                    ExprKind::AssignUserVar { .. }
                     | ExprKind::Aggregate { .. }
                     | ExprKind::GroupConcat { .. }
-                    | ExprKind::Window { .. }
                     | ExprKind::ScalarSubquery(_)
                     | ExprKind::Exists { .. }
                     | ExprKind::InSubquery { .. }
@@ -1572,7 +1612,7 @@ impl<'c> Compiler<'c> {
                     | ExprKind::SelectRef(_)
                     // Needs the index, not only the row.
                     | ExprKind::MatchAgainst { .. }
-            )
+                )
         }) && collect_expr_table_refs(expr, self.env.scope, &mut HashSet::new(), &mut Vec::new())
             .is_ok()
     }
@@ -1688,7 +1728,7 @@ impl<'c> Compiler<'c> {
                 "field list",
             ) {
                 Ok(ResolvedCol::Physical { global_idx, .. }) => Some(self.column(global_idx)),
-                Ok(ResolvedCol::Coalesced(_)) => Some(Node::Interpreted(expr)),
+                Ok(ResolvedCol::Coalesced(_)) => Some(self.interpreted(expr)),
                 Err(err) if err.errno == 1052 => None,
                 // A column of an outer query has one value for the whole scan.
                 Err(_) => match self
@@ -1751,8 +1791,8 @@ impl<'c> Compiler<'c> {
             }
             ExprKind::FuncCall { name, args } => {
                 let call = self.func_call(expr.span, name, args);
-                self.needs_only_the_row(expr)
-                    .then(|| call.unwrap_or(Node::Interpreted(expr)))
+                self.needs_only_the_row_and(expr, call.is_some())
+                    .then(|| call.unwrap_or_else(|| self.interpreted(expr)))
             }
             ExprKind::Case {
                 operand: None,
@@ -1801,9 +1841,13 @@ impl<'c> Compiler<'c> {
                     | BinaryOp::GtEq,
                 ..
             } => Some(Node::Bool(Box::new(self.pred(expr)?))),
+            ExprKind::Window { .. } => {
+                let column = self.windows.get(&expr_ptr_key(expr))?;
+                Some(Node::Column(*column))
+            }
             _ => self
                 .needs_only_the_row(expr)
-                .then_some(Node::Interpreted(expr)),
+                .then(|| self.interpreted(expr)),
         }
     }
 
@@ -1823,6 +1867,10 @@ impl<'c> Compiler<'c> {
     }
 
     fn pred<'e>(&self, expr: &'e Expr<'e>) -> Option<Pred<'e>> {
+        // How a result compares can depend on its type, which is not known here.
+        if !self.windows.is_empty() && expr_any(expr, &|k| matches!(k, ExprKind::Window { .. })) {
+            return None;
+        }
         if let Some(value) = self.constant(expr) {
             return eval_truth(&value, self.env.ctx, expr.span)
                 .ok()
@@ -1890,7 +1938,7 @@ impl<'c> Compiler<'c> {
                 {
                     return self
                         .needs_only_the_row(expr)
-                        .then_some(Pred::Interpreted(expr));
+                        .then(|| self.interpreted_pred(expr));
                 }
                 self.convert_constant(left, &mut l, &r);
                 self.convert_constant(right, &mut r, &l);
@@ -1916,7 +1964,7 @@ impl<'c> Compiler<'c> {
                 }) {
                     return self
                         .needs_only_the_row(expr)
-                        .then_some(Pred::Interpreted(expr));
+                        .then(|| self.interpreted_pred(expr));
                 }
                 self.convert_constant(low_expr, &mut low, &value);
                 self.convert_constant(high_expr, &mut high, &value);
@@ -1958,7 +2006,7 @@ impl<'c> Compiler<'c> {
                     let Some(constant) = self.constant(item) else {
                         return self
                             .needs_only_the_row(expr)
-                            .then_some(Pred::Interpreted(expr));
+                            .then(|| self.interpreted_pred(expr));
                     };
                     let mut constant = Node::Const(constant);
                     let year_list =
@@ -1969,7 +2017,7 @@ impl<'c> Compiler<'c> {
                     {
                         return self
                             .needs_only_the_row(expr)
-                            .then_some(Pred::Interpreted(expr));
+                            .then(|| self.interpreted_pred(expr));
                     }
                     self.convert_constant(item, &mut constant, &node);
                     let Node::Const(constant) = constant else {
@@ -1999,7 +2047,7 @@ impl<'c> Compiler<'c> {
                 if !self.needs_only_the_row(expr) {
                     return None;
                 }
-                let interpreted = Some(Pred::Interpreted(expr));
+                let interpreted = Some(self.interpreted_pred(expr));
                 let collation = self.collation(&[value, pattern], expr.span)?;
                 let Some(EvalValue::Text(pattern)) = self.constant(pattern) else {
                     return interpreted;
@@ -2043,7 +2091,7 @@ impl<'c> Compiler<'c> {
                     _ => None,
                 };
                 let Some(regex) = compiled else {
-                    return Some(Pred::Interpreted(expr));
+                    return Some(self.interpreted_pred(expr));
                 };
                 Some(Pred::Regexp {
                     value: self.node(value)?,
@@ -2054,7 +2102,7 @@ impl<'c> Compiler<'c> {
             }
             // `node` calls back for the kinds above, so none of them may end up here.
             _ => match self.node(expr)? {
-                Node::Interpreted(_) => Some(Pred::Interpreted(expr)),
+                Node::Interpreted(_) => Some(self.interpreted_pred(expr)),
                 node => Some(Pred::Truth(node, expr.span)),
             },
         }
@@ -2290,12 +2338,26 @@ struct Aggregate<'e> {
 pub(super) struct GroupPlan<'e> {
     keys: Vec<(Node<'e>, Collation)>,
     aggregates: Vec<Aggregate<'e>>,
+    concats: Vec<Concat<'e>>,
+    /// Bytes that the texts of a `GROUP_CONCAT` may take here. The general path takes more to disk.
+    max_text_bytes: Option<usize>,
 }
 
 impl<'e> GroupPlan<'e> {
     /// Whether the result is a number of rows, whatever is in them.
     pub(super) fn only_counts_rows(&self) -> bool {
-        self.keys.is_empty() && self.aggregates.iter().all(|a| a.arg.is_none())
+        self.keys.is_empty()
+            && self.concats.is_empty()
+            && self.aggregates.iter().all(|a| a.arg.is_none())
+    }
+
+    /// For rows of a join, which the general path would hold in memory: that takes more than the
+    /// texts do.
+    pub(super) fn with_texts_in_memory(self) -> Self {
+        Self {
+            max_text_bytes: None,
+            ..self
+        }
     }
 
     /// Returns `None` if the query has a part that needs all rows of a group at hand.
@@ -2336,6 +2398,13 @@ impl<'e> GroupPlan<'e> {
                 return None;
             }
         }
+        let (concats, calls): (Vec<_>, Vec<_>) = calls
+            .into_iter()
+            .partition(|call| matches!(call.kind, ExprKind::GroupConcat { .. }));
+        let concats = concats
+            .into_iter()
+            .map(|call| Concat::new(compiler, call))
+            .collect::<Option<_>>()?;
         let aggregates = calls
             .into_iter()
             .map(|expr| {
@@ -2378,18 +2447,39 @@ impl<'e> GroupPlan<'e> {
                 })
             })
             .collect::<Option<_>>()?;
-        Some(Self { keys, aggregates })
+        Some(Self {
+            keys,
+            aggregates,
+            concats,
+            max_text_bytes: compiler.env.ctx.spill_arena.map(|_| {
+                let config = compiler.env.ctx.config;
+                config.tmp_table_size.min(config.max_heap_table_size)
+            }),
+        })
     }
+}
+
+/// Whether the order in which rows come can show in the result of a group.
+fn has_group_concat(stmt: &SelectStmt<'_>, items: &[ExpandedSelectItem<'_>]) -> bool {
+    let items = items.iter().filter_map(|item| match item.kind {
+        ExpandedSelectKind::Expr(e) => Some(e),
+        _ => None,
+    });
+    let order_by = stmt.order_by.iter().map(|by| &by.expr);
+    items
+        .chain(&stmt.having)
+        .chain(order_by)
+        .any(|e| expr_any(e, &|kind| matches!(kind, ExprKind::GroupConcat { .. })))
 }
 
 /// Collects the aggregate calls in `expr`. Returns `false` if it has one that is not handled here.
 fn collect_aggregates<'e>(expr: &'e Expr<'e>, calls: &mut Vec<&'e Expr<'e>>) -> bool {
     match &expr.kind {
-        ExprKind::Aggregate { .. } => {
+        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => {
             calls.push(expr);
             true
         }
-        ExprKind::GroupConcat { .. } | ExprKind::Window { .. } => false,
+        ExprKind::Window { .. } => false,
         _ => {
             let mut supported = true;
             for_each_operand(expr, &mut |e| {
@@ -2427,8 +2517,46 @@ pub(super) enum KeyKind {
     Bytes,
 }
 
-/// Digits after the point in the key form of a decimal.
-const KEY_DECIMAL_SCALE: u8 = MAX_DECIMAL_VALUE_SCALE;
+/// Appends an integer in as few bytes as it needs: its sign and length in one byte, which is never
+/// that of a `NULL`, and then the bytes of the number.
+fn append_int(n: i128, out: &mut Vec<u8>) {
+    const ZERO: u8 = 0x80;
+    let digits = if n < 0 { !n } else { n };
+    let len = 16 - digits.leading_zeros() as usize / 8;
+    // What is further from zero is longer, and comes last or, below zero, first.
+    out.push(if n < 0 {
+        ZERO - 1 - len as u8
+    } else {
+        ZERO + len as u8
+    });
+    out.extend_from_slice(&n.to_be_bytes()[16 - len..]);
+}
+
+/// Appends the digits after the point, `fraction` of `10^scale`: nine at a time, each time with a
+/// bit that says whether there are others than zeros to follow.
+fn append_fraction(mut fraction: u128, scale: u8, out: &mut Vec<u8>) {
+    const DIGITS: u8 = 9;
+    let mut unit = pow10_i128(scale).unsigned_abs();
+    let mut left = scale;
+    loop {
+        let group;
+        if left <= DIGITS {
+            group = fraction as u32 * 10u32.pow(u32::from(DIGITS - left));
+            fraction = 0;
+            left = 0;
+        } else {
+            unit /= 10u128.pow(u32::from(DIGITS));
+            group = (fraction / unit) as u32;
+            fraction %= unit;
+            left -= DIGITS;
+        }
+        let more = fraction != 0;
+        out.extend_from_slice(&(group << 1 | u32::from(more)).to_be_bytes());
+        if !more {
+            return;
+        }
+    }
+}
 
 /// Appends bytes that are equal for equal keys and that sort like the keys do. Returns `false` for
 /// a value that has no such form, or that is not of the same kind as the ones before it.
@@ -2461,21 +2589,17 @@ pub(super) fn append_key(
     if *kind.get_or_insert(value_kind) != value_kind {
         return false;
     }
+    if let Some(n) = int_constant(value) {
+        append_int(n, out);
+        return true;
+    }
     out.push(1);
-    let mut int = |n: i128| {
-        // Nine bytes hold every BIGINT, signed or not.
-        const OFFSET: i128 = 1 << 71;
-        let fits = (-OFFSET..OFFSET).contains(&n);
-        if fits {
-            out.extend_from_slice(&(n + OFFSET).to_be_bytes()[7..]);
-        }
-        fits
-    };
     match value {
-        EvalValue::Null | EvalValue::Json(_) => return false,
-        EvalValue::Int(n) => return int(*n),
-        EvalValue::UInt(n) => return int(i128::from(*n)),
-        EvalValue::Bool(b) => return int(i128::from(*b)),
+        EvalValue::Null
+        | EvalValue::Int(_)
+        | EvalValue::UInt(_)
+        | EvalValue::Bool(_)
+        | EvalValue::Json(_) => return false,
         EvalValue::Year(y) => out.extend_from_slice(&y.to_be_bytes()),
         EvalValue::Enum { idx, .. } => out.extend_from_slice(&idx.to_be_bytes()),
         EvalValue::Bit { value: bits, .. } | EvalValue::Set { bits, .. } => {
@@ -2484,12 +2608,21 @@ pub(super) fn append_key(
         EvalValue::Decimal(d) => {
             // Quotients are compared as they are shown.
             let d = d.rounded();
-            let unit = pow10_i128(d.scale());
-            let whole = d.unscaled().div_euclid(unit);
-            let fraction =
-                d.unscaled().rem_euclid(unit) * pow10_i128(KEY_DECIMAL_SCALE - d.scale());
-            out.extend_from_slice(&(whole ^ i128::MIN).to_be_bytes());
-            out.extend_from_slice(&fraction.to_be_bytes());
+            let scale = d.scale();
+            let (whole, fraction) = match (i64::try_from(d.unscaled()), scale) {
+                (Ok(n), 0..=18) => {
+                    let unit = 10i64.pow(u32::from(scale));
+                    let (whole, fraction) = (n.div_euclid(unit), n.rem_euclid(unit));
+                    (i128::from(whole), u128::from(fraction.unsigned_abs()))
+                }
+                _ => {
+                    let unit = pow10_i128(scale);
+                    let n = d.unscaled();
+                    (n.div_euclid(unit), n.rem_euclid(unit).unsigned_abs())
+                }
+            };
+            append_int(whole, out);
+            append_fraction(fraction, scale, out);
         }
         EvalValue::Float(_) | EvalValue::Float32(_) => {
             let v = match value {
@@ -2569,6 +2702,8 @@ pub(super) struct Groups<'p, 'e> {
     accumulators: Vec<Accumulator>,
     /// For each aggregate.
     seen: Vec<SeenValues>,
+    /// For each `GROUP_CONCAT`.
+    texts: Vec<Texts<'p, 'e>>,
     memory: Charge,
 }
 
@@ -2597,6 +2732,11 @@ impl<'p, 'e> Groups<'p, 'e> {
                 .aggregates
                 .iter()
                 .map(|_| SeenValues::default())
+                .collect(),
+            texts: plan
+                .concats
+                .iter()
+                .map(|c| Texts::new(c, plan.max_text_bytes, ctx))
                 .collect(),
             memory: memory_charge(ctx),
         };
@@ -2746,10 +2886,15 @@ impl<'p, 'e> Groups<'p, 'e> {
                 }
             }
         }
+        for texts in &mut self.texts {
+            if !texts.add(group, row, env)? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
-    pub(super) fn finish(self) -> Result<GroupedRows, SqlError> {
+    pub(super) fn finish(mut self, ctx: EvalCtx<'_>) -> Result<GroupedRows, SqlError> {
         let grouped = !self.plan.keys.is_empty();
         let order = if grouped {
             self.numbers.sorted()
@@ -2792,6 +2937,15 @@ impl<'p, 'e> Groups<'p, 'e> {
             };
             values.insert(expr_ptr_key(aggregate.expr), column);
         }
+        let mut cut_texts = Vec::new();
+        for (concat, texts) in self.plan.concats.iter().zip(self.texts) {
+            let mut joined = texts.finish(if grouped { &order } else { &[0] }, ctx)?;
+            self.memory.add(estimate_row_bytes(&joined.values))?;
+            cut_texts.append(&mut joined.cut);
+            values.insert(expr_ptr_key(concat.expr), joined.values);
+        }
+        // Their warnings come in the order of the groups.
+        cut_texts.sort_by_key(|&(group, _)| group);
         let mut rows = GroupRows::first(self.first_rows, order);
         if !grouped {
             // One group, which can be without a row.
@@ -2805,6 +2959,7 @@ impl<'p, 'e> Groups<'p, 'e> {
                 values,
                 last_order: None,
                 are_aggregates: true,
+                cut_texts,
             },
         })
     }
@@ -2978,7 +3133,7 @@ pub(super) fn scan_base_table<'e>(
         scan.method,
         AccessMethod::FullScan | AccessMethod::CoveringPkScan
     ) || matches!(scan.method, AccessMethod::CoveringIndexScan { .. })
-        && grouped_items.is_some()
+        && grouped_items.is_some_and(|items| !has_group_concat(stmt, items))
         && stmt.group_by.is_empty();
     let found_keys = if order_is_free {
         scan.only_found_keys(sq.store, &filter)?
@@ -2994,6 +3149,7 @@ pub(super) fn scan_base_table<'e>(
         && unchecked.is_empty()
         && let Some(plan) = GroupPlan::new(&compiler, stmt, items)
     {
+        let warnings = stmt_env::warning_count();
         let mut groups = Groups::new(&plan, env.ctx);
         let mut supported = true;
         let (mut read, mut kept) = (0, 0);
@@ -3007,19 +3163,22 @@ pub(super) fn scan_base_table<'e>(
         })?;
         if scanned && supported {
             return Ok(Some(Scanned {
-                rows: ScannedRows::Groups(groups.finish()?),
+                rows: ScannedRows::Groups(groups.finish(env.ctx)?),
                 unchecked,
                 read,
                 kept,
                 unprojectable: false,
             }));
         }
+        stmt_env::keep_warnings(warnings);
     }
     let output = output.filter(|_| unchecked.is_empty());
-    if let Some(output) = output
-        && let Some(scanned) = scan.project(sq.store, &compiler, &filter, output)?
-    {
-        return Ok(Some(scanned));
+    if let Some(output) = output {
+        let warnings = stmt_env::warning_count();
+        if let Some(scanned) = scan.project(sq.store, &compiler, &filter, output)? {
+            return Ok(Some(scanned));
+        }
+        stmt_env::keep_warnings(warnings);
     }
     if filter.0.len() == usize::from(pushed_filter.is_some()) {
         // Every row is needed as it is.
@@ -3043,6 +3202,7 @@ pub(super) fn project_rows(
     plan: &Projection<'_>,
     env: &Env<'_>,
 ) -> Result<Option<Projected>, SqlError> {
+    let warnings = stmt_env::warning_count();
     let mut result = ProjectedRows::new(plan, env.ctx);
     for (i, row) in rows.iter().enumerate() {
         if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
@@ -3051,10 +3211,17 @@ pub(super) fn project_rows(
         match result.add(&RowRef::values(row), env)? {
             Added::More => {}
             Added::Enough => break,
-            Added::Unsupported => return Ok(None),
+            Added::Unsupported => {
+                stmt_env::keep_warnings(warnings);
+                return Ok(None);
+            }
         }
     }
-    result.finish(env.ctx).map(Some)
+    let projected = result.finish(env)?;
+    if projected.is_none() {
+        stmt_env::keep_warnings(warnings);
+    }
+    Ok(projected)
 }
 
 /// Groups rows that have been read already. Returns `None` if the normal path has to do it.
@@ -3063,16 +3230,18 @@ pub(super) fn group_rows(
     plan: &GroupPlan<'_>,
     env: &Env<'_>,
 ) -> Result<Option<GroupedRows>, SqlError> {
+    let warnings = stmt_env::warning_count();
     let mut groups = Groups::new(plan, env.ctx);
     for (i, row) in rows.iter().enumerate() {
         if (i as u64).is_multiple_of(CANCEL_CHECK_ROWS) {
             env.ctx.check_cancelled()?;
         }
         if !groups.add(&RowRef::values(row), env)? {
+            stmt_env::keep_warnings(warnings);
             return Ok(None);
         }
     }
-    groups.finish().map(Some)
+    groups.finish(env.ctx).map(Some)
 }
 
 /// Whether `expr` calls a function that must be evaluated each time.

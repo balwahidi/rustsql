@@ -42,7 +42,7 @@ impl<'p, 'e> GroupSink<'p, 'e> {
         if !self.supported {
             return Ok(None);
         }
-        self.groups.finish().map(Some)
+        self.groups.finish(self.env.ctx).map(Some)
     }
 }
 
@@ -86,7 +86,7 @@ impl<'p, 'e> ProjectSink<'p, 'e> {
         if !self.supported {
             return Ok(None);
         }
-        self.rows.finish(self.env.ctx).map(Some)
+        self.rows.finish(&self.env)
     }
 }
 

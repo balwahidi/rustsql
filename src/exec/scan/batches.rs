@@ -106,14 +106,28 @@ impl TableRows {
     }
 
     pub(in crate::exec) fn push(&mut self, row: &RowRef<'_>) -> Result<(), SqlError> {
+        self.push_with(row, &mut [])
+    }
+
+    /// Adds a row with the values of its last columns, which it does not have itself.
+    pub(in crate::exec) fn push_with(
+        &mut self,
+        row: &RowRef<'_>,
+        computed: &mut [Value],
+    ) -> Result<(), SqlError> {
         let start = self.len * self.columns.len();
         let end = start + self.columns.len();
         if self.values.len() < end {
             self.values.resize(end, Value::Null);
         }
-        for (&column, slot) in self.columns.iter().zip(&mut self.values[start..end]) {
+        let (own, rest) = self.values[start..end].split_at_mut(self.columns.len() - computed.len());
+        for (&column, slot) in self.columns.iter().zip(own) {
             row.read_column(column, slot)?;
             self.text_bytes += text_bytes(slot);
+        }
+        for (value, slot) in computed.iter_mut().zip(rest) {
+            self.text_bytes += text_bytes(value);
+            std::mem::swap(value, slot);
         }
         self.len += 1;
         Ok(())

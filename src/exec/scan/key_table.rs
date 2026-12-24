@@ -31,6 +31,11 @@ impl KeyTable {
         self.ends.len()
     }
 
+    /// Memory that the keys take.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes.len() + self.len() * Self::ENTRY_BYTES
+    }
+
     fn key(&self, number: usize) -> &[u8] {
         let start = number.checked_sub(1).map_or(0, |before| self.ends[before]);
         &self.bytes[start..self.ends[number]]
