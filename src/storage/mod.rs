@@ -2809,6 +2809,37 @@ impl PersistentStore {
         }
     }
 
+    /// Calls `visit` with the key and the encoded row that each entry of an index in the given key
+    /// range stands for, in the order of the index, until it returns `false`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn visit_rows_by_index(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        let entries = overlay.map_or(&self.entries, |ov| &ov.staged_entries);
+        let entry = entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        let range = (start, start_inc, end, end_inc);
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                rows_by_index(&mut reader, entry, idx_pos, range, visit)
+            }
+            None => rows_by_index(&mut self.pager, entry, idx_pos, range, visit),
+        }
+    }
+
     /// Calls `visit` with a row for each entry of an index in the given key range, in key order,
     /// until it returns `false`. The row holds the columns that the index has; the others are
     /// `NULL`.
@@ -2822,6 +2853,7 @@ impl PersistentStore {
         start_inc: bool,
         end: Option<&[u8]>,
         end_inc: bool,
+        needed: Option<u64>,
         visit: &mut dyn FnMut(&[Value]) -> Result<bool, StorageError>,
     ) -> Result<(), StorageError> {
         let entries = overlay.map_or(&self.entries, |ov| &ov.staged_entries);
@@ -2837,9 +2869,22 @@ impl PersistentStore {
             .then_some(entry.schema.pk_index)
             .flatten();
         let root = index.root_page_id;
+        // Nothing behind the last column that is needed has to be read.
+        let is_needed =
+            |&col: &usize| needed.is_none_or(|mask| col >= 64 || mask & (1 << col) != 0);
+        let clustered_pk = clustered_pk.filter(is_needed);
+        let read = match clustered_pk {
+            Some(_) => index.columns.len(),
+            None => index
+                .columns
+                .iter()
+                .rposition(is_needed)
+                .map_or(0, |last| last + 1),
+        };
+        let index_columns = &index.columns[..read];
         let mut row = vec![Value::Null; columns.len()];
         let mut visit_entry = |key: &[u8], _: &[u8]| {
-            decode_index_row(key, columns, &index.columns, clustered_pk, &mut row)?;
+            decode_index_row(key, columns, index_columns, clustered_pk, &mut row)?;
             visit(&row)
         };
         match overlay {
@@ -7097,6 +7142,151 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
     )?;
     let limit = limit.filter(|_| !prefix_group_limit);
     rows_of_index_entries(pager, entry, idx_def, &pk_keys, needed_mask, filter, limit)
+}
+
+/// The length of the primary key at the end of each index entry, if it is the same for all.
+fn fixed_locator_len(entry: &CatalogEntry) -> Option<usize> {
+    if entry.layout_mode == TableLayoutMode::RowId {
+        return Some(8);
+    }
+    match entry.schema.columns[entry.schema.pk_index?].col_type {
+        ColumnType::TinyInt => Some(1),
+        ColumnType::SmallInt => Some(2),
+        ColumnType::MediumInt | ColumnType::Int => Some(4),
+        ColumnType::BigInt
+        | ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => Some(8),
+        _ => None,
+    }
+}
+
+/// [`PersistentStore::visit_rows_by_index`] on the pages of `pager`.
+///
+/// A part of the entries is read at a time, more in each part. The rows of a part are copied in the
+/// order of the table, where neighbours need one search, and then visited in that of the index.
+#[allow(clippy::type_complexity)]
+fn rows_by_index<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    idx_pos: usize,
+    (start, start_inc, end, end_inc): (Option<&[u8]>, bool, Option<&[u8]>, bool),
+    visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, StorageError>,
+) -> Result<(), StorageError> {
+    const FIRST_PART: usize = 32;
+    const MAX_PART: usize = 8 * 1024;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    let index = &entry.schema.indexes[idx_pos];
+    let columns = &entry.schema.columns;
+    let clustered_pk = (entry.layout_mode == TableLayoutMode::Clustered)
+        .then_some(entry.schema.pk_index)
+        .flatten()
+        .map(|pk| &columns[pk]);
+    let locator_len = fixed_locator_len(entry);
+    let root = entry.root_page_id;
+
+    let mut last_entry: Option<Vec<u8>> = None;
+    let mut part_len = FIRST_PART;
+    let (mut keys, mut key_ends) = (Vec::<u8>::new(), Vec::<usize>::new());
+    let (mut bytes, mut spans) = (Vec::<u8>::new(), Vec::<(usize, usize)>::new());
+    let mut order = Vec::<u32>::new();
+    loop {
+        keys.clear();
+        key_ends.clear();
+        let mut has_more = false;
+        let (from, from_inc) = match &last_entry {
+            Some(last) => (Some(last.as_slice()), false),
+            None => (start, start_inc),
+        };
+        let mut last = Vec::new();
+        BTree::visit_range(
+            pager,
+            index.root_page_id,
+            from,
+            from_inc,
+            end,
+            end_inc,
+            |index_key, _| {
+                match locator_len {
+                    Some(len) if index_key.len() >= len => {
+                        keys.extend_from_slice(&index_key[index_key.len() - len..]);
+                    }
+                    _ => {
+                        let (_, locator) = decode_secondary_index_key_for_def(
+                            index_key,
+                            columns,
+                            index,
+                            clustered_pk,
+                        )?;
+                        match locator {
+                            DecodedLocator::Clustered { raw_pk, .. } => keys.extend(raw_pk),
+                            DecodedLocator::RowId { raw_key, .. } => keys.extend(raw_key),
+                        }
+                    }
+                }
+                key_ends.push(keys.len());
+                has_more = key_ends.len() == part_len;
+                if has_more {
+                    last = index_key.to_vec();
+                }
+                Ok(!has_more)
+            },
+        )?;
+        let key_of = |at: usize| {
+            let from = if at == 0 { 0 } else { key_ends[at - 1] };
+            &keys[from..key_ends[at]]
+        };
+
+        let mut done = 0;
+        let mut step = key_ends.len();
+        while done < key_ends.len() {
+            step = step.min(key_ends.len() - done);
+            order.clear();
+            order.extend(done as u32..(done + step) as u32);
+            order.sort_unstable_by(|&a, &b| key_of(a as usize).cmp(key_of(b as usize)));
+            bytes.clear();
+            spans.clear();
+            spans.resize(step, (0, 0));
+            let mut leaf_hint = None;
+            for &at in &order {
+                let from = bytes.len();
+                let key = key_of(at as usize);
+                BTree::get_with_leaf_hint(pager, root, key, &mut leaf_hint, |row| {
+                    bytes.extend_from_slice(row);
+                    Ok(())
+                })?
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: root,
+                    reason: format!(
+                        "secondary index '{}.{}' points to missing primary row",
+                        entry.schema.name, index.name
+                    ),
+                })?;
+                spans[at as usize - done] = (from, bytes.len());
+                if bytes.len() > MAX_BYTES {
+                    break;
+                }
+            }
+            if bytes.len() > MAX_BYTES && step > 1 {
+                // Large rows are read a few at a time.
+                step = (step / 8).max(1);
+                continue;
+            }
+            for (at, &(from, to)) in spans.iter().enumerate() {
+                if !visit(key_of(done + at), &bytes[from..to])? {
+                    return Ok(());
+                }
+            }
+            done += step;
+        }
+        if !has_more {
+            return Ok(());
+        }
+        last_entry = Some(last);
+        part_len = (part_len * 4).min(MAX_PART);
+    }
 }
 
 /// The rows with the primary keys `keys`, in that order, without those that `filter` drops, and at

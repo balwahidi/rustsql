@@ -306,6 +306,7 @@ impl SecOp<'_> {
             true,
             end.as_deref(),
             false,
+            None,
             &mut |row| {
                 let read = entries.push(&RowRef::values(row)).and_then(|()| {
                     if entries.len().is_multiple_of(256) {

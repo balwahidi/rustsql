@@ -443,6 +443,10 @@ impl DecimalVal {
         if self.scale == other.scale {
             return a.cmp(&b);
         }
+        let scale = self.scale.max(other.scale);
+        if let (Some(a), Some(b)) = (self.unscaled_at(scale), other.unscaled_at(scale)) {
+            return a.cmp(&b);
+        }
         let a_sign = a.signum();
         let b_sign = b.signum();
         if a_sign != b_sign {
@@ -466,6 +470,11 @@ impl DecimalVal {
     }
 
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        let plain = |d: Self| d.hidden == 0 && !d.has_wide_type();
+        if self.scale == rhs.scale && plain(self) && plain(rhs) {
+            let sum = self.unscaled().checked_add(rhs.unscaled())?;
+            return Some(Self::new(sum, self.scale));
+        }
         self.add_or_sub(rhs, i128::checked_add)
     }
 
