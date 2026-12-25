@@ -74,13 +74,12 @@ SHOW WARNINGS
 = Warning | 1260 | Row 5 was cut by GROUP_CONCAT()
 SELECT GROUP_CONCAT(s) = 'aaaaaaaaaa' FROM gc WHERE id=1
 = 1
-! 1260 HY000 Row 1 was cut by GROUP_CONCAT()
 SHOW WARNINGS
-= Error | 1260 | Row 1 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
 SHOW WARNINGS
-= Error | 1260 | Row 1 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
 SHOW WARNINGS
-= Error | 1260 | Row 1 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
 SET sql_mode = ''
 CREATE TABLE gc3 SELECT GROUP_CONCAT(s) x FROM gc
 SHOW WARNINGS
