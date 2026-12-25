@@ -17,6 +17,7 @@ pub mod wal;
 
 pub(crate) use build_format::BuildFormat;
 use index_rebuild::INDEX_KEY_REVISION;
+pub(crate) use index_rebuild::is_computed;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;

@@ -8,7 +8,7 @@ use crate::log::{self, LogLevel};
 /// builds these indexes again the first time it opens a database of an older build.
 pub(super) const INDEX_KEY_REVISION: u32 = 2;
 
-/// Whether the keys of an index of the table are computed, so that they depend on the build.
+/// Whether an index of the tables is [computed](is_computed).
 pub(super) fn any_computed(entries: &BTreeMap<String, CatalogEntry>) -> bool {
     entries.values().any(|entry| {
         entry
@@ -19,7 +19,8 @@ pub(super) fn any_computed(entries: &BTreeMap<String, CatalogEntry>) -> bool {
     })
 }
 
-fn is_computed(schema: &TableSchema, index: &IndexDef) -> bool {
+/// Whether the keys of the index are results of expressions, so that they depend on the build.
+pub(crate) fn is_computed(schema: &TableSchema, index: &IndexDef) -> bool {
     !index.is_fulltext()
         && index.key_parts.iter().any(|part| match part {
             IndexKeyPart::Column { col_idx, .. } => schema.columns[*col_idx].is_virtual(),
@@ -242,6 +243,26 @@ mod tests {
         );
         drop(session);
         spoil(&dir.0, "t");
+        // A replica cannot build them again itself. It does without them until its primary has.
+        let (replica, _) = crate::admin::open_readonly_catalog(&dir.0).unwrap();
+        let mut session = Session::with_owned_catalog(crate::SessionConfig::default(), replica);
+        for (sql, expected) in [
+            ("SELECT id FROM t WHERE v = 3", &["Int(4)"][..]),
+            (
+                "SELECT id FROM t FORCE INDEX (f) WHERE CONCAT(s, 'x') = 'bx'",
+                &["Int(2)"],
+            ),
+            ("SELECT s FROM r WHERE UPPER(s) = 'C'", &["Text(\"c\")"]),
+            ("SELECT COUNT(*) FROM t WHERE v > 0", &["BigInt(3)"]),
+            (
+                "SELECT v FROM t FORCE INDEX FOR ORDER BY (v) WHERE v > 0 ORDER BY v",
+                &["Int(1)", "Int(2)", "Int(3)"],
+            ),
+        ] {
+            assert_eq!(run(&mut session, sql), expected, "{sql}");
+        }
+        drop(session);
+
         let mut store = PersistentStore::open(&dir.0).unwrap();
         for table in ["t", "r"] {
             assert_eq!(store.check_table(table).unwrap(), None);

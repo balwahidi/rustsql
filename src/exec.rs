@@ -23165,7 +23165,7 @@ fn bind_table_ref_readonly(
         params,
         depth,
     )?;
-    hints::apply(&mut bt, tref)?;
+    hints::apply(&mut bt, tref, store)?;
     Ok(bt)
 }
 
@@ -23303,7 +23303,7 @@ fn bind_table_ref_infer(
         params,
         depth,
     )?;
-    hints::apply(&mut bt, tref)?;
+    hints::apply(&mut bt, tref, store)?;
     Ok(bt)
 }
 
@@ -23443,7 +23443,7 @@ fn bind_table_ref_exec(
         depth,
         wanted,
     )?;
-    hints::apply(&mut bt, tref)?;
+    hints::apply(&mut bt, tref, store)?;
     Ok(bt)
 }
 
