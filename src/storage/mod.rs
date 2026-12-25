@@ -5,6 +5,7 @@ mod column_extras;
 mod ddl_extras;
 pub(crate) mod decimal_codec;
 pub mod format;
+mod index_flags;
 mod index_rebuild;
 pub mod lock_mgr;
 pub mod mvcc;
@@ -112,6 +113,8 @@ const CATALOG_EXT_DDL_ATTRS: u16 = 0x0080;
 /// Only with keys of texts that do not compare by bytes: the `TEXT_KEY_REVISION` that they were made
 /// with, and the tables with rows whose primary keys an older build told apart.
 const CATALOG_EXT_TEXT_KEYS: u16 = 0x0100;
+/// `INVISIBLE` indexes, those of foreign keys and primary keys with a prefix.
+const CATALOG_EXT_INDEX_FLAGS: u16 = 0x0200;
 /// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
 /// tables of the view for everybody.
 const VIEW_TAG_INVOKER: u8 = 8;
@@ -4442,7 +4445,6 @@ impl PersistentStore {
         default_val: Option<Value>,
         backfill: Value,
         unique_index: Option<IndexDef>,
-        foreign_key: Option<ForeignKeyDef>,
     ) -> Result<u64, StorageError> {
         let entry = overlay
             .staged_entries
@@ -4461,9 +4463,6 @@ impl PersistentStore {
         let mut new_schema = entry.schema.clone();
         new_schema.columns.push(col);
         new_schema.column_defaults.push(default_val);
-        if let Some(fk) = foreign_key {
-            new_schema.foreign_keys.push(fk);
-        }
 
         let mut rewritten_rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(raw_primary.len());
         for (primary_key, val_bytes) in raw_primary {
@@ -7748,6 +7747,13 @@ fn encode_catalog_ext_tlvs(
         sections.push((CATALOG_EXT_TEXT_KEYS, payload));
     }
 
+    // 0x0200: index flags (sparse)
+    if index_flags::any(entries) {
+        let mut buf = Vec::new();
+        index_flags::encode(&mut buf, entries);
+        sections.push((CATALOG_EXT_INDEX_FLAGS, buf));
+    }
+
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
     for (tag, payload) in sections {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -8152,6 +8158,9 @@ fn decode_catalog_ext_tlvs(
             }
             CATALOG_EXT_DDL_ATTRS => {
                 ddl_extras::decode(payload, &mut tp, entries, catalog_root)?;
+            }
+            CATALOG_EXT_INDEX_FLAGS => {
+                index_flags::decode(payload, &mut tp, entries, catalog_root)?;
             }
             CATALOG_EXT_INDEX_KEYS => {
                 saved.computed = Some(index_rebuild::decode_revision(
@@ -10648,7 +10657,7 @@ mod tests {
         assert_eq!(orders_dec.columns[4].temporal_fsp, 6);
         assert_eq!(orders_dec.columns[5].temporal_fsp, 3);
         assert_eq!(orders_dec.columns[5].default_current_timestamp_fsp, 3);
-        let orders_ddl = orders_dec.render_create_table_ddl_with_auto_inc(true, None);
+        let orders_ddl = orders_dec.render_create_table_ddl_with_auto_inc(None);
         assert!(
             orders_ddl.contains("`updated_at` datetime(6)"),
             "unexpected ddl:\n{orders_ddl}"
@@ -11675,7 +11684,7 @@ mod tests {
         assert_eq!(col.default_current_timestamp_fsp, 3);
         let ddl = decoded.entries["legacy_ts"]
             .schema
-            .render_create_table_ddl_with_auto_inc(true, None);
+            .render_create_table_ddl_with_auto_inc(None);
         assert!(
             ddl.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
             "expected valid re-importable DDL, got:\n{ddl}"

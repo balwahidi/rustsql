@@ -177,6 +177,7 @@ pub(crate) const VARIABLES: &[Var] = &[
         Uint(1, 2_147_479_552),
         "262144",
     ),
+    v("restrict_fk_on_non_standard_key", Both, Bool, "1"),
     v("resultset_metadata", Session, Pinned, "FULL"),
     v("secure_file_priv", Const, Field, ""),
     v("server_id", Global, Pinned, "1"),
@@ -389,6 +390,8 @@ impl SessionConfig {
             env.auto_inc_offset = self.var_u64("auto_increment_offset").max(1);
             env.group_concat_max_len =
                 usize::try_from(self.var_u64("group_concat_max_len")).unwrap_or(usize::MAX);
+            let switch = self.var("optimizer_switch");
+            env.invisible_indexes = switch.split(',').any(|f| f == "use_invisible_indexes=on");
         } else {
             env.group_concat_max_len = 67_108_864;
         }
@@ -757,11 +760,13 @@ fn integer_of(val: &ResolvedSetVal) -> Option<i128> {
 fn stored_value(var: &Var, val: &ResolvedSetVal, span: Span) -> Result<Option<String>, SqlError> {
     let name = var.name;
     if matches!(val, ResolvedSetVal::Default) {
+        warn_of_foreign_key_variable(name, true);
         return Ok(None);
     }
     let value = match var.kind {
         Kind::Bool | Kind::PinnedBool => {
             let on = parse_bool_setting(name, val, false, span)?;
+            warn_of_foreign_key_variable(name, on);
             u8::from(on).to_string()
         }
         Kind::Uint(min, max) => {
@@ -812,6 +817,24 @@ fn stored_value(var: &Var, val: &ResolvedSetVal, span: Span) -> Result<Option<St
             .ok_or_else(|| wrong_value(name, val, span));
     }
     Ok(Some(value))
+}
+
+fn warn_of_foreign_key_variable(name: &str, on: bool) {
+    if name != "restrict_fk_on_non_standard_key" {
+        return;
+    }
+    let deprecated =
+        "'restrict_fk_on_non_standard_key' is deprecated and will be removed in a future release.";
+    if on {
+        stmt_env::warn(1681, deprecated);
+    } else {
+        stmt_env::warn(
+            4166,
+            format!(
+                "{deprecated} Foreign key referring to non-unique or partial keys is unsafe and may break replication."
+            ),
+        );
+    }
 }
 
 fn merge_optimizer_switch(change: &str) -> Option<String> {

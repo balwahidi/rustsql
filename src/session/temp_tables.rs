@@ -969,22 +969,6 @@ impl Session {
         if !exists && !stmt.foreign_keys.is_empty() {
             return Err(no_foreign_keys());
         }
-        // MySQL ignores the `REFERENCES` of a column.
-        let without_references;
-        let stmt = if stmt
-            .columns
-            .iter()
-            .any(|column| column.references.is_some())
-        {
-            let mut copy = stmt.clone();
-            for column in &mut copy.columns {
-                column.references = None;
-            }
-            without_references = copy;
-            &without_references
-        } else {
-            stmt
-        };
         let is_fulltext = |index: &TableIndexAst<'_>| index.kind == IndexKind::Fulltext;
         if !exists && stmt.table_indexes.iter().any(is_fulltext) {
             return Err(no_fulltext());

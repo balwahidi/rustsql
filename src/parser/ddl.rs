@@ -1,7 +1,9 @@
 //! Parts of `CREATE TABLE`, `ALTER TABLE` and `CREATE INDEX`.
 
 use super::*;
-use crate::ast::{AlterAlgorithm, AlterLock, AlterOption, CreateSource, Statement, TableOp};
+use crate::ast::{
+    AlterAlgorithm, AlterLock, AlterOption, CreateSource, PrimaryKeyPart, Statement, TableOp,
+};
 use crate::catalog::{IndexAlgorithm, IndexExtra, legacy_charset, legacy_collation};
 
 pub(super) const ASCII_DEPRECATED: &str = "'ASCII' is deprecated and will be removed in a future release. Please use CHARACTER SET charset_name instead";
@@ -20,7 +22,7 @@ const UNSIGNED_DEPRECATED: &str = "UNSIGNED for decimal and floating point data 
 #[derive(Default)]
 pub(super) struct TableElements<'a> {
     pub columns: Vec<ColumnDefAst<'a>>,
-    pub table_pk: Vec<Ident<'a>>,
+    pub table_pk: Vec<PrimaryKeyPart<'a>>,
     pub primary_extra: IndexExtra,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
@@ -194,10 +196,11 @@ impl<'a> Parser<'a> {
         }
         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
         loop {
-            if self.parse_index_using(&mut extra)?
-                || self.consume_kw("VISIBLE")?
-                || self.consume_kw("INVISIBLE")?
-            {
+            if self.parse_index_using(&mut extra)? {
+            } else if self.consume_kw("VISIBLE")? {
+                extra.invisible = false;
+            } else if self.consume_kw("INVISIBLE")? {
+                extra.invisible = true;
             } else if self.consume_kw("COMMENT")? {
                 let token = self.expect_kind("index comment string", |k| {
                     matches!(k, TokenKind::StrLit(_))
@@ -243,7 +246,10 @@ impl<'a> Parser<'a> {
             let TokenKind::IntLit(n) = tok.kind else {
                 unreachable!();
             };
-            if n == 0 || n > u128::from(u32::MAX) {
+            if n == 0 {
+                return Err(SqlError::empty_key_part(ident.name.as_ref(), tok.span));
+            }
+            if n > u128::from(u32::MAX) {
                 return Err(SqlError::wrong_sub_part_key(Some(tok.span)));
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
@@ -254,27 +260,84 @@ impl<'a> Parser<'a> {
         Ok(IndexKeyPartAst::Column { ident, prefix_len })
     }
 
-    /// The columns and options of a primary key, which holds whole columns.
-    fn parse_primary_key(&mut self) -> Result<(Vec<Ident<'a>>, IndexExtra), SqlError> {
+    /// The columns and options of a primary key.
+    fn parse_primary_key(&mut self) -> Result<(Vec<PrimaryKeyPart<'a>>, IndexExtra), SqlError> {
         let KeyDefinition { key_parts, extra } = self.parse_key_definition()?;
         let columns = key_parts
             .into_iter()
             .map(|part| match part {
-                IndexKeyPartAst::Column {
-                    ident,
-                    prefix_len: None,
-                } => Ok(ident),
-                IndexKeyPartAst::Column { ident, .. } => Err(SqlError::unsupported(
-                    "Prefix index keys, column(length), are not supported in a primary key",
-                    Some(ident.span),
-                )),
-                IndexKeyPartAst::Expr { span, .. } => Err(SqlError::unsupported(
-                    "Functional index keys are not supported in a primary key",
-                    Some(span),
-                )),
+                IndexKeyPartAst::Column { ident, prefix_len } => Ok(PrimaryKeyPart {
+                    name: ident,
+                    prefix_len,
+                }),
+                IndexKeyPartAst::Expr { span, .. } => Err(SqlError::functional_primary_key(span)),
             })
             .collect::<Result<_, _>>()?;
+        if extra.invisible {
+            return Err(SqlError::invisible_primary_key());
+        }
         Ok((columns, extra))
+    }
+
+    /// `MATCH {FULL | PARTIAL | SIMPLE}` of a foreign key, which changes nothing.
+    pub(super) fn parse_foreign_key_match(&mut self) -> Result<(), SqlError> {
+        if self.consume_kw("MATCH")?
+            && !(self.consume_kw("FULL")?
+                || self.consume_kw("PARTIAL")?
+                || self.consume_kw("SIMPLE")?)
+        {
+            return Err(self.unexpected_token("FULL, PARTIAL or SIMPLE"));
+        }
+        Ok(())
+    }
+
+    /// The definition of a column that did not exist. MySQL reads the `REFERENCES` at its end and
+    /// makes no foreign key.
+    fn parse_new_column(&mut self) -> Result<ColumnDefAst<'a>, SqlError> {
+        let column = self.parse_column_def()?;
+        if self.consume_kw("REFERENCES")? {
+            self.parse_qualified_table()?;
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.parse_ident_list_parens()?;
+            }
+            self.parse_foreign_key_match()?;
+            self.parse_fk_referential_actions()?;
+        }
+        Ok(column)
+    }
+
+    /// `[ON DELETE action] [ON UPDATE action]` in either order, each at most once.
+    pub(super) fn parse_fk_referential_actions(
+        &mut self,
+    ) -> Result<(OnDeleteAction, OnDeleteAction), SqlError> {
+        let (mut on_delete, mut on_update) = (None, None);
+        while self.is_kw("ON") {
+            self.expect_kw("ON")?;
+            let slot = if on_delete.is_none() && self.consume_kw("DELETE")? {
+                &mut on_delete
+            } else if on_update.is_none() && self.consume_kw("UPDATE")? {
+                &mut on_update
+            } else {
+                return Err(self.unexpected_token("DELETE or UPDATE"));
+            };
+            *slot = Some(if self.consume_kw("RESTRICT")? {
+                OnDeleteAction::Restrict
+            } else if self.consume_kw("CASCADE")? {
+                OnDeleteAction::Cascade
+            } else if self.consume_kw("NO")? {
+                self.expect_kw("ACTION")?;
+                OnDeleteAction::NoAction
+            } else if !self.consume_kw("SET")? {
+                return Err(self.unexpected_token("RESTRICT, CASCADE, NO ACTION or SET"));
+            } else if self.consume_kw("NULL")? {
+                OnDeleteAction::SetNull
+            } else {
+                self.expect_kw("DEFAULT")?;
+                OnDeleteAction::SetDefault
+            });
+        }
+        let or_default = |action: Option<_>| action.unwrap_or(OnDeleteAction::Restrict);
+        Ok((or_default(on_delete), or_default(on_update)))
     }
 
     /// Whether an index that is not a primary key comes next; after `CONSTRAINT` only `UNIQUE`.
@@ -382,7 +445,7 @@ impl<'a> Parser<'a> {
         } else if constraint {
             return Err(self.unexpected_token("FOREIGN KEY, CHECK, PRIMARY KEY, or UNIQUE"));
         } else {
-            into.columns.push(self.parse_column_def()?);
+            into.columns.push(self.parse_new_column()?);
         }
         Ok(())
     }
@@ -589,7 +652,7 @@ impl<'a> Parser<'a> {
                 .map(AlterTableAction::AddColumn),
         );
         if let Some(first) = elements.table_pk.first() {
-            let span = first.span;
+            let span = first.name.span;
             actions.push(AlterTableAction::AddPrimaryKey {
                 columns: elements.table_pk,
                 span,
@@ -642,7 +705,7 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected_token("FOREIGN KEY, CHECK, PRIMARY KEY, or UNIQUE"));
         } else {
             let _ = self.consume_kw("COLUMN")?;
-            let column = self.parse_column_def()?;
+            let column = self.parse_new_column()?;
             let name = column.name.clone();
             actions.push(AlterTableAction::AddColumn(column));
             if self.consume_kw("FIRST")? {

@@ -111,7 +111,6 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         default_expr: None,
         on_update_now: None,
         comment: String::new(),
-        references: None,
         checks: Vec::new(),
         collation: Some(column.collation),
         zerofill: column.zerofill,

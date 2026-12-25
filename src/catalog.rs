@@ -533,6 +533,12 @@ impl IndexDef {
         self.kind == IndexKind::Fulltext
     }
 
+    /// Whether this is a primary key with a prefix of a column, see [`TableSchema::prefix_pk`].
+    #[inline]
+    pub fn is_primary(&self) -> bool {
+        self.name == "PRIMARY"
+    }
+
     #[inline]
     pub fn has_prefix_part(&self) -> bool {
         self.key_parts.iter().any(|p| {
@@ -631,6 +637,8 @@ pub enum OnDeleteAction {
     Cascade = 2,
     NoAction = 3,
     SetNull = 4,
+    /// Does what `NoAction` does, as in `InnoDB`. Older builds refuse a catalog that has it.
+    SetDefault = 5,
 }
 
 impl OnDeleteAction {
@@ -640,6 +648,7 @@ impl OnDeleteAction {
             2 => Some(Self::Cascade),
             3 => Some(Self::NoAction),
             4 => Some(Self::SetNull),
+            5 => Some(Self::SetDefault),
             _ => None,
         }
     }
@@ -650,6 +659,7 @@ impl OnDeleteAction {
             Self::Cascade => "CASCADE",
             Self::NoAction => "NO ACTION",
             Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
         }
     }
 }
@@ -1398,6 +1408,7 @@ impl TableSchema {
                 })
             };
             (
+                !index.is_primary(),
                 index.is_fulltext(),
                 !index.unique,
                 index.unique && part(|column, _| !column.not_null, true),
@@ -1435,12 +1446,10 @@ impl TableSchema {
     /// key lost or moved columns since `before`. Returns whether anything changed.
     pub fn reconcile_index_extras(&mut self, before: &TableSchema) -> bool {
         fn key(schema: &TableSchema, name: &str) -> Option<Vec<String>> {
-            if !name.eq_ignore_ascii_case("PRIMARY") {
-                return Some(schema.find_index(name)?.1.key_part_sql(schema));
+            if name.eq_ignore_ascii_case("PRIMARY") && schema.has_pk() {
+                return Some(schema.column_names_sql(schema.pk_cols()));
             }
-            schema
-                .has_pk()
-                .then(|| schema.column_names_sql(schema.pk_cols()))
+            Some(schema.find_index(name)?.1.key_part_sql(schema))
         }
         let Some(extra) = &before.extra else {
             return false;
@@ -1550,6 +1559,25 @@ impl TableSchema {
         !self.pk_columns.is_empty() || self.pk_index.is_some()
     }
 
+    /// The primary key, if it has a prefix of a column. Such a table is a heap, and its primary key
+    /// one of its unique indexes.
+    pub fn prefix_pk(&self) -> Option<&IndexDef> {
+        self.indexes.iter().find(|index| index.is_primary())
+    }
+
+    /// Whether the table has a primary key of either kind.
+    pub fn has_primary_key(&self) -> bool {
+        self.has_pk() || self.prefix_pk().is_some()
+    }
+
+    /// Whether the column is in the primary key of either kind.
+    pub fn in_primary_key(&self, column: usize) -> bool {
+        self.pk_cols().contains(&column)
+            || self
+                .prefix_pk()
+                .is_some_and(|key| key.columns.contains(&column))
+    }
+
     /// Returns the ordered primary key columns (`&[pk]` for legacy single-column schemas where
     /// `pk_columns` wasn't explicitly populated, or `&self.pk_columns` otherwise).
     pub fn pk_cols(&self) -> &[usize] {
@@ -1628,7 +1656,7 @@ impl TableSchema {
             self.name.clone(),
             col.col_type,
             col.not_null,
-            col.primary_key,
+            col.primary_key || self.in_primary_key(idx),
         );
         if col.col_type.is_text_like() {
             meta.collation_id = col.collation.wire_id();
@@ -1655,22 +1683,12 @@ impl TableSchema {
 
     /// Renders a valid MySQL `CREATE TABLE` DDL statement for `SHOW CREATE TABLE`.
     pub fn render_create_table_ddl(&self) -> String {
-        self.render_create_table_ddl_with_options(true)
-    }
-
-    /// Renders a valid `CREATE TABLE` DDL statement, optionally omitting secondary indexes
-    /// (for logical SQL dumps that emit separate `CREATE [UNIQUE] INDEX` statements).
-    pub fn render_create_table_ddl_with_options(&self, include_secondary_indexes: bool) -> String {
-        self.render_create_table_ddl_with_auto_inc(include_secondary_indexes, None)
+        self.render_create_table_ddl_with_auto_inc(None)
     }
 
     /// Renders a valid `CREATE TABLE` DDL statement, optionally including an explicit
     /// `AUTO_INCREMENT=<n>` table option when the table has an `AUTO_INCREMENT` column and `n > 1`.
-    pub fn render_create_table_ddl_with_auto_inc(
-        &self,
-        include_secondary_indexes: bool,
-        next_auto_inc: Option<u64>,
-    ) -> String {
+    pub fn render_create_table_ddl_with_auto_inc(&self, next_auto_inc: Option<u64>) -> String {
         let mut lines: Vec<String> = Vec::with_capacity(
             self.columns.len()
                 + self.indexes.len()
@@ -1766,18 +1784,22 @@ impl TableSchema {
             let parts = self.index_parts_sql("PRIMARY", pk_cols);
             lines.push(format!("  PRIMARY KEY {parts}"));
         }
-        if include_secondary_indexes {
-            for idx in self.indexes_as_listed() {
-                let kind = if idx.is_fulltext() {
-                    "FULLTEXT KEY"
-                } else if idx.unique {
-                    "UNIQUE KEY"
-                } else {
-                    "KEY"
-                };
-                let parts = self.index_key_sql(idx);
-                lines.push(format!("  {kind} {} {parts}", quote_ident(&idx.name)));
+        if let Some(key) = self.prefix_pk() {
+            lines.push(format!("  PRIMARY KEY {}", self.index_key_sql(key)));
+        }
+        for idx in self.indexes_as_listed() {
+            if idx.is_primary() {
+                continue;
             }
+            let kind = if idx.is_fulltext() {
+                "FULLTEXT KEY"
+            } else if idx.unique {
+                "UNIQUE KEY"
+            } else {
+                "KEY"
+            };
+            let parts = self.index_key_sql(idx);
+            lines.push(format!("  {kind} {} {parts}", quote_ident(&idx.name)));
         }
         let mut foreign_keys: Vec<&ForeignKeyDef> = self.foreign_keys.iter().collect();
         foreign_keys.sort_by_cached_key(|fk| fk.name.to_lowercase());
@@ -1787,13 +1809,13 @@ impl TableSchema {
                 .iter()
                 .map(|&c| quote_ident(&self.columns[c].name))
                 .collect::<Vec<_>>()
-                .join(",");
+                .join(", ");
             let ref_cols = fk
                 .ref_columns
                 .iter()
                 .map(|c| quote_ident(c))
                 .collect::<Vec<_>>()
-                .join(",");
+                .join(", ");
             let ref_target = match &fk.ref_db {
                 Some(db) => format!("{}.{}", quote_ident(db), quote_ident(&fk.ref_table)),
                 None => quote_ident(&fk.ref_table),
@@ -1897,6 +1919,9 @@ impl TableSchema {
                 let comment = format_sql_literal(&Value::Text(extra.comment.clone()));
                 sql.push_str(" COMMENT ");
                 sql.push_str(&comment);
+            }
+            if extra.invisible {
+                sql.push_str(" /*!80000 INVISIBLE */");
             }
         }
         sql
@@ -2789,7 +2814,7 @@ impl Table {
     }
 
     /// Appends a new column to this in-memory table, backfilling existing rows with `backfill`,
-    /// and optionally attaching a unique secondary index and/or foreign key atomically (leaving
+    /// and optionally attaching a unique secondary index atomically (leaving
     /// `self` untouched if index construction fails).
     pub fn add_column(
         &mut self,
@@ -2797,14 +2822,10 @@ impl Table {
         default_val: Option<Value>,
         backfill: Value,
         unique_index: Option<IndexDef>,
-        foreign_key: Option<ForeignKeyDef>,
     ) -> Result<(), StorageError> {
         let mut new_schema = self.schema.clone();
         new_schema.columns.push(col);
         new_schema.column_defaults.push(default_val);
-        if let Some(fk) = foreign_key {
-            new_schema.foreign_keys.push(fk);
-        }
 
         let built_index = if let Some(idx) = unique_index {
             let mut tree = BTreeMap::new();
@@ -5568,7 +5589,7 @@ mod tests {
             default_collation: Collation::Utf8mb4Bin,
             extra: None,
         };
-        let ddl = schema.render_create_table_ddl_with_auto_inc(true, None);
+        let ddl = schema.render_create_table_ddl_with_auto_inc(None);
         assert!(
             ddl.contains("`ts0` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP\n")
                 || ddl.contains("`ts0` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,"),

@@ -18060,6 +18060,7 @@ fn resolve_match_against_target(
         return Err(SqlError::no_fulltext_index(Some(span)));
     }
     let idx_pos = fulltext::find_matching_fulltext_index(&bt.schema, &col_indices)
+        .filter(|&position| !hints::is_hidden(&bt.schema, &bt.schema.indexes[position]))
         .ok_or_else(|| SqlError::no_fulltext_index(Some(span)))?;
     Ok((table_idx, col_indices, idx_pos))
 }
@@ -36676,32 +36677,11 @@ pub(crate) fn validate_deterministic_expr(
             | ExprKind::QuantifiedSubquery { .. }
             | ExprKind::DefaultVal
             | ExprKind::SelectRef(_) => Err(ctx_kind.disallowed(Disallowed::Unnamed, expr.span)),
-            ExprKind::Column {
-                schema: q_schema,
-                table,
-                column,
-            } => {
+            ExprKind::Column { column, .. } => {
                 let Some(schema) = schema else {
                     return Ok(());
                 };
-                // MySQL does not look at the table that a `DEFAULT` names.
-                let checks_table = !matches!(ctx_kind, DeterministicExprContext::Default(_));
-                if let Some(s) = q_schema
-                    && checks_table
-                {
-                    let tname = table.as_ref().map_or("", |t| t.name.as_ref());
-                    return Err(ctx_kind.unknown_column(
-                        &format!("{}.{}.{}", s.name, tname, column.name),
-                        column.span,
-                    ));
-                }
-                if let Some(t) = table
-                    && checks_table
-                    && !t.name.eq_ignore_ascii_case(&schema.name)
-                {
-                    return Err(ctx_kind
-                        .unknown_column(&format!("{}.{}", t.name, column.name), column.span));
-                }
+                // MySQL does not look at the table that a definition names.
                 let Some((col_idx, col_def)) = schema.find_column(&column.name) else {
                     return Err(ctx_kind.unknown_column(&column.name, column.span));
                 };
@@ -39038,6 +39018,9 @@ fn validate_check_constraint_expr(
     }
     // What a check cannot contain comes before the columns.
     validate_deterministic_expr(&expr, None, &check)?;
+    // Without the tables that it names, which MySQL does not look at.
+    let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
+    let expr = parse_expr_standalone(&canonical, &canonical_config(ctx.config))?;
     let read = validate_deterministic_expr(&expr, Some(schema), &check)?;
     if read
         .iter()
@@ -39046,7 +39029,6 @@ fn validate_check_constraint_expr(
         return Err(checks::reads_auto_increment(constraint_name));
     }
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
-    let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
     let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
     if canonical.len() > max_stored {
         return Err(SqlError::limit_exceeded(
@@ -39059,6 +39041,14 @@ fn validate_check_constraint_expr(
     Ok(canonical)
 }
 
+/// The configuration that a stored expression is read with.
+fn canonical_config(config: &SessionConfig) -> SessionConfig {
+    SessionConfig {
+        no_backslash_escapes: false,
+        ..config.clone()
+    }
+}
+
 /// Re-validates an already-stored (canonical `no_backslash_escapes = false`) `CHECK` constraint
 /// expression against `schema` (independent of the caller's live `NO_BACKSLASH_ESCAPES` setting).
 pub fn validate_stored_check_constraint_expr(
@@ -39067,10 +39057,7 @@ pub fn validate_stored_check_constraint_expr(
     schema: &TableSchema,
     ctx: EvalCtx<'_>,
 ) -> Result<(), SqlError> {
-    let canonical_cfg = SessionConfig {
-        no_backslash_escapes: false,
-        ..ctx.config.clone()
-    };
+    let canonical_cfg = canonical_config(ctx.config);
     let canonical_ctx = EvalCtx {
         config: &canonical_cfg,
         ..ctx

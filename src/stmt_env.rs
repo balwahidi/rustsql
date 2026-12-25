@@ -34,6 +34,8 @@ pub struct StmtEnv {
     pub time_truncate: bool,
     /// `@@group_concat_max_len`.
     pub group_concat_max_len: usize,
+    /// `use_invisible_indexes` of `@@optimizer_switch`.
+    pub invisible_indexes: bool,
     /// A generated column or an index key is computed.
     pub stored_expression: bool,
 }
@@ -50,6 +52,7 @@ impl StmtEnv {
         now_us: 0,
         time_truncate: false,
         group_concat_max_len: 1024 * 1024,
+        invisible_indexes: false,
         stored_expression: false,
     };
 }

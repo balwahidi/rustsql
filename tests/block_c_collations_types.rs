@@ -2681,6 +2681,18 @@ fn logical_dump_preserves_binary_table_in_case_insensitive_database() {
     );
 }
 
+/// Creates `name` as `definition` says without the checks of a statement: an older version did not
+/// compare it with the foreign keys that were waiting for it.
+fn create_as_an_older_version(s: &mut Session, name: &str, definition: &str) {
+    exec_ok(s, &format!("CREATE TABLE unchecked {definition}"));
+    s.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(s, "DROP TABLE unchecked");
+}
+
 #[test]
 fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
     let dir = TempDirGuard::new("fk_status");
@@ -2690,10 +2702,9 @@ fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
         &mut s,
         "CREATE TABLE child (id INT PRIMARY KEY, p VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, FOREIGN KEY(p) REFERENCES parent(id))",
     );
-    exec_ok(
-        &mut s,
-        "CREATE TABLE parent (id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY)",
-    );
+    let definition = "(id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY)";
+    assert_err_code(&mut s, &format!("CREATE TABLE parent {definition}"), 3780);
+    create_as_an_older_version(&mut s, "parent", definition);
     exec_ok(&mut s, "INSERT INTO parent VALUES ('a')");
     exec_ok(&mut s, "INSERT INTO child VALUES (1, 'A')");
     exec_ok(&mut s, "SET foreign_key_checks=1");

@@ -910,17 +910,10 @@ pub struct CheckConstraintAst<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineForeignKeyAst<'a> {
-    pub ref_table: QualifiedTable<'a>,
-    pub ref_column: Ident<'a>,
-    pub on_delete: OnDeleteAction,
-    pub on_update: OnDeleteAction,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyAst<'a> {
     pub name: Option<Ident<'a>>,
+    /// `FOREIGN KEY index_name (...)`: a name for the index that the key gets.
+    pub index_name: Option<Ident<'a>>,
     pub columns: Vec<Ident<'a>>,
     pub ref_table: QualifiedTable<'a>,
     pub ref_columns: Vec<Ident<'a>>,
@@ -949,6 +942,13 @@ pub enum IndexKeyPartAst<'a> {
     },
 }
 
+/// A column of a primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyPart<'a> {
+    pub name: Ident<'a>,
+    pub prefix_len: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDefAst<'a> {
     pub name: Ident<'a>,
@@ -968,7 +968,6 @@ pub struct ColumnDefAst<'a> {
     pub on_update_now: Option<u8>,
     pub invisible: bool,
     pub comment: String,
-    pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
     pub collation: Option<Collation>,
     pub zerofill: bool,
@@ -999,7 +998,7 @@ pub struct CreateTableStmt<'a> {
     pub temporary: bool,
     pub table: QualifiedTable<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
-    pub table_pk: Vec<Ident<'a>>,
+    pub table_pk: Vec<PrimaryKeyPart<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
     pub check_constraints: Vec<CheckConstraintAst<'a>>,
@@ -1097,7 +1096,7 @@ pub enum AlterTableAction<'a> {
         visible: bool,
     },
     AddPrimaryKey {
-        columns: Vec<Ident<'a>>,
+        columns: Vec<PrimaryKeyPart<'a>>,
         span: Span,
         extra: IndexExtra,
     },
@@ -1107,6 +1106,11 @@ pub enum AlterTableAction<'a> {
     RenameIndex {
         old: Ident<'a>,
         new: Ident<'a>,
+    },
+    /// `ALTER INDEX name {VISIBLE | INVISIBLE}`
+    SetIndexVisibility {
+        name: Ident<'a>,
+        visible: bool,
     },
     AddColumn(ColumnDefAst<'a>),
     DropColumn(Ident<'a>),
@@ -2262,14 +2266,11 @@ impl CheckConstraintAst<'_> {
     }
 }
 
-impl InlineForeignKeyAst<'_> {
-    pub fn into_owned(self) -> InlineForeignKeyAst<'static> {
-        InlineForeignKeyAst {
-            ref_table: self.ref_table.into_owned(),
-            ref_column: self.ref_column.into_owned(),
-            on_delete: self.on_delete,
-            on_update: self.on_update,
-            span: self.span,
+impl PrimaryKeyPart<'_> {
+    pub fn into_owned(self) -> PrimaryKeyPart<'static> {
+        PrimaryKeyPart {
+            name: self.name.into_owned(),
+            prefix_len: self.prefix_len,
         }
     }
 }
@@ -2278,6 +2279,7 @@ impl ForeignKeyAst<'_> {
     pub fn into_owned(self) -> ForeignKeyAst<'static> {
         ForeignKeyAst {
             name: self.name.map(Ident::into_owned),
+            index_name: self.index_name.map(Ident::into_owned),
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             ref_table: self.ref_table.into_owned(),
             ref_columns: self
@@ -2354,7 +2356,6 @@ impl ColumnDefAst<'_> {
             default_expr: self.default_expr.map(|d| Box::new(d.into_owned())),
             on_update_now: self.on_update_now,
             comment: self.comment,
-            references: self.references.map(InlineForeignKeyAst::into_owned),
             checks: self
                 .checks
                 .into_iter()
@@ -2402,7 +2403,11 @@ impl CreateTableStmt<'_> {
                 .map(ColumnDefAst::into_owned)
                 .collect(),
             like: self.like.map(QualifiedTable::into_owned),
-            table_pk: self.table_pk.into_iter().map(Ident::into_owned).collect(),
+            table_pk: self
+                .table_pk
+                .into_iter()
+                .map(PrimaryKeyPart::into_owned)
+                .collect(),
             table_indexes: self
                 .table_indexes
                 .into_iter()
@@ -2460,7 +2465,10 @@ impl AlterTableAction<'_> {
                 span,
                 extra,
             } => AlterTableAction::AddPrimaryKey {
-                columns: columns.into_iter().map(Ident::into_owned).collect(),
+                columns: columns
+                    .into_iter()
+                    .map(PrimaryKeyPart::into_owned)
+                    .collect(),
                 span,
                 extra,
             },
@@ -2469,6 +2477,10 @@ impl AlterTableAction<'_> {
             Self::RenameIndex { old, new } => AlterTableAction::RenameIndex {
                 old: old.into_owned(),
                 new: new.into_owned(),
+            },
+            Self::SetIndexVisibility { name, visible } => AlterTableAction::SetIndexVisibility {
+                name: name.into_owned(),
+                visible,
             },
             Self::AddColumn(c) => AlterTableAction::AddColumn(c.into_owned()),
             Self::DropColumn(i) => AlterTableAction::DropColumn(i.into_owned()),

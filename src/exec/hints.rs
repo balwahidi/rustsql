@@ -3,7 +3,9 @@
 use super::BoundTable;
 use super::stored_exprs::{index_prints_times, index_varies};
 use crate::ast::{IndexHintKind, IndexHintScope, TableRef};
+use crate::catalog::{IndexDef, TableSchema};
 use crate::error::{ErrorCategory, SqlError};
+use crate::stmt_env;
 
 /// The primary key in [`BoundTable::banned_access`] and [`BoundTable::banned_order`].
 pub(super) const PRIMARY: usize = usize::MAX;
@@ -28,11 +30,9 @@ pub(super) fn apply(bt: &mut BoundTable, tref: &TableRef<'_>) -> Result<(), SqlE
     for hint in hints {
         let mut positions = Vec::with_capacity(hint.names.len());
         for name in &hint.names {
-            let secondary = bt
-                .schema
-                .indexes
-                .iter()
-                .position(|index| index.name.eq_ignore_ascii_case(&name.name));
+            let secondary = bt.schema.indexes.iter().position(|index| {
+                index.name.eq_ignore_ascii_case(&name.name) && !is_hidden(&bt.schema, index)
+            });
             let position = match secondary {
                 Some(position) => position,
                 None if name.name.eq_ignore_ascii_case("PRIMARY")
@@ -78,7 +78,15 @@ pub(super) fn apply(bt: &mut BoundTable, tref: &TableRef<'_>) -> Result<(), SqlE
     Ok(())
 }
 
-/// Bans the indexes that do not hold the values this session computes, and those that do not find all
+/// Whether the index is `INVISIBLE` and the session does not use such ones.
+pub(super) fn is_hidden(schema: &TableSchema, index: &IndexDef) -> bool {
+    schema
+        .index_extra(&index.name)
+        .is_some_and(|extra| extra.invisible)
+        && !stmt_env::get().invisible_indexes
+}
+
+/// Bans the invisible indexes, those that do not hold the values this session computes, and those that do not find all
 /// rows.
 pub(super) fn ban_varying(bt: &mut BoundTable) {
     if !bt.schema.has_usable_pk() {
@@ -89,6 +97,7 @@ pub(super) fn ban_varying(bt: &mut BoundTable) {
         if index_varies(&bt.schema, index)
             || index_prints_times(&bt.schema, index)
             || bt.schema.old_keys().contains(&position)
+            || is_hidden(&bt.schema, index)
         {
             bt.banned_access.push(position);
             bt.banned_order.push(position);

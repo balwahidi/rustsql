@@ -7,13 +7,13 @@ use crate::ast::{
     ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt,
     CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt, DropIndexStmt, ExplainFormat,
     ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode, GeneratedColAst, Ident,
-    IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
-    IntoFile, JoinClause, JoinType, JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue,
-    LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
-    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, QualifiedTable, QueryBody, SelectLockClause,
-    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment,
-    SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt,
-    ShowKind, SortDirection, StatFunc, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
+    IndexKeyPartAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, IntoFile, JoinClause,
+    JoinType, JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue, LimitClause, LimitParam,
+    LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget,
+    MultiUpdateStmt, OrderByItem, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
+    SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget,
+    SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, ShowKind,
+    SortDirection, StatFunc, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
     TableLockItem, TableLocks, TableRef, TableSource, TriggerDefiner, TriggerEvent, TriggerOrder,
     TriggerSetTarget, TriggerStmt, TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame,
     WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
@@ -1638,6 +1638,13 @@ impl<'a> Parser<'a> {
                     is_generic_constraint: !is_check,
                     enforced,
                 }
+            } else if self.consume_kw("INDEX")? {
+                let name = self.parse_ident()?;
+                let visible = self.consume_kw("VISIBLE")?;
+                if !visible {
+                    self.expect_kw("INVISIBLE")?;
+                }
+                AlterTableAction::SetIndexVisibility { name, visible }
             } else {
                 self.parse_alter_column_default()?
             }
@@ -1732,52 +1739,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_fk_referential_actions(
-        &mut self,
-    ) -> Result<(OnDeleteAction, OnDeleteAction), SqlError> {
-        let mut on_delete = OnDeleteAction::Restrict;
-        let mut on_update = OnDeleteAction::Restrict;
-        while self.consume_kw("ON")? {
-            let is_delete = if self.consume_kw("DELETE")? {
-                true
-            } else if self.consume_kw("UPDATE")? {
-                false
-            } else {
-                return Err(self.unexpected_token("DELETE or UPDATE"));
-            };
-            let action = if self.consume_kw("RESTRICT")? {
-                OnDeleteAction::Restrict
-            } else if self.consume_kw("CASCADE")? {
-                OnDeleteAction::Cascade
-            } else if self.consume_kw("NO")? {
-                self.expect_kw("ACTION")?;
-                OnDeleteAction::NoAction
-            } else if self.consume_kw("SET")? {
-                if self.consume_kw("NULL")? {
-                    OnDeleteAction::SetNull
-                } else {
-                    let span = self.current.span;
-                    return Err(SqlError::unsupported(
-                        "Unsupported SET referential action; supported: RESTRICT, CASCADE, NO ACTION, SET NULL",
-                        Some(span),
-                    ));
-                }
-            } else {
-                let span = self.current.span;
-                return Err(SqlError::unsupported(
-                    "Unsupported referential action; supported: RESTRICT, CASCADE, NO ACTION, SET NULL",
-                    Some(span),
-                ));
-            };
-            if is_delete {
-                on_delete = action;
-            } else {
-                on_update = action;
-            }
-        }
-        Ok((on_delete, on_update))
-    }
-
     fn parse_table_foreign_key_after_name(
         &mut self,
         name: Option<Ident<'a>>,
@@ -1785,17 +1746,25 @@ impl<'a> Parser<'a> {
     ) -> Result<ForeignKeyAst<'a>, SqlError> {
         self.expect_kw("FOREIGN")?;
         self.expect_kw("KEY")?;
-        // Optional MySQL index name before `(col_list)` when not using CONSTRAINT name.
-        if !matches!(self.current.kind, TokenKind::LParen) {
-            let _ = self.parse_ident()?;
-        }
+        let index_name = if matches!(self.current.kind, TokenKind::LParen) {
+            None
+        } else {
+            Some(self.parse_ident()?)
+        };
         let fk_cols = self.parse_ident_list_parens()?;
         self.expect_kw("REFERENCES")?;
         let ref_table = self.parse_qualified_table()?;
-        let ref_cols = self.parse_ident_list_parens()?;
+        // Without columns, MySQL says that their number is wrong.
+        let ref_cols = if matches!(self.current.kind, TokenKind::LParen) {
+            self.parse_ident_list_parens()?
+        } else {
+            Vec::new()
+        };
+        self.parse_foreign_key_match()?;
         let (on_delete, on_update) = self.parse_fk_referential_actions()?;
         Ok(ForeignKeyAst {
             name,
+            index_name,
             columns: fk_cols,
             ref_table,
             ref_columns: ref_cols,
@@ -3418,7 +3387,6 @@ impl<'a> Parser<'a> {
         let mut on_update_now = None;
         let mut invisible = false;
         let mut comment = String::new();
-        let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
         let mut col_charset: Option<(String, Span)> = None;
         let mut col_collation: Option<(Collation, String, Span)> = None;
@@ -3578,30 +3546,6 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 on_update_now = Some(self.parse_on_update_now()?);
-            } else if self.is_kw("REFERENCES") {
-                let ref_span = self.advance()?.span;
-                if references.is_some() {
-                    return Err(SqlError::syntax(
-                        "Duplicate REFERENCES constraint on column",
-                        Some(ref_span),
-                    ));
-                }
-                let ref_table = self.parse_qualified_table()?;
-                let ref_cols = self.parse_ident_list_parens()?;
-                if ref_cols.len() != 1 {
-                    return Err(SqlError::syntax(
-                        "Inline column REFERENCES must specify a single referenced column",
-                        Some(ref_span),
-                    ));
-                }
-                let (on_delete, on_update) = self.parse_fk_referential_actions()?;
-                references = Some(InlineForeignKeyAst {
-                    ref_table,
-                    ref_column: ref_cols.into_iter().next().expect("1 col"),
-                    on_delete,
-                    on_update,
-                    span: ref_span,
-                });
             } else if self.is_kw("CONSTRAINT") {
                 let start_span = self.advance()?.span;
                 let cname = if self.is_kw("CHECK") {
@@ -3759,7 +3703,6 @@ impl<'a> Parser<'a> {
             on_update_now,
             invisible,
             comment,
-            references,
             checks,
             collation: final_collation,
             zerofill,
