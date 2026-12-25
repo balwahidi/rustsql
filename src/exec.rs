@@ -61,11 +61,11 @@ use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
 use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows, matched_rows};
+pub(crate) use derived::{is_merged, numbered_columns};
 pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub(crate) use functions::{NullRule, StatementOutcome, zlib_pack, zlib_unpack};
 pub use functions::{SessionFunctions, UserLocks};
-pub(crate) use parts::has_part;
-use parts::query_has_part;
+pub(crate) use parts::{has_part, query_has_part};
 pub(crate) use scan::{any_part, expr_is_volatile};
 pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
 

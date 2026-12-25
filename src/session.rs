@@ -68,6 +68,7 @@ mod metadata_access;
 pub(crate) use column_extra::{column_extra, stored_default};
 use column_extra::{stamp_on_update, without_default};
 mod auto_ids;
+mod buffered_rows;
 mod cascades;
 mod comments;
 mod dml_forms;
@@ -16949,6 +16950,7 @@ fn empty_select_body() -> QueryBody<'static> {
         json_table: None,
         outfile: None,
         calc_found_rows: false,
+        buffer_result: false,
         into_before_lock: false,
         lock_of: Vec::new(),
         having: None,
@@ -43406,7 +43408,10 @@ impl Session {
                             ));
                         }
                         let targets = &target_indices;
-                        sess.query_new_rows(query, params, &schema, targets, &mut query_memory)?
+                        let read = &sess.trigger_stack.read_tables;
+                        let reads_target = read.contains(&(db_ci.clone(), tname.clone()));
+                        let memory = &mut query_memory;
+                        sess.query_new_rows(query, params, &schema, targets, reads_target, memory)?
                     }
                 }
             };

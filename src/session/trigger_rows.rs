@@ -2,8 +2,11 @@
 //! the rows before it have run, so its values follow the user variables that these set.
 
 use super::*;
-use crate::ast::CastType;
-use crate::exec::{any_part, expr_has_user_var_assign, has_part, validate_dml_set_subquery};
+use crate::exec::{
+    any_part, eval_dml_set_subquery, expr_has_user_var_assign, has_part, numbered_columns,
+    validate_dml_set_subquery,
+};
+use buffered_rows::Buffering;
 use dml_syntax::RowTarget;
 
 /// New rows that are still to be computed.
@@ -19,10 +22,11 @@ pub(super) enum NewRows<'s, 'a> {
 /// Values of a select list that read user variables.
 pub(super) struct LateValues {
     /// The position of each of them in a row, and its expression. What it takes from the row of
-    /// the query is a parameter.
+    /// the query is a column of `given`.
     values: Vec<(usize, Expr<'static>)>,
-    params: Vec<Value>,
-    /// How many columns the table gets. The parameters come after them.
+    /// The columns of the query after those that the table gets.
+    given: TableSchema,
+    /// How many columns the table gets.
     width: usize,
 }
 
@@ -37,66 +41,105 @@ impl NewRows<'_, '_> {
 
 /// Whether a trigger can change the value of `expr`.
 pub(super) fn reads_user_vars(expr: &Expr<'_>) -> bool {
-    has_part(expr, &|kind| {
-        matches!(kind, ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. })
-    })
+    has_part(expr, &buffered_rows::is_user_var)
+}
+
+/// A name that no statement can write: of the columns that a query gets for the late values, and of
+/// the table that they are for these.
+const GIVEN: &str = "\0";
+
+/// The name of the column in the place of the late value with this number.
+fn late_column(number: usize) -> String {
+    format!("{GIVEN}{number}")
+}
+
+fn ident(name: Cow<'static, str>, span: Span) -> Ident<'static> {
+    Ident {
+        name,
+        quoted: true,
+        span,
+    }
 }
 
 /// A query without the values of its select list that read user variables.
 struct Split {
     query: QueryBody<'static>,
-    /// Each value and its place: from the start of the select list, or from the end if a `*` comes
-    /// before it.
-    values: Vec<(Place, Expr<'static>)>,
-    /// How many values at the end of the select list are parameters of these.
+    /// The values. In their places are columns with the names [`late_column`] gives.
+    values: Vec<Expr<'static>>,
+    /// How many columns at the end of the select list are for these.
     extra: usize,
 }
 
-enum Place {
-    FromStart(usize),
-    FromEnd(usize),
+impl Split {
+    /// Finds a position in `GROUP BY` or `ORDER BY` that is none of the `width` columns that the
+    /// statement has.
+    fn check_positions(&self, width: usize) -> Result<(), SqlError> {
+        let QueryBody::Select(select) = &self.query else {
+            return Ok(());
+        };
+        let group = select.group_by.iter().map(|expr| (expr, "group statement"));
+        let order = (select.order_by.iter()).map(|item| (&item.expr, "order clause"));
+        for (expr, clause) in group.chain(order) {
+            if let Some(position) = expr.positional_literal()
+                && position > width as u64
+            {
+                let name = position.to_string();
+                return Err(SqlError::unknown_column(&name, clause, Some(expr.span)));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Session {
-    /// Takes the values that read user variables out of a select list. `None` if there are none, or
-    /// if MySQL computes them with the rest because the rows go through a temporary table.
-    fn split_late_values(&self, query: &QueryBody<'_>, params: usize) -> Option<Split> {
+    /// Takes the values that follow the user variables of the triggers out of a select list. `None`
+    /// if there are none: MySQL computes some with the rows of the query, see [`buffered_rows`].
+    fn split_late_values(&self, query: &QueryBody<'_>, reads_target: bool) -> Option<Split> {
         let QueryBody::Select(select) = query else {
             return None;
         };
-        let is_late = |item: &SelectProjectionItem<'_>| matches!(item, SelectProjectionItem::Expr { expr, .. } if reads_user_vars(expr));
-        let is_star =
-            |item: &SelectProjectionItem<'_>| !matches!(item, SelectProjectionItem::Expr { .. });
-        if select.distinct || select.json_table.is_some() || !select.projection.iter().any(is_late)
-        {
+        let reads_vars = |item: &SelectProjectionItem<'_>| matches!(item, SelectProjectionItem::Expr { expr, .. } if reads_user_vars(expr));
+        if select.json_table.is_some() || !select.projection.iter().any(reads_vars) {
             return None;
         }
+        let buffering = self.buffering(query, reads_target)?;
+        let is_late = |item: &SelectProjectionItem<'_>| {
+            matches!(item, SelectProjectionItem::Expr { expr, .. }
+            if reads_user_vars(expr) && !buffered_rows::reads_vars_once(expr) && !self.is_buffered(expr, &buffering))
+        };
+        let is_star =
+            |item: &SelectProjectionItem<'_>| !matches!(item, SelectProjectionItem::Expr { .. });
         let mut select = (**select).clone().into_owned();
         let count = select.projection.len();
         let first_star = select.projection.iter().position(is_star).unwrap_or(count);
-        let last_star = select.projection.iter().rposition(is_star);
+        let has_positions = (select.group_by.iter())
+            .chain(select.order_by.iter().map(|item| &item.expr))
+            .any(|e| (e.positional_literal()).is_some_and(|n| n > first_star as u64));
         let mut given = Vec::new();
         let mut values = Vec::new();
         for index in 0..count {
             if !is_late(&select.projection[index]) {
                 continue;
             }
-            let place = match last_star {
-                _ if index < first_star => Place::FromStart(index),
-                Some(star) if index > star => Place::FromEnd(count - index),
-                _ => return None,
-            };
-            let SelectProjectionItem::Expr { expr, alias, .. } = &mut select.projection[index]
+            if has_positions && index > first_star {
+                // How many columns come before this one is not known here.
+                return None;
+            }
+            let SelectProjectionItem::Expr {
+                expr,
+                alias,
+                raw_text,
+            } = &mut select.projection[index]
             else {
                 return None;
             };
+            let name = alias.as_ref().map_or(&*raw_text, |alias| &alias.name);
             let is_this = |e: &Expr<'_>| match &e.kind {
                 ExprKind::Column {
                     table: None,
                     column,
                     ..
-                } => (alias.as_ref())
-                    .is_some_and(|alias| alias.name.eq_ignore_ascii_case(&column.name)),
+                } => name.eq_ignore_ascii_case(&column.name),
                 _ => e.positional_literal() == Some(index as u64 + 1),
             };
             if (select.group_by.iter().chain(&select.having)).any(|e| any_part(e, &is_this)) {
@@ -115,14 +158,29 @@ impl Session {
                 span: expr.span,
             };
             let mut value = std::mem::replace(expr, null);
-            self.take_given(&mut value, params, &mut given)?;
-            values.push((place, value));
+            self.take_given(&mut value, &buffering, &mut given);
+            *alias = Some(ident(Cow::Owned(late_column(values.len())), value.span));
+            values.push(value);
         }
+        if values.is_empty() {
+            return None;
+        }
+        // `HAVING` finds a selected column by its table, too, so there it must not be one.
+        let is_qualified =
+            |e: &Expr<'_>| matches!(&e.kind, ExprKind::Column { table: Some(_), .. });
+        let is_hidden = (select.having.as_ref()).is_some_and(|e| any_part(e, &is_qualified));
         let extra = given.len();
-        (select.projection).extend(given.into_iter().map(|expr| SelectProjectionItem::Expr {
-            expr,
-            alias: None,
-            raw_text: Cow::Borrowed("given"),
+        (select.projection).extend(given.into_iter().map(|expr| {
+            let span = expr.span;
+            let kind = match expr.kind {
+                ExprKind::Column { .. } if is_hidden => ExprKind::UnaryPos(Box::new(expr)),
+                kind => kind,
+            };
+            SelectProjectionItem::Expr {
+                expr: Expr { kind, span },
+                alias: Some(ident(Cow::Borrowed(GIVEN), span)),
+                raw_text: Cow::Borrowed(""),
+            }
         }));
         Some(Split {
             query: QueryBody::Select(Box::new(select)),
@@ -131,17 +189,21 @@ impl Session {
         })
     }
 
-    /// Replaces the largest parts of `value` that read no user variable by parameters. `None` if a
-    /// part that does cannot be computed without the query.
+    /// Replaces the largest parts of `value` that are computed with the rows by columns of
+    /// [`GIVEN`].
     fn take_given(
         &self,
         value: &mut Expr<'static>,
-        params: usize,
+        buffering: &Buffering,
         given: &mut Vec<Expr<'static>>,
-    ) -> Option<()> {
+    ) {
         let mut take = |part: &mut Expr<'static>| {
-            let kind = ExprKind::Placeholder(params + given.len());
             let span = part.span;
+            let kind = ExprKind::Column {
+                schema: None,
+                table: Some(ident(Cow::Borrowed(GIVEN), span)),
+                column: ident(Cow::Owned(given.len().to_string()), span),
+            };
             given.push(std::mem::replace(part, Expr { kind, span }));
         };
         match &value.kind {
@@ -153,75 +215,52 @@ impl Session {
             | ExprKind::HexLit(_)
             | ExprKind::BitLit(_)
             | ExprKind::Placeholder(_)
-            | ExprKind::UserVar(_)
-            | ExprKind::DefaultVal => return Some(()),
-            _ if !reads_user_vars(value) => {
-                take(value);
-                return Some(());
+            | ExprKind::DefaultVal => return,
+            // Nothing follows an aggregate or a window function row by row.
+            ExprKind::Aggregate { .. }
+            | ExprKind::GroupConcat { .. }
+            | ExprKind::Window { .. }
+            | ExprKind::MatchAgainst { .. } => return take(value),
+            _ if !reads_user_vars(value)
+                || self.is_buffered(value, buffering)
+                || buffered_rows::reads_vars_once(value) =>
+            {
+                return take(value);
             }
             ExprKind::ScalarSubquery(_)
             | ExprKind::Exists { .. }
             | ExprKind::InSubquery { .. }
             | ExprKind::QuantifiedSubquery { .. } => {
                 let is_name = |e: &Expr<'_>| matches!(e.kind, ExprKind::Column { .. });
-                return self
-                    .each_outer_name(value, &mut |name, _| {
-                        if is_name(name) {
-                            take(name);
-                        }
-                        Ok(())
-                    })
-                    .ok();
+                let _ = self.each_outer_name(value, &mut |name, _| {
+                    if is_name(name) {
+                        take(name);
+                    }
+                    Ok(())
+                });
+                return;
             }
-            ExprKind::Aggregate { .. }
-            | ExprKind::GroupConcat { .. }
-            | ExprKind::Window { .. }
-            | ExprKind::MatchAgainst { .. } => return None,
             _ => {}
         }
-        value
-            .for_each_child_mut(&mut |child| self.take_given(child, params, given).ok_or(()))
-            .ok()
+        let _ = value.for_each_child_mut::<()>(&mut |child| {
+            self.take_given(child, buffering, given);
+            Ok(())
+        });
     }
-}
 
-/// Gives the parameters that are times the number of fraction digits that they had in the query.
-fn type_times(value: &mut Expr<'static>, first: usize, columns: &[ColumnMeta]) {
-    let column = match value.kind {
-        ExprKind::Placeholder(index) => index.checked_sub(first).and_then(|i| columns.get(i)),
-        _ => None,
-    };
-    let target = column.and_then(|column| match column.col_type {
-        ColumnType::Time => Some(CastType::Time(column.decimals)),
-        ColumnType::DateTime | ColumnType::Timestamp => Some(CastType::DateTime(column.decimals)),
-        _ => None,
-    });
-    match target {
-        Some(target) => {
-            let expr = Box::new(value.clone());
-            value.kind = ExprKind::Cast { expr, target };
-        }
-        None => {
-            let _ = value.for_each_child_mut::<()>(&mut |child| {
-                type_times(child, first, columns);
-                Ok(())
-            });
-        }
-    }
-}
-
-impl Session {
-    /// Runs the query of an `INSERT` into `targets`, but leaves the values that read user
-    /// variables for later.
+    /// Runs the query of an `INSERT` into `targets`, but leaves the values for later that follow
+    /// the user variables of the triggers. `reads_target` says whether the statement reads the
+    /// table that it writes.
     pub(super) fn query_new_rows<'s, 'a>(
         &mut self,
         query: &QueryBody<'_>,
         params: &[Value],
         schema: &TableSchema,
         targets: &[usize],
+        reads_target: bool,
         memory: &mut crate::memory::Charge,
     ) -> Result<NewRows<'s, 'a>, SqlError> {
-        let split = self.split_late_values(query, params.len());
+        let split = self.split_late_values(query, reads_target);
         let (query, extra) = match &split {
             Some(split) => (&split.query, split.extra),
             None => (query, 0),
@@ -232,6 +271,9 @@ impl Session {
             unreachable!("QueryBody always returns Rows");
         };
         let width = columns.len() - extra;
+        if let Some(split) = &split {
+            split.check_positions(width)?;
+        }
         if width != targets.len() {
             return Err(SqlError::column_count_mismatch(1));
         }
@@ -241,21 +283,56 @@ impl Session {
         let Some(split) = split else {
             return Ok(NewRows::Given(rows));
         };
-        let values = (split.values.into_iter())
-            .map(|(place, mut value)| {
-                type_times(&mut value, params.len(), &columns[width..]);
-                match place {
-                    Place::FromStart(index) => (index, value),
-                    Place::FromEnd(from_end) => (width - from_end, value),
-                }
-            })
+        let place = |number| {
+            let name = late_column(number);
+            (columns.iter().position(|column| column.name == name))
+                .expect("the query selects a column for each late value")
+        };
+        let values = (split.values.into_iter().enumerate())
+            .map(|(number, value)| (place(number), value))
             .collect();
         let late = LateValues {
             values,
-            params: params.to_vec(),
+            given: numbered_columns(GIVEN, &columns[width..]),
             width,
         };
+        for (_, value) in &late.values {
+            let needs = self.expr_virtual_schema_needs(value);
+            self.with_latest_store(needs, |store, ctx| {
+                validate_dml_set_subquery(store, value, &late.given, Some(GIVEN), ctx, params)
+            })?;
+        }
         Ok(NewRows::Late(rows, late))
+    }
+
+    /// Computes a late value for the row `given`, which is stored in `column`.
+    fn eval_late_value(
+        &mut self,
+        value: &Expr<'_>,
+        late: &LateValues,
+        given: &[Value],
+        params: &[Value],
+        column: &ColumnDef,
+    ) -> Result<Value, SqlError> {
+        if expr_has_subquery(value) {
+            let as_text = stores_times_as_text(column);
+            let result = self.read_and_lock(|sess| {
+                let needs = sess.expr_virtual_schema_needs(value);
+                sess.with_latest_store(needs, |store, ctx| {
+                    let (schema, table) = (&late.given, Some(GIVEN));
+                    let cache = &mut DmlSubqueryCache::new();
+                    eval_dml_set_subquery(
+                        store, value, schema, table, given, ctx, params, cache, as_text,
+                    )
+                })
+            })?;
+            return Ok(queried_value(value, result, column));
+        }
+        let ctx = self.make_eval_ctx();
+        let scope = single_table_scope(&late.given, Some(GIVEN), ctx);
+        let result = eval_scoped_expr(value, &scope, given, ctx, params, "field list")?;
+        let result = assigned_value(value, result, column, Some(&scope), None, ctx, params);
+        Ok(eval_val_to_value(crate::exec::to_store(value, result)))
     }
 
     /// Finds mistakes in a `VALUES` list that do not depend on the values.
@@ -312,17 +389,10 @@ impl Session {
                 let Some(mut row) = rows.next() else {
                     return Ok(None);
                 };
-                late.params.truncate(params.len());
-                late.params.extend(row.drain(late.width..));
+                let given = row.split_off(late.width);
                 for (index, value) in &late.values {
-                    let as_text = stores_times_as_text(&schema.columns[targets[*index]]);
-                    row[*index] = if expr_has_subquery(value) {
-                        self.read_and_lock(|sess| {
-                            sess.eval_expr_standalone(value, &late.params, "field list", as_text)
-                        })?
-                    } else {
-                        self.eval_expr_standalone(value, &late.params, "field list", as_text)?
-                    };
+                    let column = &schema.columns[targets[*index]];
+                    row[*index] = self.eval_late_value(value, late, &given, params, column)?;
                 }
                 return Ok(Some(row));
             }
