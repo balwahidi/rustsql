@@ -174,3 +174,42 @@ fn a_dump_keeps_the_collation_of_an_expression_in_an_index() {
         assert!(format!("{found:?}").contains(connection), "{found:?}");
     }
 }
+
+/// Two indexes of one table can come from connections with different collations.
+#[test]
+fn a_dump_keeps_the_collation_of_each_index_of_a_table() {
+    let dir = TempDir::new("dump_of_two_expression_indexes");
+    let mut session = Session::open(dir.path()).unwrap();
+    let mut run = |sql: &str| session.execute_one(sql).map(drop).unwrap();
+    for (table, first, second) in [("a", "bin", "ci"), ("b", "ci", "bin")] {
+        run(&format!(
+            "CREATE TABLE {table}(id INT AUTO_INCREMENT PRIMARY KEY, j JSON)"
+        ));
+        for name in [first, second] {
+            let collation = if name == "ci" { "0900_ai_ci" } else { "bin" };
+            run(&format!("SET NAMES utf8mb4 COLLATE utf8mb4_{collation}"));
+            run(&format!(
+                "CREATE UNIQUE INDEX k_{name} ON {table}((CAST(j->>'$.{name}' AS CHAR(9))))"
+            ));
+        }
+        run(&format!(
+            "INSERT INTO {table}(j) VALUES ('{{\"bin\":\"x\",\"ci\":\"x\"}}'), \
+             ('{{\"bin\":\"X\",\"ci\":\"y\"}}')"
+        ));
+    }
+    drop(session);
+    let dump = export_logical_sql_from_dir(dir.path()).unwrap();
+    let mut copy = Session::new();
+    import_logical_sql(&mut copy, &dump).unwrap();
+    for table in ["a", "b"] {
+        let mut insert = |bin: &str, ci: &str| {
+            let sql =
+                format!("INSERT INTO {table}(j) VALUES ('{{\"bin\":\"{bin}\",\"ci\":\"{ci}\"}}')");
+            copy.execute_one(&sql).map(drop).map_err(|err| err.errno)
+        };
+        assert_eq!(insert("X", "z"), Err(1062), "{table}");
+        assert_eq!(insert("z", "Y"), Err(1062), "{table}");
+        assert_eq!(insert("Z", "z"), Ok(()), "{table}");
+        assert_eq!(insert("z", "zz"), Ok(()), "{table}");
+    }
+}
