@@ -298,18 +298,21 @@ impl Session {
 
 /// Whether a number fits in a column of this type.
 fn holds(col_type: ColumnType, value: &Value) -> bool {
-    let number = match value {
-        Value::BigInt(n) => i128::from(*n),
-        Value::UInt(n) => i128::from(*n),
-        Value::Decimal(d) => d.to_i128_rounded(),
+    let number = match (value, col_type) {
+        (Value::BigInt(n), _) => i128::from(*n),
+        (Value::UInt(n), _) => i128::from(*n),
+        (Value::Decimal(d), ColumnType::Decimal { precision, scale }) => {
+            return d.rescale(precision, scale).is_ok();
+        }
+        (Value::Decimal(d), _) => d.to_i128_rounded(),
         _ => return true,
     };
     match col_type {
         ColumnType::Int => i32::try_from(number).is_ok(),
         ColumnType::IntUnsigned => u32::try_from(number).is_ok(),
-        ColumnType::Decimal { precision, scale } => {
-            number.abs() < 10i128.pow(u32::from(precision - scale))
-        }
+        ColumnType::Decimal { precision, scale } => DecimalVal::from_i128(number)
+            .rescale(precision, scale)
+            .is_ok(),
         _ => true,
     }
 }
@@ -321,7 +324,7 @@ fn fit_values<'v>(column: &mut ColumnDef, values: impl Iterator<Item = &'v Value
         ColumnType::Int => Some(ColumnType::BigInt),
         ColumnType::IntUnsigned => Some(ColumnType::BigIntUnsigned),
         ColumnType::Decimal { scale, .. } => Some(ColumnType::Decimal {
-            precision: 38,
+            precision: crate::decimal::MAX_DECIMAL_PRECISION,
             scale,
         }),
         _ => None,

@@ -109,7 +109,7 @@ use crate::exec::{
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, omitted_default, plan_dml_row_ranges,
-    preview_generated_columns, project_locked_rows, retain_matching_rows,
+    preview_generated_columns, project_locked_rows, queried_value, retain_matching_rows,
     rewrite_check_constraint_column, rows_are_in_stored_form, single_table_scope,
     sort_keyed_join_rows_for_select, sql_like_match, stores_times_as_text, time_as_text,
     try_execute_select_wire_text, try_extract_dml_point_pk, validate_deterministic_expr,
@@ -461,7 +461,7 @@ fn collect_expr_table_refs_scoped<'a>(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -626,7 +626,7 @@ fn expr_has_window_or_distinct_agg(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -17296,7 +17296,7 @@ fn expr_has_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -17416,7 +17416,7 @@ fn collect_expr_subquery_table_refs<'a>(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -17634,7 +17634,7 @@ fn expr_references_any_qual(expr: &Expr<'_>, quals: &[String]) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -18098,7 +18098,7 @@ fn rewrite_expr_for_view_ctx(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -28474,7 +28474,7 @@ fn expr_references_proposed_col(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::DefaultVal
         | ExprKind::SysVar { .. }
@@ -32231,9 +32231,11 @@ fn apply_set_assignments(
             resolve_update_default_value(schema, col_idx, row, row_num, ctx)?
         } else {
             let value = match subquery.as_mut() {
-                Some(subquery) if expr_has_subquery(&assign.value) => sql_value_to_eval_value(
-                    subquery(i, &assign.value, row, &schema.columns[col_idx])?,
-                ),
+                Some(subquery) if expr_has_subquery(&assign.value) => {
+                    let column = &schema.columns[col_idx];
+                    let value = subquery(i, &assign.value, row, column)?;
+                    sql_value_to_eval_value(queried_value(&assign.value, value, column))
+                }
                 _ => {
                     let value =
                         eval_scoped_expr(&assign.value, scope, row, ctx, params, "field list")?;
@@ -38789,7 +38791,7 @@ fn expr_contains_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::DefaultVal
         | ExprKind::Column { .. }
@@ -38878,7 +38880,7 @@ fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::DefaultVal
         | ExprKind::Column { .. }

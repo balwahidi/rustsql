@@ -309,7 +309,12 @@ pub(super) fn eval_row_reading_columns(
         let value = if matches!(expr.kind, ExprKind::DefaultVal) {
             resolve_insert_default_eval_value(schema, col_idx, &row, ctx)?
         } else if let Some(subquery) = subquery.as_mut().filter(|_| expr_has_subquery(expr)) {
-            sql_value_to_eval_value(subquery(i, expr, &row, &schema.columns[col_idx])?)
+            let column = &schema.columns[col_idx];
+            sql_value_to_eval_value(queried_value(
+                expr,
+                subquery(i, expr, &row, column)?,
+                column,
+            ))
         } else {
             let value =
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;

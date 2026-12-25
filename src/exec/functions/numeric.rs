@@ -252,6 +252,7 @@ fn convert_base(
     let value = match convert::literal_number(&call.args[0], v) {
         // A hexadecimal or bit literal is already a number.
         EvalValue::UInt(literal) if convert::is_hex_literal(&call.args[0]) => literal,
+        EvalValue::Int(literal) if convert::is_bit_literal(&call.args[0]) => literal as u64,
         EvalValue::Bit { value, .. } => value,
         ref v => {
             let text = call.text_of(0, v);
@@ -448,9 +449,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
             let ones = |bytes: &[u8]| bytes.iter().map(|b| b.count_ones()).sum::<u32>();
             let count = match v {
                 EvalValue::Null => return Ok(EvalValue::Null),
-                EvalValue::Bytes(ref b)
-                    if b.len() > 8 && matches!(call.args[0].kind, ExprKind::HexLit(_)) =>
-                {
+                EvalValue::Bytes(ref b) if b.len() > 8 && is_number_literal(&call.args[0]) => {
                     call.warn(1292, "Truncated incorrect BINARY value".to_owned());
                     0
                 }

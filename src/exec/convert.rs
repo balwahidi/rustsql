@@ -126,12 +126,22 @@ pub(super) fn numeric_text<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>>
     }
 }
 
-/// Whether an operand is `0x35`, or `(SELECT 0x35)`, which MySQL replaces with it.
+/// Whether an operand is `0x35` or `b'1'`, or `(SELECT 0x35)`, which MySQL replaces with it.
 pub(super) fn is_hex_literal(expr: &Expr<'_>) -> bool {
     match &expr.kind {
-        ExprKind::HexLit(_) => true,
+        ExprKind::HexLit(_) | ExprKind::BitLit(_) => true,
         ExprKind::UnaryPos(operand) => is_hex_literal(operand),
         ExprKind::ScalarSubquery(query) => hex_literal_of(query).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether a literal, see [`is_hex_literal`], is `b'1'`.
+pub(super) fn is_bit_literal(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::BitLit(_) => true,
+        ExprKind::UnaryPos(operand) => is_bit_literal(operand),
+        ExprKind::ScalarSubquery(query) => hex_literal_of(query).is_some_and(is_bit_literal),
         _ => false,
     }
 }
@@ -148,7 +158,7 @@ pub(super) fn hex_literal_of<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Exp
                 && stmt.having.is_none()
                 && stmt.limit.is_none() =>
         {
-            matches!(expr.kind, ExprKind::HexLit(_)).then_some(expr)
+            super::functions::is_number_literal(expr).then_some(expr)
         }
         _ => None,
     }
@@ -179,11 +189,12 @@ pub(super) fn is_plain_number(value: &EvalValue<'_>) -> bool {
 pub(super) fn literal_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
     match value {
         EvalValue::Bytes(bytes) if is_hex_literal(expr) => {
-            EvalValue::UInt(super::bytes_to_u64_be(&bytes).unwrap_or(0))
-        }
-        // Unlike a column, `b'1'` is signed.
-        EvalValue::Bit { value, .. } if matches!(expr.kind, ExprKind::BitLit(..)) => {
-            i64::try_from(value).map_or(EvalValue::UInt(value), |n| EvalValue::Int(n.into()))
+            let number = super::bytes_to_u64_be(&bytes).unwrap_or(0);
+            // `b'1'` is signed.
+            match i64::try_from(number) {
+                Ok(n) if is_bit_literal(expr) => EvalValue::Int(n.into()),
+                _ => EvalValue::UInt(number),
+            }
         }
         other => other,
     }
@@ -837,8 +848,8 @@ pub(super) fn mixed_order(
     Ok(numbers(l, r))
 }
 
-/// A value in numeric context: a string is read as `DOUBLE`, a date or time as the number that its
-/// digits spell. Other values are returned as they are.
+/// A value in numeric context: a string and the index of an `ENUM` or `SET` are a `DOUBLE`, a date
+/// or time is the number that its digits spell. Other values are returned as they are.
 #[inline]
 pub(super) fn numeric_operand<'a>(
     value: EvalValue<'a>,
@@ -854,6 +865,8 @@ pub(super) fn numeric_operand<'a>(
             EvalValue::Float(double_of_text(&text, ctx, span)?)
         }
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => temporal_number(&value),
+        EvalValue::Enum { idx, .. } => EvalValue::Float(idx.into()),
+        EvalValue::Set { bits, .. } => EvalValue::Float(bits as f64),
         other => other,
     })
 }

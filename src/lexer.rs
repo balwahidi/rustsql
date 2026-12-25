@@ -14,6 +14,7 @@ pub enum TokenKind<'a> {
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
+    BitLit(Box<[u8]>),
     LParen,
     RParen,
     Comma,
@@ -1144,7 +1145,7 @@ fn decode_bit_digits<'a>(
             }
         }
     }
-    Ok(TokenKind::HexLit(bytes.into_boxed_slice()))
+    Ok(TokenKind::BitLit(bytes.into_boxed_slice()))
 }
 
 pub fn decode_hex_digits(hex: &[u8], allow_odd: bool) -> Option<Vec<u8>> {
