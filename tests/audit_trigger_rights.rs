@@ -254,3 +254,49 @@ fn a_definer_that_lost_the_trigger_right_stops_the_write() {
         ]);
     }
 }
+
+/// What does not run is not checked, and what ran before stays done.
+#[test]
+fn only_what_runs_is_checked() {
+    for (body, expected) in [
+        ("IF OLD.pub = 0 THEN SET @x = OLD.sec; END IF", None),
+        (
+            "IF OLD.pub = 2 THEN SET @x = 1; ELSE SET NEW.sec = 1; END IF",
+            None,
+        ),
+        (
+            "IF OLD.pub = 2 THEN SET @x = 1; ELSEIF OLD.sec THEN SET @x = 2; END IF",
+            None,
+        ),
+        (
+            "IF OLD.pub = 2 THEN SET @x = OLD.sec; END IF",
+            denied("SELECT", "sec"),
+        ),
+        (
+            "BEGIN SET @x = 1; SET NEW.sec = 1; END",
+            denied("UPDATE", "sec"),
+        ),
+    ] {
+        assert_eq!(update("SELECT (pub)", "", body), expected, "{body}");
+    }
+}
+
+#[test]
+fn show_create_trigger_names_the_right_it_needs() {
+    let server = Server::new();
+    server.trigger("", "tr BEFORE UPDATE ON t FOR EACH ROW SET @x = 1");
+    ok(
+        &mut server.session("dfn", "localhost"),
+        "SHOW CREATE TRIGGER tr",
+    );
+    server.root(&[
+        "REVOKE TRIGGER ON app.t FROM dfn@localhost",
+        "GRANT SELECT ON app.t TO dfn@localhost",
+    ]);
+    let error = (server.session("dfn", "localhost"))
+        .execute_one("SHOW CREATE TRIGGER tr")
+        .unwrap_err();
+    let message =
+        "Access denied; you need (at least one of) the TRIGGER privilege(s) for this operation";
+    assert_eq!((error.errno, error.message.as_str()), (1227, message));
+}

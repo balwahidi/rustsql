@@ -198,3 +198,54 @@ fn a_query_has_nowhere_to_send_its_rows() {
         );
     }
 }
+
+#[test]
+fn signal_checks_the_values_of_its_items() {
+    let null = |item: &str| format!("Variable '{item}' can't be set to the value of 'NULL'");
+    let long = "Data too long for condition item 'MESSAGE_TEXT'".to_owned();
+    for (items, errno, message) in [
+        ("MESSAGE_TEXT = NULL", 1231, null("MESSAGE_TEXT")),
+        ("MESSAGE_TEXT = NEW.n", 1231, null("MESSAGE_TEXT")),
+        ("MYSQL_ERRNO = NEW.n", 1231, null("MYSQL_ERRNO")),
+        (
+            "MYSQL_ERRNO = 0",
+            1231,
+            "Variable 'MYSQL_ERRNO' can't be set to the value of '0'".to_owned(),
+        ),
+        (
+            "MYSQL_ERRNO = 65536",
+            1231,
+            "Variable 'MYSQL_ERRNO' can't be set to the value of '65536'".to_owned(),
+        ),
+        (
+            "MYSQL_ERRNO = 65535, MESSAGE_TEXT = 'm'",
+            65535,
+            "m".to_owned(),
+        ),
+        ("MESSAGE_TEXT = @long", 1648, long),
+        ("MESSAGE_TEXT = @fits", 1644, "é".repeat(128)),
+    ] {
+        let mut s = session();
+        run(
+            &mut s,
+            "SET @long = REPEAT('x', 129), @fits = REPEAT('é', 128)",
+        );
+        run(
+            &mut s,
+            &format!(
+                "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SIGNAL SQLSTATE '45000' SET {items}"
+            ),
+        );
+        let error = s.execute_one("INSERT INTO t VALUES (2, NULL)").unwrap_err();
+        assert_eq!((error.errno, &error.message), (errno, &message), "{items}");
+    }
+}
+
+#[test]
+fn an_unknown_column_is_missing_in_new() {
+    let (errno, _, message) = refused("tr BEFORE INSERT ON t FOR EACH ROW SET NEW.zz = 1");
+    assert_eq!(
+        (errno, message.as_str()),
+        (1054, "Unknown column 'zz' in 'NEW'")
+    );
+}

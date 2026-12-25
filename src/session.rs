@@ -4432,17 +4432,19 @@ impl Session {
                     cat.get_trigger_in_db(tdb, target.table_name())
                         .map(|t| t.table_name.clone())
                 });
-                if let Some(tbl_name) = maybe_tbl {
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(tdb),
-                        Some(&tbl_name),
-                        Privilege::TRIGGER,
-                        "SHOW CREATE TRIGGER",
-                    )
-                } else {
-                    Ok(())
+                match maybe_tbl {
+                    Some(table)
+                        if !store.has_privilege(
+                            user,
+                            host,
+                            Some(tdb),
+                            Some(&table),
+                            Privilege::TRIGGER,
+                        ) =>
+                    {
+                        Err(SqlError::specific_access_denied("TRIGGER", None))
+                    }
+                    _ => Ok(()),
                 }
             }
             Statement::ShowTriggers { database, .. } => {
@@ -40566,11 +40568,7 @@ fn validate_trigger_body_static(
                                 .schema
                                 .find_column(column.name.as_ref())
                                 .ok_or_else(|| {
-                                    SqlError::unknown_column(
-                                        &format!("NEW.{}", column.name),
-                                        "field list",
-                                        Some(column.span),
-                                    )
+                                    SqlError::unknown_column(&column.name, "NEW", Some(column.span))
                                 })?;
                             if col_def.is_generated() {
                                 return Err(SqlError::generated_col_value_not_allowed(
@@ -41807,18 +41805,7 @@ impl Session {
                         ..crate::stmt_env::get()
                     });
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
-                    if let Some(ref acct_store) = self.account_store
-                        && let Some(user) = self.config.current_user.as_deref()
-                    {
-                        trigger_access::check_row_access(
-                            acct_store,
-                            (user, &self.config.current_host),
-                            (target_db, &schema.name),
-                            &body,
-                            &trig.body_sql,
-                            self.config.no_backslash_escapes,
-                        )?;
-                    }
+                    self.check_trigger_right(target_db, &schema.name)?;
                     self.active_trigger_ctx = Some(TriggerRowCtx {
                         schema: Arc::clone(schema),
                         timing,
@@ -41861,6 +41848,7 @@ impl Session {
     fn exec_trigger_stmts(&mut self, stmts: &[TriggerStmt<'_>]) -> Result<(), SqlError> {
         for s in stmts {
             self.forget_trigger_warnings();
+            self.check_row_uses(s)?;
             match s {
                 TriggerStmt::Set(items) => {
                     for it in items {
@@ -41918,14 +41906,11 @@ impl Session {
                                         Some(*span),
                                     ));
                                 }
-                                let (col_idx, col_def) =
-                                    schema.find_column(column.name.as_ref()).ok_or_else(|| {
-                                        SqlError::unknown_column(
-                                            &format!("NEW.{}", column.name),
-                                            "field list",
-                                            Some(column.span),
-                                        )
-                                    })?;
+                                let (col_idx, col_def) = schema
+                                    .find_column(column.name.as_ref())
+                                    .ok_or_else(|| {
+                                    SqlError::unknown_column(&column.name, "NEW", Some(column.span))
+                                })?;
                                 if col_def.is_generated() {
                                     return Err(SqlError::generated_col_value_not_allowed(
                                         &col_def.name,
@@ -41972,6 +41957,7 @@ impl Session {
                 } => {
                     let mut matched = false;
                     for (cond, body) in branches {
+                        self.check_row_uses_of(cond)?;
                         self.check_trigger_expr_privileges(cond)?;
                         let env = self.enter_trigger_part(TriggerPart::Condition);
                         let val = self.eval_trigger_scalar_expr(cond, "trigger IF", false)?;
@@ -42000,15 +41986,17 @@ impl Session {
                         Some(e) => {
                             self.check_trigger_expr_privileges(e)?;
                             let v = self.eval_trigger_scalar_expr(e, "SIGNAL", false)?;
+                            let s = value_to_display_string(&v);
                             if matches!(v, Value::Null) {
-                                return Err(SqlError::signal_bad_condition_item_range(
+                                return Err(SqlError::invalid_setting(
                                     "MESSAGE_TEXT",
+                                    &s,
+                                    "",
                                     Some(e.span),
                                 ));
                             }
-                            let s = value_to_display_string(&v);
                             if s.chars().count() > 128 {
-                                return Err(SqlError::signal_bad_condition_item_range(
+                                return Err(SqlError::condition_item_too_long(
                                     "MESSAGE_TEXT",
                                     Some(e.span),
                                 ));
@@ -42025,19 +42013,11 @@ impl Session {
                         Some(e) => {
                             self.check_trigger_expr_privileges(e)?;
                             let v = self.eval_trigger_scalar_expr(e, "SIGNAL", false)?;
-                            let n = value_as_i128(&v).ok_or_else(|| {
-                                SqlError::signal_bad_condition_item_range(
-                                    "MYSQL_ERRNO",
-                                    Some(e.span),
-                                )
-                            })?;
-                            if !(1..=65535).contains(&n) {
-                                return Err(SqlError::signal_bad_condition_item_range(
-                                    "MYSQL_ERRNO",
-                                    Some(e.span),
-                                ));
-                            }
-                            n as u16
+                            let errno = value_as_i128(&v).and_then(|n| u16::try_from(n).ok());
+                            errno.filter(|&n| n > 0).ok_or_else(|| {
+                                let value = value_to_display_string(&v);
+                                SqlError::invalid_setting("MYSQL_ERRNO", &value, "", Some(e.span))
+                            })?
                         }
                         None if is_warning => 1642,
                         None if is_not_found => 1643,

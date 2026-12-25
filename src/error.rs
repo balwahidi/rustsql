@@ -2023,12 +2023,12 @@ impl SqlError {
         )
     }
 
-    pub fn signal_bad_condition_item_range(item: &str, span: Option<Span>) -> Self {
+    pub fn condition_item_too_long(item: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::RangeOverflow,
-            1647,
+            1648,
             "HY000",
-            format!("Value out of range for condition information item '{item}'"),
+            format!("Data too long for condition item '{item}'"),
             span,
         )
     }

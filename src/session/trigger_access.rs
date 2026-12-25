@@ -4,41 +4,29 @@
 
 use super::*;
 
-/// The columns of `NEW` and `OLD` that a body uses and the privilege that each use needs, in the
+/// The columns of `NEW` and `OLD` that a statement uses and the privilege that each use needs, in the
 /// order in which MySQL checks them.
 #[derive(Default)]
 struct RowUses(Vec<(Privilege, String)>);
 
 impl RowUses {
-    fn body(&mut self, stmts: &mut [TriggerStmt<'_>]) {
-        for stmt in stmts {
-            match stmt {
-                TriggerStmt::Set(items) => items.iter_mut().for_each(|item| match item {
-                    TriggerSetTarget::New { column, value, .. } => {
-                        self.expr(value);
-                        self.0.push((Privilege::UPDATE, column.name.to_string()));
-                    }
-                    TriggerSetTarget::UserVar { value, .. } => self.expr(value),
-                    TriggerSetTarget::Old { .. } => {}
-                }),
-                TriggerStmt::If {
-                    branches,
-                    else_body,
-                    ..
-                } => {
-                    for (condition, body) in branches {
-                        self.expr(condition);
-                        self.body(body);
-                    }
-                    self.body(else_body);
+    fn statement_of_body(&mut self, stmt: &mut TriggerStmt<'_>) {
+        match stmt {
+            TriggerStmt::Set(items) => items.iter_mut().for_each(|item| match item {
+                TriggerSetTarget::New { column, value, .. } => {
+                    self.expr(value);
+                    self.0.push((Privilege::UPDATE, column.name.to_string()));
                 }
-                TriggerStmt::Signal {
-                    message_text,
-                    mysql_errno,
-                    ..
-                } => self.exprs(message_text.iter_mut().chain(mysql_errno)),
-                TriggerStmt::Dml(stmt) => self.statement(stmt),
-            }
+                TriggerSetTarget::UserVar { value, .. } => self.expr(value),
+                TriggerSetTarget::Old { .. } => {}
+            }),
+            TriggerStmt::If { .. } => {}
+            TriggerStmt::Signal {
+                message_text,
+                mysql_errno,
+                ..
+            } => self.exprs(message_text.iter_mut().chain(mysql_errno)),
+            TriggerStmt::Dml(stmt) => self.statement(stmt),
         }
     }
 
@@ -160,47 +148,61 @@ impl RowUses {
     }
 }
 
-/// Checks that `user`, the definer, still has `TRIGGER` on `table`.
-fn check_trigger_right(
-    store: &AccountStore,
-    (user, host): (&str, &str),
-    (db, table): (&str, &str),
-) -> Result<(), SqlError> {
-    let required = Privilege::TRIGGER;
-    store.check_privilege(user, host, Some(db), Some(table), required, "TRIGGER")
-}
+impl Session {
+    /// Checks that the definer, who is the current user, still has `TRIGGER` on `table`.
+    pub(super) fn check_trigger_right(&self, db: &str, table: &str) -> Result<(), SqlError> {
+        let (Some(store), Some(user)) = (&self.account_store, self.config.current_user.as_deref())
+        else {
+            return Ok(());
+        };
+        let host = &self.config.current_host;
+        let required = Privilege::TRIGGER;
+        store.check_privilege(user, host, Some(db), Some(table), required, "TRIGGER")
+    }
 
-/// Checks that `user`, the definer, may have a trigger with this body on `db.table`.
-pub(super) fn check_row_access(
-    store: &AccountStore,
-    (user, host): (&str, &str),
-    (db, table): (&str, &str),
-    body: &[TriggerStmt<'_>],
-    _body_sql: &str,
-    _no_backslash_escapes: bool,
-) -> Result<(), SqlError> {
-    check_trigger_right(store, (user, host), (db, table))?;
-    let on_table = store.privileges_on(user, host, Some(db), Some(table));
-    if on_table.contains(Privilege::SELECT | Privilege::UPDATE) {
-        return Ok(());
+    /// Checks the columns of the rows that a statement of the running trigger uses. The parts of
+    /// an `IF` are checked when they run.
+    pub(super) fn check_row_uses(&self, stmt: &TriggerStmt<'_>) -> Result<(), SqlError> {
+        // The walk over the children of an expression wants them mutable.
+        self.check_uses(|uses| uses.statement_of_body(&mut stmt.clone()))
     }
-    let mut uses = RowUses::default();
-    // The walk over the children of an expression wants them mutable.
-    uses.body(&mut body.to_vec());
-    let on_columns = store.column_privileges(user, host, db, table);
-    for (privilege, column) in uses.0 {
-        let allowed = on_table.contains(privilege)
-            || (on_columns.iter()).any(|(name, privs)| {
-                name.eq_ignore_ascii_case(&column) && privs.contains(privilege)
-            });
-        if !allowed {
-            let host = store.client_host(user, host);
-            let command = match privilege == Privilege::UPDATE {
-                true => "UPDATE",
-                false => "SELECT",
-            };
-            return Err(SqlError::column_denied(command, user, host, &column, table));
+
+    /// The same for the condition of an `IF`.
+    pub(super) fn check_row_uses_of(&self, condition: &Expr<'_>) -> Result<(), SqlError> {
+        self.check_uses(|uses| uses.expr(&mut condition.clone()))
+    }
+
+    fn check_uses(&self, collect: impl FnOnce(&mut RowUses)) -> Result<(), SqlError> {
+        let (Some(store), Some(user)) = (&self.account_store, self.config.current_user.as_deref())
+        else {
+            return Ok(());
+        };
+        let (Some(db), Some(rows)) = (self.config.database.as_deref(), &self.active_trigger_ctx)
+        else {
+            return Ok(());
+        };
+        let (host, table) = (&self.config.current_host, &rows.schema.name);
+        let on_table = store.privileges_on(user, host, Some(db), Some(table));
+        if on_table.contains(Privilege::SELECT | Privilege::UPDATE) {
+            return Ok(());
         }
+        let mut uses = RowUses::default();
+        collect(&mut uses);
+        let on_columns = store.column_privileges(user, host, db, table);
+        for (privilege, column) in uses.0 {
+            let allowed = on_table.contains(privilege)
+                || (on_columns.iter()).any(|(name, privs)| {
+                    name.eq_ignore_ascii_case(&column) && privs.contains(privilege)
+                });
+            if !allowed {
+                let host = store.client_host(user, host);
+                let command = match privilege == Privilege::UPDATE {
+                    true => "UPDATE",
+                    false => "SELECT",
+                };
+                return Err(SqlError::column_denied(command, user, host, &column, table));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }

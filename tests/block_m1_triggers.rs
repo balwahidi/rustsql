@@ -1811,7 +1811,7 @@ fn m1_r1_view_checks_omitted_1364_nested_upsert_signal_and_defaults() {
             Value::BigInt(1)
         );
 
-        // #16: SIGNAL '01...' (warning 1642) continues; '02...' default errno 1643; MESSAGE_TEXT NULL/>128 -> 1647.
+        // #16: SIGNAL '01...' (warning 1642) continues; '02...' default errno 1643; MESSAGE_TEXT NULL -> 1231, >128 -> 1648.
         exec_ok(s, "CREATE TABLE sigt (id INT PRIMARY KEY, v INT)");
         exec_ok(
             s,
@@ -1842,7 +1842,7 @@ fn m1_r1_view_checks_omitted_1364_nested_upsert_signal_and_defaults() {
             s,
             "CREATE TRIGGER bi_sig_null BEFORE INSERT ON sigt FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL",
         );
-        assert_err_code(s, "INSERT INTO sigt VALUES (3, 1)", 1647);
+        assert_err_code(s, "INSERT INTO sigt VALUES (3, 1)", 1231);
         exec_ok(s, "DROP TRIGGER bi_sig_null");
 
         let long_msg = "x".repeat(129);
@@ -1852,7 +1852,7 @@ fn m1_r1_view_checks_omitted_1364_nested_upsert_signal_and_defaults() {
                 "CREATE TRIGGER bi_sig_long BEFORE INSERT ON sigt FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{long_msg}'"
             ),
         );
-        assert_err_code(s, "INSERT INTO sigt VALUES (4, 1)", 1647);
+        assert_err_code(s, "INSERT INTO sigt VALUES (4, 1)", 1648);
         exec_ok(s, "DROP TRIGGER bi_sig_long");
 
         // M4: Static validation rejects invalid NEW/OLD inside CTE, derived table, join ON, ORDER BY.
