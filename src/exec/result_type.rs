@@ -81,6 +81,10 @@ impl CommonType {
             },
             // A number and a date have only their text in common.
             ColumnType::Varchar(_) => Self::Text(session_connection_collation(ctx)),
+            ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => {
+                Self::Text(Collation::Binary)
+            }
+            ColumnType::Bit(_) if digits == Digits::OfType => Self::Integer,
             col if col.is_integer() && digits == Digits::OfType => Self::Integer,
             _ => Self::AsIs,
         })
@@ -147,7 +151,7 @@ impl CommonType {
 
 /// Whether a value may have to be converted to the result type.
 pub(super) fn is_converted(val: &EvalValue<'_>) -> bool {
-    is_not_text(val) || matches!(val, EvalValue::Bit { .. })
+    is_not_text(val)
 }
 
 /// Whether a value has to be converted where the result is a string.
@@ -159,15 +163,17 @@ fn is_not_text(val: &EvalValue<'_>) -> bool {
             | EvalValue::Bytes(_)
             | EvalValue::RawStringBytes(_)
             | EvalValue::Json(_)
-            | EvalValue::Bit { .. }
     )
 }
 
-/// Returns the collation of the first string among the `branches`, which makes all results strings.
+/// Returns the collation of the first string among the `branches`, which makes all results strings,
+/// and binary ones next to a `BIT`.
 fn text_result_collation<'e: 'x, 'x>(
     branches: impl Iterator<Item = &'x Expr<'e>>,
     derive: &mut dyn FnMut(&Expr<'_>) -> Result<DerivedCollation, SqlError>,
 ) -> Result<Option<Collation>, SqlError> {
+    let mut found: Option<DerivedCollation> = None;
+    let mut has_bits = false;
     for branch in branches {
         // Literals that are not strings need no lookup, which the interpreter repeats per row.
         // MySQL types a parameter from the other results, so it does not decide the type either.
@@ -182,11 +188,16 @@ fn text_result_collation<'e: 'x, 'x>(
             continue;
         }
         let c = derive(branch)?;
-        if c.coercibility < Coercibility::Numeric {
-            return Ok(Some(c.collation));
+        has_bits |= c.coercibility == Coercibility::Bits;
+        if c.coercibility.is_string() && found.is_none() {
+            found = Some(c);
         }
     }
-    Ok(None)
+    Ok(found.map(|c| match c.coercibility {
+        Coercibility::Explicit => c.collation,
+        _ if has_bits => Collation::Binary,
+        _ => c.collation,
+    }))
 }
 
 /// A number, date or `ENUM` / `SET` member as a string, so that it compares, sorts and groups with
@@ -196,6 +207,9 @@ fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
         return val;
     }
     let text = match val {
+        EvalValue::Bit { value, width } => {
+            return EvalValue::Bytes(Cow::Owned(bit_to_be_bytes(value, width)));
+        }
         EvalValue::Bool(b) => u8::from(b).to_string(),
         EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => label.into_owned(),
         other => eval_value_to_string(&other),

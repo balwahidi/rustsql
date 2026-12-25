@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use super::{EvalCtx, EvalValue, TriBool, convert, eval_truth, eval_value_to_string};
 use crate::ast::{Expr, ExprKind};
-use crate::collation::{Coercibility, Collation, DerivedCollation};
+use crate::collation::{Collation, DerivedCollation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{ColumnType, DecimalVal, parse_date_str, parse_datetime_str, parse_time_str};
 
@@ -127,7 +127,7 @@ impl Operator {
                 collation,
                 coercibility,
             } = operands[i];
-            collation == Collation::Binary && coercibility < Coercibility::Numeric
+            collation == Collation::Binary && coercibility.is_string()
         })
     }
 

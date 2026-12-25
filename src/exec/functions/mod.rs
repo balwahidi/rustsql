@@ -84,11 +84,7 @@ impl ArgType<'_, '_> {
 
 /// Whether a derived collation is that of a binary string, not of a number or `NULL`.
 pub(super) fn is_binary_collation(c: DerivedCollation) -> bool {
-    c.collation == Collation::Binary
-        && !matches!(
-            c.coercibility,
-            Coercibility::Numeric | Coercibility::Ignorable
-        )
+    c.collation == Collation::Binary && c.coercibility.is_string()
 }
 
 /// Column metadata of a result.
@@ -161,7 +157,7 @@ pub(super) fn result_collation(
     for i in (0..argc).filter(|&i| uses(i)) {
         let c = arg(i)?;
         if c.coercibility != Coercibility::Numeric {
-            all = resolve_binary_collation(all, c, None)?;
+            all = resolve_binary_collation(all, c.of_bytes(), None)?;
         }
     }
     Ok(if all.coercibility == Coercibility::Ignorable {
@@ -355,7 +351,7 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
         Ok(self.string_operand(i, v))
     }
 
-    fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
+    pub(super) fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
         let subq = self.subq.as_deref();
         as_string_operand(
             &self.args[i],

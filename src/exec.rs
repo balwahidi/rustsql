@@ -2228,6 +2228,9 @@ fn as_string_operand<'a>(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> EvalValue<'a> {
+    if let EvalValue::Bit { value, width } = v {
+        return EvalValue::Bytes(Cow::Owned(bit_to_be_bytes(value, width)));
+    }
     if !matches!(v, EvalValue::DateTime(_) | EvalValue::Time(_))
         || crate::stmt_env::get().stored_expression
     {
@@ -2280,6 +2283,13 @@ pub fn assigned_value<'a>(
 ) -> EvalValue<'a> {
     if !stores_times_as_text(column) {
         return value;
+    }
+    if let EvalValue::Bit { value: bits, .. } = value {
+        // [`coerce_for_column`] stores those of a column.
+        return match expr.kind {
+            ExprKind::Column { .. } => value,
+            _ => EvalValue::UInt(bits),
+        };
     }
     time_as_text(expr, value, scope, store, ctx, params)
 }
@@ -2434,10 +2444,45 @@ fn push_in_case(out: &mut String, s: &str, upper: bool) {
 /// The string made of the bytes of binary strings. A binary value would be a number to conditions
 /// and arithmetic, as a hexadecimal literal is, which such a string is not.
 fn binary_string(bytes: Vec<u8>) -> EvalValue<'static> {
-    match String::from_utf8(bytes) {
-        Ok(text) => EvalValue::Text(Cow::Owned(text)),
-        Err(err) => EvalValue::RawStringBytes(Cow::Owned(err.into_bytes())),
-    }
+    EvalValue::Bytes(Cow::Owned(bytes))
+}
+
+/// A value as a string of at most `max_len` characters. A binary string that is no text gives
+/// `NULL`, or what comes before the error in a mode that is not strict.
+fn characters_of_bytes(
+    value: EvalValue<'_>,
+    max_len: Option<u32>,
+    ctx: EvalCtx<'_>,
+) -> EvalValue<'static> {
+    let bytes = match &value {
+        EvalValue::Bit { value, width } => Some(Cow::Owned(bit_to_be_bytes(*value, *width))),
+        value => binary_bytes(value).map(Cow::Borrowed),
+    };
+    let s = match bytes {
+        Some(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_owned(),
+            Err(error) => {
+                let (text, rest) = bytes.split_at(error.valid_up_to());
+                let start: String = rest.iter().take(3).map(|b| format!("{b:02X}")).collect();
+                let message = format!("Invalid utf8mb4 character string: '{start}'");
+                ctx.config.functions.warn(1300, message);
+                if ctx.config.strict_mode {
+                    return EvalValue::Null;
+                }
+                String::from_utf8_lossy(text).into_owned()
+            }
+        },
+        None => eval_value_to_string(&value),
+    };
+    let end = max_len.and_then(|n| Some((n, s.char_indices().nth(n as usize)?.0)));
+    EvalValue::Text(Cow::Owned(match end {
+        Some((n, end)) => {
+            let message = format!("Truncated incorrect CHAR({n}) value: '{s}'");
+            ctx.config.functions.warn(1292, message);
+            s[..end].to_owned()
+        }
+        None => s,
+    }))
 }
 
 /// The bytes of a binary string.
@@ -2491,7 +2536,7 @@ impl Joined {
         is_binary: impl FnOnce() -> bool,
     ) {
         match binary_bytes(value) {
-            Some(bytes) if std::str::from_utf8(bytes).is_err() && is_binary() => {
+            Some(bytes) if is_binary() => {
                 if let Self::Text(s) = self {
                     *self = Self::Bytes(std::mem::take(s).into_bytes());
                 }
@@ -3180,6 +3225,8 @@ fn col_def_derived_collation(c: &ColumnDef) -> DerivedCollation {
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
     ) {
         DerivedCollation::new(Collation::Binary, Coercibility::Implicit)
+    } else if matches!(c.col_type, ColumnType::Bit(_)) {
+        DerivedCollation::bits()
     } else {
         DerivedCollation::numeric()
     }
@@ -4103,6 +4150,8 @@ fn default_derived_for_meta(meta: &ColumnMeta, is_untyped_null: bool) -> Derived
             Coercibility::Coercible
         };
         DerivedCollation::new(Collation::Binary, coerc)
+    } else if matches!(meta.col_type, ColumnType::Bit(_)) {
+        DerivedCollation::bits()
     } else {
         DerivedCollation::numeric()
     }
@@ -5783,6 +5832,7 @@ fn coerce_to_column_type(
                         )
                     })?
                 }
+                EvalValue::Bit { value, .. } => value.to_string(),
                 other => eval_value_to_string(&other),
             };
             // MySQL 8.4 strips trailing spaces when storing into CHAR(N).
@@ -5886,8 +5936,9 @@ fn coerce_to_column_type(
                 row_num,
                 strict_mode,
             ),
-            EvalValue::Bit { value, width } => coerce_string_len(
-                Cow::Owned(String::from_utf8_lossy(&bit_to_be_bytes(value, width)).into_owned()),
+            // A `BIT` column is copied as a number.
+            EvalValue::Bit { value, .. } => coerce_string_len(
+                Cow::Owned(value.to_string()),
                 max_chars as usize,
                 col,
                 row_num,
@@ -5913,8 +5964,8 @@ fn coerce_to_column_type(
             | EvalValue::Json(s)
             | EvalValue::Enum { label: s, .. }
             | EvalValue::Set { label: s, .. } => coerce_text(s, col, row_num, strict_mode),
-            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
-                match String::from_utf8(b.into_owned()) {
+            EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) | EvalValue::Bit { .. } => {
+                match String::from_utf8(eval_value_to_bytes(&val).into_owned()) {
                     Ok(s) => coerce_text(Cow::Owned(s), col, row_num, strict_mode),
                     Err(err) if !strict_mode => {
                         let s = String::from_utf8_lossy(err.as_bytes()).into_owned();
@@ -5979,7 +6030,8 @@ fn coerce_to_column_type(
             let bytes = match val {
                 EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
-                other => eval_value_to_string(&other).into_bytes(),
+                // Only here are the bytes of a `BIT` column copied.
+                other => eval_value_to_bytes(&other).into_owned(),
             };
             match lob_max_bytes(col.col_type, col.display_width) {
                 Some(max) if bytes.len() > max as usize => {
@@ -5997,6 +6049,7 @@ fn coerce_to_column_type(
             let mut bytes = match val {
                 EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
+                EvalValue::Bit { value, .. } => value.to_string().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
             let limit = max_bytes as usize;
@@ -6013,6 +6066,7 @@ fn coerce_to_column_type(
             let mut bytes = match val {
                 EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
+                EvalValue::Bit { value, .. } => value.to_string().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
             let limit = fixed_bytes as usize;
@@ -10844,6 +10898,9 @@ fn decimal_precision(d: DecimalVal) -> u8 {
     digits.max(d.scale().max(1)).min(MAX_DECIMAL_PRECISION)
 }
 
+/// The longest `VARBINARY`.
+const MAX_VARBINARY: u32 = 65_535;
+
 fn merge_column_types(types: &[ColumnType]) -> ColumnType {
     if types.is_empty() {
         return ColumnType::BigInt;
@@ -10901,6 +10958,23 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
             })
             .collect();
         return merge_column_types(&numbers);
+    }
+    if types.iter().any(is_bit) {
+        // Next to a string or a date, it is a binary string.
+        let length = |t: &ColumnType| match *t {
+            ColumnType::Bit(n) => n.into(),
+            ColumnType::VarBinary(n) | ColumnType::Binary(n) => n,
+            ColumnType::Varchar(n) | ColumnType::Char(n) => n.saturating_mul(4),
+            _ => 64,
+        };
+        let is_long =
+            |t: &ColumnType| matches!(t, ColumnType::Blob | ColumnType::Text | ColumnType::Json);
+        let longest = types.iter().map(length).max().unwrap_or(1).max(1);
+        return if types.iter().any(is_long) || longest > MAX_VARBINARY {
+            ColumnType::Blob
+        } else {
+            ColumnType::VarBinary(longest)
+        };
     }
     if types.iter().all(|t| {
         matches!(
@@ -12057,9 +12131,10 @@ fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlE
             .map(JsonValue::Int)
             .unwrap_or_else(|_| JsonValue::Double(*u as f64))),
         EvalValue::Year(y) => Ok(JsonValue::Int(i64::from(*y))),
-        EvalValue::Bit { value, .. } => Ok(i64::try_from(*value)
-            .map(JsonValue::Int)
-            .unwrap_or_else(|_| JsonValue::Double(*value as f64))),
+        EvalValue::Bit { value, width } => Ok(JsonValue::String(format!(
+            "base64:type16:{}",
+            functions::encode_base64(&bit_to_be_bytes(*value, *width)).replace('\n', "")
+        ))),
         EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
             Ok(JsonValue::String(label.as_ref().to_owned()))
         }
@@ -12164,10 +12239,10 @@ fn in_list_collation(
     derive: &mut dyn FnMut(&Expr<'_>) -> Result<DerivedCollation, SqlError>,
 ) -> Result<Collation, SqlError> {
     let mut acc = derive(target)?;
-    let mut any_string = acc.coercibility < Coercibility::Numeric;
+    let mut any_string = acc.coercibility.is_string();
     for item in list {
         let c = derive(item)?;
-        any_string |= c.coercibility < Coercibility::Numeric;
+        any_string |= c.coercibility.is_string();
         acc = aggregate_collations(acc, c, Some(span))?;
     }
     if any_string && acc.coercibility == Coercibility::None {
@@ -12230,15 +12305,15 @@ fn derive_collation(
         if d.coercibility >= Coercibility::Numeric {
             conn_coercible()
         } else {
-            d
+            d.of_bytes()
         }
     };
     // Date arithmetic returns text for a text operand and a temporal value otherwise.
     let temporal = |d: DerivedCollation| {
-        if d.coercibility >= Coercibility::Numeric {
-            numeric
-        } else {
+        if d.coercibility.is_string() {
             conn_coercible()
+        } else {
+            numeric
         }
     };
     macro_rules! derive {
@@ -12252,6 +12327,22 @@ fn derive_collation(
             for e in $exprs {
                 let c = derive!(e);
                 acc = aggregate_collations(acc, c, Some(e.span))?;
+            }
+            acc
+        }};
+    }
+    // `IF` and `CASE` keep the bits of a `BIT` if they give nothing else but `NULL`.
+    macro_rules! choice {
+        ($exprs:expr) => {{
+            let mut acc = ignorable;
+            let mut has_number = false;
+            for e in $exprs {
+                let c = derive!(e);
+                has_number |= c.coercibility == Coercibility::Numeric;
+                acc = aggregate_collations(acc, c, Some(e.span))?;
+            }
+            if has_number && acc.coercibility == Coercibility::Bits {
+                acc = numeric;
             }
             acc
         }};
@@ -12300,11 +12391,16 @@ fn derive_collation(
         }),
         ExprKind::AssignUserVar { value, .. } => {
             let assigned = derive!(value);
-            Ok(if assigned.coercibility == Coercibility::Numeric {
-                numeric
-            } else {
-                conn_coercible()
-            })
+            Ok(
+                if matches!(
+                    assigned.coercibility,
+                    Coercibility::Numeric | Coercibility::Bits
+                ) {
+                    numeric
+                } else {
+                    conn_coercible()
+                },
+            )
         }
         ExprKind::CurrentUser => Ok(DerivedCollation {
             collation: session_connection_collation(ctx),
@@ -12387,7 +12483,7 @@ fn derive_collation(
             when_clauses,
             else_expr,
             ..
-        } => Ok(aggregate!(
+        } => Ok(choice!(
             when_clauses
                 .iter()
                 .map(|(_, then_e)| then_e)
@@ -12411,8 +12507,11 @@ fn derive_collation(
                 });
             };
             match func {
-                ScalarFunc::Coalesce | ScalarFunc::IfNull => Ok(aggregate!(args)),
-                ScalarFunc::If => Ok(aggregate!(args.iter().skip(1))),
+                ScalarFunc::Coalesce | ScalarFunc::IfNull => Ok(match aggregate!(args) {
+                    d if d.coercibility == Coercibility::Bits => numeric,
+                    d => d,
+                }),
+                ScalarFunc::If => Ok(choice!(args.iter().skip(1))),
                 ScalarFunc::NullIf => Ok(derive!(first)),
                 ScalarFunc::Concat | ScalarFunc::ConcatWs => Ok(text(aggregate!(args))),
                 ScalarFunc::Lower
@@ -13252,18 +13351,7 @@ fn eval_cast_value(
             }
             Ok(EvalValue::Bytes(Cow::Owned(bytes)))
         }
-        CastType::Char(max_len) => {
-            let s = eval_value_to_string(&val);
-            let out = match max_len.and_then(|n| Some((n, s.char_indices().nth(n as usize)?.0))) {
-                Some((n, end)) => {
-                    let message = format!("Truncated incorrect CHAR({n}) value: '{s}'");
-                    ctx.config.functions.warn(1292, message);
-                    s[..end].to_owned()
-                }
-                None => s,
-            };
-            Ok(EvalValue::Text(Cow::Owned(out)))
-        }
+        CastType::Char(max_len) => Ok(characters_of_bytes(val, max_len, ctx)),
         CastType::Date => Ok(functions::datetime::cast_date(&val, ctx)),
         CastType::DateTime(fsp) => Ok(functions::datetime::cast_datetime(&val, fsp, ctx)),
         CastType::Json => match &val {
@@ -15690,8 +15778,9 @@ fn eval_scalar_func_loosely<'a>(
             {
                 return Ok(EvalValue::Null);
             }
-            let s = eval_value_to_string(&s_val);
-            let delim = eval_value_to_string(&d_val);
+            let is_binary = binary_bytes(&s_val).is_some();
+            let s = characters(&s_val, is_binary);
+            let delim = characters(&d_val, is_binary);
             let count = call.integer(2, &c_val);
             if delim.is_empty() || count == 0 {
                 return Ok(EvalValue::Text(Cow::Owned(String::new())));
@@ -15720,7 +15809,7 @@ fn eval_scalar_func_loosely<'a>(
                 }
                 s[start..].to_owned()
             };
-            Ok(EvalValue::Text(Cow::Owned(out)))
+            Ok(string_of_characters(out, is_binary))
         }
         ScalarFunc::Abs => {
             let v = call.value(0)?;
@@ -15962,7 +16051,10 @@ fn eval_scalar_func_loosely<'a>(
         }
         ScalarFunc::Version => Ok(EvalValue::Text(Cow::Borrowed(SERVER_VERSION))),
         ScalarFunc::Hex => {
-            let v = call.text_value(0)?;
+            let v = match call.value(0)? {
+                bits @ EvalValue::Bit { .. } => bits,
+                v => call.string_operand(0, v),
+            };
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Text(Cow::Owned(format!("{:X}", n as u64)))),
@@ -16933,7 +17025,7 @@ fn apply_to_operand<'a>(
                     eval_value_to_bytes(&value).into_owned(),
                 )))
             } else {
-                Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&value))))
+                Ok(characters_of_bytes(value, None, ctx))
             }
         }
         // `+x` is `x`, except that an `ENUM` or a `SET` becomes its number.
@@ -16986,7 +17078,7 @@ fn apply_to_operand<'a>(
             EvalValue::Text(Cow::Borrowed(s)) => Ok(EvalValue::Bytes(Cow::Borrowed(s.as_bytes()))),
             EvalValue::Text(Cow::Owned(s)) => Ok(EvalValue::Bytes(Cow::Owned(s.into_bytes()))),
             other => Ok(EvalValue::Bytes(Cow::Owned(
-                eval_value_to_string(&other).into_bytes(),
+                eval_value_to_bytes(&other).into_owned(),
             ))),
         },
         ExprKind::Cast {
@@ -17740,15 +17832,21 @@ fn eval_group_concat(
     // Bytes of `entries`, if they stay in this order and all of them are used.
     let mut length = 0;
     let mut entries = Vec::with_capacity(group_rows.len());
-    let mut distinct_colls = Vec::new();
-    if distinct {
-        for expr in exprs {
-            let derived = operand_collation(expr, scope, None, ctx, params, &mut subq)?;
-            distinct_colls.push(derived.collation);
-        }
+    let mut collations = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        collations.push(operand_collation(
+            expr, scope, None, ctx, params, &mut subq,
+        )?);
     }
+    let is_binary = is_binary_string_together(&collations);
     let mut order_exprs = Vec::with_capacity(order_by.len());
     let mut dirs = Vec::with_capacity(order_by.len());
+    // MySQL gives the values of a `DISTINCT` in their own order.
+    if distinct && order_by.is_empty() {
+        order_exprs.extend(exprs);
+        dirs.extend(collations.iter().map(|c| (SortDirection::Asc, c.collation)));
+    }
+    let is_sorted = !dirs.is_empty() || !order_by.is_empty();
     for ob in order_by {
         let key = match ob.expr.kind {
             ExprKind::IntLit(n) if n >= 1 && (n as usize) <= exprs.len() => &exprs[n as usize - 1],
@@ -17764,8 +17862,8 @@ fn eval_group_concat(
         if (row_idx & 0xFF) == 0 {
             ctx.check_cancelled()?;
         }
-        let mut item = String::new();
-        let mut parts = Vec::with_capacity(distinct_colls.len());
+        let mut item = Vec::new();
+        let mut parts = Vec::with_capacity(collations.len());
         let mut has_null = false;
         for (idx, e) in exprs.iter().enumerate() {
             let v = eval_expr_with_upsert(
@@ -17783,17 +17881,20 @@ fn eval_group_concat(
                 has_null = true;
                 break;
             }
-            let v = subq_string_operand(e, v, scope, None, ctx, params, &subq);
-            let part = eval_value_to_string(&v);
-            item.push_str(&part);
+            let v = match v {
+                EvalValue::Bit { value, .. } if is_sorted => EvalValue::UInt(value),
+                v => subq_string_operand(e, v, scope, None, ctx, params, &subq),
+            };
+            let from = item.len();
+            append_concatenated(&v, is_binary, &mut item);
             if distinct {
-                parts.push(distinct_colls[idx].sort_key(&part).into_owned());
+                parts.push(sort_key_of_bytes(collations[idx].collation, &item[from..]));
             }
         }
         if has_null {
             continue;
         }
-        let mut keys = Vec::with_capacity(order_by.len());
+        let mut keys = Vec::with_capacity(order_exprs.len());
         for &key_expr in &order_exprs {
             let k = eval_projected_with_subq(
                 key_expr,
@@ -17807,7 +17908,7 @@ fn eval_group_concat(
             )?;
             keys.push(k);
         }
-        if order_by.is_empty() && !distinct {
+        if !is_sorted {
             // The rest will be cut off.
             if length > max_length {
                 continue;
@@ -17825,46 +17926,92 @@ fn eval_group_concat(
         return Ok(EvalValue::Null);
     }
 
-    if !order_by.is_empty() && entries.len() > 1 {
+    if is_sorted && entries.len() > 1 {
         entries.sort_by(|a, b| compare_order_keys(&a.2, &b.2, &dirs));
     }
 
-    let sep = separator.unwrap_or(",");
-    let mut out = String::new();
+    let sep = separator.unwrap_or(",").as_bytes();
+    let mut out = Vec::new();
     let mut first = true;
     if distinct {
         let mut seen = HashSet::with_capacity(entries.len());
         for (item, parts, _) in entries {
             if seen.insert(parts) {
                 if !first {
-                    out.push_str(sep);
+                    out.extend_from_slice(sep);
                 }
-                out.push_str(&item);
+                out.extend_from_slice(&item);
                 first = false;
             }
         }
     } else {
         for (item, _, _) in entries {
             if !first {
-                out.push_str(sep);
+                out.extend_from_slice(sep);
             }
-            out.push_str(&item);
+            out.extend_from_slice(&item);
             first = false;
         }
     }
-    if cut_group_concat(&mut out, crate::stmt_env::get().group_concat_max_len) {
+    if cut_group_concat(&mut out, is_binary, max_length) {
         crate::stmt_env::warn(1260, "Row was cut by GROUP_CONCAT()");
     }
-    Ok(EvalValue::Text(Cow::Owned(out)))
+    Ok(value_to_eval(&concatenated(out, is_binary)).into_owned())
 }
 
-/// Cuts a `GROUP_CONCAT` that is too long. Returns whether it was.
-fn cut_group_concat(text: &mut String, max_len: usize) -> bool {
-    let is_long = text.len() > max_len;
-    if is_long {
-        text.truncate(text.floor_char_boundary(max_len));
+/// Whether strings of these collations are a binary string together, and not only numbers.
+fn is_binary_string_together(collations: &[DerivedCollation]) -> bool {
+    let mut together = DerivedCollation::ignorable();
+    for &collation in collations {
+        match aggregate_collations(together, collation, None) {
+            Ok(c) => together = c,
+            Err(_) => return false,
+        }
     }
-    is_long
+    functions::is_binary_collation(together.of_bytes())
+}
+
+/// Appends a value as `GROUP_CONCAT` shows it. The result is text unless it `is_binary`.
+fn append_concatenated(value: &EvalValue<'_>, is_binary: bool, out: &mut Vec<u8>) {
+    if is_binary {
+        out.extend_from_slice(&eval_value_to_bytes(value));
+    } else {
+        out.extend_from_slice(eval_value_text(value).as_bytes());
+    }
+}
+
+/// The key that sorts a part of a `GROUP_CONCAT`.
+fn sort_key_of_bytes(collation: Collation, part: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(part) {
+        Ok(text) => collation.sort_key(text).into_owned(),
+        Err(_) => part.to_vec(),
+    }
+}
+
+/// What `GROUP_CONCAT` gives.
+fn concatenated(bytes: Vec<u8>, is_binary: bool) -> Value {
+    if is_binary {
+        return Value::Bytes(bytes.into_boxed_slice());
+    }
+    Value::Text(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
+}
+
+/// Cuts a `GROUP_CONCAT` that is too long, between two characters unless it `is_binary`. Returns
+/// whether it was.
+fn cut_group_concat(bytes: &mut Vec<u8>, is_binary: bool, max_len: usize) -> bool {
+    if bytes.len() <= max_len {
+        return false;
+    }
+    let mut end = max_len;
+    // The first byte of a character is none of these.
+    while !is_binary && end > 0 && bytes[end] & 0xC0 == 0x80 {
+        end -= 1;
+    }
+    bytes.truncate(end);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -27365,6 +27512,10 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
         ColumnType::Time | ColumnType::Year | ColumnType::Enum | ColumnType::Set => val,
         ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => match val {
             Value::Bytes(_) => val,
+            // The digits of the number, unlike in an expression.
+            Value::Bit { value, .. } => {
+                Value::Bytes(value.to_string().into_bytes().into_boxed_slice())
+            }
             other => Value::Bytes(
                 eval_value_to_string(&value_to_eval(&other))
                     .into_bytes()

@@ -1229,10 +1229,7 @@ pub fn format_sql_literal(val: &Value) -> String {
         Value::DateTime(us) => format!("'{}'", format_datetime(*us)),
         Value::Time(us) => format!("'{}'", format_time(*us)),
         Value::Year(y) => format!("{y:04}"),
-        Value::Bit { value, width } => {
-            let w = (*width).clamp(1, 64) as usize;
-            format!("b'{value:0w$b}'")
-        }
+        Value::Bit { value, .. } => format!("b'{value:b}'"),
         Value::Enum { label, .. } => escape_sql_str(label),
         Value::Set { label, .. } => escape_sql_str(label),
         Value::Text(s) => escape_sql_str(s),

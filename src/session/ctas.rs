@@ -433,7 +433,11 @@ fn derive_column(
         };
         return DerivedColumn { column, default };
     }
-    let mut col_type = meta.col_type;
+    // A computed column does not pad its values.
+    let mut col_type = match meta.col_type {
+        ColumnType::Char(length) => ColumnType::Varchar(length),
+        other => other,
+    };
     let selected = match query {
         QueryBody::Select(select) => match select.projection.get(position) {
             Some(SelectProjectionItem::Expr { expr, .. }) => Some(&expr.kind),
@@ -442,22 +446,15 @@ fn derive_column(
         QueryBody::Union(_) => None,
     };
     let mut enum_values = Vec::new();
-    let mut is_copied = false;
     let mut collation = Collation::from_wire_id(meta.collation_id);
-    if let Some(column) = shape.as_ref().and_then(|s| s.copied_column(col_type)) {
+    if let Some(column) = shape.as_ref().and_then(|s| s.copied_column(meta.col_type)) {
         col_type = column.col_type;
         enum_values.clone_from(&column.enum_values);
         collation = Some(column.collation);
-        is_copied = true;
     } else if let Some(shape) = shape
         && let Some(computed) = shape.column_type(col_type, selected)
     {
         col_type = computed;
-    }
-    if let ColumnType::Char(length) = col_type
-        && !is_copied
-    {
-        col_type = ColumnType::Varchar(length);
     }
     if enum_values.is_empty() && matches!(col_type, ColumnType::Enum | ColumnType::Set) {
         // Nothing says which members a computed column has, as that of a `UNION`.

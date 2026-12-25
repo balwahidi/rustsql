@@ -1044,10 +1044,11 @@ enum Node<'e> {
     Call(Box<FuncCall<'e>>),
     /// A function call that needs less than that.
     Native(Box<Native<'e>>, Span),
-    /// A date and time as a string with this many fraction digits. Other values stay as they are.
+    /// A date and time as a string with this many fraction digits, unless there is no number of
+    /// them, and a `BIT` as its bytes. Other values stay as they are.
     TimeText {
         node: Box<Node<'e>>,
-        fsp: u8,
+        fsp: Option<u8>,
         is_binary: bool,
     },
     /// An operand whose string is read as a number.
@@ -1335,10 +1336,14 @@ impl EvalValue<'_> {
 }
 
 /// See [`Node::TimeText`].
-fn time_as_text(value: EvalValue<'_>, fsp: u8, is_binary: bool) -> EvalValue<'_> {
-    if !matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)) {
-        return value;
+fn time_as_text(value: EvalValue<'_>, fsp: Option<u8>, is_binary: bool) -> EvalValue<'_> {
+    if let EvalValue::Bit { value, width } = value {
+        return EvalValue::Bytes(Cow::Owned(bit_to_be_bytes(value, width)));
     }
+    let Some(fsp) = fsp.filter(|_| matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)))
+    else {
+        return value;
+    };
     let text = temporal_text(&value, fsp);
     if is_binary {
         EvalValue::Bytes(Cow::Owned(text.into_bytes()))
@@ -2372,27 +2377,32 @@ impl<'c> Compiler<'c> {
     fn string_operand<'e>(&self, expr: &Expr<'_>, node: Node<'e>, is_binary: bool) -> Node<'e> {
         let is_other_column = matches!(
             self.column_type(&node),
-            Some(t) if !matches!(t, ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time)
+            Some(t) if !matches!(
+                t,
+                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time | ColumnType::Bit(_)
+            )
         );
         let is_text = matches!(
             &node,
             Node::Call(call) if matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower)
         );
-        if is_other_column || is_text || stmt_env::get().stored_expression {
+        if is_other_column || is_text {
             return node;
         }
         let outer = self.env.outer.map(OuterScope::Ctx);
-        let fsp = infer_expr_temporal_fsp(
-            expr,
-            Some(self.env.scope),
-            None,
-            None,
-            outer.as_ref(),
-            None,
-            Some(self.env.ctx),
-            self.env.params,
-            0,
-        );
+        let fsp = (!stmt_env::get().stored_expression).then(|| {
+            infer_expr_temporal_fsp(
+                expr,
+                Some(self.env.scope),
+                None,
+                None,
+                outer.as_ref(),
+                None,
+                Some(self.env.ctx),
+                self.env.params,
+                0,
+            )
+        });
         match node {
             Node::Const(value) => Node::Const(time_as_text(value, fsp, is_binary)),
             node => Node::TimeText {

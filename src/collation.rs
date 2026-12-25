@@ -324,8 +324,30 @@ pub enum Coercibility {
     Implicit = 2,
     SysConst = 3,
     Coercible = 4,
-    Numeric = 5,
-    Ignorable = 6,
+    /// A `BIT` column: a number next to numbers, a binary string next to strings.
+    Bits = 5,
+    Numeric = 6,
+    Ignorable = 7,
+}
+
+impl Coercibility {
+    /// The value of `COERCIBILITY()`.
+    pub const fn level(self) -> u8 {
+        match self {
+            Self::Explicit => 0,
+            Self::None => 1,
+            Self::Implicit | Self::Bits => 2,
+            Self::SysConst => 3,
+            Self::Coercible => 4,
+            Self::Numeric => 5,
+            Self::Ignorable => 6,
+        }
+    }
+
+    /// Whether the value is a string wherever it stands.
+    pub const fn is_string(self) -> bool {
+        !matches!(self, Self::Bits | Self::Numeric | Self::Ignorable)
+    }
 }
 
 /// Derived collation attached to an expression during semantic analysis.
@@ -340,6 +362,22 @@ impl DerivedCollation {
         Self {
             collation,
             coercibility,
+        }
+    }
+
+    /// That of a `BIT` column.
+    pub const fn bits() -> Self {
+        Self {
+            collation: Collation::Binary,
+            coercibility: Coercibility::Bits,
+        }
+    }
+
+    /// A `BIT` column as the binary string that it is next to a string.
+    pub const fn of_bytes(self) -> Self {
+        match self.coercibility {
+            Coercibility::Bits => Self::new(Collation::Binary, Coercibility::Implicit),
+            _ => self,
         }
     }
 
@@ -379,6 +417,10 @@ pub fn aggregate_collations(
     if a.coercibility == Coercibility::Numeric {
         return Ok(b);
     }
+    if a.coercibility == Coercibility::Bits && b.coercibility == Coercibility::Bits {
+        return Ok(a);
+    }
+    let (a, b) = (a.of_bytes(), b.of_bytes());
 
     match a.coercibility.cmp(&b.coercibility) {
         Ordering::Less => Ok(a),
@@ -451,7 +493,7 @@ const fn coercibility_name(c: Coercibility) -> &'static str {
     match c {
         Coercibility::Explicit => "EXPLICIT",
         Coercibility::None => "NONE",
-        Coercibility::Implicit => "IMPLICIT",
+        Coercibility::Implicit | Coercibility::Bits => "IMPLICIT",
         Coercibility::SysConst => "SYSCONST",
         Coercibility::Coercible => "COERCIBLE",
         Coercibility::Numeric => "NUMERIC",

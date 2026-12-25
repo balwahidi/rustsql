@@ -1,7 +1,7 @@
 //! `GROUP_CONCAT` while the rows of a query come in. Only the text that each row adds is kept, with
 //! the key that puts it in order; the texts of a group are joined when all rows have been read.
 
-use std::fmt::Write;
+use std::io::Write;
 
 use super::*;
 use crate::exec::sort::{KeyMaker, Run, SortTerm};
@@ -10,6 +10,8 @@ use crate::exec::sort::{KeyMaker, Run, SortTerm};
 pub(super) struct Concat<'e> {
     pub(super) expr: &'e Expr<'e>,
     parts: Vec<(Node<'e>, Collation)>,
+    /// Whether the result is a binary string.
+    is_binary: bool,
     distinct: bool,
     order: Vec<(Node<'e>, Span)>,
     terms: Vec<SortTerm>,
@@ -36,16 +38,31 @@ impl<'e> Concat<'e> {
             let derived = env.collation(e).ok()?;
             Some(derived.collation)
         };
+        let is_sorted = *distinct || !order_by.is_empty();
         let parts = exprs
             .iter()
             .map(|e| {
-                let node = compiler.string_operand(e, compiler.node(e)?, false);
+                let node = compiler.node(e)?;
+                let node = match compiler.column_type(&node) {
+                    // They are numbers here.
+                    Some(ColumnType::Bit(_)) if is_sorted => return None,
+                    _ => compiler.string_operand(e, node, false),
+                };
                 Some((node, collation(e)?))
             })
             .collect::<Option<Vec<_>>>()?;
+        let derived = exprs.iter().map(|e| env.collation(e).ok());
+        let derived = derived.collect::<Option<Vec<_>>>()?;
         let mut order = Vec::with_capacity(order_by.len());
         let mut terms = Vec::with_capacity(order_by.len());
         let mut first_stands = true;
+        // MySQL gives the values of a `DISTINCT` in their own order.
+        if *distinct && order_by.is_empty() {
+            for expr in exprs {
+                terms.push((SortDirection::Asc, collation(expr)?));
+                order.push((compiler.node(expr)?, expr.span));
+            }
+        }
         for item in order_by {
             let position = match item.expr.kind {
                 ExprKind::IntLit(n) => usize::try_from(n).ok().and_then(|n| n.checked_sub(1)),
@@ -66,6 +83,7 @@ impl<'e> Concat<'e> {
         Some(Self {
             expr,
             parts,
+            is_binary: is_binary_string_together(&derived),
             distinct: *distinct,
             order,
             terms,
@@ -90,7 +108,7 @@ pub(super) struct Texts<'p, 'e> {
     concat: &'p Concat<'e>,
     maker: KeyMaker<'p>,
     entries: Vec<Entry>,
-    texts: String,
+    texts: Vec<u8>,
     keys: Vec<u8>,
     /// Bytes that each group has so far, if its texts are in their final order.
     lengths: Option<Vec<usize>>,
@@ -104,7 +122,7 @@ pub(super) struct Texts<'p, 'e> {
     /// Whether `numbers` is in use.
     has_numbers: Option<bool>,
     /// The text and the key of the row at hand.
-    text: String,
+    text: Vec<u8>,
     key: Vec<u8>,
     memory: Charge,
 }
@@ -122,7 +140,7 @@ impl<'p, 'e> Texts<'p, 'e> {
             concat,
             maker: KeyMaker::new(&concat.terms),
             entries: Vec::new(),
-            texts: String::new(),
+            texts: Vec::new(),
             keys: Vec::new(),
             lengths: in_order.then(Vec::new),
             max_length: stmt_env::get().group_concat_max_len,
@@ -130,7 +148,7 @@ impl<'p, 'e> Texts<'p, 'e> {
             numbers: FastSet::default(),
             others: KeyTable::default(),
             has_numbers: None,
-            text: String::new(),
+            text: Vec::new(),
             key: Vec::new(),
             memory: memory_charge(ctx),
         }
@@ -186,12 +204,15 @@ impl<'p, 'e> Texts<'p, 'e> {
                 }
             }
             let from = self.text.len();
-            append_text(&value, &mut self.text);
+            append_text(&value, concat.is_binary, &mut self.text);
             if concat.distinct && number.is_none() {
                 if self.key.is_empty() {
                     self.key.extend_from_slice(&group.to_ne_bytes());
                 }
-                append_bytes(&collation.sort_key(&self.text[from..]), &mut self.key);
+                append_bytes(
+                    &sort_key_of_bytes(*collation, &self.text[from..]),
+                    &mut self.key,
+                );
             }
         }
         if checks_now && number.is_none() {
@@ -214,7 +235,7 @@ impl<'p, 'e> Texts<'p, 'e> {
         if concat.distinct && !concat.first_stands {
             self.keys.extend_from_slice(&self.key);
         }
-        self.texts.push_str(&self.text);
+        self.texts.extend_from_slice(&self.text);
         self.entries.push(Entry {
             group,
             text: self.texts.len(),
@@ -303,7 +324,7 @@ impl<'p, 'e> Texts<'p, 'e> {
                     *place = entry;
                 }
             }
-            let mut out = String::new();
+            let mut out = Vec::new();
             for (nth, &entry) in members.iter().enumerate() {
                 let Entry {
                     text,
@@ -316,31 +337,27 @@ impl<'p, 'e> Texts<'p, 'e> {
                     continue;
                 }
                 if nth > 0 {
-                    out.push_str(concat.separator);
+                    out.extend_from_slice(concat.separator.as_bytes());
                 }
-                out.push_str(&texts[start(entry).map_or(0, |e| e.text)..text]);
+                out.extend_from_slice(&texts[start(entry).map_or(0, |e| e.text)..text]);
                 row_number += 1;
-                if cut_group_concat(&mut out, self.max_length) {
+                if cut_group_concat(&mut out, concat.is_binary, self.max_length) {
                     let message = format!("Row {row_number} was cut by GROUP_CONCAT()");
                     joined.cut.push((i, message));
                     break;
                 }
             }
-            joined.values.push(Value::Text(out));
+            joined.values.push(concatenated(out, concat.is_binary));
         }
         Ok(joined)
     }
 }
 
-/// Appends a value as `GROUP_CONCAT` shows it.
-fn append_text(value: &EvalValue<'_>, out: &mut String) {
-    match value {
-        EvalValue::Text(s) => out.push_str(s),
-        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => out.push_str(label),
-        value => match int_constant(value).map(i64::try_from) {
-            // Writing to a string cannot fail.
-            Some(Ok(n)) => drop(write!(out, "{n}")),
-            _ => out.push_str(&eval_value_to_string(value)),
-        },
+/// [`append_concatenated`], faster for a number.
+fn append_text(value: &EvalValue<'_>, is_binary: bool, out: &mut Vec<u8>) {
+    match int_constant(value).map(i64::try_from) {
+        // Writing to a vector cannot fail.
+        Some(Ok(n)) => drop(write!(out, "{n}")),
+        _ => append_concatenated(value, is_binary, out),
     }
 }

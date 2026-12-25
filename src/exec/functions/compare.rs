@@ -62,7 +62,7 @@ fn kind_of(args: &[ArgType<'_, '_>]) -> Kind {
     };
     if typed().any(text) {
         return Kind::Text {
-            binary: typed().any(|a| a.is_binary()),
+            binary: typed().any(|a| a.is_binary() || matches!(a.col, ColumnType::Bit(_))),
         };
     }
     if typed().any(|a| is_approximate_type(a.col)) {

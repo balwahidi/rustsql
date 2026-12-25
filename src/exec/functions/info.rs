@@ -46,7 +46,7 @@ fn described(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<(&'static str, i128)
     let coercibility = match arg.kind {
         ExprKind::NullLit => 6,
         ExprKind::UserVar(_) => 2,
-        _ => collation.coercibility as i128,
+        _ => collation.coercibility.level().into(),
     };
     Ok((collation.collation.name(), coercibility))
 }
