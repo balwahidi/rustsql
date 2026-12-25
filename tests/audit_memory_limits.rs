@@ -45,6 +45,7 @@ fn no_query_holds_more_than_its_limit() {
     let server = LoopbackServer::bind(config()).unwrap();
     let mut client = root(&server);
     fill(&mut client);
+    client.ok("SET group_concat_max_len = 100000000");
     let mb = "REPEAT('a', 1000000)";
     let ten = |f: &str| format!("{f}({})", [mb; 10].join(", "));
     let queries = [

@@ -23,7 +23,7 @@ use crate::catalog::{
     legacy_collation as legacy_collation_of,
 };
 use crate::collation::Collation;
-use crate::error::{Span, SqlError};
+use crate::error::{ErrorCategory, Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
 use crate::types::{ColumnType, LOB_LONG, LOB_MEDIUM, LOB_PLAIN, LOB_TINY, lob_class_for};
@@ -68,11 +68,30 @@ pub fn parse_statement_with_param_count<'a>(
         return Err(SqlError::packet_too_large(config.max_sql_bytes));
     }
 
+    let (stmt, parser) = parse_whole(sql, config)?;
+    STATEMENT_HEIGHT.set(parser.peak);
+    Ok((stmt, parser.next_placeholder))
+}
+
+/// Whether `sql`, which is not the statement that runs, can be parsed. It may have no parameters.
+pub(crate) fn check_statement(sql: &str, config: &SessionConfig) -> Result<(), SqlError> {
+    let (_, parser) = parse_whole(sql, config)?;
+    if parser.next_placeholder == 0 {
+        return Ok(());
+    }
+    let mut parser = Parser::new(sql, config)?;
+    while !matches!(parser.current.kind, TokenKind::Question) {
+        parser.advance()?;
+    }
+    Err(parser.unexpected_token("a value"))
+}
+
+fn parse_whole<'a>(
+    sql: &'a str,
+    config: &SessionConfig,
+) -> Result<(Statement<'a>, Parser<'a>), SqlError> {
     let mut parser = Parser::new(sql, config)?;
     let stmt = parser.parse_stmt()?;
-    if parser.found_rows_counts > usize::from(queries::counts_found_rows(&stmt)) {
-        return Err(queries::misplaced_found_rows());
-    }
 
     // Allow at most one optional trailing semicolon.
     if matches!(parser.current.kind, TokenKind::Semicolon) {
@@ -82,9 +101,7 @@ pub fn parse_statement_with_param_count<'a>(
     if !matches!(parser.current.kind, TokenKind::Eof) {
         return Err(parser.unexpected_token("end of statement"));
     }
-
-    STATEMENT_HEIGHT.set(parser.peak);
-    Ok((stmt, parser.next_placeholder))
+    Ok((stmt, parser))
 }
 
 /// Maximum byte length allowed for internally stored & expanded catalog SQL
@@ -148,7 +165,7 @@ pub(crate) fn parse_view_body<'a>(
         ));
     }
     let mut parser = Parser::stored(sql, config)?;
-    let body = parser.parse_query_body()?;
+    let body = parser.parse_main_query()?;
     if matches!(parser.current.kind, TokenKind::Semicolon) {
         parser.advance()?;
     }
@@ -237,8 +254,13 @@ struct Parser<'a> {
     joined_literal: Option<(usize, Cow<'a, str>)>,
     /// The next `SELECT` is the statement itself, which may say `INTO`.
     into_allowed: bool,
-    /// How many `SELECT`s say `SQL_CALC_FOUND_ROWS`.
-    found_rows_counts: usize,
+    /// The next `SELECT` is the first of the statement's own query, the only one that may have
+    /// `SQL_CALC_FOUND_ROWS`.
+    is_first_select: bool,
+    /// `default_week_format`, which a `WEEK(d)` gets as its mode, unless this is a stored text.
+    week_format: Option<u8>,
+    /// Where each such `WEEK(d)` ends.
+    weeks: Vec<usize>,
     /// A `WITH` list read before it was known what it introduces.
     pending_ctes: Option<Vec<CteDef<'a>>>,
     /// The `WINDOW` clause of the `SELECT` parsed last, for its `ORDER BY`.
@@ -283,7 +305,9 @@ impl<'a> Parser<'a> {
     }
 
     fn new(sql: &'a str, config: &SessionConfig) -> Result<Self, SqlError> {
-        Self::with_modes(sql, config, config.ansi_quotes, config.pipes_as_concat)
+        let mut parser = Self::with_modes(sql, config, config.ansi_quotes, config.pipes_as_concat)?;
+        parser.week_format = Some(config.var_u64("default_week_format") as u8);
+        Ok(parser)
     }
 
     fn with_modes(
@@ -296,7 +320,9 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             into_allowed: false,
-            found_rows_counts: 0,
+            is_first_select: false,
+            week_format: None,
+            weeks: Vec::new(),
             pending_ctes: None,
             real_as_float: config.has_mode(crate::session::sysvars::MODE_REAL_AS_FLOAT),
             windows: Vec::new(),
@@ -406,6 +432,8 @@ impl<'a> Parser<'a> {
             // Stage 7:
             TokenKind::At => "'@'".to_string(),
             TokenKind::Dot => "'.'".to_string(),
+            TokenKind::LBrace => "'{'".to_string(),
+            TokenKind::RBrace => "'}'".to_string(),
             TokenKind::ColonEq => "':='".to_string(),
             TokenKind::AndAnd => "'&&'".to_string(),
             TokenKind::PipePipe => "'||'".to_string(),
@@ -543,7 +571,7 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("HANDLER") => {
                 Err(self.unsupported_statement("HANDLER", self.current.span))
             }
-            TokenKind::LParen => match self.parse_query_body()? {
+            TokenKind::LParen => match self.parse_main_query()? {
                 QueryBody::Select(s) => Ok(Statement::Select(s)),
                 QueryBody::Union(u) => Ok(Statement::Union(u)),
             },
@@ -710,7 +738,7 @@ impl<'a> Parser<'a> {
             || self.at_query_start()
             || matches!(self.current.kind, TokenKind::LParen)
         {
-            let mut q = self.parse_query_body()?;
+            let mut q = self.parse_main_query()?;
             if let QueryBody::Select(select) = &mut q {
                 // MySQL takes any name here.
                 select.lock_of.clear();
@@ -1270,7 +1298,7 @@ impl<'a> Parser<'a> {
         let query_start = self.current.span.start;
         let started_in_exec_comment = self.lexer.in_exec_comment();
         let placeholders_before = self.next_placeholder;
-        let query = self.parse_query_body()?;
+        let query = self.parse_main_query()?;
         if self.next_placeholder > placeholders_before {
             return Err(SqlError::view_select_variable(Some(start_span)));
         }
@@ -2322,6 +2350,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query_term(&mut self) -> Result<(QueryBody<'a>, bool), SqlError> {
+        if self.is_kw("VALUES") || self.is_kw("TABLE") {
+            self.is_first_select = false;
+        }
         if matches!(self.current.kind, TokenKind::LParen) {
             let open = self.advance()?;
             self.enter_nesting(open.span)?;
@@ -2476,6 +2507,7 @@ impl<'a> Parser<'a> {
 
     fn parse_select_core(&mut self, parse_tail: bool) -> Result<SelectStmt<'a>, SqlError> {
         let into_allowed = std::mem::take(&mut self.into_allowed);
+        let is_first = std::mem::take(&mut self.is_first_select);
         self.expect_kw("SELECT")?;
         let mut distinct = false;
         let mut saw_quantifier = false;
@@ -2489,8 +2521,17 @@ impl<'a> Parser<'a> {
                 || self.consume_kw("SQL_BUFFER_RESULT")?
             {
                 // These only advise MySQL's optimizer.
-            } else if self.consume_kw("SQL_CALC_FOUND_ROWS")? {
-                self.found_rows_counts += usize::from(!calc_found_rows);
+            } else if self.is_kw("SQL_CALC_FOUND_ROWS") {
+                let option = self.advance()?;
+                if !is_first {
+                    return Err(SqlError::new(
+                        ErrorCategory::Unsupported,
+                        1234,
+                        "42000",
+                        "Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'",
+                        Some(option.span),
+                    ));
+                }
                 calc_found_rows = true;
             } else if !saw_quantifier
                 && (self.consume_kw("DISTINCT")? || self.consume_kw("DISTINCTROW")?)
@@ -3110,6 +3151,10 @@ impl<'a> Parser<'a> {
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             let has_comma_in_paren = joins.iter().any(|j| j.is_comma);
             return Ok((from, joins, has_comma_in_paren));
+        }
+        if matches!(self.current.kind, TokenKind::LBrace) {
+            let (from, joins) = self.parse_odbc_join()?;
+            return Ok((from, joins, false));
         }
         let from = self.parse_table_ref()?;
         Ok((from, Vec::new(), false))
@@ -4313,7 +4358,7 @@ impl<'a> Parser<'a> {
             let row_alias = self.parse_row_alias(mode, &mut row_columns)?;
             (InsertSource::Values(rows), row_alias)
         } else if self.at_query_start() || matches!(self.current.kind, TokenKind::LParen) {
-            let query = self.parse_query_body()?;
+            let query = self.parse_main_query()?;
             (InsertSource::Query(Box::new(query)), None)
         } else {
             return Err(self.unexpected_token("VALUES, SELECT, or WITH"));
@@ -5909,9 +5954,19 @@ impl<'a> Parser<'a> {
         }
         self.query_depth += 1;
         self.enter_nesting(open)?;
+        let is_first = std::mem::take(&mut self.is_first_select);
         let body = self.parse_query_body();
+        self.is_first_select = is_first;
         self.leave_nesting();
         self.query_depth -= 1;
+        body
+    }
+
+    /// Parses the query that a statement is or takes its rows from.
+    fn parse_main_query(&mut self) -> Result<QueryBody<'a>, SqlError> {
+        self.is_first_select = true;
+        let body = self.parse_query_body();
+        self.is_first_select = false;
         body
     }
 
@@ -5969,6 +6024,8 @@ impl<'a> Parser<'a> {
             self.parse_unary_not_or_invert()?
         } else if self.is_kw("BINARY") {
             self.parse_unary_binary()?
+        } else if matches!(self.current.kind, TokenKind::LBrace) {
+            self.parse_odbc_escape()?
         } else {
             self.parse_primary_non_paren()?
         };
@@ -6831,10 +6888,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expr<'a>, SqlError> {
-        if matches!(self.current.kind, TokenKind::LParen) {
-            return self.parse_paren_primary();
+        match self.current.kind {
+            TokenKind::LParen => self.parse_paren_primary(),
+            TokenKind::LBrace => self.parse_odbc_escape(),
+            _ => self.parse_primary_non_paren(),
         }
-        self.parse_primary_non_paren()
     }
 
     #[inline(never)]
@@ -6936,7 +6994,18 @@ impl<'a> Parser<'a> {
             }
             return Ok((fname, args));
         }
-        let (name, args) = self.parse_more_args(fname, args)?;
+        let (name, mut args) = self.parse_more_args(fname, args)?;
+        if is("WEEK")
+            && args.len() == 1
+            && let Some(mode) = self.week_format
+        {
+            let span = self.current.span;
+            self.weeks.push(span.start);
+            args.push(Expr {
+                kind: ExprKind::IntLit(mode.into()),
+                span,
+            });
+        }
         if is("CHAR") && self.consume_kw("USING")? {
             let (cs, cs_span) = self.parse_word_or_str("character set name")?;
             let binary = cs.eq_ignore_ascii_case("binary");

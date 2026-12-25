@@ -1110,7 +1110,7 @@ fn block_b6_executable_comments_regex_and_user_vars() {
         Value::Null
     );
     // Invalid regex & invalid match_type return 3685 / HY000
-    assert_err_code(&mut s, "SELECT 'abc' REGEXP '[unclosed'", 3685);
+    assert_err_code(&mut s, "SELECT 'abc' REGEXP '[unclosed'", 3696);
     assert_err_code(&mut s, "SELECT REGEXP_LIKE('abc', 'a', 'z')", 3685);
     // ReDoS linear-time immunity check!
     let t0 = Instant::now();

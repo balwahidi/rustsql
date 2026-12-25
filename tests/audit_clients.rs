@@ -83,7 +83,7 @@ fn set_global_reaches_new_sessions_only() {
     };
     let mut a = Session::with_shared_catalog(admin.clone(), catalog.clone());
     run(&mut a, &["SET GLOBAL group_concat_max_len = 2000"]);
-    check(&mut a, "SELECT @@group_concat_max_len > 2000", &["1"]);
+    check(&mut a, "SELECT @@group_concat_max_len", &["1024"]);
     check(&mut a, "SELECT @@global.group_concat_max_len", &["2000"]);
     let mut b = Session::with_shared_catalog(admin, catalog);
     check(&mut b, "SELECT @@group_concat_max_len", &["2000"]);

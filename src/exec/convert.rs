@@ -1252,6 +1252,16 @@ impl Kinds {
         self.number
     }
 
+    /// Whether a column reads the constants, which it does not if dates compare with strings.
+    pub(super) fn read_constants(self) -> bool {
+        self.number || !self.date
+    }
+
+    /// Whether all are dates or times.
+    pub(super) fn are_moments(self) -> bool {
+        !self.number && !self.string
+    }
+
     pub(super) fn are_mixed(self) -> bool {
         self.common().is_some()
     }
@@ -1312,23 +1322,27 @@ pub(super) fn between_operands<'a>(
     Ok(())
 }
 
-/// A string constant in a `BETWEEN` whose target is a column with this date: the column reads it as
-/// a date also if the operands are compared as numbers because of the other bound.
-pub(super) fn read_as_date(constant: &mut EvalValue<'_>, date: &EvalValue<'_>) {
-    if !is_string(constant) {
-        return;
-    }
-    let Some(micros) = stored_moment(constant) else {
-        return;
-    };
-    match date {
-        EvalValue::DateTime(_) => *constant = EvalValue::DateTime(micros),
-        EvalValue::Date(_) if micros % MICROS_PER_DAY == 0 => {
-            if let Ok(days) = i32::try_from(micros / MICROS_PER_DAY) {
-                *constant = EvalValue::Date(days);
-            }
-        }
-        _ => {}
+/// A constant in a `BETWEEN` as a value of the type of its target, a `YEAR`, date or time column with
+/// the value `of_column`.
+pub(super) fn read_as_column<'a>(
+    constant: &EvalValue<'_>,
+    of_column: &EvalValue<'_>,
+) -> Option<EvalValue<'a>> {
+    match of_column {
+        EvalValue::DateTime(_) => stored_moment(constant).map(EvalValue::DateTime),
+        EvalValue::Date(_) => stored_moment(constant)
+            .filter(|micros| micros % MICROS_PER_DAY == 0)
+            .and_then(|micros| i32::try_from(micros / MICROS_PER_DAY).ok())
+            .map(EvalValue::Date),
+        EvalValue::Year(_) => match converted(ColumnType::Year, constant) {
+            (year, true) => year,
+            _ => None,
+        },
+        EvalValue::Time(_) => match converted(ColumnType::Time, constant) {
+            (time, true) => time,
+            _ => None,
+        },
+        _ => None,
     }
 }
 
