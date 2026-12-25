@@ -379,6 +379,7 @@ impl SessionConfig {
             zero_div_warn: zero,
             zero_div_error: zero && writes && self.strict_mode,
             now_us: self.now_us(),
+            time_truncate: self.sql_modes & MODE_TIME_TRUNCATE_FRACTIONAL != 0,
             ..StmtEnv::DEFAULT
         };
         if !self.vars.is_empty() {
@@ -455,8 +456,7 @@ pub(crate) const DEFAULT_SQL_MODES: u32 = MODE_STRICT_ALL | MODE_NO_ENGINE_SUBST
 const UNSUPPORTED_MODES: u32 = MODE_NO_UNSIGNED_SUBTRACTION
     | MODE_ALLOW_INVALID_DATES
     | MODE_PAD_CHAR
-    | MODE_HIGH_NOT_PRECEDENCE
-    | MODE_TIME_TRUNCATE_FRACTIONAL;
+    | MODE_HIGH_NOT_PRECEDENCE;
 
 /// The settings that `@@sql_mode` stands for.
 #[derive(Clone, Copy)]

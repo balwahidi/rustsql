@@ -128,7 +128,8 @@ fn numeric_kind(col_type: ColumnType) -> Option<&'static str> {
         | ColumnType::Int
         | ColumnType::IntUnsigned
         | ColumnType::BigInt
-        | ColumnType::BigIntUnsigned => Some("integer"),
+        | ColumnType::BigIntUnsigned
+        | ColumnType::Year => Some("integer"),
         ColumnType::Decimal { .. } => Some("decimal"),
         ColumnType::Float => Some("float"),
         ColumnType::Double => Some("double"),

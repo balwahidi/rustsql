@@ -171,7 +171,7 @@ impl Context<'_, '_> {
             }
             ExprKind::FuncCall { name, args } => match resolve_scalar_func(name) {
                 Some(ScalarFunc::If) => self.share(args.iter().skip(1)),
-                Some(ScalarFunc::Coalesce | ScalarFunc::IfNull | ScalarFunc::Mod) => {
+                Some(ScalarFunc::Coalesce | ScalarFunc::IfNull) => {
                     self.share(args.iter());
                 }
                 _ if ["GREATEST", "LEAST", "DIV"]

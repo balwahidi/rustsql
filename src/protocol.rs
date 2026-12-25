@@ -1276,8 +1276,10 @@ fn encode_column_definition_into_with_charset(
         ColumnType::BigIntUnsigned => (CHARSET_BINARY, 20, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
         ColumnType::Float => (CHARSET_BINARY, 12, FIELD_FLAG_NUM),
         ColumnType::Double => (CHARSET_BINARY, 22, FIELD_FLAG_NUM),
-        ColumnType::Decimal { precision, .. } => {
-            (CHARSET_BINARY, u32::from(precision) + 2, FIELD_FLAG_NUM)
+        ColumnType::Decimal { precision, scale } => {
+            // The sign, and the point if there is one.
+            let length = u32::from(precision) + 1 + u32::from(scale > 0);
+            (CHARSET_BINARY, length, FIELD_FLAG_NUM)
         }
         ColumnType::Date => (CHARSET_BINARY, 10, FIELD_FLAG_BINARY),
         ColumnType::DateTime | ColumnType::Timestamp => {

@@ -2,6 +2,7 @@
 //! subqueries in `VALUES` and `SET`, and `VALUES` that read other columns of the new row.
 
 use super::*;
+use crate::exec::temporal_text;
 use crate::exec::{
     NullRule, default_reads_columns, eval_dml_set_subquery, expr_reads_columns, table_scope,
 };
@@ -245,13 +246,24 @@ impl Session {
         let stored = rows.len() as u64;
         match rows.pop() {
             Some(row) => {
-                let mut vars = self.user_vars.borrow_mut();
-                for (name, value) in select.into.iter().zip(row) {
+                let ctx = self.make_eval_ctx();
+                for ((name, value), column) in select.into.iter().zip(row).zip(&columns) {
                     let value = match value {
-                        Value::Decimal(d) => Value::Decimal(d.unhidden()),
-                        other => other,
+                        Value::DateTime(_) | Value::Time(_) => {
+                            Value::Text(temporal_text(&value_to_eval_val(value), column.decimals))
+                        }
+                        value => value,
                     };
-                    vars.insert(name.to_ascii_lowercase(), value);
+                    let collation = match column.col_type {
+                        ColumnType::Bit(_)
+                        | ColumnType::Date
+                        | ColumnType::DateTime
+                        | ColumnType::Timestamp
+                        | ColumnType::Time => Some(DerivedCollation::numeric()),
+                        _ => Collation::from_wire_id(column.collation_id)
+                            .map(|c| DerivedCollation::new(c, Coercibility::Implicit)),
+                    };
+                    ctx.set_user_var(name, value, collation)?;
                 }
             }
             None => self.last_warnings.push(WarningEntry {
@@ -316,7 +328,12 @@ pub(super) fn eval_row_reading_columns(
         let value = if matches!(expr.kind, ExprKind::DefaultVal) {
             resolve_insert_default_eval_value(schema, col_idx, &row, ctx)?
         } else if let Some(subquery) = subquery.as_mut().filter(|_| expr_has_subquery(expr)) {
-            sql_value_to_eval_value(subquery(i, expr, &row, &schema.columns[col_idx])?)
+            let column = &schema.columns[col_idx];
+            sql_value_to_eval_value(queried_value(
+                expr,
+                subquery(i, expr, &row, column)?,
+                column,
+            ))
         } else {
             let value =
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;

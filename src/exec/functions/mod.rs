@@ -38,6 +38,8 @@ pub(super) struct ArgType<'e, 'a> {
     pub collation: DerivedCollation,
     /// Fractional digits of a temporal argument.
     pub fsp: u8,
+    /// The format of `STR_TO_DATE`, if it is constant.
+    pub format: Option<String>,
 }
 
 impl ArgType<'_, '_> {
@@ -259,13 +261,7 @@ pub(super) fn reads_numbers(name: &str) -> bool {
         Some(ScalarFunc::Registry(f)) => {
             numeric::FUNCTIONS.iter().any(|n| n.names == f.names) && !f.names.contains(&"CONV")
         }
-        Some(
-            ScalarFunc::Abs
-            | ScalarFunc::Round
-            | ScalarFunc::Floor
-            | ScalarFunc::Ceil
-            | ScalarFunc::Mod,
-        ) => true,
+        Some(ScalarFunc::Abs | ScalarFunc::Round | ScalarFunc::Floor | ScalarFunc::Ceil) => true,
         _ => false,
     }
 }
@@ -276,6 +272,8 @@ pub(super) trait CompiledArgs<'a> {
     fn collation(&self, i: usize) -> Result<DerivedCollation, SqlError>;
     /// The enclosing query.
     fn outer(&self) -> Option<&OuterCtx<'_>>;
+    /// The digits of an argument that is a `ZEROFILL` column.
+    fn zerofill(&self, i: usize) -> Option<u8>;
     /// The type of a result that is one of the arguments from `first` on.
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError>;
 }
@@ -355,7 +353,15 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
         Ok(self.string_operand(i, v))
     }
 
-    fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
+    pub(super) fn string_operand<'v>(&self, i: usize, v: EvalValue<'v>) -> EvalValue<'v> {
+        if let Some(compiled) = self.compiled
+            && matches!(v, EvalValue::Int(_) | EvalValue::UInt(_))
+        {
+            return match compiled.zerofill(i) {
+                Some(width) => zerofill::fill(v, width),
+                None => v,
+            };
+        }
         let subq = self.subq.as_deref();
         as_string_operand(
             &self.args[i],
@@ -398,7 +404,14 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
         digits: Digits,
     ) -> Result<EvalValue<'a>, SqlError> {
         if let Some(compiled) = self.compiled {
-            if !is_converted(&value) {
+            if !is_converted(&value)
+                && !is_of_another_kind(
+                    &value,
+                    (first..self.args.len())
+                        .filter(|&i| i != chosen && !is_plain_literal(&self.args[i]))
+                        .map(|i| compiled.collation(i)),
+                )
+            {
                 return Ok(value);
             }
             let result = compiled.result_type(first, digits)?;
@@ -440,7 +453,11 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
 
     /// The string form of the value of argument `i`.
     pub(super) fn text_of(&self, i: usize, v: &EvalValue<'_>) -> String {
-        if let EvalValue::DateTime(_) | EvalValue::Time(_) = v {
+        if let EvalValue::DateTime(_)
+        | EvalValue::Time(_)
+        | EvalValue::Int(_)
+        | EvalValue::UInt(_) = v
+        {
             let text = self.string_operand(i, v.clone());
             return argument_text(&self.args[i], &text).into_owned();
         }
@@ -531,7 +548,7 @@ pub(super) fn is_volatile(name: &str, argc: usize) -> bool {
 }
 
 pub(in crate::exec) fn is_number_literal(expr: &Expr<'_>) -> bool {
-    matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..))
+    matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(_))
 }
 
 /// The text of `v` where it is read as a number.
@@ -576,7 +593,7 @@ pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx
     }
 }
 
-/// A string, temporal or hexadecimal argument of `ABS`, `CEIL`, `FLOOR` or `ROUND` as the number
+/// A string, `ENUM`, temporal or hexadecimal argument of `ABS`, `CEIL`, `FLOOR` or `ROUND` as the number
 /// MySQL computes with.
 pub(super) fn numeric_argument<'a>(
     arg: &Expr<'_>,
@@ -584,9 +601,7 @@ pub(super) fn numeric_argument<'a>(
     ctx: EvalCtx<'_>,
 ) -> EvalValue<'a> {
     match v {
-        EvalValue::Bytes(ref b) if is_number_literal(arg) => {
-            EvalValue::UInt(bytes_to_u64_be(b).unwrap_or(0))
-        }
+        EvalValue::Bytes(_) if is_number_literal(arg) => convert::literal_number(arg, v),
         EvalValue::Text(_) if convert::is_own_number(arg) => convert::own_number(arg, v),
         EvalValue::Text(_)
         | EvalValue::Json(_)
@@ -594,7 +609,9 @@ pub(super) fn numeric_argument<'a>(
         | EvalValue::RawStringBytes(_)
         | EvalValue::Date(_)
         | EvalValue::DateTime(_)
-        | EvalValue::Time(_) => EvalValue::Float(double_of(arg, &v, ctx)),
+        | EvalValue::Time(_)
+        | EvalValue::Enum { .. }
+        | EvalValue::Set { .. } => EvalValue::Float(double_of(arg, &v, ctx)),
         v => v,
     }
 }
@@ -619,5 +636,7 @@ pub(super) fn read_as_double(arg: &Expr<'_>, col: ColumnType) -> bool {
                 | ColumnType::DateTime
                 | ColumnType::Timestamp
                 | ColumnType::Time
+                | ColumnType::Enum
+                | ColumnType::Set
         )
 }

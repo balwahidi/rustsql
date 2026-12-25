@@ -624,8 +624,8 @@ impl LimitParam {
                     Value::BigInt(n) => {
                         usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
                     }
-                    Value::Decimal(d) if d.scale() == 0 && d.unscaled() >= 0 => {
-                        usize::try_from(d.unscaled())
+                    Value::Decimal(d) if d.scale() == 0 && !d.is_negative() => {
+                        usize::try_from(d.to_i128_rounded())
                             .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
                     }
                     Value::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => {
@@ -1593,7 +1593,8 @@ pub enum ExprKind<'a> {
     DecLit(Cow<'a, str>),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
-    BitLit(u64, u8),
+    /// `b'1'`: the same binary string as a hexadecimal literal, but a signed number.
+    BitLit(Box<[u8]>),
     Placeholder(usize),
     Column {
         schema: Option<Box<Ident<'a>>>,
@@ -1744,7 +1745,7 @@ impl<'a> Expr<'a> {
             | ExprKind::DecLit(_)
             | ExprKind::StrLit(_)
             | ExprKind::HexLit(_)
-            | ExprKind::BitLit(_, _)
+            | ExprKind::BitLit(_)
             | ExprKind::Placeholder(_)
             | ExprKind::Column { .. }
             | ExprKind::SysVar { .. }
@@ -2826,7 +2827,7 @@ impl ExprKind<'_> {
             Self::DecLit(s) => ExprKind::DecLit(cow_into_owned(s)),
             Self::StrLit(s) => ExprKind::StrLit(cow_into_owned(s)),
             Self::HexLit(b) => ExprKind::HexLit(b),
-            Self::BitLit(v, w) => ExprKind::BitLit(v, w),
+            Self::BitLit(b) => ExprKind::BitLit(b),
             Self::Placeholder(i) => ExprKind::Placeholder(i),
             Self::Column {
                 schema,

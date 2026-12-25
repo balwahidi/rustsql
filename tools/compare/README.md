@@ -27,6 +27,8 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
 | `node matrix.cjs --port 34100 [--only between,in]` | Operators over every combination of operand types |
 | `node numfuzz.cjs 34100 1 20000` | Random numeric expressions |
 | `node collfuzz.cjs 1 utf8mb4_0900_ai_ci --port 34100` | Indexes under a collation |
+| `node record.cjs [--port 34100] ../../tests/data/answers/x.txt` | Writes MySQL's answers into the files that `tests/audit_answers.rs` replays |
+| `node ../collations/generate.cjs --check` | Whether the weights in `src/collation` are those of MySQL; without `--check` writes them |
 | `node functions.cjs 34100` | Every built-in function and operator of MySQL 8.4 |
 | `RSPORT=34100 node pool.cjs` | Connection pools, transactions, streaming |
 | `PORT=34100 node locks.cjs rustsql <case>` | Locking and isolation; `mysql` in place of `rustsql` for the reference |

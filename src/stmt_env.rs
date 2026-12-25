@@ -30,6 +30,8 @@ pub struct StmtEnv {
     pub auto_inc_offset: u64,
     /// `NOW()` in the session's time zone, for a `TIME` that becomes a date.
     pub now_us: i64,
+    /// `TIME_TRUNCATE_FRACTIONAL`: fraction digits that do not fit are cut, not rounded.
+    pub time_truncate: bool,
     /// `@@group_concat_max_len`.
     pub group_concat_max_len: usize,
     /// A generated column or an index key is computed.
@@ -46,6 +48,7 @@ impl StmtEnv {
         auto_inc_step: 1,
         auto_inc_offset: 1,
         now_us: 0,
+        time_truncate: false,
         group_concat_max_len: 1024 * 1024,
         stored_expression: false,
     };

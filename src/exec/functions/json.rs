@@ -38,7 +38,7 @@ fn document(call: &mut Call<'_, '_, '_, '_, '_>, i: usize) -> Result_<Option<Jso
 /// Argument `i` as a value to put into a document.
 fn element(call: &mut Call<'_, '_, '_, '_, '_>, i: usize) -> Result_<JsonValue> {
     let v = call.value(i)?;
-    eval_to_json_value(&v, call.args[i].span)
+    json_value::of_expr(&call.args[i], &v, call.scope)
 }
 
 fn string(call: &mut Call<'_, '_, '_, '_, '_>, i: usize) -> Result_<Option<String>> {
@@ -192,7 +192,7 @@ fn member_of<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result_<EvalValue<'a>> 
     if matches!(v, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
-    let v = eval_to_json_value(&v, call.args[0].span)?;
+    let v = json_value::of_expr(&call.args[0], &v, call.scope)?;
     Ok(flag(match &array {
         JsonValue::Array(items) => items.contains(&v),
         other => *other == v,
@@ -489,6 +489,9 @@ fn quote<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result_<EvalValue<'a>> {
             crate::json::write_json_escaped_str(&mut out, &s);
             Ok(text(out))
         }
+        EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => {
+            Err(SqlError::json_from_binary(Some(call.args[0].span)))
+        }
         _ => Err(json_error(
             3064,
             "HY000",
@@ -586,7 +589,7 @@ fn clause<'a>(
     }
     let v = match (&v, to) {
         (EvalValue::Text(s), CastType::Json) => parse_json(s, Some(call.span))?,
-        _ => eval_to_json_value(&v, call.span)?,
+        _ => json_value::of_value(&v, call.span)?,
     };
     returned(&v, to, call.ctx, call.span).map_err(|()| error)
 }

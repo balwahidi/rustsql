@@ -207,7 +207,7 @@ fn integer(
 ) -> EvalValue<'static> {
     let n = match value {
         EvalValue::Text(s) => return integer_of_text(s, unsigned, problems),
-        EvalValue::Json(s) => match parse_json(s, None) {
+        EvalValue::Json(s) => match parse_document(s, None) {
             Ok(JsonValue::Int(n)) => i128::from(n),
             Ok(JsonValue::UInt(n)) => i128::from(n),
             Ok(JsonValue::Bool(b)) => i128::from(b),
@@ -377,15 +377,7 @@ fn decimal(
 ) -> DecimalVal {
     // Beyond the digits that a decimal can hold, only the sign is known.
     let of_double = |f: f64| -> Result<DecimalVal, bool> {
-        let f = normalize_f64(f);
-        if !f.is_finite() || f.abs() >= 1e38 {
-            return Err(f < 0.0);
-        }
-        let digits = (usize::from(scale) + usize::from(crate::stmt_env::get().div_increment))
-            .min(usize::from(MAX_DECIMAL_SCALE));
-        DecimalVal::parse_str(&format_f64(f))
-            .or_else(|_| DecimalVal::parse_str(&format!("{f:.digits$}")))
-            .map_err(|_| f < 0.0)
+        DecimalVal::parse_str(&format_f64(normalize_f64(f))).map_err(|_| f < 0.0)
     };
     let of_text = |text: &str, problems: &mut Vec<Problem>| {
         let prefix = number_prefix(text);
@@ -408,7 +400,7 @@ fn decimal(
         EvalValue::Text(s) => of_text(s, problems),
         EvalValue::Json(s) => {
             beyond = Problem::JsonOutOfRange { kind: "DECIMAL" };
-            match parse_json(s, None) {
+            match parse_document(s, None) {
                 Ok(JsonValue::Int(n)) => Ok(DecimalVal::from_i128(i128::from(n))),
                 Ok(JsonValue::UInt(n)) => Ok(DecimalVal::from_i128(i128::from(n))),
                 Ok(JsonValue::Bool(b)) => Ok(DecimalVal::from_i128(i128::from(b))),
@@ -440,13 +432,12 @@ fn decimal(
     let negative = match number {
         Ok(number) => match number.rescale(precision, scale) {
             Ok(number) => return number,
-            Err(_) => number.unscaled() < 0,
+            Err(_) => number.is_negative(),
         },
         Err(negative) => negative,
     };
     problems.push(beyond);
-    let most = pow10_i128(precision) - 1;
-    DecimalVal::new(if negative { -most } else { most }, scale)
+    DecimalVal::most(precision, scale, negative)
 }
 
 fn double(value: &EvalValue<'_>, problems: &mut Vec<Problem>) -> f64 {
@@ -466,7 +457,7 @@ fn double(value: &EvalValue<'_>, problems: &mut Vec<Problem>) -> f64 {
         EvalValue::Float(f) => *f,
         EvalValue::Decimal(d) => d.to_f64(),
         EvalValue::Text(s) => of_text(s, problems),
-        EvalValue::Json(s) => match parse_json(s, None) {
+        EvalValue::Json(s) => match parse_document(s, None) {
             Ok(JsonValue::Int(n)) => n as f64,
             Ok(JsonValue::UInt(n)) => n as f64,
             Ok(JsonValue::Bool(b)) => f64::from(u8::from(b)),

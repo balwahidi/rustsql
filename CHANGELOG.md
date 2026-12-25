@@ -8,7 +8,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 
 ### Upgrading
 - Expressions with `LOCATE`, `INSTR`, `POSITION`, `LIKE`, `IF`/`CASE` and times now give MySQL's results. Indexes on expressions and `VIRTUAL` columns made by an older version are therefore built again once, at the first start (or when a replica is promoted). That start takes longer on large tables, and older versions cannot open the database afterwards. Databases without such indexes are not changed.
-- If new keys of a unique index are equal, both rows are kept and the log names the index.
+- Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose primary keys have become equal are all kept, and the log names them. **A unique index in which two keys have become equal, or an index whose keys are now too long, is dropped; the log has an error for each. Look at the log after the first start.**
 - `STORED` generated columns keep the values that the older version computed until the row is updated.
 - Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
 - Upgrade a primary and its replicas together.
@@ -21,6 +21,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - **Network:** `--bind-address` with TLS required beyond the loopback interface unless plaintext is allowed on purpose, IPv6, client certificates, and hosts in account names.
 - **SQL:** temporary tables, invisible columns, triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
 - **SQL that MySQL 8.4 has:** writing through views, subqueries in `ON DUPLICATE KEY UPDATE`, `FOR UPDATE OF`, `DEFAULT (expr)` over other columns, `CHECK ... NOT ENFORCED`, and index keys of up to 3,072 bytes.
+- `DECIMAL` with up to 65 digits, 30 of them after the point.
 - **Accounts:** the privileges of MySQL 8.4 down to single columns, `SET PASSWORD`, expired passwords, locked accounts and `SHOW CREATE USER`.
 - **Limits:** the memory of one query and of all queries together (`--max-query-memory-bytes`, `--max-total-query-memory-bytes`). `LOAD DATA` reads files of any size without holding them in memory.
 - **Import:** files written by MySQL 8.4 `mysqldump` load with `rustsql import` and through the `mysql` client.
@@ -42,6 +43,8 @@ Durability:
 Transactions:
 - `UPDATE`, `DELETE` and the statements of triggers read the latest rows under `REPEATABLE READ`, as in MySQL, so that no update of another transaction is lost.
 - Statements that read rows to write others lock what they read under `REPEATABLE READ` and `SERIALIZABLE`, and a write of a unique value that an open transaction is removing waits instead of failing.
+- Rows are changed and checked one by one, as in MySQL: `UPDATE t SET id = id + 1` and an `UPDATE` that swaps two unique values fail with 1062 when they meet a row that is still to be changed (add `ORDER BY`, or change the rows in two steps). `UPDATE IGNORE` and `DELETE IGNORE` of several tables skip single rows.
+- `ON UPDATE CASCADE` of a table on itself is refused with 1451, and a table that has used its last `AUTO_INCREMENT` value gives 1062.
 - `SIGTERM` and `Ctrl+C` stop the server cleanly on Unix.
 - A transaction that gets a lock from one that is committing sees all of that commit.
 
@@ -50,6 +53,12 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - Expressions over the columns of an outer query used the connection's collation instead of the column's.
 - `NOT IN` and `NOT BETWEEN` over values of different types, comparisons of binary strings, `ENUM`, `SET`, `TIME` and `BIT`, and `COALESCE`, `IF` and `CASE` over a number and a date.
 - `SELECT @n := @n + 1 ... ORDER BY` numbers the rows in the order of the result.
+- `utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_cs`, `utf8mb4_unicode_ci` and `utf8mb4_general_ci` compare and sort all characters with the weights of MySQL 8.4.10.
+- Indexes on expressions with a `DECIMAL` cut digits off, so that a condition on the expression lost rows and unique indexes reported duplicates that were none.
+- Strings of `latin1`, `ascii` and `utf8mb3` connections compare without regard to case; they compared by byte.
+- `GROUP_CONCAT` and other functions over binary strings keep every byte, `ZEROFILL` columns keep their zeros in strings, and values are rounded to the fraction digits of `TIME(n)`, `DATETIME(n)` and `TIMESTAMP(n)`.
+- Types, scales and overflow errors of `DECIMAL` results, `AVG` of a wide `DECIMAL`, and `IF` and `UNION` of times and dates.
+- Comments, character sets and collations are listed as in MySQL, and `SHOW INDEX` uses MySQL's order.
 - `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
 - `LOAD DATA LOCAL` treats bad values like `IGNORE`, and a failed `LOAD DATA` leaves user variables as they are.
 - `LIMIT` with `ORDER BY` on some indexes, binary keys of nine bytes, and `TIMESTAMP` values of rows that are not committed yet.
