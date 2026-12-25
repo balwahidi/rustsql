@@ -906,7 +906,9 @@ pub(super) fn for_time_column<'a>(
         (EvalValue::Time(_), ColumnType::Year) => {
             return time_for_number_column(value, ColumnType::BigInt);
         }
-        (EvalValue::Text(text), ColumnType::Date | ColumnType::Time) => text.len() > 10,
+        (EvalValue::Text(text), ColumnType::Date) => text.len() > 10,
+        // Only a longer text can be a date with a time. Leading spaces do not count.
+        (EvalValue::Text(text), ColumnType::Time) => text.trim_start().len() > 10,
         (EvalValue::Int(n), ColumnType::Date) => *n > 99_999_999,
         (EvalValue::UInt(n), ColumnType::Date) => *n > 99_999_999,
         (EvalValue::Decimal(_) | EvalValue::Float(_), ColumnType::Date) => true,

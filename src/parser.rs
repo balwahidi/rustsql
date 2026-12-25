@@ -7797,6 +7797,8 @@ impl<'a> Parser<'a> {
                         ),
                     });
                 }
+                // As in MySQL, `DISTINCT` means nothing for the smallest and the largest value.
+                let distinct = distinct && !matches!(func, AggFunc::Min | AggFunc::Max);
                 return Ok(Expr {
                     kind: ExprKind::Aggregate {
                         func,

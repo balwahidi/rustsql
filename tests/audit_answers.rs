@@ -177,11 +177,13 @@ macro_rules! answers {
 }
 
 answers! {
+    aggregate_numbers
     binary_numbers
     binary_strings
     bit_literals
     collations
     created_decimals
+    created_types
     decimal_columns
     decimal_indexes
     decimals
