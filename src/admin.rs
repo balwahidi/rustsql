@@ -7388,7 +7388,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
     if is_multi_db {
         for db in &databases {
             let db_coll = catalog.database_collation(db);
-            if db_coll != crate::collation::Collation::Utf8mb4Bin {
+            if db_coll != crate::catalog::NamedCollation::DEFAULT {
                 let _ = writeln!(
                     out,
                     "CREATE DATABASE IF NOT EXISTS {} DEFAULT CHARACTER SET {} COLLATE {};",
@@ -7409,7 +7409,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
     } else {
         let db_coll = catalog.database_collation(&eff_default);
-        if db_coll != crate::collation::Collation::Utf8mb4Bin {
+        if db_coll != crate::catalog::NamedCollation::DEFAULT {
             let _ = writeln!(
                 out,
                 "ALTER DATABASE DEFAULT CHARACTER SET {} COLLATE {};",

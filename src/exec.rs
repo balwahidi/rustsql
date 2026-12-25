@@ -74,12 +74,13 @@ use crate::ast::{
     WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
 };
 use crate::catalog::{
-    ColumnDef, DEFAULT_DATABASE, IndexDef, IndexKeyPart, Table, TableSchema, ViewDef,
-    encode_storage_table_key, is_reserved_database_name, legacy_collation, resolve_database_in_set,
+    ColumnDef, DEFAULT_DATABASE, IndexDef, IndexKeyPart, NamedCollation, Table, TableSchema,
+    ViewDef, encode_storage_table_key, is_reserved_database_name, resolve_database_in_set,
     resolve_table_key_in_map,
 };
 use crate::collation::{
-    Coercibility, Collation, DerivedCollation, aggregate_collations, resolve_binary_collation,
+    Coercibility, Collation, DerivedCollation, TextCharset, aggregate_collations,
+    resolve_binary_collation,
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::explain::{
@@ -248,7 +249,7 @@ pub struct EvalCtx<'a> {
     /// execution (when `config.database` is temporarily switched to the prepare-time database).
     pub live_database: Option<Option<&'a str>>,
     /// Active database default collation (used for `@@collation_database` and schema metadata).
-    pub database_collation: Collation,
+    pub database_collation: NamedCollation,
     /// Block Q2: optional per-query bounded disk-spill arena (`None` disables spilling).
     pub spill_arena: Option<&'a SpillArena>,
     /// Where the outermost `SELECT` may leave its rows as text.
@@ -259,10 +260,11 @@ pub struct EvalCtx<'a> {
 
 #[inline]
 pub(crate) fn session_connection_collation(ctx: EvalCtx<'_>) -> Collation {
-    let name = &ctx.config.collation_connection;
-    Collation::from_name(name)
-        .or_else(|| legacy_collation(name).map(|(_, _, compares)| compares))
-        .unwrap_or(Collation::Utf8mb4Bin)
+    connection_collation(ctx).compares
+}
+
+fn connection_collation(ctx: EvalCtx<'_>) -> NamedCollation {
+    NamedCollation::from_name(&ctx.config.collation_connection).unwrap_or(NamedCollation::DEFAULT)
 }
 
 impl<'a> EvalCtx<'a> {
@@ -280,7 +282,7 @@ impl<'a> EvalCtx<'a> {
             user_vars: None,
             dml_target_db: None,
             live_database: None,
-            database_collation: Collation::Utf8mb4Bin,
+            database_collation: NamedCollation::DEFAULT,
             spill_arena: None,
             text_rows: None,
             trigger_rows: None,
@@ -319,8 +321,9 @@ impl<'a> EvalCtx<'a> {
     ) -> Result<(), SqlError> {
         if let Some(vars) = self.user_vars {
             let connection = session_connection_collation(*self);
-            let collation = collation
-                .unwrap_or_else(|| DerivedCollation::new(connection, Coercibility::Coercible));
+            let collation = collation.unwrap_or_else(|| {
+                DerivedCollation::named(connection_collation(*self), Coercibility::Coercible)
+            });
             let is_big = estimate_row_bytes(std::slice::from_ref(&value)) > COUNTED_VARIABLE_BYTES;
             vars.borrow_mut().set(name, value, collation, connection);
             if is_big {
@@ -3238,7 +3241,9 @@ fn eval_coalesced_ref<'r>(row: &'r [Value], globals: &[usize]) -> &'r Value {
 
 fn col_def_derived_collation(c: &ColumnDef) -> DerivedCollation {
     if c.col_type.is_text_like() {
-        DerivedCollation::new(c.collation, Coercibility::Implicit)
+        let legacy = c.extra.as_deref().and_then(|e| e.legacy_collation);
+        let compares = c.collation;
+        DerivedCollation::named(NamedCollation { compares, legacy }, Coercibility::Implicit)
     } else if matches!(
         c.col_type,
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
@@ -3293,7 +3298,7 @@ fn coalesced_col_meta(scope: &QueryScope, cc: &CoalescedCol, out_name: String) -
     }
     let dc = coalesced_col_derived_collation(scope, cc);
     if meta.col_type.is_text_like() {
-        meta = meta.with_collation(dc.collation);
+        meta = with_named_collation(meta, dc.as_named());
     }
     meta
 }
@@ -4148,13 +4153,16 @@ fn default_derived_for_meta(meta: &ColumnMeta, is_untyped_null: bool) -> Derived
         return DerivedCollation::ignorable();
     }
     if meta.col_type.is_text_like() {
-        let coll = Collation::from_wire_id(meta.collation_id).unwrap_or(Collation::Utf8mb4Bin);
+        let coll = NamedCollation {
+            compares: Collation::from_wire_id(meta.collation_id).unwrap_or(Collation::Utf8mb4Bin),
+            legacy: meta.source.as_ref().and_then(|s| s.legacy_collation),
+        };
         let coerc = if !meta.table.is_empty() {
             Coercibility::Implicit
         } else {
             Coercibility::Coercible
         };
-        DerivedCollation::new(coll, coerc)
+        DerivedCollation::named(coll, coerc)
     } else if matches!(
         meta.col_type,
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
@@ -7823,10 +7831,7 @@ pub fn try_extract_dml_point_pk(
     let pk_col_def = &schema.columns[pk_col];
     if pk_col_def.col_type.is_text_like() {
         // The key finds the row only if the comparison has the collation of the column.
-        let column = DerivedCollation {
-            collation: pk_col_def.collation,
-            coercibility: Coercibility::Implicit,
-        };
+        let column = col_def_derived_collation(pk_col_def);
         let constant = infer_expr_collation(val_expr, None, None, ctx)?;
         let common = resolve_binary_collation(column, constant, Some(expr.span))?;
         if common.collation != pk_col_def.collation {
@@ -11947,12 +11952,53 @@ fn infer_expr_collation(
 
 /// The collation of a result column of a string type. Numbers and dates that were unified into a
 /// string take the connection collation.
-fn text_collation(d: DerivedCollation, ctx: EvalCtx<'_>) -> Collation {
+fn text_collation(d: DerivedCollation, ctx: EvalCtx<'_>) -> NamedCollation {
     if d.coercibility == Coercibility::Numeric {
-        session_connection_collation(ctx)
+        connection_collation(ctx)
     } else {
-        d.collation
+        d.as_named()
     }
+}
+
+/// Describes a column of texts in the character set of `collation`.
+fn with_named_collation(meta: ColumnMeta, collation: NamedCollation) -> ColumnMeta {
+    let mut meta = meta.with_collation(collation.compares);
+    if meta.source.as_ref().and_then(|s| s.legacy_collation) != collation.legacy {
+        meta.source = Some(Arc::new(ColumnSource {
+            comment: meta.comment().to_owned(),
+            legacy_collation: collation.legacy,
+        }));
+    }
+    meta
+}
+
+/// 1253: `COLLATE` names a collation of another character set. Texts of `utf8mb4` and binary
+/// strings may take any `utf8mb4` collation. What is stored already is not refused: a literal does
+/// not know the connection that it was written in, and an older build took any collation.
+fn check_collate(
+    of: DerivedCollation,
+    collation: NamedCollation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<(), SqlError> {
+    let charset = of.as_named();
+    let env = crate::stmt_env::get();
+    let is_stored = ctx.active_views.len() > usize::from(env.new_view)
+        || ctx.trigger_rows.is_some()
+        || env.stored_expression;
+    if of.charset == TextCharset::Unknown
+        || of.coercibility >= Coercibility::Numeric
+        || is_stored
+        || (charset.legacy.is_none() && collation.legacy.is_none())
+        || charset.charset_name() == collation.charset_name()
+    {
+        return Ok(());
+    }
+    Err(SqlError::collation_charset_mismatch(
+        collation.name(),
+        charset.charset_name(),
+        Some(span),
+    ))
 }
 
 /// The collation `target IN (list)` compares under.
@@ -12019,9 +12065,11 @@ fn derive_collation(
     let numeric = DerivedCollation::numeric();
     let ignorable = DerivedCollation::ignorable();
     // Looked up on demand: it parses the session setting, and comparisons derive per row.
-    let conn_coercible = || DerivedCollation {
-        collation: session_connection_collation(ctx),
-        coercibility: Coercibility::Coercible,
+    let connection = |c: Coercibility| DerivedCollation::named(connection_collation(ctx), c);
+    let conn_coercible = || connection(Coercibility::Coercible);
+    let unknown = || DerivedCollation {
+        charset: TextCharset::Unknown,
+        ..conn_coercible()
     };
     let json = DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit);
     // A string built from numbers or dates takes the connection collation.
@@ -12065,10 +12113,10 @@ fn derive_collation(
         ExprKind::Placeholder(idx) => {
             Ok(runtime(RuntimeOperand::Param(*idx)).unwrap_or(conn_coercible()))
         }
-        ExprKind::HexLit(_) | ExprKind::BitLit(_) => Ok(DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Coercible,
-        }),
+        ExprKind::HexLit(_) | ExprKind::BitLit(_) => Ok(DerivedCollation::new(
+            Collation::Binary,
+            Coercibility::Coercible,
+        )),
         ExprKind::SysVar {
             name,
             scope: var_scope,
@@ -12082,10 +12130,7 @@ fn derive_collation(
                 || name.eq_ignore_ascii_case("sql_mode")
                 || name.eq_ignore_ascii_case("time_zone")
             {
-                Ok(DerivedCollation {
-                    collation: session_connection_collation(ctx),
-                    coercibility: Coercibility::SysConst,
-                })
+                Ok(connection(Coercibility::SysConst))
             } else {
                 Ok(match resolve_sysvar(name, *var_scope, ctx, expr.span) {
                     Ok((ct, _)) if !ct.is_text_like() => numeric,
@@ -12104,40 +12149,43 @@ fn derive_collation(
                 Coercibility::Ignorable => {
                     DerivedCollation::new(Collation::Binary, Coercibility::Implicit)
                 }
-                _ => DerivedCollation::new(assigned.collation, Coercibility::Implicit),
+                _ => DerivedCollation {
+                    coercibility: Coercibility::Implicit,
+                    ..assigned
+                },
             })
         }
-        ExprKind::CurrentUser => Ok(DerivedCollation {
-            collation: session_connection_collation(ctx),
-            coercibility: Coercibility::SysConst,
-        }),
-        ExprKind::Collate { collation, .. } => Ok(DerivedCollation {
-            collation: *collation,
-            coercibility: Coercibility::Explicit,
-        }),
+        ExprKind::CurrentUser => Ok(connection(Coercibility::SysConst)),
+        ExprKind::Collate {
+            expr: inner,
+            collation,
+        } => {
+            check_collate(derive!(inner), *collation, ctx, inner.span)?;
+            Ok(DerivedCollation::named(*collation, Coercibility::Explicit))
+        }
         ExprKind::UnaryPos(e) => Ok(derive!(e)),
-        ExprKind::UnaryBinary(_) => Ok(DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Implicit,
-        }),
-        ExprKind::ConvertUsing { charset_binary, .. } => Ok(DerivedCollation {
-            collation: if *charset_binary {
+        ExprKind::UnaryBinary(_) => Ok(DerivedCollation::new(
+            Collation::Binary,
+            Coercibility::Implicit,
+        )),
+        ExprKind::ConvertUsing { charset_binary, .. } => Ok(DerivedCollation::new(
+            if *charset_binary {
                 Collation::Binary
             } else {
                 session_connection_collation(ctx)
             },
-            coercibility: Coercibility::Coercible,
-        }),
+            Coercibility::Coercible,
+        )),
         ExprKind::Cast { target, .. } => match target {
-            CastType::Binary(_) => Ok(DerivedCollation {
-                collation: Collation::Binary,
-                coercibility: Coercibility::Coercible,
-            }),
+            CastType::Binary(_) => Ok(DerivedCollation::new(
+                Collation::Binary,
+                Coercibility::Coercible,
+            )),
             CastType::Char(_) => Ok(conn_coercible()),
             _ => Ok(numeric),
         },
         ExprKind::SelectRef(idx) => {
-            Ok(aliases.map_or(conn_coercible(), |am| am.items[*idx].derived_collation))
+            Ok(aliases.map_or(unknown(), |am| am.items[*idx].derived_collation))
         }
         ExprKind::Column {
             schema,
@@ -12177,7 +12225,7 @@ fn derive_collation(
             {
                 Ok(col_def_derived_collation(col))
             } else {
-                Ok(runtime(RuntimeOperand::OuterColumn(expr)).unwrap_or(conn_coercible()))
+                Ok(runtime(RuntimeOperand::OuterColumn(expr)).unwrap_or_else(unknown))
             }
         }
         ExprKind::ScalarSubquery(query) => {
@@ -12201,13 +12249,12 @@ fn derive_collation(
             let Some(first) = args.first() else {
                 return Ok(match func {
                     ScalarFunc::Registry(f) => {
-                        let connection = session_connection_collation(ctx);
+                        let connection = conn_coercible();
                         return functions::result_collation(f, 0, connection, |_| Ok(ignorable));
                     }
-                    ScalarFunc::Database | ScalarFunc::Version => DerivedCollation {
-                        collation: session_connection_collation(ctx),
-                        coercibility: Coercibility::SysConst,
-                    },
+                    ScalarFunc::Database | ScalarFunc::Version => {
+                        connection(Coercibility::SysConst)
+                    }
                     _ => numeric,
                 });
             };
@@ -12230,10 +12277,10 @@ fn derive_collation(
                 | ScalarFunc::Lpad
                 | ScalarFunc::Rpad => Ok(text(derive!(first))),
                 ScalarFunc::Hex => Ok(conn_coercible()),
-                ScalarFunc::Unhex => Ok(DerivedCollation {
-                    collation: Collation::Binary,
-                    coercibility: Coercibility::Coercible,
-                }),
+                ScalarFunc::Unhex => Ok(DerivedCollation::new(
+                    Collation::Binary,
+                    Coercibility::Coercible,
+                )),
                 ScalarFunc::JsonType | ScalarFunc::JsonUnquote => Ok(DerivedCollation::new(
                     Collation::Utf8mb4Bin,
                     Coercibility::Coercible,
@@ -12275,12 +12322,19 @@ fn derive_collation(
                         numeric
                     })
                 }
-                ScalarFunc::Registry(f) => functions::result_collation(
-                    f,
-                    args.len(),
-                    session_connection_collation(ctx),
-                    |i| derive_collation(&args[i], scope, aliases, ctx, runtime),
-                ),
+                ScalarFunc::Registry(_)
+                    if name.as_ref() == functions::CONVERT_LOSSY
+                        && let [_, charset] = args.as_slice()
+                        && let ExprKind::StrLit(charset) = &charset.kind
+                        && let Some(collation) = NamedCollation::of_charset(charset) =>
+                {
+                    Ok(DerivedCollation::named(collation, Coercibility::Implicit))
+                }
+                ScalarFunc::Registry(f) => {
+                    functions::result_collation(f, args.len(), conn_coercible(), |i| {
+                        derive_collation(&args[i], scope, aliases, ctx, runtime)
+                    })
+                }
             }
         }
         ExprKind::Aggregate { func, args, .. } => match func {
@@ -15219,8 +15273,15 @@ fn eval_scalar_func_loosely<'a>(
                 return Ok(binary_string(b.to_vec()));
             }
             let s = eval_value_text(&v);
+            let upper = matches!(func, ScalarFunc::Upper);
+            if functions::latin1_differs(&s, upper)
+                && functions::is_latin1(call.arg_types()?[0].collation)
+            {
+                let text = functions::latin1_in_case(&s, upper);
+                return Ok(EvalValue::Text(Cow::Owned(text)));
+            }
             let mut out = String::with_capacity(s.len());
-            push_in_case(&mut out, &s, matches!(func, ScalarFunc::Upper));
+            push_in_case(&mut out, &s, upper);
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Length | ScalarFunc::CharLength | ScalarFunc::BitLength => {
@@ -19376,10 +19437,7 @@ fn extract_table_predicates_with_exprs(
                     let col_def = &schema.columns[local_idx];
                     let col_type = col_def.col_type;
                     let push_ok = if col_type.is_text_like() {
-                        let c_col = DerivedCollation {
-                            collation: col_def.collation,
-                            coercibility: Coercibility::Implicit,
-                        };
+                        let c_col = col_def_derived_collation(col_def);
                         let c_lo = infer_expr_collation(low, None, None, ctx)?;
                         let c_hi = infer_expr_collation(high, None, None, ctx)?;
                         resolve_binary_collation(
@@ -19453,10 +19511,7 @@ fn extract_table_predicates_with_exprs(
                     let col_def = &schema.columns[local_idx];
                     let col_type = col_def.col_type;
                     let push_ok = if col_type.is_text_like() {
-                        let c_col = DerivedCollation {
-                            collation: col_def.collation,
-                            coercibility: Coercibility::Implicit,
-                        };
+                        let c_col = col_def_derived_collation(col_def);
                         list.iter().all(|item| {
                             infer_expr_collation(item, None, None, ctx)
                                 .and_then(|ci| resolve_binary_collation(c_col, ci, Some(item.span)))
@@ -19558,10 +19613,7 @@ fn extract_table_predicates_with_exprs(
                     let col_def = &schema.columns[local_idx];
                     let col_type = col_def.col_type;
                     let push_ok = if col_type.is_text_like() {
-                        let c_col = DerivedCollation {
-                            collation: col_def.collation,
-                            coercibility: Coercibility::Implicit,
-                        };
+                        let c_col = col_def_derived_collation(col_def);
                         infer_expr_collation(val_expr, None, None, ctx)
                             .and_then(|cv| resolve_binary_collation(c_col, cv, Some(val_expr.span)))
                             .is_ok_and(|d| d.collation == col_def.collation)
@@ -19804,10 +19856,7 @@ fn expr_rhs_matches_index_coll(
     if !idx_type.is_text_like() {
         return true;
     }
-    let c_idx = DerivedCollation {
-        collation: idx_coll,
-        coercibility: Coercibility::Implicit,
-    };
+    let c_idx = DerivedCollation::new(idx_coll, Coercibility::Implicit);
     infer_expr_collation(val_expr, None, None, ctx)
         .and_then(|cv| resolve_binary_collation(c_idx, cv, Some(val_expr.span)))
         .is_ok_and(|d| d.collation == idx_coll)
@@ -24280,9 +24329,9 @@ fn expand_select_projection<'a>(
                         let mut meta =
                             ColumnMeta::new(out_name.clone(), "", col_type, false, false);
                         if col_type.is_text_like() {
-                            if let Some(c) = Collation::from_wire_id(cols[0].meta.collation_id) {
-                                meta = meta.with_collation(c);
-                            }
+                            meta.collation_id = cols[0].meta.collation_id;
+                            let source = cols[0].meta.source.as_ref();
+                            meta.source = source.and_then(|s| s.of_value());
                         } else if matches!(
                             cols[0].meta.col_type,
                             ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
@@ -24413,21 +24462,21 @@ fn expand_select_projection<'a>(
                                     || s.as_ref().to_owned(),
                                     |a| a.name.as_ref().to_owned(),
                                 );
-                                let conn_coll = session_connection_collation(ctx);
+                                let conn_coll = connection_collation(ctx);
                                 let meta = ColumnMeta::new(
                                     out_name.clone(),
                                     "",
                                     ColumnType::Varchar(s.chars().count() as u32),
                                     true,
                                     false,
-                                )
-                                .with_collation(conn_coll);
+                                );
+                                let meta = with_named_collation(meta, conn_coll);
                                 (
                                     meta,
                                     out_name,
                                     ExpandedSelectKind::Expr(expr),
                                     false,
-                                    DerivedCollation::new(conn_coll, Coercibility::Coercible),
+                                    DerivedCollation::named(conn_coll, Coercibility::Coercible),
                                 )
                             }
                             _ => {
@@ -24483,7 +24532,7 @@ fn expand_select_projection<'a>(
                                             .map(|c| c.derived_collation)
                                         })?;
                                     if col_type.is_text_like() {
-                                        meta = meta.with_collation(text_collation(d, ctx));
+                                        meta = with_named_collation(meta, text_collation(d, ctx));
                                     }
                                     d
                                 };
@@ -25549,7 +25598,7 @@ fn merge_union_column_metas(
                 ));
             }
             if acc.coercibility != Coercibility::Ignorable {
-                meta = meta.with_collation(acc.collation);
+                meta = with_named_collation(meta, acc.as_named());
                 acc
             } else {
                 default_derived_for_meta(&meta, all_untyped_null)
@@ -25828,18 +25877,14 @@ fn infer_select_columns(
                         let out_name = alias
                             .as_ref()
                             .map_or_else(|| s.as_ref().to_owned(), |a| a.name.as_ref().to_owned());
-                        let conn_coll = session_connection_collation(ctx);
+                        let conn_coll = connection_collation(ctx);
+                        let length = s.chars().count() as u32;
+                        let meta =
+                            ColumnMeta::new(out_name, "", ColumnType::Varchar(length), true, false);
                         (
-                            ColumnMeta::new(
-                                out_name,
-                                "",
-                                ColumnType::Varchar(s.chars().count() as u32),
-                                true,
-                                false,
-                            )
-                            .with_collation(conn_coll),
+                            with_named_collation(meta, conn_coll),
                             false,
-                            DerivedCollation::new(conn_coll, Coercibility::Coercible),
+                            DerivedCollation::named(conn_coll, Coercibility::Coercible),
                         )
                     }
                     ExprKind::ScalarSubquery(query) => {
@@ -25945,7 +25990,7 @@ fn infer_select_columns(
                                 .map(|c| c.derived_collation)
                             })?;
                             if col_type.is_text_like() {
-                                meta = meta.with_collation(text_collation(d, ctx));
+                                meta = with_named_collation(meta, text_collation(d, ctx));
                             }
                             d
                         };
@@ -25968,7 +26013,9 @@ fn infer_select_columns(
                                 .min(6),
                             );
                         }
-                        meta.source = extreme_source(expr, scope_ref);
+                        if let Some(source) = extreme_source(expr, scope_ref) {
+                            meta.source = Some(source);
+                        }
                         (meta, is_untyped_null, derived_collation)
                     }
                 };
@@ -36967,7 +37014,7 @@ pub(crate) fn canonical_expr_key(expr: &Expr<'_>, table_name: &str) -> Option<St
             }
             ExprKind::Collate { expr: e, collation } => {
                 use std::fmt::Write as _;
-                let _ = write!(out, "coll({},", collation.wire_id());
+                let _ = write!(out, "coll({},", collation.name());
                 if !write_key(e, table_name, out) {
                     return false;
                 }
@@ -37243,10 +37290,7 @@ pub(crate) fn infer_functional_index_expr_type(
         default_coll: Collation,
         span: Span,
     ) -> Result<Inferred, SqlError> {
-        let mut coll = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Ignorable,
-        };
+        let mut coll = DerivedCollation::new(Collation::Binary, Coercibility::Ignorable);
         let mut concrete: Vec<(ColumnType, Option<u32>)> = Vec::with_capacity(branches.len());
         for b in branches {
             coll = resolve_binary_collation(coll, b.coll, Some(span))?;
@@ -37257,10 +37301,7 @@ pub(crate) fn infer_functional_index_expr_type(
         if concrete.is_empty() {
             return Ok(Inferred {
                 ty: InferType::Null,
-                coll: DerivedCollation {
-                    collation: default_coll,
-                    coercibility: Coercibility::Ignorable,
-                },
+                coll: DerivedCollation::new(default_coll, Coercibility::Ignorable),
                 enum_width: None,
             });
         }
@@ -37341,10 +37382,7 @@ pub(crate) fn infer_functional_index_expr_type(
         let out_coll = if unified.is_text_like() && coll.coercibility == Coercibility::Numeric
             || coll.coercibility == Coercibility::Ignorable
         {
-            DerivedCollation {
-                collation: default_coll,
-                coercibility: Coercibility::Coercible,
-            }
+            DerivedCollation::new(default_coll, Coercibility::Coercible)
         } else {
             coll
         };
@@ -37373,10 +37411,7 @@ pub(crate) fn infer_functional_index_expr_type(
         right: &Expr<'_>,
         schema: &TableSchema,
     ) -> Result<Inferred, SqlError> {
-        let numeric = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Numeric,
-        };
+        let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
         let mut infer = |e: &Expr<'_>| {
             let InferType::Concrete(ty) = infer(e, schema)?.ty else {
                 return Ok(ColumnType::BigInt);
@@ -37402,18 +37437,10 @@ pub(crate) fn infer_functional_index_expr_type(
     }
 
     fn infer(expr: &Expr<'_>, schema: &TableSchema) -> Result<Inferred, SqlError> {
-        let numeric = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Numeric,
-        };
-        let ignorable = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Ignorable,
-        };
-        let default_coercible = DerivedCollation {
-            collation: schema.default_collation,
-            coercibility: Coercibility::Coercible,
-        };
+        let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
+        let ignorable = DerivedCollation::new(Collation::Binary, Coercibility::Ignorable);
+        let default_coercible =
+            DerivedCollation::new(schema.default_collation, Coercibility::Coercible);
         let mk = |ct: ColumnType, coll: DerivedCollation| -> Inferred {
             Inferred {
                 ty: InferType::Concrete(ct),
@@ -37443,20 +37470,14 @@ pub(crate) fn infer_functional_index_expr_type(
             )),
             ExprKind::HexLit(b) | ExprKind::BitLit(b) => Ok(mk(
                 ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32),
-                DerivedCollation {
-                    collation: Collation::Binary,
-                    coercibility: Coercibility::Coercible,
-                },
+                DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
             )),
             ExprKind::Column { column, .. } => {
                 let (_, col) = schema.find_column(&column.name).ok_or_else(|| {
                     SqlError::unknown_column(&column.name, "functional index", Some(column.span))
                 })?;
                 let dc = if col.col_type.is_text_like() {
-                    DerivedCollation {
-                        collation: col.collation,
-                        coercibility: Coercibility::Implicit,
-                    }
+                    col_def_derived_collation(col)
                 } else {
                     numeric
                 };
@@ -37483,10 +37504,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 let _ = infer(e, schema)?;
                 Ok(mk(
                     ColumnType::Blob,
-                    DerivedCollation {
-                        collation: Collation::Binary,
-                        coercibility: Coercibility::Explicit,
-                    },
+                    DerivedCollation::new(Collation::Binary, Coercibility::Explicit),
                 ))
             }
             ExprKind::Not(_)
@@ -37499,10 +37517,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 let t = infer(e, schema)?;
                 Ok(Inferred {
                     ty: t.ty,
-                    coll: DerivedCollation {
-                        collation: *collation,
-                        coercibility: Coercibility::Explicit,
-                    },
+                    coll: DerivedCollation::named(*collation, Coercibility::Explicit),
                     enum_width: t.enum_width,
                 })
             }
@@ -37514,10 +37529,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 if *charset_binary {
                     Ok(mk(
                         ColumnType::Blob,
-                        DerivedCollation {
-                            collation: Collation::Binary,
-                            coercibility: Coercibility::Coercible,
-                        },
+                        DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                     ))
                 } else {
                     Ok(mk(ColumnType::Text, default_coercible))
@@ -37545,17 +37557,11 @@ pub(crate) fn infer_functional_index_expr_type(
                 }
                 CastType::Binary(Some(n)) => Ok(mk(
                     ColumnType::VarBinary(*n),
-                    DerivedCollation {
-                        collation: Collation::Binary,
-                        coercibility: Coercibility::Coercible,
-                    },
+                    DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                 )),
                 CastType::Binary(None) => Ok(mk(
                     ColumnType::Blob,
-                    DerivedCollation {
-                        collation: Collation::Binary,
-                        coercibility: Coercibility::Coercible,
-                    },
+                    DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                 )),
                 CastType::Double => Ok(mk(ColumnType::Double, numeric)),
                 CastType::Date => Ok(mk(ColumnType::Date, numeric)),
@@ -37563,10 +37569,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 CastType::Time(_) => Ok(mk(ColumnType::Time, numeric)),
                 CastType::Json => Ok(mk(
                     ColumnType::Json,
-                    DerivedCollation {
-                        collation: Collation::Utf8mb4Bin,
-                        coercibility: Coercibility::Implicit,
-                    },
+                    DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit),
                 )),
             },
             ExprKind::Binary { op, left, right } => match op {
@@ -37635,10 +37638,7 @@ pub(crate) fn infer_functional_index_expr_type(
                     | "JSON_SEARCH"
                     | "JSON_QUOTE" => Ok(mk(
                         ColumnType::Json,
-                        DerivedCollation {
-                            collation: Collation::Utf8mb4Bin,
-                            coercibility: Coercibility::Implicit,
-                        },
+                        DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit),
                     )),
                     "LOWER" | "LCASE" | "UPPER" | "UCASE" => {
                         let inf = args
@@ -37795,10 +37795,7 @@ pub(crate) fn infer_functional_index_expr_type(
                         if has_binary {
                             Ok(mk(
                                 ColumnType::Blob,
-                                DerivedCollation {
-                                    collation: Collation::Binary,
-                                    coercibility: Coercibility::Coercible,
-                                },
+                                DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                             ))
                         } else {
                             let out_t = match total_w {

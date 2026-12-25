@@ -119,6 +119,7 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         generated: None,
         float_scale: None,
         legacy_collation: None,
+        is_utf8mb4: false,
         unsigned_number: false,
         invisible: false,
     }

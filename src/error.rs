@@ -1520,6 +1520,18 @@ impl SqlError {
         )
     }
 
+    pub fn conflicting_charsets(first: &str, second: &str, span: Span) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1302,
+            "HY000",
+            format!(
+                "Conflicting declarations: 'CHARACTER SET {first}' and 'CHARACTER SET {second}'"
+            ),
+            Some(span),
+        )
+    }
+
     pub fn collation_charset_mismatch(collation: &str, charset: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::InvalidSetting,

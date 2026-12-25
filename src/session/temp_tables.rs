@@ -982,7 +982,7 @@ impl Session {
             input.like = Some(schema);
         }
         if let Some(source) = stmt.source.as_ref().filter(|_| !exists) {
-            let table_collation = stmt.default_collation.unwrap_or(collation);
+            let table_collation = stmt.default_collation.unwrap_or(collation.compares);
             let (columns, rows) = self.rows_for_write(&source.query, params)?;
             input.query = Some(self.derive_columns(source, table_collation, columns, rows));
         }

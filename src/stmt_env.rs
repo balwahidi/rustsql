@@ -38,6 +38,8 @@ pub struct StmtEnv {
     pub invisible_indexes: bool,
     /// A generated column or an index key is computed.
     pub stored_expression: bool,
+    /// The query of a new view is checked.
+    pub new_view: bool,
 }
 
 impl StmtEnv {
@@ -54,6 +56,7 @@ impl StmtEnv {
         group_concat_max_len: 1024 * 1024,
         invisible_indexes: false,
         stored_expression: false,
+        new_view: false,
     };
 }
 

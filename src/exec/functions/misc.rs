@@ -6,6 +6,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::string::{string_value, text_result};
 use super::*;
+use crate::catalog::{charset_has, legacy_charset};
+use crate::charset::Narrow;
+
+/// `CONVERT(text USING charset)` and `CAST(text AS CHAR CHARACTER SET charset)` of `latin1`,
+/// `ascii` and `utf8mb3`, for which the parser writes this function.
+pub(in crate::exec) const CONVERT_LOSSY: &str = "CHARSET LOSSY";
 
 /// 100-nanosecond steps from 1582-10-15, the epoch of a version 1 UUID, to 1970.
 const UUID_EPOCH: u64 = 0x01B2_1DD2_1381_4000;
@@ -443,7 +449,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     },
     // Text in a character set that UTF-8 text can stand for: what it cannot hold becomes `?`.
     Function {
-        names: &["CHARSET LOSSY"],
+        names: &[CONVERT_LOSSY],
         min_args: 2,
         max_args: 2,
         collation: CollationRule::Text(|i| i == 0),
@@ -459,22 +465,21 @@ pub(super) const FUNCTIONS: &[Function] = &[
             if matches!(v, EvalValue::Null) {
                 return Ok(v);
             }
-            let limit = match &call.args[1].kind {
-                ExprKind::StrLit(cs) if cs.eq_ignore_ascii_case("ascii") => '\x7f',
-                ExprKind::StrLit(cs) if cs.eq_ignore_ascii_case("latin1") => '\u{ff}',
-                _ => '\u{ffff}',
+            let collation = match &call.args[1].kind {
+                ExprKind::StrLit(charset) => legacy_charset(charset),
+                _ => None,
             };
+            let collation = collation.unwrap_or("utf8mb3_general_ci");
             let text: String = match &v {
                 // `CHAR(233 USING latin1)`: the bytes are in that character set.
-                EvalValue::Bytes(b) if limit == '\u{ff}' => {
-                    b.iter().map(|&b| char::from(b)).collect()
+                EvalValue::Bytes(b) if collation.starts_with("latin1") => {
+                    Narrow::Latin1.decode(b)?
                 }
                 v => call.text_of(0, v),
             };
+            let held = |c: char| if charset_has(collation, c) { c } else { '?' };
             Ok(EvalValue::Text(Cow::Owned(
-                text.chars()
-                    .map(|c| if c > limit { '?' } else { c })
-                    .collect(),
+                text.chars().map(held).collect(),
             )))
         },
         ..Function::PURE

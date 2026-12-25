@@ -56,6 +56,11 @@ fn deprecated_collation(name: &str) -> Option<&'static str> {
 }
 
 impl TableOptions<'_> {
+    pub(super) fn is_utf8mb4(&self) -> bool {
+        let charset = self.charset.as_ref();
+        self.collate.is_none() && charset.is_some_and(|(name, _)| name == "utf8mb4")
+    }
+
     /// The table's default collation, and the legacy collation that it stands for.
     pub(super) fn collation(&self) -> Result<(Option<Collation>, Option<&'static str>), SqlError> {
         let charset = self.charset.as_ref().map(|(c, _)| c.as_str());

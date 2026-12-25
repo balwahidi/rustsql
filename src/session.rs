@@ -38,7 +38,7 @@ use crate::catalog::{
     split_storage_table_key, table_has_triggers_in_map, validate_database_name,
     validate_drop_database_fk_safety, validate_table_name,
 };
-use crate::catalog::{IndexAlgorithm, IndexExtra, charset_max_bytes};
+use crate::catalog::{IndexAlgorithm, IndexExtra, NamedCollation, charset_max_bytes};
 use crate::collation::{Coercibility, Collation, DerivedCollation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::user_vars::UserVars;
@@ -91,10 +91,11 @@ mod removed_keys;
 mod row_faults;
 mod scan_order;
 use read_locks::{ReadLocks, StateBefore};
+mod table_charset;
 mod temp_tables;
 mod trigger_access;
-mod upsert_names;
 mod unnamed_columns;
+mod upsert_names;
 mod upsert_rows;
 mod used_tables;
 mod view_access;
@@ -2113,7 +2114,7 @@ struct PlanFingerprint {
     pipes_as_concat: bool,
     strict_mode: bool,
     collation_connection: String,
-    database_collation: Collation,
+    database_collation: NamedCollation,
     force_full_scan: bool,
     sort_buffer_size: usize,
     tmp_table_size: usize,
@@ -2574,7 +2575,7 @@ impl Session {
             .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)))
     }
 
-    fn database_collation_for(&self, db: &str) -> Collation {
+    fn database_collation_for(&self, db: &str) -> NamedCollation {
         match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::Persistent { overlay }) => overlay
                 .staged_database_collations
@@ -2587,12 +2588,12 @@ impl Session {
                         .map(|(_, v)| v)
                 })
                 .copied()
-                .unwrap_or(Collation::Utf8mb4Bin),
+                .unwrap_or(NamedCollation::DEFAULT),
             _ => self.with_catalog(|cat| cat.database_collation(db)),
         }
     }
 
-    fn active_database_collation(&self) -> Collation {
+    fn active_database_collation(&self) -> NamedCollation {
         let db = self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE);
         self.database_collation_for(db)
     }
@@ -6262,8 +6263,17 @@ impl Session {
                 if_not_exists,
                 name,
                 collation,
-            } => self.exec_create_database_stmt(*if_not_exists, name, *collation),
-            Statement::AlterDatabase { name, collation } => {
+                warnings,
+            } => {
+                push_statement_warnings(&mut self.last_warnings, warnings);
+                self.exec_create_database_stmt(*if_not_exists, name, *collation)
+            }
+            Statement::AlterDatabase {
+                name,
+                collation,
+                warnings,
+            } => {
+                push_statement_warnings(&mut self.last_warnings, warnings);
                 self.exec_alter_database_stmt(name.as_ref(), *collation)
             }
             Statement::DropDatabase { if_exists, name } => {
@@ -7973,7 +7983,7 @@ impl Session {
                 user_vars: Some(&self.user_vars),
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
-                database_collation: Collation::Utf8mb4Bin,
+                database_collation: NamedCollation::DEFAULT,
                 spill_arena: None,
                 text_rows: None,
                 trigger_rows: self.active_trigger_ctx.as_ref(),
@@ -8106,11 +8116,12 @@ impl Session {
             })
             .ok_or_else(|| SqlError::unknown_database(req_db, Some(name.span)))?;
         let quoted = format!("`{}`", canonical.replace('`', "``"));
-        let ddl = format!(
-            "CREATE DATABASE {quoted} /*!40100 DEFAULT CHARACTER SET {} COLLATE {} */",
-            coll.charset_name(),
-            coll.name()
-        );
+        let mut charset = coll.charset_name().to_owned();
+        if !coll.goes_without_saying() {
+            charset.push_str(" COLLATE ");
+            charset.push_str(coll.name());
+        }
+        let ddl = format!("CREATE DATABASE {quoted} /*!40100 DEFAULT CHARACTER SET {charset} */");
         Ok(QueryOutput::Rows {
             columns: vec![
                 ColumnMeta::new("Database", "", ColumnType::Varchar(64), true, false),
@@ -10230,7 +10241,8 @@ impl Session {
                 trigger_rows: None,
                 text_rows: None,
             };
-            let _ = validate_create_table_local(ct, db_coll, ctx)?;
+            let ct = table_charset::with_database_charset(ct, db_coll);
+            let _ = validate_create_table_local(&ct, db_coll.compares, ctx)?;
         }
         // DDL commits implicitly, so it never waits while holding this session's own locks.
         if self.active_tx.is_some() {
@@ -10532,9 +10544,9 @@ impl Session {
         &mut self,
         if_not_exists: bool,
         name: &Ident<'_>,
-        collation: Option<Collation>,
+        collation: Option<NamedCollation>,
     ) -> Result<QueryOutput, SqlError> {
-        let coll = collation.unwrap_or(Collation::Utf8mb4Bin);
+        let coll = collation.unwrap_or(NamedCollation::DEFAULT);
         let db = name.name.as_ref();
         validate_database_name(db, Some(name.span))?;
         if is_reserved_database_name(db) {
@@ -10630,7 +10642,7 @@ impl Session {
     fn exec_alter_database_stmt(
         &mut self,
         name: Option<&Ident<'_>>,
-        collation: Option<Collation>,
+        collation: Option<NamedCollation>,
     ) -> Result<QueryOutput, SqlError> {
         let span = name.map(|n| n.span);
         let db_owned: String = match name {
@@ -11468,6 +11480,7 @@ impl Session {
             .or(self.config.database.as_deref())
             .unwrap_or(DEFAULT_DATABASE);
         let db_coll = self.with_catalog(|cat| cat.database_collation(target_db_for_coll));
+        let stmt = &*table_charset::with_database_charset(stmt, db_coll);
         let input = std::mem::take(&mut self.create_input);
         let mut ctas = None;
         let mut rows = None;
@@ -11484,7 +11497,7 @@ impl Session {
                     &mut self.last_warnings,
                 );
             }
-            let table_collation = stmt.default_collation.unwrap_or(db_coll);
+            let table_collation = stmt.default_collation.unwrap_or(db_coll.compares);
             let (columns, found) = match input.query {
                 Some(found) => found,
                 None => self.ctas_columns(source, table_collation, params)?,
@@ -11547,10 +11560,10 @@ impl Session {
                 text_rows: None,
                 trigger_rows: self.active_trigger_ctx.as_ref(),
             };
-            validate_create_table_local(definition, db_coll, ctx)?
+            validate_create_table_local(definition, db_coll.compares, ctx)?
         };
         if stmt.like.is_none() {
-            apply_table_collation_inheritance(&mut base_schema, definition, db_coll)?;
+            apply_table_collation_inheritance(&mut base_schema, definition, db_coll.compares)?;
         }
         if let Some(ctas) = &ctas {
             ctas.finish(&mut base_schema);
@@ -12497,6 +12510,10 @@ impl Session {
                 ));
             }
             let active_views = vec![format!("{}\0{view_name}", target.db.to_ascii_lowercase())];
+            let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
+                new_view: true,
+                ..crate::stmt_env::get()
+            });
             let ctx = EvalCtx {
                 config: &self.config,
                 autocommit: self.autocommit,
@@ -15158,7 +15175,7 @@ fn build_in_memory_info_schema_opt(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     eval_ctx: Option<EvalCtx<'_>>,
     user_filter: Option<UserTableFilter<'_>>,
@@ -15184,7 +15201,7 @@ fn build_in_memory_info_schema_opt_with_stats(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     eval_ctx: Option<EvalCtx<'_>>,
     user_filter: Option<UserTableFilter<'_>>,
@@ -19159,7 +19176,7 @@ fn bind_view_filter_correlations(
         user_vars: None,
         dml_target_db: Some(from_db),
         live_database: None,
-        database_collation: base_schema.default_collation,
+        database_collation: base_schema.default_collation.into(),
         spill_arena: None,
         text_rows: None,
         trigger_rows: None,
@@ -20109,7 +20126,7 @@ fn rewrite_delete_for_view(
 
 fn build_information_schema_tables(
     databases: &[String],
-    db_collations: &BTreeMap<String, Collation>,
+    db_collations: &BTreeMap<String, NamedCollation>,
     table_infos: &[(String, TableSchema, u64, u64, Option<TableStats>)],
     view_infos: &[(String, ViewDef, Option<Vec<ColumnMeta>>)],
     trigger_infos: &[(String, TriggerDef)],
@@ -20136,7 +20153,7 @@ fn build_information_schema_tables(
                         .find(|(k, _)| k.eq_ignore_ascii_case(db))
                         .map(|(_, &c)| c)
                 })
-                .unwrap_or(Collation::Utf8mb4Bin);
+                .unwrap_or(NamedCollation::DEFAULT);
             schemata_rows.push(vec![
                 Value::Text("def".to_owned()),
                 Value::Text(db.clone()),
@@ -22621,16 +22638,6 @@ fn parent_has_tuple_persistent(
         .any(|(_, r)| row_matches_fk_tuple_collated(r, &pcol_indices, &pschema.columns, tuple)))
 }
 
-/// A text column that names no character set of its own takes the table's.
-fn inherit_charset(column: &mut ColumnDef, ast: &ColumnDefAst<'_>, table: &TableSchema) {
-    if ast.collation.is_none()
-        && column.col_type.is_text_like()
-        && let Some(legacy) = table.extra.as_ref().and_then(|e| e.charset)
-    {
-        column.set_legacy_collation(Some(legacy));
-    }
-}
-
 pub(crate) type ModifyPlanResult = (TableSchema, Vec<Vec<Value>>, u64, Option<(String, String)>);
 /// The latest version of some rows by key, or `None` for those that are gone.
 type LatestRows = BTreeMap<Vec<u8>, Option<Vec<Value>>>;
@@ -22783,7 +22790,7 @@ pub(crate) fn plan_modify_or_change_column(
             storage: g.storage,
         }),
     };
-    inherit_charset(&mut new_col_def, new_col_ast, schema);
+    table_charset::inherit_charset(&mut new_col_def, new_col_ast, schema);
     validate_generated_col_ast(new_col_ast)?;
     validate_enum_set_duplicates(
         &new_col_def.name,
@@ -23466,7 +23473,7 @@ fn exec_alter_table_action_persistent(
                         storage: g.storage,
                     }),
                 };
-                inherit_charset(&mut col_def, col_ast, &schema);
+                table_charset::inherit_charset(&mut col_def, col_ast, &schema);
                 // Each row gets its own value.
                 let is_computed = col_def.is_generated() || col_def.default_expr().is_some();
                 if let Some(default) = &col_ast.default_expr {
@@ -24354,7 +24361,7 @@ fn exec_alter_table_action_in_memory(
                         storage: g.storage,
                     }),
                 };
-                inherit_charset(&mut col_def, col_ast, &schema);
+                table_charset::inherit_charset(&mut col_def, col_ast, &schema);
                 // Each row gets its own value.
                 let is_computed = col_def.is_generated() || col_def.default_expr().is_some();
                 if let Some(default) = &col_ast.default_expr {
@@ -27573,6 +27580,7 @@ fn stage_and_validate_insert_rows(
         }
     }
 
+    let schema = &*unnamed_columns::with_defaults_of(schema, stmt);
     let row_count = input.row_count();
     if row_count == 0 {
         return Ok(StagedInsert {
@@ -27580,7 +27588,6 @@ fn stage_and_validate_insert_rows(
             failed: None,
         });
     }
-    let schema = &*unnamed_columns::with_defaults_of(schema, stmt);
 
     let ignore = ctx.config.functions.ignores_errors();
     if !ignore {
@@ -27815,7 +27822,7 @@ struct InMemoryViewCheckEnv<'a> {
     has_subquery: bool,
     views: Option<&'a BTreeMap<String, ViewDef>>,
     databases: &'a BTreeSet<String>,
-    db_collations: Option<&'a BTreeMap<String, Collation>>,
+    db_collations: Option<&'a BTreeMap<String, NamedCollation>>,
     default_db: Option<&'a str>,
     user_filter: Option<UserTableFilter<'a>>,
 }
@@ -28085,7 +28092,7 @@ fn exec_insert_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     strict_mode: bool,
@@ -30056,7 +30063,7 @@ fn collect_view_where_outer_spans_in_memory(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     view_name: &str,
     alias: Option<&str>,
@@ -30202,7 +30209,7 @@ fn validate_dml_where_in_memory(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     schema: &TableSchema,
     alias: Option<&str>,
@@ -30281,7 +30288,7 @@ fn collect_dml_matches_in_memory(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     storage_key: &str,
     display_name: &str,
@@ -30648,7 +30655,7 @@ fn exec_update_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &UpdateStmt<'_>,
@@ -31217,7 +31224,7 @@ fn exec_delete_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &DeleteStmt<'_>,
@@ -38714,7 +38721,7 @@ fn exec_multi_update_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &MultiUpdateStmt<'_>,
@@ -39491,7 +39498,7 @@ fn exec_multi_delete_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
-    db_collations: Option<&BTreeMap<String, Collation>>,
+    db_collations: Option<&BTreeMap<String, NamedCollation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &MultiDeleteStmt<'_>,
@@ -43270,6 +43277,7 @@ impl Session {
                 let mut is_stopped = false;
                 let mut records = raw_rows.len() as u64;
                 let rows_before = sess.config.functions.take_rows_before();
+                let with_defaults = unnamed_columns::with_defaults_of(&schema, eff_stmt);
                 for (idx, mut vals) in raw_rows.into_iter().enumerate() {
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
@@ -43277,7 +43285,6 @@ impl Session {
                         for (name, value) in input.names.iter().zip(row) {
                             ctx.set_user_var(name, value, None)?;
                         }
-                let with_defaults = unnamed_columns::with_defaults_of(&schema, eff_stmt);
                         ctx.now_utc_us = input.now_utc_us;
                         ctx.dml_target_db = Some(&input.plan.target_db);
                         apply_load_assignments(
@@ -43291,7 +43298,7 @@ impl Session {
                     let ai_col = schema.auto_increment_index();
                     let (mut new_row, mut omitted_no_default) = sess
                         .build_initial_trigger_insert_row(
-                            &schema,
+                            &with_defaults,
                             &target_indices,
                             vals,
                             rows_before + idx + 1,
@@ -43302,7 +43309,7 @@ impl Session {
                         let (nr_opt, om_opt) = sess.fire_triggers_with_omitted(
                             &target_db,
                             &trigs.before_insert,
-                            &with_defaults,
+                            &schema,
                             TriggerTiming::Before,
                             TriggerEvent::Insert,
                             None,

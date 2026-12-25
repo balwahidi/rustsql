@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::catalog::{GeneratedStorage, IndexExtra, IndexKind, OnDeleteAction};
+use crate::catalog::{GeneratedStorage, IndexExtra, IndexKind, NamedCollation, OnDeleteAction};
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::types::{ColumnType, Value};
@@ -93,12 +93,14 @@ pub enum Statement<'a> {
     CreateDatabase {
         if_not_exists: bool,
         name: Ident<'a>,
-        collation: Option<Collation>,
+        collation: Option<NamedCollation>,
+        warnings: Vec<(u16, &'static str)>,
     },
     AlterDatabase {
         name: Option<Ident<'a>>,
         /// `None` keeps the collation.
-        collation: Option<Collation>,
+        collation: Option<NamedCollation>,
+        warnings: Vec<(u16, &'static str)>,
     },
     DropDatabase {
         if_exists: bool,
@@ -970,6 +972,8 @@ pub struct ColumnDefAst<'a> {
     pub comment: String,
     pub checks: Vec<CheckConstraintAst<'a>>,
     pub collation: Option<Collation>,
+    /// `CHARACTER SET utf8mb4` without a collation.
+    pub is_utf8mb4: bool,
     pub zerofill: bool,
     pub display_width: Option<u8>,
     pub enum_values: Vec<String>,
@@ -1009,6 +1013,8 @@ pub struct CreateTableStmt<'a> {
     pub primary_extra: IndexExtra,
     pub comment: String,
     pub legacy_collation: Option<&'static str>,
+    /// `CHARACTER SET utf8mb4` without a collation.
+    pub is_utf8mb4: bool,
     /// `[IGNORE | REPLACE] [AS] query`.
     pub source: Option<Box<CreateSource<'a>>>,
     /// Warnings about the statement's text.
@@ -1686,7 +1692,7 @@ pub enum ExprKind<'a> {
     },
     Collate {
         expr: Box<Expr<'a>>,
-        collation: Collation,
+        collation: NamedCollation,
     },
     ConvertUsing {
         expr: Box<Expr<'a>>,
@@ -2368,6 +2374,7 @@ impl ColumnDefAst<'_> {
             enum_values: self.enum_values,
             float_scale: self.float_scale,
             legacy_collation: self.legacy_collation,
+            is_utf8mb4: self.is_utf8mb4,
             unsigned_number: self.unsigned_number,
             invisible: self.invisible,
             generated: self.generated.map(GeneratedColAst::into_owned),
@@ -2429,6 +2436,7 @@ impl CreateTableStmt<'_> {
             primary_extra: self.primary_extra,
             comment: self.comment,
             legacy_collation: self.legacy_collation,
+            is_utf8mb4: self.is_utf8mb4,
             source: self.source.map(|source| {
                 Box::new(CreateSource {
                     mode: source.mode,
@@ -3034,14 +3042,21 @@ impl Statement<'_> {
                 if_not_exists,
                 name,
                 collation,
+                warnings,
             } => Statement::CreateDatabase {
                 if_not_exists,
                 name: name.into_owned(),
                 collation,
+                warnings,
             },
-            Self::AlterDatabase { name, collation } => Statement::AlterDatabase {
+            Self::AlterDatabase {
+                name,
+                collation,
+                warnings,
+            } => Statement::AlterDatabase {
                 name: name.map(Ident::into_owned),
                 collation,
+                warnings,
             },
             Self::DropDatabase { if_exists, name } => Statement::DropDatabase {
                 if_exists,

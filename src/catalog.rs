@@ -39,8 +39,10 @@ use crate::types::{
 mod charsets;
 mod foreign_key_text;
 mod key_order;
+mod named_collation;
 mod table_extra;
 pub use charsets::{charset_max_bytes, charsets, collations};
+pub use named_collation::NamedCollation;
 pub use table_extra::{
     IndexAlgorithm, IndexExtra, OLD_PRIMARY, RowMark, TableExtra, charset_has, legacy_charset,
     legacy_collation, legacy_max_bytes,
@@ -3059,7 +3061,7 @@ enum CatalogInner {
         views: BTreeMap<String, ViewDef>,
         triggers: BTreeMap<String, TriggerDef>,
         databases: BTreeSet<String>,
-        database_collations: BTreeMap<String, Collation>,
+        database_collations: BTreeMap<String, NamedCollation>,
         table_stats: BTreeMap<String, TableStats>,
         default_db: Option<String>,
         databases_explicit: bool,
@@ -3111,7 +3113,7 @@ pub(crate) struct MemoryTables {
     /// By their storage keys for the default database [`DEFAULT_DATABASE`].
     pub(crate) tables: BTreeMap<String, Table>,
     pub(crate) databases: BTreeSet<String>,
-    pub(crate) database_collations: BTreeMap<String, Collation>,
+    pub(crate) database_collations: BTreeMap<String, NamedCollation>,
     pub(crate) table_stats: BTreeMap<String, TableStats>,
     next_table_id: u32,
 }
@@ -3946,7 +3948,7 @@ impl Catalog {
         }
     }
 
-    pub fn in_memory_database_collations(&self) -> Option<&BTreeMap<String, Collation>> {
+    pub fn in_memory_database_collations(&self) -> Option<&BTreeMap<String, NamedCollation>> {
         match &self.inner {
             CatalogInner::InMemory {
                 database_collations,
@@ -3957,7 +3959,7 @@ impl Catalog {
     }
 
     /// Returns the default collation for `db` (`Collation::Utf8mb4Bin` if unspecified).
-    pub fn database_collation(&self, db: &str) -> Collation {
+    pub fn database_collation(&self, db: &str) -> NamedCollation {
         match &self.inner {
             CatalogInner::InMemory {
                 databases,
@@ -3974,7 +3976,7 @@ impl Catalog {
                             .find(|(k, _)| k.eq_ignore_ascii_case(db))
                             .map(|(_, &c)| c)
                     })
-                    .unwrap_or(Collation::Utf8mb4Bin)
+                    .unwrap_or(NamedCollation::DEFAULT)
             }
             CatalogInner::Persistent(store) => store.database_collation(db),
         }
@@ -3984,7 +3986,7 @@ impl Catalog {
     pub fn set_database_collation(
         &mut self,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
         span: Option<Span>,
     ) -> Result<(), SqlError> {
         match &mut self.inner {
@@ -3997,7 +3999,7 @@ impl Catalog {
                 let canonical = resolve_database_in_set(databases, db)
                     .map(str::to_owned)
                     .ok_or_else(|| SqlError::unknown_database(db, span))?;
-                if collation == Collation::Utf8mb4Bin {
+                if collation == NamedCollation::DEFAULT {
                     database_collations.remove(&canonical);
                 } else {
                     database_collations.insert(canonical, collation);
@@ -4018,7 +4020,7 @@ impl Catalog {
         if_not_exists: bool,
         span: Option<Span>,
     ) -> Result<bool, SqlError> {
-        self.create_database_with_collation(db, if_not_exists, Collation::Utf8mb4Bin, span)
+        self.create_database_with_collation(db, if_not_exists, NamedCollation::DEFAULT, span)
     }
 
     /// Creates a new database with an explicit default collation.
@@ -4027,7 +4029,7 @@ impl Catalog {
         &mut self,
         db: &str,
         if_not_exists: bool,
-        collation: Collation,
+        collation: NamedCollation,
         span: Option<Span>,
     ) -> Result<bool, SqlError> {
         validate_database_name(db, span)?;
@@ -4045,7 +4047,7 @@ impl Catalog {
                     return Err(SqlError::database_exists(db, span));
                 }
                 databases.insert(db.to_owned());
-                if collation != Collation::Utf8mb4Bin {
+                if collation != NamedCollation::DEFAULT {
                     database_collations.insert(db.to_owned(), collation);
                 }
                 *databases_explicit = true;
