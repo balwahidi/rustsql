@@ -150,6 +150,26 @@ pub fn encode_page_delta(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<
                 u64::from_le_bytes(page[at..at + WORD].try_into().expect("eight bytes"))
             };
             let mut changed = word(prev) ^ word(next);
+            if changed == 0 {
+                continue;
+            }
+            // The changed bytes of most words are one run, which needs no look at each of them: a
+            // longer gap between two of them has all of the four bytes in the middle.
+            const { assert!(DELTA_COALESCE_GAP == 4) };
+            let first = at + changed.trailing_zeros() as usize / 8;
+            let end = at + WORD - changed.leading_zeros() as usize / 8;
+            if changed & 0x0000_FFFF_FFFF_0000 != 0 || end - first <= DELTA_COALESCE_GAP + 2 {
+                run = match run {
+                    Some((start, before)) if first - before <= DELTA_COALESCE_GAP => {
+                        Some((start, end))
+                    }
+                    open => {
+                        open.into_iter().for_each(&mut close);
+                        Some((first, end))
+                    }
+                };
+                continue;
+            }
             while changed != 0 {
                 let byte = changed.trailing_zeros() as usize / 8;
                 changed &= !(0xFF << (byte * 8));

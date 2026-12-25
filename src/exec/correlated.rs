@@ -578,6 +578,10 @@ impl CorrelatedQuery {
             }
             let max_rows = (state.runs * HASH_ROWS_PER_PROBE) as usize;
             let bt = &self.scope.tables[0];
+            // The statistics tell most large tables without a look at their rows.
+            if (bt.table_stats.as_ref()).is_some_and(|s| s.row_count / 4 > max_rows as u64) {
+                return None;
+            }
             let seen = sq
                 .store
                 .full_scan_projected(&bt.table_name, Some(0), None, Some(max_rows + 1))
