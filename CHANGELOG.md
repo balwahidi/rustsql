@@ -78,6 +78,7 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - Error 1146 names the database of the table.
 - Constants next to date and time columns are rounded to the digits of the column (`t > 23.5`), whole `DOUBLE` values compare exactly with integers, and parameters next to `YEAR`, date and time columns mean what they mean in MySQL.
 - `ON DUPLICATE KEY UPDATE id = VALUES(id)` stored 0 if the server makes the id and the table has a trigger, or an assignment has a subquery. A string column that was set to the `MAX` of a `BIT` column stored the byte and not the number.
+- `ON DUPLICATE KEY UPDATE` on a table with a trigger whose id column has reached its last value updates the row with that id. It was error 1062, or another row with an equal key was updated.
 - `ON UPDATE CASCADE` and `SET NULL` also act if only the case of the parent's key changes. `+column` of an `ENUM` or `SET` is the label, and `-column` of a `BIGINT UNSIGNED` that is out of range is error 1690.
 - `WHERE column IS NULL` and `IS NOT NULL` with an index that holds the column, columns of derived tables that are `NULL`, `NULL` in upserts and from triggers, and `HAVING` on the keys of `WITH ROLLUP`.
 - Dates compare with strings of rows as in MySQL, and `BIT` columns next to strings are binary strings.

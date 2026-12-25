@@ -209,6 +209,7 @@ answers! {
     json_table
     json_values
     keys_in_rollup_having
+    last_ids_beside_triggers
     negated_numbers
     nulls_for_required
     nulls_in_upserts
