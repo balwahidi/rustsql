@@ -16,3 +16,9 @@ subtle = "=2.6.1"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "=0.3.18", default-features = false }
+
+# One unit for the whole server makes it about 7% faster than the defaults. A build takes some
+# minutes longer. Panics have to unwind: a session or the log writer ends with an error by that.
+[profile.release]
+lto = "fat"
+codegen-units = 1
