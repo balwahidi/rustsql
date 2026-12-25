@@ -1534,7 +1534,8 @@ impl SessionSchemaCache {
         }
     }
 
-    /// Metadata locks for a statement that accesses `tables`, valid for `self.version`.
+    /// Metadata locks for a statement that accesses `tables`, valid for `self.version`. `holds_l0`
+    /// says whether the statement holds `L0`.
     fn metadata_lock_names(
         &mut self,
         sc: &SharedCatalog,
@@ -1542,6 +1543,7 @@ impl SessionSchemaCache {
         session_db: Option<&str>,
         access: TableAccess,
         config: &SessionConfig,
+        holds_l0: bool,
     ) -> Arc<Vec<String>> {
         let version = sc.schema_version();
         self.keep_only(version);
@@ -1558,7 +1560,7 @@ impl SessionSchemaCache {
                 Some(names) => Arc::clone(names),
                 None => {
                     // `L0` keeps a running DDL statement from publishing in between.
-                    let _l0 = sc.schema_lock().read();
+                    let _l0 = (!holds_l0).then(|| sc.schema_lock().read());
                     let names = Arc::new(collect_metadata_lock_names(
                         &sc.lock(),
                         db,
@@ -1768,15 +1770,24 @@ impl ConcurrentTx {
         self.metadata_locks.is_empty() && self.read_view.is_none() && self.written_tables.is_empty()
     }
 
+    /// `L0`, or `None` if the statement holds it already. It must not take it twice: DDL that waits
+    /// for the first one makes the second one wait.
+    fn schema_read(&self, sc: &SharedCatalog) -> Option<SchemaReadGuard> {
+        if self.schema_read_guard.is_some() {
+            return None;
+        }
+        // A statement may be waiting for the rows that this transaction has locked, and it holds
+        // `L0` meanwhile. DDL that waits for that statement has to let this one through.
+        let lock = sc.schema_lock();
+        Some(match self.written_tables.is_empty() {
+            true => lock.read(),
+            false => lock.read_before_writers(),
+        })
+    }
+
     fn ensure_schema_read(&mut self, sc: &SharedCatalog) {
-        if self.schema_read_guard.is_none() {
-            // A statement may be waiting for the rows that this transaction has locked, and it
-            // holds `L0` meanwhile. DDL that waits for that statement has to let this one through.
-            let lock = sc.schema_lock();
-            self.schema_read_guard = Some(match self.written_tables.is_empty() {
-                true => lock.read(),
-                false => lock.read_before_writers(),
-            });
+        if let Some(guard) = self.schema_read(sc) {
+            self.schema_read_guard = Some(guard);
         }
     }
 
@@ -1792,19 +1803,38 @@ impl ConcurrentTx {
         access: TableAccess,
         ctx: EvalCtx<'_>,
     ) -> Result<Arc<Vec<String>>, SqlError> {
+        if self.is_autocommit {
+            self.end_table_access();
+            self.ensure_schema_read(sc);
+            return Ok(Arc::default());
+        }
+        let find = |cache: &mut SessionSchemaCache, holds_l0| {
+            cache.metadata_lock_names(sc, tables, session_db, access, ctx.config, holds_l0)
+        };
+        self.lock_definitions(sc, cache, find, &|| ctx.check_cancelled())
+    }
+
+    /// Takes the metadata locks with the names that `find` gives, and then `L0`.
+    ///
+    /// DDL may end between the two. Then `find` runs again under `L0`, so that this starts over only
+    /// if the names have changed, however much DDL runs on other tables.
+    fn lock_definitions(
+        &mut self,
+        sc: &SharedCatalog,
+        cache: &mut SessionSchemaCache,
+        find: impl Fn(&mut SessionSchemaCache, bool) -> Arc<Vec<String>>,
+        check_cancelled: &dyn Fn() -> Result<(), SqlError>,
+    ) -> Result<Arc<Vec<String>>, SqlError> {
         self.end_table_access();
         loop {
-            let names = if self.is_autocommit {
-                Arc::default()
-            } else {
-                let names = cache.metadata_lock_names(sc, tables, session_db, access, ctx.config);
-                self.metadata_locks
-                    .lock(&names, &|| ctx.check_cancelled())?;
-                names
-            };
+            let names = find(cache, self.schema_read_guard.is_some());
+            self.metadata_locks.lock(&names, check_cancelled)?;
             self.ensure_schema_read(sc);
-            // DDL may have finished between resolving the names and locking them.
-            if self.is_autocommit || cache.version == sc.schema_version() {
+            if cache.version == sc.schema_version() {
+                return Ok(names);
+            }
+            let names = find(cache, true);
+            if self.metadata_locks.holds_all(&names) {
                 return Ok(names);
             }
             self.end_table_access();
@@ -1944,6 +1974,14 @@ impl ActiveTx {
             state: ActiveTxState::Concurrent(Box::new(ConcurrentTx::new(sc))),
             savepoints: Vec::new(),
         }
+    }
+}
+
+/// `L0` for a part of a statement, or `None` if the statement holds it already.
+fn read_schema(tx: Option<&ActiveTx>, sc: &SharedCatalog) -> Option<SchemaReadGuard> {
+    match tx.map(|tx| &tx.state) {
+        Some(ActiveTxState::Concurrent(tx)) => tx.schema_read(sc),
+        _ => Some(sc.schema_lock().read()),
     }
 }
 
@@ -5712,7 +5750,7 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
+                let _schema_guard = read_schema(self.active_tx.as_ref(), &sc);
                 let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
@@ -5829,7 +5867,7 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
+                let _schema_guard = read_schema(self.active_tx.as_ref(), &sc);
                 let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
@@ -5977,7 +6015,7 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
+                let _schema_guard = read_schema(self.active_tx.as_ref(), &sc);
                 let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
@@ -10416,16 +10454,26 @@ impl Session {
         }
     }
 
-    fn acquire_stmt_table_locks(
+    /// All locks that `stmt` needs, also for its triggers. Those of a statement in a trigger are part
+    /// of the plan of the statement that fires it.
+    fn plan_locks_with_triggers(
         &mut self,
         stmt: &Statement<'_>,
-    ) -> Result<StmtTableLockGuard, SqlError> {
+    ) -> Result<PlannedTableLocks, SqlError> {
         let (mut tables, mut views) = self.plan_named_table_locks(stmt)?;
         if self.trigger_stack.depth == 0 {
             let events = trigger_locks::events_of(stmt);
             self.add_trigger_locks_of(events, &mut tables, &mut views);
         }
         self.add_foreign_key_locks(stmt, &mut tables);
+        Ok((tables, views))
+    }
+
+    fn acquire_stmt_table_locks(
+        &mut self,
+        stmt: &Statement<'_>,
+    ) -> Result<StmtTableLockGuard, SqlError> {
+        let (tables, views) = self.plan_locks_with_triggers(stmt)?;
         if self.trigger_stack.depth == 0
             && let Some(explicit) = &self.explicit_table_locks
         {
@@ -10504,7 +10552,7 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
+                let _schema_guard = read_schema(self.active_tx.as_ref(), &sc);
                 let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
@@ -13385,8 +13433,8 @@ impl Session {
         })
     }
 
-    /// Runs a write that looks up its table, the triggers and the views before it holds `L0`, and
-    /// runs it again if DDL came in between.
+    /// Runs a write that looks up its table, the triggers and the views before it holds `L0`. If DDL
+    /// came in between, it runs again with all of them locked first.
     fn with_current_definitions<R>(
         &mut self,
         stmt: &Statement<'_>,
@@ -13395,27 +13443,57 @@ impl Session {
         let CatalogBackend::Shared(sc) = &self.catalog else {
             return run(self);
         };
-        let sc = sc.clone();
-        // Without a transaction, an INSERT holds `L0` before it evaluates a subquery.
-        let evaluates_first = match stmt {
-            Statement::Insert(insert) => {
-                self.active_tx.is_some() && dml_syntax::reads_before_insert(insert)
-            }
-            Statement::MultiUpdate(_) | Statement::MultiDelete(_) => true,
-            _ => false,
-        };
+        let version = sc.schema_version();
+        // These read tables before they lock the definitions of all.
+        let evaluates_first = matches!(stmt, Statement::MultiUpdate(_) | Statement::MultiDelete(_));
         let before = evaluates_first.then(|| StateBefore::of(&self.config, Some(&self.user_vars)));
-        loop {
-            self.planned_with = Some(sc.schema_version());
-            let result = run(self);
-            self.planned_with = None;
-            match result {
-                Err(err) if err.is_outdated_plan() => {
-                    self.check_cancelled_no_lock()?;
-                    if let Some(before) = &before {
-                        before.restore(&self.config, Some(&self.user_vars));
-                    }
+        self.planned_with = Some(version);
+        let result = run(self);
+        self.planned_with = None;
+        match result {
+            Err(err) if err.is_outdated_plan() => {
+                if let Some(before) = before {
+                    before.restore(&self.config, Some(&self.user_vars));
                 }
+                self.run_with_locked_definitions(stmt, run)
+            }
+            result => result,
+        }
+    }
+
+    /// Locks the definitions of all that `stmt` uses, and then plans and runs it. DDL that changes
+    /// what the statement uses makes this start over, but other DDL does not.
+    fn run_with_locked_definitions<R>(
+        &mut self,
+        stmt: &Statement<'_>,
+        mut run: impl FnMut(&mut Self) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        let deletes_or_updates = (trigger_locks::events_of(stmt).iter())
+            .any(|event| matches!(event, TriggerEvent::Update | TriggerEvent::Delete));
+        loop {
+            self.check_cancelled_no_lock()?;
+            let planned = self.plan_locks_with_triggers(stmt)?;
+            let _table_locks = self
+                .acquire_planned_table_locks(planned.0.clone(), planned.1.clone())
+                .inspect_err(|err| self.table_locks_failed(err))?;
+            let (mut changed, mut read) = (Vec::new(), Vec::new());
+            for ((db, table), (mode, _)) in &planned.0 {
+                match deletes_or_updates && mode.is_write() {
+                    true => changed.push((Some(db.as_str()), table.as_str())),
+                    false => read.push((Some(db.as_str()), table.as_str())),
+                }
+            }
+            for (db, view) in planned.1.keys() {
+                read.push((Some(db.as_str()), view.as_str()));
+            }
+            let result = self.run_in_trigger_atomic_boundary(&changed, &read, |sess| {
+                if sess.plan_locks_with_triggers(stmt)? != planned {
+                    return Err(SqlError::outdated_plan());
+                }
+                run(sess)
+            });
+            match result {
+                Err(err) if err.is_outdated_plan() => {}
                 result => return result,
             }
         }
@@ -13431,21 +13509,27 @@ impl Session {
         let named = self.insert_on_view(stmt)?;
         let stmt = named.as_ref().unwrap_or(stmt);
         self.trigger_stack.read_tables = self.tables_insert_reads(stmt);
-        if self.active_tx.is_none()
-            && matches!(self.catalog, CatalogBackend::Shared(_))
+        if matches!(self.catalog, CatalogBackend::Shared(_))
             && dml_syntax::reads_before_insert(stmt)
         {
-            // What is read first is locked until the rows are in.
-            let mut tables = vec![(stmt.table.schema_name(), stmt.table.table_name())];
+            // The definitions of what is read first are locked until the rows are in, so that the
+            // plan cannot get outdated in between.
+            let target = [(stmt.table.schema_name(), stmt.table.table_name())];
+            let mut read = upsert_rows::tables_of_assignments(&stmt.on_duplicate);
             match &stmt.source {
                 InsertSource::Values(rows) => {
                     for expr in rows.iter().flatten() {
-                        collect_expr_table_refs(expr, &mut tables);
+                        collect_expr_table_refs(expr, &mut read);
                     }
                 }
-                InsertSource::Query(query) => collect_query_table_refs(query, &mut tables),
+                InsertSource::Query(query) => collect_query_table_refs(query, &mut read),
             }
-            return self.run_in_trigger_atomic_boundary(&tables, |sess| {
+            let mut changed = &target[..];
+            if stmt.mode != InsertMode::Replace && stmt.on_duplicate.is_empty() {
+                read.push(target[0]);
+                changed = &[];
+            }
+            return self.run_in_trigger_atomic_boundary(changed, &read, |sess| {
                 sess.exec_insert_after_reads(stmt, params)
             });
         }
@@ -14279,7 +14363,7 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
+                let _schema_guard = read_schema(self.active_tx.as_ref(), &sc);
                 let mut cat = sc.open_read_view();
                 with_catalog_query_store(
                     &mut cat,
@@ -15006,6 +15090,7 @@ impl Session {
                     session_db,
                     TableAccess::Direct,
                     &self.config,
+                    true,
                 );
                 tx.check_snapshot_covers(&names)?;
             }
@@ -41523,9 +41608,14 @@ impl Session {
         Ok(())
     }
 
-    /// Takes the metadata locks of `targets` and `L0` for a statement that fires triggers. What the
+    /// Takes the metadata locks of a statement and `L0`, and keeps `L0` until the statement ends. It
+    /// updates or deletes rows of `changed`, if any, and reads or inserts into `read`. What its
     /// triggers use is locked with them, so that a trigger need not wait while DDL waits for `L0`.
-    fn pin_trigger_statement(&mut self, targets: &[(Option<&str>, &str)]) -> Result<(), SqlError> {
+    fn pin_definitions(
+        &mut self,
+        changed: &[TableNameRef<'_>],
+        read: &[TableNameRef<'_>],
+    ) -> Result<(), SqlError> {
         let CatalogBackend::Shared(sc) = &self.catalog else {
             return Ok(());
         };
@@ -41539,30 +41629,29 @@ impl Session {
         };
         let used = (self.trigger_stack.used_tables.iter())
             .map(|(db, table)| (Some(db.as_str()), table.as_str()));
-        let targets = Vec::from_iter(targets.iter().copied().chain(used));
-        let cancel = self.cancel_flag.as_deref();
-        loop {
-            tx.end_table_access();
-            let names = self.schema_cache.metadata_lock_names(
-                &sc,
-                &targets,
-                self.config.database.as_deref(),
-                TableAccess::Cascading,
-                &self.config,
-            );
-            tx.metadata_locks.lock(&names, &|| match cancel {
-                Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
-                    Err(SqlError::query_interrupted())
+        let changed = Vec::from_iter(changed.iter().copied().chain(used));
+        let config = &self.config;
+        let find = |cache: &mut SessionSchemaCache, holds_l0| {
+            let db = config.database.as_deref();
+            let mut find = |tables, access| {
+                cache.metadata_lock_names(&sc, tables, db, access, config, holds_l0)
+            };
+            let mut names = find(&changed, TableAccess::Cascading);
+            for name in find(read, TableAccess::Direct).iter() {
+                if !names.contains(name) {
+                    Arc::make_mut(&mut names).push(name.clone());
                 }
-                _ => Ok(()),
-            })?;
-            tx.ensure_schema_read(&sc);
-            // A statement that already holds `L0` cannot see a change here. Otherwise DDL may have
-            // ended between finding the names and locking them.
-            if tx.statement_pins > 0 || self.schema_cache.version == sc.schema_version() {
-                break;
             }
-        }
+            names
+        };
+        let cancel = self.cancel_flag.as_deref();
+        let check_cancelled = || match cancel {
+            Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
+                Err(SqlError::query_interrupted())
+            }
+            _ => Ok(()),
+        };
+        tx.lock_definitions(&sc, &mut self.schema_cache, find, &check_cancelled)?;
         if let Some(version) = self.planned_with.take()
             && version != sc.schema_version()
         {
@@ -41584,12 +41673,11 @@ impl Session {
         f: impl FnOnce(&mut Self, ResolvedDmlTriggerTarget) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         let (db, name) = (found.db.clone(), found.schema.name.clone());
-        let mut targets = read.to_vec();
-        targets.extend([
+        let targets = [
             (Some(db.as_str()), name.as_str()),
             (table.schema_name(), table.table_name()),
-        ]);
-        self.run_in_trigger_atomic_boundary(&targets, |sess| {
+        ];
+        self.run_in_trigger_atomic_boundary(&targets, read, |sess| {
             let target = match &sess.catalog {
                 CatalogBackend::Owned(_) => found,
                 CatalogBackend::Shared(_) => (sess.resolve_dml_target_and_triggers(table)?)
@@ -41602,11 +41690,13 @@ impl Session {
         })
     }
 
-    /// Runs a statement that fires triggers as one unit. `targets` are the tables it names: the
-    /// transaction keeps their definitions, and those they cascade to, until it ends.
+    /// Runs a statement that has several parts, such as triggers, as one unit. It updates or deletes
+    /// rows of the tables `changed` and names those in `read` besides: the transaction keeps their
+    /// definitions, and those they cascade to, until it ends.
     fn run_in_trigger_atomic_boundary<R>(
         &mut self,
-        targets: &[(Option<&str>, &str)],
+        changed: &[TableNameRef<'_>],
+        read: &[TableNameRef<'_>],
         f: impl FnOnce(&mut Self) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         let prev_last_insert_id = self.last_insert_id;
@@ -41650,7 +41740,7 @@ impl Session {
             Some(sp)
         };
 
-        if let Err(err) = self.pin_trigger_statement(targets) {
+        if let Err(err) = self.pin_definitions(changed, read) {
             if started_implicit {
                 self.active_tx = None;
             }
@@ -44463,7 +44553,7 @@ impl Session {
                 _ => None,
             })
             .collect();
-        self.run_in_trigger_atomic_boundary(&targets, |sess| {
+        self.run_in_trigger_atomic_boundary(&targets, &[], |sess| {
             let perf_schema_denied = !sess.caller_is_super_or_admin();
             let perf_tables =
                 (needs.perf && !perf_schema_denied).then(|| sess.build_perf_schema_tables());
@@ -45285,7 +45375,7 @@ impl Session {
                 _ => None,
             })
             .collect();
-        self.run_in_trigger_atomic_boundary(&targets, |sess| {
+        self.run_in_trigger_atomic_boundary(&targets, &[], |sess| {
             let perf_schema_denied = !sess.caller_is_super_or_admin();
             let perf_tables =
                 (needs.perf && !perf_schema_denied).then(|| sess.build_perf_schema_tables());
