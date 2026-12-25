@@ -150,6 +150,20 @@ impl QueryStore<'_> {
         Some(FoundTable { db, key, info })
     }
 
+    /// The columns and keys of a table of this store, unless tables elsewhere come into question.
+    pub(super) fn own_schema(&self, db: &str, table: &str) -> Option<&TableSchema> {
+        if other_tables().is_some() {
+            return None;
+        }
+        let key = self.resolve_table_key(&self.resolve_database_name(db)?, table)?;
+        match self {
+            Self::Persistent { store, overlay, .. } => {
+                Some(&store.get_entry_in_tx(*overlay, &key)?.schema)
+            }
+            Self::InMemory { tables, .. } => Some(&tables.get(&key)?.schema),
+        }
+    }
+
     fn has_own_table(&self, db: &str, table: &str) -> bool {
         self.resolve_database_name(db)
             .is_some_and(|db| self.resolve_table_key(&db, table).is_some())

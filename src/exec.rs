@@ -26518,6 +26518,39 @@ fn resolve_order_by_base_col(
     }
 }
 
+/// Whether [`where_fully_covered_by_single_col`] can hold for the first column of an index: the
+/// first condition must compare a column of that name. Copies nothing of the table.
+fn may_have_index_range(store: &QueryStore<'_>, stmt: &SelectStmt<'_>, ctx: EvalCtx<'_>) -> bool {
+    let (Some(from), Some(mut first)) = (stmt.from.as_ref(), stmt.where_clause.as_ref()) else {
+        return true;
+    };
+    while let ExprKind::Binary {
+        op: BinaryOp::And,
+        left,
+        ..
+    } = &first.kind
+    {
+        first = left;
+    }
+    let ExprKind::Binary { left, right, .. } = &first.kind else {
+        return false;
+    };
+    let TableSource::Named { schema, name } = &from.source else {
+        return true;
+    };
+    let db = (schema.as_ref().map(|s| s.name.as_ref())).or(ctx.config.database.as_deref());
+    let Some(table) = db.and_then(|db| store.own_schema(db, name.name.as_ref())) else {
+        return true;
+    };
+    let names = |side: &Expr<'_>, index: &IndexDef| {
+        matches!(&side.kind, ExprKind::Column { column, .. }
+            if table.columns[index.columns[0]].name.eq_ignore_ascii_case(&column.name))
+    };
+    (table.indexes.iter())
+        .filter(|index| index.is_plain_col_index())
+        .any(|index| names(left, index) || names(right, index))
+}
+
 /// Zero-allocation direct-to-wire fast path for single-table secondary-index `SELECT` queries
 /// on clean committed persistent storage (`retained_chains == 0 && staged_commits == 0`).
 ///
@@ -26603,6 +26636,10 @@ pub fn try_execute_select_wire_text(
             snapshot: None,
             virtual_schemas: VirtualSchemas::default(),
         };
+        // Most statements that end here read by primary key. The names already tell.
+        if !may_have_index_range(&qs, stmt, ctx) {
+            return Ok(None);
+        }
         let scope = build_query_scope_readonly(&qs, None, stmt, None, ctx, params, 0)?;
         // Without a condition on the first column of an index there is no range to read.
         let mut has_range = false;
@@ -28462,7 +28499,7 @@ fn execute_select_once(
         depth,
         wanted_here.as_ref(),
     )?;
-    let expanded = expand_select_projection(
+    let mut expanded = expand_select_projection(
         stmt,
         Some(&scope),
         Some(store),
@@ -28492,7 +28529,10 @@ fn execute_select_once(
     let folds_aggregates = plan.has_group_or_agg
         && !plan.scope.aggregates_in_subquery()
         && !outer_aggregates::selects_foreign(stmt, &expanded, &plan.scope, outer_scope.as_ref());
-    let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
+    // Only the result describes its columns from here on.
+    let columns: Vec<ColumnMeta> = (expanded.iter_mut())
+        .map(|it| std::mem::replace(&mut it.meta, ColumnMeta::unnamed()))
+        .collect();
     let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
     let derived_collations: Vec<DerivedCollation> =
         expanded.iter().map(|it| it.derived_collation).collect();
