@@ -77,6 +77,10 @@ A data directory whose `rustsql.db` is missing or empty while its log, accounts 
 
 A database that was in use but whose `rustsql.wal` is missing is refused too: the commits since the last checkpoint were in that file. Put the file back, or restore a backup. To give those commits up and open the database as of its last checkpoint, create an empty `rustsql.wal`. (With a WAL archive the directory still opens, and the log's numbering goes on from the archive.) A `rustsql.wal` that starts later than `rustsql.db` ends, such as an old copy of the database beside a newer log, is refused with `CorruptWal`: `commits are missing`.
 
+A `rustsql.wal` that is older than `rustsql.db` is refused as well (`rustsql.wal is older than rustsql.db`), and so are files that are older than the WAL archive: the commits in between would be lost, and new commits would get their numbers. Put back the files that belong together, or restore a backup. A database last checkpointed by an older build does not say which log belongs to it; an older log without commits is noticed only after its next checkpoint.
+
+A server does not start on a database that had accounts if `rustsql.auth` is missing. Put the file back, or restore a backup. To start with the account of the command line alone, pass `--new-accounts` to `serve` once; all other accounts and their privileges are gone then. A database last used by an older build gets this protection with its first start.
+
 ### Storage Error Reference
 
 | Error | SQL Errno | Meaning | Immediate Action |

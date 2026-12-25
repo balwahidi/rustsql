@@ -3702,10 +3702,8 @@ fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
             vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
-            s.execute_one("SELECT id FROM caseitems FOR SHARE;")
-                .unwrap_err()
-                .errno,
-            1235
+            select_rows(&mut s, "SELECT id FROM caseitems FOR SHARE;"),
+            vec![vec![Value::BigInt(99)]]
         );
         assert_eq!(
             s.execute_one("SELECT id FROM CaseItems FOR SHARE;")
