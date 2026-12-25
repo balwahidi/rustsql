@@ -97,6 +97,19 @@ report and notes on how the code works are in `docs/audit/`.
 
 - `FOR UPDATE` and `FOR SHARE` over a view give 1235; MySQL locks the rows below it.
 
+Found by the random comparisons (`tools/compare`) and left as they are:
+
+- Writes: a string that is no number, compared with a number in a correlated subquery or a join, is error
+  1292 for every row that is read. MySQL raises it depending on its plan and on the order of the rows.
+- `REPLACE` counts 3 rows instead of 2 if a cascade removed the second conflicting row. An upsert that
+  assigns `NULL` to a `NULL`, or whose trigger restores the old value, may count as no change.
+- Deleting several parents: 1451 also if a later cascade of the same statement would remove the child.
+- A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
+  and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).
+- If a row has two errors, the other one may be reported (1364 before 1048, 1264, 1265 and 1366).
+- The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
+  `STDDEV_POP` over a frame.
+
 ## Not a problem
 
 - `perf2.cjs` can print `RESULTS DIFFER` for `g by month` and `g rollup`: MySQL describes some integer
@@ -111,6 +124,10 @@ report and notes on how the code works are in `docs/audit/`.
   that index (`src/exec/stored_exprs.rs`).
 - A `DATE` in a number column is `20240102`. MySQL does the same, except that it stores
   `20240102000000` when `INSERT ... SELECT` reads the date from a column.
+- MySQL 8.4.10 is wrong, or depends on its plan, in: `INTERSECT ALL` and `EXCEPT ALL` in a CTE that is read
+  twice; `HAVING` on a key of `WITH ROLLUP` (it tests another value than it selects); `ENUM` and `SET` in
+  `IN (subquery)`; error 1048 for a row without `NULL` after an `UPDATE IGNORE` of a join; view columns in
+  `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE`.
 - `RIGHT JOIN` with `(a.x * b.y) IN (SELECT ...)`: the rows were right. MySQL 8.4.2 and 8.4.10 are wrong here
   unless `optimizer_switch='semijoin=off'`; all differences found by the random comparison went away
   with it. `tests/audit_result_types.rs` pins the correct rows. Run the comparison with semi-joins
