@@ -39,11 +39,19 @@ struct SchemaLockState {
 pub struct SchemaLock {
     state: Mutex<SchemaLockState>,
     cvar: Condvar,
+    /// How often a writer came or went: odd while one is active.
+    writers_seen: AtomicU64,
 }
 
 impl SchemaLock {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A number that changes with every writer, or `None` while one is active.
+    pub fn generation(&self) -> Option<u64> {
+        let seen = self.writers_seen.load(Ordering::Acquire);
+        seen.is_multiple_of(2).then_some(seen)
     }
 
     /// Acquires shared read access (blocks only if a writer is active or queued).
@@ -79,6 +87,7 @@ impl SchemaLock {
         }
         st.waiting_writers -= 1;
         st.writer_active = true;
+        self.writers_seen.fetch_add(1, Ordering::AcqRel);
         SchemaWriteGuard {
             lock: Arc::clone(self),
         }
@@ -108,6 +117,7 @@ impl SchemaLock {
         }
         st.waiting_writers -= 1;
         st.writer_active = true;
+        self.writers_seen.fetch_add(1, Ordering::AcqRel);
         Some(SchemaWriteGuard {
             lock: Arc::clone(self),
         })
@@ -121,6 +131,7 @@ impl SchemaLock {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !st.writer_active && st.readers == 0 {
             st.writer_active = true;
+            self.writers_seen.fetch_add(1, Ordering::AcqRel);
             return Some(SchemaWriteGuard {
                 lock: Arc::clone(self),
             });
@@ -141,6 +152,7 @@ impl SchemaLock {
             if !st.writer_active && st.readers == 0 {
                 st.waiting_pollers = st.waiting_pollers.saturating_sub(1);
                 st.writer_active = true;
+                self.writers_seen.fetch_add(1, Ordering::AcqRel);
                 return Some(SchemaWriteGuard {
                     lock: Arc::clone(self),
                 });
@@ -199,6 +211,7 @@ impl Drop for SchemaWriteGuard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         st.writer_active = false;
+        self.lock.writers_seen.fetch_add(1, Ordering::AcqRel);
         self.lock.cvar.notify_all();
     }
 }

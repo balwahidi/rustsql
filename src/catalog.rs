@@ -5,7 +5,7 @@ use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
@@ -39,6 +39,9 @@ use crate::types::{
 mod charsets;
 mod foreign_key_text;
 mod key_order;
+mod lock;
+pub use lock::CatalogLock;
+pub(crate) mod names;
 mod table_extra;
 pub use charsets::{charset_max_bytes, charsets, collations};
 pub use table_extra::{
@@ -4465,6 +4468,9 @@ pub struct ConcurrencyMetrics {
 #[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
+    jobs: Arc<lock::Jobs>,
+    /// The names of the last generation that a session asked for (leaf lock).
+    names: Arc<Mutex<Option<names::CatalogNames>>>,
     metadata_locks: Arc<MetadataLocks>,
     table_lock_mgr: Arc<TableLockManager>,
     schema_lock: Arc<SchemaLock>,
@@ -4544,6 +4550,8 @@ impl SharedCatalog {
             schema_lock: Arc::new(SchemaLock::new()),
             checkpoint_gate: Arc::new(SchemaLock::new()),
             checkpoint_running: Arc::default(),
+            jobs: Arc::default(),
+            names: Arc::default(),
             write_gate,
             lock_mgr: Arc::new(RowLockManager::new()),
             mvcc: Arc::new(MvccVersionStore::new()),
@@ -4713,12 +4721,6 @@ impl SharedCatalog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-    }
-
-    pub fn lock(&self) -> MutexGuard<'_, Catalog> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Opens a consistent view of the committed state for one read statement.
@@ -5062,24 +5064,26 @@ impl SharedCatalog {
 
     /// Publishes staged commits, or gives them up, once the log was written or could not be.
     fn apply_wal_action(&self, action: WalPublishAction) -> Result<bool, StorageError> {
-        let mut cat = self.lock();
-        let store = cat
-            .persistent_store_mut()
-            .expect("staged ticket implies persistent catalog");
-        match action {
-            WalPublishAction::Publish { commit_lsns } => {
-                let dirty = store.apply_wal_action(WalPublishAction::Publish {
-                    commit_lsns: commit_lsns.clone(),
-                })?;
-                self.mvcc.publish_synced_lsns(&commit_lsns);
-                Ok(dirty)
+        // The next batches wait for this one.
+        self.run_locked(true, move |shared, cat| {
+            let store = cat
+                .persistent_store_mut()
+                .expect("staged ticket implies persistent catalog");
+            match action {
+                WalPublishAction::Publish { commit_lsns } => {
+                    let dirty = store.apply_wal_action(WalPublishAction::Publish {
+                        commit_lsns: commit_lsns.clone(),
+                    })?;
+                    shared.mvcc.publish_synced_lsns(&commit_lsns);
+                    Ok(dirty)
+                }
+                WalPublishAction::AbortDiskFull { .. } | WalPublishAction::Halt { .. } => {
+                    let r = store.apply_wal_action(action)?;
+                    shared.mvcc.rollback_all_staged();
+                    Ok(r)
+                }
             }
-            WalPublishAction::AbortDiskFull { .. } | WalPublishAction::Halt { .. } => {
-                let r = store.apply_wal_action(action)?;
-                self.mvcc.rollback_all_staged();
-                Ok(r)
-            }
-        }
+        })
     }
 
     /// Completes a staged commit through `WalCoordinator` WITHOUT holding `SharedCatalog::lock()`,
@@ -5326,7 +5330,7 @@ impl SharedCatalog {
 #[derive(Debug)]
 enum SharedReadState<'a> {
     Frozen(Box<Catalog>),
-    Locked(MutexGuard<'a, Catalog>),
+    Locked(CatalogLock<'a>),
 }
 
 /// Committed state seen by one read statement. See [`SharedCatalog::open_read_view`].

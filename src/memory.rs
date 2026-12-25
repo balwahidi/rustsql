@@ -415,6 +415,16 @@ pub(crate) fn count_rows_read() -> RowsReadGuard {
     RowsReadGuard(before)
 }
 
+/// While this exists, nothing on this thread counts for its statement: the thread does the work of
+/// another one.
+pub(crate) fn work_of_others() -> (StatementGuard, RowsReadGuard) {
+    COUNTS_ROWS.set(false);
+    (
+        StatementGuard(STATEMENT.take()),
+        RowsReadGuard(ROWS_READ.take()),
+    )
+}
+
 /// Counts a row that was decoded, for [`count_rows_read`].
 #[inline]
 pub(crate) fn row_was_read(row: &[Value]) -> Result<(), StorageError> {

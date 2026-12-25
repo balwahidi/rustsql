@@ -51,6 +51,14 @@ report and notes on how the code works are in `docs/audit/`.
   `GRANT` and the like are not replicated.
 - **Lock order** is unchanged: backup, metadata locks, schema lock, row locks, checkpoint gate, write
   gate, catalog, then MVCC and WAL. Never take the catalog lock twice on one thread.
+- **The catalog lock** (`src/catalog/lock.rs`): small commits and the publishing of a synced batch are
+  queued (`run_locked`), and the holder of the lock does them before it lets go. So never let go of it
+  while holding a lock that comes after it. Names and definitions are read from a copy without the lock
+  (`src/catalog/names.rs`, `Session::with_names`). That copy is good until somebody takes the schema
+  lock for writing, so every change of the schema must hold it; debug builds check this.
+- **Group commit** (`src/storage/tx.rs`): the next batch is written and synced while the last one still
+  publishes, up to two at a time. They publish in the order of the log, and a commit is acknowledged
+  only after its batch is synced and published.
 - **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
   An account that can write to one table could stop all backups of the server before. `rustsql check`
   still fails for them.
@@ -176,8 +184,9 @@ small pieces and read back in larger ones stalls the processor, and no count sho
 
 Rows of a simple `SELECT` leave while the scan runs (`src/row_stream.rs`), but not over TLS and not for
 prepared statements. Link-time optimization was measured: no gain overall, 2.5 times the build time.
-Not tried: the faster hash in `src/hash_join.rs`, parallel scans. An insert with `AUTO_INCREMENT` still
-encodes the whole catalog, though it writes only the pages that change.
+Not tried: the faster hash in `src/hash_join.rs`, parallel scans. An insert changes the
+counters of its table in the stored catalog in place (`src/storage/catalog_patch.rs`), and encodes the
+whole catalog only if the root of an index moved or the stored bytes are not the expected ones.
 
 ## Missing against MySQL
 
