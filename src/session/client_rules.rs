@@ -109,16 +109,20 @@ impl Session {
     }
 
     pub(super) fn collect_env_warnings(&mut self) {
-        self.last_warnings
-            .extend(
-                stmt_env::take_warnings()
-                    .into_iter()
-                    .map(|(level, code, message)| WarningEntry {
-                        level,
-                        code,
-                        message,
-                    }),
-            );
+        let warnings = &mut self.last_warnings;
+        // The error that ended the statement comes last.
+        let has_failed = warnings.last().is_some_and(|last| last.level == "Error");
+        let end = warnings.len() - usize::from(has_failed);
+        warnings.splice(
+            end..end,
+            stmt_env::take_warnings()
+                .into_iter()
+                .map(|(level, code, message)| WarningEntry {
+                    level,
+                    code,
+                    message,
+                }),
+        );
     }
 
     /// Applies the transaction characteristics in force and refuses writes in a `READ ONLY`
