@@ -293,15 +293,15 @@ mod tests {
                 .map(|n| format!("{text}{}", "a".repeat(n)))
                 .find(|text| escaped_len(&ci.sort_key(text)) >= len)
                 .unwrap();
-            Value::Text(text.into())
+            Value::Text(text)
         };
         for (text, expected) in [
             (Value::Text("a".into()), false),
             (of_len(longest - 1), false),
             (of_len(longest + 1), true),
-            (Value::Text("\u{FDFA}".repeat(40).into()), true),
+            (Value::Text("\u{FDFA}".repeat(40)), true),
         ] {
-            let other = Value::Text("x".repeat(40).into());
+            let other = Value::Text("x".repeat(40));
             let row = [text, Value::Int(1), other];
             let pk = crate::storage::encode_raw_pk(&schema, &row)
                 .unwrap()

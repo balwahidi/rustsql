@@ -34677,12 +34677,15 @@ impl DmlRowSource<'_> {
     /// Whether `order_by` names the first columns of the primary key.
     fn is_order_of_keys(&self, order_by: &[OrderByItem<'_>]) -> bool {
         let keys = self.schema.pk_cols();
-        self.schema.has_usable_pk() && order_by.len() <= keys.len() && order_by.iter().zip(keys).all(|(item, &key)| {
-            let name = &self.schema.columns[key].name;
-            item.direction == crate::ast::SortDirection::Asc
-                && matches!(&item.expr.kind, ExprKind::Column { schema: None, table: None, column }
-                        if column.name.eq_ignore_ascii_case(name))
-        })
+        self.schema.has_usable_pk()
+            && order_by.len() <= keys.len()
+            && order_by.iter().zip(keys).all(|(item, &key)| {
+                let name = &self.schema.columns[key].name;
+                item.direction == crate::ast::SortDirection::Asc
+                    && matches!(&item.expr.kind,
+                        ExprKind::Column { schema: None, table: None, column }
+                            if column.name.eq_ignore_ascii_case(name))
+            })
     }
 
     /// Whether rows may not be in the order of their primary keys, as one of these has a shortened

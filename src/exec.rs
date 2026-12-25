@@ -33405,7 +33405,7 @@ fn may_misplace(
                     if matches!(value, EvalValue::Null) {
                         continue;
                     }
-                    computed = Value::Text(eval_value_text(&value).into_owned().into());
+                    computed = Value::Text(eval_value_text(&value).into_owned());
                     &computed
                 }
             };

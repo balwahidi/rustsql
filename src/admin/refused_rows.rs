@@ -153,8 +153,7 @@ mod tests {
     fn table(ddl: &str) -> TableSchema {
         let mut session = Session::new();
         session.execute_one(ddl).expect(ddl);
-        let schema = session.catalog().get_schema("t").expect("t").clone();
-        schema
+        session.catalog().get_schema("t").expect("t").clone()
     }
 
     fn row(id: i32, text: &str) -> Vec<Value> {
