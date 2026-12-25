@@ -549,10 +549,7 @@ impl CorrelatedQuery {
     }
 
     fn needed_mask(&self) -> Option<u64> {
-        needed_cols_to_mask(
-            &self.needed_cols.iter().copied().collect(),
-            self.scope.total_cols,
-        )
+        needed_cols_to_mask(&self.needed_cols, self.scope.total_cols)
     }
 
     /// The hash table, building it when that is likely to pay off.

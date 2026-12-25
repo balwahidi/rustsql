@@ -539,7 +539,10 @@ fn encode_sec_prefix_val(out: &mut Vec<u8>, col: &ColumnDef, val: &Value) -> boo
     }
 }
 
-fn needed_cols_to_mask(cols: &HashSet<usize>, total_cols: usize) -> Option<u64> {
+fn needed_cols_to_mask<'c>(
+    cols: impl IntoIterator<Item = &'c usize>,
+    total_cols: usize,
+) -> Option<u64> {
     if total_cols > 64 {
         return None;
     }
@@ -14528,7 +14531,12 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
-            let (l, r) = row.both(left, right, subq.as_deref_mut())?;
+            let (l, r) = if choices::is_choice(left) || choices::is_choice(right) {
+                row.both(left, right, subq.as_deref_mut())?
+            } else {
+                let l = row.value(left, subq.as_deref_mut())?;
+                (l, row.value(right, subq.as_deref_mut())?)
+            };
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14707,8 +14715,20 @@ fn is_of_row(expr: &Expr<'_>) -> bool {
     expr_has_any_column(expr) && !constants::is_constant_result(expr)
 }
 
+/// Whether a value is a number that nothing beside it can turn into another value.
+const fn is_bare_number(value: &EvalValue<'_>) -> bool {
+    matches!(
+        value,
+        EvalValue::Int(_) | EvalValue::UInt(_) | EvalValue::Decimal(_) | EvalValue::Float(_)
+    )
+}
+
 /// [`convert::beside`] for both operands of a comparison.
 fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
+    // Two numbers are compared as they are.
+    if is_bare_number(left.1) && is_bare_number(right.1) {
+        return;
+    }
     let temporal = |v: &EvalValue<'_>| {
         matches!(
             v,
@@ -22843,10 +22863,7 @@ fn lookup_named_view(
         cur_db
     };
     let in_view = !ctx.active_views.is_empty();
-    if store
-        .find_table(target_db, name.name.as_ref(), in_view)
-        .is_some()
-    {
+    if store.has_table(target_db, name.name.as_ref(), in_view) {
         return None;
     }
     store.find_view(target_db, name.name.as_ref())

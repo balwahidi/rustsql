@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use super::own_references::Key;
 use super::row_faults::key_of;
 use super::*;
+use crate::fast_hash::FastSet;
 
 /// The tables as they were before the statement.
 pub(super) trait NewRowStore {
@@ -62,7 +63,7 @@ pub(super) struct NewRowChecks<'a> {
     ctx: EvalCtx<'a>,
     references: Vec<NewReference<'a>>,
     /// The entries of the rows before in the primary key and then in each index.
-    new_keys: Vec<HashSet<Vec<u8>>>,
+    new_keys: Vec<FastSet<Vec<u8>>>,
     /// The entries of the row checked last in the unique indexes.
     checked: Vec<(usize, Vec<u8>)>,
 }
@@ -93,7 +94,7 @@ impl<'a> NewRowChecks<'a> {
             db,
             ctx,
             references,
-            new_keys: vec![HashSet::new(); schema.indexes.len() + 1],
+            new_keys: vec![FastSet::default(); schema.indexes.len() + 1],
             checked: Vec::new(),
         }
     }

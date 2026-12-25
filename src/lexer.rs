@@ -237,9 +237,14 @@ pub fn is_reserved_keyword(word: &str) -> bool {
         return false;
     }
     let (start, end) = KEYWORDS_BY_LETTER[usize::from(first - b'A')];
+    let second = bytes[1].to_ascii_uppercase();
     RESERVED_KEYWORDS[usize::from(start)..usize::from(end)]
         .iter()
-        .any(|keyword| keyword.len() == bytes.len() && keyword.eq_ignore_ascii_case(word))
+        .any(|keyword| {
+            keyword.len() == bytes.len()
+                && keyword.as_bytes()[1] == second
+                && keyword.eq_ignore_ascii_case(word)
+        })
 }
 
 /// Numeric MySQL version matching `SERVER_VERSION = "8.4.9"` (`MMmmpp` = 80409) for
