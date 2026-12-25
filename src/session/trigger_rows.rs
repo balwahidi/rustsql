@@ -105,7 +105,7 @@ impl Session {
         let buffering = self.buffering(query, reads_target)?;
         let is_late = |item: &SelectProjectionItem<'_>| {
             matches!(item, SelectProjectionItem::Expr { expr, .. }
-            if reads_user_vars(expr) && !buffered_rows::reads_vars_once(expr) && !self.is_buffered(expr, &buffering))
+            if reads_user_vars(expr) && !buffering.reads_vars_once(expr) && !self.is_buffered(expr, &buffering))
         };
         let is_star =
             |item: &SelectProjectionItem<'_>| !matches!(item, SelectProjectionItem::Expr { .. });
@@ -223,7 +223,7 @@ impl Session {
             | ExprKind::MatchAgainst { .. } => return take(value),
             _ if !reads_user_vars(value)
                 || self.is_buffered(value, buffering)
-                || buffered_rows::reads_vars_once(value) =>
+                || buffering.reads_vars_once(value) =>
             {
                 return take(value);
             }
