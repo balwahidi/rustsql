@@ -1316,12 +1316,25 @@ impl SqlError {
         Self::new(ErrorCategory::TypeError, 3143, "42000", message, span)
     }
 
-    pub fn invalid_json_data_type(span: Option<Span>) -> Self {
+    /// `argument` is its number and the function: `1 to function json_length`.
+    pub fn invalid_json_data_type(argument: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::TypeError,
             3146,
             "22032",
-            "Invalid data type for JSON data in argument to JSON function; a JSON string or JSON type is required.",
+            format!(
+                "Invalid data type for JSON data in argument {argument}; a JSON string or JSON type is required."
+            ),
+            span,
+        )
+    }
+
+    pub fn json_from_binary(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3144,
+            "22032",
+            "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
             span,
         )
     }
@@ -1352,6 +1365,16 @@ impl SqlError {
             3751,
             "01000",
             format!("Data truncated for functional index '{name}' at row 1"),
+            None,
+        )
+    }
+
+    pub fn functional_index_out_of_range(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            3752,
+            "22003",
+            format!("Value is out of range for functional index '{name}' at row 1"),
             None,
         )
     }
@@ -1663,6 +1686,28 @@ impl SqlError {
 
     pub fn load_data_file_error(message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Storage, 29, "HY000", message, None)
+    }
+
+    /// Binary data that has to be text in an expression. As in MySQL, the message has the first six
+    /// bytes.
+    pub fn not_convertible(bytes: &[u8]) -> Self {
+        let mut shown = String::new();
+        for &b in &bytes[..bytes.len().min(6)] {
+            match b {
+                0x20..=0x7E => shown.push(b.into()),
+                b => shown.push_str(&format!("\\x{b:02X}")),
+            }
+        }
+        if bytes.len() > 6 {
+            shown.push_str("...");
+        }
+        Self::new(
+            ErrorCategory::TypeError,
+            3854,
+            "HY000",
+            format!("Cannot convert string '{shown}' from binary to utf8mb4"),
+            None,
+        )
     }
 
     pub fn invalid_utf8_string(message: impl Into<String>) -> Self {

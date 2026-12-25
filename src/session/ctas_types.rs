@@ -10,7 +10,7 @@ const INT_LENGTH: u32 = 11;
 const BIGINT_LENGTH: u32 = 20;
 /// Digits that `/` and `AVG` add after the decimal point.
 const DIVISION_DIGITS: u32 = 4;
-const MAX_PRECISION: u32 = 38;
+const MAX_PRECISION: u32 = 65;
 const MAX_SCALE: u32 = 30;
 /// Characters of the longest `VARCHAR`.
 const MAX_CHARACTERS: u32 = 16_383;
@@ -256,15 +256,7 @@ impl Shape {
                 })
             }
             Kind::Year if inferred.is_integer() => Some(ColumnType::Year),
-            Kind::Decimal { scale } if self.length <= MAX_PRECISION && self.length > 0 => {
-                let fits = |inferred| u32::from(inferred) <= scale;
-                let is_decimal =
-                    matches!(inferred, ColumnType::Decimal { scale, .. } if fits(scale));
-                is_decimal.then_some(ColumnType::Decimal {
-                    precision: self.length as u8,
-                    scale: scale as u8,
-                })
-            }
+            // The type of an exact number is already that of MySQL.
             _ => None,
         }
     }
@@ -598,7 +590,6 @@ impl Shapes<'_> {
                         shape.scale() + DIVISION_DIGITS,
                     ),
                 };
-                // A sum too long for a `DECIMAL` here has as many digits as there can be.
                 Some(Shape::new(
                     Kind::Decimal { scale },
                     precision.min(MAX_PRECISION),
@@ -663,10 +654,6 @@ impl Shapes<'_> {
                 let unsigned = left.is_unsigned() || right.is_unsigned();
                 Some(Shape::integer(left.precision() - left.scale(), unsigned))
             }
-            "MOD" => match args {
-                [left, right] => arithmetic(BinaryOp::Mod, &self.of(left)?, &self.of(right)?),
-                _ => None,
-            },
             "ABS" => {
                 let shape = first()?;
                 let unsigned = shape.is_unsigned();

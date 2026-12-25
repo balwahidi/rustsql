@@ -148,7 +148,6 @@ fn context(config: &SessionConfig) -> EvalCtx<'_> {
         active_views: &[],
         string_wire_params: &[],
         user_vars: None,
-        file_byte_vars: None,
         dml_target_db: None,
         live_database: None,
         database_collation: Collation::Utf8mb40900AiCi,
@@ -160,6 +159,15 @@ fn context(config: &SessionConfig) -> EvalCtx<'_> {
 
 fn is_strict(config: &SessionConfig) -> bool {
     config.strict_mode && !config.functions.ignores_errors()
+}
+
+/// The type and collation that the keys of an index on `expr_sql` have.
+pub(crate) fn index_expr_type(
+    schema: &TableSchema,
+    expr_sql: &str,
+) -> Result<(ColumnType, Collation), SqlError> {
+    let expr = crate::parser::parse_expr_standalone(expr_sql, &SessionConfig::default())?;
+    infer_functional_index_expr_type(schema, &expr)
 }
 
 /// Evaluates a functional index expression against a table row and coerces to `inferred_type`.

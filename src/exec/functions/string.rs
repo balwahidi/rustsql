@@ -45,6 +45,14 @@ pub(super) struct Str {
 }
 
 impl Str {
+    /// As the operand of a function that gives text or binary strings, whatever this is.
+    fn converted(self, binary: bool) -> Result<Self, SqlError> {
+        if self.binary && !binary && std::str::from_utf8(&self.bytes).is_err() {
+            return Err(SqlError::not_convertible(&self.bytes));
+        }
+        Ok(Self { binary, ..self })
+    }
+
     /// The byte offset of every character, and the end.
     fn boundaries(&self) -> Vec<usize> {
         let mut out: Vec<usize> = (0..self.bytes.len())
@@ -166,7 +174,24 @@ fn elt(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlErr
     };
     Ok(match call.string(i)? {
         None => EvalValue::Null,
-        Some(s) => string_value(s.binary, s.bytes),
+        Some(s) => {
+            let binary = s.binary || is_binary_among(call, 1..call.args.len())?;
+            string_value(binary, s.bytes)
+        }
+    })
+}
+
+/// Whether one of these arguments makes the result a binary string.
+fn is_binary_among(
+    call: &Call<'_, '_, '_, '_, '_>,
+    mut args: std::ops::Range<usize>,
+) -> Result<bool, SqlError> {
+    args.try_fold(false, |found, i| {
+        if found || is_plain_literal(&call.args[i]) {
+            return Ok(found);
+        }
+        let c = call.collation(i)?;
+        Ok(c.collation == Collation::Binary && c.coercibility < Coercibility::Numeric)
     })
 }
 
@@ -194,6 +219,7 @@ fn make_set(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, S
         binary |= s.binary;
         out.extend(s.bytes);
     }
+    let binary = binary || is_binary_among(call, 1..call.args.len())?;
     Ok(string_value(binary, out))
 }
 
@@ -245,6 +271,7 @@ fn insert(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, Sql
     else {
         return Ok(EvalValue::Null);
     };
+    let new = new.converted(s.binary)?;
     let bounds = s.boundaries();
     let chars = bounds.len() - 1;
     let start = usize::try_from(pos - 1).ok().filter(|&p| p < chars);
@@ -261,7 +288,7 @@ fn insert(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, Sql
     let mut out = s.bytes[..bounds[start]].to_vec();
     out.extend_from_slice(&new.bytes);
     out.extend_from_slice(&s.bytes[bounds[end]..]);
-    Ok(string_value(s.binary || new.binary, out))
+    Ok(string_value(s.binary, out))
 }
 
 fn repeat(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {
@@ -304,6 +331,7 @@ fn quote(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlE
     if call.too_large(s.bytes.len() as u128 * 2 + 2) {
         return Ok(EvalValue::Null);
     }
+    let s = s.converted(false)?;
     let mut out = vec![b'\''];
     for &b in &s.bytes {
         match b {
@@ -330,7 +358,17 @@ fn soundex(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, Sq
             '0'
         }
     };
-    let text = String::from_utf8_lossy(&s.bytes);
+    // The bytes of a binary string are its characters, and none past ASCII is a letter.
+    let text: String = if s.binary {
+        s.bytes
+            .iter()
+            .filter(|b| b.is_ascii())
+            .copied()
+            .map(char::from)
+            .collect()
+    } else {
+        String::from_utf8_lossy(&s.bytes).into_owned()
+    };
     let mut letters = text
         .chars()
         .filter(|c| c.is_ascii_alphabetic() || !c.is_ascii());
@@ -538,7 +576,13 @@ fn weight_string(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'stati
             return Ok(EvalValue::Bytes(Cow::Owned(bytes)));
         }
         let text = call.text_of(0, &v);
-        let padding = n.saturating_sub(text.chars().count());
+        // Not where MySQL does not pad to compare.
+        let padding = match call.arg_types()?[0].collation.collation {
+            Collation::Utf8mb40900AiCi | Collation::Utf8mb40900AsCs | Collation::Utf8mb40900Bin => {
+                0
+            }
+            _ => n.saturating_sub(text.chars().count()),
+        };
         let text = text
             .chars()
             .take(n)
@@ -556,23 +600,18 @@ fn weight_string(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'stati
             let flipped = (n as i64 as u64) ^ (1 << 63);
             return Ok(EvalValue::Bytes(Cow::Owned(flipped.to_be_bytes().to_vec())));
         }
+        EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
+            return Ok(EvalValue::Null);
+        }
         _ => return Err(unsupported(call.span)),
     };
     if call.too_large(text.len() as u128 * 3) {
         return Ok(EvalValue::Null);
     }
-    let out: Vec<u8> = match call.arg_types()?[0].collation.collation {
-        Collation::Binary | Collation::Utf8mb40900Bin => text.into_bytes(),
-        Collation::Utf8mb4Bin => text
-            .chars()
-            .flat_map(|c| u32::from(c).to_be_bytes().into_iter().skip(1))
-            .collect(),
-        Collation::Utf8mb4GeneralCi if text.is_ascii() => text
-            .bytes()
-            .flat_map(|b| [0, b.to_ascii_uppercase()])
-            .collect(),
-        _ => return Err(unsupported(call.span)),
-    };
+    let out = call.arg_types()?[0]
+        .collation
+        .collation
+        .weight_string(&text);
     Ok(EvalValue::Bytes(Cow::Owned(out)))
 }
 
@@ -587,7 +626,7 @@ fn trim(
     };
     let remove = if call.args.len() > 1 {
         match call.string(1)? {
-            Some(r) => r,
+            Some(r) => r.converted(s.binary)?,
             None => return Ok(EvalValue::Null),
         }
     } else {
@@ -596,7 +635,7 @@ fn trim(
             binary: false,
         }
     };
-    let binary = s.binary || remove.binary;
+    let binary = s.binary;
     let mut out = s.bytes.as_slice();
     if !remove.bytes.is_empty() {
         while let Some(rest) = out
@@ -617,11 +656,11 @@ fn trim(
 
 const TRIM: Function = Function {
     max_args: 2,
-    collation: CollationRule::Text(|_| true),
+    collation: CollationRule::Text(|i| i == 0),
     result: |args| {
         let chars = u64::from(args[0].chars());
         let not_null = args.iter().all(|a| a.not_null);
-        Ok(text_result(any_binary(args), chars, not_null))
+        Ok(text_result(args[0].is_binary(), chars, not_null))
     },
     ..STRING
 };
@@ -708,9 +747,9 @@ pub(super) const FUNCTIONS: &[Function] = &[
         names: &["INSERT"],
         min_args: 4,
         max_args: 4,
-        collation: CollationRule::Text(|i| i == 0 || i == 3),
+        collation: CollationRule::Text(|i| i == 0),
         result: |args| {
-            let binary = args[0].is_binary() || args[3].is_binary();
+            let binary = args[0].is_binary();
             let chars = u64::from(args[0].chars()) + u64::from(args[3].chars());
             Ok(text_result(binary, chars, false))
         },
@@ -746,10 +785,9 @@ pub(super) const FUNCTIONS: &[Function] = &[
     },
     Function {
         names: &["QUOTE"],
-        collation: CollationRule::Text(|i| i == 0),
         result: |args| {
             let chars = u64::from(args[0].chars()) * 2 + 2;
-            Ok(text_result(args[0].is_binary(), chars, args[0].not_null))
+            Ok(text_result(false, chars, args[0].not_null))
         },
         eval: quote,
         ..STRING
@@ -768,7 +806,8 @@ pub(super) const FUNCTIONS: &[Function] = &[
         names: &["TO_BASE64"],
         result: |args| {
             let number = args[0].collation.coercibility == Coercibility::Numeric;
-            let bytes = u64::from(args[0].chars()) * if number { 1 } else { 4 };
+            let is_text = !number && !args[0].is_binary();
+            let bytes = u64::from(args[0].chars()) * if is_text { 4 } else { 1 };
             Ok(text_result(false, base64_len(bytes), args[0].not_null))
         },
         eval: to_base64,

@@ -420,6 +420,12 @@ fn alter_changes_defaults_and_keeps_the_columns_they_read() {
             s,
             "ALTER TABLE t ALTER d DROP DEFAULT, RENAME COLUMN v TO v2, DROP w",
         );
+        // Not even `NULL` is left.
+        assert_eq!(
+            error(s, "INSERT INTO t (id) VALUES (3)"),
+            (1364, "Field 'd' doesn't have a default value".to_owned())
+        );
+        run(s, "ALTER TABLE t MODIFY d INT");
         run(s, "INSERT INTO t (id) VALUES (3)");
         assert_eq!(rows(s, "SELECT * FROM t WHERE id = 3"), "3,4,NULL");
     });

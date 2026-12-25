@@ -3,6 +3,7 @@ use std::ops::Bound;
 
 use crate::catalog::{IndexDef, IndexKeyPart, TableSchema};
 use crate::collation::Collation;
+use crate::error::SqlError;
 use crate::storage::btree::BTree;
 use crate::storage::format::{StorageError, next_prefix_key};
 use crate::storage::pager::PageAccess;
@@ -58,20 +59,40 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '\u{0307}'
 }
 
-/// Whether the index compares words without accents, as the collation of its columns does.
-pub fn ignores_accents(schema: &TableSchema, idx: &IndexDef) -> bool {
+/// The collation of the columns if words are compared with it, and not as lower case text.
+pub fn word_collation(schema: &TableSchema, idx: &IndexDef) -> Option<Collation> {
     fulltext_col_indices(idx)
         .first()
         .and_then(|&c| schema.columns.get(c))
-        .is_some_and(|c| c.collation.is_ci())
+        .map(|c| c.collation)
+        .filter(|collation| collation.is_ci())
 }
 
-fn folded(token: String, accents: bool) -> String {
-    if !accents || token.is_ascii() {
-        return token;
+/// Fails if the index has words of an older version that the words of `query` cannot be found with:
+/// all but those that are made of ASCII letters without their accents.
+pub fn check_words(schema: &TableSchema, idx_pos: usize, query: &str) -> Result<(), SqlError> {
+    let Some(collation) = schema
+        .old_keys()
+        .contains(&idx_pos)
+        .then(|| word_collation(schema, &schema.indexes[idx_pos]))
+        .flatten()
+    else {
+        return Ok(());
+    };
+    if collation.fold(query).is_ascii() {
+        return Ok(());
     }
-    let key = Collation::Utf8mb40900AiCi.sort_key(&token).into_owned();
-    String::from_utf8(key).unwrap_or(token)
+    Err(SqlError::unsupported(
+        "This FULLTEXT index still has the words of an older version, which has to be updated on the primary, so it only finds words with ASCII letters",
+        None,
+    ))
+}
+
+fn folded(token: String, collation: Option<Collation>) -> String {
+    match collation {
+        Some(collation) if !token.is_ascii() => collation.fold(&token),
+        _ => token,
+    }
 }
 
 /// Lowercases a token and strips combining dot above (U+0307) so precomposed `'İ'` (U+0130)
@@ -217,10 +238,10 @@ fn decode_u32_le(bytes: &[u8], what: &str) -> Result<u32, StorageError> {
 /// Tokenizes text into lowercased raw word tokens without length or stopword filtering.
 /// Used for exact adjacent phrase matching within each indexed column.
 pub fn tokenize_raw_words(text: &str) -> Vec<String> {
-    tokenize_raw_words_as(text, false)
+    tokenize_raw_words_as(text, None)
 }
 
-fn tokenize_raw_words_as(text: &str, accents: bool) -> Vec<String> {
+fn tokenize_raw_words_as(text: &str, word_collation: Option<Collation>) -> Vec<String> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     for (idx, c) in text.char_indices() {
@@ -229,14 +250,14 @@ fn tokenize_raw_words_as(text: &str, accents: bool) -> Vec<String> {
                 start = Some(idx);
             }
         } else if let Some(s) = start.take() {
-            let norm = folded(normalize_token(&text[s..idx]), accents);
+            let norm = folded(normalize_token(&text[s..idx]), word_collation);
             if !norm.is_empty() {
                 out.push(norm);
             }
         }
     }
     if let Some(s) = start {
-        let norm = folded(normalize_token(&text[s..]), accents);
+        let norm = folded(normalize_token(&text[s..]), word_collation);
         if !norm.is_empty() {
             out.push(norm);
         }
@@ -247,14 +268,14 @@ fn tokenize_raw_words_as(text: &str, accents: bool) -> Vec<String> {
 /// Tokenizes text into indexed FULLTEXT terms (lowercased, `MIN_TOKEN_LEN..=MAX_TOKEN_LEN`,
 /// excluding InnoDB English stopwords).
 pub fn tokenize_text(text: &str) -> Vec<String> {
-    tokenize_text_as(text, false)
+    tokenize_text_as(text, None)
 }
 
-fn tokenize_text_as(text: &str, accents: bool) -> Vec<String> {
+fn tokenize_text_as(text: &str, word_collation: Option<Collation>) -> Vec<String> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let mut push_tok = |slice: &str| {
-        let lower = folded(normalize_token(slice), accents);
+        let lower = folded(normalize_token(slice), word_collation);
         let len = lower.chars().count();
         if (MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&len) && !is_stopword(&lower) {
             out.push(lower);
@@ -310,14 +331,14 @@ pub fn fulltext_cols_equal(idx: &IndexDef, old_row: &[Value], new_row: &[Value])
 /// Tokenizes a row across all non-NULL text columns belonging to `idx`.
 pub fn tokenize_row_doc(
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     row: &[Value],
     locator_len: usize,
 ) -> DocTokens {
     let mut doc = DocTokens::default();
     for col_idx in fulltext_col_indices(idx) {
         if let Some(Value::Text(s)) = row.get(col_idx) {
-            for tok in tokenize_text_as(s, accents) {
+            for tok in tokenize_text_as(s, word_collation) {
                 let esc_len = escape_token(&tok).len();
                 if 2usize.saturating_add(esc_len).saturating_add(locator_len) > MAX_WORD_KEY_BYTES {
                     continue;
@@ -335,7 +356,7 @@ pub fn tokenize_row_doc(
 /// indexed column (never matching across column boundaries).
 pub fn row_contains_phrase(
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     row: &[Value],
     phrase_words: &[String],
 ) -> bool {
@@ -344,7 +365,7 @@ pub fn row_contains_phrase(
     }
     for col_idx in fulltext_col_indices(idx) {
         if let Some(Value::Text(s)) = row.get(col_idx) {
-            let words = tokenize_raw_words_as(s, accents);
+            let words = tokenize_raw_words_as(s, word_collation);
             if words.len() >= phrase_words.len()
                 && words.windows(phrase_words.len()).any(|w| w == phrase_words)
             {
@@ -553,11 +574,11 @@ pub fn read_doc_len<R: FtKvReader + ?Sized>(
 pub fn insert_doc<W: FtKvWriter + ?Sized>(
     kv: &mut W,
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     locator: &[u8],
     row: &[Value],
 ) -> Result<(), StorageError> {
-    let doc = tokenize_row_doc(idx, accents, row, locator.len());
+    let doc = tokenize_row_doc(idx, word_collation, row, locator.len());
     let (doc_count, total_tokens) = read_header(kv)?;
     kv.put(&doc_meta_key(locator), &encode_u32_le(doc.doc_len))?;
     for (tok, tf) in doc.term_freqs {
@@ -579,11 +600,11 @@ pub fn insert_doc<W: FtKvWriter + ?Sized>(
 pub fn delete_doc<W: FtKvWriter + ?Sized>(
     kv: &mut W,
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     locator: &[u8],
     old_row: &[Value],
 ) -> Result<(), StorageError> {
-    let doc = tokenize_row_doc(idx, accents, old_row, locator.len());
+    let doc = tokenize_row_doc(idx, word_collation, old_row, locator.len());
     let (doc_count, total_tokens) = read_header(kv)?;
     if doc_count == 0 {
         return Err(StorageError::CorruptPage {
@@ -724,13 +745,13 @@ pub struct BooleanClause {
 /// Parses a MySQL-style `IN BOOLEAN MODE` query string supporting `+word`, `-word`, `word`,
 /// `word*`, `"exact phrase"`, `+"exact phrase"`, and `-"exact phrase"`.
 pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
-    parse_boolean_query_as(query, false)
+    parse_boolean_query_as(query, None)
 }
 
-fn parse_boolean_query_as(query: &str, accents: bool) -> Vec<BooleanClause> {
+fn parse_boolean_query_as(query: &str, word_collation: Option<Collation>) -> Vec<BooleanClause> {
     let query = cap_query_str(query);
     let chars: Vec<(usize, char)> = query.char_indices().collect();
-    parse_boolean_group(query, &chars, &mut 0, accents, 0)
+    parse_boolean_group(query, &chars, &mut 0, word_collation, 0)
 }
 
 /// Deeper parentheses are read as part of the group around them.
@@ -740,7 +761,7 @@ fn parse_boolean_group(
     query: &str,
     chars: &[(usize, char)],
     pos: &mut usize,
-    accents: bool,
+    word_collation: Option<Collation>,
     depth: usize,
 ) -> Vec<BooleanClause> {
     let mut i = *pos;
@@ -778,7 +799,7 @@ fn parse_boolean_group(
         }
         if chars[i].1 == '(' && depth < MAX_BOOLEAN_GROUP_DEPTH {
             i += 1;
-            let inner = parse_boolean_group(query, chars, &mut i, accents, depth + 1);
+            let inner = parse_boolean_group(query, chars, &mut i, word_collation, depth + 1);
             if !inner.is_empty() {
                 raw_out.push(BooleanClause {
                     op,
@@ -805,8 +826,8 @@ fn parse_boolean_group(
             let content_end = chars[i].0;
             i += 1; // consume closing '"'
             let phrase_slice = &query[content_start..content_end];
-            let raw_words = tokenize_raw_words_as(phrase_slice, accents);
-            let index_terms = tokenize_text_as(phrase_slice, accents);
+            let raw_words = tokenize_raw_words_as(phrase_slice, word_collation);
+            let index_terms = tokenize_text_as(phrase_slice, word_collation);
             if !raw_words.is_empty() {
                 raw_out.push(BooleanClause {
                     op,
@@ -832,7 +853,10 @@ fn parse_boolean_group(
             } else {
                 false
             };
-            let lower = folded(normalize_token(&query[word_start..word_end]), accents);
+            let lower = folded(
+                normalize_token(&query[word_start..word_end]),
+                word_collation,
+            );
             let char_len = lower.chars().count();
             if prefix {
                 if (MIN_PREFIX_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&char_len) {
@@ -898,10 +922,10 @@ pub struct FtMvccOverlay<'a> {
 impl<'a> FtMvccOverlay<'a> {
     pub fn from_raw_delta(
         idx: &'a IndexDef,
-        accents: bool,
+        word_collation: Option<Collation>,
         raw_delta: BTreeMap<Vec<u8>, Option<Vec<Value>>>,
     ) -> Self {
-        Self::from_raw_delta_with_loc_len(idx, accents, raw_delta, None)
+        Self::from_raw_delta_with_loc_len(idx, word_collation, raw_delta, None)
     }
 
     /// Builds an MVCC delta overlay, optionally overriding the locator length used for the
@@ -909,7 +933,7 @@ impl<'a> FtMvccOverlay<'a> {
     /// MVCC key `[0xFF || raw_pk]` is longer than the physical 8-byte RowID locator).
     pub fn from_raw_delta_with_loc_len(
         idx: &'a IndexDef,
-        accents: bool,
+        word_collation: Option<Collation>,
         raw_delta: BTreeMap<Vec<u8>, Option<Vec<Value>>>,
         loc_len_override: Option<usize>,
     ) -> Self {
@@ -918,7 +942,7 @@ impl<'a> FtMvccOverlay<'a> {
             match opt_row {
                 Some(row) => {
                     let budget_loc_len = loc_len_override.unwrap_or(loc.len());
-                    let doc = tokenize_row_doc(idx, accents, &row, budget_loc_len);
+                    let doc = tokenize_row_doc(idx, word_collation, &row, budget_loc_len);
                     delta.insert(loc, Some((row, doc)));
                 }
                 None => {
@@ -1102,24 +1126,24 @@ fn score_weighted_terms<R: FtKvReader + ?Sized>(
 pub fn eval_natural_language<R: FtKvReader + ?Sized>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
-    accents: bool,
+    word_collation: Option<Collation>,
     query: &str,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
-    eval_natural_language_with_cancel(kv, overlay, accents, query, &mut || Ok(()))
+    eval_natural_language_with_cancel(kv, overlay, word_collation, query, &mut || Ok(()))
 }
 
 /// Evaluates `MATCH(...) AGAINST(query IN NATURAL LANGUAGE MODE)` with cancellation polling.
 pub fn eval_natural_language_with_cancel<R: FtKvReader + ?Sized>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
-    accents: bool,
+    word_collation: Option<Collation>,
     query: &str,
     cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
     cancel_check()?;
     let query = cap_query_str(query);
     let mut weighted: BTreeMap<String, f64> = BTreeMap::new();
-    for tok in tokenize_text_as(query, accents) {
+    for tok in tokenize_text_as(query, word_collation) {
         *weighted.entry(tok).or_insert(0.0) += 1.0;
     }
     score_weighted_terms(kv, overlay, &weighted, cancel_check)
@@ -1131,7 +1155,7 @@ pub fn eval_query_expansion<R, F>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     query: &str,
     fetch_base_row: F,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
@@ -1143,7 +1167,7 @@ where
         kv,
         overlay,
         idx,
-        accents,
+        word_collation,
         query,
         fetch_base_row,
         &mut || Ok(()),
@@ -1155,7 +1179,7 @@ pub fn eval_query_expansion_with_cancel<R, F>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     query: &str,
     mut fetch_base_row: F,
     cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
@@ -1167,7 +1191,7 @@ where
     cancel_check()?;
     let query = cap_query_str(query);
     let mut base_terms: BTreeMap<String, f64> = BTreeMap::new();
-    for tok in tokenize_text_as(query, accents) {
+    for tok in tokenize_text_as(query, word_collation) {
         *base_terms.entry(tok).or_insert(0.0) += 1.0;
     }
     if base_terms.is_empty() {
@@ -1192,7 +1216,7 @@ where
                 let Some(row) = fetch_base_row(kv, &loc)? else {
                     continue;
                 };
-                tokenized = tokenize_row_doc(idx, accents, &row, loc.len());
+                tokenized = tokenize_row_doc(idx, word_collation, &row, loc.len());
                 &tokenized
             }
         };
@@ -1225,7 +1249,7 @@ pub fn eval_boolean_mode<R, F>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     query: &str,
     fetch_base_row: F,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
@@ -1237,7 +1261,7 @@ where
         kv,
         overlay,
         idx,
-        accents,
+        word_collation,
         query,
         fetch_base_row,
         &mut || Ok(()),
@@ -1249,7 +1273,7 @@ pub fn eval_boolean_mode_with_cancel<R, F>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     idx: &IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     query: &str,
     mut fetch_base_row: F,
     cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
@@ -1259,7 +1283,7 @@ where
     F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
 {
     cancel_check()?;
-    let clauses = parse_boolean_query_as(query, accents);
+    let clauses = parse_boolean_query_as(query, word_collation);
     if clauses.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -1272,7 +1296,7 @@ where
         kv,
         overlay,
         idx,
-        accents,
+        word_collation,
         doc_count,
         avgdl: if total_tokens > 0 {
             total_tokens as f64 / doc_count
@@ -1296,7 +1320,7 @@ struct BooleanSearch<'s, 'o, R: ?Sized, F> {
     kv: &'s mut R,
     overlay: Option<&'s FtMvccOverlay<'o>>,
     idx: &'s IndexDef,
-    accents: bool,
+    word_collation: Option<Collation>,
     doc_count: f64,
     avgdl: f64,
     fetch_base_row: &'s mut F,
@@ -1410,7 +1434,7 @@ where
         }
         Ok(self.rows[loc]
             .as_ref()
-            .is_some_and(|row| row_contains_phrase(self.idx, self.accents, row, words)))
+            .is_some_and(|row| row_contains_phrase(self.idx, self.word_collation, row, words)))
     }
 
     fn score(
@@ -1433,6 +1457,7 @@ where
 mod tests {
     use super::*;
     use crate::catalog::{ColumnDef, TableSchema};
+    use crate::storage::format::MAX_KEY_BYTES;
     use crate::types::ColumnType;
 
     fn make_col(name: &str, col_type: ColumnType, not_null: bool, primary_key: bool) -> ColumnDef {
@@ -1501,8 +1526,8 @@ mod tests {
             Value::Text("fast".to_owned()),
             Value::Text("database engine with rustacean tools".to_owned()),
         ];
-        insert_doc(&mut tree, &idx, false, &[1], &r1).unwrap();
-        insert_doc(&mut tree, &idx, false, &[2], &r2).unwrap();
+        insert_doc(&mut tree, &idx, None, &[1], &r1).unwrap();
+        insert_doc(&mut tree, &idx, None, &[2], &r2).unwrap();
         verify_fulltext_index_invariants(&mut tree, &idx.name, 2).unwrap();
 
         let rows = |_: &mut BTreeMap<Vec<u8>, Vec<u8>>,
@@ -1517,23 +1542,23 @@ mod tests {
 
         // Cross-column "database engine" must NOT match r1 (end of title + start of body)!
         let res =
-            eval_boolean_mode(&mut tree, None, &idx, false, "\"database engine\"", rows).unwrap();
+            eval_boolean_mode(&mut tree, None, &idx, None, "\"database engine\"", rows).unwrap();
         assert_eq!(res.keys().cloned().collect::<Vec<_>>(), vec![vec![2]]);
 
         // Prefix wildcard rust* matches both r1 ("rust") and r2 ("rustacean").
-        let res = eval_boolean_mode(&mut tree, None, &idx, false, "+rust* -fast", rows).unwrap();
+        let res = eval_boolean_mode(&mut tree, None, &idx, None, "+rust* -fast", rows).unwrap();
         assert!(res.is_empty());
-        let res = eval_boolean_mode(&mut tree, None, &idx, false, "+rust* -search", rows).unwrap();
+        let res = eval_boolean_mode(&mut tree, None, &idx, None, "+rust* -search", rows).unwrap();
         assert_eq!(res.keys().cloned().collect::<Vec<_>>(), vec![vec![2]]);
 
         // Prohibited-only query returns empty per MySQL 8.4.
-        let res = eval_boolean_mode(&mut tree, None, &idx, false, "-search", rows).unwrap();
+        let res = eval_boolean_mode(&mut tree, None, &idx, None, "-search", rows).unwrap();
         assert!(res.is_empty());
 
-        delete_doc(&mut tree, &idx, false, &[1], &r1).unwrap();
+        delete_doc(&mut tree, &idx, None, &[1], &r1).unwrap();
         verify_fulltext_index_invariants(&mut tree, &idx.name, 1).unwrap();
         // Single-row BM25 score must be strictly > 0.
-        let nl = eval_natural_language(&mut tree, None, false, "rustacean").unwrap();
+        let nl = eval_natural_language(&mut tree, None, None, "rustacean").unwrap();
         assert!(nl.get(&vec![2]).copied().unwrap_or(0.0) > 0.0);
     }
 
@@ -1542,7 +1567,7 @@ mod tests {
         let (_, idx) = sample_schema();
         let mut tree: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let related = vec![Value::Int(1), Value::Text("nebula".to_owned()), Value::Null];
-        insert_doc(&mut tree, &idx, false, &[1], &related).unwrap();
+        insert_doc(&mut tree, &idx, None, &[1], &related).unwrap();
 
         let mut synthetic = vec![0xff; 1540];
         synthetic[1] = 1;
@@ -1553,7 +1578,7 @@ mod tests {
         ];
         let overlay = FtMvccOverlay::from_raw_delta_with_loc_len(
             &idx,
-            false,
+            None,
             BTreeMap::from([(synthetic, Some(seed))]),
             Some(8),
         );
@@ -1561,7 +1586,7 @@ mod tests {
             &mut tree,
             Some(&overlay),
             &idx,
-            false,
+            None,
             "quantum",
             |_, loc| Ok((loc == [1]).then(|| related.clone())),
         )
@@ -1628,7 +1653,7 @@ mod tests {
             Value::Text("İstanbul guide".to_owned()),
             Value::Text("to be or not rust engine".to_owned()),
         ];
-        insert_doc(&mut tree, &idx, false, &[1], &r1).unwrap();
+        insert_doc(&mut tree, &idx, None, &[1], &r1).unwrap();
         let rows = |_: &mut BTreeMap<Vec<u8>, Vec<u8>>,
                     loc: &[u8]|
          -> Result<Option<Vec<Value>>, StorageError> {
@@ -1637,50 +1662,50 @@ mod tests {
 
         // Precomposed/decomposed İstanbul match.
         assert_eq!(
-            eval_natural_language(&mut tree, None, false, "istanbul")
+            eval_natural_language(&mut tree, None, None, "istanbul")
                 .unwrap()
                 .len(),
             1
         );
         assert_eq!(
-            eval_natural_language(&mut tree, None, false, "İstanbul")
+            eval_natural_language(&mut tree, None, None, "İstanbul")
                 .unwrap()
                 .len(),
             1
         );
 
         // Duplicate +word +word and +word word produce identical score to single +word.
-        let s_single = eval_boolean_mode(&mut tree, None, &idx, false, "+rust", rows).unwrap();
+        let s_single = eval_boolean_mode(&mut tree, None, &idx, None, "+rust", rows).unwrap();
         let s_dup =
-            eval_boolean_mode(&mut tree, None, &idx, false, "+rust +rust rust", rows).unwrap();
+            eval_boolean_mode(&mut tree, None, &idx, None, "+rust +rust rust", rows).unwrap();
         assert_eq!(s_single, s_dup);
 
         // Stopword-only -"to be" is symmetric with +"to be" (does not exclude r1).
         assert!(
-            eval_boolean_mode(&mut tree, None, &idx, false, "+\"to be\"", rows)
+            eval_boolean_mode(&mut tree, None, &idx, None, "+\"to be\"", rows)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            eval_boolean_mode(&mut tree, None, &idx, false, "+rust -\"to be\"", rows)
+            eval_boolean_mode(&mut tree, None, &idx, None, "+rust -\"to be\"", rows)
                 .unwrap()
                 .len(),
             1
         );
 
         // Cancellation polling returns StorageError::QueryCancelled.
-        let err = eval_natural_language_with_cancel(&mut tree, None, false, "rust", &mut || {
+        let err = eval_natural_language_with_cancel(&mut tree, None, None, "rust", &mut || {
             Err(StorageError::QueryCancelled)
         })
         .unwrap_err();
         assert!(matches!(err, StorageError::QueryCancelled));
 
-        // Wide-PK synthetic MVCC key > 1532B still preserves tokens when loc_len_override = Some(8).
+        // Wide-PK synthetic MVCC key without room for a token still preserves tokens when loc_len_override = Some(8).
         let mut synth = vec![0xFFu8];
-        synth.resize(1540, b'k');
+        synth.resize(MAX_KEY_BYTES + 4, b'k');
         let mut delta = BTreeMap::new();
         delta.insert(synth.clone(), Some(r1));
-        let ov_default = FtMvccOverlay::from_raw_delta(&idx, false, delta.clone());
+        let ov_default = FtMvccOverlay::from_raw_delta(&idx, None, delta.clone());
         assert!(
             ov_default.delta[&synth]
                 .as_ref()
@@ -1689,7 +1714,7 @@ mod tests {
                 .term_freqs
                 .is_empty()
         );
-        let ov_wide = FtMvccOverlay::from_raw_delta_with_loc_len(&idx, false, delta, Some(8));
+        let ov_wide = FtMvccOverlay::from_raw_delta_with_loc_len(&idx, None, delta, Some(8));
         assert!(
             ov_wide.delta[&synth]
                 .as_ref()

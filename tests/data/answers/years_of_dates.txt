@@ -1,0 +1,42 @@
+# What a YEAR column makes of dates and times.
+DROP TABLE IF EXISTS src, yt
+CREATE TABLE src(id INT PRIMARY KEY, d DATE, dt DATETIME, t TIME)
+INSERT INTO src VALUES (1,'2024-05-06','2024-05-06 01:02:03','00:20:12')
+CREATE TABLE yt(id INT PRIMARY KEY, y YEAR)
+INSERT INTO yt SELECT 1, d FROM src
+! 1264 22003 Out of range value for column 'y' at row 1
+INSERT INTO yt SELECT 1, dt FROM src
+! 1264 22003 Out of range value for column 'y' at row 1
+INSERT INTO yt SELECT 1, d FROM src UNION SELECT 1, d FROM src
+! 1264 22003 Out of range value for column 'y' at row 1
+INSERT INTO yt SELECT DISTINCT 1, DATE(d) FROM src
+! 1264 22003 Out of range value for column 'y' at row 1
+INSERT INTO yt SELECT 1, MAX(d) FROM src
+! 1265 01000 Data truncated for column 'y' at row 1
+INSERT INTO yt SELECT 1, IF(1, d, d) FROM src
+! 1265 01000 Data truncated for column 'y' at row 1
+INSERT INTO yt VALUES (1, COALESCE(DATE'2024-05-06'))
+! 1265 01000 Data truncated for column 'y' at row 1
+INSERT INTO yt SELECT 1, t FROM src
+INSERT INTO yt SELECT 2, DATE(dt) FROM src
+INSERT INTO yt SELECT 3, d + INTERVAL 1 YEAR FROM src
+INSERT INTO yt SELECT 4, TIME(dt) FROM src
+INSERT INTO yt VALUES (5, TIME'00:20:12'), (6, DATE'2024-05-06'), (7, TIMESTAMP'2024-05-06 01:02:03'), (8, '2024')
+SELECT id, y FROM yt WHERE id NOT IN (4, 5) ORDER BY id
+= 1 | 2012
+= 2 | 2024
+= 3 | 2025
+= 6 | 2024
+= 7 | 2024
+= 8 | 2024
+SELECT id, y = YEAR(NOW()) FROM yt WHERE id IN (4, 5) ORDER BY id
+= 4 | 1
+= 5 | 1
+UPDATE yt, src SET y = src.d WHERE yt.id = 1
+! 1264 22003 Out of range value for column 'y' at row 1
+UPDATE yt, src SET y = src.t WHERE yt.id = 8
+UPDATE yt, src SET y = DATE(src.dt) WHERE yt.id = 1
+SELECT id, y FROM yt WHERE id IN (1, 8) ORDER BY id
+= 1 | 2024
+= 8 | 2012
+DROP TABLE src, yt

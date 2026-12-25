@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::binary_proto::{DEFAULT_MAX_PREPARED_STMTS, MAX_PREPARED_STMT_COUNT};
 use crate::error::SqlError;
 use crate::json::{JsonKey, JsonValue, parse_json_no_duplicates, write_json_escaped_str};
-use crate::load_data::{DEFAULT_MAX_LOAD_DATA_BYTES, validate_secure_file_priv_dir};
+use crate::load_data::validate_secure_file_priv_dir;
 use crate::observability::{DEFAULT_LONG_QUERY_TIME_US, ObservabilityRegistry};
 use crate::server::ServerConfig;
 use crate::storage::lock_mgr::DEFAULT_LOCK_WAIT_TIMEOUT_MS;
@@ -231,7 +231,6 @@ struct RuntimeConfigInner {
     /// Block R3: true while server is an active unpromoted standby (forbids clearing `read_only`
     /// or `super_read_only` until `PROMOTE REPLICA` completes).
     standby_locked: AtomicBool,
-    max_load_data_bytes: usize,
     secure_file_priv: Option<PathBuf>,
     auto_cnf_dir: Option<PathBuf>,
     persisted: Mutex<PersistedStore>,
@@ -265,7 +264,6 @@ impl RuntimeConfig {
                 read_only: AtomicBool::new(false),
                 super_read_only: AtomicBool::new(false),
                 standby_locked: AtomicBool::new(false),
-                max_load_data_bytes: DEFAULT_MAX_LOAD_DATA_BYTES,
                 secure_file_priv: None,
                 auto_cnf_dir: None,
                 persisted: Mutex::new(PersistedStore::default()),
@@ -310,7 +308,6 @@ impl RuntimeConfig {
             read_only: AtomicBool::new(config.replica_of.is_some()),
             super_read_only: AtomicBool::new(config.replica_of.is_some()),
             standby_locked: AtomicBool::new(config.replica_of.is_some()),
-            max_load_data_bytes: DEFAULT_MAX_LOAD_DATA_BYTES,
             secure_file_priv,
             auto_cnf_dir: config.data_dir.clone(),
             persisted: Mutex::new(PersistedStore::default()),
@@ -461,11 +458,6 @@ impl RuntimeConfig {
     #[inline]
     pub fn max_allowed_packet(&self) -> usize {
         self.inner.max_allowed_packet.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub fn max_load_data_bytes(&self) -> usize {
-        self.inner.max_load_data_bytes
     }
 
     #[inline]

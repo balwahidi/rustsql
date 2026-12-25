@@ -38,6 +38,15 @@ pub fn legacy_charset(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The most bytes of a character in the character set of a legacy collation.
+pub fn legacy_max_bytes(collation: &str) -> u32 {
+    if collation.starts_with("utf8mb3") {
+        3
+    } else {
+        1
+    }
+}
+
 /// Whether `c` exists in the character set of the legacy collation `collation`. MySQL's `latin1`
 /// is Windows code page 1252.
 pub fn charset_has(collation: &str, c: char) -> bool {
@@ -76,4 +85,15 @@ pub struct TableExtra {
     pub charset: Option<&'static str>,
     /// By index name; `PRIMARY` for the primary key.
     pub indexes: Vec<(String, IndexExtra)>,
+    /// Rows with the primary key of another row, which an older version told apart, in order.
+    pub repeated_rows: Vec<RowMark>,
+    /// Not saved: the indexes with keys of an older version, by position or [`OLD_PRIMARY`]. Only a
+    /// replica of an older primary has them for longer than its start takes.
+    pub old_keys: Vec<usize>,
 }
+
+/// A hash of the primary key of a row.
+pub type RowMark = [u8; 16];
+
+/// The primary key in [`TableExtra::old_keys`].
+pub const OLD_PRIMARY: usize = usize::MAX;

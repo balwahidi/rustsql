@@ -508,11 +508,12 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
             "backend={backend}"
         );
 
-        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with 1406
+        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with
+        // 1265, and not with 1406 as in an INSERT
         let err_trunc = s
             .execute_one("ALTER TABLE users MODIFY COLUMN code VARCHAR(1);")
             .unwrap_err();
-        assert_eq!(err_trunc.errno, 1406, "backend={backend}");
+        assert_eq!(err_trunc.errno, 1265, "backend={backend}");
         assert_eq!(
             select_rows(s, "SELECT code FROM users WHERE code = 'a1';"),
             vec![vec![Value::Text("a1".into())]],
@@ -3274,8 +3275,11 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             1235,
             "backend={backend}"
         );
-        // A multi-table change writes through a view whose rows are those of a table. Any other
-        // view fails with 1288.
+        // Multi-UPDATE joining a view succeeds; changing a view that groups rows fails with 1288
+        s.execute_one(
+            "CREATE VIEW v_sum AS SELECT id, SUM(bonus) AS bonus FROM m_src GROUP BY id;",
+        )
+        .unwrap();
         s.execute_one(
             "UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = p.score + v.bonus;",
         )
@@ -3288,23 +3292,20 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             ],
             "backend={backend}"
         );
-        s.execute_one("BEGIN;").unwrap();
-        for change in [
-            "UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;",
-            "DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;",
-        ] {
-            assert!(
-                matches!(
-                    s.execute_one(change).unwrap(),
-                    QueryOutput::Exec {
-                        affected_rows: 2,
-                        ..
-                    }
-                ),
-                "backend={backend}: {change}"
-            );
-        }
-        s.execute_one("ROLLBACK;").unwrap();
+        assert_eq!(
+            s.execute_one("UPDATE v_sum v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+                .unwrap_err()
+                .errno,
+            1288,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("DELETE v FROM v_sum v JOIN m_par p ON v.id = p.id;")
+                .unwrap_err()
+                .errno,
+            1288,
+            "backend={backend}"
+        );
         s.execute_one("CREATE VIEW v_fixed AS SELECT DISTINCT id, bonus FROM m_src;")
             .unwrap();
         for change in [
@@ -3318,6 +3319,26 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             );
         }
         s.execute_one("DROP VIEW v_fixed;").unwrap();
+
+        // A view of the rows of one table can be written, as in MySQL.
+        let bonus = |s: &mut Session| select_rows(s, "SELECT id, bonus FROM m_src ORDER BY id;");
+        let before = bonus(s);
+        s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+            .unwrap();
+        assert_eq!(
+            bonus(s),
+            vec![
+                vec![Value::Int(1), Value::Int(0)],
+                vec![Value::Int(2), Value::Int(0)],
+            ],
+            "backend={backend}"
+        );
+        s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+            .unwrap();
+        assert!(bonus(s).is_empty(), "backend={backend}");
+        s.execute_one("INSERT INTO m_src VALUES (1, 5), (2, 15);")
+            .unwrap();
+        assert_eq!(bonus(s), before, "backend={backend}");
 
         // 4. Multi-UPDATE CHECK violation rolls back atomically (3819)
         assert_eq!(

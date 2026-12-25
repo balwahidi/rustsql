@@ -8,6 +8,7 @@ pub mod binary_proto;
 pub mod catalog;
 mod charset;
 pub mod collation;
+pub mod decimal;
 mod dump_text;
 pub mod error;
 pub mod exec;
@@ -31,12 +32,14 @@ mod row_stream;
 pub mod runtime_config;
 pub mod server;
 pub mod session;
+mod sorted_runs;
 pub mod spill;
 pub mod stats;
 mod stmt_env;
 pub mod storage;
 pub mod temporal;
 pub mod types;
+pub mod user_vars;
 
 pub use admin::{
     ArchiveDisableReport, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE, BackupManifest,

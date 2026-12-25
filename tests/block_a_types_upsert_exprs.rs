@@ -1304,7 +1304,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
     )[0];
     assert_eq!(
         ymd_date.as_slice(),
-        [Value::BigInt(2024), Value::BigInt(2), Value::BigInt(29)]
+        [Value::UInt(2024), Value::BigInt(2), Value::BigInt(29)]
     );
 
     let ymd_dt = &query_rows(
@@ -1313,7 +1313,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
     )[0];
     assert_eq!(
         ymd_dt.as_slice(),
-        [Value::BigInt(2026), Value::BigInt(12), Value::BigInt(17)]
+        [Value::UInt(2026), Value::BigInt(12), Value::BigInt(17)]
     );
 
     // Verify table-backed WHERE LIKE + YEAR/MONTH/DAY + DOUBLE / 0 -> NULL.
@@ -1335,7 +1335,7 @@ fn block_a_like_case_div_mod_and_scalar_functions() {
         ),
         vec![vec![
             Value::Int(2),
-            Value::BigInt(2026),
+            Value::UInt(2026),
             Value::BigInt(12),
             Value::BigInt(17),
             Value::Null,
@@ -2034,7 +2034,8 @@ fn block_a_wire_protocol_last_insert_id_and_prepared_types() {
         other => panic!("binary INSERT #1 unexpected reply: {other:?}"),
     }
 
-    // Binary insert #2 -> last_insert_id == 4, with NULL DATE/TEXT and microsecond DATETIME.
+    // Binary insert #2 -> last_insert_id == 4, with NULL DATE/TEXT and microseconds that the
+    // DATETIME column rounds.
     match client.execute(
         ins_stmt,
         &[
@@ -2157,7 +2158,7 @@ fn block_a_wire_protocol_last_insert_id_and_prepared_types() {
                         BinVal::Tiny(127),
                         BinVal::Decimal("-0.50".to_owned()),
                         BinVal::Null,
-                        BinVal::DateTime("2026-12-17 20:15:30.123456".to_owned()),
+                        BinVal::DateTime("2026-12-17 20:15:30".to_owned()),
                         BinVal::Null,
                     ],
                 ]

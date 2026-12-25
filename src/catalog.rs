@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::btree_map::Keys;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -31,13 +32,16 @@ use crate::storage::{
     TableLayoutMode, build_secondary_index_key_for_def, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime, format_time,
-    format_time_fsp, lob_type_name,
+    ColumnMeta, ColumnSource, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime,
+    format_time, format_time_fsp, lob_type_name,
 };
 
+mod charsets;
 mod table_extra;
+pub use charsets::{charset_max_bytes, charsets, collations};
 pub use table_extra::{
-    IndexAlgorithm, IndexExtra, TableExtra, charset_has, legacy_charset, legacy_collation,
+    IndexAlgorithm, IndexExtra, OLD_PRIMARY, RowMark, TableExtra, charset_has, legacy_charset,
+    legacy_collation, legacy_max_bytes,
 };
 
 /// Mutable borrows of an in-memory catalog's table and view maps.
@@ -114,6 +118,61 @@ pub struct ColumnExtra {
     pub unsigned: bool,
     /// `INVISIBLE`: neither `*` nor an `INSERT` without a column list includes the column.
     pub invisible: bool,
+    /// The literal default of a `TIMESTAMP` is a moment, kept in UTC. Without it, as older versions
+    /// wrote it, it is a time in the zone of whoever inserts.
+    pub default_is_moment: bool,
+    /// `ALTER COLUMN ... DROP DEFAULT` of a column that can be `NULL`: an `INSERT` has to name it.
+    pub no_default: bool,
+}
+
+impl ColumnSource {
+    /// What there is to tell about `column`.
+    pub fn of(column: &ColumnDef) -> Option<Arc<Self>> {
+        let extra = column.extra.as_deref()?;
+        (!extra.comment.is_empty() || extra.legacy_collation.is_some()).then(|| {
+            Arc::new(Self {
+                comment: extra.comment.clone(),
+                legacy_collation: extra.legacy_collation,
+            })
+        })
+    }
+
+    /// What is left for a value of the column that is not the column itself.
+    pub fn of_value(&self) -> Option<Arc<Self>> {
+        self.legacy_collation.is_some().then(|| {
+            Arc::new(Self {
+                comment: String::new(),
+                legacy_collation: self.legacy_collation,
+            })
+        })
+    }
+
+    /// The attributes of a column that is made from this one.
+    pub fn to_extra(&self) -> ColumnExtra {
+        ColumnExtra {
+            comment: self.comment.clone(),
+            legacy_collation: self.legacy_collation,
+            ..ColumnExtra::default()
+        }
+    }
+}
+
+impl ColumnMeta {
+    pub fn comment(&self) -> &str {
+        self.source.as_ref().map_or("", |s| s.comment.as_str())
+    }
+
+    /// The character set and collation that MySQL names for a text column.
+    pub fn charset_and_collation(&self) -> (&'static str, &'static str) {
+        match self.source.as_ref().and_then(|s| s.legacy_collation) {
+            Some(legacy) => (charset_of(legacy), legacy),
+            None => {
+                let collation =
+                    Collation::from_wire_id(self.collation_id).unwrap_or(Collation::Utf8mb4Bin);
+                (collation.charset_name(), collation.name())
+            }
+        }
+    }
 }
 
 impl ColumnDef {
@@ -132,11 +191,32 @@ impl ColumnDef {
     }
 
     pub fn set_invisible(&mut self, invisible: bool) {
-        if self.is_invisible() != invisible {
-            self.extra.get_or_insert_default().invisible = invisible;
-            if self.extra.as_deref() == Some(&ColumnExtra::default()) {
-                self.extra = None;
-            }
+        self.set_flag(invisible, |extra| &mut extra.invisible);
+    }
+
+    pub fn default_is_moment(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.default_is_moment)
+    }
+
+    pub(crate) fn set_default_is_moment(&mut self, moment: bool) {
+        self.set_flag(moment, |extra| &mut extra.default_is_moment);
+    }
+
+    pub fn has_no_default(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.no_default)
+    }
+
+    pub(crate) fn set_no_default(&mut self, none: bool) {
+        self.set_flag(none, |extra| &mut extra.no_default);
+    }
+
+    fn set_flag(&mut self, value: bool, flag: impl FnOnce(&mut ColumnExtra) -> &mut bool) {
+        if !value && self.extra.is_none() {
+            return;
+        }
+        *flag(self.extra.get_or_insert_default()) = value;
+        if self.extra.as_deref() == Some(&ColumnExtra::default()) {
+            self.extra = None;
         }
     }
 
@@ -180,6 +260,11 @@ impl ColumnDef {
             Some(legacy) => (charset_of(legacy), legacy),
             None => (self.collation.charset_name(), self.collation.name()),
         }
+    }
+
+    /// The most bytes that a character of a text column takes.
+    pub fn char_bytes(&self) -> u32 {
+        charset_max_bytes(self.charset_and_collation().0)
     }
 
     /// Returns `true` when this column is a `VIRTUAL` or `STORED` generated column.
@@ -317,6 +402,16 @@ impl ColumnDef {
 
     /// Formats a `Value` for display in the text wire protocol, applying `TIME(fsp)` and
     /// `ZEROFILL` formatting where declared on this column.
+    /// A literal default as `SHOW CREATE TABLE` and `INFORMATION_SCHEMA` give it.
+    pub(crate) fn default_text(&self, value: &Value) -> String {
+        match value {
+            Value::DateTime(_) | Value::Time(_) => {
+                crate::exec::temporal_text(&crate::exec::value_to_eval(value), self.temporal_fsp)
+            }
+            _ => value.to_string(),
+        }
+    }
+
     pub fn format_value_text(&self, val: &Value) -> String {
         match val {
             Value::Time(us) => format_time_fsp(*us, self.temporal_fsp.min(6)),
@@ -1284,6 +1379,32 @@ impl TableSchema {
         self.extra.as_ref().map_or("", |e| e.comment.as_str())
     }
 
+    /// The secondary indexes in the order in which MySQL lists them: unique keys first, of which
+    /// those without `NULL` and then those of whole columns, and full-text keys last. Keys with a
+    /// virtual column come after others of their kind.
+    pub fn indexes_as_listed(&self) -> Vec<&IndexDef> {
+        let mut indexes: Vec<&IndexDef> = self.indexes.iter().collect();
+        indexes.sort_by_key(|index| {
+            let part = |found: fn(&ColumnDef, Option<u32>) -> bool, of_expr| {
+                index.key_parts.iter().any(|part| match part {
+                    IndexKeyPart::Column {
+                        col_idx,
+                        prefix_len,
+                    } => found(&self.columns[*col_idx], *prefix_len),
+                    IndexKeyPart::Expr { .. } => of_expr,
+                })
+            };
+            (
+                index.is_fulltext(),
+                !index.unique,
+                index.unique && part(|column, _| !column.not_null, true),
+                index.unique && part(|_, prefix| prefix.is_some(), false),
+                part(|column, _| column.is_virtual(), true),
+            )
+        });
+        indexes
+    }
+
     /// The attributes of the index called `name` (`PRIMARY` for the primary key).
     pub fn index_extra(&self, name: &str) -> Option<&IndexExtra> {
         self.extra
@@ -1367,6 +1488,41 @@ impl TableSchema {
         self.drop_empty_extra();
     }
 
+    /// The rows with the primary key of another row, see [`TableExtra::repeated_rows`].
+    #[inline]
+    pub fn repeated_rows(&self) -> &[RowMark] {
+        self.extra
+            .as_ref()
+            .map_or(&[], |extra| &extra.repeated_rows)
+    }
+
+    pub(crate) fn set_repeated_rows(&mut self, mut rows: Vec<RowMark>) {
+        if !rows.is_empty() || self.extra.is_some() {
+            rows.sort_unstable();
+            self.extra.get_or_insert_default().repeated_rows = rows;
+            self.drop_empty_extra();
+        }
+    }
+
+    /// The indexes whose keys an older version made, see [`TableExtra::old_keys`].
+    pub(crate) fn old_keys(&self) -> &[usize] {
+        self.extra.as_ref().map_or(&[], |extra| &extra.old_keys)
+    }
+
+    pub(crate) fn set_old_keys(&mut self, old_keys: Vec<usize>) {
+        if !old_keys.is_empty() || self.extra.is_some() {
+            self.extra.get_or_insert_default().old_keys = old_keys;
+            self.drop_empty_extra();
+        }
+    }
+
+    /// Whether the primary key finds every row with a value.
+    pub fn has_usable_pk(&self) -> bool {
+        self.extra.as_ref().is_none_or(|extra| {
+            extra.repeated_rows.is_empty() && !extra.old_keys.contains(&OLD_PRIMARY)
+        })
+    }
+
     fn drop_empty_extra(&mut self) {
         if self.extra.as_deref() == Some(&TableExtra::default()) {
             self.extra = None;
@@ -1440,8 +1596,19 @@ impl TableSchema {
             .sort_by_cached_key(|check| check.name.to_lowercase());
     }
 
-    /// Returns the explicit literal DEFAULT value for column `idx`, if defined.
-    pub fn column_default(&self, idx: usize) -> Option<&Value> {
+    /// The literal `DEFAULT` of column `idx`, if it has one, in the time zone of the session.
+    pub fn column_default(&self, idx: usize) -> Option<Cow<'_, Value>> {
+        let value = self.stored_default(idx)?;
+        Some(match value {
+            Value::DateTime(us) if self.columns[idx].default_is_moment() => Cow::Owned(
+                Value::DateTime(us.saturating_add(crate::stmt_env::tz_offset_us())),
+            ),
+            _ => Cow::Borrowed(value),
+        })
+    }
+
+    /// The literal `DEFAULT` of column `idx` as the catalog keeps it.
+    pub(crate) fn stored_default(&self, idx: usize) -> Option<&Value> {
         self.column_defaults.get(idx).and_then(Option::as_ref)
     }
 
@@ -1554,8 +1721,9 @@ impl TableSchema {
                 format!(" DEFAULT ({expr})")
             } else {
                 match self.column_default(idx) {
-                    Some(val) => format!(" DEFAULT {}", default_literal(val)),
+                    Some(val) => format!(" DEFAULT {}", default_literal(col, &val)),
                     None if col.not_null
+                        || col.has_no_default()
                         || col.auto_increment
                         || matches!(col.col_type, ColumnType::Text | ColumnType::Blob) =>
                     {
@@ -1596,10 +1764,7 @@ impl TableSchema {
             lines.push(format!("  PRIMARY KEY {parts}"));
         }
         if include_secondary_indexes {
-            // MySQL lists unique keys first and full-text keys last.
-            let mut indexes: Vec<&IndexDef> = self.indexes.iter().collect();
-            indexes.sort_by_key(|i| (i.is_fulltext(), !i.unique));
-            for idx in indexes {
+            for idx in self.indexes_as_listed() {
                 let kind = if idx.is_fulltext() {
                     "FULLTEXT KEY"
                 } else if idx.unique {
@@ -1741,8 +1906,9 @@ fn charset_of(collation: &'static str) -> &'static str {
 }
 
 /// A literal `DEFAULT` as `SHOW CREATE TABLE` writes it: quoted, apart from bit and hex values.
-fn default_literal(value: &Value) -> String {
+fn default_literal(column: &ColumnDef, value: &Value) -> String {
     match value {
+        Value::DateTime(_) | Value::Time(_) => format!("'{}'", column.default_text(value)),
         Value::TinyInt(_)
         | Value::SmallInt(_)
         | Value::Int(_)
@@ -1910,7 +2076,7 @@ impl Table {
                 reason: format!("index '{}' is not FULLTEXT", idx.name),
             });
         };
-        let accents = fulltext::ignores_accents(&self.schema, idx);
+        let collation = fulltext::word_collation(&self.schema, idx);
         let mut reader = fulltext::BTreeMapFtReader(ft_map);
         let rows = &self.rows;
         let fetch_row =
@@ -1920,7 +2086,7 @@ impl Table {
                 fulltext::eval_natural_language_with_cancel(
                     &mut reader,
                     mvcc_overlay,
-                    accents,
+                    collation,
                     query,
                     cancel_check,
                 )?
@@ -1931,7 +2097,7 @@ impl Table {
                     &mut reader,
                     mvcc_overlay,
                     idx,
-                    accents,
+                    collation,
                     query,
                     fetch_row,
                     cancel_check,
@@ -1941,7 +2107,7 @@ impl Table {
                 &mut reader,
                 mvcc_overlay,
                 idx,
-                accents,
+                collation,
                 query,
                 fetch_row,
                 cancel_check,
@@ -2358,7 +2524,7 @@ impl Table {
                     fulltext::insert_doc(
                         m,
                         idx,
-                        fulltext::ignores_accents(&self.schema, idx),
+                        fulltext::word_collation(&self.schema, idx),
                         &primary_locator,
                         &row,
                     )?;
@@ -2497,7 +2663,7 @@ impl Table {
                         fulltext::delete_doc(
                             m,
                             idx_def,
-                            fulltext::ignores_accents(&self.schema, idx_def),
+                            fulltext::word_collation(&self.schema, idx_def),
                             old_loc,
                             old_row,
                         )?;
@@ -2506,7 +2672,7 @@ impl Table {
                         fulltext::insert_doc(
                             m,
                             idx_def,
-                            fulltext::ignores_accents(&self.schema, idx_def),
+                            fulltext::word_collation(&self.schema, idx_def),
                             new_loc,
                             new_row,
                         )?;
@@ -2534,7 +2700,7 @@ impl Table {
                         fulltext::delete_doc(
                             m,
                             idx,
-                            fulltext::ignores_accents(&self.schema, idx),
+                            fulltext::word_collation(&self.schema, idx),
                             primary_key,
                             old_row,
                         )?;
@@ -2570,7 +2736,7 @@ impl Table {
                 fulltext::insert_doc(
                     &mut m,
                     &index,
-                    fulltext::ignores_accents(&self.schema, &index),
+                    fulltext::word_collation(&self.schema, &index),
                     primary_key,
                     row,
                 )?;
@@ -2752,7 +2918,7 @@ impl Table {
                             fulltext::insert_doc(
                                 &mut m,
                                 &idx,
-                                fulltext::ignores_accents(&new_schema, &idx),
+                                fulltext::word_collation(&new_schema, &idx),
                                 primary_key,
                                 &scratch_row,
                             )?;

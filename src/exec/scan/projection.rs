@@ -269,7 +269,6 @@ fn coalesced_columns(compiler: &Compiler<'_>, expr: &Expr<'_>) -> Option<Vec<usi
     }
     let mut columns = Vec::with_capacity(args.len());
     let mut types = Vec::with_capacity(args.len());
-    let mut texts = 0;
     for arg in args {
         let node = compiler.node(arg)?;
         let column_type = compiler.column_type(&node)?;
@@ -277,31 +276,29 @@ fn coalesced_columns(compiler: &Compiler<'_>, expr: &Expr<'_>) -> Option<Vec<usi
         if matches!(column_type, ColumnType::Enum | ColumnType::Set) {
             return None;
         }
-        texts += usize::from(column_type.is_text_like());
         let Node::Column(column) = node else {
             return None;
         };
         columns.push(column);
         types.push(column_type);
     }
-    // These are converted to the type they have in common.
-    let converts = |t: &ColumnType| {
-        matches!(
-            t,
-            ColumnType::Decimal { .. }
-                | ColumnType::Double
-                | ColumnType::Float
-                | ColumnType::Date
-                | ColumnType::Time
-                | ColumnType::DateTime
-                | ColumnType::Timestamp
-                | ColumnType::Bit(_)
-        )
-    };
-    if types.iter().any(converts) && types.iter().any(|t| *t != types[0]) {
+    // The result of `BIT` columns is a number.
+    if types.iter().any(|t| matches!(t, ColumnType::Bit(_))) {
         return None;
     }
-    (texts == 0 || texts == columns.len()).then_some(columns)
+    // Values of different types are converted to the type they have in common, unless the client
+    // sees no difference.
+    let is_binary = |t: &ColumnType| {
+        matches!(
+            t,
+            ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+        )
+    };
+    (types.iter().all(|t| *t == types[0])
+        || types.iter().all(|t| t.is_text_like())
+        || types.iter().all(is_binary)
+        || types.iter().all(|t| t.is_integer()))
+    .then_some(columns)
 }
 
 /// Whether nothing in `expr` needs more than the row at hand.

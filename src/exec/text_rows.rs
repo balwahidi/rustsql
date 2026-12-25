@@ -177,13 +177,13 @@ pub(super) fn append_digits(
 #[inline]
 pub(super) fn append_decimal(out: &mut Vec<u8>, number: DecimalVal) {
     let shown = number.printed();
-    let unscaled = shown.unscaled();
-    match u64::try_from(unscaled.unsigned_abs()) {
-        Ok(digits) => {
-            let scale = usize::from(shown.scale());
-            append_digits(out, unscaled < 0, digits, scale, scale + 1);
-        }
-        Err(_) => write_lenenc_str(out, shown.to_string().as_bytes()),
+    if let Some(unscaled) = shown.small()
+        && let Ok(digits) = u64::try_from(unscaled.unsigned_abs())
+    {
+        let scale = usize::from(shown.scale());
+        append_digits(out, unscaled < 0, digits, scale, scale + 1);
+    } else {
+        write_lenenc_str(out, shown.to_string().as_bytes());
     }
 }
 

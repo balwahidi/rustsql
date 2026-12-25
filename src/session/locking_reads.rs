@@ -213,7 +213,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),

@@ -78,10 +78,18 @@ pub(super) fn apply(bt: &mut BoundTable, tref: &TableRef<'_>) -> Result<(), SqlE
     Ok(())
 }
 
-/// Bans the indexes that do not hold the values this session computes.
+/// Bans the indexes that do not hold the values this session computes, and those that do not find all
+/// rows.
 pub(super) fn ban_varying(bt: &mut BoundTable) {
+    if !bt.schema.has_usable_pk() {
+        bt.banned_access.push(PRIMARY);
+        bt.banned_order.push(PRIMARY);
+    }
     for (position, index) in bt.schema.indexes.iter().enumerate() {
-        if index_varies(&bt.schema, index) || index_prints_times(&bt.schema, index) {
+        if index_varies(&bt.schema, index)
+            || index_prints_times(&bt.schema, index)
+            || bt.schema.old_keys().contains(&position)
+        {
             bt.banned_access.push(position);
             bt.banned_order.push(position);
         }

@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,156 tests in 81 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 1,197 tests in 86 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -57,6 +57,14 @@ report and notes on how the code works are in `docs/audit/`.
 - **A damaged last commit** (decided 2026-12-24): a power failure during the sync of the last commit can
   leave a hole with intact parts of that commit after it. As in InnoDB, the commit is dropped, the server
   starts and the log says so. Damage followed by a later transaction is still refused.
+- **Column flags in the catalog.** Section `0x0080` holds flags of columns (1 invisible, 2 the default reads
+  columns, 4 the default is a moment, 8 no default, 16 long keys) and the checks that are not enforced.
+  `TIMESTAMP` defaults without flag 4 come from older databases and stay local times. Every new section
+  must also be in `CATALOG_SECTIONS` (`src/storage/build_format.rs`).
+- **Long keys.** A B+ tree page holds up to 3,900 bytes of a key, the rest is a tail outside of it; a key
+  has at most 7,168 bytes. Pages with tails carry leaf flag 2 or the internal bit `0x8000`.
+- **Text keys.** When a collation sorts differently, raise `TEXT_KEY_REVISION` (catalog section `0x0100`);
+  all text keys are then built again at the first start (`src/storage/index_rebuild.rs`).
 - **Computed index keys** (decided by the owner): when a fix gives an expression another result, raise
   `INDEX_KEY_REVISION` in `src/storage/index_rebuild.rs`. The indexes on expressions and `VIRTUAL`
   columns of older databases are then built again once, when the database is first opened for writing or
@@ -65,51 +73,30 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Known problems
 
-- `SELECT` on a view is enough for `SHOW CREATE VIEW` and `EXPLAIN`; MySQL refuses with 1142 and 1345.
 - A command that starts with a wrong sequence id is accepted (MySQL: 1156).
 - `rustsql backup` makes its directory with mode 0755 and its manifest with 0644, and
   `rustsql dump --output` its file with 0644. The data files in a backup are 0600.
 - If saving a change of the accounts fails, it stays in memory (found by reading, not reproduced).
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-- `VARBINARY` columns used as numbers (`MOD(x, 3)`) are read as hexadecimal literals, not as strings.
-- `GROUP_CONCAT` damages binary strings that are not valid UTF-8. A computed binary string that is valid
-  UTF-8 counts and changes case as characters (`UPPER(CONCAT(x, s))`).
-- `AVG` of a wide `DECIMAL(38,10)` gives 1264. `ZEROFILL` columns lose their zeros in string functions.
-  `d BETWEEN COALESCE(y, y) AND '2025-01-01'` with a `YEAR` column `y` gives 0, MySQL 1.
 - `JSON_TABLE`: 14 unusual conversions to `DATE`, `TIME` and `ENUM` differ, and a `DECIMAL` in the document
   is rounded as a `DOUBLE`.
 
-- `INSERT ... SELECT` takes no locks on the rows it reads under REPEATABLE READ or SERIALIZABLE (MySQL
-  does), so a row changed between a copy and a delete can still be lost.
-- A write of a unique value that an open transaction is removing gives 1062 at once; MySQL waits.
 - A missing `rustsql.auth` starts silently without the accounts that were created. A missing log is
   refused, but not with a WAL archive; nor is a clean log of an earlier generation (needs a format change).
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
-- A panic in the thread that syncs a group commit would hang all commits (found by reading).
 
-- `STR_TO_DATE` with a format that is constant but not a literal (`CONCAT('%Y-%m-%d')`) gives a
-  `DATETIME`, MySQL a `DATE`; two equal warnings of one row are given once.
-- A time in a user variable or parameter has no type, so a string column gets six digits or none of its
-  fraction. Generated string columns and indexes keep that form too, because their keys depend on it.
-- The default of a `TIMESTAMP` column is a time in the zone of whoever inserts; MySQL keeps the moment.
-- A `TIME` column cannot be changed to `DATETIME` (MySQL adds the current date). `ALTER TABLE` often
-  reports 0 affected rows where MySQL counts all.
-- `GRANT SHOW VIEW` and `GRANT CREATE VIEW` give 1064. A `CHECK` on an `AUTO_INCREMENT` column (3818),
-  a `CHECK` that is not a condition (3812) and renaming a column that a functional index uses (3837) are
-  accepted or give other errors.
 - `UPDATE IGNORE` with a `BEFORE` trigger that sets a `NOT NULL` column to `NULL` gives an error.
-- `DEFAULT (expr)` cannot read other columns, and is `NULL` in `VALUES` with a `BEFORE INSERT` trigger.
 - Warnings of statements inside a trigger are shown after the statement that fired it.
 - Parameters in comparisons, `VALUES` and `LIMIT` are described as strings to a prepared statement.
-- `IF(c, datetime, time)` and a `UNION` of both give the text of each, not a common `DATETIME`.
 - `group_concat_max_len` is 67,108,864 by default (MySQL: 1,024). `MIN(e) + 0` of an
   `ENUM` gives the member's number; MySQL reads the text as a number and gives 0.
-- Duplicate-key messages (1062) of prefix and expression indexes name the expression, not the value.
 - A replica that is newer than its primary reads computed indexes with the old keys until it is
   promoted, and a replica that is older stops when its primary has such an index. Upgrade both together.
 - `rustsql check` does not compare index keys with the rows; `CHECK TABLE` does.
+
+- `FOR UPDATE` and `FOR SHARE` over a view give 1235; MySQL locks the rows below it.
 
 ## Not a problem
 
@@ -152,10 +139,9 @@ encodes the whole catalog, though it writes only the pages that change.
 
 ## Missing against MySQL
 
-`TEMPORARY` tables, invisible columns, comments in some `INFORMATION_SCHEMA` tables, `DECIMAL` beyond
-38 digits, index keys up to 3,072 bytes, `ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, the GTID
-functions, full `SHOW CHARACTER SET`, `UPDATE t SET id = id + 1` in MySQL's row order (`1062`),
-multi-table `IGNORE`, `FOR UPDATE OF`, `SQL_CALC_FOUND_ROWS` with `UNION`. `COMPATIBILITY.md` has the
+`ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, the GTID
+functions, `UPDATE t SET id = id + 1` in MySQL's row order (`1062`),
+multi-table `IGNORE`, `SQL_CALC_FOUND_ROWS` with `UNION`. `COMPATIBILITY.md` has the
 details.
 
 ## Not done
@@ -166,13 +152,7 @@ details.
 ## Needs the owner's decision
 
 - How a replica gets its startup account.
-- The limits of 1,024 statements in a packet and 1,000,000 rows in a `LOAD DATA`.
 - The licence.
-- The memory limit of a query. It is 16 GiB, not the 1 GiB that `src/spill.rs` describes, and results
-  of functions such as `REPEAT` are not counted, so one query can use up the machine's memory.
-- Rights of accounts: `GRANT OPTION` on `*.*` stands for `CREATE USER`, so its holder can change the
-  password of any account without `SUPER`; every account may use the configured default database; the
-  stored password hashes have no salt; no connection is kept free for an administrator.
 - Collations, where a fix changes the keys of existing indexes. `utf8mb4_bin`, the default, is
   `NO PAD` on purpose (`COMPATIBILITY.md`); in MySQL it is `PAD SPACE`, so `WHERE s = 'a '` also finds
   `'a'` there. `utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_cs` and `utf8mb4_unicode_ci` sort punctuation and

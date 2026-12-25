@@ -17,12 +17,15 @@ pub(super) enum CommonType {
     Text(Collation),
     /// With at least this many fraction digits.
     Decimal(u8, Digits),
-    Integer,
+    Integer {
+        unsigned: bool,
+        digits: Digits,
+    },
     /// A `DOUBLE`, or a `FLOAT` whose other branches are integers.
     Double {
         float: bool,
     },
-    /// `today` is the first moment of the day, which a `TIME` is on.
+    /// A `TIME` is that time of the day that begins at this moment.
     DateTime {
         today: i64,
     },
@@ -77,34 +80,39 @@ impl CommonType {
             ColumnType::Double => Self::Double { float: false },
             ColumnType::Float => Self::Double { float: true },
             ColumnType::DateTime => Self::DateTime {
-                today: convert::today(0, ctx),
+                today: convert::today(ctx),
             },
             // A number and a date have only their text in common.
             ColumnType::Varchar(_) => Self::Text(session_connection_collation(ctx)),
             ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => {
                 Self::Text(Collation::Binary)
             }
-            ColumnType::Bit(_) if digits == Digits::OfType => Self::Integer,
-            col if col.is_integer() && digits == Digits::OfType => Self::Integer,
+            ColumnType::Bit(_) if digits == Digits::OfType => Self::Integer {
+                unsigned: true,
+                digits,
+            },
+            col if col.is_integer() => Self::Integer {
+                unsigned: is_unsigned_type(col),
+                digits,
+            },
             _ => Self::AsIs,
         })
     }
 
-    /// The same with `text`, which gives a temporal value as a string.
+    /// The same with `text`, which gives a temporal value or that of a `ZEROFILL` column as a string.
     pub(super) fn convert_with<'a>(
         self,
         value: EvalValue<'a>,
         text: impl FnOnce(EvalValue<'a>) -> EvalValue<'a>,
     ) -> EvalValue<'a> {
         match (self, value) {
-            (Self::Text(collation), v @ (EvalValue::DateTime(_) | EvalValue::Time(_))) => {
-                match text(v) {
-                    EvalValue::Text(s) if collation == Collation::Binary => {
-                        EvalValue::Bytes(Cow::Owned(s.into_owned().into_bytes()))
-                    }
-                    v => as_text_result(v, collation),
-                }
-            }
+            (
+                Self::Text(collation),
+                v @ (EvalValue::DateTime(_)
+                | EvalValue::Time(_)
+                | EvalValue::Int(_)
+                | EvalValue::UInt(_)),
+            ) => as_text_result(text(v), collation),
             (common, v) => common.convert(v),
         }
     }
@@ -113,11 +121,32 @@ impl CommonType {
         match (self, value) {
             (Self::Text(collation), value) => as_text_result(value, collation),
             // `IF` and `CASE` keep the bits of a `BIT` branch.
-            (Self::Decimal(_, Digits::OfBranch), value @ EvalValue::Bit { .. }) => value,
             (
-                Self::Integer | Self::Decimal(..) | Self::Double { .. },
+                Self::Decimal(_, Digits::OfBranch)
+                | Self::Integer {
+                    digits: Digits::OfBranch,
+                    ..
+                },
+                value @ EvalValue::Bit { .. },
+            ) => value,
+            (
+                Self::Integer { .. } | Self::Decimal(..) | Self::Double { .. },
                 EvalValue::Bit { value, .. },
             ) => self.convert(EvalValue::UInt(value)),
+            // With a signed branch the result is signed, which arithmetic with it depends on.
+            (
+                Self::Integer {
+                    unsigned: false, ..
+                },
+                EvalValue::UInt(n),
+            ) => i64::try_from(n).map_or(EvalValue::UInt(n), |n| EvalValue::Int(n.into())),
+            (Self::Integer { unsigned, .. }, EvalValue::Year(year)) => {
+                if unsigned {
+                    EvalValue::UInt(year.into())
+                } else {
+                    EvalValue::Int(year.into())
+                }
+            }
             (
                 Self::Decimal(scale, digits),
                 value @ (EvalValue::Int(_)
@@ -143,10 +172,42 @@ impl CommonType {
             (Self::DateTime { .. }, EvalValue::Date(days)) => {
                 EvalValue::DateTime(i64::from(days) * MICROS_PER_DAY)
             }
-            (Self::DateTime { today }, EvalValue::Time(us)) => EvalValue::DateTime(today + us),
+            (Self::DateTime { today }, EvalValue::Time(time)) => EvalValue::DateTime(today + time),
             (_, value) => value,
         }
     }
+}
+
+/// Whether a value that is a string is of the other kind, binary or not, than one of the other
+/// branches, whose collations are given.
+pub(super) fn is_of_another_kind(
+    val: &EvalValue<'_>,
+    mut others: impl Iterator<Item = Result<DerivedCollation, SqlError>>,
+) -> bool {
+    let is_binary = match val {
+        EvalValue::Text(_) => false,
+        EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => true,
+        _ => return false,
+    };
+    others.any(|c| {
+        c.is_ok_and(|c| {
+            c.coercibility < Coercibility::Numeric
+                && (c.collation == Collation::Binary) != is_binary
+        })
+    })
+}
+
+/// Whether a branch is a literal, which is no binary string.
+pub(super) fn is_plain_literal(branch: &Expr<'_>) -> bool {
+    matches!(
+        branch.kind,
+        ExprKind::NullLit
+            | ExprKind::BoolLit(_)
+            | ExprKind::IntLit(_)
+            | ExprKind::DecLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::Placeholder(_)
+    )
 }
 
 /// Whether a value may have to be converted to the result type.
@@ -166,14 +227,12 @@ fn is_not_text(val: &EvalValue<'_>) -> bool {
     )
 }
 
-/// Returns the collation of the first string among the `branches`, which makes all results strings,
-/// and binary ones next to a `BIT`.
+/// Returns the collation of the strings among the `branches`, which make all results strings.
 fn text_result_collation<'e: 'x, 'x>(
     branches: impl Iterator<Item = &'x Expr<'e>>,
     derive: &mut dyn FnMut(&Expr<'_>) -> Result<DerivedCollation, SqlError>,
 ) -> Result<Option<Collation>, SqlError> {
-    let mut found: Option<DerivedCollation> = None;
-    let mut has_bits = false;
+    let mut strings: Option<DerivedCollation> = None;
     for branch in branches {
         // Literals that are not strings need no lookup, which the interpreter repeats per row.
         // MySQL types a parameter from the other results, so it does not decide the type either.
@@ -188,21 +247,35 @@ fn text_result_collation<'e: 'x, 'x>(
             continue;
         }
         let c = derive(branch)?;
-        has_bits |= c.coercibility == Coercibility::Bits;
-        if c.coercibility.is_string() && found.is_none() {
-            found = Some(c);
+        if c.coercibility < Coercibility::Numeric {
+            strings = Some(match strings {
+                Some(first) => aggregate_collations(first, c, None).unwrap_or(first),
+                None => c,
+            });
         }
     }
-    Ok(found.map(|c| match c.coercibility {
-        Coercibility::Explicit => c.collation,
-        _ if has_bits => Collation::Binary,
-        _ => c.collation,
-    }))
+    let strings = strings.filter(|c| c.coercibility.is_string());
+    Ok(strings.map(|c| c.collation))
 }
 
 /// A number, date or `ENUM` / `SET` member as a string, so that it compares, sorts and groups with
 /// the other results of the same expression.
 fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
+    let val = match val {
+        EvalValue::Text(Cow::Borrowed(s)) if collation == Collation::Binary => {
+            return EvalValue::Bytes(Cow::Borrowed(s.as_bytes()));
+        }
+        EvalValue::Text(Cow::Owned(s)) if collation == Collation::Binary => {
+            return EvalValue::Bytes(Cow::Owned(s.into_bytes()));
+        }
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) if collation != Collation::Binary => {
+            return match String::from_utf8(b.into_owned()) {
+                Ok(s) => EvalValue::Text(Cow::Owned(s)),
+                Err(err) => EvalValue::Bytes(Cow::Owned(err.into_bytes())),
+            };
+        }
+        val => val,
+    };
     if !is_not_text(&val) {
         return val;
     }
@@ -252,7 +325,18 @@ pub(super) fn as_result_type<'a, 'e: 'x, 'x>(
     params: &[Value],
     subq: &mut Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<EvalValue<'a>, SqlError> {
-    if !is_converted(&val) || has_type_of_inner_case(chosen, branches.clone(), digits, params) {
+    if has_type_of_inner_case(chosen, branches.clone(), digits, params) {
+        return Ok(val);
+    }
+    if !is_converted(&val)
+        && !is_of_another_kind(
+            &val,
+            branches
+                .clone()
+                .filter(|b| b.span != chosen.span && !is_plain_literal(b))
+                .map(|b| operand_collation(b, scope, aliases, ctx, params, subq)),
+        )
+    {
         return Ok(val);
     }
     let result = common_type(branches, digits, scope, aliases, ctx, params, subq)?;

@@ -302,7 +302,7 @@ fn name_const_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
                 | ExprKind::DecLit(_)
                 | ExprKind::StrLit(_)
                 | ExprKind::HexLit(_)
-                | ExprKind::BitLit(..)
+                | ExprKind::BitLit(_)
         )
     };
     let value = match &args[1].expr.kind {
@@ -491,7 +491,14 @@ pub(super) const FUNCTIONS: &[Function] = &[
             }
             Ok(t)
         },
-        eval: |call| call.value(0),
+        eval: |call| {
+            Ok(match call.value(0)? {
+                EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
+                    EvalValue::Text(label)
+                }
+                value => value,
+            })
+        },
         ..Function::PURE
     },
     Function {

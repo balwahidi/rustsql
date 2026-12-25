@@ -10,8 +10,6 @@ use crate::exec::sort::{KeyMaker, Run, SortTerm};
 pub(super) struct Concat<'e> {
     pub(super) expr: &'e Expr<'e>,
     parts: Vec<(Node<'e>, Collation)>,
-    /// Whether the result is a binary string.
-    is_binary: bool,
     distinct: bool,
     order: Vec<(Node<'e>, Span)>,
     terms: Vec<SortTerm>,
@@ -19,6 +17,7 @@ pub(super) struct Concat<'e> {
     /// Rows that `DISTINCT` takes for equal have the same place in the order, so the first of them
     /// stands for all.
     first_stands: bool,
+    is_binary: bool,
 }
 
 impl<'e> Concat<'e> {
@@ -51,8 +50,6 @@ impl<'e> Concat<'e> {
                 Some((node, collation(e)?))
             })
             .collect::<Option<Vec<_>>>()?;
-        let derived = exprs.iter().map(|e| env.collation(e).ok());
-        let derived = derived.collect::<Option<Vec<_>>>()?;
         let mut order = Vec::with_capacity(order_by.len());
         let mut terms = Vec::with_capacity(order_by.len());
         let mut first_stands = true;
@@ -83,12 +80,16 @@ impl<'e> Concat<'e> {
         Some(Self {
             expr,
             parts,
-            is_binary: is_binary_string_together(&derived),
             distinct: *distinct,
             order,
             terms,
             separator: separator.as_deref().unwrap_or(","),
             first_stands,
+            is_binary: is_binary_together(
+                exprs
+                    .iter()
+                    .map(|e| infer_expr_collation(e, Some(env.scope), None, env.ctx)),
+            ),
         })
     }
 }
@@ -204,15 +205,16 @@ impl<'p, 'e> Texts<'p, 'e> {
                 }
             }
             let from = self.text.len();
-            append_text(&value, concat.is_binary, &mut self.text);
+            append_text(&value, &mut self.text);
             if concat.distinct && number.is_none() {
                 if self.key.is_empty() {
                     self.key.extend_from_slice(&group.to_ne_bytes());
                 }
-                append_bytes(
-                    &sort_key_of_bytes(*collation, &self.text[from..]),
-                    &mut self.key,
-                );
+                let part = &self.text[from..];
+                match std::str::from_utf8(part) {
+                    Ok(part) => append_bytes(&collation.sort_key(part), &mut self.key),
+                    Err(_) => append_bytes(part, &mut self.key),
+                }
             }
         }
         if checks_now && number.is_none() {
@@ -341,23 +343,34 @@ impl<'p, 'e> Texts<'p, 'e> {
                 }
                 out.extend_from_slice(&texts[start(entry).map_or(0, |e| e.text)..text]);
                 row_number += 1;
-                if cut_group_concat(&mut out, concat.is_binary, self.max_length) {
+                if cut_group_concat(&mut out, self.max_length, concat.is_binary) {
                     let message = format!("Row {row_number} was cut by GROUP_CONCAT()");
                     joined.cut.push((i, message));
                     break;
                 }
             }
-            joined.values.push(concatenated(out, concat.is_binary));
+            joined
+                .values
+                .push(match group_concat_value(out, concat.is_binary) {
+                    EvalValue::Bytes(bytes) => Value::Bytes(bytes.into()),
+                    text => Value::Text(eval_value_to_string(&text)),
+                });
         }
         Ok(joined)
     }
 }
 
-/// [`append_concatenated`], faster for a number.
-fn append_text(value: &EvalValue<'_>, is_binary: bool, out: &mut Vec<u8>) {
-    match int_constant(value).map(i64::try_from) {
-        // Writing to a vector cannot fail.
-        Some(Ok(n)) => drop(write!(out, "{n}")),
-        _ => append_concatenated(value, is_binary, out),
+/// Appends a value as `GROUP_CONCAT` shows it.
+fn append_text(value: &EvalValue<'_>, out: &mut Vec<u8>) {
+    match value {
+        EvalValue::Text(s) => out.extend_from_slice(s.as_bytes()),
+        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
+            out.extend_from_slice(label.as_bytes());
+        }
+        value => match int_constant(value).map(i64::try_from) {
+            // Writing to memory cannot fail.
+            Some(Ok(n)) => drop(write!(out, "{n}")),
+            _ => out.extend_from_slice(&eval_value_to_bytes(value)),
+        },
     }
 }

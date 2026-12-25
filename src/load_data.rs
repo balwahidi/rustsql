@@ -12,24 +12,7 @@ use crate::admin::{
 };
 use crate::ast::LoadDataStmt;
 use crate::error::{ErrorCategory, SqlError};
-
-/// Default maximum total payload size accepted by `LOAD DATA [LOCAL] INFILE` (1 GiB). MySQL has
-/// none, but here the file and its rows are held in memory and committed as one transaction.
-pub const DEFAULT_MAX_LOAD_DATA_BYTES: usize = 1024 * 1024 * 1024;
-
-/// Maximum single record/line length accepted while parsing `LOAD DATA` input (64 MiB, the
-/// default `max_allowed_packet`).
-pub const MAX_LOAD_DATA_RECORD_BYTES: usize = 64 * 1024 * 1024;
-
-/// Maximum number of fields accepted in a single `LOAD DATA` record.
-pub const MAX_LOAD_DATA_FIELDS_PER_ROW: usize = 4_096;
-
-/// Maximum number of emitted data rows accepted in a single `LOAD DATA` statement.
-pub const MAX_LOAD_DATA_ROWS: usize = 1_000_000;
-
-/// Maximum decoded in-memory byte budget (`row.len() * size_of::<Value>()` plus `Text`/`Bytes`
-/// payload lengths) accepted for a single `LOAD DATA` statement (1 GiB).
-pub const MAX_LOAD_DATA_DECODED_BYTES: usize = 1024 * 1024 * 1024;
+use crate::memory::Charge;
 
 /// One parsed field value from a `LOAD DATA` input record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +20,8 @@ pub enum LoadField {
     Null,
     Text(String),
     Bytes(Vec<u8>),
+    /// Text with a character that is not whole.
+    Malformed(Vec<u8>),
 }
 
 /// Validated parsing options extracted from a [`LoadDataStmt`].
@@ -74,12 +59,6 @@ pub fn validate_load_data_options(
     if stmt.fields_terminated_by.is_empty() {
         return Err(SqlError::invalid_field_separator(
             "Field separator argument is not what is expected; FIELDS TERMINATED BY must not be empty",
-            Some(stmt.file_name_span),
-        ));
-    }
-    if stmt.lines_terminated_by.is_empty() {
-        return Err(SqlError::invalid_field_separator(
-            "Field separator argument is not what is expected; LINES TERMINATED BY must not be empty",
             Some(stmt.file_name_span),
         ));
     }
@@ -246,9 +225,9 @@ pub(crate) fn create_secure_file(
     })
 }
 
-/// Validates and reads a server-side `LOAD DATA INFILE` file strictly confined within
+/// Validates and opens a server-side `LOAD DATA INFILE` file strictly confined within
 /// `secure_file_priv`, rejecting traversal, symlinks/reparse points, Windows device names/ADS,
-/// drive-relative paths, non-regular files (FIFOs/sockets/devices/dirs), and oversized files.
+/// drive-relative paths and non-regular files (FIFOs/sockets/devices/dirs).
 ///
 /// # Security note (residual intermediate-directory TOCTOU)
 /// Under `#![forbid(unsafe_code)]` with zero OS-bindings crates, Rust's standard library cannot
@@ -257,11 +236,7 @@ pub(crate) fn create_secure_file(
 /// descriptor via `file.metadata()`, while ancestor symlinks are checked with `symlink_metadata`
 /// and canonical-path equality. Therefore, `--secure-file-priv` and its subdirectories must NOT
 /// be writable by untrusted local users.
-pub fn read_secure_file(
-    raw_path: &str,
-    secure_file_priv: &Path,
-    max_bytes: usize,
-) -> Result<Vec<u8>, SqlError> {
+pub fn open_secure_file(raw_path: &str, secure_file_priv: &Path) -> Result<File, SqlError> {
     if raw_path.is_empty() || raw_path.trim().is_empty() {
         return Err(SqlError::secure_file_priv_error(
             "LOAD DATA INFILE path must not be empty or whitespace-only",
@@ -402,15 +377,6 @@ pub fn read_secure_file(
             "LOAD DATA INFILE path must reference a regular file",
         ));
     }
-    if pre_meta.len() > max_bytes as u64 {
-        return Err(SqlError::new(
-            ErrorCategory::LimitExceeded,
-            1153,
-            "42000",
-            format!("LOAD DATA file exceeds maximum allowed size of {max_bytes} bytes"),
-            None,
-        ));
-    }
 
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -435,41 +401,9 @@ pub fn read_secure_file(
             "LOAD DATA INFILE path must reference a regular file",
         ));
     }
-    if open_meta.len() > max_bytes as u64 {
-        return Err(SqlError::new(
-            ErrorCategory::LimitExceeded,
-            1153,
-            "42000",
-            format!("LOAD DATA file exceeds maximum allowed size of {max_bytes} bytes"),
-            None,
-        ));
-    }
-
-    let cap = usize::try_from(open_meta.len())
-        .unwrap_or(max_bytes)
-        .min(max_bytes);
-    let mut bytes = Vec::with_capacity(cap);
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            SqlError::load_data_file_error(format!(
-                "Failed to read file '{}': {e}",
-                req_path.display()
-            ))
-        })?;
-    if bytes.len() > max_bytes {
-        return Err(SqlError::new(
-            ErrorCategory::LimitExceeded,
-            1153,
-            "42000",
-            format!("LOAD DATA file exceeds maximum allowed size of {max_bytes} bytes"),
-            None,
-        ));
-    }
-    Ok(bytes)
+    Ok(file)
 }
 
-#[inline]
 fn check_cancelled(cancel_flag: Option<&AtomicBool>) -> Result<(), SqlError> {
     if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(SqlError::query_interrupted());
@@ -477,337 +411,390 @@ fn check_cancelled(cancel_flag: Option<&AtomicBool>) -> Result<(), SqlError> {
     Ok(())
 }
 
-fn decode_escape_byte(b: u8, out: &mut Vec<u8>) {
+/// What an escaped byte stands for.
+fn unescape(b: u8) -> u8 {
     match b {
-        b'0' => out.push(0x00),
-        b'b' => out.push(0x08),
-        b'n' => out.push(0x0A),
-        b'r' => out.push(0x0D),
-        b't' => out.push(0x09),
-        b'Z' => out.push(0x1A),
-        b'\\' => out.push(b'\\'),
-        other => out.push(other),
+        b'0' => 0,
+        b'b' => 0x08,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        b'Z' => 0x1A,
+        other => other,
     }
 }
 
-fn match_char_at(bytes: &[u8], pos: usize, ch: char, buf: &mut [u8; 4]) -> Option<usize> {
-    let enc = ch.encode_utf8(buf);
-    if bytes[pos..].starts_with(enc.as_bytes()) {
-        Some(enc.len())
-    } else {
-        None
-    }
+/// How many bytes are read at once.
+const READ_BYTES: usize = 256 * 1024;
+
+/// Reads the rows of a file one after the other, as `READ_INFO` of MySQL 8.4 does. Only the
+/// field that is being read has to fit into memory.
+pub struct LoadReader<'a> {
+    source: &'a mut dyn Read,
+    opts: &'a LoadDataParseOptions,
+    cancel_flag: Option<&'a AtomicBool>,
+    enclosed_by: Vec<u8>,
+    escaped_by: Vec<u8>,
+    /// Empty if fields end in the same way: then a line has as many fields as are asked for.
+    line_end: &'a [u8],
+    /// Bytes that may start something with a meaning.
+    special: [bool; 256],
+    /// So many bytes have to be there to know what they mean.
+    lookahead: usize,
+    buf: Vec<u8>,
+    pos: usize,
+    source_is_read: bool,
+    at_line_start: bool,
+    line_is_done: bool,
+    at_end: bool,
+    /// The line had more than what was read of it.
+    has_more_fields: bool,
+    memory: Charge,
 }
 
-/// Streams parsed `LOAD DATA` rows directly to `on_row`, reusing a single per-row field buffer
-/// and enforcing `max_fields_per_row` and `max_rows` bounds to prevent memory amplification.
-pub fn for_each_load_data_row<F>(
-    bytes: &[u8],
-    opts: &LoadDataParseOptions,
-    cancel_flag: Option<&AtomicBool>,
-    max_fields_per_row: usize,
-    max_rows: usize,
-    mut on_row: F,
-) -> Result<u64, SqlError>
-where
-    F: FnMut(u64, &mut Vec<LoadField>) -> Result<(), SqlError>,
-{
-    if opts.fields_terminated_by.is_empty() || opts.lines_terminated_by.is_empty() {
-        return Err(SqlError::syntax(
-            "LOAD DATA delimiters must not be empty",
-            None,
-        ));
-    }
-    if bytes.is_empty() {
-        return Ok(0);
-    }
-    let field_term = opts.fields_terminated_by.as_slice();
-    let line_term = opts.lines_terminated_by.as_slice();
-    let line_start = opts.lines_starting_by.as_slice();
-    let enc_char = opts.fields_enclosed_char;
-    let esc_char = opts.fields_escaped_by;
-    let esc_eq_enc = esc_char.is_some() && esc_char == enc_char;
-
-    let mut enc_buf = [0u8; 4];
-    let mut esc_buf = [0u8; 4];
-    let mut pos = 0usize;
-    let mut fields = Vec::new();
-    let mut line_idx = 0u64;
-    let mut skipped_lines = 0u64;
-    let mut emitted_rows = 0u64;
-
-    while pos < bytes.len() {
-        if line_idx.is_multiple_of(1024) {
-            check_cancelled(cancel_flag)?;
-        }
-        line_idx += 1;
-        let record_start = pos;
-        let mut next_poll = pos;
-        let mut check_record = |cursor: usize| -> Result<(), SqlError> {
-            if cursor - record_start > MAX_LOAD_DATA_RECORD_BYTES {
-                return Err(SqlError::new(
-                    ErrorCategory::LimitExceeded,
-                    1153,
-                    "42000",
-                    format!(
-                        "LOAD DATA record exceeds maximum length of {MAX_LOAD_DATA_RECORD_BYTES} bytes"
-                    ),
-                    None,
-                ));
-            }
-            if cursor >= next_poll {
-                check_cancelled(cancel_flag)?;
-                next_poll = cursor.saturating_add(4096);
-            }
-            Ok(())
+impl<'a> LoadReader<'a> {
+    pub fn new(
+        source: &'a mut dyn Read,
+        opts: &'a LoadDataParseOptions,
+        cancel_flag: Option<&'a AtomicBool>,
+    ) -> Self {
+        let bytes = |c: Option<char>| c.map(String::from).unwrap_or_default().into_bytes();
+        let (enclosed_by, escaped_by) = (
+            bytes(opts.fields_enclosed_char),
+            bytes(opts.fields_escaped_by),
+        );
+        let line_end = if opts.lines_terminated_by == opts.fields_terminated_by {
+            &[]
+        } else {
+            opts.lines_terminated_by.as_slice()
         };
-
-        // If `LINES STARTING BY` is set and we're past `IGNORE n LINES`, seek the prefix within
-        // the current line; lines lacking the prefix are skipped entirely.
-        if !line_start.is_empty() && skipped_lines >= opts.ignore_lines {
-            let mut matched_prefix = false;
-            while pos < bytes.len() {
-                check_record(pos)?;
-                if bytes[pos..].starts_with(line_start) {
-                    pos += line_start.len();
-                    matched_prefix = true;
-                    break;
-                }
-                if bytes[pos..].starts_with(line_term) {
-                    pos += line_term.len();
-                    break;
-                }
-                pos += 1;
+        let mut special = [false; 256];
+        let mut longest = 4;
+        for part in [
+            &opts.fields_terminated_by,
+            line_end,
+            &enclosed_by,
+            &escaped_by,
+        ] {
+            if let Some(&first) = part.first() {
+                special[first as usize] = true;
             }
-            if !matched_prefix {
-                if pos == bytes.len() && !bytes.ends_with(line_term) {
-                    check_record(pos)?;
+            longest = longest.max(part.len());
+        }
+        Self {
+            // A quote or an escape can come first.
+            lookahead: (longest + 4).max(opts.lines_starting_by.len()),
+            at_line_start: !opts.lines_starting_by.is_empty(),
+            source,
+            opts,
+            cancel_flag,
+            enclosed_by,
+            escaped_by,
+            line_end,
+            special,
+            buf: Vec::new(),
+            pos: 0,
+            source_is_read: false,
+            line_is_done: false,
+            at_end: false,
+            has_more_fields: false,
+            memory: crate::memory::charge(),
+        }
+    }
+
+    /// Reads on until there are enough bytes, or the file ends.
+    fn fill(&mut self) -> Result<(), SqlError> {
+        if self.source_is_read || self.buf.len() - self.pos >= self.lookahead {
+            return Ok(());
+        }
+        check_cancelled(self.cancel_flag)?;
+        self.buf.drain(..self.pos);
+        self.pos = 0;
+        while self.buf.len() < self.lookahead {
+            let len = self.buf.len();
+            self.buf.resize(len + READ_BYTES, 0);
+            let read = match self.source.read(&mut self.buf[len..]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
+                Err(e) => {
+                    return Err(SqlError::load_data_file_error(format!(
+                        "Failed to read the file of LOAD DATA: {e}"
+                    )));
+                }
+                Ok(0) => {
+                    self.source_is_read = true;
+                    self.buf.truncate(len);
+                    return Ok(());
+                }
+                Ok(read) => read,
+            };
+            self.buf.truncate(len + read);
+        }
+        Ok(())
+    }
+
+    fn has(&self, at: usize, part: &[u8]) -> bool {
+        !part.is_empty() && self.buf[at.min(self.buf.len())..].starts_with(part)
+    }
+
+    /// Goes behind the next `LINES STARTING BY`. False if there is none.
+    fn find_line_start(&mut self) -> Result<bool, SqlError> {
+        let opts = self.opts;
+        loop {
+            self.fill()?;
+            if self.has(self.pos, &opts.lines_starting_by) {
+                self.pos += opts.lines_starting_by.len();
+                return Ok(true);
+            }
+            if self.pos >= self.buf.len() {
+                return Ok(false);
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// The next field of the line. `None` if the line has no more, or the file.
+    fn field(&mut self) -> Result<Option<LoadField>, SqlError> {
+        if self.line_is_done {
+            return Ok(None);
+        }
+        let found = !std::mem::take(&mut self.at_line_start) || self.find_line_start()?;
+        self.fill()?;
+        if !found || self.pos == self.buf.len() {
+            self.line_is_done = true;
+            self.at_end = true;
+            return Ok(None);
+        }
+        let opts = self.opts;
+        let mut raw = Vec::new();
+        let mut saw_escaped_n = false;
+        let mut is_enclosed = self.has(self.pos, &self.enclosed_by);
+        if is_enclosed {
+            self.pos += self.enclosed_by.len();
+        }
+        loop {
+            self.fill()?;
+            let rest = &self.buf[self.pos..];
+            let plain = rest.iter().position(|&b| self.special[b as usize]);
+            let plain = plain.unwrap_or(rest.len());
+            if plain > 0 {
+                raw.extend_from_slice(&rest[..plain]);
+                self.pos += plain;
+                if raw.len() > READ_BYTES {
+                    self.memory.grow_to(raw.capacity())?;
                 }
                 continue;
             }
-        }
-
-        fields.clear();
-        let should_ignore = skipped_lines < opts.ignore_lines;
-        if !should_ignore && emitted_rows >= max_rows as u64 {
-            return Err(SqlError::new(
-                ErrorCategory::LimitExceeded,
-                1153,
-                "42000",
-                format!("LOAD DATA input exceeds maximum of {max_rows} rows"),
-                None,
-            ));
-        }
-        loop {
-            check_record(pos)?;
-
-            let (field, end_of_line) = if let Some(ec) = enc_char
-                && let Some(ec_len) = match_char_at(bytes, pos, ec, &mut enc_buf)
-            {
-                // Enclosed field.
-                pos += ec_len;
-                let mut raw = Vec::new();
-                let mut closed = false;
-                while pos < bytes.len() {
-                    check_record(pos)?;
-                    if let Some(el) = match_char_at(bytes, pos, ec, &mut enc_buf) {
-                        // Doubled enclosure produces one literal enclosure character.
-                        if let Some(el2) = match_char_at(bytes, pos + el, ec, &mut enc_buf) {
-                            raw.extend_from_slice(&bytes[pos..pos + el]);
-                            pos += el + el2;
-                            continue;
-                        }
-                        pos += el;
-                        closed = true;
-                        break;
-                    }
-                    if !esc_eq_enc
-                        && let Some(esc) = esc_char
-                        && let Some(es_len) = match_char_at(bytes, pos, esc, &mut esc_buf)
-                    {
-                        pos += es_len;
-                        if pos >= bytes.len() {
-                            return Err(SqlError::syntax(
-                                "LOAD DATA input ended with dangling escape character",
-                                None,
-                            ));
-                        }
-                        let ch_len = if opts.is_binary {
-                            1
-                        } else {
-                            utf8_char_width(bytes[pos])
-                        };
-                        if ch_len == 1 {
-                            decode_escape_byte(bytes[pos], &mut raw);
-                            pos += 1;
-                        } else {
-                            let end = (pos + ch_len).min(bytes.len());
-                            raw.extend_from_slice(&bytes[pos..end]);
-                            pos = end;
-                        }
-                        continue;
-                    }
-                    raw.push(bytes[pos]);
-                    pos += 1;
+            if rest.is_empty() {
+                // Without its end, the quote is a part of the field.
+                if is_enclosed {
+                    raw.splice(..0, self.enclosed_by.iter().copied());
+                    is_enclosed = false;
                 }
-                check_record(pos)?;
-                if !closed {
-                    return Err(SqlError::syntax(
-                        "LOAD DATA input has an unterminated enclosed field",
-                        None,
-                    ));
-                }
-                let eol = if pos >= bytes.len() {
-                    true
-                } else if bytes[pos..].starts_with(field_term) {
-                    pos += field_term.len();
-                    false
-                } else if bytes[pos..].starts_with(line_term) {
-                    pos += line_term.len();
-                    true
-                } else {
-                    return Err(SqlError::syntax(
-                        format!(
-                            "LOAD DATA unexpected character after closing enclosure at record {line_idx}"
-                        ),
-                        None,
-                    ));
-                };
-                let f = if should_ignore {
-                    LoadField::Null
-                } else if opts.is_binary {
-                    LoadField::Bytes(raw)
-                } else {
-                    let s = String::from_utf8(raw).map_err(|_| {
-                        SqlError::invalid_utf8_string(format!(
-                            "Invalid utf8mb4 character string at LOAD DATA record {line_idx}"
-                        ))
-                    })?;
-                    LoadField::Text(s)
-                };
-                (f, eol)
-            } else {
-                // Only a literal, unquoted NULL is a null marker in enclosed formats.
-                let field_start = pos;
-                let mut raw = Vec::new();
-                let mut saw_only_escape_null = false;
-                let mut first_token = true;
-                let eol;
-                loop {
-                    check_record(pos)?;
-                    if pos >= bytes.len() {
-                        eol = true;
-                        break;
-                    }
-                    if bytes[pos..].starts_with(field_term) {
-                        pos += field_term.len();
-                        eol = false;
-                        break;
-                    }
-                    if bytes[pos..].starts_with(line_term) {
-                        pos += line_term.len();
-                        eol = true;
-                        break;
-                    }
-                    if let Some(esc) = esc_char
-                        && let Some(es_len) = match_char_at(bytes, pos, esc, &mut esc_buf)
-                    {
-                        pos += es_len;
-                        if pos >= bytes.len() {
-                            return Err(SqlError::syntax(
-                                "LOAD DATA input ended with dangling escape character",
-                                None,
-                            ));
-                        }
-                        if first_token && bytes[pos] == b'N' {
-                            saw_only_escape_null = true;
-                            raw.push(b'N');
-                            pos += 1;
-                            first_token = false;
-                            continue;
-                        }
-                        saw_only_escape_null = false;
-                        first_token = false;
-                        let ch_len = if opts.is_binary {
-                            1
-                        } else {
-                            utf8_char_width(bytes[pos])
-                        };
-                        if ch_len == 1 {
-                            decode_escape_byte(bytes[pos], &mut raw);
-                            pos += 1;
-                        } else {
-                            let end = (pos + ch_len).min(bytes.len());
-                            raw.extend_from_slice(&bytes[pos..end]);
-                            pos = end;
-                        }
-                        continue;
-                    }
-                    saw_only_escape_null = false;
-                    first_token = false;
-                    raw.push(bytes[pos]);
-                    pos += 1;
-                }
-                let f = if should_ignore
-                    || (saw_only_escape_null && raw.len() == 1)
-                    || (enc_char.is_some()
-                        && raw == b"NULL"
-                        && bytes[field_start..].starts_with(b"NULL"))
-                {
-                    LoadField::Null
-                } else if opts.is_binary {
-                    LoadField::Bytes(raw)
-                } else {
-                    let s = String::from_utf8(raw).map_err(|_| {
-                        SqlError::invalid_utf8_string(format!(
-                            "Invalid utf8mb4 character string at LOAD DATA record {line_idx}"
-                        ))
-                    })?;
-                    LoadField::Text(s)
-                };
-                (f, eol)
-            };
-
-            if !should_ignore {
-                if fields.len() >= max_fields_per_row {
-                    return Err(SqlError::new(
-                        ErrorCategory::LimitExceeded,
-                        1153,
-                        "42000",
-                        format!("LOAD DATA row exceeds maximum of {max_fields_per_row} fields"),
-                        None,
-                    ));
-                }
-                fields.push(field);
-            }
-            if end_of_line {
+                self.line_is_done = true;
+                self.at_end = true;
                 break;
             }
+            if self.has(self.pos, &self.escaped_by) {
+                let next = self.pos + self.escaped_by.len();
+                // If it is the quote, it only escapes itself.
+                if self.escaped_by != self.enclosed_by || self.has(next, &self.escaped_by) {
+                    let Some(&b) = self.buf.get(next) else {
+                        raw.extend_from_slice(&self.escaped_by);
+                        self.pos = next;
+                        continue;
+                    };
+                    let width = if opts.is_binary {
+                        1
+                    } else {
+                        utf8_char_width(b)
+                    };
+                    if width == 1 {
+                        saw_escaped_n |= b == b'N';
+                        raw.push(unescape(b));
+                        self.pos = next + 1;
+                    } else {
+                        self.pos = (next + width).min(self.buf.len());
+                        raw.extend_from_slice(&self.buf[next..self.pos]);
+                    }
+                    continue;
+                }
+            }
+            if !is_enclosed && self.has(self.pos, self.line_end) {
+                self.pos += self.line_end.len();
+                self.line_is_done = true;
+                break;
+            }
+            if is_enclosed && self.has(self.pos, &self.enclosed_by) {
+                let next = self.pos + self.enclosed_by.len();
+                if self.has(next, &self.enclosed_by) {
+                    raw.extend_from_slice(&self.enclosed_by);
+                    self.pos = next + self.enclosed_by.len();
+                    continue;
+                }
+                if next == self.buf.len() || self.has(next, self.line_end) {
+                    self.pos = (next + self.line_end.len()).min(self.buf.len());
+                    self.line_is_done = true;
+                    break;
+                }
+                if self.has(next, &opts.fields_terminated_by) {
+                    self.pos = next + opts.fields_terminated_by.len();
+                    break;
+                }
+                // A quote in the middle of the field.
+                raw.extend_from_slice(&self.enclosed_by);
+                self.pos = next;
+                continue;
+            }
+            if !is_enclosed && self.has(self.pos, &opts.fields_terminated_by) {
+                self.pos += opts.fields_terminated_by.len();
+                break;
+            }
+            raw.push(self.buf[self.pos]);
+            self.pos += 1;
         }
-
-        if should_ignore {
-            skipped_lines += 1;
-        } else {
-            on_row(emitted_rows, &mut fields)?;
-            emitted_rows += 1;
+        if (saw_escaped_n && raw.len() == 1)
+            || (!is_enclosed && !self.enclosed_by.is_empty() && raw == b"NULL")
+        {
+            return Ok(Some(LoadField::Null));
+        }
+        if opts.is_binary {
+            return Ok(Some(LoadField::Bytes(raw)));
+        }
+        match String::from_utf8(raw) {
+            Ok(text) => Ok(Some(LoadField::Text(text))),
+            Err(err) => {
+                let valid = err.utf8_error().valid_up_to();
+                let quote = if is_enclosed {
+                    &self.enclosed_by[..]
+                } else {
+                    &[]
+                };
+                malformed_text(err.into_bytes(), valid, quote, self.at_end).map(Some)
+            }
         }
     }
 
-    Ok(emitted_rows)
+    /// Goes to the start of the next line. False if there is none.
+    fn next_line(&mut self) -> Result<bool, SqlError> {
+        self.has_more_fields = false;
+        self.at_line_start = !self.opts.lines_starting_by.is_empty();
+        if std::mem::take(&mut self.line_is_done) || self.at_end {
+            return Ok(!self.at_end);
+        }
+        if self.line_end.is_empty() {
+            return Ok(true);
+        }
+        loop {
+            self.fill()?;
+            let Some(&b) = self.buf.get(self.pos) else {
+                self.at_end = true;
+                return Ok(false);
+            };
+            let width = if self.opts.is_binary {
+                1
+            } else {
+                utf8_char_width(b)
+            };
+            if self.has(self.pos, &self.escaped_by) {
+                self.pos = (self.pos + self.escaped_by.len() + 1).min(self.buf.len());
+            } else if self.has(self.pos, self.line_end) {
+                self.pos += self.line_end.len();
+                return Ok(true);
+            } else {
+                self.pos = (self.pos + width).min(self.buf.len());
+            }
+            self.has_more_fields = true;
+        }
+    }
+
+    /// Goes behind the first lines, for `IGNORE n LINES`.
+    pub fn skip_lines(&mut self, lines: u64, fields: usize) -> Result<(), SqlError> {
+        for _ in 0..lines {
+            if self.line_end.is_empty() {
+                for _ in 0..fields {
+                    self.field()?;
+                }
+            } else if !self.next_line()? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the next line, and up to `wanted` of its fields. `None` after the last one.
+    pub fn next_row(
+        &mut self,
+        wanted: usize,
+        fields: &mut Vec<LoadField>,
+    ) -> Result<Option<LoadLine>, SqlError> {
+        fields.clear();
+        if self.at_end {
+            return Ok(None);
+        }
+        while fields.len() < wanted
+            && let Some(field) = self.field()?
+        {
+            fields.push(field);
+        }
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let goes_on = self.next_line()?;
+        Ok(Some(LoadLine {
+            // As in MySQL, the last line is not checked if nothing ends it.
+            has_more_fields: goes_on && self.has_more_fields,
+        }))
+    }
 }
 
-#[inline]
+/// What is known of a line besides its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadLine {
+    pub has_more_fields: bool,
+}
+
+/// Text that is not valid from `valid` on. A byte that starts no character is an error at once, as
+/// in MySQL. A character that the end of the file cuts off is dropped.
+fn malformed_text(
+    mut raw: Vec<u8>,
+    valid: usize,
+    quote: &[u8],
+    ends_file: bool,
+) -> Result<LoadField, SqlError> {
+    let mut at = valid;
+    while at < raw.len() {
+        let b = raw[at];
+        let width = utf8_char_width(b);
+        if b >= 0x80 && width == 1 {
+            let before = String::from_utf8_lossy(&raw[..at]).replace('\u{FFFD}', "?");
+            return Err(SqlError::invalid_utf8_string(format!(
+                "Invalid utf8mb4 character string: '{}{before}'",
+                String::from_utf8_lossy(quote)
+            )));
+        }
+        let end = at + width;
+        if end > raw.len() && ends_file {
+            raw.truncate(at);
+            break;
+        }
+        let is_whole = raw
+            .get(at..end)
+            .is_some_and(|character| std::str::from_utf8(character).is_ok());
+        at = if is_whole { end } else { at + 1 };
+    }
+    Ok(match String::from_utf8(raw) {
+        Ok(text) => LoadField::Text(text),
+        Err(err) => LoadField::Malformed(err.into_bytes()),
+    })
+}
+
+/// The length of a character by its first byte, 1 if none starts with it.
 const fn utf8_char_width(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if (first & 0xE0) == 0xC0 {
-        2
-    } else if (first & 0xF0) == 0xE0 {
-        3
-    } else if (first & 0xF8) == 0xF0 {
-        4
-    } else {
-        1
+    match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
     }
 }
 
@@ -831,19 +818,33 @@ mod tests {
         bytes: &[u8],
         opts: &LoadDataParseOptions,
     ) -> Result<Vec<Vec<LoadField>>, SqlError> {
-        let mut out = Vec::new();
-        for_each_load_data_row(
-            bytes,
-            opts,
-            None,
-            MAX_LOAD_DATA_FIELDS_PER_ROW,
-            MAX_LOAD_DATA_ROWS,
-            |_idx, fields| {
-                out.push(std::mem::take(fields));
-                Ok(())
-            },
-        )?;
-        Ok(out)
+        // However the bytes arrive.
+        let mut results = [bytes.len().max(1), 1, 3].map(|step| {
+            let mut source = Steps(bytes, step);
+            let mut reader = LoadReader::new(&mut source, opts, None);
+            let wanted = 3;
+            reader.skip_lines(opts.ignore_lines, wanted)?;
+            let (mut out, mut fields) = (Vec::new(), Vec::new());
+            while reader.next_row(wanted, &mut fields)?.is_some() {
+                out.push(std::mem::take(&mut fields));
+            }
+            Ok(out)
+        });
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0], results[2]);
+        std::mem::replace(&mut results[0], Ok(Vec::new()))
+    }
+
+    /// Gives a few bytes at a time.
+    struct Steps<'a>(&'a [u8], usize);
+
+    impl Read for Steps<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let len = self.1.min(self.0.len()).min(out.len());
+            out[..len].copy_from_slice(&self.0[..len]);
+            self.0 = &self.0[len..];
+            Ok(len)
+        }
     }
 
     #[test]
@@ -891,7 +892,7 @@ mod tests {
             vec![
                 LoadField::Text("1".into()),
                 LoadField::Text("Alice, \"A\"".into()),
-                LoadField::Text("N".into()),
+                LoadField::Null,
             ]
         );
         assert_eq!(
@@ -955,28 +956,78 @@ mod tests {
         assert_eq!(rows[1][0], LoadField::Text("2".into()));
     }
 
+    /// Lines that MySQL 8.4 reads in a way of its own.
     #[test]
-    fn rejects_empty_delimiters_and_oversized_quoted_record() {
+    fn unusual_lines_are_read_as_in_mysql() {
+        let text = |s: &str| LoadField::Text(s.into());
+        let mut csv = default_opts();
+        csv.fields_terminated_by = b",".to_vec();
+        csv.fields_enclosed_char = Some('"');
+        // A quote without its end belongs to the field, which goes on to the end of the file.
+        let rows = collect_rows(b"a,\"b\nc,d\n", &csv).unwrap();
+        assert_eq!(rows, [[text("a"), text("\"b\nc,d\n")]]);
+        // A quote only ends a field in front of a separator.
+        let rows = collect_rows(b"\"a\"x\"y,b\",d\n\"c\",d\n", &csv).unwrap();
+        assert_eq!(
+            rows,
+            [[text("a\"x\"y,b"), text("d")], [text("c"), text("d")]]
+        );
+        let rows = collect_rows(b"NULL,\"NULL\"\n\\N,\"\\N\"\n", &csv).unwrap();
+        assert_eq!(rows[0], [LoadField::Null, text("NULL")]);
+        assert_eq!(rows[1], [LoadField::Null, LoadField::Null]);
+        // An escape at the end of the file stands for itself.
+        let rows = collect_rows(b"\"a\",\"b\\", &csv).unwrap();
+        assert_eq!(rows, [[text("a"), text("\"b\\")]]);
+        csv.fields_escaped_by = Some('"');
+        let rows = collect_rows(b"\"a\"\"b\",c\n\"a\"b\",c\n", &csv).unwrap();
+        assert_eq!(rows, [[text("a\"b"), text("c")], [text("a\"b"), text("c")]]);
+        // `IGNORE n LINES` does not look at quotes.
+        csv.ignore_lines = 1;
+        let rows = collect_rows(b"\"h\n1\",h2\na,b\n", &csv).unwrap();
+        assert_eq!(rows, [[text("1\""), text("h2")], [text("a"), text("b")]]);
+        // A line can start anywhere, and need not end.
         let mut opts = default_opts();
-        opts.ignore_lines = 1;
-        opts.fields_terminated_by.clear();
-        assert!(collect_rows(b"x", &opts).is_err());
-        let mut opts = default_opts();
-        opts.fields_enclosed_char = Some('"');
-        let mut bytes = vec![b'x'; MAX_LOAD_DATA_RECORD_BYTES + 1];
-        bytes[0] = b'"';
-        bytes[MAX_LOAD_DATA_RECORD_BYTES] = b'"';
-        assert_eq!(collect_rows(&bytes, &opts).unwrap_err().errno, 1153);
+        opts.fields_terminated_by = b",".to_vec();
+        opts.lines_starting_by = b"xxx".to_vec();
+        let rows = collect_rows(b"xxa,xxxb,c\nxxxxd,e", &opts).unwrap();
+        assert_eq!(rows, [[text("b"), text("c")], [text("xd"), text("e")]]);
+        opts.lines_starting_by.clear();
+        opts.lines_terminated_by.clear();
+        let rows = collect_rows(b"a,b,c,d,e\n,f", &opts).unwrap();
+        assert_eq!(rows[1], [text("d"), text("e\n"), text("f")]);
     }
 
     #[test]
-    fn enforces_field_and_row_bounds() {
+    fn malformed_text_is_an_error_or_a_warning() {
         let opts = default_opts();
-        let err =
-            for_each_load_data_row(b"a\tb\tc\n", &opts, None, 2, 100, |_, _| Ok(())).unwrap_err();
-        assert_eq!((err.errno, err.sqlstate.as_ref()), (1153, "42000"));
-        let err =
-            for_each_load_data_row(b"1\n2\n3\n", &opts, None, 10, 2, |_, _| Ok(())).unwrap_err();
-        assert_eq!((err.errno, err.sqlstate.as_ref()), (1153, "42000"));
+        let bad = |bytes| collect_rows(bytes, &opts).unwrap_err().message;
+        assert_eq!(bad(b"a\xff\tb\n"), "Invalid utf8mb4 character string: 'a'");
+        assert_eq!(
+            bad(b"x\xe2\x82\tb\n"),
+            "Invalid utf8mb4 character string: 'x?'"
+        );
+        let rows = collect_rows(b"a\xc3(\tb\n", &opts).unwrap();
+        assert_eq!(rows[0][0], LoadField::Malformed(b"a\xc3(".to_vec()));
+        // What the end of the file cuts off is dropped.
+        let rows = collect_rows(b"a\xc3", &opts).unwrap();
+        assert_eq!(rows, [[LoadField::Text("a".into())]]);
+        // Nothing looks at what is not read.
+        let rows = collect_rows(b"1\t2\t3\t\xff\xff\n4\t5\t6\n", &opts).unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn a_field_can_be_longer_than_what_is_read_at_once() {
+        let mut opts = default_opts();
+        opts.fields_enclosed_char = Some('"');
+        let long = "x".repeat(3 * READ_BYTES + 5);
+        let line = format!("\"{long}\"\t{long}\n");
+        let mut source = line.as_bytes();
+        let mut reader = LoadReader::new(&mut source, &opts, None);
+        let mut fields = Vec::new();
+        let line = reader.next_row(1, &mut fields).unwrap().unwrap();
+        assert!(line.has_more_fields);
+        assert_eq!(fields, [LoadField::Text(long)]);
+        assert!(reader.next_row(1, &mut fields).unwrap().is_none());
     }
 }

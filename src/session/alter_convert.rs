@@ -1,0 +1,245 @@
+//! The values of a column whose type `ALTER TABLE` changes. MySQL copies them from column to column,
+//! which is not always what an `INSERT` of the same value does.
+
+use std::borrow::Cow;
+
+use super::alter_copy::copies_varchar;
+use super::sql_value_to_eval_value;
+use crate::catalog::ColumnDef;
+use crate::error::{ErrorCategory, SqlError};
+use crate::exec::convert::time_for_number_column;
+use crate::exec::ignore::{ignored_default, numeric_prefix};
+use crate::exec::{EvalValue, coerce_for_column, stores_times_as_text, temporal_text};
+use crate::json::JsonValue;
+use crate::stmt_env;
+use crate::types::{ColumnType, DecimalVal, Value, bit_to_be_bytes, format_f64, normalize_f64};
+
+/// What column `to` holds after the change for a value that column `from` holds.
+pub(super) fn convert(
+    value: &Value,
+    from: &ColumnDef,
+    to: &ColumnDef,
+    row: usize,
+    strict: bool,
+) -> Result<Value, SqlError> {
+    if matches!(value, Value::Null) {
+        return convert_null(from, to, row, strict);
+    }
+    let text = match value {
+        Value::Text(text) => Some(Cow::Borrowed(text.as_str())),
+        Value::Bytes(bytes) => Some(String::from_utf8_lossy(bytes)),
+        Value::Json(text) => Some(Cow::Borrowed(text.as_ref())),
+        _ => None,
+    };
+    let source = field_value(value, text.as_deref(), from, to, row, strict)?;
+    // `SET` takes no part of a value that does not fit.
+    if to.col_type == ColumnType::Set && !strict {
+        return coerce_for_column(source, to, row, true).or_else(|_| {
+            stmt_env::warn(1265, SqlError::data_truncated(&to.name, row).message);
+            coerce_for_column(EvalValue::Text("".into()), to, row, true)
+        });
+    }
+    coerce_for_column(source.clone(), to, row, strict)
+        .map_err(|error| refused(error, &source, text.as_deref(), from, to, row))
+}
+
+fn convert_null(
+    from: &ColumnDef,
+    to: &ColumnDef,
+    row: usize,
+    strict: bool,
+) -> Result<Value, SqlError> {
+    if !to.not_null {
+        return Ok(Value::Null);
+    }
+    if !strict && let Some(default) = ignored_default(to) {
+        stmt_env::warn(1265, SqlError::data_truncated(&to.name, row).message);
+        return Ok(default);
+    }
+    // A `NULL` that also changes type is a failed conversion to MySQL.
+    Err(if from.col_type == to.col_type {
+        SqlError::invalid_use_of_null("Invalid use of NULL value", None)
+    } else {
+        SqlError::data_truncated(&to.name, row)
+    })
+}
+
+/// The value as the column `from` hands it to `to`.
+fn field_value<'v>(
+    value: &'v Value,
+    text: Option<&'v str>,
+    from: &ColumnDef,
+    to: &ColumnDef,
+    row: usize,
+    strict: bool,
+) -> Result<EvalValue<'v>, SqlError> {
+    use ColumnType as T;
+    let plain = || sql_value_to_eval_value(value.clone());
+    let digits = |s: String| EvalValue::Text(Cow::Owned(s));
+    Ok(match (value, to.col_type) {
+        // The number that the digits spell, and not the year of the date.
+        (Value::Date(_) | Value::DateTime(_) | Value::Time(_), T::Year | T::Bit(_)) => {
+            time_for_number_column(plain(), T::BigInt)
+        }
+        (Value::DateTime(_) | Value::Time(_), _) if stores_times_as_text(to) => {
+            digits(temporal_text(&plain(), from.temporal_fsp))
+        }
+        // The zeros of `ZEROFILL` become part of a string.
+        (Value::UInt(_), _) if from.zerofill && stores_times_as_text(to) => {
+            digits(from.format_value_text(value))
+        }
+        (Value::Year(year), T::Time | T::Bit(_)) => EvalValue::Int(i128::from(*year)),
+        (Value::Float(_) | Value::Float32(_), T::Time) => {
+            let number = match value {
+                Value::Float(f) => *f,
+                Value::Float32(f) => f64::from(*f),
+                _ => 0.0,
+            };
+            DecimalVal::parse_str(&format_f64(normalize_f64(number)))
+                .map_or_else(|_| plain(), EvalValue::Decimal)
+        }
+        (Value::Decimal(number), T::Enum | T::Set) => digits(number.to_string()),
+        (
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::UInt(_)
+            | Value::Decimal(_)
+            | Value::Float32(_)
+            | Value::Float(_)
+            | Value::Year(_),
+            T::Json,
+        ) => {
+            let number = match value {
+                Value::Float32(f) => JsonValue::Double(normalize_f64(f64::from(*f))),
+                Value::Float(f) => JsonValue::Double(*f),
+                Value::Decimal(d) => JsonValue::Double(d.to_f64()),
+                _ => return Ok(EvalValue::Json(Cow::Owned(value.to_string()))),
+            };
+            EvalValue::Json(Cow::Owned(number.to_canonical_string()))
+        }
+        // The bytes of a bit value stay together only in a `BLOB`; elsewhere it is its number.
+        (Value::Bit { value, width }, T::Blob | T::Text) => {
+            EvalValue::RawStringBytes(Cow::Owned(bit_to_be_bytes(*value, *width)))
+        }
+        (Value::Bit { value, .. }, T::Time) => EvalValue::UInt(*value),
+        (Value::Bit { value, .. }, T::Char(_) | T::Varchar(_) | T::Binary(_) | T::VarBinary(_)) => {
+            digits(value.to_string())
+        }
+        (Value::Enum { idx, .. }, T::Year | T::Decimal { .. } | T::Bit(_)) => {
+            EvalValue::Int(i128::from(*idx))
+        }
+        (Value::Set { bits, .. }, T::Year | T::Decimal { .. } | T::Bit(_)) => {
+            EvalValue::UInt(*bits)
+        }
+        (Value::Enum { label, .. }, T::Set) | (Value::Set { label, .. }, T::Enum) => {
+            EvalValue::Text(Cow::Borrowed(label))
+        }
+        (_, T::Bit(_)) if let Some(text) = text => bit_of_text(text, to, row, strict)?,
+        (_, T::Time) if let Some(text) = text => {
+            if text.trim().is_empty() {
+                EvalValue::Time(0)
+            } else {
+                EvalValue::Text(Cow::Borrowed(text))
+            }
+        }
+        _ => plain(),
+    })
+}
+
+/// A string becomes a bit value by the number that it spells, not by its bytes.
+fn bit_of_text(
+    text: &str,
+    to: &ColumnDef,
+    row: usize,
+    strict: bool,
+) -> Result<EvalValue<'static>, SqlError> {
+    let prefix = numeric_prefix(text);
+    if prefix.len() < text.trim().len() || prefix.is_empty() {
+        let error = truncated_number("INTEGER", text);
+        if strict {
+            return Err(error);
+        }
+        stmt_env::warn(error.errno, error.message);
+    }
+    if prefix.is_empty() {
+        return Ok(EvalValue::Int(0));
+    }
+    DecimalVal::parse_str(prefix)
+        .map(EvalValue::Decimal)
+        .map_err(|_| SqlError::data_too_long(&to.name, row))
+}
+
+fn truncated_number(kind: &str, text: &str) -> SqlError {
+    SqlError::new(
+        ErrorCategory::TypeError,
+        1292,
+        "22007",
+        format!("Truncated incorrect {kind} value: '{text}'"),
+        None,
+    )
+}
+
+/// The error for a value that `to` does not take, which names the value as MySQL does.
+fn refused(
+    error: SqlError,
+    source: &EvalValue<'_>,
+    text: Option<&str>,
+    from: &ColumnDef,
+    to: &ColumnDef,
+    row: usize,
+) -> SqlError {
+    let truncated = || SqlError::data_truncated(&to.name, row);
+    if let Some(text) = text {
+        let prefix = numeric_prefix(text);
+        let begins = !prefix.is_empty();
+        let kind = to.col_type;
+        if matches!(kind, ColumnType::Float | ColumnType::Double) && error.errno == 1366 {
+            return truncated();
+        }
+        if (kind.is_integer() || kind == ColumnType::Year) && begins {
+            // The number at the start may itself be too large.
+            return match coerce_for_column(EvalValue::Text(prefix.into()), to, row, true) {
+                Err(error) if error.errno == 1264 && prefix != text.trim() => error,
+                Ok(_) => truncated(),
+                Err(_) => error,
+            };
+        }
+        if matches!(kind, ColumnType::Decimal { .. }) && begins && error.errno == 1366 {
+            return truncated_number("DECIMAL", text);
+        }
+        if kind == ColumnType::Year {
+            return SqlError::type_error(
+                format!(
+                    "Incorrect integer value: '{text}' for column '{}' at row {row}",
+                    to.name
+                ),
+                None,
+            );
+        }
+        if error.errno == 1406 && copies_varchar(from, to) {
+            return truncated();
+        }
+    }
+    if matches!(error.errno, 1292 | 1366) && error.message.contains(" value for column") {
+        let shown = match source {
+            EvalValue::Text(s) | EvalValue::Json(s) => s.to_string(),
+            EvalValue::RawStringBytes(b) => String::from_utf8_lossy(b).into_owned(),
+            EvalValue::Int(n) => n.to_string(),
+            EvalValue::UInt(n) => n.to_string(),
+            EvalValue::Decimal(n) => n.to_string(),
+            EvalValue::Float(n) => format_f64(*n),
+            EvalValue::Year(n) => format!("{n:04}"),
+            EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => label.to_string(),
+            _ => return error,
+        };
+        let message = error.message.replacen(
+            " value for column",
+            &format!(" value: '{shown}' for column"),
+            1,
+        );
+        return SqlError { message, ..error };
+    }
+    error
+}

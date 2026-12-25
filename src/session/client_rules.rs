@@ -99,7 +99,7 @@ impl Session {
             self.convert_buffered_rows().and_then(|()| run(self))
         };
         drop(guard);
-        let variables = crate::exec::variable_bytes(&self.user_vars.borrow());
+        let variables = self.user_vars.borrow().memory_bytes();
         if variables != memory.variable_bytes() {
             // Big ones have been counted when they were set.
             let _ = memory.hold_variables(variables);
@@ -109,15 +109,16 @@ impl Session {
     }
 
     pub(super) fn collect_env_warnings(&mut self) {
-        self.last_warnings.extend(
-            stmt_env::take_warnings()
-                .into_iter()
-                .map(|(code, message)| WarningEntry {
-                    level: "Warning",
-                    code,
-                    message,
-                }),
-        );
+        self.last_warnings
+            .extend(
+                stmt_env::take_warnings()
+                    .into_iter()
+                    .map(|(level, code, message)| WarningEntry {
+                        level,
+                        code,
+                        message,
+                    }),
+            );
     }
 
     /// Applies the transaction characteristics in force and refuses writes in a `READ ONLY`

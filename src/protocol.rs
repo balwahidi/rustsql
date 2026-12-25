@@ -29,9 +29,11 @@ use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, lob_max_bytes};
 
+mod client_file;
 mod login;
 mod outgoing;
 
+use client_file::ClientFile;
 use outgoing::Outgoing;
 
 /// Block O: records one finished statement into the server registry + session counters.
@@ -156,9 +158,6 @@ pub const REJECTED_CLIENT_CAPABILITIES: u32 =
 pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
 pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
 pub const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
-
-/// Maximum number of statements executed in one `COM_QUERY` multi-statement batch.
-pub const MAX_MULTI_STATEMENTS_PER_QUERY: usize = 1024;
 
 // MySQL command phase bytes.
 pub const COM_QUIT: u8 = 0x01;
@@ -1277,8 +1276,10 @@ fn encode_column_definition_into_with_charset(
         ColumnType::BigIntUnsigned => (CHARSET_BINARY, 20, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
         ColumnType::Float => (CHARSET_BINARY, 12, FIELD_FLAG_NUM),
         ColumnType::Double => (CHARSET_BINARY, 22, FIELD_FLAG_NUM),
-        ColumnType::Decimal { precision, .. } => {
-            (CHARSET_BINARY, u32::from(precision) + 2, FIELD_FLAG_NUM)
+        ColumnType::Decimal { precision, scale } => {
+            // The sign, and the point if there is one.
+            let length = u32::from(precision) + 1 + u32::from(scale > 0);
+            (CHARSET_BINARY, length, FIELD_FLAG_NUM)
         }
         ColumnType::Date => (CHARSET_BINARY, 10, FIELD_FLAG_BINARY),
         ColumnType::DateTime | ColumnType::Timestamp => {
@@ -1969,7 +1970,7 @@ fn handle_com_query(
     let mut next_seq = reply_seq;
     let mut remaining = sql;
     let mut first_stmt = true;
-    let mut stmt_count = 0usize;
+    let mut is_first = true;
     let _run_guard = observability.begin_running_query();
     let mut keep_open = true;
 
@@ -2009,7 +2010,7 @@ fn handle_com_query(
             keep_open = false;
             break;
         }
-        if stmt_count > 0 && cancel_guard.flag().load(Ordering::Acquire) {
+        if !is_first && cancel_guard.flag().load(Ordering::Acquire) {
             let err = SqlError::query_interrupted();
             let lock_wait_now = session.session_lock_wait_us();
             record_query_observability(
@@ -2030,33 +2031,7 @@ fn handle_com_query(
             });
             break;
         }
-        if stmt_count >= MAX_MULTI_STATEMENTS_PER_QUERY {
-            let err = SqlError::syntax(
-                format!(
-                    "Multi-statement query exceeds maximum of {MAX_MULTI_STATEMENTS_PER_QUERY} statements"
-                ),
-                None,
-            );
-            let lock_wait_now = session.session_lock_wait_us();
-            record_query_observability(
-                observability,
-                session,
-                stmt_sql,
-                nbe_before,
-                "Query",
-                0,
-                lock_wait_now,
-                0,
-                0,
-                err.errno,
-                connection_id,
-            );
-            write_packet_in_place(out_buf, next_seq, |buf| {
-                encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
-            });
-            break;
-        }
-        stmt_count += 1;
+        is_first = false;
 
         if is_telemetry_startup_query(stmt_sql) {
             telemetry.record_startup_query(
@@ -2109,8 +2084,10 @@ fn handle_com_query(
                     let reader = pkt_reader
                         .as_deref_mut()
                         .expect("pkt_reader present for LOAD DATA LOCAL");
-                    let max_load_bytes = runtime_config.max_load_data_bytes();
-                    let mut payload: Vec<u8> = Vec::new();
+                    let config = session.config();
+                    let memory = config.memory.charge(u64::MAX);
+                    let mut file = ClientFile::new(config.max_spill_bytes, memory);
+                    let mut file_error = None;
                     let mut wait_start = Instant::now();
                     let mut stream_ok = true;
                     loop {
@@ -2209,47 +2186,10 @@ fn handle_com_query(
                                 if data.is_empty() {
                                     break;
                                 }
-                                let exceeds = payload
-                                    .len()
-                                    .checked_add(data.len())
-                                    .is_none_or(|t| t > max_load_bytes);
-                                if exceeds {
-                                    let err = SqlError::new(
-                                        crate::error::ErrorCategory::LimitExceeded,
-                                        1153,
-                                        "42000",
-                                        format!(
-                                            "LOAD DATA LOCAL file exceeds maximum allowed size of {max_load_bytes} bytes"
-                                        ),
-                                        None,
-                                    );
-                                    record_query_observability(
-                                        observability,
-                                        session,
-                                        stmt_sql,
-                                        nbe_before,
-                                        "Query",
-                                        t0.elapsed().as_micros() as u64,
-                                        lock_wait_before,
-                                        0,
-                                        0,
-                                        err.errno,
-                                        connection_id,
-                                    );
-                                    let sent = send_terminal_err(
-                                        conn,
-                                        next_seq,
-                                        err.errno,
-                                        &err.sqlstate,
-                                        &err.message,
-                                        observability,
-                                    );
-                                    session.record_bytes_sent(sent);
-                                    stream_ok = false;
-                                    keep_open = false;
-                                    break;
+                                // As in MySQL the client sends the rest before it reads an error.
+                                if file_error.is_none() {
+                                    file_error = file.push(data).err();
                                 }
-                                payload.extend_from_slice(data);
                             }
                             Ok(None) => {
                                 record_query_observability(
@@ -2351,7 +2291,7 @@ fn handle_com_query(
                         break;
                     }
                     session
-                        .execute_load_data_until(&ld, &payload, deadline)
+                        .execute_load_data_until(&ld, &mut file, file_error, deadline)
                         .map(|out| match out {
                             QueryOutput::Exec {
                                 matched_rows,

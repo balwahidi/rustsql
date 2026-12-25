@@ -24,6 +24,8 @@ pub(crate) enum StatementOutcome {
 /// What a finished statement leaves for the session.
 pub(crate) struct StatementEnd {
     pub warnings: Vec<(u16, String)>,
+    /// How many there were, also those that were not kept.
+    pub warning_count: usize,
     /// The argument of the last `LAST_INSERT_ID(x)`.
     pub last_insert_id: Option<u64>,
     /// `LAST_INSERT_ID()` before the statement.
@@ -66,12 +68,16 @@ struct Data {
     previous_insert_id: u64,
     last_insert_id: Option<u64>,
     warnings: Vec<(u16, String)>,
+    /// Warnings beyond the most that are kept.
+    lost_warnings: usize,
     /// The statement has `IGNORE`.
     ignores_errors: bool,
     /// Per source row, the values its `ON DUPLICATE KEY UPDATE` reads.
     row_params: Vec<Vec<Value>>,
     /// Rows the `INSERT` of this statement handled, for its info text.
     records: u64,
+    /// Rows of a file that were handled before the ones at hand.
+    rows_before: u64,
     /// The statement writes rows in strict mode: a value read only in part is an error.
     strict_writes: bool,
     /// The first warning of such a statement that is an error there.
@@ -248,8 +254,10 @@ impl SessionFunctions {
             data.previous_insert_id = last_insert_id;
             data.last_insert_id = None;
             data.warnings.clear();
+            data.lost_warnings = 0;
             data.ignores_errors = false;
             data.records = 0;
+            data.rows_before = 0;
             data.row_params.clear();
             data.strict_writes = false;
             data.failure = None;
@@ -280,6 +288,7 @@ impl SessionFunctions {
             StatementOutcome::Failed => data.row_count = -1,
         }
         Some(StatementEnd {
+            warning_count: data.warnings.len() + data.lost_warnings,
             warnings: std::mem::take(&mut data.warnings),
             last_insert_id: data.last_insert_id,
             previous_insert_id: data.previous_insert_id,
@@ -342,6 +351,16 @@ impl SessionFunctions {
 
     pub(crate) fn set_records(&self, records: u64) {
         self.data().records = records;
+    }
+
+    /// The next rows to insert are not the first ones of their file.
+    pub(crate) fn set_rows_before(&self, rows: u64) {
+        self.data().rows_before = rows;
+    }
+
+    /// What to add to the number of a row in messages. Statements inside this one count anew.
+    pub(crate) fn take_rows_before(&self) -> usize {
+        std::mem::take(&mut self.data().rows_before) as usize
     }
 
     pub(crate) fn records(&self) -> u64 {
@@ -422,6 +441,8 @@ impl SessionFunctions {
         }
         if data.warnings.len() < MAX_WARNINGS {
             data.warnings.push((code, message));
+        } else {
+            data.lost_warnings += 1;
         }
     }
 
@@ -435,6 +456,16 @@ impl SessionFunctions {
         }
         if data.warnings.len() < MAX_WARNINGS {
             data.warnings.push((code, message));
+        } else {
+            data.lost_warnings += 1;
+        }
+    }
+
+    /// A warning that a statement gives once, whatever the number of its rows.
+    pub(crate) fn warn_once(&self, code: u16, message: String) {
+        let known = (code, message);
+        if !self.data().warnings.contains(&known) {
+            self.warn(known.0, known.1);
         }
     }
 

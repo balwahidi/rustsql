@@ -40,6 +40,16 @@ impl<'c, 'a> Row<'c, 'a, 'c> {
     }
 }
 
+/// What the number of an operand is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Use {
+    /// Arithmetic: a date or time is the number of its digits, with as many after the point as its
+    /// type has.
+    Compute,
+    /// Anything else: a date or time stays one.
+    Read,
+}
+
 type Subqueries<'x, 's, 'q> = Option<&'x mut SubqueryExecCtx<'s, 'q>>;
 
 impl<'a> Row<'_, 'a, '_> {
@@ -77,39 +87,54 @@ impl<'a> Row<'_, 'a, '_> {
         )
     }
 
-    /// The value of an operand where a number is expected.
+    /// The value of an expression where a number is expected.
     pub(super) fn number(
         &self,
         expr: &'a Expr<'a>,
+        subq: Subqueries<'_, '_, '_>,
+    ) -> Result<EvalValue<'a>, SqlError> {
+        self.number_for(Use::Read, expr, subq)
+    }
+
+    pub(super) fn number_for(
+        &self,
+        what_for: Use,
+        expr: &'a Expr<'a>,
         mut subq: Subqueries<'_, '_, '_>,
     ) -> Result<EvalValue<'a>, SqlError> {
-        if let Some(value) = value_of_nullif(expr) {
-            if !is_choice(value)
-                || matches!(self.value(expr, subq.as_deref_mut())?, EvalValue::Null)
-            {
-                let value = self.value(expr, subq)?;
-                return Ok(convert::operand_number(expr, value));
-            }
-            return self.number(value, subq);
+        let nullif = value_of_nullif(expr);
+        if let Some(value) = nullif
+            && is_choice(value)
+            && !matches!(self.value(expr, subq.as_deref_mut())?, EvalValue::Null)
+        {
+            return self.number_for(what_for, value, subq);
         }
-        if !is_choice(expr) {
-            if let Some(number) = self.number_of_dates(expr, &mut subq)? {
+        if nullif.is_some() || !is_choice(expr) {
+            if nullif.is_none()
+                && let Some(number) = self.number_of_dates(expr, &mut subq)?
+            {
                 return Ok(number);
             }
-            let value = self.value(expr, subq)?;
+            let mut value = self.value(expr, subq.as_deref_mut())?;
+            if what_for == Use::Compute && exact_time::is_time(&value) {
+                value = exact_time::number(value, self.fraction_digits(expr, &subq));
+            }
             return Ok(convert::operand_number(expr, value));
         }
         let Some(chosen) = self.chosen(expr, subq.as_deref_mut())? else {
             return Ok(EvalValue::Null);
         };
-        let value = self.number(chosen, subq.as_deref_mut())?;
+        let value = self.number_for(what_for, chosen, subq.as_deref_mut())?;
         if matches!(value, EvalValue::Null) {
             return Ok(value);
         }
         Ok(match self.common_type(expr, &mut subq)? {
             CommonType::Text(_) => convert::number_of_string(value),
             // A date and a time are numbers of their own digits.
-            CommonType::DateTime { .. } => value,
+            CommonType::DateTime { .. } if what_for == Use::Read => value,
+            CommonType::DateTime { .. } => {
+                exact_time::with_digits(value, self.fraction_digits(expr, &subq))
+            }
             result => result.convert(value),
         })
     }
@@ -141,6 +166,18 @@ impl<'a> Row<'_, 'a, '_> {
             compiled: None,
             memory: None,
         })
+    }
+
+    /// How many fraction digits the type of a date or time has.
+    fn fraction_digits(&self, expr: &Expr<'_>, subq: &Subqueries<'_, '_, '_>) -> u8 {
+        exact_time::fraction_digits(
+            expr,
+            self.scope,
+            self.aliases,
+            self.ctx,
+            self.params,
+            subq.as_deref(),
+        )
     }
 
     /// The value of the `operand` of `expr`, a sign, a `CAST` or the like.
@@ -178,7 +215,7 @@ impl<'a> Row<'_, 'a, '_> {
                 _ => false,
             };
         if is_number {
-            self.number(operand, subq)
+            self.number_for(Use::Read, operand, subq)
         } else {
             self.value(operand, subq)
         }
@@ -191,7 +228,7 @@ impl<'a> Row<'_, 'a, '_> {
         subq: Subqueries<'_, '_, '_>,
     ) -> Result<EvalValue<'a>, SqlError> {
         if is_choice(expr) {
-            return self.number(expr, subq);
+            return self.number_for(Use::Compute, expr, subq);
         }
         let value = self.value(expr, subq)?;
         Ok(convert::own_number(expr, value))
@@ -224,7 +261,7 @@ impl<'a> Row<'_, 'a, '_> {
         for (value, expr) in values.iter_mut().zip(operands) {
             if is_deferred(expr) {
                 *value = match numbers {
-                    true => self.number(expr, subq.as_deref_mut())?,
+                    true => self.number_for(Use::Read, expr, subq.as_deref_mut())?,
                     false => self.value(expr, subq.as_deref_mut())?,
                 };
             }
@@ -241,7 +278,7 @@ impl<'a> Row<'_, 'a, '_> {
         mut subq: Subqueries<'_, '_, '_>,
     ) -> Result<EvalValue<'a>, SqlError> {
         if convert::is_plain_number(other) {
-            return self.number(expr, subq);
+            return self.number_for(Use::Read, expr, subq);
         }
         if !matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_)) {
             return self.value(expr, subq);
@@ -249,7 +286,7 @@ impl<'a> Row<'_, 'a, '_> {
         let own_type = self.common_type(expr, &mut subq)?;
         if matches!(
             own_type,
-            CommonType::Decimal(..) | CommonType::Integer | CommonType::Double { .. }
+            CommonType::Decimal(..) | CommonType::Integer { .. } | CommonType::Double { .. }
         ) {
             return self.value(expr, subq);
         }
@@ -506,7 +543,7 @@ pub(super) fn depends_on_use(
         if is_untyped_null_expr(branch, params) {
             return false;
         }
-        if matches!(branch.kind, ExprKind::HexLit(_))
+        if super::functions::is_number_literal(branch)
             || depends_on_use(branch, scope, outer, ctx, params)
         {
             return true;

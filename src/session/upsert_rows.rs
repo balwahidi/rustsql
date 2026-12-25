@@ -266,9 +266,8 @@ fn assign(
                 (Some(scopes), Some(store)) if expr_has_subquery(expr) => {
                     let cache = &mut caches[i];
                     let as_text = stores_times_as_text(column);
-                    sql_value_to_eval_value(
-                        scopes.eval(store, expr, &row, new, ctx, params, cache, as_text)?,
-                    )
+                    let value = scopes.eval(store, expr, &row, new, ctx, params, cache, as_text)?;
+                    sql_value_to_eval_value(queried_value(expr, value, column))
                 }
                 _ => {
                     let alias = upsert.row_alias;

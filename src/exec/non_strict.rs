@@ -8,7 +8,7 @@ use crate::stmt_env;
 use crate::types::{ColumnType, Value};
 
 /// The number a string starts with, which is what MySQL keeps of one that is not a number.
-fn leading_number(text: &str) -> &str {
+pub(super) fn leading_number(text: &str) -> &str {
     let text = text.trim_start();
     let mut end = 0;
     let mut dot = false;
@@ -30,9 +30,13 @@ pub(crate) fn coerce_loosely(
     row_num: usize,
     error: SqlError,
 ) -> Result<Value, SqlError> {
+    if col.col_type == ColumnType::Json {
+        return Err(error);
+    }
     let numeric = !col.col_type.is_text_like();
     // A number followed by other text is truncated; anything else is an incorrect value.
     let truncated = matches!(&val, EvalValue::Text(t) if leading_number(t) != "0");
+    let warnings = stmt_env::warning_count();
     let stored = match coerce_column_value(val.clone(), col, row_num, false) {
         Ok(stored) => stored,
         Err(still) => {
@@ -42,10 +46,17 @@ pub(crate) fn coerce_loosely(
             if !numeric {
                 return Err(still);
             }
-            let number = EvalValue::Text(std::borrow::Cow::Borrowed(leading_number(&text)));
+            let number = match leading_number(&text) {
+                // Not the string '0', which is the year 2000.
+                "0" => EvalValue::Int(0),
+                number => EvalValue::Text(std::borrow::Cow::Borrowed(number)),
+            };
             coerce_column_value(number, col, row_num, false).map_err(|_| still)?
         }
     };
+    if stmt_env::warning_count() > warnings {
+        return Ok(stored);
+    }
     let (code, message) = match error.errno {
         1406 if matches!(col.col_type, ColumnType::Bit(_)) => {
             let error = SqlError::out_of_range(&col.name, row_num);

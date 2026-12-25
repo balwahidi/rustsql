@@ -17,19 +17,12 @@ enum Kind {
 /// Digits before and after the point of an exact number.
 fn digits(arg: &ArgType<'_, '_>) -> (u8, u8) {
     match arg.expr.kind {
-        ExprKind::IntLit(n) => return (n.unsigned_abs().to_string().len() as u8, 0),
+        ExprKind::IntLit(n) => return (decimal_type::integer_digits(n), 0),
         ExprKind::NullLit => return (0, 0),
         _ => {}
     }
-    match arg.col {
-        ColumnType::Decimal { precision, scale } => (precision.saturating_sub(scale), scale),
-        ColumnType::TinyInt | ColumnType::TinyIntUnsigned => (3, 0),
-        ColumnType::SmallInt | ColumnType::SmallIntUnsigned => (5, 0),
-        ColumnType::MediumInt | ColumnType::MediumIntUnsigned => (7, 0),
-        ColumnType::Int | ColumnType::IntUnsigned => (10, 0),
-        ColumnType::BigInt => (19, 0),
-        _ => (20, 0),
-    }
+    let (precision, scale) = decimal_type::size_of_type(arg.col);
+    (precision.saturating_sub(scale), scale)
 }
 
 fn kind_of(args: &[ArgType<'_, '_>]) -> Kind {
@@ -219,6 +212,11 @@ fn extremum(
             }
         }
     }
+    // Of equal strings `GREATEST` returns the last one.
+    let keep_if = match (kind, keep_if) {
+        (Kind::Text { .. }, BinaryOp::Gt) => BinaryOp::GtEq,
+        (_, keep_if) => keep_if,
+    };
     let mut best: Option<EvalValue<'static>> = None;
     for (i, v) in values.into_iter().enumerate() {
         let v = match kind {
@@ -229,16 +227,12 @@ fn extremum(
                     EvalValue::Decimal(d) => *d,
                     v => DecimalVal::new(call.integer(i, v), 0),
                 };
-                let factor = 10i128.pow(u32::from(scale.saturating_sub(d.scale())));
-                EvalValue::Decimal(DecimalVal::new(
-                    d.unscaled().saturating_mul(factor),
-                    scale.max(d.scale()),
-                ))
+                EvalValue::Decimal(d.padded(scale, false).materialized())
             }
             Kind::Double => EvalValue::Float(call.real(i, &v)),
             Kind::DateTime => match v {
                 EvalValue::Date(days) => EvalValue::DateTime(i64::from(days) * MICROS_PER_DAY),
-                EvalValue::Time(time) => EvalValue::DateTime(convert::today(time, call.ctx)),
+                EvalValue::Time(time) => EvalValue::DateTime(convert::today(call.ctx) + time),
                 v => v.into_owned(),
             },
             Kind::Date | Kind::Time => v.into_owned(),

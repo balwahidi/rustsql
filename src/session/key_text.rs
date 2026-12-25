@@ -1,69 +1,105 @@
-//! The value of a key as `Duplicate entry '...'` shows it.
+//! How the error 1062 shows the key that is there already.
 
-use super::*;
-use crate::exec::{eval_index_expr_value, temporal_text};
-use crate::types::bit_to_be_bytes;
+use std::fmt::Write as _;
 
-/// MySQL cuts the text of a key to this many bytes.
-const MAX_LEN: usize = 64;
+use crate::catalog::{IndexDef, IndexKeyPart, TableSchema};
+use crate::exec::{EvalValue, eval_index_expr_value, temporal_text};
+use crate::types::{ColumnType, Value};
+
+/// MySQL shows no more of a key.
+const MAX_BYTES: usize = 64;
 
 pub(super) fn primary_key_text(schema: &TableSchema, row: &[Value]) -> String {
-    let parts = schema.pk_cols().iter();
-    join(parts.map(|&col| part_text(Some(&schema.columns[col]), &row[col], None)))
-}
-
-pub(super) fn index_key_text(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> String {
-    join(idx.key_parts.iter().map(|part| match part {
-        IndexKeyPart::Column {
-            col_idx,
-            prefix_len,
-        } => part_text(Some(&schema.columns[*col_idx]), &row[*col_idx], *prefix_len),
-        IndexKeyPart::Expr {
-            expr_sql,
-            inferred_type,
-            ..
-        } => match eval_index_expr_value(schema, row, expr_sql, *inferred_type) {
-            Ok(value) => part_text(None, &value, None),
-            Err(_) => expr_sql.clone(),
-        },
-    }))
-}
-
-fn join(parts: impl Iterator<Item = String>) -> String {
-    let mut text = parts.collect::<Vec<_>>().join("-");
-    if text.len() > MAX_LEN {
-        text.truncate(text.floor_char_boundary(MAX_LEN));
+    let mut out = String::new();
+    for &col in schema.pk_cols() {
+        push_column(&mut out, schema, row, col, None);
     }
-    text
+    finish(out)
 }
 
-fn part_text(col: Option<&ColumnDef>, value: &Value, prefix_len: Option<u32>) -> String {
-    let prefix_len = prefix_len.map_or(usize::MAX, |len| len as usize);
-    if let Some(col) = col {
-        match value {
-            Value::DateTime(us) => {
-                return temporal_text(&EvalValue::DateTime(*us), col.temporal_fsp);
-            }
-            Value::Time(us) => return temporal_text(&EvalValue::Time(*us), col.temporal_fsp),
-            _ => {}
+pub(super) fn index_key_text(schema: &TableSchema, index: &IndexDef, row: &[Value]) -> String {
+    let mut out = String::new();
+    for part in &index.key_parts {
+        match part {
+            IndexKeyPart::Column {
+                col_idx,
+                prefix_len,
+            } => push_column(&mut out, schema, row, *col_idx, *prefix_len),
+            IndexKeyPart::Expr {
+                expr_sql,
+                inferred_type,
+                ..
+            } => match eval_index_expr_value(schema, row, expr_sql, *inferred_type) {
+                Ok(value) => push(&mut out, &value, *inferred_type, 0),
+                Err(_) => push(&mut out, &Value::Null, *inferred_type, 0),
+            },
         }
+    }
+    finish(out)
+}
+
+fn push_column(
+    out: &mut String,
+    schema: &TableSchema,
+    row: &[Value],
+    col: usize,
+    prefix_len: Option<u32>,
+) {
+    let column = &schema.columns[col];
+    let max = prefix_len.map_or(usize::MAX, |n| n as usize);
+    let cut = match &row[col] {
+        Value::Text(text) => match text.char_indices().nth(max) {
+            Some((end, _)) => Value::Text(text[..end].into()),
+            None => row[col].clone(),
+        },
+        Value::Bytes(bytes) => Value::Bytes(bytes[..bytes.len().min(max)].into()),
+        value => value.clone(),
+    };
+    push(out, &cut, column.col_type, column.temporal_fsp);
+}
+
+fn push(out: &mut String, value: &Value, col_type: ColumnType, fsp: u8) {
+    if !out.is_empty() {
+        out.push('-');
     }
     match value {
-        Value::Text(text) => text.chars().take(prefix_len.min(MAX_LEN + 1)).collect(),
-        Value::Bytes(bytes) => bytes_text(&bytes[..bytes.len().min(prefix_len)]),
-        Value::Bit { value, width } => bytes_text(&bit_to_be_bytes(*value, *width)),
-        other => other.to_string(),
+        Value::Bytes(bytes) => {
+            let end = if matches!(col_type, ColumnType::Binary(_)) {
+                bytes
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .map_or(0, |last| last + 1)
+            } else {
+                bytes.len()
+            };
+            push_bytes(out, &bytes[..end]);
+        }
+        Value::Bit { value, .. } => {
+            let bytes = value.to_be_bytes();
+            let len = match col_type {
+                ColumnType::Bit(bits) => usize::from(bits).div_ceil(8).max(1),
+                _ => bytes.len(),
+            };
+            push_bytes(out, &bytes[bytes.len() - len..]);
+        }
+        Value::Time(us) => out.push_str(&temporal_text(&EvalValue::Time(*us), fsp)),
+        Value::DateTime(us) => out.push_str(&temporal_text(&EvalValue::DateTime(*us), fsp)),
+        _ => out.push_str(&value.to_string()),
     }
 }
 
-/// Bytes outside of printable ASCII become `\xNN`.
-fn bytes_text(bytes: &[u8]) -> String {
-    let mut text = String::new();
-    for &byte in bytes.iter().take(MAX_LEN + 1) {
-        match byte {
-            b' '..=b'~' => text.push(byte.into()),
-            _ => text.push_str(&format!("\\x{byte:02X}")),
+fn push_bytes(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        if matches!(b, b' '..=b'~') {
+            out.push(b.into());
+        } else {
+            let _ = write!(out, "\\x{b:02X}");
         }
     }
+}
+
+fn finish(mut text: String) -> String {
+    let end = text.find('\0').unwrap_or(text.len());
+    text.truncate(text.floor_char_boundary(end.min(MAX_BYTES)));
     text
 }

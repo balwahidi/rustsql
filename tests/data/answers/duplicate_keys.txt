@@ -1,0 +1,65 @@
+# How the error 1062 shows a key.
+CREATE TABLE l1(a VARBINARY(100) UNIQUE)
+INSERT INTO l1 VALUES (REPEAT(x'ff',40)),(REPEAT(x'41',63)),(CONCAT(REPEAT(x'41',63),x'ff')),(x'414200'),(x'000000'),(x'5c'),(x'27')
+INSERT INTO l1 VALUES (REPEAT(x'ff',40))
+! 1062 23000 Duplicate entry '\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF' for key 'l1.a'
+INSERT INTO l1 VALUES (CONCAT(REPEAT(x'41',63),x'ff'))
+! 1062 23000 Duplicate entry 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\' for key 'l1.a'
+INSERT INTO l1 VALUES (x'414200')
+! 1062 23000 Duplicate entry 'AB\x00' for key 'l1.a'
+INSERT INTO l1 VALUES (x'000000')
+! 1062 23000 Duplicate entry '\x00\x00\x00' for key 'l1.a'
+INSERT INTO l1 VALUES (x'5c')
+! 1062 23000 Duplicate entry '\' for key 'l1.a'
+INSERT INTO l1 VALUES (x'27')
+! 1062 23000 Duplicate entry ''' for key 'l1.a'
+CREATE TABLE l2(a VARCHAR(20), b VARBINARY(100), c BIT(12), d DECIMAL(20,5), e ENUM('x','y'), f SET('p','q'), g YEAR, h TIME(2), i FLOAT, j DOUBLE, UNIQUE k(a,b), UNIQUE k2(c,d,e,f), UNIQUE k3(g,h,i,j))
+INSERT INTO l2 VALUES ('abc''\\',REPEAT(x'fe',40),b'101010101010',1.5,'y','p,q',2024,'10:00:00',1.1,1e20)
+INSERT INTO l2 VALUES ('abc''\\',REPEAT(x'fe',40),NULL,1.5,'y','p,q',NULL,'10:00:00',1.1,1e20)
+! 1062 23000 Duplicate entry 'abc'\-\xFE\xFE\xFE\xFE\xFE\xFE\xFE\xFE\xFE\xFE\xFE\xFE\xFE\xFE\x' for key 'l2.k'
+INSERT INTO l2 VALUES (NULL,REPEAT(x'fe',40),b'101010101010',1.5,'y','p,q',NULL,'10:00:00',1.1,1e20)
+! 1062 23000 Duplicate entry '\x0A\xAA-1.50000-y-p,q' for key 'l2.k2'
+INSERT INTO l2 VALUES (NULL,REPEAT(x'fe',40),NULL,1.5,'y','p,q',2024,'10:00:00',1.1,1e20)
+! 1062 23000 Duplicate entry '2024-10:00:00.00-1.1-1e20' for key 'l2.k3'
+CREATE TABLE l3(a CHAR(10) CHARACTER SET latin1, b BINARY(8), c TEXT, UNIQUE k(a,b), UNIQUE k2((LOWER(CONCAT(a,"x")))), UNIQUE k3(b,c(5)))
+INSERT INTO l3 VALUES ('ab ','x',NULL)
+INSERT INTO l3 VALUES ('ab','x','Ab')
+! 1062 23000 Duplicate entry 'ab-x' for key 'l3.k'
+INSERT INTO l3 VALUES ('ac','x','ABCdefg'),('ad','y','qqqqqqqqqq')
+INSERT INTO l3 VALUES ('ac','z','ABCdefg')
+! 1062 23000 Duplicate entry 'acx' for key 'l3.k2'
+INSERT INTO l3 VALUES ('dd','x','ABCdefg__')
+! 1062 23000 Duplicate entry 'x-ABCde' for key 'l3.k3'
+INSERT INTO l3 VALUES ('de','y',x'00')
+CREATE TABLE l4(a VARCHAR(20) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY)
+INSERT INTO l4 VALUES ('a\nb\tc\0d')
+INSERT INTO l4 VALUES ('a\nb\tc\0d')
+! 1062 23000 Duplicate entry 'a\x0ab\x09c' for key 'l4.PRIMARY'
+CREATE TABLE m1(a VARCHAR(100) COLLATE utf8mb4_0900_ai_ci, b VARCHAR(100), UNIQUE k(a,b))
+INSERT INTO m1 VALUES (REPEAT('x',70),REPEAT('y',70))
+INSERT INTO m1 VALUES (REPEAT('x',70),REPEAT('y',70))
+! 1062 23000 Duplicate entry 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' for key 'm1.k'
+INSERT INTO m1 VALUES (REPEAT('x',62),'abcde')
+INSERT INTO m1 VALUES (REPEAT('x',62),'abcde')
+! 1062 23000 Duplicate entry 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-a' for key 'm1.k'
+INSERT INTO m1 VALUES (REPEAT('é',70),REPEAT('中',70))
+INSERT INTO m1 VALUES (REPEAT('é',70),REPEAT('中',70))
+! 1062 23000 Duplicate entry 'éééééééééééééééééééééééééééééééé' for key 'm1.k'
+CREATE TABLE m2(b VARBINARY(100) PRIMARY KEY)
+INSERT INTO m2 VALUES (x'00ff41e9c3a9')
+INSERT INTO m2 VALUES (x'00ff41e9c3a9')
+! 1062 23000 Duplicate entry '\x00\xFFA\xE9\xC3\xA9' for key 'm2.PRIMARY'
+INSERT INTO m2 VALUES ('abc')
+INSERT INTO m2 VALUES ('abc')
+! 1062 23000 Duplicate entry 'abc' for key 'm2.PRIMARY'
+INSERT INTO m2 VALUES ('é')
+INSERT INTO m2 VALUES ('é')
+! 1062 23000 Duplicate entry '\xC3\xA9' for key 'm2.PRIMARY'
+CREATE TABLE m3(b BINARY(6), t TEXT, d DATETIME(3), UNIQUE k(b), UNIQUE kt(t(3)), UNIQUE kd(d))
+INSERT INTO m3 VALUES ('abc','abcdefg','2024-01-01')
+INSERT INTO m3 VALUES ('abc','xx',NULL)
+! 1062 23000 Duplicate entry 'abc' for key 'm3.k'
+INSERT INTO m3 VALUES ('abd','abcxxx',NULL)
+! 1062 23000 Duplicate entry 'abc' for key 'm3.kt'
+INSERT INTO m3 VALUES ('abd','xxx','2024-01-01')
+! 1062 23000 Duplicate entry '2024-01-01 00:00:00.000' for key 'm3.kd'
