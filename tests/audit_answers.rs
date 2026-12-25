@@ -136,6 +136,10 @@ fn cells(row: &[u8], columns: u64) -> Vec<String> {
 fn replay(file: &str) {
     let server = LoopbackServer::bind(ServerConfig::new(0, "app", "secret", "appdb")).unwrap();
     let mut client = Client::connect(server.port());
+    // The database of `record.cjs`, which some errors name.
+    for sql in ["CREATE DATABASE answers", "USE answers"] {
+        assert!(client.answer(sql).is_empty(), "{sql}");
+    }
     let mut wrong = String::new();
     let mut lines = file
         .lines()
@@ -188,6 +192,7 @@ answers! {
     decimal_indexes
     decimals
     duplicate_keys
+    index_only_rows
     json_table
     json_values
     stored_times

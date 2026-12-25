@@ -3874,6 +3874,14 @@ pub(super) fn scan_base_table<'e>(
     if !is_table_scan && scan.index().is_none() {
         return Ok(None);
     }
+    // A row read from an index has only the needed columns, and the check for `NULL` reads one more.
+    let scan = &match pushed_filter {
+        Some(RowColFilter::IsNull(c) | RowColFilter::IsNotNull(c)) => Scan {
+            needed: scan.needed.filter(|_| c < 64).map(|mask| mask | 1 << c),
+            ..*scan
+        },
+        None => Scan { ..*scan },
+    };
     let compiler = Compiler::new(env);
     let (with_subquery, simple): (Vec<_>, Vec<_>) =
         terms.iter().partition(|term| expr_has_subquery(term));
