@@ -1824,7 +1824,8 @@ fn round1_b6_b7_b8_null_1267_fk_collated_update_and_in_mem_info_schema() {
         );
     }
 
-    // [B-7]: ON UPDATE SET NULL / CASCADE must NOT fire on collation-equal PK update 'Alice' -> 'ALICE'
+    // [B-7]: ON UPDATE SET NULL / CASCADE also fire if 'Alice' becomes 'ALICE', which is equal in the
+    // collation (MySQL 8.4.10).
     exec_ok(
         &mut s,
         "CREATE TABLE fk_p (k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY)",
@@ -1843,11 +1844,11 @@ fn round1_b6_b7_b8_null_1267_fk_collated_update_and_in_mem_info_schema() {
     exec_ok(&mut s, "UPDATE fk_p SET k = 'ALICE' WHERE k = 'Alice'");
     assert_eq!(
         query_scalar(&mut s, "SELECT pk FROM fk_c_null WHERE id = 1"),
-        Value::Text("Alice".into())
+        Value::Null
     );
     assert_eq!(
         query_scalar(&mut s, "SELECT pk FROM fk_c_casc WHERE id = 1"),
-        Value::Text("Alice".into())
+        Value::Text("ALICE".into())
     );
 
     // [B-8]: In-memory DML reading INFORMATION_SCHEMA.SCHEMATA reflects non-default collation!

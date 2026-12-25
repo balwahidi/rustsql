@@ -1,0 +1,36 @@
+# BETWEEN with strings of two collations, which do not matter beside a number.
+SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci
+CREATE TABLE a (id INT PRIMARY KEY, s VARCHAR(20), en ENUM('z','a','M','b'), n INT) COLLATE utf8mb4_0900_ai_ci
+CREATE TABLE g (k INT PRIMARY KEY, s VARCHAR(20), n INT) COLLATE utf8mb4_general_ci
+INSERT INTO a VALUES (1,'a','a',1),(2,'5','M',NULL)
+INSERT INTO g VALUES (1,'A',3),(2,'2',NULL)
+SELECT id FROM a WHERE en NOT BETWEEN (SELECT MIN(s) FROM g) AND 1
+= 1
+= 2
+SELECT id FROM a WHERE s NOT BETWEEN (SELECT MIN(s) FROM g) AND 1
+= 1
+= 2
+SELECT id FROM a WHERE s BETWEEN (SELECT MIN(s) FROM g) AND 9
+= 2
+SELECT a.id, g.k FROM a JOIN g WHERE a.s BETWEEN g.s AND 9 ORDER BY 1, 2
+= 1 | 1
+= 2 | 1
+= 2 | 2
+SELECT a.id, g.k FROM a JOIN g WHERE a.en BETWEEN 1 AND g.s ORDER BY 1, 2
+= 1 | 2
+SELECT a.id, g.k FROM a JOIN g WHERE a.n BETWEEN a.s AND g.s ORDER BY 1, 2
+= 1 | 2
+SELECT a.id, g.k FROM a JOIN g WHERE a.s BETWEEN g.s AND g.n ORDER BY 1, 2
+= 1 | 1
+SELECT a.id, g.k FROM a JOIN g WHERE a.s BETWEEN g.n AND g.s ORDER BY 1, 2
+SELECT a.id, g.k, a.s BETWEEN g.s AND 9, a.s BETWEEN g.s AND g.n FROM a JOIN g ORDER BY 1, 2
+= 1 | 1 | 1 | 1
+= 1 | 2 | 0 | 0
+= 2 | 1 | 1 | 0
+= 2 | 2 | 1 | NULL
+SELECT a.id, g.k FROM a JOIN g ON a.s BETWEEN g.s AND 2.5 ORDER BY 1, 2
+= 1 | 1
+SELECT a.id, g.k FROM a JOIN g WHERE a.s COLLATE utf8mb4_general_ci BETWEEN g.s AND 'z' ORDER BY 1, 2
+= 1 | 1
+= 1 | 2
+= 2 | 2

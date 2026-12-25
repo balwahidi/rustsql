@@ -125,6 +125,9 @@ pub struct ColumnExtra {
     pub default_is_moment: bool,
     /// `ALTER COLUMN ... DROP DEFAULT` of a column that can be `NULL`: an `INSERT` has to name it.
     pub no_default: bool,
+    /// How strong the collation of a column of a view, a derived table or a CTE is, if it is not that
+    /// of a plain column. The catalog has no such columns.
+    pub coercibility: Option<crate::collation::Coercibility>,
 }
 
 impl ColumnSource {

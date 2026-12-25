@@ -46,6 +46,12 @@ pub(super) fn check_view_names(
     chain: &ResolvedViewChain,
     given: &[Ident<'_>],
 ) -> Result<(), SqlError> {
+    if alias.name == chain.outer_view_name {
+        return Err(SqlError::non_unique_table_alias(
+            &alias.name,
+            Some(alias.span),
+        ));
+    }
     let is_given = |name: &str| given.iter().any(|c| c.name.eq_ignore_ascii_case(name));
     let is_shown = |name: &str| {
         let mut columns = chain.col_map.iter();

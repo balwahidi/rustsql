@@ -106,6 +106,12 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 - Deleting several parents: 1451 also if a later cascade of the same statement would remove the child.
 - A few refusals are missing: 3823, 1215 for some generated columns, 1235 for `LIMIT` in an `IN` subquery,
   and 1690 where a branch of `IF` or `CASE` with a huge `DOUBLE` is cast to an integer (it saturates).
+- Without a data directory, rows that the transaction changed are read last. If several rows have a bad
+  value, error 1292 may name another one than MySQL does.
+- `COERCIBILITY` of `CAST(.. AS CHAR)` and `CONVERT(.. USING ..)`, and of `@v` and `GROUP_CONCAT(number)` in
+  a derived table, is 4, in MySQL 2: some comparisons with columns of another collation are not refused with
+  1267. `CONVERT(.. USING utf8mb4)` has the collation of the connection, in MySQL that of the character set.
+- Two string parameters in one `IN` beside a number (`? IN (n, ?)`) compare as strings, in MySQL as numbers.
 - If a row has two errors, the other one may be reported (1364 before 1048, 1264, 1265 and 1366).
 - The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
   `STDDEV_POP` over a frame.

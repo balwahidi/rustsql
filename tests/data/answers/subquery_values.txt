@@ -1,6 +1,7 @@
 # IN, ANY and ALL compare a number with the number of an ENUM in each part of a UNION.
 # A YEAR beside a column of the outer query is compared as a number, with and without a key.
 # A write does not fail for a string that is looked up among whole numbers of a subquery.
+SET SESSION optimizer_switch='semijoin=on'
 SET sql_mode='STRICT_ALL_TABLES'
 CREATE TABLE t4 (id INT PRIMARY KEY, y YEAR, en ENUM('z','a','10'), st SET('q','p'), ch CHAR(4), bt BIT(3), tm TIME)
 INSERT INTO t4 VALUES (1,2024,'z','q','ab',1,'10:00:00'),(2,NULL,NULL,NULL,NULL,NULL,NULL),(3,1999,'a','q,p','z',2,'01:00:00'),(4,2000,'10','','10',0,'00:00:00')
@@ -154,23 +155,32 @@ CREATE TABLE t9 (n INT, m INT)
 INSERT INTO t9 VALUES (1,1),(2,2)
 CREATE TABLE te (n INT)
 UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t4)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM te)
 UPDATE t1 SET a = 1 WHERE b NOT IN (SELECT n FROM t9)
 UPDATE t1 SET a = 1 WHERE b = ANY (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 UPDATE t1 SET a = 1 WHERE b <> ALL (SELECT n FROM t9)
 UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t9 WHERE t9.m > t1.id)
 UPDATE t1 SET a = 1 WHERE b IN (SELECT id FROM t4 WHERE t4.n > t1.id)
 UPDATE t1 SET a = 1 WHERE b IN (SELECT n FROM t9 UNION SELECT 7)
 UPDATE t1 SET a = 1 WHERE id IN (SELECT n FROM t9) AND b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 DELETE FROM t1 WHERE b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 DELETE FROM t1 WHERE b NOT IN (SELECT n FROM t9 WHERE m > 5) AND id > 90
 INSERT INTO te SELECT id FROM t1 WHERE b IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 INSERT INTO te SELECT b IN (SELECT n FROM t9) FROM t1
 UPDATE t1 SET a = b IN (SELECT n FROM t9)
 UPDATE t1 SET a = 1 WHERE CONCAT(b,'') IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 UPDATE t1 SET a = 1 WHERE 'abc' IN (SELECT n FROM t9)
+! 1292 22007 Truncated incorrect DOUBLE value: 'abc'
 UPDATE t1 JOIN t9 ON t1.id = t9.n SET a = 1 WHERE b IN (SELECT n FROM t9 x)
+! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 UPDATE t1 JOIN t4 ON t1.b = t4.id SET a = 1
 ! 1292 22007 Truncated incorrect DOUBLE value: 'z'
 UPDATE t1 JOIN t4 ON t1.b = t4.n SET a = 1

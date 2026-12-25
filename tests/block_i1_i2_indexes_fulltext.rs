@@ -2921,10 +2921,15 @@ fn functional_index_does_not_equate_enum_labels_and_ordinals() {
         );
         exec_ok(&mut s, "INSERT INTO orders VALUES (1,'new'), (2,'closed')");
         assert_eq!(
-            query_rows(&mut s, "SELECT id FROM orders WHERE CONCAT(+state,'')='1'"),
+            query_rows(&mut s, "SELECT id FROM orders WHERE CONCAT(state+0,'')='1'"),
             vec![vec![Value::Int(1)]],
             "{label}"
         );
+        // MySQL drops a plus sign, so that this is the label.
+        for (text, expected) in [("1", vec![]), ("new", vec![vec![Value::Int(1)]])] {
+            let sql = format!("SELECT id FROM orders WHERE CONCAT(+state,'')='{text}'");
+            assert_eq!(query_rows(&mut s, &sql), expected, "{label}: {text}");
+        }
         assert_eq!(
             query_rows(
                 &mut s,

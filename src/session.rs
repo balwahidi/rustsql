@@ -87,6 +87,7 @@ mod removed_keys;
 mod row_faults;
 mod scan_order;
 use read_locks::{ReadLocks, StateBefore};
+mod semijoins;
 mod temp_tables;
 mod trigger_access;
 mod upsert_names;
@@ -6213,6 +6214,9 @@ impl Session {
         };
         if self.config.strict_mode && writes_rows {
             self.config.functions.set_strict_writes(true);
+            self.config
+                .functions
+                .set_semijoins(semijoins::of_statement(stmt));
         }
         let null_rule = dml_syntax::null_rule(stmt, self.config.strict_mode);
         self.config.functions.set_null_rule(null_rule);

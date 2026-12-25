@@ -183,11 +183,14 @@ macro_rules! answers {
 answers! {
     aggregate_numbers
     between_in_derived_tables
+    between_of_two_collations
     binary_numbers
     binary_strings
     bit_literals
     collated_numbers
     collations
+    collations_of_derived_columns
+    converted_strings
     created_decimals
     created_types
     decimal_columns
@@ -205,6 +208,7 @@ answers! {
     plus_signs
     replaced_rows
     respelled_parents
+    semijoin_strings
     stored_times
     subquery_values
     times_as_numbers

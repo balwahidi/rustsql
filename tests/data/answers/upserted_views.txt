@@ -61,3 +61,21 @@ INSERT INTO vz (i,j) VALUES (1,1) AS new ON DUPLICATE KEY UPDATE k = k + 1
 SELECT * FROM q ORDER BY a, b
 = 1 | 1 | 2
 = 2 | 2 | 2
+CREATE TABLE accts (id INT PRIMARY KEY, vname VARCHAR(32), secret_pin INT)
+INSERT INTO accts VALUES (1, 'alice', 9999)
+CREATE VIEW v_accts AS SELECT id, vname FROM accts ORDER BY id
+INSERT INTO accts (id, vname) VALUES (1, 'NEW') AS accts ON DUPLICATE KEY UPDATE vname = 'x'
+! 1066 42000 Not unique table/alias: 'accts'
+INSERT INTO accts (id, vname) VALUES (7, 'NEW') AS accts
+! 1066 42000 Not unique table/alias: 'accts'
+INSERT INTO v_accts (id, vname) VALUES (1, 'NEW') AS v_accts ON DUPLICATE KEY UPDATE vname = CONCAT(vname, ':', v_accts.vname)
+! 1066 42000 Not unique table/alias: 'v_accts'
+INSERT INTO v_accts (id, vname) VALUES (1, 'NEW') AS v_accts ON DUPLICATE KEY UPDATE vname = 'x'
+! 1066 42000 Not unique table/alias: 'v_accts'
+INSERT INTO v_accts (id, vname) VALUES (8, 'NEW') AS v_accts
+! 1066 42000 Not unique table/alias: 'v_accts'
+INSERT INTO v_accts (id, vname) VALUES (9, 'NEW') AS accts
+INSERT INTO v_accts (id, vname) VALUES (1, 'NEW') AS accts ON DUPLICATE KEY UPDATE vname = CONCAT(v_accts.vname, ':', accts.vname)
+SELECT * FROM accts ORDER BY id
+= 1 | alice:NEW | 9999
+= 9 | NEW | NULL

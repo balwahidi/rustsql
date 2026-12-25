@@ -3238,7 +3238,8 @@ fn eval_coalesced_ref<'r>(row: &'r [Value], globals: &[usize]) -> &'r Value {
 
 fn col_def_derived_collation(c: &ColumnDef) -> DerivedCollation {
     if c.col_type.is_text_like() {
-        DerivedCollation::new(c.collation, Coercibility::Implicit)
+        let coercibility = c.extra.as_ref().and_then(|extra| extra.coercibility);
+        DerivedCollation::new(c.collation, coercibility.unwrap_or(Coercibility::Implicit))
     } else if matches!(
         c.col_type,
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
@@ -3671,6 +3672,23 @@ fn schema_from_column_metas(
         default_collation: Collation::Utf8mb4Bin,
         extra: None,
     })
+}
+
+/// Keeps in the columns of a view, a derived table or a CTE how strong their collations are.
+fn keep_coercibility(
+    schema: &mut TableSchema,
+    collations: impl IntoIterator<Item = DerivedCollation>,
+) {
+    for (column, derived) in schema.columns.iter_mut().zip(collations) {
+        if column.col_type.is_text_like()
+            && matches!(
+                derived.coercibility,
+                Coercibility::Explicit | Coercibility::SysConst | Coercibility::Coercible
+            )
+        {
+            column.extra.get_or_insert_default().coercibility = Some(derived.coercibility);
+        }
+    }
 }
 
 /// Outer query execution chain for correlated subquery evaluation.
@@ -13653,7 +13671,8 @@ fn eval_in_subquery(
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
-    in_set.is_looked_up = is_uncorrelated && in_set.can_look_up();
+    in_set.is_looked_up =
+        is_uncorrelated && in_set.can_look_up() && !ctx.config.functions.is_semijoin(expr_span);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -13807,7 +13826,8 @@ fn eval_quantified_subquery(
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
-    in_set.is_looked_up = is_uncorrelated && in_set.can_look_up();
+    in_set.is_looked_up =
+        is_uncorrelated && in_set.can_look_up() && !ctx.config.functions.is_semijoin(expr_span);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -14172,19 +14192,24 @@ fn eval_bool_with_upsert(
                         | ExprKind::ConnectionId
                 )
             };
-            let coll = if !is_numeric_lit(target) || !is_numeric_lit(low) || !is_numeric_lit(high) {
-                let c_v = operand_collation(target, scope, aliases, ctx, params, &mut subq)?;
-                let c_lo = operand_collation(low, scope, aliases, ctx, params, &mut subq)?;
-                let c_hi = operand_collation(high, scope, aliases, ctx, params, &mut subq)?;
-                resolve_binary_collation(
-                    resolve_binary_collation(c_v, c_lo, Some(expr.span))?,
-                    c_hi,
-                    Some(expr.span),
-                )?
-                .collation
-            } else {
-                Collation::Utf8mb4Bin
-            };
+            // Beside a number all operands are numbers, whatever their collations.
+            let mut are_numbers = [&v, &lo, &hi].into_iter().any(convert::is_plain_number)
+                || [target, low, high].into_iter().any(|e| is_numeric_lit(e));
+            let mut coll = Collation::Utf8mb4Bin;
+            if !are_numbers {
+                let mut collations = [DerivedCollation::numeric(); 3];
+                let operands = [(target, &v), (low, &lo), (high, &hi)];
+                for (derived, (operand, value)) in collations.iter_mut().zip(operands) {
+                    *derived = operand_collation(operand, scope, aliases, ctx, params, &mut subq)?;
+                    are_numbers |= matches!(value, EvalValue::Null)
+                        && derived.coercibility == Coercibility::Numeric;
+                }
+                if !are_numbers {
+                    let [c_v, c_lo, c_hi] = collations;
+                    let bounds = resolve_binary_collation(c_v, c_lo, Some(expr.span))?;
+                    coll = resolve_binary_collation(bounds, c_hi, Some(expr.span))?.collation;
+                }
+            }
             let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
             let sq = subq.as_deref();
             let outer = sq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
@@ -21242,10 +21267,7 @@ fn plan_join_step<'a>(
             (None, false)
         };
         let inner_coll_opt = if inner_type.is_text_like() {
-            Some(DerivedCollation::new(
-                inner_col_def.collation,
-                Coercibility::Implicit,
-            ))
+            Some(col_def_derived_collation(inner_col_def))
         } else {
             None
         };
@@ -22041,7 +22063,11 @@ fn validate_or_infer_recursive_cte(
         .collect();
     widen_recursive_anchor(&mut anchor_metas, &anchor_branch_cols, &anchors);
     let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
-    let anchor_schema = build_cte_schema(cte, &anchor_metas)?;
+    let mut anchor_schema = build_cte_schema(cte, &anchor_metas)?;
+    keep_coercibility(
+        &mut anchor_schema,
+        anchor_merged.iter().map(|c| c.derived_collation),
+    );
 
     // 2. Validate/infer recursive branches with anchor schema bound under `cte.name`.
     // Per MySQL 8.4, recursive CTE column TYPES are fixed strictly by the non-recursive anchor
@@ -22088,7 +22114,11 @@ fn validate_or_infer_recursive_cte(
         }
     }
 
-    let final_schema = build_cte_schema(cte, &anchor_metas)?;
+    let mut final_schema = build_cte_schema(cte, &anchor_metas)?;
+    keep_coercibility(
+        &mut final_schema,
+        anchor_merged.iter().map(|c| c.derived_collation),
+    );
     if full_validate {
         let mut order_scope = anchor_ctes.clone();
         order_scope.push(CteEntry {
@@ -22624,8 +22654,10 @@ fn materialize_ctes_validate(
                 Some(&scope),
                 depth + 1,
             )?;
-            let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
-            build_cte_schema(cte, &metas)?
+            let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
+            let mut schema = build_cte_schema(cte, &metas)?;
+            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
+            schema
         };
         scope.push(CteEntry {
             name: cte.name.name.as_ref().to_owned(),
@@ -22664,8 +22696,10 @@ fn materialize_ctes_infer(
                 Some(&scope),
                 depth + 1,
             )?;
-            let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
-            build_cte_schema(cte, &metas)?
+            let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
+            let mut schema = build_cte_schema(cte, &metas)?;
+            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
+            schema
         };
         scope.push(CteEntry {
             name: cte.name.name.as_ref().to_owned(),
@@ -22695,7 +22729,12 @@ fn materialize_ctes_exec(
             if cte.recursive && query_body_references_cte(&cte.query, cte.name.name.as_ref()) {
                 execute_recursive_cte(store, cte, ctx, params, outer_ctx, &scope, depth)?
             } else {
-                let QueryRows { columns, rows, .. } = derived::execute(
+                let QueryRows {
+                    columns,
+                    rows,
+                    derived_collations,
+                    ..
+                } = derived::execute(
                     store,
                     &cte.query,
                     ctx,
@@ -22704,7 +22743,8 @@ fn materialize_ctes_exec(
                     Some(&scope),
                     depth + 1,
                 )?;
-                let schema = build_cte_schema(cte, &columns)?;
+                let mut schema = build_cte_schema(cte, &columns)?;
+                keep_coercibility(&mut schema, derived_collations);
                 (schema, rows)
             };
         scope.push(CteEntry {
@@ -23043,8 +23083,9 @@ fn bind_table_ref_readonly_unhinted(
                 let cols =
                     validate_query_body_inner(store, &body, view_ctx, &[], None, None, depth + 1)
                         .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
-                let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
-                let view_schema = apply_view_column_names(&view, &metas, Some(name.span))?;
+                let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
+                let mut view_schema = apply_view_column_names(&view, &metas, Some(name.span))?;
+                keep_coercibility(&mut view_schema, cols.iter().map(|c| c.derived_collation));
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
                     |a| a.name.as_ref().to_owned(),
@@ -23087,9 +23128,10 @@ fn bind_table_ref_readonly_unhinted(
             }
             let cols =
                 validate_query_body_inner(store, query_body, ctx, params, outer, ctes, depth + 1)?;
-            let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
-            let schema =
+            let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
+            let mut schema =
                 schema_from_column_metas(alias_ident.name.as_ref(), &metas, Some(tref.span), true)?;
+            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
@@ -23181,8 +23223,9 @@ fn bind_table_ref_infer_unhinted(
                 let cols =
                     infer_query_body_columns(store, &body, view_ctx, &[], None, None, depth + 1)
                         .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
-                let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
-                let view_schema = apply_view_column_names(&view, &metas, Some(name.span))?;
+                let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
+                let mut view_schema = apply_view_column_names(&view, &metas, Some(name.span))?;
+                keep_coercibility(&mut view_schema, cols.iter().map(|c| c.derived_collation));
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
                     |a| a.name.as_ref().to_owned(),
@@ -23225,9 +23268,10 @@ fn bind_table_ref_infer_unhinted(
             }
             let cols =
                 infer_query_body_columns(store, query_body, ctx, params, outer, ctes, depth + 1)?;
-            let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
-            let schema =
+            let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
+            let mut schema =
                 schema_from_column_metas(alias_ident.name.as_ref(), &metas, Some(tref.span), true)?;
+            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
@@ -23319,10 +23363,15 @@ fn bind_table_ref_exec_unhinted(
                     ),
                     ..ctx
                 };
-                let QueryRows { columns, rows, .. } =
-                    derived::execute(store, &body, view_ctx, &[], None, None, depth + 1)
-                        .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
-                let view_schema = apply_view_column_names(&view, &columns, Some(name.span))?;
+                let QueryRows {
+                    columns,
+                    rows,
+                    derived_collations,
+                    ..
+                } = derived::execute(store, &body, view_ctx, &[], None, None, depth + 1)
+                    .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
+                let mut view_schema = apply_view_column_names(&view, &columns, Some(name.span))?;
+                keep_coercibility(&mut view_schema, derived_collations);
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
                     |a| a.name.as_ref().to_owned(),
@@ -23387,13 +23436,19 @@ fn bind_table_ref_exec_unhinted(
                     false,
                 ),
             };
-            let QueryRows { columns, rows, .. } = derived::as_derived(query_body, result?);
-            let schema = schema_from_column_metas(
+            let QueryRows {
+                columns,
+                rows,
+                derived_collations,
+                ..
+            } = derived::as_derived(query_body, result?);
+            let mut schema = schema_from_column_metas(
                 alias_ident.name.as_ref(),
                 &columns,
                 Some(tref.span),
                 true,
             )?;
+            keep_coercibility(&mut schema, derived_collations);
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
@@ -24186,7 +24241,7 @@ fn expand_select_projection<'a>(
                         .with_schema(bt.db_name.as_deref().unwrap_or(""));
                         items.push(ExpandedSelectItem {
                             alias_name: col.name.clone(),
-                            derived_collation: default_derived_for_meta(&meta, false),
+                            derived_collation: col_def_derived_collation(col),
                             meta,
                             kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                             is_untyped_null: false,
@@ -24216,7 +24271,7 @@ fn expand_select_projection<'a>(
                             .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
-                                derived_collation: default_derived_for_meta(&meta, false),
+                                derived_collation: col_def_derived_collation(col),
                                 meta,
                                 kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                                 is_untyped_null: false,
@@ -24243,7 +24298,7 @@ fn expand_select_projection<'a>(
                                 .with_schema(bt.db_name.as_deref().unwrap_or(""));
                                 items.push(ExpandedSelectItem {
                                     alias_name: col.name.clone(),
-                                    derived_collation: default_derived_for_meta(&meta, false),
+                                    derived_collation: col_def_derived_collation(col),
                                     meta,
                                     kind: ExpandedSelectKind::ColumnGlobal(*global_idx),
                                     is_untyped_null: false,
@@ -24276,7 +24331,7 @@ fn expand_select_projection<'a>(
                             .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
-                                derived_collation: default_derived_for_meta(&meta, false),
+                                derived_collation: col_def_derived_collation(col),
                                 meta,
                                 kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                                 is_untyped_null: false,
@@ -24394,7 +24449,7 @@ fn expand_select_projection<'a>(
                                                 col.primary_key && !bt.nullable_from_join,
                                             )
                                             .with_schema(bt.db_name.as_deref().unwrap_or(""));
-                                            let dc = default_derived_for_meta(&meta, false);
+                                            let dc = col_def_derived_collation(col);
                                             (
                                                 meta,
                                                 out_name,
@@ -24440,7 +24495,7 @@ fn expand_select_projection<'a>(
                                         false,
                                     )
                                     .with_schema(bt.db_name.as_deref().unwrap_or(""));
-                                    let dc = default_derived_for_meta(&meta, false);
+                                    let dc = col_def_derived_collation(col);
                                     (meta, out_name, ExpandedSelectKind::Expr(expr), false, dc)
                                 } else {
                                     let display = format_qualified_col(
@@ -25697,7 +25752,7 @@ fn infer_select_columns(
                         )
                         .with_schema(bt.db_name.as_deref().unwrap_or(""));
                         cols.push(TypedCol {
-                            derived_collation: default_derived_for_meta(&meta, false),
+                            derived_collation: col_def_derived_collation(col),
                             meta,
                             is_untyped_null: false,
                         });
@@ -25725,7 +25780,7 @@ fn infer_select_columns(
                             )
                             .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             cols.push(TypedCol {
-                                derived_collation: default_derived_for_meta(&meta, false),
+                                derived_collation: col_def_derived_collation(col),
                                 meta,
                                 is_untyped_null: false,
                             });
@@ -25750,7 +25805,7 @@ fn infer_select_columns(
                                 )
                                 .with_schema(bt.db_name.as_deref().unwrap_or(""));
                                 cols.push(TypedCol {
-                                    derived_collation: default_derived_for_meta(&meta, false),
+                                    derived_collation: col_def_derived_collation(col),
                                     meta,
                                     is_untyped_null: false,
                                 });
@@ -25779,7 +25834,7 @@ fn infer_select_columns(
                             )
                             .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             cols.push(TypedCol {
-                                derived_collation: default_derived_for_meta(&meta, false),
+                                derived_collation: col_def_derived_collation(col),
                                 meta,
                                 is_untyped_null: false,
                             });
@@ -25816,16 +25871,15 @@ fn infer_select_columns(
                                         || col.name.clone(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    Some(
-                                        col_def_to_meta(
-                                            col,
-                                            out_name,
-                                            bt.alias.clone(),
-                                            col.not_null && !bt.nullable_from_join,
-                                            col.primary_key && !bt.nullable_from_join,
-                                        )
-                                        .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                                    let meta = col_def_to_meta(
+                                        col,
+                                        out_name,
+                                        bt.alias.clone(),
+                                        col.not_null && !bt.nullable_from_join,
+                                        col.primary_key && !bt.nullable_from_join,
                                     )
+                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                    Some((meta, col_def_derived_collation(col)))
                                 }
                                 Ok(ResolvedCol::Coalesced(cc_idx)) => {
                                     let cc = &sc.coalesced_cols[cc_idx];
@@ -25833,7 +25887,10 @@ fn infer_select_columns(
                                         || cc.name.clone(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    Some(coalesced_col_meta(sc, cc, out_name))
+                                    Some((
+                                        coalesced_col_meta(sc, cc, out_name),
+                                        coalesced_col_derived_collation(sc, cc),
+                                    ))
                                 }
                                 Err(e) if e.errno == 1052 => return Err(e),
                                 Err(_) => None,
@@ -25841,8 +25898,7 @@ fn infer_select_columns(
                         } else {
                             None
                         };
-                        if let Some(m) = resolved {
-                            let dc = default_derived_for_meta(&m, false);
+                        if let Some((m, dc)) = resolved {
                             (m, false, dc)
                         } else if let Some(out_sc) = outer
                             && let Some((bt, col, not_null)) = out_sc.resolve_column_meta(
@@ -25859,7 +25915,7 @@ fn infer_select_columns(
                             let m =
                                 col_def_to_meta(col, out_name, bt.alias.clone(), not_null, false)
                                     .with_schema(bt.db_name.as_deref().unwrap_or(""));
-                            let dc = default_derived_for_meta(&m, false);
+                            let dc = col_def_derived_collation(col);
                             (m, false, dc)
                         } else {
                             let display =
@@ -34609,8 +34665,9 @@ fn explain_cte_list(
                 Some(&inc_ctes),
                 depth + 1,
             )?;
-            let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
-            let schema = build_cte_schema(cte, &metas)?;
+            let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
+            let mut schema = build_cte_schema(cte, &metas)?;
+            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
             inc_ctes.push(CteEntry {
                 name: cte.name.name.as_ref().to_owned(),
                 schema,

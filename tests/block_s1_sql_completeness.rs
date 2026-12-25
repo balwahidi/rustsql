@@ -1424,15 +1424,21 @@ fn s1_r1_track_b_regressions() {
             backend,
         );
 
-        // [HIGH-4] row_alias == outer_view_name on ON DUPLICATE KEY UPDATE
-        s.execute_one(
+        // [HIGH-4] row_alias == outer_view_name on ON DUPLICATE KEY UPDATE is refused, as in MySQL.
+        assert_err_code(
+            s,
             "INSERT INTO v_acc (id, vname) VALUES (1, 'NEW') AS v_acc ON DUPLICATE KEY UPDATE vname = CONCAT(vname, ':', v_acc.vname);",
+            1066,
+            backend,
+        );
+        s.execute_one(
+            "INSERT INTO v_acc (id, vname) VALUES (1, 'NEW') AS n ON DUPLICATE KEY UPDATE vname = CONCAT(v_acc.vname, ':', n.vname);",
         )
         .unwrap();
         assert_eq!(
             query_rows(s, "SELECT vname FROM v_acc WHERE id = 1;"),
             vec![vec![Value::Text("alice:NEW".into())]],
-            "row_alias == outer_view_name backend={backend}"
+            "row alias beside a view backend={backend}"
         );
 
         // [HIGH-2] Correlated WHERE subquery in updatable view preserves table qualifier when `other` shares column name `id`
