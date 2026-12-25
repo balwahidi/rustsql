@@ -25,6 +25,7 @@ mod regexp;
 mod state;
 mod string;
 
+pub(crate) use codec::{zlib_pack, zlib_unpack};
 pub use locks::UserLocks;
 pub use state::SessionFunctions;
 pub(crate) use state::{NullRule, StatementOutcome};

@@ -44,15 +44,17 @@ pub use written_tables::NamedColumn;
 use self::conditions::Conditions;
 pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
-pub use self::param_types::ParamType;
-pub(crate) use self::param_types::bind_param_types;
+pub use self::param_types::{ParamKind, ParamType};
+pub(crate) use self::param_types::{
+    bind_param_types, describe_count, describe_query_values, describe_value,
+};
 use self::read_log::RowLimits;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
 pub(crate) use self::text_rows::append_row as append_text_row;
 use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows, matched_rows};
 pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
-pub(crate) use functions::{NullRule, StatementOutcome};
+pub(crate) use functions::{NullRule, StatementOutcome, zlib_pack, zlib_unpack};
 pub use functions::{SessionFunctions, UserLocks};
 pub(crate) use scan::expr_is_volatile;
 pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
@@ -9700,6 +9702,7 @@ fn validate_expr_full(
             ctx,
             params,
             depth,
+            clause: context,
         }
         .note(expr);
     }
@@ -21904,7 +21907,7 @@ fn validate_or_infer_recursive_cte(
 ) -> Result<(TableSchema, Vec<ColumnMeta>, Vec<bool>), SqlError> {
     let (u, first_sel, flat_branches, rec_start) = split_recursive_cte_union(cte)?;
     if full_validate {
-        u.limit.map(|l| l.check_bound(params.len())).transpose()?;
+        param_types::check_limit(u.limit, ctx, params)?;
     }
     let cte_name = cte.name.name.as_ref();
 
@@ -26133,9 +26136,7 @@ fn validate_select_inner(
         );
         return Ok(columns);
     }
-    stmt.limit
-        .map(|l| l.check_bound(params.len()))
-        .transpose()?;
+    param_types::check_limit(stmt.limit, ctx, params)?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
@@ -26367,9 +26368,7 @@ fn validate_union_inner(
     if depth > ctx.config.max_nesting {
         return Err(SqlError::select_nesting(None));
     }
-    stmt.limit
-        .map(|l| l.check_bound(params.len()))
-        .transpose()?;
+    param_types::check_limit(stmt.limit, ctx, params)?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {

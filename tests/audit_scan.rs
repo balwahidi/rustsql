@@ -1339,3 +1339,60 @@ fn a_filtered_count_costs_less_than_reading_the_rows() {
         assert!(fast * 4 < slow * 3, "{tail}: {fast:?} against {slow:?}");
     }
 }
+
+/// The column of an `IS NULL` that nothing else in the query reads comes from the index entry too.
+#[test]
+fn a_null_check_reads_its_column_from_an_index() {
+    let sc = SharedCatalog::new();
+    let mut s = session(&sc);
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS app",
+        "USE app",
+        "CREATE TABLE t(id INT PRIMARY KEY, a INT, x INT, y INT, KEY xa(x, a))",
+        "INSERT INTO t VALUES (1,NULL,5,1), (2,7,5,2), (3,NULL,6,3), (4,8,NULL,4), (5,9,6,5)",
+        "CREATE TABLE o(k INT PRIMARY KEY, x INT, KEY(x))",
+        "INSERT INTO o VALUES (1,5), (2,6), (3,NULL)",
+    ] {
+        exec(&mut s, sql);
+    }
+    for (query, expected) in [
+        ("SELECT COUNT(*) FROM t WHERE a IS NULL", "2"),
+        ("SELECT COUNT(*) FROM t WHERE a IS NOT NULL", "3"),
+        ("SELECT SUM(x), COUNT(*) FROM t WHERE a IS NULL", "11,2"),
+        ("SELECT SUM(x), COUNT(*) FROM t WHERE a IS NOT NULL", "11,3"),
+        ("SELECT x FROM t WHERE a IS NULL ORDER BY x", "5;6"),
+        ("SELECT x FROM t WHERE a IS NOT NULL ORDER BY x", "NULL;5;6"),
+        ("SELECT MIN(x), MAX(x) FROM t WHERE a IS NULL", "5,6"),
+        (
+            "SELECT x, COUNT(*) FROM t WHERE a IS NOT NULL GROUP BY x ORDER BY x",
+            "NULL,1;5,1;6,1",
+        ),
+        ("SELECT COUNT(*) FROM t WHERE x = 5 AND a IS NULL", "1"),
+        (
+            "SELECT k FROM o WHERE 7 NOT IN (SELECT x FROM t WHERE a IS NULL) ORDER BY k",
+            "1;2;3",
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE 7 NOT IN (SELECT x FROM o WHERE k IS NOT NULL)",
+            "0",
+        ),
+    ] {
+        let shown = |rows: Vec<Vec<Value>>| {
+            let row = |row: &Vec<Value>| {
+                let values = row.iter().map(|value| match value {
+                    Value::Null => "NULL".to_owned(),
+                    value => value.to_string(),
+                });
+                values.collect::<Vec<_>>().join(",")
+            };
+            rows.iter().map(row).collect::<Vec<_>>().join(";")
+        };
+        assert_eq!(shown(rows(&mut s, query)), expected, "{query}");
+        let without_index = query.replace("FROM t ", "FROM t IGNORE INDEX (xa) ");
+        assert_eq!(
+            shown(rows(&mut s, &without_index)),
+            expected,
+            "{without_index}"
+        );
+    }
+}
