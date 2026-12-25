@@ -7,6 +7,8 @@
 //! server has no RSA key; accounts that `REQUIRE` TLS are always able to send the password, so
 //! their hash is salted and slow to guess, and it is checked by full authentication. The fast hash
 //! of an account that has logged in this way is remembered until the server stops, as in MySQL.
+//! Over TLS everybody else who does not get in at once is asked for the password too, so that a
+//! stranger cannot tell names that exist from others.
 
 use std::num::NonZeroU32;
 
@@ -82,6 +84,15 @@ impl Credential {
             } => NonZeroU32::new(*iterations)
                 .is_some_and(|n| bool::from(stretch(fast, salt, n).ct_eq(digest))),
         }
+    }
+
+    /// [`Self::matches`] that is slow for every account and for none (`None`): the time must not
+    /// tell a stranger which names exist, nor how their passwords are stored.
+    pub(super) fn matches_slowly(credential: Option<&Self>, fast: &[u8; 32]) -> bool {
+        if !matches!(credential, Some(Self::Salted { .. })) {
+            std::hint::black_box(stretch(fast, &[0; SALT_BYTES], ITERATIONS));
+        }
+        credential.is_some_and(|credential| credential.matches(fast))
     }
 }
 

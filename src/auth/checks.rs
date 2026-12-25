@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::changes::Name;
-use super::{Account, AccountMap, AccountStore, DEFAULT_ACCOUNT_HOST, Privilege};
+use super::{Account, AccountMap, AccountStore, Privilege};
 use crate::error::{Span, SqlError};
 
 fn needs(privileges: &str, span: Option<Span>) -> SqlError {
@@ -304,20 +304,16 @@ impl AccountStore {
         span: Option<Span>,
     ) -> Result<(), SqlError> {
         let inner = self.lock();
-        let is_bootstrap = |user: &str, host: &str| {
-            matches!(host, DEFAULT_ACCOUNT_HOST | "::1")
-                && inner.bootstrap_user.as_deref() == Some(user)
-        };
         let holder = (self.exact_account(&inner.accounts, username, host))
             .map_or(Privilege::NONE, |a| a.global_privs);
         let of_target = (inner
             .accounts
             .get(&(target.0.to_owned(), target.1.to_owned())))
         .map_or(Privilege::NONE, |a| a.global_privs);
-        if holder.contains(Privilege::SUPER) || is_bootstrap(username, host) {
+        if holder.contains(Privilege::SUPER) || inner.is_bootstrap(username, host) {
             return Ok(());
         }
-        if of_target.contains(Privilege::SUPER) || is_bootstrap(target.0, target.1) {
+        if of_target.contains(Privilege::SUPER) || inner.is_bootstrap(target.0, target.1) {
             return Err(SqlError::super_privilege_required(span));
         }
         if of_target.contains(Privilege::SYSTEM_USER) && !holder.contains(Privilege::SYSTEM_USER) {
@@ -385,8 +381,7 @@ impl AccountStore {
 
     /// Only the configured bootstrap account can delegate SUPER before it has been granted.
     pub(crate) fn is_bootstrap(&self, user: &str, host: &str) -> bool {
-        matches!(host, DEFAULT_ACCOUNT_HOST | "::1")
-            && self.lock().bootstrap_user.as_deref() == Some(user)
+        self.lock().is_bootstrap(user, host)
     }
 
     /// Returns true if the exact `(username, host)` account holds global `Privilege::SUPER`

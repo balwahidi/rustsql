@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 use rustls::ServerConfig as RustlsServerConfig;
 
 use crate::admin::{HotBackupReport, hot_backup_shared_catalog};
-use crate::auth::{AccountStore, CancelRegistry};
+use crate::auth::{AccountStore, CancelRegistry, Privilege};
 use crate::binary_proto::TlsServerConfig;
 use crate::catalog::{Catalog, SharedCatalog};
 use crate::error::SqlError;
@@ -604,6 +606,20 @@ fn load_server_tls(config: &ServerConfig) -> io::Result<Option<Arc<RustlsServerC
     }
 }
 
+/// From where the administrator must be able to log in: from loopback, and if the server listens on
+/// one other address, from that one, which is where connections of the same machine come from.
+fn bootstrap_addresses(bind_address: IpAddr) -> Vec<IpAddr> {
+    let mut addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    if bind_address.is_ipv6() {
+        addresses.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    }
+    let bind_address = crate::auth::normalize_ip(bind_address);
+    if !bind_address.is_unspecified() && !bind_address.is_loopback() {
+        addresses.push(bind_address);
+    }
+    addresses
+}
+
 impl LoopbackServer {
     /// Binds a `LoopbackServer`, opening a persistent `SharedCatalog` when `config.data_dir` is
     /// set or an empty in-memory `SharedCatalog` otherwise.
@@ -851,7 +867,6 @@ impl LoopbackServer {
                         let cat_guard = catalog.lock();
                         store.validate_or_upgrade_legacy_table_grants(&cat_guard)?;
                     }
-                    store.ensure_bootstrap_admin(&config.user, &config.password)?;
                     store
                 } else {
                     // The rows are there, so accounts may have been too. A database that the
@@ -867,34 +882,39 @@ impl LoopbackServer {
                             ),
                         );
                     }
-                    let store =
-                        AccountStore::open_or_init(auth_path, &config.user, &config.password)?;
-                    if standby_mode {
-                        store
-                            .grant(
-                                &config.user,
-                                Some(crate::auth::DEFAULT_ACCOUNT_HOST),
-                                None,
-                                None,
-                                crate::auth::Privilege::SUPER,
-                                None,
-                            )
-                            .map_err(|err| io::Error::other(err.message))?;
-                    }
-                    store
+                    AccountStore::new_file(auth_path)?
                 }
             }
             None => AccountStore::new_in_memory(&config.user, &config.password)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
         };
+        // Without `SUPER` nobody could promote a standby or create accounts on it.
+        let privileges = match standby_mode {
+            true => Privilege::ALL_WITH_GRANT | Privilege::SUPER,
+            false => Privilege::ALL_WITH_GRANT,
+        };
+        for address in bootstrap_addresses(config.bind_address) {
+            let created = accounts.ensure_bootstrap_host(
+                &config.user,
+                &config.password,
+                address,
+                privileges,
+            )?;
+            if created && !address.is_loopback() {
+                log::write(
+                    LogLevel::Info,
+                    &format!(
+                        "created the account '{}'@'{address}' for the address that the server \
+                         listens on",
+                        config.user
+                    ),
+                );
+            }
+        }
         if config.data_dir.is_some() && !standby_mode {
             catalog
                 .note_accounts()
                 .map_err(|err| io::Error::other(err.to_string()))?;
-        }
-
-        if config.bind_address.is_ipv6() {
-            accounts.ensure_bootstrap_loopback(&config.user, &config.password, "::1")?;
         }
 
         let tls_enabled = tls_config.is_some();
