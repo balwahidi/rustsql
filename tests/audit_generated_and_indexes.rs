@@ -98,6 +98,7 @@ answers! {
     searches_in_views
     tables_from_generated_columns
     times_beside_numbers
+    times_in_lists
     values_compared_once
 }
 

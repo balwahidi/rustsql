@@ -493,6 +493,11 @@ impl<'e> InItems<'e> {
         })
     }
 
+    pub(super) fn has_number(&self) -> bool {
+        (self.items.iter())
+            .any(|item| matches!(item.kind, ExprKind::IntLit(_) | ExprKind::DecLit(_)))
+    }
+
     /// Whether all are expressions of the same kind.
     pub(super) fn are_alike(&self) -> bool {
         *self.are_alike.get_or_init(|| {

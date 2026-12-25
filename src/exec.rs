@@ -15038,8 +15038,14 @@ fn equals_item<'a>(
     {
         convert::time_as_text(&mut iv);
     }
+    // Next to a number in the list, a string that is only a time is still one.
+    let is_time = || {
+        listed.has_number()
+            && matches!(&iv, EvalValue::Text(text)
+                if parse_time_str(text).is_ok() && !text.trim_start_matches('-').contains('-'))
+    };
     if convert::is_string(&iv)
-        && !(matches!(target.kind, ExprKind::Column { .. }) && is_converted)
+        && !(matches!(target.kind, ExprKind::Column { .. }) && (is_converted || is_time()))
         && !listed.has_column()
     {
         convert::time_as_text(&mut v);
