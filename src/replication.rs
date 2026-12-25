@@ -1200,7 +1200,7 @@ fn serve_primary_replica(
     let user = match accounts.check_login(&request) {
         LoginStep::Accepted(user) => Some(user),
         LoginStep::SendPassword(pending) => match ask_password(&mut stream, &metrics) {
-            Ok(password) => accounts.check_password(&pending, &password),
+            Ok(password) => accounts.check_password(&pending, &request, &password),
             Err(_) => {
                 stream.shutdown();
                 return;

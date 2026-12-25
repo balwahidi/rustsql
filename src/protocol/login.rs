@@ -43,7 +43,8 @@ impl Login<'_> {
             err: SqlError::access_denied_for_host(
                 request.username,
                 &self.ctx.peer_ip.to_string(),
-                !request.response.is_empty(),
+                // After a switch of the plugin, a client without a password sends one zero byte.
+                !matches!(request.response, [] | [0]),
             ),
             reason: "access denied",
         };
@@ -79,7 +80,7 @@ impl Login<'_> {
                 let password = reply.strip_suffix(&[0]).unwrap_or(&reply);
                 let user = std::str::from_utf8(password)
                     .ok()
-                    .and_then(|password| accounts.check_password(&pending, password));
+                    .and_then(|password| accounts.check_password(&pending, request, password));
                 Some(user.ok_or(refused))
             }
         }

@@ -8,12 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq;
 
 use super::{
-    Account, AccountMap, AccountStore, AuthenticatedUser, ClientCertInfo, PasswordLifetime,
-    Privilege, ReplicationAuthError, compute_password_stage2, unix_now, verify_stage2_scramble,
+    Account, AccountMap, AccountStore, AuthenticatedUser, ClientCertInfo, Credential,
+    PasswordLifetime, Privilege, ReplicationAuthError, compute_password_stage2, unix_now,
+    verify_stage2_scramble,
 };
 use crate::error::{ErrorCategory, SqlError};
 
 const SECONDS_PER_DAY: u64 = 86_400;
+/// What a client sends to show that it knows the password, if it has one.
+const SCRAMBLE_BYTES: usize = 32;
 
 /// What a client sent, and how it is connected.
 pub(crate) struct LoginRequest<'a> {
@@ -25,9 +28,10 @@ pub(crate) struct LoginRequest<'a> {
     pub client_cert: Option<&'a ClientCertInfo>,
 }
 
-/// The account whose password must be sent, because only a salted hash of it is stored.
+/// A login that goes on with the password itself, because the first answer did not prove it.
 pub(crate) struct PendingLogin {
-    key: (String, String),
+    /// `None` if no account has the name. The client is not told before it has sent a password.
+    key: Option<(String, String)>,
 }
 
 pub(crate) enum LoginStep {
@@ -101,25 +105,26 @@ impl AccountStore {
     /// wins, without a second try for less specific ones.
     pub(crate) fn check_login(&self, request: &LoginRequest<'_>) -> LoginStep {
         let inner = self.lock();
-        let Some(key) =
-            Self::find_best_matching_key(&inner.accounts, request.username, request.peer_ip)
-        else {
-            // Dummy constant-time work so unknown usernames/hosts do not create a timing oracle.
-            let _ = verify_stage2_scramble(&[0; 32], request.nonce, request.response);
-            return LoginStep::Denied;
-        };
-        let acct = &inner.accounts[&key];
-        let tls_ok = (acct.require_tls).satisfied_by(request.tls_active, request.client_cert);
-        let Some(fast) = inner.fast_hash(acct) else {
-            return match tls_ok && request.tls_active && !request.response.is_empty() {
-                true => LoginStep::SendPassword(PendingLogin { key }),
-                false => LoginStep::Denied,
-            };
-        };
-        if verify_stage2_scramble(&fast, request.nonce, request.response) && tls_ok {
-            LoginStep::Accepted(identity(acct))
-        } else {
-            LoginStep::Denied
+        let key = Self::find_best_matching_key(&inner.accounts, request.username, request.peer_ip);
+        let acct = key.as_ref().and_then(|key| inner.accounts.get(key));
+        let fast = acct.and_then(|acct| inner.fast_hash(acct));
+        // Checked against zeros if there is nothing to check, so that it takes the same time.
+        let is_proof =
+            verify_stage2_scramble(&fast.unwrap_or_default(), request.nonce, request.response)
+                && fast.is_some();
+        match acct {
+            Some(acct) if is_proof => {
+                match (acct.require_tls).satisfied_by(request.tls_active, request.client_cert) {
+                    true => LoginStep::Accepted(identity(acct)),
+                    false => LoginStep::Denied,
+                }
+            }
+            // As in MySQL, not only for those of whom a salted hash is stored: the others would
+            // learn here that the name does not exist or that the password is wrong.
+            _ if request.tls_active && request.response.len() == SCRAMBLE_BYTES => {
+                LoginStep::SendPassword(PendingLogin { key })
+            }
+            _ => LoginStep::Denied,
         }
     }
 
@@ -143,22 +148,28 @@ impl AccountStore {
     pub(crate) fn check_password(
         &self,
         login: &PendingLogin,
+        request: &LoginRequest<'_>,
         password: &str,
     ) -> Option<AuthenticatedUser> {
-        let credential = self.lock().accounts.get(&login.key)?.credential.clone();
+        let credential = (login.key.as_ref())
+            .and_then(|key| Some(self.lock().accounts.get(key)?.credential.clone()));
         let fast = compute_password_stage2(password);
         // Slow on purpose, so not while the accounts are locked.
-        if !credential.matches(&fast) {
+        if !Credential::matches_slowly(credential.as_ref(), &fast) {
             return None;
         }
+        let (key, credential) = (login.key.as_ref()?, credential?);
         let mut inner = self.lock();
-        let acct = inner.accounts.get(&login.key)?;
+        let acct = inner.accounts.get(key)?;
         if acct.credential != credential {
             return None;
         }
+        let tls_ok = (acct.require_tls).satisfied_by(request.tls_active, request.client_cert);
         let user = identity(acct);
-        (inner.fast_hashes).insert(login.key.clone(), (*credential.stored(), fast));
-        Some(user)
+        if credential.fast().is_none() {
+            (inner.fast_hashes).insert(key.clone(), (*credential.stored(), fast));
+        }
+        tls_ok.then_some(user)
     }
 
     /// Keeps the fast hash of an account until the server stops, if only a salted one is stored.

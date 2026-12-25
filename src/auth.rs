@@ -2765,6 +2765,40 @@ mod tests {
         assert!(!named.satisfied_by(true, Some(&parsed)));
     }
 
+    /// The time of a login must not tell which names exist or how their passwords are stored.
+    #[test]
+    fn a_wrong_password_takes_as_long_for_any_name() {
+        let store = AccountStore::new_in_memory("root", "pw").unwrap();
+        store
+            .create_user_with_require_tls("salted", None, "pw", &RequireTls::Ssl, false, None, None)
+            .unwrap();
+        let time = |username: &str| {
+            let request = LoginRequest {
+                username,
+                peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                nonce: &[7; 20],
+                response: &[1; 32],
+                tls_active: true,
+                client_cert: None,
+            };
+            let start = Instant::now();
+            let LoginStep::SendPassword(login) = store.check_login(&request) else {
+                panic!("{username}: not asked for the password");
+            };
+            assert!(store.check_password(&login, &request, "bad").is_none());
+            start.elapsed()
+        };
+        // The fastest of some runs is hardly disturbed by what else the machine does.
+        let mut fastest = [std::time::Duration::MAX; 3];
+        for _ in 0..5 {
+            for (best, name) in fastest.iter_mut().zip(["salted", "root", "nobody"]) {
+                *best = time(name).min(*best);
+            }
+        }
+        let (low, high) = (fastest.iter().min().unwrap(), fastest.iter().max().unwrap());
+        assert!(*high < *low * 2, "{fastest:?}");
+    }
+
     #[test]
     fn round1_audit_x509_dn_injection_multivalued_rdn_and_strict_der() {
         let oid_o = [0x55, 0x04, 0x0A];

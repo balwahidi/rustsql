@@ -316,6 +316,15 @@ enum WireReply {
     LocalInfileRequest,
 }
 
+/// With this a server asks for the password itself.
+const SEND_PASSWORD: &[u8] = &[0x01, 0x04];
+
+fn login_error(packet: &[u8]) -> String {
+    let errno = u16::from_le_bytes([packet[1], packet[2]]);
+    let msg = String::from_utf8_lossy(&packet[9..]);
+    format!("ERR {errno}: {msg}")
+}
+
 struct WireClient {
     stream: ClientStream,
     deprecate_eof: bool,
@@ -343,7 +352,10 @@ impl WireClient {
         nonce: &[u8; 20],
         db: &str,
     ) -> Vec<u8> {
-        let scramble = compute_caching_sha2_scramble(password, nonce);
+        let scramble = match password {
+            "" => Vec::new(),
+            _ => compute_caching_sha2_scramble(password, nonce).to_vec(),
+        };
         let mut pkt = Vec::with_capacity(128);
         pkt.extend_from_slice(&caps.to_le_bytes());
         pkt.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
@@ -382,6 +394,27 @@ impl WireClient {
         tls: Option<Arc<ClientConfig>>,
         local_infile: bool,
     ) -> Result<Self, String> {
+        let (stream, answers) = Self::login(addr, user, password, db, tls, local_infile)?;
+        let last = answers.last().unwrap();
+        if last.first() == Some(&0xFF) {
+            return Err(login_error(last));
+        }
+        Ok(Self {
+            stream,
+            deprecate_eof: true,
+        })
+    }
+
+    /// Logs in as MySQL's clients do. Returns all that the server answers to the login, up to the
+    /// OK or the error.
+    fn login(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        db: &str,
+        tls: Option<Arc<ClientConfig>>,
+        local_infile: bool,
+    ) -> Result<(ClientStream, Vec<Vec<u8>>), String> {
         let mut tcp = TcpStream::connect(addr).map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
@@ -431,26 +464,24 @@ impl WireClient {
             ClientStream::Plain(tcp)
         };
 
-        let (_, pkt) = read_packet(&mut stream, 1024 * 1024)
-            .map_err(|e| format!("{e:?}"))?
-            .ok_or_else(|| "EOF reading auth result".to_owned())?;
-        let final_pkt = if pkt.first() == Some(&0x01) {
-            read_packet(&mut stream, 1024 * 1024)
+        let mut answers = Vec::new();
+        loop {
+            let (seq, answer) = read_packet(&mut stream, 1024 * 1024)
                 .map_err(|e| format!("{e:?}"))?
-                .ok_or_else(|| "EOF reading auth OK".to_owned())?
-                .1
-        } else {
-            pkt
-        };
-        if final_pkt.first() == Some(&0xFF) {
-            let errno = u16::from_le_bytes([final_pkt[1], final_pkt[2]]);
-            let msg = String::from_utf8_lossy(&final_pkt[9..]).into_owned();
-            return Err(format!("ERR {errno}: {msg}"));
+                .ok_or_else(|| "EOF reading auth result".to_owned())?;
+            answers.push(answer);
+            match answers.last().unwrap().as_slice() {
+                SEND_PASSWORD => {
+                    assert!(matches!(stream, ClientStream::Tls(_)), "asked without TLS");
+                    let mut reply = password.as_bytes().to_vec();
+                    reply.push(0);
+                    write_packet(&mut stream, seq + 1, &reply).map_err(|e| e.to_string())?;
+                    stream.flush().map_err(|e| e.to_string())?;
+                }
+                [0x01, ..] => {}
+                _ => return Ok((stream, answers)),
+            }
         }
-        Ok(Self {
-            stream,
-            deprecate_eof: true,
-        })
     }
 
     fn read_reply(&mut self) -> WireReply {
@@ -2063,5 +2094,65 @@ fn trigger_writes_respect_table_locks_and_keep_the_lease_until_commit() {
     owner.exec_ok("UNLOCK TABLES");
     owner.quit();
     writer.quit();
+    server.shutdown();
+}
+
+/// Over TLS whoever sends a wrong password gets the same answers, whether the account exists or not
+/// and however its password is stored. MySQL 8.4 also asks those for the password who do not get in
+/// at once.
+#[test]
+fn a_stranger_does_not_learn_which_accounts_exist() {
+    let dir = TempDirGuard::new("strangers");
+    let (ca, srv_crt, srv_key, _, _, _, _) = write_test_pki(dir.path());
+    let config = ServerConfig::new(0, "root", "rootpw", "appdb")
+        .with_data_dir(dir.path().join("data"))
+        .with_tls_files(&srv_crt, &srv_key)
+        .with_tls_ca(&ca);
+    let mut server = LoopbackServer::bind(config.clone()).unwrap();
+    let mut admin =
+        WireClient::connect(server.port(), "root", "rootpw", "appdb", None, false).unwrap();
+    admin.exec_ok("CREATE USER open IDENTIFIED BY 'pw', lock IDENTIFIED BY 'pw' ACCOUNT LOCK");
+    admin.exec_ok("CREATE USER salt IDENTIFIED BY 'pw', seen IDENTIFIED BY 'pw' REQUIRE SSL");
+    admin.exec_ok("CREATE USER cert IDENTIFIED BY 'pw', held IDENTIFIED BY 'pw' REQUIRE X509");
+    admin.quit();
+    server.shutdown();
+    drop(server);
+
+    // The server knows only the salted hashes again.
+    let mut server = LoopbackServer::bind(config).unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port());
+    let tls = make_client_tls_cfg(TEST_CA_CERT_PEM, None);
+    let answers = |user: &str, password: &str, tls: Option<&Arc<ClientConfig>>| {
+        let (_, answers) =
+            WireClient::login(addr, user, password, "", tls.map(Arc::clone), false).unwrap();
+        let (last, asked) = answers.split_last().unwrap();
+        let end = match last[0] {
+            0xFF => login_error(last),
+            _ => "OK".to_owned(),
+        };
+        (asked.iter().any(|a| a == SEND_PASSWORD), end)
+    };
+    let denied = |user: &str, using: &str| {
+        format!("ERR 1045: Access denied for user '{user}'@'127.0.0.1' (using password: {using})")
+    };
+    assert_eq!(answers("seen", "pw", Some(&tls)), (true, "OK".to_owned()));
+    assert_eq!(answers("seen", "pw", Some(&tls)), (false, "OK".to_owned()));
+    // The password is right, but there is no certificate.
+    assert_eq!(
+        answers("held", "pw", Some(&tls)),
+        (true, denied("held", "YES"))
+    );
+    assert_eq!(
+        answers("held", "pw", Some(&tls)),
+        (false, denied("held", "YES"))
+    );
+    for user in ["none", "open", "lock", "salt", "seen", "cert", "held"] {
+        assert_eq!(
+            answers(user, "bad", Some(&tls)),
+            (true, denied(user, "YES"))
+        );
+        assert_eq!(answers(user, "", Some(&tls)), (false, denied(user, "NO")));
+        assert_eq!(answers(user, "bad", None), (false, denied(user, "YES")));
+    }
     server.shutdown();
 }
