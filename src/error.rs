@@ -182,6 +182,36 @@ impl SqlError {
         )
     }
 
+    /// `ORDER BY SUM(a)` in a query that is not aggregated otherwise.
+    #[must_use]
+    pub fn aggregate_in_order(position: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3029,
+            "HY000",
+            format!(
+                "Expression #{position} of ORDER BY contains aggregate function and applies to the \
+                 result of a non-aggregated query"
+            ),
+            span,
+        )
+    }
+
+    /// `HAVING` with the alias of an item that has a window function.
+    #[must_use]
+    pub fn alias_of_window(alias: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3594,
+            "HY000",
+            format!(
+                "You cannot use the alias '{alias}' of an expression containing a window function in \
+                 this context.'"
+            ),
+            span,
+        )
+    }
+
     #[must_use]
     pub fn cannot_group_on(name: &str, span: Option<Span>) -> Self {
         Self::new(
@@ -1453,6 +1483,17 @@ impl SqlError {
             "HY000",
             "View's SELECT contains a variable or parameter",
             span,
+        )
+    }
+
+    /// `DELETE` through a view that joins tables; `view` has its database.
+    pub fn delete_from_join_view(view: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1395,
+            "HY000",
+            format!("Can not delete from join view '{view}'"),
+            None,
         )
     }
 

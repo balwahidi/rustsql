@@ -500,7 +500,7 @@ impl DmlRowSource<'_> {
             };
             // A row that another transaction has locked is as good as deleted.
             known.extend(skipped.iter().map(|ck| (ck.clone(), None)));
-            let (mut found, seen_at) = self.find(tx, sc, &known, read_ahead)?;
+            let (mut found, seen_at) = self.find(tx, sc, &known, read_ahead, &[])?;
             let is_all = read_ahead.is_none_or(|limit| {
                 found
                     .iter()

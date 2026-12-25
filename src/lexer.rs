@@ -14,7 +14,6 @@ pub enum TokenKind<'a> {
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
-    BitLit(u64, u8),
     LParen,
     RParen,
     Comma,
@@ -1120,6 +1119,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// A bit literal is the binary string of its bits, like a hexadecimal literal.
 #[inline]
 fn decode_bit_digits<'a>(
     bits: &[u8],
@@ -1128,24 +1128,14 @@ fn decode_bit_digits<'a>(
     line: usize,
     col: usize,
 ) -> Result<TokenKind<'a>, SqlError> {
-    if bits.is_empty() {
-        return Ok(TokenKind::BitLit(0, 1));
-    }
-    let mut trimmed = bits;
-    while trimmed.len() > 64 && trimmed[0] == b'0' {
-        trimmed = &trimmed[1..];
-    }
-    if trimmed.len() > 64 {
-        return Err(SqlError::syntax(
-            "Bit literal exceeds maximum width of 64 bits",
-            Some(Span::new(start, end, line, col)),
-        ));
-    }
-    let mut value = 0u64;
-    for &b in trimmed {
-        match b {
-            b'0' => value <<= 1,
-            b'1' => value = (value << 1) | 1,
+    let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+    for (at, digit) in bits.iter().rev().enumerate() {
+        match digit {
+            b'0' => {}
+            b'1' => {
+                let byte = bytes.len() - 1 - at / 8;
+                bytes[byte] |= 1 << (at % 8);
+            }
             _ => {
                 return Err(SqlError::syntax(
                     "Invalid digit inside bit literal (expected '0' or '1')",
@@ -1154,7 +1144,7 @@ fn decode_bit_digits<'a>(
             }
         }
     }
-    Ok(TokenKind::BitLit(value, trimmed.len().max(1) as u8))
+    Ok(TokenKind::HexLit(bytes.into_boxed_slice()))
 }
 
 pub fn decode_hex_digits(hex: &[u8], allow_odd: bool) -> Option<Vec<u8>> {

@@ -232,6 +232,7 @@ impl<'e> TableRead<'e, '_> {
             needed: self.scan().needed,
             width,
             starts: std::cell::RefCell::default(),
+            passed: std::cell::Cell::default(),
         })
     }
 

@@ -3275,7 +3275,11 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             1235,
             "backend={backend}"
         );
-        // Multi-UPDATE joining read-only view succeeds; attempting to mutate view fails 1288
+        // Multi-UPDATE joining a view succeeds; changing a view that groups rows fails with 1288
+        s.execute_one(
+            "CREATE VIEW v_sum AS SELECT id, SUM(bonus) AS bonus FROM m_src GROUP BY id;",
+        )
+        .unwrap();
         s.execute_one(
             "UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = p.score + v.bonus;",
         )
@@ -3289,19 +3293,39 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+            s.execute_one("UPDATE v_sum v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+            s.execute_one("DELETE v FROM v_sum v JOIN m_par p ON v.id = p.id;")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
+
+        // A view of the rows of one table can be written, as in MySQL.
+        let bonus = |s: &mut Session| select_rows(s, "SELECT id, bonus FROM m_src ORDER BY id;");
+        let before = bonus(s);
+        s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+            .unwrap();
+        assert_eq!(
+            bonus(s),
+            vec![
+                vec![Value::Int(1), Value::Int(0)],
+                vec![Value::Int(2), Value::Int(0)],
+            ],
+            "backend={backend}"
+        );
+        s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+            .unwrap();
+        assert!(bonus(s).is_empty(), "backend={backend}");
+        s.execute_one("INSERT INTO m_src VALUES (1, 5), (2, 15);")
+            .unwrap();
+        assert_eq!(bonus(s), before, "backend={backend}");
 
         // 4. Multi-UPDATE CHECK violation rolls back atomically (3819)
         assert_eq!(

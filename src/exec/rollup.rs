@@ -90,37 +90,67 @@ fn group_keys<'a>(stmt: &SelectStmt<'a>) -> Vec<Expr<'a>> {
         .collect()
 }
 
-/// Rewrites `expr` for the level at which `rolled` keys are left out.
-fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<(), SqlError> {
-    // Whether a key is left out, or `None` if `e` is not a key.
-    let rolled_key = |e: &Expr<'a>| {
-        let at = keys.iter().position(|key| same_expr(key, e))?;
-        Some(at >= keys.len() - rolled)
+/// Stands for `GROUPING()` of something that is no key, followed by the argument's number.
+const NOT_A_KEY: &str = "GROUPING#";
+
+/// The error for a call of `GROUPING` that validation finds, or `None` if `name` is another
+/// function. The valid calls of a rollup are gone by then.
+pub(super) fn invalid_grouping(name: &str, args: &[Expr<'_>], span: Span) -> Option<SqlError> {
+    let error = |errno, message: String| {
+        let category = ErrorCategory::TypeError;
+        Some(SqlError::new(category, errno, "HY000", message, Some(span)))
     };
-    match &expr.kind {
+    if let Some(number) = name.strip_prefix(NOT_A_KEY) {
+        let message = format!("Argument #{number} of GROUPING function is not in GROUP BY");
+        return error(3602, message);
+    }
+    if !name.eq_ignore_ascii_case("GROUPING") {
+        return None;
+    }
+    if args.iter().any(|a| matches!(a.kind, ExprKind::IntLit(_))) {
+        return error(1210, "Incorrect arguments to GROUPING function".to_owned());
+    }
+    error(1111, "Invalid use of group function".to_owned())
+}
+
+/// What the clause that is rewritten can name.
+#[derive(Clone, Copy)]
+struct Names<'s, 'a> {
+    keys: &'s [Expr<'a>],
+    /// The select list, if its aliases can stand for the keys in `GROUPING()`.
+    aliased: Option<&'s SelectStmt<'a>>,
+}
+
+impl<'a> Names<'_, 'a> {
+    /// Which key `expr` is.
+    fn key(&self, expr: &Expr<'a>) -> Option<usize> {
+        self.keys.iter().position(|key| same_expr(key, expr))
+    }
+
+    /// The same for an argument of `GROUPING()`.
+    fn key_or_alias(&self, expr: &Expr<'a>) -> Option<usize> {
+        let by_alias = || {
+            let stmt = self.aliased?;
+            match (&expr.kind, &stmt.projection[output_index(stmt, expr)?]) {
+                (ExprKind::Column { .. }, SelectProjectionItem::Expr { expr, .. }) => {
+                    self.key(expr)
+                }
+                _ => None,
+            }
+        };
+        self.key(expr).or_else(by_alias)
+    }
+}
+
+/// Rewrites `expr` for the level at which `rolled` keys are left out.
+fn rewrite<'a>(expr: &mut Expr<'a>, names: Names<'_, 'a>, rolled: usize) -> Result<(), SqlError> {
+    let is_rolled = |key: usize| key >= names.keys.len() - rolled;
+    match &mut expr.kind {
         ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => return Ok(()),
-        ExprKind::Window { .. } => {
-            return Err(SqlError::unsupported(
-                "Window functions are not supported together with WITH ROLLUP",
-                Some(expr.span),
-            ));
-        }
         ExprKind::FuncCall { name, args } if name.eq_ignore_ascii_case("GROUPING") => {
-            let mut bits = 0i128;
-            for (i, arg) in args.iter().enumerate() {
-                let Some(is_rolled) = rolled_key(arg) else {
-                    return Err(SqlError::new(
-                        ErrorCategory::TypeError,
-                        3602,
-                        "HY000",
-                        format!(
-                            "Argument #{} of GROUPING function is not in GROUP BY",
-                            i + 1
-                        ),
-                        Some(arg.span),
-                    ));
-                };
-                bits = (bits << 1) | i128::from(is_rolled);
+            if args.iter().any(|a| matches!(a.kind, ExprKind::IntLit(_))) {
+                // Validation reports it.
+                return Ok(());
             }
             if args.is_empty() || args.len() > 63 {
                 return Err(SqlError::syntax(
@@ -128,20 +158,202 @@ fn rewrite<'a>(expr: &mut Expr<'a>, keys: &[Expr<'a>], rolled: usize) -> Result<
                     Some(expr.span),
                 ));
             }
+            let mut bits = 0i128;
+            for i in 0..args.len() {
+                let Some(key) = names.key_or_alias(&args[i]) else {
+                    // It may not be a column at all, so validation gets to see it.
+                    *args = vec![args.swap_remove(i)];
+                    *name = Cow::Owned(format!("{NOT_A_KEY}{}", i + 1));
+                    return Ok(());
+                };
+                bits = (bits << 1) | i128::from(is_rolled(key));
+            }
             expr.kind = ExprKind::IntLit(bits);
             return Ok(());
         }
         _ => {}
     }
-    match rolled_key(expr) {
+    match names.key(expr).map(is_rolled) {
         Some(true) => {
             expr.kind = ExprKind::NullLit;
             Ok(())
         }
         // `-a` keeps its value at a level that groups by it and leaves out `a`.
         Some(false) => Ok(()),
-        None => expr.for_each_child_mut(&mut |child| rewrite(child, keys, rolled)),
+        None => expr.for_each_child_mut(&mut |child| rewrite(child, names, rolled)),
     }
+}
+
+/// Replaces the parts of `expr` that need the grouped rows by columns of a derived table, whose
+/// select list `columns` becomes.
+fn lift<'a>(expr: &mut Expr<'a>, columns: &mut Vec<Expr<'a>>) {
+    if expr_has_window(expr) {
+        let Ok(()) = expr.for_each_child_mut(&mut |child| {
+            lift(child, columns);
+            Ok::<(), std::convert::Infallible>(())
+        });
+        return;
+    }
+    let needs_rows = scan::expr_any(expr, &|kind| {
+        matches!(
+            kind,
+            ExprKind::Column { .. }
+                | ExprKind::Aggregate { .. }
+                | ExprKind::GroupConcat { .. }
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Exists { .. }
+                | ExprKind::InSubquery { .. }
+                | ExprKind::QuantifiedSubquery { .. }
+        ) || matches!(kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("GROUPING"))
+    });
+    // The offset of `LAG` and the like have to stay constants.
+    if !needs_rows {
+        return;
+    }
+    let known = columns.iter().position(|column| same_expr(column, expr));
+    let at = known.unwrap_or_else(|| {
+        columns.push(expr.clone());
+        columns.len() - 1
+    });
+    expr.kind = ExprKind::Column {
+        schema: None,
+        table: Some(ident(ROLLED, expr.span)),
+        column: ident(at.to_string(), expr.span),
+    };
+}
+
+/// The name of the derived table of [`below_windows`].
+const ROLLED: &str = "rollup";
+
+fn ident<'a>(name: impl Into<Cow<'a, str>>, span: Span) -> Ident<'a> {
+    Ident {
+        name: name.into(),
+        quoted: true,
+        span,
+    }
+}
+
+/// `stmt` with the rollup in a derived table, if window functions work on its rows.
+pub(super) fn below_windows<'a>(
+    stmt: &SelectStmt<'a>,
+    is_correlated: bool,
+) -> Result<Option<SelectStmt<'a>>, SqlError> {
+    let selects_window = stmt.projection.iter().any(
+        |item| matches!(item, SelectProjectionItem::Expr { expr, .. } if expr_has_window(expr)),
+    );
+    if !selects_window && !stmt.order_by.iter().any(|o| expr_has_window(&o.expr)) {
+        return Ok(None);
+    }
+    check_positions(stmt)?;
+    let keys = group_keys(stmt);
+    let mut columns = Vec::new();
+    let mut query = stmt.clone();
+    for item in &mut query.projection {
+        let SelectProjectionItem::Expr {
+            expr,
+            alias,
+            raw_text,
+        } = item
+        else {
+            continue;
+        };
+        let span = expr.span;
+        let name = match &expr.kind {
+            ExprKind::Column { column, .. } => column.name.clone(),
+            _ => raw_text.clone(),
+        };
+        lift(expr, &mut columns);
+        if alias.is_none() && !expr_has_window(expr) {
+            *alias = Some(ident(name, span));
+        }
+    }
+    for order in &mut query.order_by {
+        if output_index(stmt, &order.expr).is_none() {
+            lift(&mut order.expr, &mut columns);
+        }
+    }
+    let mut having = stmt.having.clone();
+    if let Some(having) = &mut having {
+        name_items(having, stmt, &keys)?;
+    }
+    let span = stmt.group_by[0].span;
+    if columns.is_empty() {
+        columns.push(Expr {
+            kind: ExprKind::IntLit(1),
+            span,
+        });
+    }
+    let rolled = SelectStmt {
+        projection: (0..)
+            .zip(columns)
+            .map(|(at, expr): (usize, _)| SelectProjectionItem::Expr {
+                alias: Some(ident(at.to_string(), expr.span)),
+                expr,
+                raw_text: Cow::Borrowed(""),
+            })
+            .collect(),
+        ctes: Vec::new(),
+        distinct: false,
+        group_by: keys,
+        having,
+        order_by: Vec::new(),
+        limit: None,
+        lock: None,
+        lock_of: Vec::new(),
+        into: Vec::new(),
+        outfile: None,
+        calc_found_rows: false,
+        ..stmt.clone()
+    };
+    Ok(Some(SelectStmt {
+        from: Some(TableRef {
+            source: TableSource::Derived(Box::new(QueryBody::Select(Box::new(rolled)))),
+            alias: Some(ident(ROLLED, span)),
+            lateral: is_correlated,
+            index_hints: Vec::new(),
+            span,
+        }),
+        joins: Vec::new(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        rollup: false,
+        ..query
+    }))
+}
+
+/// Replaces the aliases of select items in `HAVING` by the items.
+fn name_items<'a>(
+    expr: &mut Expr<'a>,
+    stmt: &SelectStmt<'a>,
+    keys: &[Expr<'a>],
+) -> Result<(), SqlError> {
+    match &expr.kind {
+        ExprKind::Column { column, .. } if !keys.iter().any(|key| same_expr(key, expr)) => {
+            let item = output_index(stmt, expr).map(|at| &stmt.projection[at]);
+            if let Some(SelectProjectionItem::Expr { expr: item, .. }) = item {
+                if expr_has_window(item) {
+                    return Err(SqlError::alias_of_window(&column.name, Some(expr.span)));
+                }
+                expr.kind = item.kind.clone();
+            }
+            Ok(())
+        }
+        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } => Ok(()),
+        _ => expr.for_each_child_mut(&mut |child| name_items(child, stmt, keys)),
+    }
+}
+
+/// Error 1054 if a number in `ORDER BY` is not the position of a select item.
+fn check_positions(stmt: &SelectStmt<'_>) -> Result<(), SqlError> {
+    for order in &stmt.order_by {
+        if let ExprKind::IntLit(position) = order.expr.kind {
+            let (items, span) = (stmt.projection.len(), order.expr.span);
+            let position = u64::try_from(position).unwrap_or(0);
+            position_index(position, items, "order clause", span)?;
+        }
+    }
+    Ok(())
 }
 
 /// `stmt` grouping by all but the last `rolled` keys, without what applies to the merged rows.
@@ -158,17 +370,92 @@ fn level<'a>(
     query.group_by = keys[..keys.len() - rolled].to_vec();
     for item in &mut query.projection {
         if let SelectProjectionItem::Expr { expr, .. } = item {
-            rewrite(expr, keys, rolled)?;
+            let names = Names {
+                keys,
+                aliased: None,
+            };
+            rewrite(expr, names, rolled)?;
         }
     }
     if let Some(having) = &mut query.having {
-        rewrite(having, keys, rolled)?;
+        let names = Names {
+            keys,
+            aliased: Some(stmt),
+        };
+        rewrite(having, names, rolled)?;
     }
     Ok(query)
 }
 
-/// `stmt` with the columns that its `*` stand for, as they are keys that subtotals leave out.
-pub(super) fn expand_wildcards<'a, 'b>(
+/// Names the table of each key that is a column of `FROM`, although a select item has its name.
+#[allow(clippy::too_many_arguments)]
+fn qualify_keys<'a, 'b>(
+    store: &QueryStore<'_>,
+    stmt: Cow<'b, SelectStmt<'a>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Cow<'b, SelectStmt<'a>> {
+    let is_ambiguous = |key: &Expr<'a>| {
+        matches!(key.kind, ExprKind::Column { .. })
+            && output_index(&stmt, key).is_some_and(|at| {
+                matches!(&stmt.projection[at], SelectProjectionItem::Expr { expr, .. }
+                    if !same_expr(key, expr))
+            })
+    };
+    let ambiguous: Vec<usize> = (0..stmt.group_by.len())
+        .filter(|&i| is_ambiguous(&stmt.group_by[i]))
+        .collect();
+    if ambiguous.is_empty() {
+        return stmt;
+    }
+    let mut stmt = stmt.into_owned();
+    for i in ambiguous {
+        let only_this = SelectStmt {
+            projection: vec![SelectProjectionItem::Expr {
+                expr: stmt.group_by[i].clone(),
+                alias: None,
+                raw_text: Cow::Borrowed(""),
+            }],
+            distinct: false,
+            group_by: Vec::new(),
+            rollup: false,
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            ..stmt.clone()
+        };
+        let column = infer_select_columns(store, &only_this, ctx, params, outer, ctes, depth);
+        if let (Ok(columns), ExprKind::Column { table, column, .. }) =
+            (column, &mut stmt.group_by[i].kind)
+            && let [found] = &*columns
+        {
+            *table = Some(ident(found.meta.table.clone(), column.span));
+        }
+    }
+    Cow::Owned(stmt)
+}
+
+/// `stmt` with the columns that its `*` stand for, as they are keys that subtotals leave out,
+/// and with keys that do not depend on the select list.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_names<'a, 'b>(
+    store: &QueryStore<'_>,
+    stmt: &'b SelectStmt<'a>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+) -> Result<Cow<'b, SelectStmt<'a>>, SqlError> {
+    let stmt = expand_wildcards(store, stmt, ctx, params, outer, ctes, depth)?;
+    Ok(qualify_keys(store, stmt, ctx, params, outer, ctes, depth))
+}
+
+/// `stmt` with the columns that its `*` stand for.
+fn expand_wildcards<'a, 'b>(
     store: &QueryStore<'_>,
     stmt: &'b SelectStmt<'a>,
     ctx: EvalCtx<'_>,
@@ -201,11 +488,7 @@ pub(super) fn expand_wildcards<'a, 'b>(
             limit: None,
             ..stmt.clone()
         };
-        let ident = |name: String| Ident {
-            name: Cow::Owned(name),
-            quoted: true,
-            span: *span,
-        };
+        let ident = |name: String| ident(name, *span);
         let columns = infer_select_columns(store, &only_this, ctx, params, outer, ctes, depth)?;
         // A column of `USING` is not that of one table, so `*` names a table only if it has to.
         let is_unique = |name: &str| {
@@ -237,11 +520,16 @@ pub(super) fn expand_wildcards<'a, 'b>(
 
 /// The statement as type checking sees it: the most detailed level.
 pub(super) fn detail_level<'a>(stmt: &SelectStmt<'a>) -> Result<SelectStmt<'a>, SqlError> {
+    check_positions(stmt)?;
     let keys = group_keys(stmt);
     let mut query = level(stmt, &keys, 0)?;
     query.order_by = stmt.order_by.clone();
+    let names = Names {
+        keys: &keys,
+        aliased: Some(stmt),
+    };
     for order in &mut query.order_by {
-        rewrite(&mut order.expr, &keys, 0)?;
+        rewrite(&mut order.expr, names, 0)?;
     }
     query.limit = stmt.limit;
     Ok(query)
@@ -285,7 +573,13 @@ pub(super) fn execute(
     depth: usize,
 ) -> Result<QueryRows, SqlError> {
     let outer = outer_ctx.map(OuterScope::Ctx);
-    let stmt = &*expand_wildcards(store, stmt, ctx, params, outer.as_ref(), ctes, depth)?;
+    let stmt = &*resolve_names(store, stmt, ctx, params, outer.as_ref(), ctes, depth)?;
+    if let Some(query) = below_windows(stmt, outer.is_some())? {
+        return execute_select_inner(
+            store, &query, ctx, params, outer_ctx, ctes, depth, false, None,
+        );
+    }
+    check_positions(stmt)?;
     let keys = group_keys(stmt);
     let limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     // Where each `ORDER BY` value comes from: an output column, or one of `computed`.
@@ -324,7 +618,11 @@ pub(super) fn execute(
         let mut hidden = keys[..grouped].to_vec();
         for expr in &computed {
             let mut expr = expr.clone();
-            rewrite(&mut expr, &keys, rolled)?;
+            let names = Names {
+                keys: &keys,
+                aliased: Some(stmt),
+            };
+            rewrite(&mut expr, names, rolled)?;
             hidden.push(expr);
         }
         let hidden_count = hidden.len();

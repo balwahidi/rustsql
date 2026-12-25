@@ -199,7 +199,7 @@ impl<'e> Projection<'e> {
     fn of_rows(compiler: &Compiler<'e>, output: Output<'e>) -> Option<Self> {
         let Output { stmt, order, .. } = output;
         if let Some(having) = &stmt.having
-            && !is_per_row(having)
+            && !(is_per_row(having) && compiler.has_columns_of(having))
         {
             return None;
         }
