@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,477 tests in 108 binaries, none ignored, debug build, 2026-12-25.
+The full suite passes on Linux: 1,479 tests in 108 binaries, none ignored, debug build, 2026-12-25.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -225,8 +225,8 @@ geometric mean is 0.66.
 | one row by key, join of a few rows by key | 1.05-1.15x |
 
 The profile of the update is flat: no function takes more than 8% of it (`malloc`). The reads by key spend
-their time on allocations and on parsing and planning each statement again; the copy of
-the `TableSchema` of each table is the largest part that could go. A digest is made before the reply is
+their time on allocations and on parsing and planning each statement again; the names of
+the result columns, copied twice for each statement, are the largest part that could go. A digest is made before the reply is
 sent, so that the statistics are there when the client has its answer.
 
 With 8 and 32 connections, reads by key reach 0.8-1.0 of MySQL's rate, updates of one row 1.0-1.2, and
@@ -240,7 +240,11 @@ are in the cache. But compare the time as well. A value that is written in
 small pieces and read back in larger ones stalls the processor, and no count shows it.
 
 Rows of a simple `SELECT` leave while the scan runs (`src/row_stream.rs`), but not over TLS and not for
-prepared statements. Link-time optimization was measured: no gain overall, 2.5 times the build time.
+prepared statements. The release profile builds the server as one unit with link-time optimization
+(`Cargo.toml`): 4-10% faster for most statements, and never clearly slower, with the two builds
+interleaved and also with their ports and data swapped. An earlier measurement had found no gain. A
+build takes about 6 minutes on 4 cores, not 2. For experiments, `CARGO_PROFILE_RELEASE_LTO=false` and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` give the short build; compare only builds of the same kind.
 Not tried: the faster hash in `src/hash_join.rs`, parallel scans. An insert changes the
 counters of its table in the stored catalog in place (`src/storage/catalog_patch.rs`), and encodes the
 whole catalog only if the root of an index moved or the stored bytes are not the expected ones.
