@@ -53,7 +53,7 @@ impl StmtEnv {
         auto_inc_offset: 1,
         now_us: 0,
         time_truncate: false,
-        group_concat_max_len: 1024 * 1024,
+        group_concat_max_len: 1024,
         invisible_indexes: false,
         stored_expression: false,
         new_view: false,

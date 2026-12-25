@@ -624,7 +624,7 @@ impl<'a> Parser<'a> {
                 Ok(None)
             };
         }
-        let query = self.parse_query_body()?;
+        let query = self.parse_main_query()?;
         Ok(Some(Box::new(CreateSource { mode, query })))
     }
 

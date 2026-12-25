@@ -261,3 +261,36 @@ fn a_prefix_primary_key_survives_a_restart_and_a_dump() {
     assert_eq!(rows(s, "SELECT * FROM t ORDER BY a"), "abc1,1;def1,2");
     assert_eq!(error(s, "INSERT INTO t VALUES ('ABCx', 3)").0, 1062);
 }
+
+#[test]
+fn a_name_that_is_taken_is_found_before_a_wrong_column() {
+    on_each_backend("taken_name", |s| {
+        run(
+            s,
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(20), KEY k (a))",
+        );
+        for (parts, code) in [
+            ("(nosuch)", 1061),
+            ("(b(30))", 1061),
+            ("(a, a)", 1061),
+            ("((JSON_EXTRACT(b, '$.a')))", 1061),
+            ("((nosuch + 1))", 1054),
+            ("((RAND()))", 3758),
+            ("((a))", 3762),
+        ] {
+            for sql in [
+                format!("CREATE INDEX k ON t {parts}"),
+                format!("ALTER TABLE t ADD INDEX k {parts}"),
+            ] {
+                assert_eq!(error(s, &sql).0, code, "{sql}");
+            }
+        }
+        assert_eq!(error(s, "CREATE FULLTEXT INDEX k ON t (a)").0, 1061);
+        assert_eq!(error(s, "CREATE INDEX `PRIMARY` ON t (nosuch)").0, 1280);
+        assert_eq!(error(s, "CREATE INDEX n ON t (nosuch)").0, 1072);
+        assert_eq!(
+            error(s, "CREATE TABLE u (a INT, KEY k (a), KEY k (nosuch))").0,
+            1061
+        );
+    });
+}

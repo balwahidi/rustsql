@@ -1,0 +1,108 @@
+# Settings that are out of range, which only STRICT_ALL_TABLES refuses.
+SET sql_mode='STRICT_ALL_TABLES'
+SET default_week_format = 8
+! 1231 42000 Variable 'default_week_format' can't be set to the value of '8'
+SET default_week_format = -1
+! 1231 42000 Variable 'default_week_format' can't be set to the value of '-1'
+SET div_precision_increment = 99
+! 1231 42000 Variable 'div_precision_increment' can't be set to the value of '99'
+SET group_concat_max_len = 3
+! 1231 42000 Variable 'group_concat_max_len' can't be set to the value of '3'
+SET group_concat_max_len = -1
+! 1231 42000 Variable 'group_concat_max_len' can't be set to the value of '-1'
+SET eq_range_index_dive_limit = 99999999999
+! 1231 42000 Variable 'eq_range_index_dive_limit' can't be set to the value of '99999999999'
+SET SESSION wait_timeout = 0
+! 1231 42000 Variable 'wait_timeout' can't be set to the value of '0'
+SET auto_increment_increment = 0
+! 1231 42000 Variable 'auto_increment_increment' can't be set to the value of '0'
+SET auto_increment_increment = 70000
+! 1231 42000 Variable 'auto_increment_increment' can't be set to the value of '70000'
+SET optimizer_search_depth = 100
+! 1231 42000 Variable 'optimizer_search_depth' can't be set to the value of '100'
+SET timestamp = -1
+! 1231 42000 Variable 'timestamp' can't be set to the value of '-1'
+SELECT @@default_week_format, @@div_precision_increment, @@group_concat_max_len, @@auto_increment_increment
+= 0 | 4 | 1024 | 1
+SET sql_mode='STRICT_TRANS_TABLES'
+SET default_week_format = 8
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect default_week_format value: '8'
+SET default_week_format = -1
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect default_week_format value: '-1'
+SET div_precision_increment = 99
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect div_precision_increment value: '99'
+SET group_concat_max_len = 3
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect group_concat_max_len value: '3'
+SET group_concat_max_len = -1
+SET eq_range_index_dive_limit = 99999999999
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect eq_range_index_dive_limit value: '99999999999'
+SET SESSION wait_timeout = 0
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect wait_timeout value: '0'
+SET auto_increment_increment = 0
+SET auto_increment_increment = 70000
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect auto_increment_increment value: '70000'
+SET optimizer_search_depth = 100
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect optimizer_search_depth value: '100'
+SELECT @@default_week_format, @@div_precision_increment, @@group_concat_max_len, @@auto_increment_increment
+= 0 | 30 | 4 | 65535
+SET sql_mode='STRICT_TRANS_TABLES'
+SET lock_wait_timeout = 0
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect lock_wait_timeout value: '0'
+SELECT @@lock_wait_timeout
+= 1
+SET lock_wait_timeout = 99999999999
+SHOW WARNINGS
+= Warning | 1292 | Truncated incorrect lock_wait_timeout value: '99999999999'
+SELECT @@lock_wait_timeout
+= 31536000
+SET innodb_lock_wait_timeout = 0
+SELECT @@innodb_lock_wait_timeout
+= 1
+SET innodb_lock_wait_timeout = 99999999999
+SELECT @@innodb_lock_wait_timeout
+= 1073741824
+SET cte_max_recursion_depth = -1
+SELECT @@cte_max_recursion_depth
+= 0
+SET cte_max_recursion_depth = 99999999999
+SELECT @@cte_max_recursion_depth
+= 4294967295
+SET max_execution_time = -1
+SELECT @@max_execution_time
+= 0
+SET max_execution_time = 99999999999999
+SELECT @@max_execution_time
+= 99999999999999
+SET cte_max_recursion_depth = 1.5
+! 1232 42000 Incorrect argument type to variable 'cte_max_recursion_depth'
+SET cte_max_recursion_depth = '5'
+! 1232 42000 Incorrect argument type to variable 'cte_max_recursion_depth'
+SET cte_max_recursion_depth = NULL
+! 1232 42000 Incorrect argument type to variable 'cte_max_recursion_depth'
+SET cte_max_recursion_depth = ON
+! 1232 42000 Incorrect argument type to variable 'cte_max_recursion_depth'
+SET lock_wait_timeout = abc
+! 1232 42000 Incorrect argument type to variable 'lock_wait_timeout'
+SET max_execution_time = 1e3
+! 1232 42000 Incorrect argument type to variable 'max_execution_time'
+SET sort_buffer_size = 1
+SELECT @@sort_buffer_size
+= 32768
+SET sort_buffer_size = '1M'
+! 1232 42000 Incorrect argument type to variable 'sort_buffer_size'
+SET cte_max_recursion_depth = b'101'
+! 1232 42000 Incorrect argument type to variable 'cte_max_recursion_depth'
+SET cte_max_recursion_depth = 0x05
+! 1232 42000 Incorrect argument type to variable 'cte_max_recursion_depth'
+SET cte_max_recursion_depth = TRUE
+SELECT @@cte_max_recursion_depth
+= 1

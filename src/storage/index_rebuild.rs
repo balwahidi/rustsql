@@ -12,6 +12,9 @@ pub(super) const INDEX_KEY_REVISION: u32 = 4;
 
 /// The same for the keys of texts with a collation that does not compare bytes, in all indexes and
 /// primary keys: [`Collation::sort_key`], [`text_key`] and the words of full-text indexes.
+/// A primary key with a prefix is a unique index here, and no database with one has keys below
+/// revision 1. Whoever raises this has to keep one whose keys became too long, as
+/// [`repeated_keys`] does for other primary keys: `rebuild_tree` would drop it.
 pub(super) const TEXT_KEY_REVISION: u32 = 1;
 
 /// Rows that are read or written at a time.

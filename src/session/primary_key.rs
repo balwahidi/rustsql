@@ -219,9 +219,25 @@ pub(super) fn check_index_visibility(
     Ok(())
 }
 
+/// The parts of a new index, its columns and its name. A name that is taken is found before a wrong
+/// column, but after an expression that no index can have.
+pub(super) fn named_index_parts(
+    schema: &TableSchema,
+    name: Option<&Ident<'_>>,
+    parts: Result<(Vec<IndexKeyPart>, Vec<usize>), SqlError>,
+) -> Result<(Vec<IndexKeyPart>, Vec<usize>, String), SqlError> {
+    let columns = match &parts {
+        Ok((_, columns)) => columns.as_slice(),
+        Err(error) if matches!(error.errno, 1054 | 3758 | 3762) => return Err(error.clone()),
+        Err(_) => &[],
+    };
+    let name = new_index_name(schema, name, columns)?;
+    parts.map(|(parts, columns)| (parts, columns, name))
+}
+
 /// The name of a new index on `columns`: the one that is written, or the next free one after the
 /// first column.
-pub(super) fn new_index_name(
+fn new_index_name(
     schema: &TableSchema,
     name: Option<&Ident<'_>>,
     columns: &[usize],

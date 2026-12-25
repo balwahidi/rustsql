@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use super::{Parser, to_legacy_charset};
-use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::ast::{BinaryOp, Expr, ExprKind, JoinClause, TableRef};
 use crate::catalog::legacy_charset;
 use crate::charset::Narrow;
 use crate::error::{ErrorCategory, Span, SqlError};
@@ -191,6 +191,15 @@ fn compare_rows<'a>(op: BinaryOp, pairs: Vec<(Expr<'a>, Expr<'a>)>, span: Span) 
             }
             out
         }
+    }
+}
+
+/// Whether `text` is a value of the temporal type `kind`.
+fn is_temporal(kind: &str, text: &str) -> bool {
+    match kind {
+        "DATE" => crate::types::parse_date_str(text).is_ok(),
+        "TIME" => crate::types::parse_time_str(text).is_ok(),
+        _ => crate::types::parse_datetime_str(text).is_ok(),
     }
 }
 
@@ -492,12 +501,7 @@ impl<'a> Parser<'a> {
         let TokenKind::StrLit(text) = token.kind else {
             unreachable!("peeked a string literal");
         };
-        let valid = match kind {
-            "DATE" => crate::types::parse_date_str(&text).is_ok(),
-            "TIME" => crate::types::parse_time_str(&text).is_ok(),
-            _ => crate::types::parse_datetime_str(&text).is_ok(),
-        };
-        if !valid {
+        if !is_temporal(kind, &text) {
             return Err(SqlError::new(
                 ErrorCategory::TypeError,
                 1525,
@@ -511,6 +515,46 @@ impl<'a> Parser<'a> {
             span: token.span,
         };
         Ok(Some(call(name, vec![arg], cover(start, token.span))))
+    }
+
+    /// `{d '2024-01-02'}`, `{t '10:11:12'}`, `{ts '2024-01-02 10:11:12'}`, `{fn NOW()}`. As in MySQL,
+    /// any other name, and a string that is no such value, just stand for the expression.
+    #[inline(never)]
+    pub(super) fn parse_odbc_escape(&mut self) -> Result<Expr<'a>, SqlError> {
+        let open = self.advance()?.span;
+        self.enter_nesting(open)?;
+        let name = self.parse_ident()?;
+        let inner = self.parse_expr();
+        self.leave_nesting();
+        let inner = inner?;
+        let close = self.expect_kind("'}'", |k| matches!(k, TokenKind::RBrace))?;
+        let (literal, kind) = match name.name.to_ascii_lowercase().as_str() {
+            "d" => ("DATE LITERAL", "DATE"),
+            "t" => ("TIME LITERAL", "TIME"),
+            "ts" => ("TIMESTAMP LITERAL", "DATETIME"),
+            _ => return Ok(inner),
+        };
+        if !matches!(&inner.kind, ExprKind::StrLit(text) if is_temporal(kind, text)) {
+            return Ok(inner);
+        }
+        self.grow(self.height)?;
+        Ok(call(literal, vec![inner], cover(open, close.span)))
+    }
+
+    /// `{oj t LEFT JOIN u ON ...}`.
+    pub(super) fn parse_odbc_join(
+        &mut self,
+    ) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>), SqlError> {
+        let open = self.advance()?.span;
+        if !self.consume_kw("OJ")? {
+            return Err(self.unexpected_token("OJ"));
+        }
+        self.enter_nesting(open)?;
+        let tables = self.parse_from_table_and_joins();
+        self.leave_nesting();
+        let tables = tables?;
+        self.expect_kind("'}'", |k| matches!(k, TokenKind::RBrace))?;
+        Ok(tables)
     }
 
     /// Character set introducers and `N'...'`.
@@ -621,17 +665,23 @@ impl<'a> Parser<'a> {
     }
 
     /// The text to store for the source between `start` and `end`. Stored SQL is read back with
-    /// `ANSI_QUOTES` and `PIPES_AS_CONCAT` off, so what depends on them is written out.
+    /// `ANSI_QUOTES` and `PIPES_AS_CONCAT` off, so what depends on them is written out. As in MySQL,
+    /// a `WEEK(d)` keeps the mode that it has now.
     pub(super) fn stored_text(&self, start: usize, end: usize) -> Cow<'a, str> {
         let source: &'a str = self.lexer.source();
         let text = source.get(start..end).unwrap_or("");
-        if !self.lexer.ansi_quotes() && !self.pipes_as_concat {
+        let mode = self.week_format.unwrap_or(0);
+        let weeks: Vec<_> = (self.weeks.iter())
+            .filter(|at| (start..end).contains(at))
+            .map(|at| (at - start, 0, format!(", {mode}")))
+            .collect();
+        if !self.lexer.ansi_quotes() && !self.pipes_as_concat && weeks.is_empty() {
             return Cow::Borrowed(text);
         }
         let mut lexer = Lexer::new(text, self.lexer.no_backslash_escapes())
             .with_ansi_quotes(self.lexer.ansi_quotes());
         // (position, length replaced, replacement), applied from the end.
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut edits: Vec<(usize, usize, String)> = weeks;
         for &(from, to) in &self.concat_chains {
             if from >= start && to <= end {
                 edits.push((from - start, 0, "concat(".to_owned()));

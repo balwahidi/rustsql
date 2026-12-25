@@ -1,0 +1,75 @@
+# WEEK and EXTRACT(WEEK ...) follow default_week_format.
+SELECT @@default_week_format
+= 0
+SELECT WEEK('2024-01-01'), WEEK('2023-01-01'), WEEK('2021-01-03'), WEEK('2024-12-30'), WEEK('2024-12-30',1), WEEKOFYEAR('2024-12-30'), YEARWEEK('2024-12-30')
+= 0 | 1 | 1 | 52 | 53 | 1 | 202452
+SET default_week_format = 1
+SELECT WEEK('2024-01-01'), WEEK('2023-01-01'), WEEK('2021-01-03'), WEEK('2024-12-30'), WEEK('2024-12-30',0), WEEKOFYEAR('2024-12-30'), YEARWEEK('2024-12-30'), WEEK('2024-12-30', NULL), YEARWEEK('2024-12-30', NULL)
+= 1 | 0 | 0 | 53 | 52 | 1 | 202452 | 52 | 202452
+SET default_week_format = 3
+SELECT WEEK('2024-01-01'), WEEK('2023-01-01'), WEEK('2021-01-03'), WEEK('2024-12-30'), WEEK('2024-12-30',0), DATE_FORMAT('2024-12-30','%U %u %V %v'), EXTRACT(WEEK FROM '2024-12-30')
+= 1 | 52 | 53 | 1 | 52 | 52 53 52 01 | 1
+SET default_week_format = 8
+! 1231 42000 Variable 'default_week_format' can't be set to the value of '8'
+SELECT @@default_week_format
+= 3
+SHOW WARNINGS
+SET default_week_format = -1
+! 1231 42000 Variable 'default_week_format' can't be set to the value of '-1'
+SELECT @@default_week_format
+= 3
+SET default_week_format = 7
+SELECT WEEK('2024-01-01'), WEEK('2023-01-01'), WEEK('2021-01-03'), WEEK('2024-12-30'), WEEK('2024-12-30', -1), WEEK('2024-12-30', 9), YEARWEEK('2024-12-30', 7)
+= 1 | 52 | 52 | 53 | 53 | 53 | 202453
+SET default_week_format = DEFAULT
+SELECT @@default_week_format, @@global.default_week_format
+= 0 | 0
+CREATE TABLE wk(id INT PRIMARY KEY, d DATE, w INT AS (WEEK(d)) STORED)
+CREATE TABLE wk(id INT PRIMARY KEY, d DATE, w INT AS (WEEK(d,3)) STORED, KEY((WEEK(d))))
+! 1050 42S01 Table 'wk' already exists
+CREATE TABLE wk(id INT PRIMARY KEY, d DATE, w INT AS (WEEK(d,3)) STORED)
+! 1050 42S01 Table 'wk' already exists
+INSERT INTO wk(id,d) VALUES (1,'2024-12-30'),(2,'2021-01-03')
+SET default_week_format = 1
+SELECT id, w, WEEK(d) FROM wk ORDER BY id
+= 1 | 52 | 53
+= 2 | 1 | 0
+SELECT id FROM wk WHERE WEEK(d) = 53 ORDER BY id
+= 1
+DROP TABLE wk
+SET default_week_format = 0
+SET default_week_format = 3
+CREATE TABLE wk(id INT PRIMARY KEY, d DATE, w INT AS (WEEK(d)) STORED, e INT AS (EXTRACT(WEEK FROM d)) STORED, v INT AS (EXTRACT(WEEK FROM d)))
+INSERT INTO wk(id,d) VALUES (1,'2024-12-30'),(2,'2021-01-03')
+SELECT id, d, w, e FROM wk ORDER BY id
+= 1 | 2024-12-30 | 1 | 1
+= 2 | 2021-01-03 | 53 | 53
+CREATE VIEW wv AS SELECT id, WEEK(d) w, EXTRACT(WEEK FROM d) e FROM wk
+SELECT * FROM wv
+= 1 | 1 | 1
+= 2 | 53 | 53
+SET default_week_format = 0
+SELECT id, d, w, e FROM wk ORDER BY id
+= 1 | 2024-12-30 | 1 | 1
+= 2 | 2021-01-03 | 53 | 53
+SELECT * FROM wv
+= 1 | 1 | 52
+= 2 | 53 | 1
+SELECT EXTRACT(WEEK FROM '2024-12-30'), EXTRACT(YEAR_MONTH FROM '2024-12-30')
+= 52 | 202412
+SET default_week_format = 5
+SELECT id, d, w, e FROM wk ORDER BY id
+= 1 | 2024-12-30 | 1 | 1
+= 2 | 2021-01-03 | 53 | 53
+SELECT * FROM wv
+= 1 | 1 | 53
+= 2 | 53 | 0
+SELECT id, EXTRACT(WEEK FROM d), WEEK(d) FROM wk
+= 1 | 53 | 53
+= 2 | 0 | 0
+UPDATE wk SET d = '2024-12-31' WHERE id = 1
+SELECT id, d, w, e FROM wk ORDER BY id
+= 1 | 2024-12-31 | 1 | 53
+= 2 | 2021-01-03 | 53 | 53
+DROP VIEW wv
+SET default_week_format = 3

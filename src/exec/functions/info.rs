@@ -17,6 +17,7 @@ fn described(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<(&'static str, i128)
             "DATABASE",
             "SCHEMA",
             "VERSION",
+            "ICU_VERSION",
         ]
         .iter()
         .any(|n| name.eq_ignore_ascii_case(n)),
@@ -106,6 +107,28 @@ fn last_insert_id(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'stat
     Ok(id.map_or(EvalValue::Null, |id| EvalValue::UInt(id as u64)))
 }
 
+fn thread_id(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {
+    let value = call.value(0)?;
+    let id = match &value {
+        EvalValue::Null => return Ok(EvalValue::Null),
+        EvalValue::Int(id) => *id,
+        EvalValue::UInt(id) => i128::from(*id),
+        // Other values are converted, for the warning, but name no connection.
+        value => {
+            call.integer(0, value);
+            return Ok(EvalValue::Null);
+        }
+    };
+    let config = call.ctx.config;
+    let lives = u32::try_from(id)
+        .is_ok_and(|id| id == config.connection_id || config.functions.has_connection(id));
+    Ok(if lives {
+        EvalValue::Int(id)
+    } else {
+        EvalValue::Null
+    })
+}
+
 const INFO: Function = Function {
     check_ok: false,
     collation: CollationRule::Text(|_| false),
@@ -156,6 +179,33 @@ pub(super) const FUNCTIONS: &[Function] = &[
             let rows = call.ctx.config.functions.found_rows();
             Ok(EvalValue::Int(i128::from(rows)))
         },
+        ..INFO
+    },
+    // The version of the library that MySQL matches regular expressions with; this server has its
+    // syntax.
+    Function {
+        names: &["ICU_VERSION"],
+        result: |_| Ok(text_result(false, 4, true)),
+        eval: |_| Ok(string_value(false, b"76.1".to_vec())),
+        ..INFO
+    },
+    // A connection has one thread, with the number of the connection.
+    Function {
+        names: &["PS_CURRENT_THREAD_ID"],
+        volatile: |_| true,
+        collation: CollationRule::Numeric,
+        result: |_| Ok(ResultType::new(ColumnType::BigIntUnsigned, false).len(20)),
+        eval: |call| Ok(EvalValue::Int(i128::from(call.ctx.config.connection_id))),
+        ..INFO
+    },
+    Function {
+        names: &["PS_THREAD_ID"],
+        min_args: 1,
+        max_args: 1,
+        volatile: |_| true,
+        collation: CollationRule::Numeric,
+        result: |_| Ok(ResultType::new(ColumnType::BigIntUnsigned, false).len(20)),
+        eval: thread_id,
         ..INFO
     },
     Function {
