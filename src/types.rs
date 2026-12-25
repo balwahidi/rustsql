@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::collation::Collation;
@@ -1424,6 +1425,16 @@ pub struct ColumnMeta {
     pub auto_increment: bool,
     /// Wire length of a result column, where it differs from the length of `col_type`.
     pub length: Option<u32>,
+    /// What a view tells about the table column that this one is, if there is anything to tell.
+    pub source: Option<Arc<ColumnSource>>,
+}
+
+/// Attributes of a table column that `INFORMATION_SCHEMA` shows for the column of a view, too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnSource {
+    pub comment: String,
+    /// The collation of a column whose character set is not `utf8mb4` or `binary`.
+    pub legacy_collation: Option<&'static str>,
 }
 
 impl PartialEq for ColumnMeta {
@@ -1476,6 +1487,7 @@ impl ColumnMeta {
             is_set: matches!(col_type, ColumnType::Set),
             auto_increment: false,
             length: None,
+            source: None,
         }
     }
 

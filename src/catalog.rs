@@ -32,11 +32,13 @@ use crate::storage::{
     TableLayoutMode, build_secondary_index_key_for_def, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime, format_time,
-    format_time_fsp, lob_type_name,
+    ColumnMeta, ColumnSource, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime,
+    format_time, format_time_fsp, lob_type_name,
 };
 
+mod charsets;
 mod table_extra;
+pub use charsets::{charset_max_bytes, charsets, collations};
 pub use table_extra::{
     IndexAlgorithm, IndexExtra, TableExtra, charset_has, legacy_charset, legacy_collation,
     legacy_max_bytes,
@@ -121,6 +123,56 @@ pub struct ColumnExtra {
     pub default_is_moment: bool,
     /// `ALTER COLUMN ... DROP DEFAULT` of a column that can be `NULL`: an `INSERT` has to name it.
     pub no_default: bool,
+}
+
+impl ColumnSource {
+    /// What there is to tell about `column`.
+    pub fn of(column: &ColumnDef) -> Option<Arc<Self>> {
+        let extra = column.extra.as_deref()?;
+        (!extra.comment.is_empty() || extra.legacy_collation.is_some()).then(|| {
+            Arc::new(Self {
+                comment: extra.comment.clone(),
+                legacy_collation: extra.legacy_collation,
+            })
+        })
+    }
+
+    /// What is left for a value of the column that is not the column itself.
+    pub fn of_value(&self) -> Option<Arc<Self>> {
+        self.legacy_collation.is_some().then(|| {
+            Arc::new(Self {
+                comment: String::new(),
+                legacy_collation: self.legacy_collation,
+            })
+        })
+    }
+
+    /// The attributes of a column that is made from this one.
+    pub fn to_extra(&self) -> ColumnExtra {
+        ColumnExtra {
+            comment: self.comment.clone(),
+            legacy_collation: self.legacy_collation,
+            ..ColumnExtra::default()
+        }
+    }
+}
+
+impl ColumnMeta {
+    pub fn comment(&self) -> &str {
+        self.source.as_ref().map_or("", |s| s.comment.as_str())
+    }
+
+    /// The character set and collation that MySQL names for a text column.
+    pub fn charset_and_collation(&self) -> (&'static str, &'static str) {
+        match self.source.as_ref().and_then(|s| s.legacy_collation) {
+            Some(legacy) => (charset_of(legacy), legacy),
+            None => {
+                let collation =
+                    Collation::from_wire_id(self.collation_id).unwrap_or(Collation::Utf8mb4Bin);
+                (collation.charset_name(), collation.name())
+            }
+        }
+    }
 }
 
 impl ColumnDef {
@@ -208,6 +260,11 @@ impl ColumnDef {
             Some(legacy) => (charset_of(legacy), legacy),
             None => (self.collation.charset_name(), self.collation.name()),
         }
+    }
+
+    /// The most bytes that a character of a text column takes.
+    pub fn char_bytes(&self) -> u32 {
+        charset_max_bytes(self.charset_and_collation().0)
     }
 
     /// Returns `true` when this column is a `VIRTUAL` or `STORED` generated column.
@@ -1325,6 +1382,32 @@ impl TableSchema {
         self.extra.as_ref().map_or("", |e| e.comment.as_str())
     }
 
+    /// The secondary indexes in the order in which MySQL lists them: unique keys first, of which
+    /// those without `NULL` and then those of whole columns, and full-text keys last. Keys with a
+    /// virtual column come after others of their kind.
+    pub fn indexes_as_listed(&self) -> Vec<&IndexDef> {
+        let mut indexes: Vec<&IndexDef> = self.indexes.iter().collect();
+        indexes.sort_by_key(|index| {
+            let part = |found: fn(&ColumnDef, Option<u32>) -> bool, of_expr| {
+                index.key_parts.iter().any(|part| match part {
+                    IndexKeyPart::Column {
+                        col_idx,
+                        prefix_len,
+                    } => found(&self.columns[*col_idx], *prefix_len),
+                    IndexKeyPart::Expr { .. } => of_expr,
+                })
+            };
+            (
+                index.is_fulltext(),
+                !index.unique,
+                index.unique && part(|column, _| !column.not_null, true),
+                index.unique && part(|_, prefix| prefix.is_some(), false),
+                part(|column, _| column.is_virtual(), true),
+            )
+        });
+        indexes
+    }
+
     /// The attributes of the index called `name` (`PRIMARY` for the primary key).
     pub fn index_extra(&self, name: &str) -> Option<&IndexExtra> {
         self.extra
@@ -1649,10 +1732,7 @@ impl TableSchema {
             lines.push(format!("  PRIMARY KEY {parts}"));
         }
         if include_secondary_indexes {
-            // MySQL lists unique keys first and full-text keys last.
-            let mut indexes: Vec<&IndexDef> = self.indexes.iter().collect();
-            indexes.sort_by_key(|i| (i.is_fulltext(), !i.unique));
-            for idx in indexes {
+            for idx in self.indexes_as_listed() {
                 let kind = if idx.is_fulltext() {
                     "FULLTEXT KEY"
                 } else if idx.unique {

@@ -9,6 +9,7 @@ pub(super) const BINARY_DEPRECATED: &str = "'BINARY as attribute of a type' is d
 pub(super) const NATIONAL_DEPRECATED: &str = "NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.";
 const UTF8MB3_DEPRECATED: &str =
     "'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead";
+const UTF8_ALIAS: &str = "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.";
 const WIDTH_DEPRECATED: &str =
     "Integer display width is deprecated and will be removed in a future release.";
 const ZEROFILL_DEPRECATED: &str = "The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.";
@@ -34,6 +35,22 @@ pub(super) struct TableOptions<'a> {
     collate: Option<(Cow<'a, str>, Span)>,
     /// An option that only describes MySQL's storage was given.
     storage: bool,
+}
+
+/// Warning 3778 about the collation `name`, if it is one of `utf8mb3`.
+fn deprecated_collation(name: &str) -> Option<&'static str> {
+    Some(match legacy_collation(name)?.0 {
+        "utf8mb3_general_ci" => {
+            "'utf8mb3_general_ci' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead."
+        }
+        "utf8mb3_unicode_ci" => {
+            "'utf8mb3_unicode_ci' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead."
+        }
+        "utf8mb3_bin" => {
+            "'utf8mb3_bin' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead."
+        }
+        _ => return None,
+    })
 }
 
 impl TableOptions<'_> {
@@ -467,7 +484,9 @@ impl<'a> Parser<'a> {
                 if matches!(self.current.kind, TokenKind::Eq) {
                     self.advance()?;
                 }
-                into.collate = Some(self.parse_word_or_str("collation name")?);
+                let (name, span) = self.parse_word_or_str("collation name")?;
+                self.warn_of_collation(&name);
+                into.collate = Some((name, span));
             } else if had_default {
                 return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
             } else {
@@ -481,14 +500,19 @@ impl<'a> Parser<'a> {
     pub(super) fn check_charset(&mut self, name: &str, span: Span) -> Result<String, SqlError> {
         let mut lower = name.to_ascii_lowercase();
         if lower == "utf8" {
+            self.ddl_warnings.push((3719, UTF8_ALIAS));
             "utf8mb3".clone_into(&mut lower);
-        }
-        if lower == "utf8mb3" {
+        } else if lower == "utf8mb3" {
             self.ddl_warnings.push((1287, UTF8MB3_DEPRECATED));
         } else if !["utf8mb4", "binary", "ascii", "latin1"].contains(&lower.as_str()) {
             return Err(SqlError::unknown_charset(name, Some(span)));
         }
         Ok(lower)
+    }
+
+    pub(super) fn warn_of_collation(&mut self, name: &str) {
+        let warning = deprecated_collation(name).map(|text| (3778, text));
+        self.ddl_warnings.extend(warning);
     }
 
     /// Whether a query comes next in parentheses, not a list of columns.
@@ -770,7 +794,9 @@ impl<'a> Parser<'a> {
                 if matches!(self.current.kind, TokenKind::Eq) {
                     self.advance()?;
                 }
-                options.collate = Some(self.parse_word_or_str("collation name")?);
+                let (name, span) = self.parse_word_or_str("collation name")?;
+                self.warn_of_collation(&name);
+                options.collate = Some((name, span));
             }
             let (collation, legacy) = options.collation()?;
             return Ok(Some(vec![AlterTableAction::ConvertToCharset {

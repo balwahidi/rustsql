@@ -392,7 +392,7 @@ fn derive_column(
         display_width: None,
         enum_values: Vec::new(),
         generated: None,
-        extra: None,
+        extra: meta.source.as_deref().map(|s| Box::new(s.to_extra())),
     };
     let default = expression_default(&column);
     DerivedColumn { column, default }
