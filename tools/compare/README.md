@@ -25,6 +25,7 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
 | `node fuzz.cjs --port 34100 --seed 1 --rounds 10 --queries 150 [--kinds join,sub]` | Random queries of every kind, with and without indexes |
 | `node idxfuzz.cjs --port 34100 --seed 1` | Random queries that can use an index |
 | `node joinfuzz.cjs --port 34100 [--before-port 34101] --seed 1` | Random joins; also compares with an older build on the second port |
+| `node dmlfuzz.cjs --port 34100 --seed 1 --rounds 10` | Random writes on tables with keys, foreign keys, `CHECK`, generated columns and triggers; compares errors, affected rows and contents after each statement, and shrinks what differs |
 | `node reduce.cjs --port 34100 fuzz_34100_1.jsonl` | Shrinks what `fuzz.cjs` found to the smallest queries that still differ |
 | `node matrix.cjs --port 34100 [--only between,in]` | Operators over every combination of operand types |
 | `node numfuzz.cjs 34100 1 20000` | Random numeric expressions |
