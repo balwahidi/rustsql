@@ -79,17 +79,12 @@ report and notes on how the code works are in `docs/audit/`.
 
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-- `JSON_TABLE`: 14 unusual conversions to `DATE`, `TIME` and `ENUM` differ, and a `DECIMAL` in the document
-  is rounded as a `DOUBLE`.
 
 - Lost files that are not noticed: with a WAL archive, a missing log opens at the last checkpoint if the
   archive holds nothing later; an older copy of the log of the same generation; an older database beside a
   later log without commits. A standby without `rustsql.auth` creates a new one, as at its first start.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
-
-- `group_concat_max_len` is 67,108,864 by default (MySQL: 1,024). `MIN(e) + 0` of an
-  `ENUM` gives the member's number; MySQL reads the text as a number and gives 0.
 
 - Not supported: `COM_CHANGE_USER` (`changeUser` in mysql2), zstd compression, `DIV` in an index expression.
 - A few parameters of prepared statements are described with another type than MySQL's: in subqueries of
@@ -119,11 +114,23 @@ report and notes on how the code works are in `docs/audit/`.
 - Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
   kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
 
+- Comparisons that differ (`COMPATIBILITY.md` has more): `ts IN (20240101, 'x')`; `n IN (SELECT 0x35 FROM t)`;
+  `COALESCE(date, time) = number`; `time BETWEEN 1.5 AND date`; `GREATEST` and `LEAST` of a date and a number;
+  `>= ALL` and `<= ANY` between numbers and strings; `1 NOT IN (text, LEAST(date, 1))`. 1267, 1525, 1253 and
+  3995 are missing in some mixed comparisons.
+- `MAX` of a `BIT` from a derived table, `BIT` in `ROLLUP`, `COALESCE(bit, text)` next to text and
+  `MAX(enum) OVER (ORDER BY enum)`. `HAVING` on a grouped expression with `ROLLUP` can give 1054.
+- `UPDATE ... JOIN` with several matches for a row can take another match than MySQL.
+- `CREATE TABLE ... SELECT` of a long `GROUP_CONCAT` or XML gives `text` or `blob`, not the longer types.
+- `REGEXP` has no `\X`, `\N{}` or `(?w)`. `DECIMAL` results above 67 digits and literals of 68 to 81 digits.
+
 ## Not a problem
 
+- MySQL 8.4.10 gives wrong rows for a CTE with `INTERSECT` or `EXCEPT` that is read twice, `'0.00' INTERSECT
+  decimal` with a second column, a `SET` or `ENUM` `IN` a set operation, and `(s, enum) NOT IN (...)`.
 - `perf2.cjs` can print `RESULTS DIFFER` for `g by month` and `g rollup`: MySQL describes some integer
   columns as `INT` or `BIGINT` depending on whether it uses a temporary table. The values are equal.
-  For `g group_concat` it cuts the text at 1,024 bytes, and `j limit no sort` asks for no order.
+  `j limit no sort` asks for no order.
 - `SELECT id AS b ... FROM v GROUP BY b`, where the view or derived table `v` also has a column `b`:
   RustSQL groups by the column, as for a table and as MySQL documents. MySQL 8.4.10 gives the same
   warning (1052) for both but groups by the alias when `v` is a view.
@@ -160,9 +167,7 @@ encodes the whole catalog, though it writes only the pages that change.
 
 ## Missing against MySQL
 
-`ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, the GTID functions, and a few forms of
-`SQL_CALC_FOUND_ROWS`. `COMPATIBILITY.md` has the
-details.
+`COMPATIBILITY.md` has the list.
 
 ## Not done
 

@@ -15,6 +15,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - `CREATE SQL SECURITY INVOKER VIEW` was accepted but had no effect: such views read their tables with the rights of the administrator. They are now checked against the caller's rights. **Views created before the upgrade have lost the clause; create them again.**
 - **Accounts:** an account that relied on `GRANT OPTION` alone to give away rights it does not hold, or that wrote to tables whose rows its statements read without having `SELECT` on them, now gets an error as in MySQL.
 - A log that is older than the database or the WAL archive is refused.
+- **`group_concat_max_len` is 1,024 bytes by default, as in MySQL (it was 64 MiB).** Longer results of `GROUP_CONCAT` are cut with a warning, which is an error in a strict `INSERT` or `UPDATE`. Set the variable if you need more.
 - A database without its log is refused, unless the log is not needed or a WAL archive is configured. Restore a backup instead of copying `rustsql.db` alone.
 
 ### Added
@@ -23,6 +24,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - **SQL:** temporary tables, invisible columns, triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
 - **SQL that MySQL 8.4 has:** writing through views, subqueries in `ON DUPLICATE KEY UPDATE`, `FOR UPDATE` and `FOR SHARE` on views and with `OF`, `NOWAIT` and `SKIP LOCKED`, `DEFAULT (expr)` over other columns, `CHECK ... NOT ENFORCED`, and index keys of up to 3,072 bytes.
 - `DECIMAL` with up to 65 digits, 30 of them after the point.
+- **Functions:** `ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, `GTID_SUBSET` and `GTID_SUBTRACT`, lookahead, lookbehind and back references in `REGEXP`, `default_week_format`, `SQL_CALC_FOUND_ROWS` with `UNION`, and the ODBC forms `{d '...'}` and `{fn ...}`.
 - **Accounts:** the privileges of MySQL 8.4 down to single columns, `SET PASSWORD`, expired passwords, locked accounts and `SHOW CREATE USER`.
 - **Limits:** the memory of one query and of all queries together (`--max-query-memory-bytes`, `--max-total-query-memory-bytes`). `LOAD DATA` reads files of any size without holding them in memory.
 - **Protocol:** zlib compression, and MySQL's types for the parameters of prepared statements.
@@ -66,6 +68,8 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - `GROUP_CONCAT` and other functions over binary strings keep every byte, `ZEROFILL` columns keep their zeros in strings, and values are rounded to the fraction digits of `TIME(n)`, `DATETIME(n)` and `TIMESTAMP(n)`.
 - Types, scales and overflow errors of `DECIMAL` results, `AVG` of a wide `DECIMAL`, and `IF` and `UNION` of times and dates.
 - Comments, character sets and collations are listed as in MySQL, and `SHOW INDEX` uses MySQL's order.
+- `IF` and `CASE` that give a number next to a date lost rows, and so did `BETWEEN` on a `YEAR` column with a year of two digits.
+- Settings that are out of range are cut to it with a warning.
 - `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
 - `LOAD DATA LOCAL` treats bad values like `IGNORE`, and a failed `LOAD DATA` leaves user variables as they are.
 - `LIMIT` with `ORDER BY` on some indexes, binary keys of nine bytes, and `TIMESTAMP` values of rows that are not committed yet.
