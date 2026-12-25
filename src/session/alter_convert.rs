@@ -114,6 +114,7 @@ fn field_value<'v>(
             let number = match value {
                 Value::Float32(f) => JsonValue::Double(normalize_f64(f64::from(*f))),
                 Value::Float(f) => JsonValue::Double(*f),
+                Value::Decimal(d) => JsonValue::Double(d.to_f64()),
                 _ => return Ok(EvalValue::Json(Cow::Owned(value.to_string()))),
             };
             EvalValue::Json(Cow::Owned(number.to_canonical_string()))

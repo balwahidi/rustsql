@@ -57,6 +57,14 @@ report and notes on how the code works are in `docs/audit/`.
 - **A damaged last commit** (decided 2026-12-24): a power failure during the sync of the last commit can
   leave a hole with intact parts of that commit after it. As in InnoDB, the commit is dropped, the server
   starts and the log says so. Damage followed by a later transaction is still refused.
+- **Column flags in the catalog.** Section `0x0080` holds flags of columns (1 invisible, 2 the default reads
+  columns, 4 the default is a moment, 8 no default, 16 long keys) and the checks that are not enforced.
+  `TIMESTAMP` defaults without flag 4 come from older databases and stay local times. Every new section
+  must also be in `CATALOG_SECTIONS` (`src/storage/build_format.rs`).
+- **Long keys.** A B+ tree page holds up to 3,900 bytes of a key, the rest is a tail outside of it; a key
+  has at most 7,168 bytes. Pages with tails carry leaf flag 2 or the internal bit `0x8000`.
+- **Text keys.** When a collation sorts differently, raise `TEXT_KEY_REVISION` (catalog section `0x0100`);
+  all text keys are then built again at the first start (`src/storage/index_rebuild.rs`).
 - **Computed index keys** (decided by the owner): when a fix gives an expression another result, raise
   `INDEX_KEY_REVISION` in `src/storage/index_rebuild.rs`. The indexes on expressions and `VIRTUAL`
   columns of older databases are then built again once, when the database is first opened for writing or
@@ -71,10 +79,6 @@ report and notes on how the code works are in `docs/audit/`.
 - If saving a change of the accounts fails, it stays in memory (found by reading, not reproduced).
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-- `GROUP_CONCAT` damages binary strings that are not valid UTF-8. A computed binary string that is valid
-  UTF-8 counts and changes case as characters (`UPPER(CONCAT(x, s))`).
-- `ZEROFILL` columns lose their zeros in string functions.
-  `d BETWEEN COALESCE(y, y) AND '2025-01-01'` with a `YEAR` column `y` gives 0, MySQL 1.
 - `JSON_TABLE`: 14 unusual conversions to `DATE`, `TIME` and `ENUM` differ, and a `DECIMAL` in the document
   is rounded as a `DOUBLE`.
 
@@ -83,14 +87,9 @@ report and notes on how the code works are in `docs/audit/`.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
 
-- `STR_TO_DATE` with a format that is constant but not a literal (`CONCAT('%Y-%m-%d')`) gives a
-  `DATETIME`, MySQL a `DATE`; two equal warnings of one row are given once.
-- A time in a user variable or parameter has no type, so a string column gets six digits or none of its
-  fraction. Generated string columns and indexes keep that form too, because their keys depend on it.
 - `UPDATE IGNORE` with a `BEFORE` trigger that sets a `NOT NULL` column to `NULL` gives an error.
 - Warnings of statements inside a trigger are shown after the statement that fired it.
 - Parameters in comparisons, `VALUES` and `LIMIT` are described as strings to a prepared statement.
-- `IF(c, datetime, time)` and a `UNION` of both give the text of each, not a common `DATETIME`.
 - `group_concat_max_len` is 67,108,864 by default (MySQL: 1,024). `MIN(e) + 0` of an
   `ENUM` gives the member's number; MySQL reads the text as a number and gives 0.
 - A replica that is newer than its primary reads computed indexes with the old keys until it is
@@ -140,9 +139,8 @@ encodes the whole catalog, though it writes only the pages that change.
 
 ## Missing against MySQL
 
-Comments in some `INFORMATION_SCHEMA` tables, `DECIMAL` beyond
-38 digits, `ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, the GTID
-functions, full `SHOW CHARACTER SET`, `UPDATE t SET id = id + 1` in MySQL's row order (`1062`),
+`ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, the GTID
+functions, `UPDATE t SET id = id + 1` in MySQL's row order (`1062`),
 multi-table `IGNORE`, `SQL_CALC_FOUND_ROWS` with `UNION`. `COMPATIBILITY.md` has the
 details.
 

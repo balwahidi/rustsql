@@ -75,7 +75,7 @@ use crate::ast::{
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, IndexKeyPart, Table, TableSchema, ViewDef,
-    encode_storage_table_key, is_reserved_database_name, resolve_database_in_set,
+    encode_storage_table_key, is_reserved_database_name, legacy_collation, resolve_database_in_set,
     resolve_table_key_in_map,
 };
 use crate::collation::{
@@ -125,14 +125,14 @@ use crate::storage::{
     build_secondary_index_key_for_def, encode_raw_pk, encode_raw_pk_val, text_key,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, F32_TEXT_WIDTH, F64_COLUMN_TEXT_WIDTH, F64_TEXT_WIDTH,
-    LOB_LONG, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MICROS_PER_DAY, MICROS_PER_SEC,
-    QueryOutput, TriBool, Value, bit_to_be_bytes, compare_u64_f64, datetime_to_ymdhms_us,
-    days_in_month, days_to_ymd, format_date, format_datetime, format_f32, format_f32_width,
-    format_f64, format_f64_width, format_time, lob_max_bytes, normalize_f32, normalize_f64,
-    parse_date_str, parse_datetime_str, parse_time_str, pow10_i128, sql_cmp_values_with_collation,
-    time_to_parts, truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days,
-    ymdhms_us_to_datetime,
+    ColumnMeta, ColumnSource, ColumnType, DecimalVal, F32_TEXT_WIDTH, F64_COLUMN_TEXT_WIDTH,
+    F64_TEXT_WIDTH, LOB_LONG, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MICROS_PER_DAY,
+    MICROS_PER_SEC, QueryOutput, TriBool, Value, bit_to_be_bytes, compare_u64_f64,
+    datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date, format_datetime, format_f32,
+    format_f32_width, format_f64, format_f64_width, format_time, lob_max_bytes, normalize_f32,
+    normalize_f64, parse_date_str, parse_datetime_str, parse_time_str, pow10_i128,
+    sql_cmp_values_with_collation, time_to_parts, truncate_datetime_us_to_fsp,
+    truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 use crate::user_vars::UserVars;
 
@@ -259,7 +259,10 @@ pub struct EvalCtx<'a> {
 
 #[inline]
 pub(crate) fn session_connection_collation(ctx: EvalCtx<'_>) -> Collation {
-    Collation::from_name(&ctx.config.collation_connection).unwrap_or(Collation::Utf8mb4Bin)
+    let name = &ctx.config.collation_connection;
+    Collation::from_name(name)
+        .or_else(|| legacy_collation(name).map(|(_, _, compares)| compares))
+        .unwrap_or(Collation::Utf8mb4Bin)
 }
 
 impl<'a> EvalCtx<'a> {
@@ -3651,7 +3654,7 @@ fn schema_from_column_metas(
                 _ => col.display_width,
             },
             enum_values: Vec::new(),
-            extra: None,
+            extra: col.source.as_deref().map(|s| Box::new(s.to_extra())),
             generated: None,
         });
     }
@@ -12611,7 +12614,39 @@ fn col_def_to_meta(
     ) {
         meta = meta.with_decimals(col.temporal_fsp);
     }
+    meta.source = ColumnSource::of(col);
     meta
+}
+
+/// What a view tells about `MIN` or `MAX` of a table column: the same as about the column.
+fn extreme_source(expr: &Expr<'_>, scope: Option<&QueryScope>) -> Option<Arc<ColumnSource>> {
+    let ExprKind::Aggregate {
+        func: AggFunc::Min | AggFunc::Max,
+        args,
+        ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    let ExprKind::Column {
+        schema,
+        table,
+        column,
+    } = &args.first()?.kind
+    else {
+        return None;
+    };
+    let scope = scope?;
+    let found =
+        scope.resolve_column_or_coalesced(schema.as_deref(), table.as_ref(), column, "field list");
+    match found.ok()? {
+        ResolvedCol::Physical {
+            table_idx,
+            local_idx,
+            ..
+        } => ColumnSource::of(&scope.tables[table_idx].schema.columns[local_idx]),
+        ResolvedCol::Coalesced(_) => None,
+    }
 }
 
 fn find_col_def_by_global(scope: &QueryScope, g_idx: usize) -> Option<(&BoundTable, &ColumnDef)> {
@@ -25841,6 +25876,7 @@ fn infer_select_columns(
                         m.name = out_name;
                         m.table = String::new();
                         m.schema = None;
+                        m.source = m.source.and_then(|s| s.of_value());
                         m.not_null = false;
                         m.primary_key = false;
                         (
@@ -25931,6 +25967,7 @@ fn infer_select_columns(
                                 .min(6),
                             );
                         }
+                        meta.source = extreme_source(expr, scope_ref);
                         (meta, is_untyped_null, derived_collation)
                     }
                 };

@@ -299,21 +299,22 @@ fn run_collation_sql_suite(session: &mut Session) {
     );
     assert_eq!(sch, vec![vec![Value::Text("utf8mb4_0900_ai_ci".into())]]);
 
-    assert_eq!(query_rows(session, "SHOW COLLATION").len(), 7);
-    assert_eq!(query_rows(session, "SHOW CHARACTER SET").len(), 2);
+    // Every collation and character set that the server accepts, as MySQL 8.4 lists its own.
+    assert_eq!(query_rows(session, "SHOW COLLATION").len(), 16);
+    assert_eq!(query_rows(session, "SHOW CHARACTER SET").len(), 5);
     assert_eq!(
         query_scalar(
             session,
             "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLLATIONS"
         ),
-        Value::BigInt(7)
+        Value::BigInt(16)
     );
     assert_eq!(
         query_scalar(
             session,
             "SELECT COUNT(*) FROM INFORMATION_SCHEMA.CHARACTER_SETS"
         ),
-        Value::BigInt(2)
+        Value::BigInt(5)
     );
 
     // Non-binary text PK preserves original casing via RowId layout!

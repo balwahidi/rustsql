@@ -8,15 +8,6 @@ const MAX_PARTS: usize = 16;
 /// The type of a string expression from this length on is `TEXT` or `BLOB`.
 const TEXT_CHARS: u32 = 513;
 
-/// The most bytes that a character of a text column takes.
-fn char_bytes(column: &ColumnDef) -> usize {
-    match column.charset_and_collation().0 {
-        "utf8mb4" => 4,
-        "utf8mb3" => 3,
-        _ => 1,
-    }
-}
-
 fn decimal_bytes(digits: usize) -> usize {
     digits / 9 * 4 + (digits % 9).div_ceil(2)
 }
@@ -55,8 +46,10 @@ fn part_bytes(schema: &TableSchema, part: &IndexKeyPart) -> usize {
             let column = &schema.columns[*col_idx];
             let length = |declared: u32| prefix_len.unwrap_or(declared) as usize;
             match column.col_type {
-                ColumnType::Char(n) | ColumnType::Varchar(n) => length(n) * char_bytes(column),
-                ColumnType::Text => length(u32::MAX) * char_bytes(column),
+                ColumnType::Char(n) | ColumnType::Varchar(n) => {
+                    length(n) * column.char_bytes() as usize
+                }
+                ColumnType::Text => length(u32::MAX) * column.char_bytes() as usize,
                 ColumnType::Binary(n) | ColumnType::VarBinary(n) => length(n),
                 ColumnType::Blob => length(u32::MAX),
                 fixed => fixed_bytes(fixed, column.temporal_fsp, column.enum_values.len()),
@@ -144,7 +137,7 @@ pub(crate) fn limit_index(
         let column = &schema.columns[*col_idx];
         let per_unit = match column.col_type {
             ColumnType::Blob | ColumnType::Binary(_) | ColumnType::VarBinary(_) => 1,
-            _ => char_bytes(column),
+            _ => column.char_bytes() as usize,
         };
         *prefix_len = Some((MAX_BYTES / per_unit) as u32);
         let warning = too_long(span);

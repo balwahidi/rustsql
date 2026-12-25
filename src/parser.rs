@@ -3442,6 +3442,7 @@ impl<'a> Parser<'a> {
                 col_charset = Some(("latin1".to_owned(), self.current.span));
             } else if self.consume_kw("COLLATE")? {
                 let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+                self.warn_of_collation(&coll_name);
                 let coll = match legacy_collation_of(&coll_name) {
                     Some((name, _, coll)) => {
                         legacy_collation = Some(name);

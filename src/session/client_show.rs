@@ -308,9 +308,9 @@ pub(super) fn add_static_information_schema(out: &mut BTreeMap<String, Table>) {
             &["RustSQL", "1.0", "ACTIVE", "STORAGE ENGINE"],
         ],
     );
-    let collations: Vec<[&str; 2]> = crate::collation::ALL_COLLATIONS
+    let collations: Vec<[&str; 2]> = crate::catalog::collations()
         .iter()
-        .map(|c| [c.name(), c.charset_name()])
+        .map(|c| [c.name, c.charset])
         .collect();
     let collations: Vec<&[&str]> = collations.iter().map(|c| c.as_slice()).collect();
     add(
