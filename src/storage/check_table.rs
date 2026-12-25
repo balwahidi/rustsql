@@ -252,7 +252,7 @@ mod tests {
         }
         BTree::drop_tree(&mut pager, old_root).unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
-        let entry = entries.get_mut(table).unwrap();
+        let entry = Arc::make_mut(entries.get_mut(table).unwrap());
         match position {
             None => entry.pk_index_root_page = root,
             Some(n) => entry.schema.indexes[n].root_page_id = root,

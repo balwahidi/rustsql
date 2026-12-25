@@ -3,6 +3,7 @@
 //! primary key for another unique index and use invisible indexes.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::table_extras::{Reader, put_text};
 use super::{CatalogEntry, StorageError};
@@ -30,12 +31,12 @@ fn flagged(schema: &TableSchema) -> impl Iterator<Item = (&str, u8)> {
         .filter(|&(_, flags)| flags != 0)
 }
 
-pub(super) fn any(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+pub(super) fn any(entries: &BTreeMap<String, Arc<CatalogEntry>>) -> bool {
     let mut schemas = entries.values().map(|entry| &entry.schema);
     schemas.any(|schema| flagged(schema).next().is_some())
 }
 
-pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>) {
+pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, Arc<CatalogEntry>>) {
     let indexes: Vec<(&String, &str, u8)> = entries
         .iter()
         .flat_map(|(key, entry)| {
@@ -54,7 +55,7 @@ pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>
 pub(super) fn decode(
     bytes: &[u8],
     pos: &mut usize,
-    entries: &mut BTreeMap<String, CatalogEntry>,
+    entries: &mut BTreeMap<String, Arc<CatalogEntry>>,
     page_id: u32,
 ) -> Result<(), StorageError> {
     let mut reader = Reader {
@@ -69,7 +70,7 @@ pub(super) fn decode(
         let flags = reader.number(1)? as u8;
         let schema = entries
             .get_mut(&key)
-            .map(|entry| &mut entry.schema)
+            .map(|entry| &mut Arc::make_mut(entry).schema)
             .filter(|schema| flags & !KNOWN == 0 && schema.find_index(&name).is_some())
             .ok_or_else(|| reader.corrupt())?;
         let mut extra = schema.index_extra(&name).cloned().unwrap_or_default();

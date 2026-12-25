@@ -2,6 +2,7 @@
 //! `DOUBLE(M,D)`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{CatalogEntry, StorageError};
 use crate::catalog::{ColumnExtra, IndexAlgorithm, IndexExtra, TableExtra, legacy_collation};
@@ -10,7 +11,7 @@ fn column_is_extended(extra: &ColumnExtra) -> bool {
     extra.float_scale.is_some() || extra.legacy_collation.is_some() || extra.unsigned
 }
 
-pub(super) fn any(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+pub(super) fn any(entries: &BTreeMap<String, Arc<CatalogEntry>>) -> bool {
     entries.values().any(|e| {
         e.schema.extra.is_some()
             || e.schema
@@ -25,7 +26,7 @@ pub(super) fn put_text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
-pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>) {
+pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, Arc<CatalogEntry>>) {
     let tables: Vec<(&String, &TableExtra)> = entries
         .iter()
         .filter_map(|(key, entry)| entry.schema.extra.as_deref().map(|extra| (key, extra)))
@@ -82,7 +83,7 @@ pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>
 pub(super) fn decode(
     bytes: &[u8],
     pos: &mut usize,
-    entries: &mut BTreeMap<String, CatalogEntry>,
+    entries: &mut BTreeMap<String, Arc<CatalogEntry>>,
     page_id: u32,
 ) -> Result<(), StorageError> {
     let mut reader = Reader {
@@ -117,7 +118,10 @@ pub(super) fn decode(
             };
             extra.indexes.push((name, index));
         }
-        let entry = entries.get_mut(&key).ok_or_else(|| reader.corrupt())?;
+        let entry = entries
+            .get_mut(&key)
+            .map(Arc::make_mut)
+            .ok_or_else(|| reader.corrupt())?;
         entry.schema.extra = Some(Box::new(extra));
     }
     for _ in 0..reader.number(4)? {
@@ -129,6 +133,7 @@ pub(super) fn decode(
         let collation = reader.collation()?;
         let column = entries
             .get_mut(&key)
+            .map(Arc::make_mut)
             .and_then(|e| e.schema.columns.get_mut(index))
             .ok_or_else(|| reader.corrupt())?;
         let extra = column.extra.get_or_insert_default();

@@ -29,6 +29,8 @@ use crate::ast::{
 use crate::ast::{PrimaryKeyPart, TableIndexAst, TableOp};
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
+use crate::catalog::CatalogLock;
+use crate::catalog::names::CatalogNames;
 use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
     GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, SharedCatalog,
@@ -1013,7 +1015,7 @@ enum CatalogBackend {
 #[derive(Debug)]
 pub enum CatalogGuard<'a> {
     Owned(&'a Catalog),
-    Shared(MutexGuard<'a, Catalog>),
+    Shared(CatalogLock<'a>),
 }
 
 impl Deref for CatalogGuard<'_> {
@@ -2049,6 +2051,8 @@ pub struct Session {
     account_store: Option<AccountStore>,
     /// See `has_invoker_views`: a version of the schema and the answer for it.
     invoker_views: std::cell::Cell<Option<(u64, bool)>>,
+    /// See [`Session::with_names`].
+    names: RefCell<Option<Box<CatalogNames>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
     load_deadline: Option<Instant>,
     cancel_registry: Option<CancelRegistry>,
@@ -2203,6 +2207,7 @@ impl Session {
             last_ok_insert_id: 0,
             account_store: None,
             invoker_views: Default::default(),
+            names: Default::default(),
             cancel_flag: None,
             load_deadline: None,
             cancel_registry: None,
@@ -2261,6 +2266,7 @@ impl Session {
             last_ok_insert_id: 0,
             account_store: None,
             invoker_views: Default::default(),
+            names: Default::default(),
             cancel_flag: None,
             load_deadline: None,
             cancel_registry: None,
@@ -2349,6 +2355,7 @@ impl Session {
             last_ok_insert_id: 0,
             account_store: None,
             invoker_views: Default::default(),
+            names: Default::default(),
             cancel_flag: None,
             load_deadline: None,
             cancel_registry: None,
@@ -2604,7 +2611,7 @@ impl Session {
                 })
                 .copied()
                 .unwrap_or(NamedCollation::DEFAULT),
-            _ => self.with_catalog(|cat| cat.database_collation(db)),
+            _ => self.with_names(|cat, _| cat.database_collation(db)),
         }
     }
 
@@ -2731,6 +2738,25 @@ impl Session {
                 f(&guard)
             }
         }
+    }
+
+    /// Like [`Self::with_catalog`], for the names and definitions of tables, views and databases
+    /// alone: most calls do not take the catalog lock. `f` also learns if a table may have a
+    /// foreign key.
+    fn with_names<R>(&self, f: impl FnOnce(&Catalog, bool) -> R) -> R {
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return self.with_catalog(|cat| f(cat, true));
+        };
+        let mut names = self.names.take().filter(|names| sc.are_current(names));
+        if names.is_none() {
+            names = sc.names().map(Box::new);
+        }
+        let Some(names) = names else {
+            return self.with_catalog(|cat| f(cat, true));
+        };
+        let result = f(&names.catalog, names.any_foreign_key);
+        self.names.replace(Some(names));
+        result
     }
 
     pub fn with_catalog_mut<R>(&mut self, f: impl FnOnce(&mut Catalog) -> R) -> R {
@@ -4768,7 +4794,7 @@ impl Session {
                         None
                     }
                 }
-                _ => self.with_catalog(|cat| {
+                _ => self.with_names(|cat, _| {
                     let cdb = cat.resolve_database(req_db)?;
                     let eff_default = cat.effective_default_db();
                     let key = encode_storage_table_key(&cdb, target.table_name(), eff_default);
@@ -4798,7 +4824,7 @@ impl Session {
                     .cloned()
                     .map(|v| (cdb.to_owned(), v))
             }
-            _ => self.with_catalog(|cat| {
+            _ => self.with_names(|cat, _| {
                 let cdb = cat.resolve_database(req_db)?;
                 cat.get_view_in_db(&cdb, name).cloned().map(|v| (cdb, v))
             }),
@@ -9041,14 +9067,7 @@ impl Session {
             }
         };
 
-        // Always drop `L2` immediately after snapshotting names/view SQL (strict order: L_table -> L0 -> L2).
-        match &self.catalog {
-            CatalogBackend::Shared(sc) => {
-                let cat = sc.lock();
-                lookup_in_cat(&cat)
-            }
-            CatalogBackend::Owned(cat) => lookup_in_cat(cat),
-        }
+        self.with_names(|cat, _| lookup_in_cat(cat))
     }
 
     fn expand_fk_locks_for_writes(
@@ -9145,14 +9164,7 @@ impl Session {
             Some((outgoing, incoming))
         };
 
-        // Snapshot FK graph under brief `L2` and drop immediately before acquiring `L_table`.
-        let maybe_graph = match &self.catalog {
-            CatalogBackend::Shared(sc) => {
-                let cat = sc.lock();
-                snapshot_fk_graph(&cat)
-            }
-            CatalogBackend::Owned(cat) => snapshot_fk_graph(cat),
-        };
+        let maybe_graph = self.with_names(|cat, any| any.then(|| snapshot_fk_graph(cat)).flatten());
         let Some((outgoing, incoming)) = maybe_graph else {
             return;
         };
@@ -23444,14 +23456,10 @@ fn exec_alter_table_action_persistent(
         .as_deref()
         .unwrap_or(DEFAULT_DATABASE)
         .to_owned();
-    let entry = overlay
-        .staged_entries
-        .get(&storage_key)
-        .ok_or_else(|| {
-            SqlError::unknown_table_in(&target_db, initial_table_name, Some(table_span))
-        })?
-        .clone();
-    let schema = entry.schema;
+    let entry = overlay.staged_entries.get(&storage_key).ok_or_else(|| {
+        SqlError::unknown_table_in(&target_db, initial_table_name, Some(table_span))
+    })?;
+    let schema = entry.schema.clone();
     let existing_next_auto_inc = entry.next_auto_inc;
 
     let mut renamed: Option<(String, String)> = None;
@@ -31647,6 +31655,9 @@ fn check_staged_epoch(store: &PersistentStore, expected: u64) -> Result<(), SqlE
     )))
 }
 
+/// Another thread that has the catalog lock may stage a commit up to this size.
+const MAX_SHARED_COMMIT_BYTES: usize = 64 * 1024;
+
 fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), SqlError> {
     if tx.write_buf.is_empty() {
         tx.lock_token.release_now();
@@ -31667,35 +31678,37 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
     );
     // `L0` until the commit is published, so that DDL never sees it half-way.
     tx.ensure_schema_read(sc);
-    let mut commit_seq = 0;
-    let maybe_ticket = {
-        let _cp_read = sc.checkpoint_gate().read();
-        let mut cat = sc.lock();
-        if let Some(store) = cat.persistent_store_mut() {
-            if let Some(expected_epoch) = tx.base_staged_epoch {
-                check_staged_epoch(store, expected_epoch)?;
+    // Not needed from here on, and a large commit needs the memory.
+    let write_buf = std::mem::take(&mut tx.write_buf);
+    let write_bytes = write_buf.approx_bytes;
+    let staged_epoch = tx.base_staged_epoch;
+    let stage = move |sc: &SharedCatalog, cat: &mut Catalog| {
+        let Some(store) = cat.persistent_store_mut() else {
+            let before_images = cat.apply_logical_write_buffer_in_memory(&write_buf)?;
+            if before_images.is_empty() {
+                return Ok((0, None));
             }
-            let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
-            // Not needed from here on, and a large commit needs the memory.
-            let write_buf = std::mem::take(&mut tx.write_buf);
-            let before_images = store
-                .apply_logical_write_buffer_in_tx(&mut overlay, write_buf)
-                .map_err(SqlError::from)?;
             sc.mvcc().make_undo_room(&before_images);
-            let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
-            if let Some(ref t) = ticket {
-                commit_seq = sc.mvcc().stage_commit(t.commit_lsn, before_images);
-            }
-            ticket
-        } else {
-            let before_images = cat
-                .apply_logical_write_buffer_in_memory(&tx.write_buf)
-                .map_err(SqlError::from)?;
-            if !before_images.is_empty() {
-                sc.mvcc().make_undo_room(&before_images);
-                commit_seq = sc.mvcc().commit_immediate(before_images);
-            }
-            None
+            return Ok((sc.mvcc().commit_immediate(before_images), None));
+        };
+        if let Some(expected_epoch) = staged_epoch {
+            check_staged_epoch(store, expected_epoch)?;
+        }
+        let mut overlay = store.begin_overlay()?;
+        let before_images = store.apply_logical_write_buffer_in_tx(&mut overlay, write_buf)?;
+        sc.mvcc().make_undo_room(&before_images);
+        let ticket = store.stage_commit(overlay)?;
+        let commit_seq = match &ticket {
+            Some(ticket) => sc.mvcc().stage_commit(ticket.commit_lsn, before_images),
+            None => 0,
+        };
+        Ok::<_, SqlError>((commit_seq, ticket))
+    };
+    let (commit_seq, maybe_ticket) = {
+        let _cp_read = sc.checkpoint_gate().read();
+        match write_bytes > MAX_SHARED_COMMIT_BYTES {
+            true => stage(sc, &mut sc.lock())?,
+            false => sc.run_locked(false, stage)?,
         }
     }; // L2 and L1.5 released!
 

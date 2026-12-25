@@ -58,7 +58,7 @@ pub(super) struct SavedRevisions {
 
 impl SavedRevisions {
     /// Without a section, the first builds made the keys, if there are any.
-    pub(super) fn or_first(self, entries: &BTreeMap<String, CatalogEntry>) -> KeyRevisions {
+    pub(super) fn or_first(self, entries: &BTreeMap<String, Arc<CatalogEntry>>) -> KeyRevisions {
         let first = |any: bool, current: u32| if any { 0 } else { current };
         KeyRevisions {
             computed: self
@@ -72,17 +72,17 @@ impl SavedRevisions {
 }
 
 /// Whether an index of the tables is [computed](is_computed).
-pub(super) fn any_computed(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+pub(super) fn any_computed(entries: &BTreeMap<String, Arc<CatalogEntry>>) -> bool {
     any_index(entries, is_computed)
 }
 
 /// Whether the tables have keys of [`TEXT_KEY_REVISION`].
-pub(super) fn any_text(entries: &BTreeMap<String, CatalogEntry>) -> bool {
+pub(super) fn any_text(entries: &BTreeMap<String, Arc<CatalogEntry>>) -> bool {
     any_index(entries, has_text) || entries.values().any(|entry| has_text_pk(&entry.schema))
 }
 
 fn any_index(
-    entries: &BTreeMap<String, CatalogEntry>,
+    entries: &BTreeMap<String, Arc<CatalogEntry>>,
     is_one: impl Fn(&TableSchema, &IndexDef) -> bool,
 ) -> bool {
     entries.values().any(|entry| {
@@ -134,7 +134,10 @@ fn has_text_pk(schema: &TableSchema) -> bool {
     })
 }
 
-pub(super) fn encode_text_keys(revision: u32, entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
+pub(super) fn encode_text_keys(
+    revision: u32,
+    entries: &BTreeMap<String, Arc<CatalogEntry>>,
+) -> Vec<u8> {
     let mut out = revision.to_le_bytes().to_vec();
     let repeated: Vec<(&String, &[RowMark])> = entries
         .iter()
@@ -157,7 +160,7 @@ pub(super) fn encode_text_keys(revision: u32, entries: &BTreeMap<String, Catalog
 pub(super) fn decode_text_keys(
     bytes: &[u8],
     pos: &mut usize,
-    entries: &mut BTreeMap<String, CatalogEntry>,
+    entries: &mut BTreeMap<String, Arc<CatalogEntry>>,
     page_id: u32,
 ) -> Result<u32, StorageError> {
     let revision = decode_revision(bytes, pos, TEXT_KEY_REVISION, page_id)?;
@@ -175,7 +178,7 @@ pub(super) fn decode_text_keys(
     for (name, rows) in tables {
         let entry = std::str::from_utf8(take(name)?)
             .ok()
-            .and_then(|name| entries.get_mut(name))
+            .and_then(|name| entries.get_mut(name).map(Arc::make_mut))
             .ok_or_else(|| corrupt(page_id, "index keys of a table that is not in the catalog"))?;
         let (rows, _) = take(rows)?.as_chunks();
         entry.schema.set_repeated_rows(rows.to_vec());
@@ -218,11 +221,14 @@ fn corrupt(page_id: u32, reason: &str) -> StorageError {
 
 /// Notes in the schemas which keys are old, so that no statement uses them. A replica has them until
 /// its primary is updated or it is promoted.
-pub(super) fn mark_old_keys(entries: &mut BTreeMap<String, CatalogEntry>, revisions: KeyRevisions) {
+pub(super) fn mark_old_keys(
+    entries: &mut BTreeMap<String, Arc<CatalogEntry>>,
+    revisions: KeyRevisions,
+) {
     if !revisions.is_old() {
         return;
     }
-    for entry in entries.values_mut() {
+    for entry in entries.values_mut().map(Arc::make_mut) {
         let schema = &entry.schema;
         let old = schema
             .indexes
@@ -301,7 +307,10 @@ impl PersistentStore {
             );
         }
         if old.computed < INDEX_KEY_REVISION {
-            for entry in Arc::make_mut(&mut self.entries).values_mut() {
+            for entry in Arc::make_mut(&mut self.entries)
+                .values_mut()
+                .map(Arc::make_mut)
+            {
                 infer_key_types(&mut entry.schema);
             }
         }
@@ -311,7 +320,10 @@ impl PersistentStore {
         if !old.is_old() {
             return Ok(());
         }
-        for entry in Arc::make_mut(&mut self.entries).values_mut() {
+        for entry in Arc::make_mut(&mut self.entries)
+            .values_mut()
+            .map(Arc::make_mut)
+        {
             entry.schema.set_old_keys(Vec::new());
         }
         self.key_revisions = KeyRevisions::CURRENT;
@@ -354,7 +366,9 @@ impl PersistentStore {
                     );
                 }
                 if (had_repeated || !repeated.is_empty())
-                    && let Some(entry) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table)
+                    && let Some(entry) = Arc::make_mut(&mut overlay.staged_entries)
+                        .get_mut(table)
+                        .map(Arc::make_mut)
                 {
                     entry.schema.set_repeated_rows(repeated);
                 }
@@ -398,7 +412,10 @@ impl PersistentStore {
             }
         };
         let mut old_root = root;
-        if let Some(entry) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table) {
+        if let Some(entry) = Arc::make_mut(&mut overlay.staged_entries)
+            .get_mut(table)
+            .map(Arc::make_mut)
+        {
             let place = match tree {
                 Tree::Primary => &mut entry.pk_index_root_page,
                 Tree::Index(position) => &mut entry.schema.indexes[position].root_page_id,
@@ -603,7 +620,10 @@ mod tests {
                 root = BTree::insert(&mut pager, root, &key, &[], false).unwrap().0;
             }
             let entries = Arc::make_mut(&mut overlay.staged_entries);
-            entries.get_mut(table).unwrap().schema.indexes[position].root_page_id = root;
+            Arc::make_mut(entries.get_mut(table).unwrap())
+                .schema
+                .indexes[position]
+                .root_page_id = root;
         }
         overlay.catalog_dirty = true;
         store.persist_catalog_in_tx(&mut overlay).unwrap();
@@ -697,7 +717,7 @@ mod tests {
         let mut overlay = store.begin_overlay().unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
         let mut found = Vec::new();
-        for index in &mut entries.get_mut("t").unwrap().schema.indexes {
+        for index in &mut Arc::make_mut(entries.get_mut("t").unwrap()).schema.indexes {
             for part in &mut index.key_parts {
                 let IndexKeyPart::Expr { inferred_type, .. } = part else {
                     panic!("no expression");
@@ -741,7 +761,10 @@ mod tests {
         store.key_revisions.text = 0;
         let mut overlay = store.begin_overlay().unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
-        for column in &mut entries.get_mut(table).unwrap().schema.columns {
+        for column in &mut Arc::make_mut(entries.get_mut(table).unwrap())
+            .schema
+            .columns
+        {
             assert_eq!(column.collation, Collation::Utf8mb40900AsCs);
             column.collation = Collation::Utf8mb40900AiCi;
         }
@@ -849,7 +872,7 @@ mod tests {
         store.key_revisions.text = 0;
         let mut overlay = store.begin_overlay().unwrap();
         let entries = Arc::make_mut(&mut overlay.staged_entries);
-        for column in &mut entries.get_mut("t").unwrap().schema.columns[..3] {
+        for column in &mut Arc::make_mut(entries.get_mut("t").unwrap()).schema.columns[..3] {
             column.col_type = ColumnType::Varchar(1000);
             column.collation = Collation::Utf8mb40900AiCi;
         }
@@ -925,7 +948,7 @@ mod tests {
         };
         let decode = |store: &PersistentStore, bytes: &[u8]| {
             let mut entries = (*store.entries).clone();
-            for entry in entries.values_mut() {
+            for entry in entries.values_mut().map(Arc::make_mut) {
                 for column in &mut entry.schema.columns {
                     column.generated = None;
                 }
