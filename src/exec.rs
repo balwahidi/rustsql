@@ -97,7 +97,7 @@ use crate::explain::{
     render_explain_tree,
 };
 use crate::fast_hash::FastSet;
-use crate::fulltext::{self, FtMvccOverlay};
+use crate::fulltext::{self, FtMvccOverlay, FulltextQuery};
 use crate::hash_join::{
     HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, numeric_join_domain,
     should_use_top_k, top_k_sort_in_place,
@@ -1831,6 +1831,9 @@ impl<'a> QueryStore<'a> {
         {
             fulltext::check_words(&entry.schema, idx_pos, query)?;
         }
+        let schema = self.table_schema(name);
+        let collation = schema.and_then(|s| fulltext::word_collation(s, s.indexes.get(idx_pos)?));
+        let query = &FulltextQuery::parse(query, mode, collation)?;
         let change_flags = self.snapshot_change_flags(name)?;
         if let Some((table_id, has_local, has_hist, snap)) = change_flags
             && (has_local || has_hist)
@@ -1902,7 +1905,6 @@ impl<'a> QueryStore<'a> {
                         *overlay,
                         idx_pos,
                         query,
-                        mode,
                         Some(&ov),
                         &mut cancel_check,
                     )
@@ -1911,14 +1913,8 @@ impl<'a> QueryStore<'a> {
                     let tbl = tables
                         .get(name)
                         .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                    tbl.eval_fulltext_with_cancel(
-                        idx_pos,
-                        query,
-                        mode,
-                        Some(&ov),
-                        &mut cancel_check,
-                    )
-                    .map_err(SqlError::from)
+                    tbl.eval_fulltext_with_cancel(idx_pos, query, Some(&ov), &mut cancel_check)
+                        .map_err(SqlError::from)
                 }
             };
         }
@@ -1929,7 +1925,6 @@ impl<'a> QueryStore<'a> {
                     *overlay,
                     idx_pos,
                     query,
-                    mode,
                     None,
                     &mut cancel_check,
                 )
@@ -1938,7 +1933,7 @@ impl<'a> QueryStore<'a> {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                tbl.eval_fulltext_with_cancel(idx_pos, query, mode, None, &mut cancel_check)
+                tbl.eval_fulltext_with_cancel(idx_pos, query, None, &mut cancel_check)
                     .map_err(SqlError::from)
             }
         }

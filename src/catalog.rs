@@ -2073,18 +2073,16 @@ impl Table {
     pub fn eval_fulltext(
         &self,
         idx_pos: usize,
-        query: &str,
-        mode: crate::ast::FulltextMode,
+        query: &fulltext::FulltextQuery,
         mvcc_overlay: Option<&fulltext::FtMvccOverlay<'_>>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
-        self.eval_fulltext_with_cancel(idx_pos, query, mode, mvcc_overlay, &mut || Ok(()))
+        self.eval_fulltext_with_cancel(idx_pos, query, mvcc_overlay, &mut || Ok(()))
     }
 
     pub fn eval_fulltext_with_cancel(
         &self,
         idx_pos: usize,
-        query: &str,
-        mode: crate::ast::FulltextMode,
+        query: &fulltext::FulltextQuery,
         mvcc_overlay: Option<&fulltext::FtMvccOverlay<'_>>,
         cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
@@ -2112,38 +2110,15 @@ impl Table {
         let rows = &self.rows;
         let fetch_row =
             |_: &mut fulltext::BTreeMapFtReader<'_>, loc: &[u8]| Ok(rows.get(loc).cloned());
-        let scores = match mode {
-            crate::ast::FulltextMode::NaturalLanguage => {
-                fulltext::eval_natural_language_with_cancel(
-                    &mut reader,
-                    mvcc_overlay,
-                    collation,
-                    query,
-                    cancel_check,
-                )?
-            }
-            crate::ast::FulltextMode::NaturalLanguageQueryExpansion
-            | crate::ast::FulltextMode::QueryExpansion => {
-                fulltext::eval_query_expansion_with_cancel(
-                    &mut reader,
-                    mvcc_overlay,
-                    idx,
-                    collation,
-                    query,
-                    fetch_row,
-                    cancel_check,
-                )?
-            }
-            crate::ast::FulltextMode::Boolean => fulltext::eval_boolean_mode_with_cancel(
-                &mut reader,
-                mvcc_overlay,
-                idx,
-                collation,
-                query,
-                fetch_row,
-                cancel_check,
-            )?,
-        };
+        let scores = fulltext::search(
+            &mut reader,
+            mvcc_overlay,
+            idx,
+            collation,
+            query,
+            fetch_row,
+            cancel_check,
+        )?;
         let mut out = Vec::with_capacity(scores.len());
         for (loc, score) in scores {
             cancel_check()?;
