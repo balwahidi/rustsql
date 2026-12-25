@@ -194,7 +194,7 @@ impl TriggerRowCtx {
         &self,
         table: &Ident<'_>,
         column: &Ident<'_>,
-        context: &str,
+        _context: &str,
     ) -> Result<Option<(usize, &ColumnDef)>, SqlError> {
         let Some(is_new) = Self::classify_pseudo_row(table) else {
             return Ok(None);
@@ -207,8 +207,8 @@ impl TriggerRowCtx {
         }
         let Some((idx, col)) = self.schema.find_column(column.name.as_ref()) else {
             return Err(SqlError::unknown_column(
-                &format!("{}.{}", table.name, column.name),
-                context,
+                &column.name,
+                if is_new { "NEW" } else { "OLD" },
                 Some(column.span),
             ));
         };
@@ -219,12 +219,11 @@ impl TriggerRowCtx {
         &self,
         table: &Ident<'_>,
         column: &Ident<'_>,
-        context: &str,
     ) -> Result<Option<&Value>, SqlError> {
         let Some(is_new) = Self::classify_pseudo_row(table) else {
             return Ok(None);
         };
-        let Some((idx, _)) = self.resolve_col_def(table, column, context)? else {
+        let Some((idx, _)) = self.resolve_col_def(table, column, "field list")? else {
             return Ok(None);
         };
         let row = if is_new {
@@ -233,6 +232,19 @@ impl TriggerRowCtx {
             self.old_row.as_deref()
         };
         Ok(row.and_then(|r| r.get(idx)))
+    }
+
+    /// Like `resolve_col_def`, with whether the value is never `NULL`: a `BEFORE` trigger can still
+    /// find `NULL` in a column of `NEW` that takes none.
+    fn resolve_type(
+        &self,
+        table: &Ident<'_>,
+        column: &Ident<'_>,
+    ) -> Result<Option<(&ColumnDef, bool)>, SqlError> {
+        let is_checked =
+            self.timing == TriggerTiming::After || Self::classify_pseudo_row(table) == Some(false);
+        let found = self.resolve_col_def(table, column, "field list")?;
+        Ok(found.map(|(_, col)| (col, col.not_null && is_checked)))
     }
 }
 
@@ -11492,10 +11504,9 @@ fn infer_expr_type(
                         if schema.is_none()
                             && let Some(t_ident) = table
                             && let Some(tr) = ctx.trigger_rows
-                            && let Some((_, col)) =
-                                tr.resolve_col_def(t_ident, column, "field list")?
+                            && let Some((col, not_null)) = tr.resolve_type(t_ident, column)?
                         {
-                            return Ok((col.col_type, col.not_null));
+                            return Ok((col.col_type, not_null));
                         }
                         return Err(inner_err);
                     }
@@ -11514,9 +11525,9 @@ fn infer_expr_type(
             if schema.is_none()
                 && let Some(t_ident) = table
                 && let Some(tr) = ctx.trigger_rows
-                && let Some((_, col)) = tr.resolve_col_def(t_ident, column, "field list")?
+                && let Some((col, not_null)) = tr.resolve_type(t_ident, column)?
             {
-                return Ok((col.col_type, col.not_null));
+                return Ok((col.col_type, not_null));
             }
             let display = format_qualified_col(schema.as_deref(), table.as_ref(), column);
             Err(SqlError::unknown_column(
@@ -16833,7 +16844,7 @@ fn eval_expr_with_upsert<'a>(
                         if schema.is_none()
                             && let Some(t_ident) = table
                             && let Some(tr) = ctx.trigger_rows
-                            && let Some(val) = tr.resolve_value(t_ident, column, context)?
+                            && let Some(val) = tr.resolve_value(t_ident, column)?
                         {
                             return Ok(value_to_eval(val).into_owned());
                         }
@@ -16851,7 +16862,7 @@ fn eval_expr_with_upsert<'a>(
             if schema.is_none()
                 && let Some(t_ident) = table
                 && let Some(tr) = ctx.trigger_rows
-                && let Some(val) = tr.resolve_value(t_ident, column, context)?
+                && let Some(val) = tr.resolve_value(t_ident, column)?
             {
                 return Ok(value_to_eval(val).into_owned());
             }
@@ -18230,6 +18241,13 @@ fn eval_projected_with_subq<'a>(
                             OuterValLookup::FoundNull => return Ok(Value::Null),
                             OuterValLookup::NotFound => {}
                         }
+                    }
+                    if schema.is_none()
+                        && let Some(t_ident) = table
+                        && let Some(tr) = ctx.trigger_rows
+                        && let Some(val) = tr.resolve_value(t_ident, column)?
+                    {
+                        return Ok(val.clone());
                     }
                     return Err(inner_err);
                 }
@@ -24825,6 +24843,15 @@ fn expand_select_projection<'a>(
                                     .with_schema(bt.db_name.as_deref().unwrap_or(""));
                                     let dc = col_def_derived_collation(col);
                                     (meta, out_name, ExpandedSelectKind::Expr(expr), false, dc)
+                                } else if let Some((meta, dc)) = trigger_column(
+                                    schema.as_deref(),
+                                    table.as_ref(),
+                                    column,
+                                    alias.as_ref(),
+                                    ctx,
+                                )? {
+                                    let out_name = meta.name.clone();
+                                    (meta, out_name, ExpandedSelectKind::Expr(expr), false, dc)
                                 } else {
                                     let display = format_qualified_col(
                                         schema.as_deref(),
@@ -24958,6 +24985,25 @@ fn expand_select_projection<'a>(
         }
     }
     Ok(items)
+}
+
+/// A column of `NEW` or `OLD` that a trigger selects as it is.
+fn trigger_column(
+    schema: Option<&Ident<'_>>,
+    table: Option<&Ident<'_>>,
+    column: &Ident<'_>,
+    alias: Option<&Ident<'_>>,
+    ctx: EvalCtx<'_>,
+) -> Result<Option<(ColumnMeta, DerivedCollation)>, SqlError> {
+    let (None, Some(table), Some(rows)) = (schema, table, ctx.trigger_rows) else {
+        return Ok(None);
+    };
+    let found = rows.resolve_type(table, column)?;
+    Ok(found.map(|(col, not_null)| {
+        let name = alias.unwrap_or(column).name.as_ref().to_owned();
+        let meta = col_def_to_meta(col, name, String::new(), not_null, false);
+        (meta, col_def_derived_collation(col))
+    }))
 }
 
 fn record_global_col(g_idx: usize, scope: &QueryScope, needed: &mut [FastSet<usize>]) {
@@ -26244,6 +26290,14 @@ fn infer_select_columns(
                                 col_def_to_meta(col, out_name, bt.alias.clone(), not_null, false)
                                     .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             let dc = col_def_derived_collation(col);
+                            (m, false, dc)
+                        } else if let Some((m, dc)) = trigger_column(
+                            schema.as_deref(),
+                            table.as_ref(),
+                            column,
+                            alias.as_ref(),
+                            ctx,
+                        )? {
                             (m, false, dc)
                         } else {
                             let display =
