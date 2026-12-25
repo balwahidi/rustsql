@@ -1660,7 +1660,12 @@ impl Pred<'_> {
                 expr,
             } => match value.eval(row, env)? {
                 EvalValue::Null => TriBool::Unknown,
-                EvalValue::Text(s) => TriBool::from_bool(regex.is_match(&s) != *negated),
+                EvalValue::Text(s) => {
+                    let matched = regex
+                        .is_match(&s)
+                        .map_err(|failure| failure.error(Some(expr.span)))?;
+                    TriBool::from_bool(matched != *negated)
+                }
                 _ => interpret_condition(expr, row, env)?,
             },
             Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, env.ctx, *span)?,
@@ -3746,8 +3751,8 @@ impl<'p, 'e> Groups<'p, 'e> {
             values.insert(expr_ptr_key(concat.expr), column);
         }
         // Their warnings come in the order of the groups.
-        cut_texts.sort_by_key(|&(place, _)| place);
-        for (group, _) in &mut cut_texts {
+        cut_texts.sort_by_key(|&(place, ..)| place);
+        for (group, ..) in &mut cut_texts {
             *group = order[*group] as usize;
         }
         let first_rows = if sorts_late {

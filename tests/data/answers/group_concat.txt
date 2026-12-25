@@ -1,0 +1,225 @@
+# GROUP_CONCAT cuts its result at group_concat_max_len bytes, with a warning or, in a strict write, an error.
+SELECT @@group_concat_max_len, @@global.group_concat_max_len
+= 1024 | 1024
+CREATE TABLE gc(id INT PRIMARY KEY, s VARCHAR(300), g INT)
+INSERT INTO gc VALUES (1,REPEAT('a',300),1),(2,REPEAT('b',300),1),(3,REPEAT('é',300),1),(4,REPEAT('d',300),1),(5,REPEAT('e',300),2)
+SELECT g, LENGTH(GROUP_CONCAT(s ORDER BY id)), CHAR_LENGTH(GROUP_CONCAT(s ORDER BY id)) FROM gc GROUP BY g
+= 1 | 1024 | 813
+= 2 | 300 | 300
+SHOW WARNINGS
+= Warning | 1260 | Row 3 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 3 was cut by GROUP_CONCAT()
+SELECT LENGTH(GROUP_CONCAT(s ORDER BY id DESC)) FROM gc
+= 1024
+SHOW WARNINGS
+= Warning | 1260 | Row 3 was cut by GROUP_CONCAT()
+SET group_concat_max_len = 10
+SELECT GROUP_CONCAT(id ORDER BY id SEPARATOR ', ') FROM gc
+= 1, 2, 3, 4
+SHOW WARNINGS
+= Warning | 1260 | Row 5 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(id ORDER BY id SEPARATOR 'éé') FROM gc
+= 1éé2éé
+SHOW WARNINGS
+= Warning | 1260 | Row 3 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(LEFT(s,5) ORDER BY id SEPARATOR ',') FROM gc
+= aaaaa,bbbb
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT('é','é','é','é','é','é' ORDER BY id SEPARATOR ',') FROM gc
+= ééééé
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT('123456789é' SEPARATOR ',') FROM gc WHERE id = 1
+= 123456789
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT('1234567890' SEPARATOR ',') FROM gc WHERE id = 1
+= 1234567890
+SHOW WARNINGS
+SELECT GROUP_CONCAT('1234567890' SEPARATOR '') FROM gc WHERE id <= 2
+= 1234567890
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT('12345678901' SEPARATOR ',') FROM gc WHERE id <= 2
+= 1234567890
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT('123456789' SEPARATOR ',') FROM gc WHERE id <= 2
+= 123456789,
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(DISTINCT LEFT(s,4) ORDER BY id SEPARATOR ',') FROM gc
+= aaaa,bbbb,
+SHOW WARNINGS
+= Warning | 1260 | Row 3 was cut by GROUP_CONCAT()
+SELECT g, GROUP_CONCAT(LEFT(s,6) ORDER BY id) FROM gc GROUP BY g WITH ROLLUP
+= 1 | aaaaaa,bbb
+= 2 | eeeeee
+= NULL | aaaaaa,bbb
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT id, GROUP_CONCAT(LEFT(s,11)) FROM gc GROUP BY id
+= 1 | aaaaaaaaaa
+= 2 | bbbbbbbbbb
+= 3 | ééééé
+= 4 | dddddddddd
+= 5 | eeeeeeeeee
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 3 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 4 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 5 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(s) = 'aaaaaaaaaa' FROM gc WHERE id=1
+= 1
+! 1260 HY000 Row 1 was cut by GROUP_CONCAT()
+SHOW WARNINGS
+= Error | 1260 | Row 1 was cut by GROUP_CONCAT()
+SHOW WARNINGS
+= Error | 1260 | Row 1 was cut by GROUP_CONCAT()
+SHOW WARNINGS
+= Error | 1260 | Row 1 was cut by GROUP_CONCAT()
+SET sql_mode = ''
+CREATE TABLE gc3 SELECT GROUP_CONCAT(s) x FROM gc
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+INSERT INTO gc3 SELECT GROUP_CONCAT(s) x FROM gc
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('gc3')
+= x | varchar(10)
+SET sql_mode = DEFAULT
+SET group_concat_max_len = 3
+! 1231 42000 Variable 'group_concat_max_len' can't be set to the value of '3'
+SELECT @@group_concat_max_len
+= 10
+SHOW WARNINGS
+SET group_concat_max_len = 1000000000000
+SELECT @@group_concat_max_len
+= 1000000000000
+SET group_concat_max_len = 18446744073709551615
+SELECT @@group_concat_max_len
+= 18446744073709551615
+SELECT LENGTH(GROUP_CONCAT(s)) FROM gc
+= 1804
+SET group_concat_max_len = -1
+! 1231 42000 Variable 'group_concat_max_len' can't be set to the value of '-1'
+SELECT @@group_concat_max_len
+= 18446744073709551615
+SHOW WARNINGS
+SET group_concat_max_len = 'a'
+! 1232 42000 Incorrect argument type to variable 'group_concat_max_len'
+SET group_concat_max_len = DEFAULT
+SELECT @@group_concat_max_len
+= 1024
+SET group_concat_max_len = 5
+SELECT HEX(GROUP_CONCAT(x'E9E9E9E9E9E9')), HEX(GROUP_CONCAT(BINARY 'éééé')) FROM gc WHERE id=1
+= E9E9E9E9E9 | C3A9C3A9C3
+SELECT (SELECT GROUP_CONCAT(s) FROM gc WHERE id = 1) q, id FROM gc WHERE id < 3
+= aaaaa | 1
+= aaaaa | 2
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(s) FROM gc GROUP BY g HAVING LENGTH(GROUP_CONCAT(s)) > 1
+= aaaaa
+= eeeee
+SHOW WARNINGS
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 1 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT JSON_ARRAYAGG(id) FROM gc
+= [1, 2, 3, 4, 5]
+SET group_concat_max_len = DEFAULT
+CREATE TABLE g0(a VARCHAR(20), b VARBINARY(20), i INT)
+INSERT INTO g0 VALUES ('abc','abc',1)
+SET group_concat_max_len = 4
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+! 1260 HY000 Row 1 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(column_type ORDER BY ordinal_position SEPARATOR '|') t, 4 n FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='g1'
+= NULL | 4
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 10
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+SELECT GROUP_CONCAT(column_type ORDER BY ordinal_position SEPARATOR '|') t, 10 n FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='g1'
+= varchar(10 | 10
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 511
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 512
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 513
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+SELECT GROUP_CONCAT(column_type ORDER BY ordinal_position SEPARATOR '|') t, 513 n FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='g1'
+= text|blob|text|blob|text | 513
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 1024
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+SELECT GROUP_CONCAT(column_type ORDER BY ordinal_position SEPARATOR '|') t, 1024 n FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='g1'
+= text|blob|text|blob|text | 1024
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 2047
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+SELECT GROUP_CONCAT(column_type ORDER BY ordinal_position SEPARATOR '|') t, 2047 n FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='g1'
+= text|blob|text|blob|text | 2047
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 2048
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+SELECT GROUP_CONCAT(column_type ORDER BY ordinal_position SEPARATOR '|') t, 2048 n FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='g1'
+= text|blob|text|blob|text | 2048
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 2049
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+SELECT GROUP_CONCAT(column_type ORDER BY ordinal_position SEPARATOR '|') t, 2049 n FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='g1'
+= text|blob|text|blob|text | 2049
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 65535
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 65536
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 262140
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 262141
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 262144
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 16777215
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 16777216
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 67108860
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 67108864
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+SET group_concat_max_len = 4294967295
+CREATE TABLE g1 SELECT GROUP_CONCAT(a) a, GROUP_CONCAT(b) b, GROUP_CONCAT(i) i, GROUP_CONCAT(a,b) ab, CONCAT(GROUP_CONCAT(a),'x') c FROM g0
+DROP TABLE IF EXISTS g1
+DROP TABLE g0
+CREATE TABLE g0(a VARCHAR(20), b VARBINARY(20), i INT)
+INSERT INTO g0 VALUES ('abc','abc',1)
+SET group_concat_max_len = 1024
+SELECT GROUP_CONCAT(a), GROUP_CONCAT(b), GROUP_CONCAT(i) FROM g0
+= abc | abc | 1
+SET group_concat_max_len = 10
+SELECT GROUP_CONCAT(a), GROUP_CONCAT(b), GROUP_CONCAT(i) FROM g0
+= abc | abc | 1
+SET group_concat_max_len = 1000000
+SELECT GROUP_CONCAT(a), GROUP_CONCAT(b), GROUP_CONCAT(i) FROM g0
+= abc | abc | 1
+SET group_concat_max_len = 18446744073709551615
+SELECT GROUP_CONCAT(a), GROUP_CONCAT(b), GROUP_CONCAT(i) FROM g0
+= abc | abc | 1
+DROP TABLE g0

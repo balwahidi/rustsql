@@ -67,7 +67,6 @@ mod dml_forms;
 mod dml_reads;
 mod dml_syntax;
 mod foreign_key_details;
-mod found_rows;
 mod ignored_rows;
 mod load_rows;
 pub(crate) use alter_plan::{
@@ -2093,6 +2092,8 @@ struct PlanFingerprint {
     no_auto_value_on_zero: bool,
     ansi_quotes: bool,
     pipes_as_concat: bool,
+    /// The parser gives it to a `WEEK` without a mode.
+    week_format: u64,
     strict_mode: bool,
     collation_connection: String,
     database_collation: Collation,
@@ -3295,6 +3296,7 @@ impl Session {
             no_auto_value_on_zero: self.config.no_auto_value_on_zero,
             ansi_quotes: self.config.ansi_quotes,
             pipes_as_concat: self.config.pipes_as_concat,
+            week_format: self.config.var_u64("default_week_format"),
             strict_mode: self.config.strict_mode,
             collation_connection: self.config.collation_connection.clone(),
             database_collation,
@@ -6252,6 +6254,11 @@ impl Session {
             }
         };
 
+        let found_rows = self.config.functions.found_rows();
+        if crate::exec::found_rows::is_used(stmt) {
+            let message = crate::exec::found_rows::DEPRECATED.to_owned();
+            self.config.functions.warn(1287, message);
+        }
         let result = match stmt {
             Statement::Select(s) if !s.into.is_empty() && s.outfile.is_none() => {
                 self.exec_select_into(s, params)
@@ -6269,7 +6276,10 @@ impl Session {
                 if_exists,
             } => self.exec_missing_routine(kind, name, *if_exists),
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
-            Statement::Union(u) => self.exec_union(u, params),
+            Statement::Union(u) if crate::exec::found_rows::is_used(stmt) => {
+                self.exec_query_body(&QueryBody::Union(u.clone()), params)
+            }
+            Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
             Statement::Explain { options, body } => {
                 self.exec_query_stmt(QueryRef::Explain(*options, body), params)
             }
@@ -6456,6 +6466,10 @@ impl Session {
             Statement::PromoteReplica => self.exec_promote_replica(),
             Statement::Shutdown => self.exec_shutdown(),
         };
+        if let Ok(output) = &result {
+            let functions = &self.config.functions;
+            crate::exec::found_rows::note_written(stmt, output, functions, found_rows);
+        }
 
         if result.is_ok() {
             _stmt_table_locks.retain_writes(self.active_tx.as_mut());
@@ -7055,6 +7069,7 @@ impl Session {
             "tx_isolation",
         ];
         let lower = var_name.to_ascii_lowercase();
+        let strict = self.config.has_mode(sysvars::MODE_STRICT_ALL);
         let require_persist_enabled = || -> Result<(), SqlError> {
             if matches!(scope, SetScope::Persist | SetScope::PersistOnly)
                 && !self
@@ -7095,6 +7110,7 @@ impl Session {
                     crate::server::DEFAULT_MAX_CONNECTIONS as u64,
                     1,
                     MAX_MAX_CONNECTIONS as u64,
+                    strict,
                     span,
                 )? as usize;
                 require_persist_enabled()?;
@@ -7104,7 +7120,8 @@ impl Session {
                 if !self.caller_is_super_or_admin() {
                     return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
-                let ms = parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, span)?;
+                let ms =
+                    parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, strict, span)?;
                 require_persist_enabled()?;
                 Ok(DynamicGlobalValue::MaxExecutionTimeMs(ms))
             }
@@ -7118,6 +7135,7 @@ impl Session {
                     DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
                     1,
                     MAX_INNODB_LOCK_WAIT_TIMEOUT_SECS,
+                    strict,
                     span,
                 )?;
                 require_persist_enabled()?;
@@ -7133,6 +7151,7 @@ impl Session {
                     DEFAULT_CTE_MAX_RECURSION_DEPTH as u64,
                     0,
                     u64::from(u32::MAX),
+                    strict,
                     span,
                 )? as u32;
                 require_persist_enabled()?;
@@ -7156,6 +7175,7 @@ impl Session {
                     crate::binary_proto::DEFAULT_MAX_PREPARED_STMTS as u64,
                     0,
                     crate::binary_proto::MAX_PREPARED_STMT_COUNT as u64,
+                    strict,
                     span,
                 )? as usize;
                 require_persist_enabled()?;
@@ -7171,6 +7191,7 @@ impl Session {
                     crate::protocol::DEFAULT_MAX_PACKET_BYTES as u64,
                     MIN_DYNAMIC_MAX_ALLOWED_PACKET as u64,
                     MAX_MAX_ALLOWED_PACKET as u64,
+                    strict,
                     span,
                 )? as usize;
                 require_persist_enabled()?;
@@ -16478,33 +16499,12 @@ fn parse_u64_setting(
     default_val: u64,
     min_val: u64,
     max_val: u64,
+    strict: bool,
     span: Span,
 ) -> Result<u64, SqlError> {
     match val {
         ResolvedSetVal::Default => Ok(default_val),
-        ResolvedSetVal::Val(v) => {
-            let parsed = match v {
-                Value::TinyInt(n) if *n >= 0 => Some(u64::from(*n as u8)),
-                Value::Int(n) if *n >= 0 => Some(*n as u64),
-                Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                _ => None,
-            };
-            match parsed {
-                Some(n) if (min_val..=max_val).contains(&n) => Ok(n),
-                _ => Err(SqlError::invalid_setting(
-                    var_name,
-                    &val.display_for_error(),
-                    &format!("expected integer between {min_val} and {max_val}"),
-                    Some(span),
-                )),
-            }
-        }
-        ResolvedSetVal::Ident(s) => Err(SqlError::invalid_setting(
-            var_name,
-            s,
-            &format!("expected integer between {min_val} and {max_val}"),
-            Some(span),
-        )),
+        _ => sysvars::integer_in_range(var_name, val, min_val, max_val, strict, span),
     }
 }
 
@@ -16601,6 +16601,7 @@ fn apply_sysvar_assignment(
     if let Some(done) = sysvars::assign(cfg, &lower, val, span) {
         return done;
     }
+    let strict = cfg.has_mode(sysvars::MODE_STRICT_ALL);
     match lower.as_str() {
         "autocommit" => {
             *autocommit = parse_bool_setting("autocommit", val, true, span)?;
@@ -16613,6 +16614,7 @@ fn apply_sysvar_assignment(
                 cfg.server_lock_wait_timeout_secs,
                 1,
                 1_073_741_824,
+                strict,
                 span,
             )?;
             cfg.lock_wait_timeout_ms = secs.saturating_mul(1000);
@@ -16625,6 +16627,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
                 1,
                 DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
+                strict,
                 span,
             )?;
             Ok(())
@@ -16636,6 +16639,7 @@ fn apply_sysvar_assignment(
                 cfg.server_max_execution_time_ms,
                 0,
                 u64::MAX,
+                strict,
                 span,
             )?;
             cfg.max_execution_time_ms = if ms == 0 { None } else { Some(ms) };
@@ -16648,6 +16652,7 @@ fn apply_sysvar_assignment(
                 u64::from(cfg.server_cte_max_recursion_depth),
                 0,
                 u64::from(u32::MAX),
+                strict,
                 span,
             )?;
             cfg.cte_max_recursion_depth = depth as usize;
@@ -16684,12 +16689,12 @@ fn apply_sysvar_assignment(
         }
         "net_read_timeout" => {
             cfg.net_read_timeout =
-                parse_u64_setting("net_read_timeout", val, 30, 1, 31_536_000, span)?;
+                parse_u64_setting("net_read_timeout", val, 30, 1, 31_536_000, strict, span)?;
             Ok(())
         }
         "net_write_timeout" => {
             cfg.net_write_timeout =
-                parse_u64_setting("net_write_timeout", val, 60, 1, 31_536_000, span)?;
+                parse_u64_setting("net_write_timeout", val, 60, 1, 31_536_000, strict, span)?;
             Ok(())
         }
         "information_schema_stats_expiry" => {
@@ -16699,6 +16704,7 @@ fn apply_sysvar_assignment(
                 86_400,
                 0,
                 u64::from(u32::MAX),
+                strict,
                 span,
             )?;
             Ok(())
@@ -16710,6 +16716,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_SORT_BUFFER_SIZE as u64,
                 MIN_SORT_BUFFER_SIZE as u64,
                 MAX_SORT_BUFFER_SIZE as u64,
+                strict,
                 span,
             )? as usize;
             Ok(())
@@ -16721,6 +16728,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_TMP_TABLE_SIZE as u64,
                 MIN_TMP_TABLE_SIZE as u64,
                 MAX_TMP_TABLE_SIZE as u64,
+                strict,
                 span,
             )? as usize;
             Ok(())
@@ -16732,6 +16740,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_TMP_TABLE_SIZE as u64,
                 MIN_TMP_TABLE_SIZE as u64,
                 MAX_TMP_TABLE_SIZE as u64,
+                strict,
                 span,
             )? as usize;
             Ok(())

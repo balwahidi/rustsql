@@ -246,15 +246,40 @@ fn keys_do_not_depend_on_division_digits_or_the_week_format() {
         rows(&mut a, "SELECT id, w FROM t WHERE w < 10"),
         ["1|0", "3|0"]
     );
+    // `WEEK(d)` keeps the mode that `default_week_format` had when the table was created.
     assert_eq!(
         rows(&mut b, "SELECT id, w FROM t WHERE w < 10 ORDER BY id"),
-        ["1|1", "2|1", "3|1"]
+        ["1|0", "3|0"]
     );
     run(&mut b, &["DELETE FROM t WHERE id IN (1, 2)"]);
     run(&mut a, &["DELETE FROM t WHERE id = 3"]);
     assert_eq!(rows(&mut a, "SELECT COUNT(*) FROM t WHERE w >= 0"), ["0"]);
     let check = rows(&mut a, "CHECK TABLE t");
     assert!(check[0].ends_with("|check|status|OK"), "{check:?}");
+}
+
+/// `EXTRACT(WEEK FROM d)` has no mode to keep, so a virtual column gives what the session's
+/// `default_week_format` says, and a stored one what the session of the write said.
+#[test]
+fn a_virtual_week_follows_the_session() {
+    let dir = TempDir::new();
+    let catalog = SharedCatalog::open(&dir.0).unwrap();
+    let mut s = session(&catalog);
+    run(
+        &mut s,
+        &[
+            "SET default_week_format = 3",
+            "CREATE TABLE t (id INT PRIMARY KEY, d DATE, w INT AS (WEEK(d)) STORED, \
+             e INT AS (EXTRACT(WEEK FROM d)) STORED, v INT AS (EXTRACT(WEEK FROM d)))",
+            "INSERT INTO t (id, d) VALUES (1, '2024-12-30'), (2, '2021-01-03')",
+        ],
+    );
+    let select = "SELECT id, w, e, v FROM t ORDER BY id";
+    assert_eq!(rows(&mut s, select), ["1|1|1|1", "2|53|53|53"]);
+    run(&mut s, &["SET default_week_format = 0"]);
+    assert_eq!(rows(&mut s, select), ["1|1|1|52", "2|53|53|1"]);
+    run(&mut s, &["SET default_week_format = 1"]);
+    assert_eq!(rows(&mut s, select), ["1|1|1|53", "2|53|53|0"]);
 }
 
 /// Changes that a transaction has not committed yet are values of the session, and stay the same
