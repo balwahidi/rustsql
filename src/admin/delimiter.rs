@@ -21,7 +21,9 @@ pub(super) fn without_delimiter_commands(sql: &str) -> Cow<'_, str> {
             out.push_str(body);
             out.push(';');
         } else {
-            out.push_str(text);
+            // It can be a part of a string, blanks at the end included.
+            out.push_str(line);
+            continue;
         }
         out.push('\n');
     }

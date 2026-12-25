@@ -337,3 +337,37 @@ fn a_script_on_the_command_line_is_cut_by_the_mode_it_sets() {
         assert!(text.lines().any(|line| line == value), "{value}: {text}");
     }
 }
+
+/// The server refuses `DECLARE`, but a script that goes on after an error must not run the rest of
+/// the body as statements of their own.
+#[test]
+fn the_body_of_a_handler_belongs_to_the_trigger() {
+    for handler in [
+        "EXIT HANDLER FOR SQLEXCEPTION BEGIN SET @x = 0; END",
+        "CONTINUE HANDLER FOR NOT FOUND, SQLWARNING, 1062 BEGIN DECLARE EXIT HANDLER FOR 1 SET @x = 1; END",
+        "EXIT HANDLER FOR SQLSTATE '23000', SQLSTATE VALUE 'HY000', gone IF 1 THEN SET @x = 1; END IF",
+        "CONTINUE HANDLER FOR SQLSTATE '23000' SET @x = CASE WHEN 1 THEN 2 END",
+    ] {
+        let trigger = format!(
+            "CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW BEGIN DECLARE i INT; \
+             DECLARE {handler}; DELETE FROM kept; END"
+        );
+        let script = format!("{trigger}; SELECT 1");
+        assert_eq!(split_statements(&script, false), [&trigger, "SELECT 1"]);
+    }
+}
+
+/// Only the lines with `DELIMITER` are commands. The blanks at the ends of the others can be data.
+#[test]
+fn an_import_with_delimiter_keeps_the_ends_of_lines() {
+    let dir = TempDir::new("split_line_ends");
+    let mut s = Session::open(dir.path()).unwrap();
+    let sql = "CREATE TABLE t (s TEXT);\nINSERT INTO t VALUES ('a  \nb\t\r\nc');\nDELIMITER ;;\r\n\
+               CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW BEGIN\r\n\
+               SET NEW.s = CONCAT(NEW.s, '  \n'); END ;; \r\nDELIMITER ;\nINSERT INTO t VALUES ('d');";
+    import_logical_sql(&mut s, sql).unwrap();
+    for text in [r"a  \nb\t\r\nc", r"d  \n"] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE BINARY s = '{text}'");
+        assert_eq!(count(&mut s, &sql), 1, "{text}");
+    }
+}

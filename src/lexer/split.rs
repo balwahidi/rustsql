@@ -182,6 +182,9 @@ impl Body {
                 self.blocks.push(Block::Begin);
                 self.in_statement = false;
             }
+        } else if is("DECLARE") && is_first {
+            // The statement of a handler starts after its conditions.
+            self.in_statement = !scan.skip_handler_conditions();
         } else if is("THEN") || is("ELSE") {
             self.in_statement = !matches!(top, Some(Block::If | Block::Case));
         } else if is("LOOP") {
@@ -280,6 +283,32 @@ impl<'a> Scanner<'a> {
     fn take_word(&mut self, keyword: &str) -> bool {
         matches!(self.next_piece(), Some(Piece::Word(word))
             if word.eq_ignore_ascii_case(keyword.as_bytes()))
+    }
+
+    /// Reads the rest of `DECLARE ... HANDLER FOR condition, ...`, if there is one.
+    fn skip_handler_conditions(&mut self) -> bool {
+        let mut ahead = self.clone();
+        let Some(Piece::Word(_)) = ahead.next_piece() else {
+            return false;
+        };
+        if !(ahead.take_word("HANDLER") && ahead.take_word("FOR")) {
+            return false;
+        }
+        loop {
+            if ahead.next_is("SQLSTATE") {
+                ahead.next_piece();
+                if ahead.next_is("VALUE") {
+                    ahead.next_piece();
+                }
+            } else if ahead.next_is("NOT") {
+                ahead.next_piece();
+            }
+            ahead.next_piece();
+            *self = ahead.clone();
+            if ahead.next_piece() != Some(Piece::Symbol(b',')) {
+                return true;
+            }
+        }
     }
 
     fn skip_while(&mut self, is_part: impl Fn(u8) -> bool) {
