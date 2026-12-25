@@ -1061,6 +1061,8 @@ fn hot_backup_validation_privileges_cancel_digest_and_edge_cases() {
     exec_ok(&mut admin_s, "CREATE TABLE drop_me (id INT PRIMARY KEY)");
     exec_ok(&mut admin_s, "INSERT INTO drop_me VALUES (1)");
     {
+        // As every statement that changes the schema.
+        let _schema = server.catalog().schema_lock().write();
         let mut cat = server.catalog().lock();
         let key = cat
             .table_names()
