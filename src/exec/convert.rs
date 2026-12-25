@@ -715,6 +715,34 @@ pub(super) fn is_no_moment(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value) != Some(0.0) && moment_at(value).is_none()
 }
 
+/// Whether a value that is no date, not even one with a zero month or day, has no place among
+/// dates. A 0 is before all of them.
+pub(super) fn is_nowhere_among_dates(value: &EvalValue<'_>) -> bool {
+    if stored_moment(value).is_some() || is_plain_number(value) && double(value) == Some(0.0) {
+        return false;
+    }
+    match text_next_to_temporal(value) {
+        Some(text) => compared_moment(&text).is_none(),
+        None => moment_at(value).is_none(),
+    }
+}
+
+/// Next to an integer column MySQL reads a whole `DOUBLE` that is written in the statement as an
+/// integer, so that it equals only one, also beyond 2^53. Parameters have been read already.
+pub(super) fn whole_beside_integer(
+    expr: &Expr<'_>,
+    constant: &mut EvalValue<'_>,
+    column: &EvalValue<'_>,
+) {
+    if let EvalValue::Float(f) = constant
+        && f.fract() == 0.0
+        && matches!(column, EvalValue::Int(_) | EvalValue::UInt(_))
+        && !matches!(expr.kind, ExprKind::Placeholder(_))
+    {
+        *constant = EvalValue::Int(*f as i128);
+    }
+}
+
 /// The place of what is no date, before all dates.
 const NO_MOMENT: i64 = i64::MIN;
 
@@ -1175,6 +1203,8 @@ fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'stati
                     EvalValue::Bytes(b) => super::bytes_to_u64_be(b).map(|n| n as f64),
                     _ => None,
                 }) {
+                    // MySQL stores a `DOUBLE` without its fraction, and rounds a `DECIMAL`.
+                    Some(n) if matches!(value, EvalValue::Float(_)) => (n.trunc(), true),
                     Some(n) => (n.round(), true),
                     None => return none,
                 },
@@ -1232,9 +1262,12 @@ pub(super) fn integer_bound(
         },
         _ => return (op, value),
     };
-    // Beyond 2^53 a `DOUBLE` does not tell neighbouring integers apart.
-    if number.fract() == 0.0 || number.abs() >= 9_007_199_254_740_992.0 {
-        return (op, value);
+    // A `DOUBLE` stands for one integer, also beyond 2^53.
+    if number.fract() == 0.0 {
+        return match value {
+            EvalValue::Float(f) => (op, EvalValue::Int(f as i128)),
+            value => (op, value),
+        };
     }
     match op {
         BinaryOp::Eq => (op, EvalValue::Null),

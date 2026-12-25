@@ -46,8 +46,8 @@ use self::conditions::Conditions;
 pub(crate) use self::dates::enter_joining_change;
 pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
-pub use self::param_types::ParamType;
 pub(crate) use self::param_types::bind_param_types;
+pub use self::param_types::{ParamType, ParamTypes, Place};
 use self::read_log::RowLimits;
 use self::scan::projection::{Output, Projected, Projection};
 pub use self::text_rows::TextRows;
@@ -13414,6 +13414,22 @@ fn eval_in_set(
     })
 }
 
+/// Whether a query is `SELECT column` without a table, which MySQL replaces with the column.
+fn is_only_a_column(query: &QueryBody<'_>) -> bool {
+    let QueryBody::Select(stmt) = query else {
+        return false;
+    };
+    let is_plain = stmt.from.is_none()
+        && stmt.where_clause.is_none()
+        && stmt.having.is_none()
+        && stmt.limit.is_none();
+    is_plain
+        && matches!(
+            stmt.projection.as_slice(),
+            [SelectProjectionItem::Expr { expr, .. }] if matches!(expr.kind, ExprKind::Column { .. })
+        )
+}
+
 /// The label of an `ENUM` or `SET` value, without its number. Other values stay as they are.
 fn label_of(value: Value) -> Value {
     match value {
@@ -13492,7 +13508,14 @@ fn eval_scalar_subquery_val(
     };
     let val = match rows.len() {
         0 => Value::Null,
-        1 => label_of(rows.pop().expect("1 row").pop().expect("1 col")),
+        1 => {
+            let value = rows.pop().expect("1 row").pop().expect("1 col");
+            if is_only_a_column(query) {
+                value
+            } else {
+                label_of(value)
+            }
+        }
         _ => {
             let error = SqlError::subquery_more_than_one_row(Some(expr_span));
             if !ctx.config.functions.ignores_errors() {
@@ -14842,6 +14865,12 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
     if !is_exact(right.0, left.0) {
         convert::read_quietly(right.0, right.1, left.1);
     }
+    if is_exact(left.0, right.0) {
+        convert::whole_beside_integer(left.0, left.1, right.1);
+    }
+    if is_exact(right.0, left.0) {
+        convert::whole_beside_integer(right.0, right.1, left.1);
+    }
     null_if_no_date(left.0, left.1, right.1);
     null_if_no_date(right.0, right.1, left.1);
     let is_date_column = |expr: &Expr<'_>, value: &EvalValue<'_>| {
@@ -14901,7 +14930,7 @@ fn times_of_parameters(operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) {
 fn null_if_no_date(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
     if matches!(expr.kind, ExprKind::Placeholder(_))
         && matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
-        && convert::stored_moment(value).is_none()
+        && convert::is_nowhere_among_dates(value)
     {
         *value = EvalValue::Null;
     }

@@ -6,7 +6,7 @@
 use super::ctas_types::{Shape, Shapes, Source};
 use super::*;
 use crate::ast::{CreateSource, SelectProjectionItem, TableSource};
-use crate::types::ColumnMeta;
+use crate::types::{ColumnMeta, LOB_LONG};
 
 #[derive(Debug)]
 pub(crate) struct DerivedColumn {
@@ -317,6 +317,9 @@ fn holds(col_type: ColumnType, value: &Value) -> bool {
     }
 }
 
+/// The most bytes in a `TEXT` or `BLOB`.
+const MAX_PLAIN_LOB: usize = 65_535;
+
 /// Widens a column whose values are longer than it says: the length of what a function gives is only
 /// an estimate.
 fn fit_values<'v>(column: &mut ColumnDef, values: impl Iterator<Item = &'v Value>) {
@@ -336,22 +339,35 @@ fn fit_values<'v>(column: &mut ColumnDef, values: impl Iterator<Item = &'v Value
         }
         return;
     }
+    let bytes = |value: &Value| match value {
+        Value::Text(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    };
     let (limit, most, long) = match column.col_type {
         ColumnType::Varchar(limit) => (limit, 16_383, ColumnType::Text),
         ColumnType::VarBinary(limit) => (limit, 65_532, ColumnType::Blob),
+        ColumnType::Text | ColumnType::Blob if column.display_width.is_none() => {
+            let mut values = values;
+            if values.any(|value| bytes(value) > MAX_PLAIN_LOB) {
+                column.display_width = Some(LOB_LONG);
+            }
+            return;
+        }
         _ => return,
     };
     let length = |value: &Value| match value {
         // Only a string of more bytes can have more characters.
         Value::Text(s) if s.len() <= limit as usize => 0,
         Value::Text(s) if long == ColumnType::Text => s.chars().count(),
-        Value::Text(s) => s.len(),
-        Value::Bytes(b) => b.len(),
-        _ => 0,
+        value => bytes(value),
     };
-    let longest = values.map(length).max().unwrap_or(0);
+    let (longest, most_bytes) = values
+        .map(|value| (length(value), bytes(value)))
+        .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
     if longest > most {
         column.col_type = long;
+        column.display_width = (most_bytes > MAX_PLAIN_LOB).then_some(LOB_LONG);
     } else if longest > limit as usize {
         column.col_type = match long {
             ColumnType::Text => ColumnType::Varchar(longest as u32),

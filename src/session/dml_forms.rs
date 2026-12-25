@@ -5,6 +5,7 @@ use std::io::Write as _;
 
 use super::*;
 use crate::ast::{IntoFile, PrepareSource};
+use crate::exec::{ParamTypes, bind_param_types};
 
 /// One statement of `PREPARE`.
 #[derive(Debug)]
@@ -13,7 +14,7 @@ pub(super) struct SqlPrepared {
     /// Where its unqualified tables are looked up.
     prepare_db: Option<String>,
     num_params: usize,
-    param_types: Vec<Option<crate::exec::ParamType>>,
+    param_types: ParamTypes,
     /// Its share of the server's `Prepared_stmt_count`.
     _slot: Option<crate::binary_proto::PreparedStmtSlot>,
 }
@@ -62,6 +63,57 @@ fn done() -> QueryOutput {
 }
 
 impl Session {
+    /// Prepares a statement: how many parameters and which columns it has, and the types of the
+    /// parameters.
+    pub(crate) fn prepare_with_types(
+        &mut self,
+        sql: &str,
+    ) -> Result<(usize, Vec<ColumnMeta>, ParamTypes), SqlError> {
+        // Read first, so that a change while the statement is checked counts as a later one.
+        let schema = self.settled_schema();
+        let (num_params, columns) = self.prepare_statement(sql)?;
+        let types = self.config.functions.take_param_types();
+        Ok((num_params, columns, ParamTypes { types, schema }))
+    }
+
+    /// The version of the schema, if all tables that this session can see belong to it.
+    fn settled_schema(&self) -> Option<u64> {
+        if self.temp.is_some() || self.active_tx_has_staged_ddl() {
+            return None;
+        }
+        Some(match &self.catalog {
+            CatalogBackend::Shared(shared) => shared.schema_version(),
+            CatalogBackend::Owned(catalog) => catalog.schema_version(),
+        })
+    }
+
+    /// Gives `params` the types of their places. Those are found again if the schema may have
+    /// changed since: `true` if `types` changed.
+    pub(crate) fn bind_params(
+        &mut self,
+        sql: &str,
+        prepare_db: Option<&str>,
+        types: &mut ParamTypes,
+        params: &mut [Value],
+    ) -> bool {
+        if params.is_empty() {
+            return false;
+        }
+        let mut found = false;
+        if types.schema.is_none() || types.schema != self.settled_schema() {
+            let database = prepare_db.map(str::to_owned);
+            let database = std::mem::replace(&mut self.config.database, database);
+            // The execution reports what is wrong with the statement now.
+            if let Ok((.., now)) = self.prepare_with_types(sql) {
+                *types = now;
+                found = true;
+            }
+            self.config.database = database;
+        }
+        bind_param_types(&types.types, params);
+        found
+    }
+
     pub(super) fn exec_prepare(
         &mut self,
         name: &Ident<'_>,
@@ -107,8 +159,7 @@ impl Session {
             }
             _ => {}
         }
-        let (num_params, _) = self.prepare_statement(&sql)?;
-        let param_types = self.config.functions.take_param_types();
+        let (num_params, _, param_types) = self.prepare_with_types(&sql)?;
         let slot = match (&self.observability, &self.runtime_config) {
             (Some(observability), Some(config)) => Some(
                 observability
@@ -136,13 +187,15 @@ impl Session {
         name: &Ident<'_>,
         using: &[Cow<'_, str>],
     ) -> Result<QueryOutput, SqlError> {
-        let Some(prepared) = self.sql_prepared.get(&name.name.to_ascii_lowercase()) else {
+        let key = name.name.to_ascii_lowercase();
+        let Some(prepared) = self.sql_prepared.get(&key) else {
             return Err(unknown_statement(&name.name, "EXECUTE"));
         };
         if using.len() != prepared.num_params {
             return Err(incorrect_execute_arguments());
         }
         let (sql, prepare_db) = (prepared.sql.clone(), prepared.prepare_db.clone());
+        let mut param_types = prepared.param_types.clone();
         let mut params: Vec<Value> = {
             let vars = self.user_vars.borrow();
             using
@@ -157,7 +210,10 @@ impl Session {
                 })
                 .collect()
         };
-        crate::exec::bind_param_types(&prepared.param_types, &mut params);
+        let found = self.bind_params(&sql, prepare_db.as_deref(), &mut param_types, &mut params);
+        if found && let Some(prepared) = self.sql_prepared.get_mut(&key) {
+            prepared.param_types = param_types;
+        }
         let strings: Vec<bool> = params
             .iter()
             .map(|value| matches!(value, Value::Text(_)))

@@ -2655,6 +2655,8 @@ impl<'c> Compiler<'c> {
                 }
                 self.convert_constant(left, &mut l, &r);
                 self.convert_constant(right, &mut r, &l);
+                self.whole_beside_integer(left, &mut l, &r);
+                self.whole_beside_integer(right, &mut r, &l);
                 Some(
                     self.int_range(*op, &l, &r)
                         .or_else(|| self.int_range(swap_sides(*op), &r, &l))
@@ -2697,6 +2699,8 @@ impl<'c> Compiler<'c> {
                 {
                     self.convert_constant(low_expr, &mut low, &value);
                     self.convert_constant(high_expr, &mut high, &value);
+                    self.whole_beside_integer(low_expr, &mut low, &value);
+                    self.whole_beside_integer(high_expr, &mut high, &value);
                     Some(false)
                 } else {
                     self.are_mixed_kinds(&[&value, &low, &high])
@@ -2909,6 +2913,15 @@ impl<'c> Compiler<'c> {
         let whole = col_type != ColumnType::Year;
         if let convert::ForColumn::As(converted) = convert::for_column(col_type, value, whole) {
             *value = converted;
+        }
+    }
+
+    /// See [`convert::whole_beside_integer`].
+    fn whole_beside_integer(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+        if let Node::Const(value) = constant
+            && self.column_type(other).is_some_and(ColumnType::is_integer)
+        {
+            convert::whole_beside_integer(expr, value, &EvalValue::Int(0));
         }
     }
 
