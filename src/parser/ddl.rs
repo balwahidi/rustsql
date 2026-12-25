@@ -92,8 +92,19 @@ impl TableOptions<'_> {
 /// `UNSIGNED` and `(M,D)` of a `DECIMAL`, `FLOAT` or `DOUBLE`.
 #[derive(Default)]
 pub(super) struct NumberModifiers {
+    /// The column, for errors.
+    pub owner: String,
     pub unsigned: bool,
     pub scale: Option<(u8, u8)>,
+}
+
+impl NumberModifiers {
+    pub(super) fn of(column: &str) -> Self {
+        Self {
+            owner: column.to_owned(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Every table is stored the same way. Like MySQL with `NO_ENGINE_SUBSTITUTION`, which is always

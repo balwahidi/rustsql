@@ -4,7 +4,7 @@ use super::index_rebuild::INDEX_KEY_REVISION;
 use super::{
     CATALOG_EXT_COLUMN_ATTRS, CATALOG_EXT_COLUMN_COMMENTS, CATALOG_EXT_DDL_ATTRS,
     CATALOG_EXT_GENERATED_COLUMNS, CATALOG_EXT_INDEX_KEYS, CATALOG_EXT_INDEX_METADATA,
-    CATALOG_EXT_TABLE_ATTRS, CATALOG_EXT_TRIGGERS, CATALOG_FORMAT_VERSION,
+    CATALOG_EXT_TABLE_ATTRS, CATALOG_EXT_TEXT_KEYS, CATALOG_EXT_TRIGGERS, CATALOG_FORMAT_VERSION,
 };
 
 /// The catalog sections that this build knows. The catalog is refused if it has another one, so a
@@ -16,7 +16,8 @@ pub(super) const CATALOG_SECTIONS: u16 = CATALOG_EXT_GENERATED_COLUMNS
     | CATALOG_EXT_TRIGGERS
     | CATALOG_EXT_TABLE_ATTRS
     | CATALOG_EXT_INDEX_KEYS
-    | CATALOG_EXT_DDL_ATTRS;
+    | CATALOG_EXT_DDL_ATTRS
+    | CATALOG_EXT_TEXT_KEYS;
 
 /// The formats of a build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,14 +44,11 @@ impl BuildFormat {
                     .to_owned(),
             );
         }
-        if primary.index_key_revision != self.index_key_revision {
-            let older = match primary.index_key_revision < self.index_key_revision {
-                true => "primary",
-                false => "replica",
-            };
+        // Indexes with the keys of an older primary are not used, see `mark_old_keys`.
+        if primary.index_key_revision > self.index_key_revision {
             return Some(format!(
                 "they compute the keys of indexes on expressions and virtual columns differently \
-                 (revision {} on the primary, {} on this replica); upgrade the {older}",
+                 (revision {} on the primary, {} on this replica); upgrade the replica",
                 primary.index_key_revision, self.index_key_revision
             ));
         }
@@ -76,16 +74,17 @@ mod tests {
             ..own
         };
         assert!(own.refuses(&newer).unwrap().contains("upgrade the replica"));
-        for (revision, older) in [
-            (own.index_key_revision + 1, "upgrade the replica"),
-            (own.index_key_revision - 1, "upgrade the primary"),
-        ] {
-            let other = BuildFormat {
-                index_key_revision: revision,
-                ..own
-            };
-            let why = own.refuses(&other).unwrap();
-            assert!(why.ends_with(older), "{why}");
-        }
+        let newer = BuildFormat {
+            index_key_revision: own.index_key_revision + 1,
+            ..own
+        };
+        let why = own.refuses(&newer).unwrap();
+        assert!(why.ends_with("upgrade the replica"), "{why}");
+        let older = BuildFormat {
+            index_key_revision: own.index_key_revision - 1,
+            catalog_sections: own.catalog_sections & !CATALOG_EXT_TEXT_KEYS,
+            ..own
+        };
+        assert_eq!(own.refuses(&older), None);
     }
 }

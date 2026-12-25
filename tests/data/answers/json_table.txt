@@ -1,0 +1,1045 @@
+# JSON_TABLE: every value into every type of column, and what is done with one that does not fit.
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-01-02"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 00:00:00.00 | 2024-01-02 00:00:00
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-01-02 03:04:05"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 03:04:05.00 | 2024-01-02 03:04:05
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-01-02 03:04:05.678"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 03:04:05.68 | 2024-01-02 03:04:06
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-01-02T03:04:05"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 03:04:05.00 | 2024-01-02 03:04:05
+SELECT c0, c1, c2 FROM JSON_TABLE('["03:04:05"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2003-04-05 | 2003-04-05 00:00:00.00 | 2003-04-05 00:00:00
+SELECT c0, c1, c2 FROM JSON_TABLE('["03:04:05.678"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["20240102"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 00:00:00.00 | 2024-01-02 00:00:00
+SELECT c0, c1, c2 FROM JSON_TABLE('["20240102030405"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 03:04:05.00 | 2024-01-02 03:04:05
+SELECT c0, c1, c2 FROM JSON_TABLE('[20240102]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 00:00:00.00 | 2024-01-02 00:00:00
+SELECT c0, c1, c2 FROM JSON_TABLE('[20240102030405]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 03:04:05.00 | 2024-01-02 03:04:05
+SELECT c0, c1, c2 FROM JSON_TABLE('[20240102030405.5]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 03:04:05.50 | 2024-01-02 03:04:06
+SELECT c0, c1, c2 FROM JSON_TABLE('[30405]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[30405.678]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["abc"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[""]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[" 5 "]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["5"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["5.5"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["5abc"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["-1"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[0]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[1]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[2]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[3]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[-1]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[1.5]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[2.5]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[300]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[4294967296]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[18446744073709551615]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[18446744073709551616]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[1234567890.123456789]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[true]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[false]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[null]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[[1]]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[{"a":1}]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["a"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["b"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["A"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["a,b"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["1"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["0"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[2024]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[24]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["24"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["838:59:59"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[8385959]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-02-30"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-01-02 25:00:00"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["é"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[1.50]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[99999.995]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["99999.995"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["1e2"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[" 2024-01-02"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 00:00:00.00 | 2024-01-02 00:00:00
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-01-02 "]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 00:00:00.00 | 2024-01-02 00:00:00
+SELECT c0, c1, c2 FROM JSON_TABLE('["2024-1-2"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 2024-01-02 | 2024-01-02 00:00:00.00 | 2024-01-02 00:00:00
+SELECT c0, c1, c2 FROM JSON_TABLE('["1:2:3"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= 0001-02-03 | 0001-02-03 00:00:00.00 | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["1 10:11:12"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[5.4]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[0.5]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["0.5"]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[2e19]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('["a "]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1, c2 FROM JSON_TABLE('[12345678901234567890.123456789]', '$[*]' COLUMNS(c0 DATE PATH '$', c1 DATETIME(2) PATH '$', c2 TIMESTAMP PATH '$')) t
+= NULL | NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["2024-01-02"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('["2024-01-02 03:04:05"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:05 | 03:04:05.00
+SELECT c0, c1 FROM JSON_TABLE('["2024-01-02 03:04:05.678"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:06 | 03:04:05.68
+SELECT c0, c1 FROM JSON_TABLE('["2024-01-02T03:04:05"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('["03:04:05"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:05 | 03:04:05.00
+SELECT c0, c1 FROM JSON_TABLE('["03:04:05.678"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:06 | 03:04:05.68
+SELECT c0, c1 FROM JSON_TABLE('["20240102"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["20240102030405"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:05 | 03:04:05.00
+SELECT c0, c1 FROM JSON_TABLE('[20240102]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[20240102030405]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:05 | 03:04:05.00
+SELECT c0, c1 FROM JSON_TABLE('[20240102030405.5]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:06 | 03:04:05.50
+SELECT c0, c1 FROM JSON_TABLE('[30405]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:05 | 03:04:05.00
+SELECT c0, c1 FROM JSON_TABLE('[30405.678]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 03:04:06 | 03:04:05.68
+SELECT c0, c1 FROM JSON_TABLE('["abc"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[""]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[" 5 "]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:05 | 00:00:05.00
+SELECT c0, c1 FROM JSON_TABLE('["5"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:05 | 00:00:05.00
+SELECT c0, c1 FROM JSON_TABLE('["5.5"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:06 | 00:00:05.50
+SELECT c0, c1 FROM JSON_TABLE('["5abc"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:05 | 00:00:05.00
+SELECT c0, c1 FROM JSON_TABLE('["-1"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= -00:00:01 | -00:00:01.00
+SELECT c0, c1 FROM JSON_TABLE('[0]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:00 | 00:00:00.00
+SELECT c0, c1 FROM JSON_TABLE('[1]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:01 | 00:00:01.00
+SELECT c0, c1 FROM JSON_TABLE('[2]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:02 | 00:00:02.00
+SELECT c0, c1 FROM JSON_TABLE('[3]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:03 | 00:00:03.00
+SELECT c0, c1 FROM JSON_TABLE('[-1]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= -00:00:01 | -00:00:01.00
+SELECT c0, c1 FROM JSON_TABLE('[1.5]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:02 | 00:00:01.50
+SELECT c0, c1 FROM JSON_TABLE('[2.5]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:03 | 00:00:02.50
+SELECT c0, c1 FROM JSON_TABLE('[1e2]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:01:00 | 00:01:00.00
+SELECT c0, c1 FROM JSON_TABLE('[1.5e-3]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:00 | 00:00:00.00
+SELECT c0, c1 FROM JSON_TABLE('[300]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:03:00 | 00:03:00.00
+SELECT c0, c1 FROM JSON_TABLE('[70000]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 07:00:00 | 07:00:00.00
+SELECT c0, c1 FROM JSON_TABLE('[4294967296]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[18446744073709551615]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[18446744073709551616]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[1234567890.123456789]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[true]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[false]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[null]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[[1]]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[{"a":1}]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["a"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["b"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["A"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["a,b"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["1"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:01 | 00:00:01.00
+SELECT c0, c1 FROM JSON_TABLE('["0"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:00 | 00:00:00.00
+SELECT c0, c1 FROM JSON_TABLE('["2024"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('[2024]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('[24]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:24 | 00:00:24.00
+SELECT c0, c1 FROM JSON_TABLE('["24"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:24 | 00:00:24.00
+SELECT c0, c1 FROM JSON_TABLE('["24:00:00"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 24:00:00 | 24:00:00.00
+SELECT c0, c1 FROM JSON_TABLE('["838:59:59"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 838:59:59 | 838:59:59.00
+SELECT c0, c1 FROM JSON_TABLE('["839:00:00"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[8385959]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 838:59:59 | 838:59:59.00
+SELECT c0, c1 FROM JSON_TABLE('["2024-02-30"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('["0000-00-00"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:00 | 00:00:00.00
+SELECT c0, c1 FROM JSON_TABLE('["2024-01-02 25:00:00"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["é"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["1.005"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:01 | 00:00:01.01
+SELECT c0, c1 FROM JSON_TABLE('[1.005]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:01 | 00:00:01.01
+SELECT c0, c1 FROM JSON_TABLE('[1.50]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:02 | 00:00:01.50
+SELECT c0, c1 FROM JSON_TABLE('[99999.995]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["99999.995"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[" 2024-01-02"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('["2024-01-02 "]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('["2024-1-2"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:20:24 | 00:20:24.00
+SELECT c0, c1 FROM JSON_TABLE('["1:2:3"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 01:02:03 | 01:02:03.00
+SELECT c0, c1 FROM JSON_TABLE('["1 10:11:12"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 34:11:12 | 34:11:12.00
+SELECT c0, c1 FROM JSON_TABLE('[5.4]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:05 | 00:00:05.40
+SELECT c0, c1 FROM JSON_TABLE('[0.5]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:01 | 00:00:00.50
+SELECT c0, c1 FROM JSON_TABLE('["0.5"]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= 00:00:01 | 00:00:00.50
+SELECT c0, c1 FROM JSON_TABLE('[2e19]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('["a "]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1 FROM JSON_TABLE('[12345678901234567890.123456789]', '$[*]' COLUMNS(c0 TIME PATH '$', c1 TIME(2) PATH '$')) t
+= NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-01-02"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-01-02 03:04:05"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-01-02 03:04:05.678"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  |  | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-01-02T03:04:05"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["03:04:05"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["03:04:05.678"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["20240102"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["20240102030405"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[20240102]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[20240102030405]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[20240102030405.5]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[30405]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[30405.678]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["abc"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[""]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  |  | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[" 5 "]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["5"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2005 |  | NULL | 5
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["5.5"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["5abc"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["-1"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[0]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 0000 |  |  | 0
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[1]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2001 | 1 | a | 1
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[2]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2002 | b | b | 2
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[3]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2003 | 1 | a,b | 3
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[-1]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[1.5]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2002 |  | NULL | 2
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[2.5]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2002 |  | NULL | 2
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[1e2]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | 64
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[1.5e-3]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 0000 |  | NULL | 0
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[300]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[70000]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[4294967296]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[18446744073709551615]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[18446744073709551616]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[1234567890.123456789]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[true]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2001 |  | NULL | 1
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[false]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 0000 |  | NULL | 0
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[null]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[[1]]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[{"a":1}]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["a"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL | a | a | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["b"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL | b | b | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["a,b"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | a,b | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["1"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2001 | 1 | a | 1
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["0"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 0000 |  |  | 0
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2024 |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[2024]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2024 |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[24]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2024 |  | NULL | 18
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["24"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2024 |  | NULL | 18
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["24:00:00"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["838:59:59"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["839:00:00"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[8385959]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-02-30"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["0000-00-00"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-01-02 25:00:00"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["é"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["1.005"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[1.005]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2001 |  | NULL | 1
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[1.50]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2002 |  | NULL | 2
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[99999.995]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["99999.995"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["1e2"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[" 2024-01-02"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-01-02 "]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["2024-1-2"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["1:2:3"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["1 10:11:12"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[5.4]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 2005 |  | NULL | 5
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[0.5]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= 0000 |  | NULL | 0
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["0.5"]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[2e19]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('["a "]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL | a | a | NULL
+SELECT c0, c1, c2, HEX(c3) FROM JSON_TABLE('[12345678901234567890.123456789]', '$[*]' COLUMNS(c0 YEAR PATH '$', c1 ENUM('a','b','1') PATH '$', c2 SET('a','b') PATH '$', c3 BIT(8) PATH '$')) t
+= NULL |  | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 03:04:05"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 03:04:05.678"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02T03:04:05"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["03:04:05"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["03:04:05.678"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["20240102"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 20240102 | 20240102 | NULL | 20240102
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["20240102030405"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | 20240102030405
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[20240102]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 20240102 | 20240102 | NULL | 20240102
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[20240102030405]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | 20240102030405
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[20240102030405.5]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | 20240102030406
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[30405]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 30405 | 30405 | NULL | 30405
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[30405.678]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 30406 | 30406 | NULL | 30406
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["abc"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[""]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[" 5 "]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["5"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 5 | 5 | 5 | 5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["5.5"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["5abc"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["-1"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= -1 | NULL | -1 | -1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[0]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 0 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 1 | 1 | 1 | 1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 2 | 2 | 2 | 2
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[3]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 3 | 3 | 3 | 3
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[-1]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= -1 | NULL | -1 | -1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.5]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 2 | 2 | 2 | 2
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2.5]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 2 | 2 | 2 | 2
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1e2]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 100 | 100 | 100 | 100
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.5e-3]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 0 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[300]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 300 | 300 | NULL | 300
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[70000]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 70000 | 70000 | NULL | 70000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[4294967296]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | 4294967296
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[18446744073709551615]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[18446744073709551616]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1234567890.123456789]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 1234567890 | 1234567890 | NULL | 1234567890
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[true]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 1 | 1 | 1 | 1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[false]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 0 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[null]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[[1]]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[{"a":1}]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["a"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["b"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["A"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["a,b"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 1 | 1 | 1 | 1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["0"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 0 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 2024 | 2024 | NULL | 2024
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2024]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 2024 | 2024 | NULL | 2024
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[24]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 24 | 24 | 24 | 24
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["24"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 24 | 24 | 24 | 24
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["24:00:00"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["838:59:59"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["839:00:00"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[8385959]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 8385959 | 8385959 | NULL | 8385959
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-02-30"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["0000-00-00"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 25:00:00"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["é"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1.005"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.005]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 1 | 1 | 1 | 1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.50]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 2 | 2 | 2 | 2
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[99999.995]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 100000 | 100000 | NULL | 100000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["99999.995"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1e2"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[" 2024-01-02"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 "]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-1-2"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1:2:3"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1 10:11:12"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[5.4]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 5 | 5 | 5 | 5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[0.5]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= 0 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["0.5"]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2e19]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["a "]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[12345678901234567890.123456789]', '$[*]' COLUMNS(c0 INT PATH '$', c1 INT UNSIGNED PATH '$', c2 TINYINT PATH '$', c3 BIGINT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0 FROM JSON_TABLE('["2024-01-02"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["2024-01-02 03:04:05"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["2024-01-02 03:04:05.678"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["2024-01-02T03:04:05"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["03:04:05"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["03:04:05.678"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["20240102"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 20240102
+SELECT c0 FROM JSON_TABLE('["20240102030405"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 20240102030405
+SELECT c0 FROM JSON_TABLE('[20240102]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 20240102
+SELECT c0 FROM JSON_TABLE('[20240102030405]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 20240102030405
+SELECT c0 FROM JSON_TABLE('[20240102030405.5]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 20240102030406
+SELECT c0 FROM JSON_TABLE('[30405]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 30405
+SELECT c0 FROM JSON_TABLE('[30405.678]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 30406
+SELECT c0 FROM JSON_TABLE('["abc"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[""]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[" 5 "]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["5"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 5
+SELECT c0 FROM JSON_TABLE('["5.5"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["5abc"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[0]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 0
+SELECT c0 FROM JSON_TABLE('[1]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 1
+SELECT c0 FROM JSON_TABLE('[2]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 2
+SELECT c0 FROM JSON_TABLE('[3]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 3
+SELECT c0 FROM JSON_TABLE('[-1]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[1.5]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 2
+SELECT c0 FROM JSON_TABLE('[2.5]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 2
+SELECT c0 FROM JSON_TABLE('[1e2]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 100
+SELECT c0 FROM JSON_TABLE('[1.5e-3]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 0
+SELECT c0 FROM JSON_TABLE('[300]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 300
+SELECT c0 FROM JSON_TABLE('[70000]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 70000
+SELECT c0 FROM JSON_TABLE('[4294967296]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 4294967296
+SELECT c0 FROM JSON_TABLE('[18446744073709551615]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 18446744073709551615
+SELECT c0 FROM JSON_TABLE('[18446744073709551616]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[1234567890.123456789]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 1234567890
+SELECT c0 FROM JSON_TABLE('[true]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 1
+SELECT c0 FROM JSON_TABLE('[false]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 0
+SELECT c0 FROM JSON_TABLE('[null]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[[1]]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[{"a":1}]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["a"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["b"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["A"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["a,b"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["1"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 1
+SELECT c0 FROM JSON_TABLE('["0"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 0
+SELECT c0 FROM JSON_TABLE('["2024"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 2024
+SELECT c0 FROM JSON_TABLE('[2024]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 2024
+SELECT c0 FROM JSON_TABLE('[24]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 24
+SELECT c0 FROM JSON_TABLE('["24"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 24
+SELECT c0 FROM JSON_TABLE('["24:00:00"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["838:59:59"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["839:00:00"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[8385959]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 8385959
+SELECT c0 FROM JSON_TABLE('["2024-02-30"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["0000-00-00"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["2024-01-02 25:00:00"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["é"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["1.005"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[1.005]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 1
+SELECT c0 FROM JSON_TABLE('[1.50]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 2
+SELECT c0 FROM JSON_TABLE('[99999.995]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 100000
+SELECT c0 FROM JSON_TABLE('["99999.995"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["1e2"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[" 2024-01-02"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["2024-01-02 "]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["2024-1-2"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["1:2:3"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["1 10:11:12"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[5.4]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 5
+SELECT c0 FROM JSON_TABLE('[0.5]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= 0
+SELECT c0 FROM JSON_TABLE('["0.5"]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[2e19]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('["a "]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0 FROM JSON_TABLE('[12345678901234567890.123456789]', '$[*]' COLUMNS(c0 BIGINT UNSIGNED PATH '$')) t
+= NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 03:04:05"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 03:04:05.678"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02T03:04:05"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["03:04:05"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["03:04:05.678"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["20240102"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 20240102.00 | NULL | 20240102 | 20240100
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["20240102030405"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 20240102030405 | 20240100000000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[20240102]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 20240102.00 | NULL | 20240102 | 20240100
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[20240102030405]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 20240102030405 | 20240100000000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[20240102030405.5]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 20240102030405.5 | 20240100000000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[30405]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 30405.00 | 30405 | 30405 | 30405
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[30405.678]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 30405.68 | 30406 | 30405.678 | 30405.7
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["abc"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[""]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[" 5 "]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 5.00 | 5 | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["5"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 5.00 | 5 | 5 | 5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["5.5"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 5.50 | 6 | 5.5 | 5.5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["5abc"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["-1"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= -1.00 | -1 | -1 | -1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[0]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 0.00 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 1.00 | 1 | 1 | 1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 2.00 | 2 | 2 | 2
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[3]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 3.00 | 3 | 3 | 3
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[-1]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= -1.00 | -1 | -1 | -1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.5]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 1.50 | 2 | 1.5 | 1.5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2.5]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 2.50 | 3 | 2.5 | 2.5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1e2]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 100.00 | 100 | 100 | 100
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.5e-3]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 0.00 | 0 | 0.0015 | 0.0015
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[300]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 300.00 | 300 | 300 | 300
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[70000]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 70000.00 | 70000 | 70000 | 70000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[4294967296]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 4294967296 | 4294970000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[18446744073709551616]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 1.8446744073709552e19 | 1.84467e19
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[true]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 1.00 | 1 | 1 | 1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[false]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 0.00 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[null]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[[1]]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[{"a":1}]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["a"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["b"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["A"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["a,b"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 1.00 | 1 | 1 | 1
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["0"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 0.00 | 0 | 0 | 0
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 2024.00 | 2024 | 2024 | 2024
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2024]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 2024.00 | 2024 | 2024 | 2024
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[24]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 24.00 | 24 | 24 | 24
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["24"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 24.00 | 24 | 24 | 24
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["24:00:00"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["838:59:59"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["839:00:00"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[8385959]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 8385959.00 | NULL | 8385959 | 8385960
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-02-30"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["0000-00-00"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 25:00:00"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["é"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1.005"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 1.01 | 1 | 1.005 | 1.005
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.005]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 1.01 | 1 | 1.005 | 1.005
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[1.50]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 1.50 | 2 | 1.5 | 1.5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[99999.995]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 100000.00 | NULL | 99999.995 | 100000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["99999.995"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 100000.00 | NULL | 99999.995 | 100000
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1e2"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 100.00 | 100 | 100 | 100
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[" 2024-01-02"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-01-02 "]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["2024-1-2"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1:2:3"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["1 10:11:12"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[5.4]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 5.40 | 5 | 5.4 | 5.4
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[0.5]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 0.50 | 1 | 0.5 | 0.5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["0.5"]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= 0.50 | 1 | 0.5 | 0.5
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[2e19]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 2e19 | 2e19
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('["a "]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3 FROM JSON_TABLE('[12345678901234567890.123456789]', '$[*]' COLUMNS(c0 DECIMAL(10,2) PATH '$', c1 DECIMAL(5,0) PATH '$', c2 DOUBLE PATH '$', c3 FLOAT PATH '$')) t
+= NULL | NULL | 1.2345678901234567e19 | 1.23457e19
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-01-02"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-01-02 | 2024-01-02 | NULL | 323032342D30312D3032 | 323032342D30312D3032
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-01-02 03:04:05"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-01-02 03:04:05 | 2024-01-02 03:04:05 | NULL | NULL | 323032342D30312D30322030333A30343A3035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-01-02 03:04:05.678"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-01-02 03:04:05.678 | 2024-01-02 03:04:05.678 | NULL | NULL | 323032342D30312D30322030333A30343A30352E363738
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-01-02T03:04:05"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-01-02T03:04:05 | 2024-01-02T03:04:05 | NULL | NULL | 323032342D30312D30325430333A30343A3035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["03:04:05"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 03:04:05 | 03:04:05 | NULL | 30333A30343A3035 | 30333A30343A3035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["03:04:05.678"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 03:04:05.678 | 03:04:05.678 | NULL | NULL | 30333A30343A30352E363738
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["20240102"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 20240102 | 20240102 | NULL | 3230323430313032 | 3230323430313032
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["20240102030405"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 20240102030405 | 20240102030405 | NULL | NULL | 3230323430313032303330343035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[20240102]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 20240102 | 20240102 | NULL | 3230323430313032 | 3230323430313032
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[20240102030405]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 20240102030405 | 20240102030405 | NULL | NULL | 3230323430313032303330343035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[20240102030405.5]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 20240102030405.5 | 20240102030405.5 | NULL | NULL | 32303234303130323033303430352E35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[30405]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 30405 | 30405 | 30405 | 30405 | 3330343035 | 3330343035 | 3330343035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[30405.678]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 30405.678 | 30405.678 | NULL | 33303430352E363738 | 33303430352E363738
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["abc"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= abc | abc | abc | abc | 6162630000 | 616263 | 616263
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[""]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+=  |  |  |  | 0000000000 |  | 
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[" 5 "]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+=  5  |  5 |  5  |  5  | 2035200000 | 203520 | 203520
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["5"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 5 | 5 | 5 | 5 | 3500000000 | 35 | 35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["5.5"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 5.5 | 5.5 | 5.5 | 5.5 | 352E350000 | 352E35 | 352E35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["5abc"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 5abc | 5abc | 5abc | 5abc | 3561626300 | 35616263 | 35616263
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["-1"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= -1 | -1 | -1 | -1 | 2D31000000 | 2D31 | 2D31
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[0]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 0 | 0 | 0 | 0 | 3000000000 | 30 | 30
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[1]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1 | 1 | 1 | 1 | 3100000000 | 31 | 31
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[2]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 2 | 2 | 2 | 2 | 3200000000 | 32 | 32
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[3]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 3 | 3 | 3 | 3 | 3300000000 | 33 | 33
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[-1]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= -1 | -1 | -1 | -1 | 2D31000000 | 2D31 | 2D31
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[1.5]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1.5 | 1.5 | 1.5 | 1.5 | 312E350000 | 312E35 | 312E35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[2.5]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 2.5 | 2.5 | 2.5 | 2.5 | 322E350000 | 322E35 | 322E35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[1e2]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 100.0 | 100.0 | 100.0 | 100.0 | 3130302E30 | 3130302E30 | 3130302E30
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[1.5e-3]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 0.0015 | 0.0015 | NULL | 302E30303135 | 302E30303135
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[300]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 300 | 300 | 300 | 300 | 3330300000 | 333030 | 333030
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[70000]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 70000 | 70000 | 70000 | 70000 | 3730303030 | 3730303030 | 3730303030
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[4294967296]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 4294967296 | 4294967296 | NULL | 34323934393637323936 | 34323934393637323936
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[18446744073709551615]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 18446744073709551615 | 18446744073709551615 | NULL | NULL | 3138343436373434303733373039353531363135
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[18446744073709551616]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 1.8446744073709552e19 | 1.8446744073709552e19 | NULL | NULL | 312E38343436373434303733373039353532653139
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[true]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= true | true | true | true | 7472756500 | 74727565 | 74727565
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[false]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= false | false | false | false | 66616C7365 | 66616C7365 | 66616C7365
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[null]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | NULL | NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[[1]]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | NULL | NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[{"a":1}]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | NULL | NULL | NULL | NULL | NULL
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["a"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= a | a | a | a | 6100000000 | 61 | 61
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["b"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= b | b | b | b | 6200000000 | 62 | 62
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["A"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= A | A | A | A | 4100000000 | 41 | 41
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["a,b"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= a,b | a,b | a,b | a,b | 612C620000 | 612C62 | 612C62
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["1"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1 | 1 | 1 | 1 | 3100000000 | 31 | 31
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["0"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 0 | 0 | 0 | 0 | 3000000000 | 30 | 30
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 2024 | 2024 | 2024 | 2024 | 3230323400 | 32303234 | 32303234
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[2024]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 2024 | 2024 | 2024 | 2024 | 3230323400 | 32303234 | 32303234
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[24]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 24 | 24 | 24 | 24 | 3234000000 | 3234 | 3234
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["24"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 24 | 24 | 24 | 24 | 3234000000 | 3234 | 3234
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["24:00:00"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 24:00:00 | 24:00:00 | NULL | 32343A30303A3030 | 32343A30303A3030
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["838:59:59"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 838:59:59 | 838:59:59 | NULL | 3833383A35393A3539 | 3833383A35393A3539
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["839:00:00"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 839:00:00 | 839:00:00 | NULL | 3833393A30303A3030 | 3833393A30303A3030
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[8385959]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 8385959 | 8385959 | NULL | 38333835393539 | 38333835393539
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-02-30"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-02-30 | 2024-02-30 | NULL | 323032342D30322D3330 | 323032342D30322D3330
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["0000-00-00"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 0000-00-00 | 0000-00-00 | NULL | 303030302D30302D3030 | 303030302D30302D3030
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-01-02 25:00:00"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-01-02 25:00:00 | 2024-01-02 25:00:00 | NULL | NULL | 323032342D30312D30322032353A30303A3030
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["é"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= é | é | é | é | C3A9000000 | C3A9 | C3A9
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["1.005"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1.005 | 1.005 | 1.005 | 1.005 | 312E303035 | 312E303035 | 312E303035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[1.005]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1.005 | 1.005 | 1.005 | 1.005 | 312E303035 | 312E303035 | 312E303035
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[1.50]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1.5 | 1.5 | 1.5 | 1.5 | 312E350000 | 312E35 | 312E35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[99999.995]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 99999.995 | 99999.995 | NULL | 39393939392E393935 | 39393939392E393935
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["99999.995"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 99999.995 | 99999.995 | NULL | 39393939392E393935 | 39393939392E393935
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["1e2"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1e2 | 1e2 | 1e2 | 1e2 | 3165320000 | 316532 | 316532
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[" 2024-01-02"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL |  2024-01-02 |  2024-01-02 | NULL | NULL | 20323032342D30312D3032
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-01-02 "]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-01-02  | 2024-01-02  | NULL | NULL | 323032342D30312D303220
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["2024-1-2"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 2024-1-2 | 2024-1-2 | NULL | 323032342D312D32 | 323032342D312D32
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["1:2:3"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 1:2:3 | 1:2:3 | 1:2:3 | 1:2:3 | 313A323A33 | 313A323A33 | 313A323A33
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["1 10:11:12"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 1 10:11:12 | 1 10:11:12 | NULL | 312031303A31313A3132 | 312031303A31313A3132
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[5.4]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 5.4 | 5.4 | 5.4 | 5.4 | 352E340000 | 352E34 | 352E34
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[0.5]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 0.5 | 0.5 | 0.5 | 0.5 | 302E350000 | 302E35 | 302E35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["0.5"]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 0.5 | 0.5 | 0.5 | 0.5 | 302E350000 | 302E35 | 302E35
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[2e19]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= 2e19 | 2e19 | 2e19 | 2e19 | 3265313900 | 32653139 | 32653139
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('["a "]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= a  | a | a  | a  | 6120000000 | 6120 | 6120
+SELECT c0, c1, c2, c3, HEX(c4), HEX(c5), HEX(c6) FROM JSON_TABLE('[12345678901234567890.123456789]', '$[*]' COLUMNS(c0 VARCHAR(5) PATH '$', c1 CHAR(5) PATH '$', c2 VARCHAR(30) PATH '$', c3 TEXT PATH '$', c4 BINARY(5) PATH '$', c5 VARBINARY(10) PATH '$', c6 BLOB PATH '$')) t
+= NULL | NULL | 1.2345678901234567e19 | 1.2345678901234567e19 | NULL | NULL | 312E32333435363738393031323334353637653139
+SELECT x FROM JSON_TABLE('["zz",5,[1],true]','$[*]' COLUMNS(x ENUM('a','b') PATH '$')) t
+= 
+= 
+= NULL
+= 
+SELECT x FROM JSON_TABLE('["zz",5,[1],true]','$[*]' COLUMNS(x ENUM('a','b') PATH '$' DEFAULT '"b"' ON ERROR)) t
+= 
+= 
+= b
+= 
+SELECT x FROM JSON_TABLE('["zz",5,[1],true]','$[*]' COLUMNS(x ENUM('a','b') PATH '$' NULL ON ERROR)) t
+= 
+= 
+= NULL
+= 
+SELECT x FROM JSON_TABLE('["zz",5,[1],true,"a","zz"]','$[*]' COLUMNS(x ENUM('a','b') PATH '$' NULL ON ERROR)) t
+= 
+= 
+= NULL
+= 
+= a
+= 

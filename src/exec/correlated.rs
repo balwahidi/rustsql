@@ -1052,7 +1052,7 @@ fn index_probe(bt: &BoundTable, keys: &[KeyTerm]) -> Option<IndexProbe> {
         None => bt.schema.pk_cols().to_vec(),
     };
     let pk = leading(&pk_cols);
-    if !pk.is_empty() && pk.len() == pk_cols.len() {
+    if !pk.is_empty() && pk.len() == pk_cols.len() && !bt.banned_access.contains(&hints::PRIMARY) {
         return Some(IndexProbe {
             idx_pos: None,
             key_order: pk,

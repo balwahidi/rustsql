@@ -170,8 +170,15 @@ impl<'e> WindowPlan<'e> {
             }
             (WindowFunc::CountStar, _) => Function::CountAll,
             (WindowFunc::Count, [e]) => Function::Count(arg(e)?),
-            (WindowFunc::Sum, [e]) => Function::Sum(arg(e)?),
-            (WindowFunc::Avg, [e]) => Function::Avg(arg(e)?),
+            (WindowFunc::Sum | WindowFunc::Avg, [e]) => {
+                let index = arg(e)?;
+                let node = std::mem::replace(&mut self.args[index].0, Node::Const(EvalValue::Null));
+                self.args[index].0 = compiler.numeric_node(e, node);
+                match func {
+                    WindowFunc::Sum => Function::Sum(index),
+                    _ => Function::Avg(index),
+                }
+            }
             (WindowFunc::Min | WindowFunc::Max, [e]) => Function::Extreme {
                 arg: arg(e)?,
                 wanted: match func {
@@ -624,7 +631,6 @@ impl Window<'_> {
                 }
                 Function::Sum(arg) | Function::Avg(arg) => {
                     let is_sum = matches!(self.function, Function::Sum(_));
-                    let name = if is_sum { "SUM" } else { "AVG" };
                     let span = self.expr.span;
                     let mut total = SumAcc::Empty;
                     let mut count = 0;
@@ -632,7 +638,7 @@ impl Window<'_> {
                         for at in frame.clone() {
                             check(at)?;
                             let input = value_to_eval(value(arg, at));
-                            count += u64::from(total.add_eval(&input, name, ctx, span)?);
+                            count += u64::from(total.add_eval(&input, ctx, span)?);
                         }
                         let result = if is_sum {
                             total.finalize_sum_eval()

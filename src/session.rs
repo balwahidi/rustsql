@@ -39,8 +39,10 @@ use crate::catalog::{
     validate_drop_database_fk_safety, validate_table_name,
 };
 use crate::catalog::{IndexAlgorithm, IndexExtra, charset_max_bytes};
-use crate::collation::Collation;
+use crate::collation::{Coercibility, Collation, DerivedCollation};
 use crate::error::{ErrorCategory, Span, SqlError};
+use crate::user_vars::UserVars;
+
 mod accounts;
 mod alter_convert;
 mod alter_copy;
@@ -66,11 +68,11 @@ mod load_rows;
 pub(crate) use alter_plan::{
     check_dependencies, implicit_default, in_session_zone, number_rows, plan_alter, stored_backfill,
 };
+mod key_text;
 mod lock_alias;
 mod read_locks;
 use crate::exec::read_log;
 mod info_rows;
-mod key_text;
 mod latest_rows;
 mod locking_reads;
 mod outer_names;
@@ -2012,7 +2014,7 @@ pub struct Session {
     /// Lets the next `SELECT` leave its rows as text.
     text_rows: Option<TextRows>,
     // Block B6: session-scoped `@var` user variables (lowercase keys).
-    user_vars: RefCell<HashMap<String, Value>>,
+    user_vars: RefCell<UserVars>,
     /// The statements of `PREPARE`, by their names in lower case.
     sql_prepared: HashMap<String, dml_forms::SqlPrepared>,
     /// Temporarily holds the live session database when executing a prepared statement whose
@@ -2160,7 +2162,7 @@ impl Session {
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
             text_rows: None,
-            user_vars: RefCell::new(HashMap::new()),
+            user_vars: RefCell::new(UserVars::default()),
             sql_prepared: HashMap::new(),
             live_database_override: None,
             table_lock_owner_id: 0,
@@ -2217,7 +2219,7 @@ impl Session {
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
             text_rows: None,
-            user_vars: RefCell::new(HashMap::new()),
+            user_vars: RefCell::new(UserVars::default()),
             sql_prepared: HashMap::new(),
             live_database_override: None,
             table_lock_owner_id: 0,
@@ -2304,7 +2306,7 @@ impl Session {
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
             text_rows: None,
-            user_vars: RefCell::new(HashMap::new()),
+            user_vars: RefCell::new(UserVars::default()),
             sql_prepared: HashMap::new(),
             live_database_override: None,
             table_lock_owner_id,
@@ -2588,7 +2590,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -5519,7 +5520,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -5705,7 +5705,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(chain.outer_view_db.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -5854,7 +5853,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -6675,7 +6673,8 @@ impl Session {
                 // atomically so any error (including after inline `:=` mutations) leaves zero
                 // partial state!
                 enum EvaluatedAssign<'a> {
-                    UserVar(String, Value),
+                    /// The variable, and the one that holds its new value meanwhile.
+                    UserVar(&'a str, String),
                     SysVar {
                         scope: SetScope,
                         name: &'a str,
@@ -6701,23 +6700,31 @@ impl Session {
                                 SetAssignmentTarget::UserVar(name),
                                 SetAssignmentValue::Expr(expr),
                             ) => {
+                                // The variables change when all values are known.
+                                let new_value = format!("\0{}", evaluated.len());
+                                let assign = Expr {
+                                    kind: ExprKind::AssignUserVar {
+                                        name: new_value.as_str().into(),
+                                        value: Box::new(expr.clone()),
+                                    },
+                                    span: expr.span,
+                                };
                                 let val =
-                                    self.eval_tableless_expr(expr, params, "field list", false)?;
+                                    self.eval_tableless_expr(&assign, params, "field list", false)?;
                                 memory.add(estimate_row_bytes(std::slice::from_ref(&val)))?;
-                                evaluated
-                                    .push(EvaluatedAssign::UserVar(name.to_ascii_lowercase(), val));
+                                evaluated.push(EvaluatedAssign::UserVar(name, new_value));
                             }
                             (SetAssignmentTarget::UserVar(name), SetAssignmentValue::Ident(w)) => {
-                                evaluated.push(EvaluatedAssign::UserVar(
-                                    name.to_ascii_lowercase(),
-                                    Value::Text(w.as_ref().to_owned()),
-                                ));
+                                let new_value = format!("\0{}", evaluated.len());
+                                let word = Value::Text(w.as_ref().to_owned());
+                                self.make_eval_ctx().set_user_var(&new_value, word, None)?;
+                                evaluated.push(EvaluatedAssign::UserVar(name, new_value));
                             }
                             (SetAssignmentTarget::UserVar(name), SetAssignmentValue::Default) => {
-                                evaluated.push(EvaluatedAssign::UserVar(
-                                    name.to_ascii_lowercase(),
-                                    Value::Null,
-                                ));
+                                let new_value = format!("\0{}", evaluated.len());
+                                self.make_eval_ctx()
+                                    .set_user_var(&new_value, Value::Null, None)?;
+                                evaluated.push(EvaluatedAssign::UserVar(name, new_value));
                             }
                             (
                                 SetAssignmentTarget::SysVar {
@@ -6757,12 +6764,14 @@ impl Session {
                         Vec::new();
                     let mut staged_persist_writes: Vec<crate::runtime_config::DynamicGlobalValue> =
                         Vec::new();
-                    let mut user_var_writes: Vec<(String, Value)> = Vec::new();
+                    let mut user_var_writes = Vec::new();
                     let mut stored_global_writes = Vec::new();
 
                     for entry in evaluated {
                         match entry {
-                            EvaluatedAssign::UserVar(key, val) => user_var_writes.push((key, val)),
+                            EvaluatedAssign::UserVar(name, new_value) => {
+                                user_var_writes.push((name, new_value));
+                            }
                             EvaluatedAssign::SysVar {
                                 scope: SetScope::Session,
                                 name,
@@ -6940,13 +6949,8 @@ impl Session {
                     self.autocommit = staged_autocommit;
                     if !user_var_writes.is_empty() {
                         let mut vars = self.user_vars.borrow_mut();
-                        for (key, val) in user_var_writes {
-                            // As in MySQL, a variable keeps every digit of a quotient.
-                            let val = match val {
-                                Value::Decimal(d) => Value::Decimal(d.unhidden()),
-                                other => other,
-                            };
-                            vars.insert(key, val);
+                        for (name, new_value) in user_var_writes {
+                            vars.rename(&new_value, name);
                         }
                     }
                     Ok(())
@@ -7228,7 +7232,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -7954,7 +7957,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &self.active_string_wire_params,
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: Collation::Utf8mb4Bin,
@@ -7971,9 +7973,9 @@ impl Session {
             Value::UInt(u) if u <= u64::from(u32::MAX) => u as u32,
             Value::BigInt(n) if n >= 0 && n <= i64::from(u32::MAX) => n as u32,
             Value::Decimal(d)
-                if d.scale() == 0 && d.unscaled() >= 0 && d.unscaled() <= i128::from(u32::MAX) =>
+                if d.scale() == 0 && (0..=i128::from(u32::MAX)).contains(&d.to_i128_rounded()) =>
             {
-                d.unscaled() as u32
+                d.to_i128_rounded() as u32
             }
             Value::Text(s) => match s.trim().parse::<u32>() {
                 Ok(n) => n,
@@ -10231,7 +10233,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -10441,7 +10442,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -11284,7 +11284,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -11551,7 +11550,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -11644,7 +11642,6 @@ impl Session {
                     active_views: &[],
                     string_wire_params: &[],
                     user_vars: Some(&self.user_vars),
-                    file_byte_vars: None,
                     dml_target_db: None,
                     live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                     database_collation: db_coll,
@@ -11800,7 +11797,6 @@ impl Session {
                                 active_views: &[],
                                 string_wire_params: &[],
                                 user_vars: Some(&self.user_vars),
-                                file_byte_vars: None,
                                 dml_target_db: None,
                                 live_database: self
                                     .live_database_override
@@ -11878,7 +11874,6 @@ impl Session {
                                 active_views: &[],
                                 string_wire_params: &[],
                                 user_vars: Some(&self.user_vars),
-                                file_byte_vars: None,
                                 dml_target_db: None,
                                 live_database: self
                                     .live_database_override
@@ -12520,7 +12515,6 @@ impl Session {
                 active_views: &active_views,
                 string_wire_params: &[],
                 user_vars: None,
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: cat.database_collation(&target.db),
@@ -13151,7 +13145,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -14548,7 +14541,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -14964,7 +14956,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(meta.db_name.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -15211,7 +15202,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -15363,7 +15353,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -15420,7 +15409,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -16491,11 +16479,11 @@ const MAX_LONG_QUERY_TIME_US: u64 = 31_536_000 * 1_000_000;
 
 fn decimal_to_long_query_time_us(d: DecimalVal, span: Span) -> Result<u64, SqlError> {
     let reject = || SqlError::incorrect_value_type("long_query_time", Some(span));
-    if d.unscaled() < 0 {
+    if d.is_negative() {
         return Err(reject());
     }
     let scaled = d.rescale(38, 6).map_err(|_| reject())?;
-    let us_i128 = scaled.unscaled();
+    let us_i128 = scaled.small().ok_or_else(reject)?;
     if us_i128 < 0 || us_i128 > i128::from(MAX_LONG_QUERY_TIME_US) {
         return Err(reject());
     }
@@ -19531,7 +19519,6 @@ fn bind_view_filter_correlations(
         active_views: &[],
         string_wire_params: &[],
         user_vars: None,
-        file_byte_vars: None,
         dml_target_db: Some(from_db),
         live_database: None,
         database_collation: base_schema.default_collation,
@@ -23219,6 +23206,7 @@ fn parent_has_tuple_persistent(
         pcol_indices.push(idx);
     }
     if pcol_indices.len() == 1
+        && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
         && let Ok(raw_pk) = encode_raw_pk_val(&pschema.columns[pcol_indices[0]], &tuple[0])
@@ -23228,6 +23216,7 @@ fn parent_has_tuple_persistent(
             .map_err(SqlError::from);
     }
     if !pcol_indices.is_empty()
+        && pschema.has_usable_pk()
         && pschema.pk_cols() == pcol_indices.as_slice()
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
     {
@@ -29255,7 +29244,7 @@ fn exec_insert_in_memory(
                 else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
-                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                 query_memory.rows(&rows)?;
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
@@ -30261,7 +30250,7 @@ fn exec_insert_persistent(
                 else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
-                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                 query_memory.rows(&rows)?;
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
@@ -34345,7 +34334,7 @@ fn exec_insert_concurrent(
                 let QueryOutput::Rows { columns, mut rows } = out else {
                     unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
-                assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                 query_memory.rows(&rows)?;
                 PreparedInsertInput::Materialized {
                     column_count: columns.len(),
@@ -37260,6 +37249,7 @@ fn parent_has_tuple_concurrent(
         return Ok(false);
     };
     if pcol_indices.len() == 1
+        && pschema.has_usable_pk()
         && pschema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
         && let Ok(raw_pk) = encode_raw_pk_val(&pschema.columns[pcol_indices[0]], &tuple[0])
@@ -37268,6 +37258,7 @@ fn parent_has_tuple_concurrent(
         return pk_exists_in_concurrent_tx(cat, tx, ptid, &pkey, &raw_pk, &empty_excl);
     }
     if !pcol_indices.is_empty()
+        && pschema.has_usable_pk()
         && pschema.pk_cols() == pcol_indices.as_slice()
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
     {
@@ -42059,7 +42050,7 @@ fn value_is_truthy(v: &Value) -> bool {
         Value::UInt(u) => *u != 0,
         Value::Float32(f) => *f != 0.0,
         Value::Float(f) => *f != 0.0,
-        Value::Decimal(d) => d.unscaled() != 0,
+        Value::Decimal(d) => !d.is_zero(),
         Value::Date(d) => *d != 0,
         Value::DateTime(us) => *us != 0,
         Value::Time(us) => *us != 0,
@@ -42114,7 +42105,7 @@ fn value_as_i128(v: &Value) -> Option<i128> {
         Value::Int(n) => Some(i128::from(*n)),
         Value::BigInt(n) => Some(i128::from(*n)),
         Value::UInt(u) => Some(i128::from(*u)),
-        Value::Decimal(d) if d.scale() == 0 => Some(d.unscaled()),
+        Value::Decimal(d) if d.scale() == 0 => d.small(),
         Value::Text(s) => s.trim().parse::<i128>().ok(),
         _ => None,
     }
@@ -42786,7 +42777,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &[],
             user_vars: None,
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: None,
             database_collation: self.active_database_collation(),
@@ -43465,6 +43455,7 @@ impl Session {
                     let _env = crate::stmt_env::enter(crate::stmt_env::StmtEnv {
                         zero_div_warn: env.zero_div_warn,
                         zero_div_error: env.zero_div_error,
+                        time_truncate: env.time_truncate,
                         ..crate::stmt_env::get()
                     });
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
@@ -43550,11 +43541,14 @@ impl Session {
                             }
                             TriggerSetTarget::UserVar { name, value, .. } => {
                                 self.check_trigger_expr_privileges(value)?;
-                                let val =
-                                    self.eval_trigger_scalar_expr(value, "trigger SET", false)?;
-                                self.user_vars
-                                    .borrow_mut()
-                                    .insert(name.to_ascii_lowercase(), val);
+                                let assign = Expr {
+                                    kind: ExprKind::AssignUserVar {
+                                        name: name.as_ref().into(),
+                                        value: Box::new(value.clone()),
+                                    },
+                                    span: value.span,
+                                };
+                                self.eval_trigger_scalar_expr(&assign, "trigger SET", false)?;
                             }
                             TriggerSetTarget::New {
                                 column,
@@ -44194,7 +44188,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -44355,7 +44348,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &self.active_string_wire_params,
                 user_vars: Some(&self.user_vars),
-                file_byte_vars: None,
                 dml_target_db: Some(target_db),
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -44388,7 +44380,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -44730,7 +44721,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -45040,7 +45030,7 @@ impl Session {
                         if !rows.is_empty() && columns.len() != target_indices.len() {
                             return Err(SqlError::column_count_mismatch(1));
                         }
-                        assign_query_rows(&mut rows, &columns, &schema, &target_indices);
+                        assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
                         query_memory.rows(&rows)?;
                         rows
                     }
@@ -45075,22 +45065,12 @@ impl Session {
                 for (idx, mut vals) in raw_rows.into_iter().enumerate() {
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
-                        let file_byte_vars = RefCell::new(
-                            input
-                                .names
-                                .iter()
-                                .zip(&row)
-                                .filter(|(_, value)| matches!(value, Value::Bytes(_)))
-                                .map(|(name, _)| name.clone())
-                                .collect(),
-                        );
-                        sess.user_vars
-                            .borrow_mut()
-                            .extend(input.names.iter().cloned().zip(row));
                         let mut ctx = sess.make_eval_ctx();
+                        for (name, value) in input.names.iter().zip(row) {
+                            ctx.set_user_var(name, value, None)?;
+                        }
                         ctx.now_utc_us = input.now_utc_us;
                         ctx.dml_target_db = Some(&input.plan.target_db);
-                        ctx.file_byte_vars = Some(&file_byte_vars);
                         apply_load_assignments(
                             input.stmt,
                             input.plan,
@@ -45539,7 +45519,6 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
-            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -45984,7 +45963,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &sess.active_string_wire_params,
                 user_vars: Some(&sess.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: sess.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -46782,7 +46760,6 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &sess.active_string_wire_params,
                 user_vars: Some(&sess.user_vars),
-                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: sess.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,

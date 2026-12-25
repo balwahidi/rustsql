@@ -99,7 +99,7 @@ impl Session {
             self.convert_buffered_rows().and_then(|()| run(self))
         };
         drop(guard);
-        let variables = crate::exec::variable_bytes(&self.user_vars.borrow());
+        let variables = self.user_vars.borrow().memory_bytes();
         if variables != memory.variable_bytes() {
             // Big ones have been counted when they were set.
             let _ = memory.hold_variables(variables);

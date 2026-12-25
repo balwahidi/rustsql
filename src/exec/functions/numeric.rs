@@ -136,32 +136,18 @@ fn truncate(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, S
     Ok(match x {
         EvalValue::Int(n) => EvalValue::Int(truncate_integer(n, d)),
         EvalValue::UInt(u) => EvalValue::UInt(truncate_integer(i128::from(u), d) as u64),
-        EvalValue::Year(y) => EvalValue::Int(truncate_integer(i128::from(y), d)),
-        EvalValue::Decimal(dec) => {
-            let scale = i128::from(dec.scale());
-            let kept = d.clamp(0, scale) as u8;
-            let cut = i128::from(kept) - d;
-            let unit = 10i128.checked_pow((scale - i128::from(kept)) as u32);
-            let shifted = unit.map_or(0, |u| dec.unscaled() / u);
-            // A negative `d` also clears digits left of the point.
-            let out = if d < 0 {
-                truncate_integer(shifted, -cut)
-            } else {
-                shifted
-            };
-            EvalValue::Decimal(DecimalVal::new(out, kept))
+        EvalValue::Year(y) => EvalValue::UInt(truncate_integer(i128::from(y), d) as u64),
+        EvalValue::Bit { value, .. } => {
+            EvalValue::UInt(truncate_integer(i128::from(value), d) as u64)
         }
+        EvalValue::Decimal(dec) => EvalValue::Decimal(dec.unhidden().truncate_at(d as i32)),
         x => EvalValue::Float(truncate_f64(call.real(0, &x), d as i32)),
     })
 }
 
 fn truncate_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
     let not_null = args[0].not_null && args[1].not_null;
-    let digits = match args[1].expr.kind {
-        ExprKind::IntLit(d) => Some(d),
-        ExprKind::UnaryNeg(_) => Some(0),
-        _ => None,
-    };
+    let digits = decimal_type::places(args[1].expr);
     let column = matches!(args[0].expr.kind, ExprKind::Column { .. });
     if matches!(args[0].expr.kind, ExprKind::NullLit) {
         return Ok(ResultType::double(false));
@@ -470,6 +456,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
                 }
                 EvalValue::Bytes(ref b) => ones(b),
                 EvalValue::UInt(u) => u.count_ones(),
+                EvalValue::Decimal(d) => d.to_bits().count_ones(),
                 v => (call.integer(0, &v) as u64).count_ones(),
             };
             Ok(EvalValue::Int(i128::from(count)))

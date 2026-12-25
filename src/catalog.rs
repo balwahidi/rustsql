@@ -40,8 +40,8 @@ mod charsets;
 mod table_extra;
 pub use charsets::{charset_max_bytes, charsets, collations};
 pub use table_extra::{
-    IndexAlgorithm, IndexExtra, TableExtra, charset_has, legacy_charset, legacy_collation,
-    legacy_max_bytes,
+    IndexAlgorithm, IndexExtra, OLD_PRIMARY, RowMark, TableExtra, charset_has, legacy_charset,
+    legacy_collation, legacy_max_bytes,
 };
 
 /// Mutable borrows of an in-memory catalog's table and view maps.
@@ -1491,6 +1491,41 @@ impl TableSchema {
         self.drop_empty_extra();
     }
 
+    /// The rows with the primary key of another row, see [`TableExtra::repeated_rows`].
+    #[inline]
+    pub fn repeated_rows(&self) -> &[RowMark] {
+        self.extra
+            .as_ref()
+            .map_or(&[], |extra| &extra.repeated_rows)
+    }
+
+    pub(crate) fn set_repeated_rows(&mut self, mut rows: Vec<RowMark>) {
+        if !rows.is_empty() || self.extra.is_some() {
+            rows.sort_unstable();
+            self.extra.get_or_insert_default().repeated_rows = rows;
+            self.drop_empty_extra();
+        }
+    }
+
+    /// The indexes whose keys an older version made, see [`TableExtra::old_keys`].
+    pub(crate) fn old_keys(&self) -> &[usize] {
+        self.extra.as_ref().map_or(&[], |extra| &extra.old_keys)
+    }
+
+    pub(crate) fn set_old_keys(&mut self, old_keys: Vec<usize>) {
+        if !old_keys.is_empty() || self.extra.is_some() {
+            self.extra.get_or_insert_default().old_keys = old_keys;
+            self.drop_empty_extra();
+        }
+    }
+
+    /// Whether the primary key finds every row with a value.
+    pub fn has_usable_pk(&self) -> bool {
+        self.extra.as_ref().is_none_or(|extra| {
+            extra.repeated_rows.is_empty() && !extra.old_keys.contains(&OLD_PRIMARY)
+        })
+    }
+
     fn drop_empty_extra(&mut self) {
         if self.extra.as_deref() == Some(&TableExtra::default()) {
             self.extra = None;
@@ -2044,7 +2079,7 @@ impl Table {
                 reason: format!("index '{}' is not FULLTEXT", idx.name),
             });
         };
-        let accents = fulltext::ignores_accents(&self.schema, idx);
+        let collation = fulltext::word_collation(&self.schema, idx);
         let mut reader = fulltext::BTreeMapFtReader(ft_map);
         let rows = &self.rows;
         let fetch_row =
@@ -2054,7 +2089,7 @@ impl Table {
                 fulltext::eval_natural_language_with_cancel(
                     &mut reader,
                     mvcc_overlay,
-                    accents,
+                    collation,
                     query,
                     cancel_check,
                 )?
@@ -2065,7 +2100,7 @@ impl Table {
                     &mut reader,
                     mvcc_overlay,
                     idx,
-                    accents,
+                    collation,
                     query,
                     fetch_row,
                     cancel_check,
@@ -2075,7 +2110,7 @@ impl Table {
                 &mut reader,
                 mvcc_overlay,
                 idx,
-                accents,
+                collation,
                 query,
                 fetch_row,
                 cancel_check,
@@ -2492,7 +2527,7 @@ impl Table {
                     fulltext::insert_doc(
                         m,
                         idx,
-                        fulltext::ignores_accents(&self.schema, idx),
+                        fulltext::word_collation(&self.schema, idx),
                         &primary_locator,
                         &row,
                     )?;
@@ -2631,7 +2666,7 @@ impl Table {
                         fulltext::delete_doc(
                             m,
                             idx_def,
-                            fulltext::ignores_accents(&self.schema, idx_def),
+                            fulltext::word_collation(&self.schema, idx_def),
                             old_loc,
                             old_row,
                         )?;
@@ -2640,7 +2675,7 @@ impl Table {
                         fulltext::insert_doc(
                             m,
                             idx_def,
-                            fulltext::ignores_accents(&self.schema, idx_def),
+                            fulltext::word_collation(&self.schema, idx_def),
                             new_loc,
                             new_row,
                         )?;
@@ -2668,7 +2703,7 @@ impl Table {
                         fulltext::delete_doc(
                             m,
                             idx,
-                            fulltext::ignores_accents(&self.schema, idx),
+                            fulltext::word_collation(&self.schema, idx),
                             primary_key,
                             old_row,
                         )?;
@@ -2704,7 +2739,7 @@ impl Table {
                 fulltext::insert_doc(
                     &mut m,
                     &index,
-                    fulltext::ignores_accents(&self.schema, &index),
+                    fulltext::word_collation(&self.schema, &index),
                     primary_key,
                     row,
                 )?;
@@ -2886,7 +2921,7 @@ impl Table {
                             fulltext::insert_doc(
                                 &mut m,
                                 &idx,
-                                fulltext::ignores_accents(&new_schema, &idx),
+                                fulltext::word_collation(&new_schema, &idx),
                                 primary_key,
                                 &scratch_row,
                             )?;

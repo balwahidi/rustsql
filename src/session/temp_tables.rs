@@ -1233,7 +1233,7 @@ impl Session {
             let (_, _, schema) = self.lookup_table_schema(&stmt.table, false)?;
             let targets = resolve_insert_column_indices(&schema, stmt)?;
             let (columns, mut found) = self.rows_for_write(query, params)?;
-            assign_query_rows(&mut found, &columns, &schema, &targets);
+            assign_query_rows(&mut found, &columns, query, &schema, &targets);
             rows = Some((columns.len(), found));
         }
         let mut reads = Vec::new();

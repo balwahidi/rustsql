@@ -491,7 +491,14 @@ pub(super) const FUNCTIONS: &[Function] = &[
             }
             Ok(t)
         },
-        eval: |call| call.value(0),
+        eval: |call| {
+            Ok(match call.value(0)? {
+                EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
+                    EvalValue::Text(label)
+                }
+                value => value,
+            })
+        },
         ..Function::PURE
     },
     Function {

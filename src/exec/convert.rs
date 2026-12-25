@@ -181,6 +181,10 @@ pub(super) fn literal_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalV
         EvalValue::Bytes(bytes) if is_hex_literal(expr) => {
             EvalValue::UInt(super::bytes_to_u64_be(&bytes).unwrap_or(0))
         }
+        // Unlike a column, `b'1'` is signed.
+        EvalValue::Bit { value, .. } if matches!(expr.kind, ExprKind::BitLit(..)) => {
+            i64::try_from(value).map_or(EvalValue::UInt(value), |n| EvalValue::Int(n.into()))
+        }
         other => other,
     }
 }
@@ -339,7 +343,7 @@ enum Reading {
 
 fn moment(parts: [u32; 6], year_digits: usize, micros: u32, reading: Reading) -> Option<i64> {
     let [mut year, month, day, hour, minute, second] = parts;
-    if year_digits <= 2 {
+    if year_digits == 2 {
         year += if year < 70 { 2000 } else { 1900 };
     }
     if year > 9999 || hour > 23 || minute > 59 || second > 59 {
@@ -408,7 +412,7 @@ fn read_moment(raw: &str, reading: Reading) -> Option<Moment> {
     let year_digits;
     let mut has_time = false;
     let mut micros = 0;
-    if matches!(at, 6 | 8 | 12 | 14) && matches!(b.get(at), None | Some(b'.')) {
+    if matches!(at, 5 | 6 | 8 | 12 | 14) && matches!(b.get(at), None | Some(b'.')) {
         // YYMMDD, YYYYMMDD, and either followed by hhmmss.
         year_digits = if at.is_multiple_of(8) || at == 14 {
             4
@@ -418,11 +422,13 @@ fn read_moment(raw: &str, reading: Reading) -> Option<Moment> {
         parts[0] = number_at(b, 0, year_digits);
         let mut from = year_digits;
         for part in parts.iter_mut().skip(1) {
-            if from + 2 > at {
+            // `70101` is the first of October.
+            let len = if at == 5 && from == 4 { 1 } else { 2 };
+            if from + len > at {
                 break;
             }
-            *part = number_at(b, from, 2);
-            from += 2;
+            *part = number_at(b, from, len);
+            from += len;
         }
         has_time = at >= 12;
         if b.get(at) == Some(&b'.') && has_time {
@@ -553,9 +559,9 @@ pub(super) fn time_of_number(value: f64) -> Option<i64> {
     Some(if value < 0.0 { -micros } else { micros })
 }
 
-/// A `TIME` next to a date is that time of today.
-fn today(time: i64, ctx: EvalCtx<'_>) -> i64 {
-    ctx.now_utc_us - ctx.now_utc_us.rem_euclid(MICROS_PER_DAY) + time
+/// The start of this day. A `TIME` next to a date is that time of today.
+pub(super) fn today(ctx: EvalCtx<'_>) -> i64 {
+    ctx.now_utc_us - ctx.now_utc_us.rem_euclid(MICROS_PER_DAY)
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +664,7 @@ fn full_year(n: f64) -> f64 {
 }
 
 /// The string a value is next to a date or time.
-fn text_next_to_temporal<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
+pub(super) fn text_next_to_temporal<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
     match value {
         EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
             Some(Cow::Borrowed(label.as_ref()))
@@ -681,7 +687,7 @@ fn exact_moment(number: &EvalValue<'_>) -> Option<i64> {
 fn moment_from(number: &EvalValue<'_>, reading: Reading) -> Option<i64> {
     let n = double(number)?;
     let whole = match number {
-        EvalValue::Decimal(d) => d.unscaled() / 10i128.pow(u32::from(d.scale())),
+        EvalValue::Decimal(d) => d.to_i128_truncated(),
         EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
         v => exact_integer(v).unwrap_or(0),
     };
@@ -717,7 +723,7 @@ fn moment_other(
         ));
     }
     if let EvalValue::Time(time) = other {
-        return Ok(Some(micros.cmp(&today(*time, ctx))));
+        return Ok(Some(micros.cmp(&(today(ctx) + *time))));
     }
     if double(other).is_none() {
         return Ok(None);
@@ -853,7 +859,7 @@ pub(super) fn numeric_operand<'a>(
 }
 
 /// `2024-01-02 03:04:05` as the number `20240102030405`, with its fraction.
-fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
+pub(super) fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
     let text = match value {
         EvalValue::Date(days) => format_date(*days),
         EvalValue::DateTime(micros) => format_datetime(*micros),
@@ -1272,7 +1278,7 @@ pub(super) fn between_operands<'a>(
             (BetweenAs::Numbers, EvalValue::Set { bits, .. }) => EvalValue::UInt(bits),
             (BetweenAs::Numbers, value) => numeric_operand(value, ctx, span)?,
             (BetweenAs::Moments, value @ (EvalValue::Date(_) | EvalValue::DateTime(_))) => value,
-            (BetweenAs::Moments, EvalValue::Time(time)) => EvalValue::DateTime(today(time, ctx)),
+            (BetweenAs::Moments, EvalValue::Time(time)) => EvalValue::DateTime(today(ctx) + time),
             (BetweenAs::Moments, value) => {
                 let text = text_next_to_temporal(&value).unwrap_or_default();
                 let moment = compared_moment(&text);
@@ -1289,6 +1295,26 @@ pub(super) fn between_operands<'a>(
         };
     }
     Ok(())
+}
+
+/// A string constant in a `BETWEEN` whose target is a column with this date: the column reads it as
+/// a date also if the operands are compared as numbers because of the other bound.
+pub(super) fn read_as_date(constant: &mut EvalValue<'_>, date: &EvalValue<'_>) {
+    if !is_string(constant) {
+        return;
+    }
+    let Some(micros) = stored_moment(constant) else {
+        return;
+    };
+    match date {
+        EvalValue::DateTime(_) => *constant = EvalValue::DateTime(micros),
+        EvalValue::Date(_) if micros % MICROS_PER_DAY == 0 => {
+            if let Ok(days) = i32::try_from(micros / MICROS_PER_DAY) {
+                *constant = EvalValue::Date(days);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether a column of this type reads the constants of a `BETWEEN` as values of its own type.
@@ -1318,9 +1344,8 @@ pub(super) fn stored_moment(value: &EvalValue<'_>) -> Option<i64> {
         EvalValue::Int(n) => (*n, 0),
         EvalValue::UInt(n) => (i128::from(*n), 0),
         EvalValue::Decimal(d) => {
-            let unit = 10i128.pow(u32::from(d.scale()));
-            let fraction = (d.unscaled() % unit) as f64 / unit as f64;
-            (d.unscaled() / unit, (fraction.abs() * 1e6).round() as u32)
+            let micros = (d.fraction().abs() * 1e6).round() as u32;
+            (d.to_i128_truncated(), micros)
         }
         EvalValue::Float(f) if f.is_finite() => {
             (f.trunc() as i128, (f.fract().abs() * 1e6).round() as u32)

@@ -340,7 +340,7 @@ impl Session {
         }
         let (_, _, target) = self.lookup_table_schema(&stmt.table, false)?;
         if let Ok(targets) = resolve_insert_column_indices(&target, stmt) {
-            assign_query_rows(&mut rows, &columns[..width], &target, &targets);
+            assign_query_rows(&mut rows, &columns[..width], body, &target, &targets);
         }
         self.config.functions.set_row_params(read);
         let outcome = self.exec_insert_outcome(&rewritten, params, Some((width, rows)))?;

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use super::*;
 use crate::ast::SubqueryQuantifier;
 use crate::exec::correlated::{CorrelatedQuery, Want};
-use crate::hash_join::canonicalize_decimal;
+use crate::storage::decimal_codec;
 
 /// Without an index, a subquery reads its table for every outer row.
 const MIN_ROWS_WITHOUT_INDEX: u64 = 2;
@@ -122,13 +122,12 @@ fn append_part(value: &EvalValue<'_>, domain: HashJoinDomain, out: &mut Vec<u8>)
             None => return Appended::Unknown,
         },
         (HashJoinDomain::Decimal, _) => {
-            let (mantissa, scale) = match (int, value) {
-                (Some(n), _) => (n, 0),
-                (None, EvalValue::Decimal(d)) => canonicalize_decimal(*d),
+            let number = match (int, value) {
+                (Some(n), _) => DecimalVal::from_i128(n),
+                (None, EvalValue::Decimal(d)) => d.normalized(),
                 _ => return Appended::Unknown,
             };
-            out.extend_from_slice(&mantissa.to_ne_bytes());
-            out.push(scale);
+            decimal_codec::append(out, number);
         }
         (HashJoinDomain::Float, EvalValue::Float(_) | EvalValue::Float32(_)) => {
             let v = match value {

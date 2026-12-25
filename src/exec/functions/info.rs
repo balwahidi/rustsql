@@ -28,6 +28,9 @@ fn described(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<(&'static str, i128)
     if matches!(&arg.kind, ExprKind::FuncCall { name, .. } if name.eq_ignore_ascii_case("UUID")) {
         return Ok(("utf8mb3_general_ci", 4));
     }
+    if matches!(&arg.kind, ExprKind::UserVar(name) if call.ctx.get_user_var(name) == Value::Null) {
+        return Ok((Collation::Binary.name(), 2));
+    }
     let t = &call.arg_types()?[0];
     let mut collation = t.collation;
     // A function whose collation isn't derived still returns text.
@@ -45,7 +48,7 @@ fn described(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<(&'static str, i128)
     }
     let coercibility = match arg.kind {
         ExprKind::NullLit => 6,
-        ExprKind::UserVar(_) => 2,
+        ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => 2,
         _ => collation.coercibility as i128,
     };
     Ok((collation.collation.name(), coercibility))

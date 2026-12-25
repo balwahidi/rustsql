@@ -112,10 +112,8 @@ impl<'a, 'sql> FileRows<'a, 'sql> {
         if self.failure.is_some() {
             return Ok(chunk);
         }
-        let file_byte_vars = RefCell::new(HashSet::new());
         let mut ctx = session.make_eval_ctx();
         ctx.dml_target_db = Some(&self.plan.target_db);
-        ctx.file_byte_vars = Some(&file_byte_vars);
         ctx.now_utc_us = self.now_utc_us;
         let mut bytes = 0;
         while chunk.rows.len() < CHUNK_ROWS && bytes < CHUNK_BYTES {
@@ -126,7 +124,7 @@ impl<'a, 'sql> FileRows<'a, 'sql> {
                 break;
             };
             self.lines += 1;
-            match self.row_of_line(session, ctx, line.has_more_fields, &file_byte_vars) {
+            match self.row_of_line(session, ctx, line.has_more_fields) {
                 Ok((row, vars)) => {
                     let row_bytes =
                         estimate_row_bytes(&row) + vars.as_deref().map_or(0, estimate_row_bytes);
@@ -150,7 +148,6 @@ impl<'a, 'sql> FileRows<'a, 'sql> {
         session: &Session,
         ctx: EvalCtx<'_>,
         has_more_fields: bool,
-        file_byte_vars: &RefCell<HashSet<String>>,
     ) -> Result<LoadedRow, SqlError> {
         let (stmt, plan) = (self.stmt, self.plan);
         let strict = plan.insert_mode != InsertMode::Ignore && session.config.strict_mode;
@@ -202,13 +199,7 @@ impl<'a, 'sql> FileRows<'a, 'sql> {
                     let col = &plan.schema.columns[plan.insert_col_indices[*col_slot]];
                     row[*col_slot] = load_field_for_column(value, col)?;
                 }
-                LoadDataSlot::UserVar(name) => {
-                    let is_raw = matches!(value, Value::Bytes(_));
-                    ctx.set_user_var(name, value)?;
-                    if is_raw {
-                        file_byte_vars.borrow_mut().insert(name.clone());
-                    }
-                }
+                LoadDataSlot::UserVar(name) => ctx.set_user_var(name, value, None)?,
                 LoadDataSlot::Generated => {}
             }
         }
@@ -217,7 +208,7 @@ impl<'a, 'sql> FileRows<'a, 'sql> {
             return Ok((row, None));
         };
         let vars = session.user_vars.borrow();
-        let value = |name| vars.get(name).cloned().unwrap_or(Value::Null);
+        let value = |name: &String| vars.get(name).cloned().unwrap_or(Value::Null);
         Ok((row, Some(names.iter().map(value).collect())))
     }
 
