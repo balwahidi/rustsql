@@ -11,7 +11,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose primary keys have become equal are all kept, and the log names them. **A unique index in which two keys have become equal, or an index whose keys are now too long, is dropped; the log has an error for each. Look at the log after the first start.**
 - `STORED` generated columns keep the values that the older version computed until the row is updated.
 - Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
-- Upgrade a primary and its replicas together.
+- Upgrade the replicas first, then the primary. For this version a replica waits until its primary is upgraded too, and says so in `Last_Error` and the log.
 - `CREATE SQL SECURITY INVOKER VIEW` was accepted but had no effect: such views read their tables with the rights of the administrator. They are now checked against the caller's rights. **Views created before the upgrade have lost the clause; create them again.**
 - **Accounts:** an account that relied on `GRANT OPTION` alone to give away rights it does not hold, or that wrote to tables whose rows its statements read without having `SELECT` on them, now gets an error as in MySQL.
 - A database without its log is refused, unless the log is not needed or a WAL archive is configured. Restore a backup instead of copying `rustsql.db` alone.
@@ -24,6 +24,8 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - `DECIMAL` with up to 65 digits, 30 of them after the point.
 - **Accounts:** the privileges of MySQL 8.4 down to single columns, `SET PASSWORD`, expired passwords, locked accounts and `SHOW CREATE USER`.
 - **Limits:** the memory of one query and of all queries together (`--max-query-memory-bytes`, `--max-total-query-memory-bytes`). `LOAD DATA` reads files of any size without holding them in memory.
+- **Protocol:** zlib compression, and MySQL's types for the parameters of prepared statements.
+- `rustsql check` and `CHECK TABLE` compare all index entries with the rows.
 - **Import:** files written by MySQL 8.4 `mysqldump` load with `rustsql import` and through the `mysql` client.
 - **Operation:** Prometheus metrics, a slow-query log, statement digests, an event log on stderr, `CHECK TABLE`, `SHUTDOWN` and optimizer statistics (`ANALYZE TABLE`).
 - `tools/compare`: scripts that run the same statements, random queries, crashes and benchmarks on RustSQL and MySQL 8.4 and compare the results.
@@ -32,6 +34,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - Data files, logs, spill files and backups of the data can be read by the server's account only.
 - A client has ten seconds to log in. Passwords in `PREPARE ... FROM` do not show in the process list.
 - `GRANT` and `REVOKE` need the rights that they give or take, and statements that read a table to write another need `SELECT` on it.
+- Backups, WAL archives and dump files can be read by the server's account only, too. A packet with a wrong number ends the connection (1156), and a start without `rustsql.auth` is logged.
 - `SQL SECURITY INVOKER` views check the rights of the caller.
 
 ### Fixed
@@ -45,6 +48,7 @@ Transactions:
 - Statements that read rows to write others lock what they read under `REPEATABLE READ` and `SERIALIZABLE`, and a write of a unique value that an open transaction is removing waits instead of failing.
 - Rows are changed and checked one by one, as in MySQL: `UPDATE t SET id = id + 1` and an `UPDATE` that swaps two unique values fail with 1062 when they meet a row that is still to be changed (add `ORDER BY`, or change the rows in two steps). `UPDATE IGNORE` and `DELETE IGNORE` of several tables skip single rows.
 - `ON UPDATE CASCADE` of a table on itself is refused with 1451, and a table that has used its last `AUTO_INCREMENT` value gives 1062.
+- A change of an account that cannot be saved is undone.
 - `SIGTERM` and `Ctrl+C` stop the server cleanly on Unix.
 - A transaction that gets a lock from one that is committing sees all of that commit.
 

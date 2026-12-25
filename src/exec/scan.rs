@@ -3874,6 +3874,16 @@ pub(super) fn scan_base_table<'e>(
     if !is_table_scan && scan.index().is_none() {
         return Ok(None);
     }
+    // The caller only wants to have the column of its `NULL` check if something else reads it, but
+    // the values of an index entry that are not wanted are `NULL`.
+    let checked = match pushed_filter {
+        Some(RowColFilter::IsNull(c) | RowColFilter::IsNotNull(c)) => 1u64.checked_shl(c as u32),
+        None => Some(0),
+    };
+    let scan = &Scan {
+        needed: scan.needed.zip(checked).map(|(mask, column)| mask | column),
+        ..*scan
+    };
     let compiler = Compiler::new(env);
     let (with_subquery, simple): (Vec<_>, Vec<_>) =
         terms.iter().partition(|term| expr_has_subquery(term));

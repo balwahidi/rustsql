@@ -21,6 +21,7 @@ use rustsql::{
     preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
     restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
     status_report, verify_backup, verify_wal_archive_dir, verify_wal_archive_for,
+    write_private_file,
 };
 
 mod signals;
@@ -1452,7 +1453,7 @@ fn run_cli() -> ExitCode {
         } => match export_logical_sql_from_dir(&data_dir) {
             Ok(sql) => {
                 if let Some(path) = output_file {
-                    if let Err(err) = fs::write(&path, sql.as_bytes()) {
+                    if let Err(err) = write_private_file(&path, sql.as_bytes()) {
                         eprintln!(
                             "error: failed to write dump file '{}': {err}",
                             path.display()
