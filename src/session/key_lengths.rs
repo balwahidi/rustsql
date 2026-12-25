@@ -186,6 +186,15 @@ pub(super) fn check_primary_key(schema: &TableSchema, span: Span) -> Result<(), 
     }
 }
 
+/// Whether a definition of `index`, or of the primary key, is refused because it is too long.
+pub(crate) fn is_key_too_long(schema: &TableSchema, index: Option<&IndexDef>) -> bool {
+    let Some(index) = index else {
+        return check_primary_key(schema, Span::new(0, 0, 0, 0)).is_err();
+    };
+    let parts = index.key_parts.iter();
+    parts.map(|part| part_bytes(schema, part)).sum::<usize>() > MAX_BYTES
+}
+
 /// Checks the keys that the column at `changed` is in after it got a new definition. A prefix that
 /// is not shorter than the column goes.
 pub(super) fn limit_keys_of_column(

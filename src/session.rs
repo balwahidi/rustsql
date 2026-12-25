@@ -101,7 +101,7 @@ use constraint_names::{check_constraint_names, check_renamed_constraints, name_f
 use key_lengths::{
     check_primary_key, limit_added_unique, limit_all_keys, limit_keys_of_column, shorter_prefix,
 };
-pub(crate) use key_lengths::limit_index;
+pub(crate) use key_lengths::{is_key_too_long, limit_index};
 
 use crate::exec::lock_clauses;
 use crate::exec::other_tables;
