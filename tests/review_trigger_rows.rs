@@ -267,6 +267,27 @@ fn a_value_in_a_temporary_table_does_not_follow_the_triggers() {
             "q.id + 20, CONCAT(IFNULL(@w, 0), ':', RANK() OVER (ORDER BY q.a)) FROM q ORDER BY q.id",
             "1=0:1 2=0:4 4=0:3 5=0:2",
         ),
+        // These hold aggregates and windows, too.
+        (
+            "DISTINCT MIN(q.id) + 20, CONCAT(IFNULL(@w, 0), ':', COUNT(*)) FROM q GROUP BY q.k + 0",
+            "1=0:2 4=0:1 5=0:1",
+        ),
+        (
+            "DISTINCT q.id + 20, CONCAT(IFNULL(@w, 0), ':', ROW_NUMBER() OVER ()) FROM q",
+            "1=0:1 2=0:2 4=0:3 5=0:4",
+        ),
+        (
+            "SQL_BUFFER_RESULT q.id + 20, CONCAT(IFNULL(@w, 0), ':', COUNT(*) OVER ()) FROM q",
+            "1=0:4 2=0:4 4=0:4 5=0:4",
+        ),
+        (
+            "t.id + 20, CONCAT(IFNULL(@w, 0), ':', RANK() OVER (ORDER BY t.id)) FROM t",
+            "1=0:1 2=0:2 4=0:3",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(IFNULL(@w, 0), ':', COUNT(*) OVER ()) FROM q GROUP BY q.k ORDER BY MIN(q.a)",
+            "1=0:3 4=0:3 5=0:3",
+        ),
         // What does not depend on the row is not in them.
         ("t.id + 20, IFNULL(@w, 0) FROM t", "1=0 2=100 4=200"),
         (

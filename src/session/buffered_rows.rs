@@ -74,7 +74,10 @@ impl Session {
         let has_windows = has_window(&|_, _| true);
         let sorts_windows =
             has_window(&|_, over| !over.partition_by.is_empty() || !over.order_by.is_empty());
-        if select.distinct || (is_sorted && has_windows && (sorts_windows || is_grouped)) {
+        let is_kept_at_the_end = reads_target || select.buffer_result;
+        if select.distinct
+            || (has_windows && (is_kept_at_the_end || is_sorted && (sorts_windows || is_grouped)))
+        {
             return Buffered::Values;
         }
         // These need no other row than the one they are at.
@@ -84,7 +87,7 @@ impl Session {
                 WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank
             )
         });
-        if reads_target || select.buffer_result || looks_around {
+        if is_kept_at_the_end || looks_around {
             return Buffered::Parts;
         }
         let source = self.source_of(select, &[]);
@@ -202,18 +205,14 @@ impl Session {
 
     /// Whether the part `expr` of a value is in the temporary table with the rows.
     pub(super) fn is_buffered(&self, expr: &Expr<'_>, buffering: &Buffering) -> bool {
-        let is_reduced = |kind: &ExprKind<'_>| {
-            matches!(
-                kind,
-                ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } | ExprKind::Window { .. }
-            )
-        };
         match buffering.mode {
             Buffered::Nothing => false,
             Buffered::Parts => {
                 !expr_any(expr, &is_reduced) && self.depends_on_row(expr, &buffering.assigned)
             }
-            Buffered::Values => self.depends_on_row(expr, &buffering.assigned),
+            Buffered::Values => {
+                expr_any(expr, &is_reduced) || self.depends_on_row(expr, &buffering.assigned)
+            }
         }
     }
 
@@ -303,6 +302,14 @@ fn values<'s, 'a>(select: &'s SelectStmt<'a>) -> impl Iterator<Item = &'s Expr<'
         SelectProjectionItem::Wildcard { .. } => None,
     });
     selected.chain(select.order_by.iter().map(|item| &item.expr))
+}
+
+/// Whether the value comes from more rows than one, through an aggregate or a window.
+fn is_reduced(kind: &ExprKind<'_>) -> bool {
+    matches!(
+        kind,
+        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } | ExprKind::Window { .. }
+    )
 }
 
 /// Whether rows that are sorted by `expr` stay as they are.
