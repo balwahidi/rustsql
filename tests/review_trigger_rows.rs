@@ -154,6 +154,38 @@ fn session_with_queried_tables() -> Session {
     session
 }
 
+/// A subquery that assigns a user variable, or reads one that the query assigns, runs again for each
+/// row, in turn with the other parts of the value and with the triggers.
+#[test]
+fn a_subquery_that_assigns_runs_for_each_row() {
+    let mut s = session_with_queried_tables();
+    for (select, expected) in [
+        (
+            "q.id + 20, (SELECT COUNT(*) FROM r WHERE (@w := r.id)) + IFNULL(@w, 0) FROM q",
+            "1=9 2=9 4=9 5=9",
+        ),
+        (
+            "q.id + 20, IFNULL(@w, 0) + (SELECT COUNT(*) FROM r WHERE (@w := r.id)) FROM q",
+            "1=4 2=109 4=109 5=109",
+        ),
+        (
+            "q.id + 20, (SELECT COUNT(*) FROM (SELECT @w := r.id FROM r) d) + IFNULL(@w, 0) FROM q",
+            "1=9 2=109 4=209 5=309",
+        ),
+        (
+            "q.id + 20, CONCAT(@w := q.id, ':', (SELECT COUNT(*) FROM r WHERE r.id < @w)) FROM q",
+            "1=1:0 2=2:1 4=4:2 5=5:3",
+        ),
+        (
+            "q.id + 20, CONCAT((SELECT COUNT(*) FROM r WHERE r.id < IFNULL(@w, 3)), ':', @w := q.id) FROM q",
+            "1=2:1 2=4:2 4=4:4 5=4:5",
+        ),
+    ] {
+        let stored = follows(&mut s, select).unwrap_or_else(|e| panic!("{select}: {e}"));
+        assert_eq!(stored, expected, "{select}");
+    }
+}
+
 /// MySQL has the values that depend on the rows of a query in a temporary table before the first
 /// trigger runs, if the rows go through one.
 #[test]

@@ -249,6 +249,58 @@ impl Session {
     }
 }
 
+impl Buffering {
+    /// Whether the subquery `expr` reads user variables where MySQL reads them only for the first
+    /// row: outside its select list. It keeps the rows of a derived table, and the plan with the
+    /// values in `WHERE`, but there it reads those again that the query assigns.
+    pub(super) fn reads_vars_once(&self, expr: &Expr<'_>) -> bool {
+        match &expr.kind {
+            ExprKind::ScalarSubquery(query)
+            | ExprKind::Exists { query, .. }
+            | ExprKind::InSubquery { query, .. }
+            | ExprKind::QuantifiedSubquery { query, .. } => self.is_read_once(query),
+            _ => false,
+        }
+    }
+
+    fn is_read_once(&self, query: &QueryBody<'_>) -> bool {
+        let select = match query {
+            QueryBody::Select(select) => select,
+            QueryBody::Union(union) => {
+                return (union.ctes.iter()).any(|cte| query_has_part(&cte.query, &is_user_var))
+                    || self.is_read_once(&union.first)
+                    || union
+                        .branches
+                        .iter()
+                        .any(|branch| self.is_read_once(&branch.body));
+            }
+        };
+        let is_kept = |kind: &ExprKind<'_>| matches!(kind, ExprKind::UserVar(name) if !self.assigned.contains(&name.to_lowercase()));
+        let reads_vars = |expr: &Expr<'_>| has_part(expr, &is_kept);
+        let is_derived = |table: &TableRef<'_>| matches!(&table.source, TableSource::Derived(query) if query_has_part(query, &is_user_var));
+        let is_of_group = |kind: &ExprKind<'_>| {
+            matches!(
+                kind,
+                ExprKind::Column { .. } | ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. }
+            )
+        };
+        (select.ctes.iter()).any(|cte| query_has_part(&cte.query, &is_user_var))
+            || (select.from.iter())
+                .chain(select.joins.iter().map(|join| &join.table))
+                .any(is_derived)
+            || (select.joins.iter())
+                .filter_map(|join| join.on.as_ref())
+                .chain(&select.where_clause)
+                .chain(&select.group_by)
+                .any(reads_vars)
+            || (select.having.as_ref())
+                .is_some_and(|having| reads_vars(having) && !expr_any(having, &is_of_group))
+            || values(select)
+                .chain(&select.having)
+                .any(|expr| any_part(expr, &|part| self.reads_vars_once(part)))
+    }
+}
+
 impl OneTable {
     /// The column that `expr` names.
     fn column(&self, expr: &Expr<'_>) -> Option<usize> {
@@ -426,52 +478,4 @@ fn is_grouped_by_key(select: &SelectStmt<'_>, table: &OneTable, is_sorted: bool)
                 columns.extend(primary);
                 columns.starts_with(&group)
             }))
-}
-
-/// Whether a subquery reads user variables where MySQL reads them only the first time: outside its
-/// select list. It keeps the rows of a derived table, and the plan with the values in `WHERE`.
-pub(super) fn reads_vars_once(expr: &Expr<'_>) -> bool {
-    match &expr.kind {
-        ExprKind::ScalarSubquery(query)
-        | ExprKind::Exists { query, .. }
-        | ExprKind::InSubquery { query, .. }
-        | ExprKind::QuantifiedSubquery { query, .. } => is_read_once(query),
-        _ => false,
-    }
-}
-
-fn is_read_once(query: &QueryBody<'_>) -> bool {
-    let select = match query {
-        QueryBody::Select(select) => select,
-        QueryBody::Union(union) => {
-            return (union.ctes.iter()).any(|cte| query_has_part(&cte.query, &is_user_var))
-                || is_read_once(&union.first)
-                || union
-                    .branches
-                    .iter()
-                    .any(|branch| is_read_once(&branch.body));
-        }
-    };
-    let reads_vars = |expr: &Expr<'_>| has_part(expr, &is_user_var);
-    let is_derived = |table: &TableRef<'_>| matches!(&table.source, TableSource::Derived(query) if query_has_part(query, &is_user_var));
-    let is_of_group = |kind: &ExprKind<'_>| {
-        matches!(
-            kind,
-            ExprKind::Column { .. } | ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. }
-        )
-    };
-    (select.ctes.iter()).any(|cte| query_has_part(&cte.query, &is_user_var))
-        || (select.from.iter())
-            .chain(select.joins.iter().map(|join| &join.table))
-            .any(is_derived)
-        || (select.joins.iter())
-            .filter_map(|join| join.on.as_ref())
-            .chain(&select.where_clause)
-            .chain(&select.group_by)
-            .any(reads_vars)
-        || (select.having.as_ref())
-            .is_some_and(|having| reads_vars(having) && !expr_any(having, &is_of_group))
-        || values(select)
-            .chain(&select.having)
-            .any(|expr| any_part(expr, &reads_vars_once))
 }
