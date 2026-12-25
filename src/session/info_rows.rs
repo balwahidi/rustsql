@@ -142,6 +142,7 @@ struct KeyPartRow {
     nullable: Value,
     index_type: Value,
     comment: Value,
+    visible: Value,
     expression: Value,
 }
 
@@ -158,6 +159,10 @@ fn key_part_rows(schema: &TableSchema, rows: u64, stats: Option<&TableStats>) ->
     };
     let direction = |index: &str, part| text(if descends(index, part) { "D" } else { "A" });
     let comment = |index: &str| text(schema.index_extra(index).map_or("", |e| e.comment.as_str()));
+    let visible = |index: &str| {
+        let is_invisible = schema.index_extra(index).is_some_and(|e| e.invisible);
+        text(if is_invisible { "NO" } else { "YES" })
+    };
     let mut out = Vec::new();
     for (part, &column) in schema.pk_cols().iter().enumerate() {
         let column = &schema.columns[column];
@@ -172,6 +177,7 @@ fn key_part_rows(schema: &TableSchema, rows: u64, stats: Option<&TableStats>) ->
             nullable: nullable(column),
             index_type: text("BTREE"),
             comment: comment("PRIMARY"),
+            visible: visible("PRIMARY"),
             expression: Value::Null,
         });
     }
@@ -209,6 +215,7 @@ fn key_part_rows(schema: &TableSchema, rows: u64, stats: Option<&TableStats>) ->
                 nullable,
                 index_type: text(index.kind.as_sql()),
                 comment: comment(&index.name),
+                visible: visible(&index.name),
                 expression,
             });
         }
@@ -239,7 +246,7 @@ pub(super) fn show_index_rows(
                 part.index_type,
                 text(""),
                 part.comment,
-                text("YES"),
+                part.visible,
                 part.expression,
             ]
         })
@@ -273,7 +280,7 @@ pub(super) fn statistics_rows<'t>(
                 part.index_type,
                 text(""),
                 part.comment,
-                text("YES"),
+                part.visible,
                 part.expression,
             ]
         })

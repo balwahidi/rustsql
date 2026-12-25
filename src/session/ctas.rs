@@ -6,7 +6,7 @@
 use super::ctas_types::{Shape, Shapes, Source};
 use super::*;
 use crate::ast::{CreateSource, SelectProjectionItem, TableSource};
-use crate::types::ColumnMeta;
+use crate::types::{ColumnMeta, LOB_LONG};
 
 #[derive(Debug)]
 pub(crate) struct DerivedColumn {
@@ -111,7 +111,6 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         default_expr: None,
         on_update_now: None,
         comment: String::new(),
-        references: None,
         checks: Vec::new(),
         collation: Some(column.collation),
         zerofill: column.zerofill,
@@ -120,6 +119,7 @@ fn placeholder<'a>(column: &ColumnDef, span: Span) -> ColumnDefAst<'a> {
         generated: None,
         float_scale: None,
         legacy_collation: None,
+        is_utf8mb4: false,
         unsigned_number: false,
         invisible: false,
     }
@@ -317,6 +317,9 @@ fn holds(col_type: ColumnType, value: &Value) -> bool {
     }
 }
 
+/// The most bytes in a `TEXT` or `BLOB`.
+const MAX_PLAIN_LOB: usize = 65_535;
+
 /// Widens a column whose values are longer than it says: the length of what a function gives is only
 /// an estimate.
 fn fit_values<'v>(column: &mut ColumnDef, values: impl Iterator<Item = &'v Value>) {
@@ -336,22 +339,35 @@ fn fit_values<'v>(column: &mut ColumnDef, values: impl Iterator<Item = &'v Value
         }
         return;
     }
+    let bytes = |value: &Value| match value {
+        Value::Text(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    };
     let (limit, most, long) = match column.col_type {
         ColumnType::Varchar(limit) => (limit, 16_383, ColumnType::Text),
         ColumnType::VarBinary(limit) => (limit, 65_532, ColumnType::Blob),
+        ColumnType::Text | ColumnType::Blob if column.display_width.is_none() => {
+            let mut values = values;
+            if values.any(|value| bytes(value) > MAX_PLAIN_LOB) {
+                column.display_width = Some(LOB_LONG);
+            }
+            return;
+        }
         _ => return,
     };
     let length = |value: &Value| match value {
         // Only a string of more bytes can have more characters.
         Value::Text(s) if s.len() <= limit as usize => 0,
         Value::Text(s) if long == ColumnType::Text => s.chars().count(),
-        Value::Text(s) => s.len(),
-        Value::Bytes(b) => b.len(),
-        _ => 0,
+        value => bytes(value),
     };
-    let longest = values.map(length).max().unwrap_or(0);
+    let (longest, most_bytes) = values
+        .map(|value| (length(value), bytes(value)))
+        .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
     if longest > most {
         column.col_type = long;
+        column.display_width = (most_bytes > MAX_PLAIN_LOB).then_some(LOB_LONG);
     } else if longest > limit as usize {
         column.col_type = match long {
             ColumnType::Text => ColumnType::Varchar(longest as u32),
@@ -441,7 +457,11 @@ fn derive_column(
         };
         return DerivedColumn { column, default };
     }
-    let mut col_type = meta.col_type;
+    // A computed column does not pad its values.
+    let mut col_type = match meta.col_type {
+        ColumnType::Char(length) => ColumnType::Varchar(length),
+        other => other,
+    };
     let selected = match query {
         QueryBody::Select(select) => match select.projection.get(position) {
             Some(SelectProjectionItem::Expr { expr, .. }) => Some(&expr.kind),
@@ -450,22 +470,15 @@ fn derive_column(
         QueryBody::Union(_) => None,
     };
     let mut enum_values = Vec::new();
-    let mut is_copied = false;
     let mut collation = Collation::from_wire_id(meta.collation_id);
-    if let Some(column) = shape.as_ref().and_then(|s| s.copied_column(col_type)) {
+    if let Some(column) = shape.as_ref().and_then(|s| s.copied_column(meta.col_type)) {
         col_type = column.col_type;
         enum_values.clone_from(&column.enum_values);
         collation = Some(column.collation);
-        is_copied = true;
     } else if let Some(shape) = shape
         && let Some(computed) = shape.column_type(col_type, selected)
     {
         col_type = computed;
-    }
-    if let ColumnType::Char(length) = col_type
-        && !is_copied
-    {
-        col_type = ColumnType::Varchar(length);
     }
     if enum_values.is_empty() && matches!(col_type, ColumnType::Enum | ColumnType::Set) {
         // Nothing says which members a computed column has, as that of a `UNION`.

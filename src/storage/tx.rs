@@ -8,15 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{TriggerDef, ViewDef};
-use crate::collation::Collation;
+use crate::catalog::{NamedCollation, TriggerDef, ViewDef};
 use crate::stats::TableStats;
 use crate::storage::CatalogEntry;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
     stamp_page_lsn_and_checksum,
 };
-use crate::storage::pager::{PageAccess, PageRef, Pager};
+use crate::storage::pager::{PageAccess, PageMap, PageRef, Pager};
 use crate::storage::replwal;
 use crate::storage::wal::{
     WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
@@ -174,7 +173,7 @@ struct StatementSavepoint {
     prev_views: Arc<BTreeMap<String, ViewDef>>,
     prev_triggers: Arc<BTreeMap<String, TriggerDef>>,
     prev_databases: Arc<BTreeSet<String>>,
-    prev_database_collations: Arc<BTreeMap<String, Collation>>,
+    prev_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     prev_table_stats: Arc<BTreeMap<String, TableStats>>,
     prev_default_db: Option<String>,
     prev_databases_explicit: bool,
@@ -182,7 +181,7 @@ struct StatementSavepoint {
     prev_catalog_dirty: bool,
     prev_has_writes: bool,
     /// Previous value in `TxOverlay::dirty_pages` for each `page_id` first touched by this stmt.
-    prev_pages: HashMap<u32, Option<PageRef>>,
+    prev_pages: PageMap<Option<PageRef>>,
 }
 
 /// Reusable snapshot of a `TxOverlay`'s uncommitted state captured by a SQL `SAVEPOINT`.
@@ -191,14 +190,14 @@ struct StatementSavepoint {
 /// savepoints and repeated `ROLLBACK TO SAVEPOINT` work cleanly.
 #[derive(Debug, Clone)]
 pub struct OverlaySavepoint {
-    dirty_pages: HashMap<u32, PageRef>,
+    dirty_pages: PageMap<PageRef>,
     staged_superblock: Superblock,
     superblock_dirty: bool,
     staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
     staged_views: Arc<BTreeMap<String, ViewDef>>,
     staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     staged_databases: Arc<BTreeSet<String>>,
-    staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    staged_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     staged_default_db: Option<String>,
     staged_databases_explicit: bool,
@@ -214,14 +213,14 @@ pub struct OverlaySavepoint {
 /// of the commit.
 #[derive(Debug)]
 pub struct TxOverlay {
-    pub dirty_pages: HashMap<u32, PageRef>,
+    pub dirty_pages: PageMap<PageRef>,
     pub staged_superblock: Superblock,
     pub superblock_dirty: bool,
     pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
     pub staged_views: Arc<BTreeMap<String, ViewDef>>,
     pub staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     pub staged_databases: Arc<BTreeSet<String>>,
-    pub staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    pub staged_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     pub staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     pub staged_default_db: Option<String>,
     pub staged_databases_explicit: bool,
@@ -241,7 +240,7 @@ impl TxOverlay {
         base_views: Arc<BTreeMap<String, ViewDef>>,
         base_triggers: Arc<BTreeMap<String, TriggerDef>>,
         base_databases: Arc<BTreeSet<String>>,
-        base_database_collations: Arc<BTreeMap<String, Collation>>,
+        base_database_collations: Arc<BTreeMap<String, NamedCollation>>,
         base_table_stats: Arc<BTreeMap<String, TableStats>>,
         base_default_db: Option<String>,
         base_databases_explicit: bool,
@@ -250,7 +249,7 @@ impl TxOverlay {
         max_dirty_pages: usize,
     ) -> Self {
         Self {
-            dirty_pages: HashMap::new(),
+            dirty_pages: PageMap::default(),
             staged_superblock: base_superblock,
             superblock_dirty: false,
             staged_entries: base_entries,
@@ -293,7 +292,7 @@ impl TxOverlay {
             prev_pending_drops: self.staged_pending_drops.clone(),
             prev_catalog_dirty: self.catalog_dirty,
             prev_has_writes: self.has_writes,
-            prev_pages: HashMap::new(),
+            prev_pages: PageMap::default(),
         });
     }
 
@@ -387,14 +386,14 @@ impl TxOverlay {
 /// all writes/allocs/frees EXCLUSIVELY into `TxOverlay::dirty_pages`.
 pub struct OverlayPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, PageRef>,
+    staged_pages: &'a PageMap<PageRef>,
     overlay: &'a mut TxOverlay,
 }
 
 impl<'a> OverlayPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, PageRef>,
+        staged_pages: &'a PageMap<PageRef>,
         overlay: &'a mut TxOverlay,
     ) -> Self {
         Self {
@@ -591,14 +590,14 @@ impl PageAccess for OverlayPager<'_> {
 /// pages on top of `Pager` (used by `SELECT` inside an open transaction).
 pub struct ReadOverlayPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, PageRef>,
+    staged_pages: &'a PageMap<PageRef>,
     overlay: &'a TxOverlay,
 }
 
 impl<'a> ReadOverlayPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, PageRef>,
+        staged_pages: &'a PageMap<PageRef>,
         overlay: &'a TxOverlay,
     ) -> Self {
         Self {
@@ -671,14 +670,14 @@ impl PageAccess for ReadOverlayPager<'_> {
 /// exact latest staged row state without lost updates).
 pub struct ReadStagedPager<'a> {
     pager: &'a mut Pager,
-    staged_pages: &'a HashMap<u32, PageRef>,
+    staged_pages: &'a PageMap<PageRef>,
     superblock: Superblock,
 }
 
 impl<'a> ReadStagedPager<'a> {
     pub fn new(
         pager: &'a mut Pager,
-        staged_pages: &'a HashMap<u32, PageRef>,
+        staged_pages: &'a PageMap<PageRef>,
         superblock: Superblock,
     ) -> Self {
         Self {
@@ -2374,7 +2373,14 @@ impl WalCoordinator {
         let copies_pages = page_frame_count * PAGE_SIZE <= APPEND_BYTES;
         let mut log = Vec::new();
         let mut log_bytes = 0;
-        let mut wal_bytes = Vec::with_capacity(page_frame_count.min(64) * 256 + 64);
+        let whole_pages = if copies_pages {
+            let is_new = |(pid, _): &&(u32, PageRef)| prev_image_for(*pid).is_none();
+            dirty_pages.iter().filter(is_new).count() + usize::from(superblock_to_log.is_some())
+        } else {
+            0
+        };
+        let mut wal_bytes =
+            Vec::with_capacity(page_frame_count.min(64) * 256 + 64 + whole_pages * FPI_FRAME_BYTES);
         let mut cur_lsn = first_lsn;
         let mut fpi_frames = 0u64;
         let mut delta_frames = 0u64;
@@ -3299,7 +3305,7 @@ mod tests {
             committed.insert(key, value);
         }
         let committed_root = root;
-        let staged = HashMap::new();
+        let staged = PageMap::default();
         let mut overlay = test_overlay(&pager);
         let mut model = committed.clone();
         let mut sql_savepoint: Option<(OverlaySavepoint, u32, Model)> = None;

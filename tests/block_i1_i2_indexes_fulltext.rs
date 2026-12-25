@@ -361,7 +361,7 @@ fn generated_columns_errors_and_dml_enforcement() {
         3109,
     );
 
-    // FK restrictions (3106).
+    // Foreign keys: 3733 on virtual columns, 3104 where an action would write to a stored one.
     exec_ok(
         &mut s,
         "CREATE TABLE parent_fk (id INT PRIMARY KEY, v INT AS (id + 1) VIRTUAL, KEY kv (v))",
@@ -369,27 +369,27 @@ fn generated_columns_errors_and_dml_enforcement() {
     assert_err_code(
         &mut s,
         "CREATE TABLE child_fk (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent_fk (v))",
-        3106,
+        3733,
     );
     assert_err_code(
         &mut s,
         "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) VIRTUAL, FOREIGN KEY (g) REFERENCES parent_fk (id))",
-        3106,
+        3733,
     );
     assert_err_code(
         &mut s,
         "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, FOREIGN KEY (g) REFERENCES parent_fk (id) ON UPDATE CASCADE)",
-        3106,
+        3104,
     );
     assert_err_code(
         &mut s,
         "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, FOREIGN KEY (g) REFERENCES parent_fk (id) ON UPDATE SET NULL)",
-        3106,
+        3104,
     );
     assert_err_code(
         &mut s,
         "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, FOREIGN KEY (g) REFERENCES parent_fk (id) ON DELETE SET NULL)",
-        3106,
+        3104,
     );
 
     // 3105 across every DML path.
@@ -563,7 +563,7 @@ fn prefix_indexes_text_blob_unique_unicode_bounds_and_metadata() {
         assert_err_code(
             &mut s,
             "CREATE TABLE bad (id INT PRIMARY KEY, s VARCHAR(10), KEY ks (s(0)))",
-            1089,
+            1391,
         );
         assert_err_code(
             &mut s,
@@ -1672,10 +1672,7 @@ fn fulltext_mvcc_snapshot_isolation_and_dump_roundtrip() {
 
     // Logical dump/import round-trip preserves FULLTEXT index & identical digests.
     let dump_sql = writer.with_catalog_mut(export_logical_sql).unwrap();
-    assert!(
-        dump_sql.contains("CREATE FULLTEXT INDEX"),
-        "dump={dump_sql}"
-    );
+    assert!(dump_sql.contains("\n  FULLTEXT KEY "), "dump={dump_sql}");
     let pre_digests = writer.with_catalog_mut(compute_table_digests).unwrap();
     let dir2 = TempDirGuard::new("ft_dump_dst");
     let mut dst = Session::open(dir2.path()).unwrap();
@@ -1849,7 +1846,7 @@ fn audit_r1_alter_modify_add_rename_view_load_and_sql_mode() {
 
         exec_ok(
             &mut s,
-            "CREATE TABLE fk_p (id INT PRIMARY KEY, k INT NOT NULL, KEY idx_k (k))",
+            "CREATE TABLE fk_p (id INT PRIMARY KEY, k INT NOT NULL, UNIQUE KEY idx_k (k))",
         );
         exec_ok(
             &mut s,
@@ -1893,7 +1890,7 @@ fn audit_r1_alter_modify_add_rename_view_load_and_sql_mode() {
         );
         assert_err_code(&mut s, "ALTER TABLE fi_m MODIFY COLUMN v BLOB", 3757);
 
-        // #5 & #7: ADD COLUMN g ... STORED REFERENCES parent(id) and CHECK (g IS NOT NULL).
+        // #5 & #7: ADD COLUMN g ... STORED with a foreign key and CHECK (g IS NOT NULL).
         exec_ok(&mut s, "CREATE TABLE ap (id INT PRIMARY KEY)");
         exec_ok(&mut s, "INSERT INTO ap VALUES (10)");
         exec_ok(
@@ -1903,7 +1900,7 @@ fn audit_r1_alter_modify_add_rename_view_load_and_sql_mode() {
         exec_ok(&mut s, "INSERT INTO ac VALUES (1, 10), (2, 99)");
         assert_err_code(
             &mut s,
-            "ALTER TABLE ac ADD COLUMN gx INT AS (x) STORED REFERENCES ap(id)",
+            "ALTER TABLE ac ADD COLUMN gx INT AS (x) STORED, ADD FOREIGN KEY (gx) REFERENCES ap(id)",
             1452,
         );
         exec_ok(
@@ -2019,7 +2016,7 @@ fn audit_r1_alter_modify_add_rename_view_load_and_sql_mode() {
         exec_ok(&mut s, "INSERT INTO ac VALUES (1, 10), (2, 99)");
         assert_err_code(
             &mut s,
-            "ALTER TABLE ac ADD COLUMN gx INT AS (x) STORED REFERENCES ap(id)",
+            "ALTER TABLE ac ADD COLUMN gx INT AS (x) STORED, ADD FOREIGN KEY (gx) REFERENCES ap(id)",
             1452,
         );
         exec_ok(

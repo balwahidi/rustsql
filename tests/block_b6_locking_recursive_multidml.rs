@@ -744,7 +744,7 @@ fn run_multi_dml_suite(s: &mut Session) {
         s,
         "CREATE TABLE emp (\
             id INT PRIMARY KEY, \
-            dept_id INT NOT NULL REFERENCES dept(id) ON DELETE RESTRICT, \
+            dept_id INT NOT NULL, FOREIGN KEY (dept_id) REFERENCES dept(id) ON DELETE RESTRICT, \
             ename VARCHAR(16)\
         )",
     );
@@ -752,7 +752,7 @@ fn run_multi_dml_suite(s: &mut Session) {
         s,
         "CREATE TABLE audit_log (\
             id INT PRIMARY KEY, \
-            emp_id INT NOT NULL REFERENCES emp(id) ON DELETE CASCADE\
+            emp_id INT NOT NULL, FOREIGN KEY (emp_id) REFERENCES emp(id) ON DELETE CASCADE\
         )",
     );
     exec_ok(s, "INSERT INTO dept VALUES (10, 'Eng'), (20, 'Ops')");
@@ -1110,7 +1110,7 @@ fn block_b6_executable_comments_regex_and_user_vars() {
         Value::Null
     );
     // Invalid regex & invalid match_type return 3685 / HY000
-    assert_err_code(&mut s, "SELECT 'abc' REGEXP '[unclosed'", 3685);
+    assert_err_code(&mut s, "SELECT 'abc' REGEXP '[unclosed'", 3696);
     assert_err_code(&mut s, "SELECT REGEXP_LIKE('abc', 'a', 'z')", 3685);
     // ReDoS linear-time immunity check!
     let t0 = Instant::now();

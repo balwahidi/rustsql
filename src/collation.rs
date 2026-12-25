@@ -10,6 +10,7 @@ mod weights;
 
 use weights::{General, Uca, general, uca_0900, uca_unicode};
 
+use crate::catalog::NamedCollation;
 use crate::error::{ErrorCategory, Span, SqlError};
 
 /// Supported character set collations with MySQL 8.4 wire protocol collation IDs.
@@ -404,8 +405,41 @@ pub enum Coercibility {
     Implicit = 2,
     SysConst = 3,
     Coercible = 4,
-    Numeric = 5,
-    Ignorable = 6,
+    /// A `BIT` column: a number next to numbers, a binary string next to strings.
+    Bits = 5,
+    Numeric = 6,
+    Ignorable = 7,
+}
+
+impl Coercibility {
+    /// The value of `COERCIBILITY()`.
+    pub const fn level(self) -> u8 {
+        match self {
+            Self::Explicit => 0,
+            Self::None => 1,
+            Self::Implicit | Self::Bits => 2,
+            Self::SysConst => 3,
+            Self::Coercible => 4,
+            Self::Numeric => 5,
+            Self::Ignorable => 6,
+        }
+    }
+
+    /// Whether the value is a string wherever it stands.
+    pub const fn is_string(self) -> bool {
+        !matches!(self, Self::Bits | Self::Numeric | Self::Ignorable)
+    }
+}
+
+/// The character set of a text, next to the collation that it compares with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextCharset {
+    /// The one that the collation belongs to: `utf8mb4` or `binary`.
+    OfCollation,
+    /// `utf8mb3`, `ascii` or `latin1`, by the name of the collation.
+    Legacy(&'static str),
+    /// Nothing tells it here, as for a column outside of its query.
+    Unknown,
 }
 
 /// Derived collation attached to an expression during semantic analysis.
@@ -413,6 +447,7 @@ pub enum Coercibility {
 pub struct DerivedCollation {
     pub collation: Collation,
     pub coercibility: Coercibility,
+    pub charset: TextCharset,
 }
 
 impl DerivedCollation {
@@ -420,21 +455,90 @@ impl DerivedCollation {
         Self {
             collation,
             coercibility,
+            charset: TextCharset::OfCollation,
+        }
+    }
+
+    pub fn named(collation: NamedCollation, coercibility: Coercibility) -> Self {
+        Self {
+            collation: collation.compares,
+            coercibility,
+            charset: match collation.legacy {
+                Some(legacy) => TextCharset::Legacy(legacy),
+                None => TextCharset::OfCollation,
+            },
+        }
+    }
+
+    /// That of a `BIT` column.
+    pub const fn bits() -> Self {
+        Self::new(Collation::Binary, Coercibility::Bits)
+    }
+
+    /// A `BIT` column as the binary string that it is next to a string.
+    pub const fn of_bytes(self) -> Self {
+        match self.coercibility {
+            Coercibility::Bits => Self::new(Collation::Binary, Coercibility::Implicit),
+            _ => self,
         }
     }
 
     pub const fn numeric() -> Self {
-        Self {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Numeric,
-        }
+        Self::new(Collation::Binary, Coercibility::Numeric)
     }
 
     pub const fn ignorable() -> Self {
-        Self {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Ignorable,
+        Self::new(Collation::Binary, Coercibility::Ignorable)
+    }
+
+    pub fn as_named(self) -> NamedCollation {
+        NamedCollation {
+            compares: self.collation,
+            legacy: match self.charset {
+                TextCharset::Legacy(legacy) => Some(legacy),
+                _ => None,
+            },
         }
+    }
+
+    /// Whether the texts of `other` can become texts of the character set of `self`, as MySQL
+    /// decides it from the character sets alone.
+    fn takes_in(self, other: Self) -> bool {
+        let (own, of) = (
+            self.as_named().charset_name(),
+            other.as_named().charset_name(),
+        );
+        let is_equal = match self.coercibility.cmp(&other.coercibility) {
+            Ordering::Less => false,
+            Ordering::Equal => self.coercibility != Coercibility::Explicit,
+            Ordering::Greater => return false,
+        };
+        let is_first = self.coercibility < other.coercibility;
+        let is_wider = match own {
+            "utf8mb4" => true,
+            "utf8mb3" => of != "utf8mb4",
+            _ => false,
+        };
+        let is_unicode = own.starts_with("utf8");
+        (is_unicode && is_first) || (is_equal && is_wider) || {
+            of == "ascii" && (is_first || (is_equal && own != "ascii"))
+        }
+    }
+}
+
+/// [`aggregate_collations`] of texts in two character sets: one is converted to the other, or
+/// there is no common collation.
+fn aggregate_charsets(a: DerivedCollation, b: DerivedCollation) -> DerivedCollation {
+    // A literal is converted, whatever is in it.
+    let gives_way = |x: DerivedCollation, y: DerivedCollation| {
+        x.coercibility < y.coercibility && y.coercibility >= Coercibility::SysConst
+    };
+    if a.takes_in(b) || gives_way(a, b) {
+        a
+    } else if b.takes_in(a) || gives_way(b, a) {
+        b
+    } else {
+        DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::None)
     }
 }
 
@@ -459,12 +563,32 @@ pub fn aggregate_collations(
     if a.coercibility == Coercibility::Numeric {
         return Ok(b);
     }
+    if a.coercibility == Coercibility::Bits && b.coercibility == Coercibility::Bits {
+        return Ok(a);
+    }
+    let (a, b) = (a.of_bytes(), b.of_bytes());
+
+    let is_known =
+        |d: DerivedCollation| d.charset != TextCharset::Unknown && d.collation != Collation::Binary;
+    let (own, other) = (a.as_named(), b.as_named());
+    if (own.legacy.is_some() || other.legacy.is_some())
+        && is_known(a)
+        && is_known(b)
+        && own.charset_name() != other.charset_name()
+    {
+        let common = aggregate_charsets(a, b);
+        let is_explicit = |d: DerivedCollation| d.coercibility == Coercibility::Explicit;
+        if common.coercibility == Coercibility::None && is_explicit(a) && is_explicit(b) {
+            return Err(illegal_mix(a, b, span));
+        }
+        return Ok(common);
+    }
 
     match a.coercibility.cmp(&b.coercibility) {
         Ordering::Less => Ok(a),
         Ordering::Greater => Ok(b),
         Ordering::Equal => {
-            if a.collation == b.collation {
+            if a.collation == b.collation && (own == other || !is_known(a) || !is_known(b)) {
                 return Ok(a);
             }
             if a.coercibility == Coercibility::Explicit {
@@ -483,10 +607,8 @@ pub fn aggregate_collations(
                 return Ok(b);
             }
             if a.coercibility <= Coercibility::Implicit {
-                return Ok(DerivedCollation::new(
-                    Collation::Utf8mb4Bin,
-                    Coercibility::None,
-                ));
+                let bin = NamedCollation::bin_of(own.charset_name());
+                return Ok(DerivedCollation::named(bin, Coercibility::None));
             }
             // SysConst/Coercible tie: keep left deterministically.
             Ok(a)
@@ -518,9 +640,9 @@ fn illegal_mix(a: DerivedCollation, b: DerivedCollation, span: Option<Span>) -> 
         "HY000",
         format!(
             "Illegal mix of collations ({},{}) and ({},{}) for operation",
-            a.collation.name(),
+            a.as_named().name(),
             coercibility_name(a.coercibility),
-            b.collation.name(),
+            b.as_named().name(),
             coercibility_name(b.coercibility),
         ),
         span,
@@ -531,7 +653,7 @@ const fn coercibility_name(c: Coercibility) -> &'static str {
     match c {
         Coercibility::Explicit => "EXPLICIT",
         Coercibility::None => "NONE",
-        Coercibility::Implicit => "IMPLICIT",
+        Coercibility::Implicit | Coercibility::Bits => "IMPLICIT",
         Coercibility::SysConst => "SYSCONST",
         Coercibility::Coercible => "COERCIBLE",
         Coercibility::Numeric => "NUMERIC",

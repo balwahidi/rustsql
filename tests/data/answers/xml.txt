@@ -1,0 +1,1033 @@
+# ExtractValue and UpdateXML.
+SET @x = '<a>1<b id="x1" c=\'y\'>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>'
+SELECT ExtractValue(@x, '/a'), ExtractValue(@x, '/a/b'), ExtractValue(@x, '//b'), ExtractValue(@x, '//*'), ExtractValue(@x, '/'), ExtractValue(@x, '/a/b[1]'), ExtractValue(@x, '/a/b[2]'), ExtractValue(@x, '/a/b[3]')
+= 1 6 | 2 4 5 | 2 4 5 | 1 2 3 4 5 6 |  | 2 4 | 5 | 
+SELECT ExtractValue(@x, '/a/b/@id'), ExtractValue(@x, '//@*'), ExtractValue(@x, '/a/b[@id="x2"]'), ExtractValue(@x, '//b[@id]'), ExtractValue(@x, '//b[c]'), ExtractValue(@x, '//b[c=3]'), ExtractValue(@x, '//b[c="3"]/@id')
+= x1 x2 | x1 y x2 | 5 | 2 4 5 | 2 4 | 2 4 | x1
+SELECT ExtractValue(@x, 'count(//b)'), ExtractValue(@x, 'count(/a/b) + 1'), ExtractValue(@x, 'sum(//b)'), ExtractValue(@x, 'position()'), ExtractValue(@x, 'last()'), ExtractValue(@x, '//b[last()]'), ExtractValue(@x, '//b[position()=1]'), ExtractValue(@x, '//b[position()<2]')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue(@x, 'concat("a","b")'), ExtractValue(@x, 'concat(/a/b,"b")'), ExtractValue(@x, 'contains("abc","b")'), ExtractValue(@x, 'starts-with("abc","ab")'), ExtractValue(@x, 'string-length("abc")'), ExtractValue(@x, 'substring("abcdef",2,3)'), ExtractValue(@x, 'substring("abcdef",2)')
+! 1105 HY000 XPATH syntax error: '("abc","ab")'
+SELECT ExtractValue(@x, 'true()'), ExtractValue(@x, 'false()'), ExtractValue(@x, 'not(1)'), ExtractValue(@x, 'boolean(0)'), ExtractValue(@x, 'boolean(//zzz)'), ExtractValue(@x, 'number("12ab")'), ExtractValue(@x, 'round(2.5)'), ExtractValue(@x, 'floor(2.5)'), ExtractValue(@x, 'ceiling(2.2)')
+= 1 | 0 | 0 | 0 | 0 | 12 | 2 | 2 | 3
+SELECT ExtractValue(@x, '1+2*3'), ExtractValue(@x, '7 div 2'), ExtractValue(@x, '7 mod 4'), ExtractValue(@x, '-5+2'), ExtractValue(@x, '1=1'), ExtractValue(@x, '1!=1'), ExtractValue(@x, '1<2 and 2>3'), ExtractValue(@x, '1<2 or 2>3'), ExtractValue(@x, '1>=1'), ExtractValue(@x, '1<=0'), ExtractValue(@x, '1 div 0')
+= 7 | 3 | 3 | -3 | 1 | 0 | 0 | 1 | 1 | 0 | NULL
+SELECT ExtractValue(@x, '/a/b | /a/d'), ExtractValue(@x, '//c/..'), ExtractValue(@x, '//c/parent::b'), ExtractValue(@x, '//c/ancestor::*'), ExtractValue(@x, '//c/ancestor-or-self::*'), ExtractValue(@x, '/a/descendant::*'), ExtractValue(@x, '/a/descendant-or-self::*'), ExtractValue(@x, '/a/child::b'), ExtractValue(@x, '/a/self::a'), ExtractValue(@x, '/a/.'), ExtractValue(@x, '/a/attribute::*')
+= 2 4 5 | 2 4 | 2 4 | 1 2 4 6 | 1 2 3 4 6 | 2 3 4 5 | 1 2 3 4 5 6 | 2 4 5 | 1 6 | 1 6 | 
+SELECT ExtractValue(@x, '//c/following-sibling::*')
+= 
+SELECT ExtractValue(@x, '//c/preceding::*')
+= 
+SELECT ExtractValue(@x, '/a/b/text()'), ExtractValue(@x, '/a/node()'), ExtractValue(@x, '//b[text()=2]')
+= 2 4 5 | 1 6 | 2 4
+SELECT ExtractValue(@x, '/a/b[')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue(@x, '')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue(@x, '/a/')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue(@x, 'a')
+= 1 6
+SELECT ExtractValue(@x, 'zzz()')
+! 1105 HY000 XPATH syntax error: '()'
+SELECT ExtractValue(@x, '/a/b[@id="x1"]="2"'), ExtractValue(@x, '/a/b="5"'), ExtractValue(@x, '/a/b>4'), ExtractValue(@x, '4</a/b')
+= 1 | 1 | 1 | 1
+SELECT ExtractValue(@x, '/a/b=/a/b')
+! 1105 HY000 XPATH error: comparison of two nodesets is not supported: '=/a/b'
+SELECT ExtractValue(NULL, '/a'), ExtractValue('<a>', '/a'), ExtractValue('<a></b>', '/a'), ExtractValue('abc', '/'), ExtractValue('', '/a'), ExtractValue('<a>1</a><a>2</a>', '/a')
+= NULL | NULL |  | abc |  | 1 2
+SELECT ExtractValue(@x, NULL)
+= NULL
+SELECT ExtractValue('<a>&lt;x&gt; &amp; &quot;</a>', '/a'), ExtractValue('<a><![CDATA[<b>1</b>]]></a>', '/a'), ExtractValue('<!-- c --><a>1<!-- d -->2</a>', '/a'), ExtractValue('<?xml version="1.0"?><a>1</a>', '/a'), ExtractValue('<!DOCTYPE a SYSTEM "x"><a>1</a>','/a')
+= &lt;x&gt; &amp; &quot; | <b>1</b> | 1 2 | 1 | 1
+SELECT ExtractValue('<a  >  1  </a  >', '/a'), ExtractValue('<A>1</A>', '/a'), ExtractValue('<n:a>1</n:a>', '/n:a'), ExtractValue('<a-b.c>1</a-b.c>', '/a-b.c'), ExtractValue('<é>1</é>', '/é')
+=   1   |  | 1 | 1 | 1
+SET @v = 2
+SELECT ExtractValue(@x, '//b[$@v]'), ExtractValue(@x, '$@v'), ExtractValue(@x, '//b[@id=$@w]')
+= 5 | 2 | 
+SELECT ExtractValue(@x, '//b[$v]')
+! 1105 HY000 Unknown XPATH variable at: '$v]'
+SELECT UpdateXML(@x, '/a/b[1]', '<z/>'), UpdateXML(@x, '/a/b', '<z/>'), UpdateXML(@x, '//zz', '<z/>'), UpdateXML(@x, '/a', 'q'), UpdateXML(@x, '/', 'q'), UpdateXML(@x, '//b/@id', 'id="n"'), UpdateXML(@x, '/a/b[1]/@id', 'id="n"'), UpdateXML(@x, '/a/d', '')
+= <a>1<z/><b id="x2">5</b><d/>6</a> | <a>1<b id="x1" c='y'>2<c>3</c>4</b><b id="x2">5</b><d/>6</a> | <a>1<b id="x1" c='y'>2<c>3</c>4</b><b id="x2">5</b><d/>6</a> | q | q | <a>1<b id="x1" c='y'>2<c>3</c>4</b><b id="x2">5</b><d/>6</a> | <a>1<b id="n" c='y'>2<c>3</c>4</b><b id="x2">5</b><d/>6</a> | <a>1<b id="x1" c='y'>2<c>3</c>4</b><b id="x2">5</b>6</a>
+SELECT UpdateXML(@x, 'count(//b)', 'q')
+= NULL
+SELECT UpdateXML(@x, '1', 'q')
+= NULL
+SELECT UpdateXML(NULL, '/a', 'q'), UpdateXML(@x, '/a', NULL), UpdateXML('<a>', '/a', 'q'), UpdateXML('abc','/a','q'), UpdateXML(@x, '/a/text()', 'q')
+= NULL | NULL | NULL | abc | q
+SELECT UpdateXML(@x, NULL, 'q')
+= NULL
+CREATE TABLE x(p VARCHAR(20), x TEXT)
+INSERT INTO x VALUES ('/a', '<a>1</a>'), ('/b', '<b>2</b>')
+SELECT ExtractValue(x, p) FROM x
+! 1105 HY000 Only constant XPATH queries are supported
+SELECT ExtractValue(x, '/a') FROM x
+= 1
+= 
+SELECT UpdateXML(x, '/a', p) FROM x
+= /a
+= <b>2</b>
+CREATE TABLE xx SELECT ExtractValue(x, '/a') e, UpdateXML(x, '/a', p) u, ExtractValue(p, '/a') f FROM x
+DROP TABLE x
+DROP TABLE xx
+SELECT ExtractValue('<a>b</a>', '/a="B"'), ExtractValue('<a>b</a>', '"b"="B"'), ExtractValue('<a>b</a>', 'contains(/a,"B")')
+= 1 | 1 | 1
+SELECT ExtractValue('<a><b>1</b><b>2</b><b>3</b></a>', '/a/b[position()>1]'), ExtractValue('<a><b>1</b><b>2</b><b>3</b></a>', '/a/b[last()-1]'), ExtractValue('<a><b>1</b><b>2</b><b>3</b></a>', '/a/b[2][1]'), ExtractValue('<a><b>1</b><b>2</b><b>3</b></a>', '/a/b[.=2]'), ExtractValue('<a><b>1</b><b>2</b><b>3</b></a>', '/a[b=2]/b[1]')
+= 2 3 | 2 | 2 | 2 | 1
+SELECT ExtractValue('<a>1</a>', '1.5'), ExtractValue('<a>1</a>', '.5'), ExtractValue('<a>1</a>', '1e5'), ExtractValue('<a>1</a>', '"x'), ExtractValue('<a>1</a>', '1 2')
+! 1105 HY000 XPATH syntax error: '5'
+SELECT ExtractValue('<a>1</a>', '1.5')
+= 1.5
+SELECT ExtractValue('<a>1</a>', '(/a)'), ExtractValue('<a>1</a>', '(1+2)*3'), ExtractValue('<a><b>7</b></a>', '(/a)/b')
+= 1 | 9 | 7
+SELECT ExtractValue('<a>1</a>', '--1')
+= 1
+SELECT ExtractValue('<a>1</a>', 'string(/a)')
+! 1105 HY000 XPATH syntax error: '(/a)'
+SELECT ExtractValue('<a>1</a>', 'name(/a)')
+! 1105 HY000 XPATH syntax error: '(/a)'
+SELECT ExtractValue('<a>1</a>', 'id("x")')
+! 1105 HY000 XPATH syntax error: '("x")'
+SELECT ExtractValue('<a>1</a>', 'concat("a")')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1</a>', 'count(1)')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1</a>', 'sum(1)')
+! 1105 HY000 XPATH syntax error: ''
+SET @x='x2'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//b)')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(/a/b) + 1')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'sum(//b)')
+= 11
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'position()')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'last()')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[last()]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[position()=1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[position()<2]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat("a","b")')
+= ab
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat("a","b","c")')
+= ab
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat(/a/b,"b")')
+= 2 4 5b
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'contains("abc","b")')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'starts-with("abc","ab")')
+! 1105 HY000 XPATH syntax error: '("abc","ab")'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'string-length("abc")')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'string-length()')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'string-length(/a/b)')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abcdef",2,3)')
+= bcd
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abcdef",2)')
+= bcdef
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abcdef",-2)')
+= ef
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abcdef",0)')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'COUNT(//b)')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'Count(//b)')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//B')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'boolean(//b)')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'boolean(/a)')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'boolean("")')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'boolean("a")')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'boolean("1")')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'boolean(2.5)')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'boolean("0.5")')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'not(//b)')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'not(/a)')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'not(//zz)')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b and 1')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a and 1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a or 0')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//zz or 0')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number()')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number(//b)')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number(/a/b[2])')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number("1.50")')
+= 1.5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number(1.50)')
+= 1.5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.50')
+= 1.50
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'round(2.567)')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'round(-2.5)')
+= -2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'round("3.7")')
+= 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'round(5)')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'floor("3.7")')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'floor(-3.2)')
+= -4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'ceiling(-3.2)')
+= -3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'ceiling("1.1")')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '-(3)')
+= -3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '-1.5')
+= -1.5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.5+1')
+= 2.5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.5+1.25')
+= 2.75
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.50+1')
+= 2.50
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.5*2')
+= 3.0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '3*1.55')
+= 4.65
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"2"+3')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"2.5"+3')
+= 5.5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"abc"+1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b+1')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b[2]+1')
+= 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '-/a/b[2]')
+= -5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '- 1')
+= -1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '5 mod 3')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '5.5 mod 3')
+= 2.5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '5.5 div 2')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '7 div 0')
+= NULL
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '7 mod 0')
+= NULL
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1=1.0')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"1"=1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"a"=1')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"a"="a "')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"a"!="b"')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"a"<"b"')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b=5')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b=2')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b!=5')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b!=9')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '5=/a/b')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '9</a/b')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b<3')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '3>/a/b')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b="5"')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"5"=/a/b')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/zz="5"')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/zz!="5"')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/d=""')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/d')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b[2]=" 5"')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1=1=1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1<2<3')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 or 1 and 0')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '(1 or 1) and 0')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 | 2')
+! 1105 HY000 XPATH syntax error: '2'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b|1')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1|/a/b')
+! 1105 HY000 XPATH syntax error: '/a/b'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b|/a/d|/a')
+= 1 2 4 5 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '(/a/b|/a/d)[1]')
+! 1105 HY000 XPATH syntax error: '[1]'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '(/a/b)[1]')
+! 1105 HY000 XPATH syntax error: '[1]'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a[1]/b[1]/c[1]')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/c[1]')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c[1]')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/*[2]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/*[1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/*[3]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/*[4]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//*[@id]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//*[@id="x2"]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//*[@*]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//*[@*="y"]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[@id][2]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[2][@id]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[@id!="x1"]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[not(@id="x1")]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[c or d]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[c and @id]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[count(c)=1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[count(c)=0]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[contains(@id,"1")]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[contains(@id,"X1")]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[string-length(@id)=2]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[position()=last()]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[position()!=last()]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[last()-1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b["1"]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b["x"]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[1.6]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[1=1]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[0]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[-1]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[true()]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[false()]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[/a]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[//c]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[c]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[zz]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[.="5"]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[.]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[..]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[../d]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[text()]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[node()]')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/c/../..')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/c/../../d/..')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '..')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '.')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/..')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/.')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//.')
+= 1 2 3 4 5 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//..')
+= 1 2 4 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', './a')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '../a')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/./b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a//c')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//a//c')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a//c')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a/b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '*')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '@id')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/@id')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/@*')
+= x1 y x2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/@id[1]')
+= x1 x2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/@id[2]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b[1]/@*[2]')
+= y
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//@id[.="x2"]')
+= x2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//@id="x2"')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//@c')
+= y
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/@id/..')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/attribute::id')
+= x1 x2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/attribute::*')
+= x1 y x2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'child::a')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/child::a/child::b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/descendant::b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/descendant::b[1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/descendant::b[2]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/descendant-or-self::b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/descendant-or-self::*')
+= 1 2 3 4 5 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'descendant::c')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/parent::*')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/parent::a')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/ancestor::a')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/ancestor::*[1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/ancestor::*[2]')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/ancestor-or-self::*[1]')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/ancestor-or-self::*[2]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/ancestor-or-self::c')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/self::c')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/self::b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/self::*')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b/self::*')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b/namespace::*')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b/following::*')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/preceding-sibling::*')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/following-sibling::b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'foo::a')
+! 1105 HY000 XPATH syntax error: ':a'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//c/foo::a')
+! 1105 HY000 XPATH syntax error: ':a'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/text()')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/text()[1]')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/text()[2]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'text()')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'node()')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/comment()')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/processing-instruction()')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/processing-instruction("x")')
+! 1105 HY000 XPATH syntax error: '"x")'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/node()/b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/text()/b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/text(1)')
+! 1105 HY000 XPATH syntax error: '1)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/foo()')
+! 1105 HY000 XPATH syntax error: '()'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b/')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a//')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a///b')
+! 1105 HY000 XPATH syntax error: '/b'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '///a')
+! 1105 HY000 XPATH syntax error: '/a'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[]')
+! 1105 HY000 XPATH syntax error: ']'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[1')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b]')
+! 1105 HY000 XPATH syntax error: ']'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '(/a/b')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '()')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '(1)')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '((1))')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1+')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '+1')
+! 1105 HY000 XPATH syntax error: '+1'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 1')
+! 1105 HY000 XPATH syntax error: '1'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1,2')
+! 1105 HY000 XPATH syntax error: ',2'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"a" "b"')
+! 1105 HY000 XPATH syntax error: '"b"'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '"a')
+! 1105 HY000 XPATH syntax error: '"a'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '''a')
+! 1105 HY000 XPATH syntax error: ''a'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '''a''')
+= a
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '""')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '""=""')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '%')
+! 1105 HY000 XPATH syntax error: '%'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '&')
+! 1105 HY000 XPATH syntax error: '&'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '#')
+! 1105 HY000 XPATH syntax error: '#'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1%2')
+! 1105 HY000 XPATH syntax error: '%2'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a:b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'n:b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b:')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/:b')
+! 1105 HY000 XPATH syntax error: ':b'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a-b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a.b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/_b')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b1')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/1')
+! 1105 HY000 XPATH syntax error: '1'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/1')
+! 1105 HY000 XPATH syntax error: '1'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/-')
+! 1105 HY000 XPATH syntax error: '-'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a - 1')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 - a')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1-1')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a-1')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a -1')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '2*3')
+= 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '2 *3')
+= 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a*3')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b*3')
+= 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b[2]*3')
+= 15
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b[2] * 3')
+= 15
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '* * *')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '*[1]')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'div')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'mod')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'and')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'or')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/and')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'div div div')
+= NULL
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 div 1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1div 1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 div1')
+! 1105 HY000 XPATH syntax error: 'div1'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count()')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(1)')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//b')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//b,1)')
+! 1105 HY000 XPATH syntax error: '1)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'sum()')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'sum("a")')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'sum(/a)')
+= 7
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'sum(/zz)')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'sum(//c)')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'sum(//@id)')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'not()')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'not(1,2)')
+! 1105 HY000 XPATH syntax error: '2)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'true(1)')
+! 1105 HY000 XPATH syntax error: '1)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'true')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'last(1)')
+! 1105 HY000 XPATH syntax error: '1)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'last()+1')
+! 1105 HY000 XPATH syntax error: '+1'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'position()+1')
+! 1105 HY000 XPATH syntax error: '+1'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat()')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat("a")')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat("a",)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat("a","b",)')
+= ab
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'contains("a")')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'contains(/a,"1")')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'contains("abc","")')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'contains("","a")')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abc")')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring(/a/b,2)')
+=  4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abc","2")')
+= bc
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abc",2,0)')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'substring("abc",1.6)')
+= bc
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'string-length(1.50)')
+= 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'string-length("é")')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number("a")')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number("")')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'number(true())')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'true()+1')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'true()=1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'true()="1"')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'not(0)=1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'true() and true()')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '(1=1)+1')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b=//b')
+! 1105 HY000 XPATH error: comparison of two nodesets is not supported: '=//b'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b<//b')
+! 1105 HY000 XPATH error: comparison of two nodesets is not supported: '<//b'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[//b=//c]')
+! 1105 HY000 XPATH error: comparison of two nodesets is not supported: '=//c]'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//b)=2')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//b)>count(//c)')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//b|//c)')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//b)*2')
+= 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(//@id)')
+= 2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '-count(//b)')
+= -2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '--1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '---1')
+= -1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '-"3"')
+= -3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '-"a"')
+= -0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 = 2 or 3 = 3')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1!2')
+! 1105 HY000 XPATH syntax error: '!2'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1!')
+! 1105 HY000 XPATH syntax error: '!'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1 != 1')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1! =1')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1<=2')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1< =2')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1>=2')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a[b][c]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a[b[c]]')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a[b[1]]')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a[b[1]/c]')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a[b/c=3]/b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a/b[c=3]/c')
+= 3
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a[1][1]')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '$x')
+! 1105 HY000 Unknown XPATH variable at: '$x'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '$@x')
+= x2
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '$@un')
+= NULL
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '$')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '$@')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '$1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '$@x+1')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'concat($@x,"z")')
+= x2z
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[$@x]')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//b[@id=$@x]')
+= 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '@')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '//@')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'id("x")')
+! 1105 HY000 XPATH syntax error: '("x")'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'name()')
+! 1105 HY000 XPATH syntax error: '()'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'string(1)')
+! 1105 HY000 XPATH syntax error: '(1)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'translate("a","b","c")')
+! 1105 HY000 XPATH syntax error: '("a","b","c")'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'lang("a")')
+! 1105 HY000 XPATH syntax error: '("a")'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'local-name()')
+! 1105 HY000 XPATH syntax error: '()'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'normalize-space("a")')
+! 1105 HY000 XPATH syntax error: '("a")'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'namespace-uri()')
+! 1105 HY000 XPATH syntax error: '()'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', ' /a ')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/ a')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a / b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b [1]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '/a/b[ 1 ]')
+= 2 4
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '// b')
+= 2 4 5
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count (//b)')
+! 1105 HY000 XPATH syntax error: '(//b)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'child :: a')
+! 1105 HY000 XPATH syntax error: ': a'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'child::  a')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.')
+= 1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.5.2')
+! 1105 HY000 XPATH syntax error: '.2'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '.5')
+! 1105 HY000 XPATH syntax error: '5'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '.. ')
+= 
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '0')
+= 0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '007')
+= 7
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.0')
+= 1.0
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.10')
+= 1.10
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '99999999999999999999')
+= -1
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '9223372036854775807+1')
+! 1690 22003 BIGINT value is out of range in '(9223372036854775807 + 1)'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1e3')
+! 1105 HY000 XPATH syntax error: 'e3'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', '1.5e3')
+! 1105 HY000 XPATH syntax error: 'e3'
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'a|b')
+= 1 6
+SELECT ExtractValue('<a>1<b id="x1" c=''y''>2<c>3</c>4</b><b id="x2">5</b><d/>6</a>', 'count(a|b)')
+= 1
+SELECT ExtractValue('<a/>','name(/a)')
+! 1105 HY000 XPATH syntax error: '(/a)'
+SELECT ExtractValue('<a/>','/a[name(/a)]')
+! 1105 HY000 XPATH syntax error: '(/a)]'
+SELECT ExtractValue('<a/>','/a[normalize-space(.)]')
+! 1105 HY000 XPATH syntax error: '(.)]'
+SELECT ExtractValue('<a/>','1+normalize-space(.)')
+! 1105 HY000 XPATH syntax error: '(.)'
+SELECT ExtractValue('<a/>','/a[1+normalize-space(.)]')
+! 1105 HY000 XPATH syntax error: '(.)]'
+SELECT ExtractValue('<a/>','/a[foo(.)]')
+! 1105 HY000 XPATH syntax error: '(.)]'
+SELECT ExtractValue('<a/>','foo(.)')
+! 1105 HY000 XPATH syntax error: '(.)'
+SELECT ExtractValue('<a/>','/a[starts-with(.,"1")]')
+! 1105 HY000 XPATH syntax error: '(.,"1")]'
+SELECT ExtractValue('<a/>','/a[count]')
+= 
+SELECT ExtractValue('<a/>','/a[count (b)]')
+! 1105 HY000 XPATH syntax error: '(b)]'
+SELECT ExtractValue('<a>1</a>','/a[text ()=1]')
+! 1105 HY000 XPATH syntax error: '()=1]'
+SELECT ExtractValue('<a><b>1</b></a>','number(//b|1)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a><b>1</b></a>','//b|1')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a><b>1</b></a>','//b|(//a)')
+= 1
+SELECT ExtractValue('<a><b>1</b></a>','(//b)|//a')
+= 1
+SELECT ExtractValue('<a><b>1</b></a>','1|//a')
+! 1105 HY000 XPATH syntax error: '//a'
+SELECT ExtractValue('<a><b>1</b></a>','//b|sum(//a)')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a><b>1</b></a>','//b|//a|//b')
+= 1
+SELECT ExtractValue('<a><b>1</b></a>','//b|(1)')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a><b>1</b></a>','count(//b|//a)')
+= 2
+SELECT ExtractValue('<a><b>1</b></a>','count(//b|count(//a))')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a></b>','a')
+= 
+SELECT ExtractValue('<ab></b>','a')
+= NULL
+SELECT ExtractValue('<abc></b>','a')
+= NULL
+SELECT ExtractValue('<x><abc></b></x>','a')
+= NULL
+SELECT ExtractValue('<x/><abc></b>','a')
+= NULL
+SELECT ExtractValue('<é></b>','a')
+= NULL
+SELECT ExtractValue('<abc','a')
+= NULL
+SELECT ExtractValue('<abc>','a')
+= NULL
+SELECT ExtractValue('<x><abc>','a')
+= NULL
+SELECT ExtractValue('<a>1</a>','/a[. div "1"]')
+= 1
+SELECT ExtractValue('<a>1</a>','/a[1 div @x]')
+= 
+SELECT ExtractValue('<a>1</a>','1 div @x')
+= NULL
+SELECT ExtractValue('<a>1</a>','1 div //x')
+= NULL
+SELECT ExtractValue('<a>1</a>','1 mod //x')
+= NULL
+SELECT ExtractValue('<a>1</a>','//x mod 1')
+= 0
+SELECT ExtractValue('<a>1</a>','//x mod "1"')
+= 0
+SELECT ExtractValue('<a>1</a>','"q" mod "1"')
+= 0
+SELECT ExtractValue('<a>1</a>','"q" div "1"')
+= 0
+SELECT ExtractValue('<a>1</a>','"q" * "1"')
+= 0
+SELECT ExtractValue('<a>1</a>','(//x mod "1")*1')
+= 0
+SELECT ExtractValue('<a><b>1</b></a>','number(//b|1)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a><b>1</b></a>','number(1)')
+= 1
+SELECT ExtractValue('<a><b>1</b></a>','number(//b)')
+= 1
+SELECT ExtractValue('<a><b>1</b></a>','boolean(//b|1)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a><b>1</b></a>','string-length(//b|1)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a><b>1</b></a>','(//b|1)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a><b>1</b></a>','-(//b|1)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a><b>1</b></a>','number(1|//b)')
+! 1105 HY000 XPATH syntax error: '//b)'
+SELECT ExtractValue('<a><b>1</b></a>','number(foo(1))')
+! 1105 HY000 XPATH syntax error: '(1))'
+SELECT ExtractValue('<a><b>1</b></a>','number(1,2)')
+! 1105 HY000 XPATH syntax error: '2)'
+SELECT ExtractValue('<a><b>1</b></a>','number()')
+= 0
+SELECT ExtractValue('<a><b>1</b></a>','number(//b|1)+1')
+! 1105 HY000 XPATH syntax error: ')+1'
+SELECT ExtractValue('<a><b>x</b></a>','1 div //b')
+= NULL
+SELECT ExtractValue('<a><b> </b></a>','1 div //b')
+= NULL
+SELECT ExtractValue('<a><b>1x</b></a>','1 div //b')
+= 1
+SELECT ExtractValue('<a><b></b></a>','1 div //b')
+= NULL
+SELECT ExtractValue('<a><b></b></a>','//b div 2')
+= 0
+SELECT ExtractValue('<a><b></b></a>','"" div 2')
+= 0
+SELECT ExtractValue('<a><b></b></a>','1 div concat(//b,"")')
+= NULL
+SELECT ExtractValue('<a><b></b></a>','//b + 2')
+= 2
+SELECT ExtractValue('<a><b></b></a>','//b * 2')
+= 0
+SELECT ExtractValue('<a><b></b></a>','//c mod 2')
+= 0
+SELECT ExtractValue('<a><b></b></a>','round(//c)')
+= 0
+SELECT ExtractValue('<a><b></b></a>','number(//c) div 2')
+= 0
+SELECT ExtractValue('<a><b></b></a>','2 div number(//c)')
+= NULL
+SELECT ExtractValue('<a></bb>','a')
+= NULL
+SELECT ExtractValue('<a a="1"></bb>','a')
+= NULL
+SELECT ExtractValue('<abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz></bb>','a')
+= NULL
+SELECT ExtractValue('<x><abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz></bb>','a')
+= NULL
+SELECT ExtractValue('<x></abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz>','a')
+= NULL
+SELECT ExtractValue('<a><b>1</b></a>','//b|foo(1)')
+! 1105 HY000 XPATH syntax error: '(1)'
+SELECT ExtractValue('<a><b>1</b></a>','//b|')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a><b>1</b></a>','//b|)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<a><b>1</b></a>','//b|+')
+! 1105 HY000 XPATH syntax error: '+'
+SELECT ExtractValue('<a><b>1</b></a>','//b|"x"')
+! 1105 HY000 XPATH syntax error: ''
+SELECT ExtractValue('<a><b>1</b></a>','number(//b|foo(1))')
+! 1105 HY000 XPATH syntax error: '(1))'
+SELECT ExtractValue('<a><b>1</b></a>','number(//b|)')
+! 1105 HY000 XPATH syntax error: ')'
+SELECT ExtractValue('<é></b>','a')
+= NULL
+SELECT ExtractValue('<aé></b>','a')
+= NULL
+SELECT ExtractValue('<a><é></b></a>','a')
+= NULL

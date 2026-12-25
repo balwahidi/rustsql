@@ -13,19 +13,26 @@ use super::*;
 use crate::fast_hash::FastMap;
 
 mod codec;
-mod compare;
+pub(in crate::exec) mod compare;
 pub(in crate::exec) mod datetime;
+mod digest;
+mod gtid;
 mod hash;
 mod info;
 pub(crate) mod json;
+mod latin1;
 mod locks;
 mod misc;
 mod numeric;
 mod regexp;
 mod state;
 mod string;
+mod xml;
 
+pub(crate) use codec::{zlib_pack, zlib_unpack};
+pub(super) use latin1::{is_latin1, latin1_differs, latin1_in_case};
 pub use locks::UserLocks;
+pub(super) use misc::CONVERT_LOSSY;
 pub use state::SessionFunctions;
 pub(crate) use state::{NullRule, StatementOutcome};
 pub(super) use string::{encode_base64, over_max_packet};
@@ -86,11 +93,7 @@ impl ArgType<'_, '_> {
 
 /// Whether a derived collation is that of a binary string, not of a number or `NULL`.
 pub(super) fn is_binary_collation(c: DerivedCollation) -> bool {
-    c.collation == Collation::Binary
-        && !matches!(
-            c.coercibility,
-            Coercibility::Numeric | Coercibility::Ignorable
-        )
+    c.collation == Collation::Binary && c.coercibility.is_string()
 }
 
 /// Column metadata of a result.
@@ -150,7 +153,7 @@ pub(super) enum CollationRule {
 pub(super) fn result_collation(
     f: &Function,
     argc: usize,
-    connection: Collation,
+    connection: DerivedCollation,
     mut arg: impl FnMut(usize) -> Result<DerivedCollation, SqlError>,
 ) -> Result<DerivedCollation, SqlError> {
     let CollationRule::Text(uses) = f.collation else {
@@ -163,11 +166,11 @@ pub(super) fn result_collation(
     for i in (0..argc).filter(|&i| uses(i)) {
         let c = arg(i)?;
         if c.coercibility != Coercibility::Numeric {
-            all = resolve_binary_collation(all, c, None)?;
+            all = resolve_binary_collation(all, c.of_bytes(), None)?;
         }
     }
     Ok(if all.coercibility == Coercibility::Ignorable {
-        DerivedCollation::new(connection, Coercibility::Coercible)
+        connection
     } else {
         all
     })
@@ -227,6 +230,9 @@ const FAMILIES: &[&[Function]] = &[
     datetime::FUNCTIONS,
     json::FUNCTIONS,
     codec::FUNCTIONS,
+    xml::FUNCTIONS,
+    digest::FUNCTIONS,
+    gtid::FUNCTIONS,
 ];
 
 pub(super) fn lookup(name: &str) -> Option<&'static Function> {

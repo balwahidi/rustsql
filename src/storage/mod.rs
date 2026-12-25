@@ -2,9 +2,11 @@ pub mod btree;
 mod build_format;
 mod check_table;
 mod column_extras;
+mod database_charsets;
 mod ddl_extras;
 pub(crate) mod decimal_codec;
 pub mod format;
+mod index_flags;
 mod index_rebuild;
 pub mod lock_mgr;
 pub mod mvcc;
@@ -27,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::ast::{FulltextMode, SortDirection, TriggerEvent, TriggerTiming};
+use crate::catalog::NamedCollation;
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
     GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, TABLE_KEY_SEP,
@@ -70,7 +73,8 @@ use crate::storage::format::{
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
-    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageFlush, PageRef, PageStore, Pager,
+    DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageFlush, PageMap, PageRef, PageSet,
+    PageStore, Pager,
 };
 use crate::storage::tx::{
     DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager, ReadOverlayPager,
@@ -112,6 +116,10 @@ const CATALOG_EXT_DDL_ATTRS: u16 = 0x0080;
 /// Only with keys of texts that do not compare by bytes: the `TEXT_KEY_REVISION` that they were made
 /// with, and the tables with rows whose primary keys an older build told apart.
 const CATALOG_EXT_TEXT_KEYS: u16 = 0x0100;
+/// `INVISIBLE` indexes, those of foreign keys and primary keys with a prefix.
+const CATALOG_EXT_INDEX_FLAGS: u16 = 0x0200;
+/// Databases whose default character set is `latin1`, `ascii` or `utf8mb3`.
+const CATALOG_EXT_DATABASE_CHARSETS: u16 = 0x0400;
 /// Added to the tag of a `SQL SECURITY INVOKER` view. Older builds refuse it; they would read the
 /// tables of the view for everybody.
 const VIEW_TAG_INVOKER: u8 = 8;
@@ -255,14 +263,16 @@ pub fn select_layout_mode(schema: &TableSchema) -> TableLayoutMode {
 
 /// Encodes a table's primary key value(s) into raw B+ tree key bytes (enforcing `MAX_KEY_BYTES`).
 pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u8>>, StorageError> {
-    let pk_cols = schema.pk_cols();
-    if pk_cols.is_empty() {
+    if schema.pk_cols().is_empty() {
         return Ok(None);
     }
-    if pk_cols.len() == 1 {
-        let pk_col = pk_cols[0];
-        let key = encode_raw_pk_val(&schema.columns[pk_col], &row[pk_col])?;
-        return repeated_keys::own_key(schema, row, key).map(Some);
+    repeated_keys::own_key(schema, row, encode_pk_cols(schema, row)).map(Some)
+}
+
+fn encode_pk_cols(schema: &TableSchema, row: &[Value]) -> Result<Vec<u8>, StorageError> {
+    let pk_cols = schema.pk_cols();
+    if let &[pk_col] = pk_cols {
+        return encode_raw_pk_val(&schema.columns[pk_col], &row[pk_col]);
     }
     let (bytes, has_null) = encode_index_prefix(row, &schema.columns, pk_cols)?;
     if has_null {
@@ -277,7 +287,7 @@ pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u
             max: MAX_KEY_BYTES,
         });
     }
-    repeated_keys::own_key(schema, row, bytes).map(Some)
+    Ok(bytes)
 }
 
 /// Encodes a single typed primary key `Value` into raw B+ tree key bytes.
@@ -797,7 +807,7 @@ struct StagedTx {
     views: Option<Arc<BTreeMap<String, ViewDef>>>,
     triggers: Option<Arc<BTreeMap<String, TriggerDef>>>,
     databases: Option<Arc<BTreeSet<String>>>,
-    database_collations: Option<Arc<BTreeMap<String, Collation>>>,
+    database_collations: Option<Arc<BTreeMap<String, NamedCollation>>>,
     table_stats: Option<Arc<BTreeMap<String, TableStats>>>,
     default_db: Option<Option<String>>,
     databases_explicit: Option<bool>,
@@ -874,7 +884,7 @@ pub struct PersistentStore {
     views: Arc<BTreeMap<String, ViewDef>>,
     triggers: Arc<BTreeMap<String, TriggerDef>>,
     databases: Arc<BTreeSet<String>>,
-    database_collations: Arc<BTreeMap<String, Collation>>,
+    database_collations: Arc<BTreeMap<String, NamedCollation>>,
     table_stats: Arc<BTreeMap<String, TableStats>>,
     default_db: Option<String>,
     databases_explicit: bool,
@@ -884,7 +894,7 @@ pub struct PersistentStore {
     /// Publish epoch after which no new read view can reach a page of `pending_drop_roots`.
     pending_drops_epoch: u64,
     staged: VecDeque<StagedTx>,
-    staged_pages: HashMap<u32, PageRef>,
+    staged_pages: PageMap<PageRef>,
     staged_epoch: u64,
     /// How many commits were staged since the store was opened.
     staged_commits: u64,
@@ -893,7 +903,7 @@ pub struct PersistentStore {
     halted_error: Option<String>,
     max_tx_dirty_pages: usize,
     needs_page0_in_wal: bool,
-    fpi_logged_pages: HashSet<u32>,
+    fpi_logged_pages: PageSet,
     last_wal_page0: Option<Box<[u8; PAGE_SIZE]>>,
     /// Block O: immutable recovery telemetry captured at open time.
     recovery_metrics: Arc<RecoveryMetrics>,
@@ -1289,15 +1299,36 @@ impl PersistentStore {
                 && pager.superblock().checkpoint_lsn > 0
                 && let Some(last) = archived.last()
             {
-                wal_generation = last.wal_generation.checked_add(1).ok_or_else(|| {
+                let sb = pager.superblock();
+                if last.last_commit_lsn > sb.checkpoint_lsn {
+                    return Err(StorageError::CorruptWal(format!(
+                        "rustsql.db is older than its WAL archive: it was checkpointed at LSN {}, but the archive has commits up to LSN {}. Restore a backup and replay the archive",
+                        sb.checkpoint_lsn, last.last_commit_lsn
+                    )));
+                }
+                let next = last.wal_generation.checked_add(1).ok_or_else(|| {
                     StorageError::CorruptWal("WAL generation overflow".to_owned())
                 })?;
+                wal_generation = next.max(sb.log_generation);
                 if let Some(arch_ts) = archived.iter().rev().find_map(|m| m.last_commit_ts_us) {
                     seed_commit_ts_us =
                         Some(seed_commit_ts_us.map_or(arch_ts, |cur| cur.max(arch_ts)));
                 }
             }
             wal_store.reset(&WalHeader::new(wal_generation).encode())?;
+        } else if let Some(ref archived) = existing_archived
+            && let Some(last) = archived.last()
+            && (last.wal_generation > wal_generation
+                || last.wal_generation == wal_generation
+                    && last.last_commit_lsn
+                        > report.last_lsn.max(pager.superblock().checkpoint_lsn))
+        {
+            return Err(StorageError::CorruptWal(format!(
+                "rustsql.wal is older than its WAL archive: it is of generation {wal_generation} and ends at LSN {}, but the archive has generation {} with commits up to LSN {}. Put the files back that belong together, or restore a backup and replay the archive",
+                report.last_lsn.max(pager.superblock().checkpoint_lsn),
+                last.wal_generation,
+                last.last_commit_lsn
+            )));
         } else if !config.standby_mode
             && report.trailing_checkpoint_lsn.is_some_and(|lsn| {
                 lsn == pager.superblock().checkpoint_lsn
@@ -1365,7 +1396,7 @@ impl PersistentStore {
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
-            staged_pages: HashMap::new(),
+            staged_pages: PageMap::default(),
             staged_epoch: 0,
             staged_commits: 0,
             wal,
@@ -1373,7 +1404,7 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: config.max_tx_dirty_pages.max(1),
             needs_page0_in_wal: wal_len <= WAL_HEADER_SIZE as u64,
-            fpi_logged_pages: HashSet::new(),
+            fpi_logged_pages: PageSet::default(),
             last_wal_page0: initial_wal_page0,
             recovery_metrics,
             halted_flag: Arc::new(AtomicBool::new(false)),
@@ -1411,7 +1442,7 @@ impl PersistentStore {
             pending_drop_roots: Vec::new(),
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
-            staged_pages: HashMap::new(),
+            staged_pages: PageMap::default(),
             staged_epoch: self.staged_epoch,
             staged_commits: self.staged_commits,
             wal: Arc::clone(&self.wal),
@@ -1419,7 +1450,7 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: self.max_tx_dirty_pages,
             needs_page0_in_wal: false,
-            fpi_logged_pages: HashSet::new(),
+            fpi_logged_pages: PageSet::default(),
             last_wal_page0: None,
             recovery_metrics: Arc::clone(&self.recovery_metrics),
             halted_flag: Arc::clone(&self.halted_flag),
@@ -1473,7 +1504,7 @@ impl PersistentStore {
             pending_drop_roots: decoded.pending_drop_roots,
             pending_drops_epoch: 0,
             staged: VecDeque::new(),
-            staged_pages: HashMap::new(),
+            staged_pages: PageMap::default(),
             staged_epoch: 0,
             staged_commits: 0,
             wal,
@@ -1481,7 +1512,7 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: DEFAULT_MAX_TX_DIRTY_PAGES,
             needs_page0_in_wal: true,
-            fpi_logged_pages: HashSet::new(),
+            fpi_logged_pages: PageSet::default(),
             last_wal_page0: None,
             recovery_metrics: Arc::new(RecoveryMetrics::default()),
             halted_flag: Arc::new(AtomicBool::new(false)),
@@ -1853,7 +1884,7 @@ impl PersistentStore {
         &self.databases
     }
 
-    fn latest_database_collations_for_writer(&self) -> &Arc<BTreeMap<String, Collation>> {
+    fn latest_database_collations_for_writer(&self) -> &Arc<BTreeMap<String, NamedCollation>> {
         for tx in self.staged.iter().rev() {
             if let Some(ref map) = tx.database_collations {
                 return map;
@@ -1907,7 +1938,7 @@ impl PersistentStore {
     }
 
     /// Returns the default collation for `db` (`Collation::Utf8mb4Bin` if unspecified).
-    pub fn database_collation(&self, db: &str) -> Collation {
+    pub fn database_collation(&self, db: &str) -> NamedCollation {
         let key = resolve_database_in_set(&self.databases, db).unwrap_or(db);
         self.database_collations
             .get(key)
@@ -1918,11 +1949,11 @@ impl PersistentStore {
                     .find(|(k, _)| k.eq_ignore_ascii_case(db))
                     .map(|(_, &c)| c)
             })
-            .unwrap_or(Collation::Utf8mb4Bin)
+            .unwrap_or(NamedCollation::DEFAULT)
     }
 
     /// Returns a cloned snapshot of all non-default database collations.
-    pub fn database_collations_map(&self) -> &BTreeMap<String, Collation> {
+    pub fn database_collations_map(&self) -> &BTreeMap<String, NamedCollation> {
         &self.database_collations
     }
 
@@ -1931,7 +1962,7 @@ impl PersistentStore {
         &mut self,
         overlay: &mut TxOverlay,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         let canonical = resolve_database_in_set(&overlay.staged_databases, db)
             .map(str::to_owned)
@@ -1940,7 +1971,7 @@ impl PersistentStore {
                 reason: format!("unknown database '{db}'"),
             })?;
         let map = Arc::make_mut(&mut overlay.staged_database_collations);
-        if collation == Collation::Utf8mb4Bin {
+        if collation == NamedCollation::DEFAULT {
             map.remove(&canonical);
         } else {
             map.insert(canonical, collation);
@@ -1954,7 +1985,7 @@ impl PersistentStore {
     pub fn set_database_collation(
         &mut self,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
         self.set_database_collation_in_tx(&mut overlay, db, collation)?;
@@ -3126,6 +3157,9 @@ impl PersistentStore {
     /// Encodes projected columns straight from borrowed B+ tree page slices into a single flat
     /// `WireTextRowBatch::arena`, optionally sorting in place on up to 4 raw-encoded sort columns
     /// and applying `limit_offset`, eliminating per-row `Value`/`String`/`Vec` allocations.
+    ///
+    /// Returns `None` if the rows are wanted `in_index_order`, and that may not be the order of their
+    /// values because a text has a shortened key.
     #[allow(clippy::too_many_arguments)]
     pub fn scan_secondary_wire_text(
         &mut self,
@@ -3139,7 +3173,8 @@ impl PersistentStore {
         order_specs: &[(usize, SortDirection)],
         limit_offset: Option<(usize, usize)>,
         prefix_group_limit: bool,
-    ) -> Result<WireTextRowBatch, StorageError> {
+        in_index_order: bool,
+    ) -> Result<Option<WireTextRowBatch>, StorageError> {
         let entry = self
             .entries
             .get(table_name)
@@ -3159,10 +3194,10 @@ impl PersistentStore {
         let fetch_limit = match limit_offset {
             Some((offset, count)) => {
                 if count == 0 {
-                    return Ok(WireTextRowBatch {
+                    return Ok(Some(WireTextRowBatch {
                         arena: Vec::new(),
                         rows: Vec::new(),
-                    });
+                    }));
                 }
                 if order_specs.is_empty() || prefix_group_limit {
                     Some(offset.saturating_add(count))
@@ -3183,6 +3218,9 @@ impl PersistentStore {
         }
         let lead_col_type = leading_index_part_type(idx_def, columns);
         let use_prefix_group = prefix_group_limit && fetch_limit.is_some();
+        let long = text_key::LongTexts::of(&entry.schema, entry.layout_mode, Some(idx_def))
+            .filter(|_| in_index_order);
+        let mut misplaced = false;
 
         #[derive(Clone, Copy, Default)]
         struct WireSortEntry {
@@ -3215,6 +3253,12 @@ impl PersistentStore {
                             return Ok(false);
                         }
                     }
+                    if let Some(long) = &long
+                        && long.may_misplace(sec_key)?
+                    {
+                        misplaced = true;
+                        return Ok(false);
+                    }
                     if sec_key.len() < 8 {
                         return Err(StorageError::CorruptPage {
                             page_id: idx_def.root_page_id,
@@ -3241,12 +3285,15 @@ impl PersistentStore {
                 },
             )?;
 
+            if misplaced {
+                return Ok(None);
+            }
             let n = rids.len();
             if n == 0 {
-                return Ok(WireTextRowBatch {
+                return Ok(Some(WireTextRowBatch {
                     arena: Vec::new(),
                     rows: Vec::new(),
-                });
+                }));
             }
             arena.reserve(n.saturating_mul(proj_cols.len().saturating_mul(16).max(32)));
             if !order_specs.is_empty() {
@@ -3361,6 +3408,12 @@ impl PersistentStore {
                             return Ok(false);
                         }
                     }
+                    if let Some(long) = &long
+                        && long.may_misplace(sec_key)?
+                    {
+                        misplaced = true;
+                        return Ok(false);
+                    }
                     let (_, loc) = decode_secondary_index_key_for_def(
                         sec_key,
                         columns,
@@ -3384,12 +3437,15 @@ impl PersistentStore {
                     Ok(true)
                 },
             )?;
+            if misplaced {
+                return Ok(None);
+            }
             let n = pks.len();
             if n == 0 {
-                return Ok(WireTextRowBatch {
+                return Ok(Some(WireTextRowBatch {
                     arena: Vec::new(),
                     rows: Vec::new(),
-                });
+                }));
             }
             arena.reserve(n.saturating_mul(proj_cols.len().saturating_mul(16).max(32)));
             if !order_specs.is_empty() {
@@ -3475,7 +3531,7 @@ impl PersistentStore {
             rows.push((item.payload_start, item.payload_len));
         }
 
-        Ok(WireTextRowBatch { arena, rows })
+        Ok(Some(WireTextRowBatch { arena, rows }))
     }
     #[allow(clippy::too_many_arguments)]
     pub fn count_secondary_index_in_tx(
@@ -3914,7 +3970,7 @@ impl PersistentStore {
         overlay: &mut TxOverlay,
         db: &str,
     ) -> Result<(), StorageError> {
-        self.create_database_with_collation_in_tx(overlay, db, Collation::Utf8mb4Bin)
+        self.create_database_with_collation_in_tx(overlay, db, NamedCollation::DEFAULT)
     }
 
     /// Creates database `db` with explicit default collation inside `overlay`.
@@ -3922,10 +3978,10 @@ impl PersistentStore {
         &mut self,
         overlay: &mut TxOverlay,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         Arc::make_mut(&mut overlay.staged_databases).insert(db.to_owned());
-        if collation != Collation::Utf8mb4Bin {
+        if collation != NamedCollation::DEFAULT {
             Arc::make_mut(&mut overlay.staged_database_collations).insert(db.to_owned(), collation);
         }
         overlay.staged_databases_explicit = true;
@@ -4008,14 +4064,14 @@ impl PersistentStore {
 
     /// Creates database `db` durably as one atomic WAL-committed transaction.
     pub fn create_database(&mut self, db: &str) -> Result<(), StorageError> {
-        self.create_database_with_collation(db, Collation::Utf8mb4Bin)
+        self.create_database_with_collation(db, NamedCollation::DEFAULT)
     }
 
     /// Creates database `db` with explicit default collation durably.
     pub fn create_database_with_collation(
         &mut self,
         db: &str,
-        collation: Collation,
+        collation: NamedCollation,
     ) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
         self.create_database_with_collation_in_tx(&mut overlay, db, collation)?;
@@ -4457,7 +4513,6 @@ impl PersistentStore {
         default_val: Option<Value>,
         backfill: Value,
         unique_index: Option<IndexDef>,
-        foreign_key: Option<ForeignKeyDef>,
     ) -> Result<u64, StorageError> {
         let entry = overlay
             .staged_entries
@@ -4476,9 +4531,6 @@ impl PersistentStore {
         let mut new_schema = entry.schema.clone();
         new_schema.columns.push(col);
         new_schema.column_defaults.push(default_val);
-        if let Some(fk) = foreign_key {
-            new_schema.foreign_keys.push(fk);
-        }
 
         let mut rewritten_rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(raw_primary.len());
         for (primary_key, val_bytes) in raw_primary {
@@ -6102,8 +6154,10 @@ impl PersistentStore {
     pub(crate) fn start_page0_flush(
         &mut self,
         checkpoint_lsn: u64,
+        log_generation: u64,
     ) -> Result<CheckpointFlush, StorageError> {
         self.check_halted()?;
+        self.pager.superblock_mut().log_generation = log_generation;
         if let Some(flush) = self.pager.start_flush(Some(checkpoint_lsn))? {
             return Ok(CheckpointFlush::Write(flush));
         }
@@ -6113,6 +6167,11 @@ impl PersistentStore {
 
     pub(crate) fn finish_flush(&mut self, flush: &PageFlush) {
         self.pager.finish_flush(flush);
+    }
+
+    /// See [`Pager::cancel_flush`].
+    pub(crate) fn cancel_flush(&mut self, flush: &PageFlush) {
+        self.pager.cancel_flush(flush);
     }
 
     /// Marks that the next commit in the newly recycled WAL generation should include Page 0
@@ -6205,9 +6264,15 @@ impl PersistentStore {
     }
 
     /// Block R3: flushes all dirty pages and updates Page 0 (`checkpoint_lsn`) + `sync_all()`
-    /// while applying a primary `Checkpoint` frame.
-    pub fn checkpoint_flush_replicated(&mut self, checkpoint_lsn: u64) -> Result<(), StorageError> {
+    /// while applying a primary `Checkpoint` frame. The commits after `checkpoint_lsn` go to the
+    /// log generation `log_generation`.
+    pub fn checkpoint_flush_replicated(
+        &mut self,
+        checkpoint_lsn: u64,
+        log_generation: u64,
+    ) -> Result<(), StorageError> {
         self.check_halted()?;
+        self.pager.superblock_mut().log_generation = log_generation;
         self.pager.checkpoint_flush(checkpoint_lsn)
     }
 
@@ -6227,12 +6292,28 @@ impl PersistentStore {
         &mut self,
         new_timeline_id: [u8; 16],
         checkpoint_lsn: u64,
+        log_generation: u64,
     ) -> Result<(), StorageError> {
         self.check_halted()?;
+        let superblock = self.pager.superblock_mut();
+        superblock.log_generation = log_generation;
+        // Those of the standby, which it has had since its first start.
+        superblock.has_accounts = true;
         self.pager
             .commit_timeline_fork(new_timeline_id, checkpoint_lsn)?;
         self.standby_mode = false;
         Ok(())
+    }
+
+    /// Whether the accounts of this database are in a file next to it.
+    pub(crate) fn has_accounts(&self) -> bool {
+        self.pager.superblock().has_accounts
+    }
+
+    /// Notes in the database that there is a file with its accounts.
+    pub(crate) fn note_accounts(&mut self) -> Result<(), StorageError> {
+        self.check_halted()?;
+        self.pager.note_accounts()
     }
 
     /// Block R3: returns current `Superblock.total_pages`.
@@ -6267,7 +6348,7 @@ impl PersistentStore {
                 return Err(err);
             }
         };
-        if let Err(err) = self.checkpoint_flush_replicated(prep.cp_frame_lsn) {
+        if let Err(err) = self.checkpoint_flush_replicated(prep.cp_frame_lsn, prep.new_gen) {
             let reason = err.to_string();
             self.mark_halted(reason.clone());
             self.wal.complete_halt(Vec::new(), reason);
@@ -7350,7 +7431,7 @@ struct DecodedCatalog {
     triggers: BTreeMap<String, TriggerDef>,
     pending_drop_roots: Vec<u32>,
     databases: BTreeSet<String>,
-    database_collations: BTreeMap<String, Collation>,
+    database_collations: BTreeMap<String, NamedCollation>,
     table_stats: BTreeMap<String, TableStats>,
     default_db: Option<String>,
     databases_explicit: bool,
@@ -7541,6 +7622,7 @@ fn encode_catalog_ext_tlvs(
     out: &mut Vec<u8>,
     entries: &BTreeMap<String, CatalogEntry>,
     triggers: &BTreeMap<String, TriggerDef>,
+    database_collations: &BTreeMap<String, NamedCollation>,
     key_revisions: KeyRevisions,
 ) -> Result<(), StorageError> {
     let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
@@ -7761,6 +7843,20 @@ fn encode_catalog_ext_tlvs(
     if index_rebuild::any_text(entries) {
         let payload = index_rebuild::encode_text_keys(key_revisions.text, entries);
         sections.push((CATALOG_EXT_TEXT_KEYS, payload));
+    }
+
+    // 0x0200: index flags (sparse)
+    if index_flags::any(entries) {
+        let mut buf = Vec::new();
+        index_flags::encode(&mut buf, entries);
+        sections.push((CATALOG_EXT_INDEX_FLAGS, buf));
+    }
+
+    // 0x0400: character sets of databases (sparse)
+    if database_charsets::any(database_collations) {
+        let mut buf = Vec::new();
+        database_charsets::encode(&mut buf, database_collations);
+        sections.push((CATALOG_EXT_DATABASE_CHARSETS, buf));
     }
 
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
@@ -8168,6 +8264,13 @@ fn decode_catalog_ext_tlvs(
             CATALOG_EXT_DDL_ATTRS => {
                 ddl_extras::decode(payload, &mut tp, entries, catalog_root)?;
             }
+            CATALOG_EXT_INDEX_FLAGS => {
+                index_flags::decode(payload, &mut tp, entries, catalog_root)?;
+            }
+            CATALOG_EXT_DATABASE_CHARSETS => {
+                saved.database_charsets =
+                    database_charsets::decode(payload, &mut tp, catalog_root)?;
+            }
             CATALOG_EXT_INDEX_KEYS => {
                 saved.computed = Some(index_rebuild::decode_revision(
                     payload,
@@ -8377,7 +8480,7 @@ fn encode_catalog(
     triggers: &BTreeMap<String, TriggerDef>,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
-    database_collations: &BTreeMap<String, Collation>,
+    database_collations: &BTreeMap<String, NamedCollation>,
     databases_explicit: bool,
     table_stats: &BTreeMap<String, TableStats>,
 ) -> Result<Vec<u8>, StorageError> {
@@ -8403,7 +8506,7 @@ fn encode_catalog_with_revision(
     triggers: &BTreeMap<String, TriggerDef>,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
-    database_collations: &BTreeMap<String, Collation>,
+    database_collations: &BTreeMap<String, NamedCollation>,
     databases_explicit: bool,
     table_stats: &BTreeMap<String, TableStats>,
     key_revisions: KeyRevisions,
@@ -8681,9 +8784,10 @@ fn encode_catalog_with_revision(
     }
 
     // Catalog v8+: non-default per-database collations.
-    let non_default_db_colls: Vec<(&String, &Collation)> = database_collations
+    let non_default_db_colls: Vec<(&String, Collation)> = database_collations
         .iter()
-        .filter(|(_, c)| **c != Collation::Utf8mb4Bin)
+        .map(|(db, c)| (db, c.compares))
+        .filter(|&(_, c)| c != Collation::Utf8mb4Bin)
         .collect();
     out.extend_from_slice(&(non_default_db_colls.len() as u32).to_le_bytes());
     for (db_name, coll) in non_default_db_colls {
@@ -8736,7 +8840,13 @@ fn encode_catalog_with_revision(
     }
 
     // Catalog v11/v12+: extensible TLV section directory (generated cols, non-plain index meta, comments, triggers).
-    encode_catalog_ext_tlvs(&mut out, entries, triggers, key_revisions)?;
+    encode_catalog_ext_tlvs(
+        &mut out,
+        entries,
+        triggers,
+        database_collations,
+        key_revisions,
+    )?;
 
     Ok(out)
 }
@@ -9621,7 +9731,7 @@ fn decode_catalog(
                 ))
             })?;
             if coll != Collation::Utf8mb4Bin {
-                database_collations.insert(db_name, coll);
+                database_collations.insert(db_name, coll.into());
             }
         }
     }
@@ -9692,6 +9802,12 @@ fn decode_catalog(
             &mut triggers,
             ver,
             default_db.as_deref(),
+            catalog_root,
+        )?;
+        database_charsets::merge(
+            &mut database_collations,
+            std::mem::take(&mut saved.database_charsets),
+            &databases,
             catalog_root,
         )?;
     }
@@ -10663,7 +10779,7 @@ mod tests {
         assert_eq!(orders_dec.columns[4].temporal_fsp, 6);
         assert_eq!(orders_dec.columns[5].temporal_fsp, 3);
         assert_eq!(orders_dec.columns[5].default_current_timestamp_fsp, 3);
-        let orders_ddl = orders_dec.render_create_table_ddl_with_auto_inc(true, None);
+        let orders_ddl = orders_dec.render_create_table_ddl_with_auto_inc(None);
         assert!(
             orders_ddl.contains("`updated_at` datetime(6)"),
             "unexpected ddl:\n{orders_ddl}"
@@ -11690,7 +11806,7 @@ mod tests {
         assert_eq!(col.default_current_timestamp_fsp, 3);
         let ddl = decoded.entries["legacy_ts"]
             .schema
-            .render_create_table_ddl_with_auto_inc(true, None);
+            .render_create_table_ddl_with_auto_inc(None);
         assert!(
             ddl.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
             "expected valid re-importable DDL, got:\n{ddl}"
@@ -11860,8 +11976,14 @@ mod tests {
             "{err}"
         );
 
-        // H6b: Existing DB (checkpoint_lsn > 0) with missing live WAL resumes at last_gen + 1 = 3.
-        std::fs::remove_file(data_a.join(wal::WAL_FILE_NAME)).expect("remove live wal");
+        // H6b: Existing DB (checkpoint_lsn > 0) with missing live WAL is refused: nothing says that
+        // it had no commits. An empty one gives them up and resumes at last_gen + 1 = 3.
+        let live_wal = data_a.join(wal::WAL_FILE_NAME);
+        std::fs::remove_file(&live_wal).expect("remove live wal");
+        let err = PersistentStore::open_with_config(&data_a, PersistentStoreConfig::default())
+            .expect_err("a database without its log must fail");
+        assert!(err.to_string().contains("rustsql.wal is missing"), "{err}");
+        std::fs::write(&live_wal, b"").expect("give the log up");
         let mut reopened = PersistentStore::open_with_config(
             &data_a,
             PersistentStoreConfig {
@@ -11869,7 +11991,7 @@ mod tests {
                 ..PersistentStoreConfig::default()
             },
         )
-        .expect("existing DB with missing WAL resumes at last_gen + 1");
+        .expect("existing DB with an empty WAL resumes at last_gen + 1");
         assert_eq!(reopened.wal_metrics().wal_generation, 3);
 
         // H3: Failing checkpoint recycle mirrors halt onto PersistentStore + halted_flag + reason.

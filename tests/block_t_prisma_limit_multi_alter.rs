@@ -285,10 +285,6 @@ fn parameterized_limit_select_union_cte_explain_and_errors() {
 
     // 10. Invalid LIMIT parameter values all fail 1210 / HY000.
     let invalid_values = [
-        Value::TinyInt(-1),
-        Value::Int(-1),
-        Value::BigInt(-5),
-        Value::Null,
         Value::Float(1.5),
         Value::Float(-1.0),
         Value::Float(f64::NAN),
@@ -311,11 +307,22 @@ fn parameterized_limit_select_union_cte_explain_and_errors() {
         assert_eq!(err.errno, 1210, "expected 1210 for {bad:?}, got {err:?}");
         assert_eq!(err.sqlstate, "HY000");
         assert!(
-            err.message.contains("Incorrect arguments to LIMIT"),
+            err.message
+                .contains("Incorrect arguments to mysqld_stmt_execute"),
             "unexpected message for {bad:?}: {}",
             err.message
         );
     }
+
+    // As in MySQL 8.4, NULL is 0 and a negative integer is out of range.
+    let mut limited = |value| s.execute_with_params("SELECT id FROM items LIMIT ?", &[value]);
+    for negative in [Value::TinyInt(-1), Value::Int(-1), Value::BigInt(-5)] {
+        assert_eq!(limited(negative).unwrap_err().errno, 1690);
+    }
+    let QueryOutput::Rows { rows, .. } = limited(Value::Null).unwrap() else {
+        panic!("a SELECT returns rows");
+    };
+    assert_eq!(rows, Vec::<Vec<Value>>::new());
 
     // 11. Views cannot contain LIMIT ?.
     let err = s
@@ -397,7 +404,7 @@ fn parameterized_limit_dml_and_locking_reads_across_backends() {
                 &[Value::BigInt(-1)],
             )
             .unwrap_err();
-        assert_eq!(err.errno, 1210);
+        assert_eq!(err.errno, 1690);
     }
 
     // 2. Owned persistent with reopen + integrity verification.

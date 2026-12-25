@@ -472,18 +472,18 @@ fn run_dml_suite(s: &mut Session) {
         s,
         "CREATE TABLE items (\
             id INT PRIMARY KEY AUTO_INCREMENT, \
-            pid INT NOT NULL REFERENCES p_ref (pid), \
+            pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES p_ref (pid), \
             sku VARCHAR(32) NOT NULL UNIQUE, \
             qty INT NOT NULL\
         )",
     );
     exec_ok(
         s,
-        "CREATE TABLE child_r (cid INT PRIMARY KEY, item_id INT NOT NULL REFERENCES items (id) ON DELETE RESTRICT)",
+        "CREATE TABLE child_r (cid INT PRIMARY KEY, item_id INT NOT NULL, FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE RESTRICT)",
     );
     exec_ok(
         s,
-        "CREATE TABLE child_c (cid INT PRIMARY KEY, item_id INT NOT NULL REFERENCES items (id) ON DELETE CASCADE)",
+        "CREATE TABLE child_c (cid INT PRIMARY KEY, item_id INT NOT NULL, FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE)",
     );
     exec_ok(
         s,

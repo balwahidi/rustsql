@@ -2214,12 +2214,12 @@ fn block_b4_pr9_preview_alter_and_colliding_dotted_backup_names() {
             preview_ok.precheck_errors
         );
 
-        // Inline ADD COLUMN ... REFERENCES sales.orders(id) with DEFAULT 10 -> safe!
+        // ADD COLUMN with DEFAULT 10 and a foreign key to sales.orders(id) -> safe!
         let preview_inline_ok = s
             .with_catalog_mut(|c| {
                 preview_alter(
                     c,
-                    "ALTER TABLE audit.events ADD COLUMN oid2 INT DEFAULT 10 REFERENCES sales.orders(id)",
+                    "ALTER TABLE audit.events ADD COLUMN oid2 INT DEFAULT 10, ADD FOREIGN KEY (oid2) REFERENCES sales.orders(id)",
                 )
             })
             .expect("preview inline cross-db fk");
@@ -2481,12 +2481,17 @@ fn block_b4_pr9_case_variant_fk_cascades_wildcards_and_security_privs() {
     // SEC_0001: ALL 4 forms of attaching an FK to unauthorized `secret_db.vault` MUST fail 1142!
     for fk_sql in [
         "CREATE TABLE own_db.c1 (id INT PRIMARY KEY, vid INT, FOREIGN KEY (vid) REFERENCES secret_db.vault(id))",
-        "CREATE TABLE own_db.c2 (id INT PRIMARY KEY, vid INT REFERENCES secret_db.vault(id))",
-        "ALTER TABLE own_db.existing ADD COLUMN vid2 INT REFERENCES secret_db.vault(id)",
+        "CREATE TABLE own_db.c2 (id INT PRIMARY KEY, vid INT, FOREIGN KEY (vid) REFERENCES secret_db.vault(id))",
+        "ALTER TABLE own_db.existing ADD COLUMN vid2 INT, ADD FOREIGN KEY (vid2) REFERENCES secret_db.vault(id)",
         "ALTER TABLE own_db.existing ADD FOREIGN KEY (vid) REFERENCES secret_db.vault(id)",
     ] {
         assert_err_code(&mut lim, fk_sql, 1142, "42000");
     }
+    // The REFERENCES of a column makes no foreign key, and MySQL asks for no privilege.
+    exec_ok(
+        &mut lim,
+        "CREATE TABLE own_db.c3 (id INT PRIMARY KEY, vid INT REFERENCES secret_db.vault(id))",
+    );
     // As in MySQL, REFERENCES on secret_db.vault is what an FK to it needs.
     exec_ok(
         &mut root,

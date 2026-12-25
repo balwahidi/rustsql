@@ -84,6 +84,13 @@ impl CommonType {
             },
             // A number and a date have only their text in common.
             ColumnType::Varchar(_) => Self::Text(session_connection_collation(ctx)),
+            ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => {
+                Self::Text(Collation::Binary)
+            }
+            ColumnType::Bit(_) if digits == Digits::OfType => Self::Integer {
+                unsigned: true,
+                digits,
+            },
             col if col.is_integer() => Self::Integer {
                 unsigned: is_unsigned_type(col),
                 digits,
@@ -111,6 +118,11 @@ impl CommonType {
     }
 
     pub(super) fn convert(self, value: EvalValue<'_>) -> EvalValue<'_> {
+        if let (Self::Decimal(scale, _), EvalValue::Decimal(d)) = (self, &value)
+            && d.shown_scale() >= scale
+        {
+            return value;
+        }
         match (self, value) {
             (Self::Text(collation), value) => as_text_result(value, collation),
             // `IF` and `CASE` keep the bits of a `BIT` branch.
@@ -205,7 +217,7 @@ pub(super) fn is_plain_literal(branch: &Expr<'_>) -> bool {
 
 /// Whether a value may have to be converted to the result type.
 pub(super) fn is_converted(val: &EvalValue<'_>) -> bool {
-    is_not_text(val) || matches!(val, EvalValue::Bit { .. })
+    is_not_text(val)
 }
 
 /// Whether a value has to be converted where the result is a string.
@@ -217,7 +229,6 @@ fn is_not_text(val: &EvalValue<'_>) -> bool {
             | EvalValue::Bytes(_)
             | EvalValue::RawStringBytes(_)
             | EvalValue::Json(_)
-            | EvalValue::Bit { .. }
     )
 }
 
@@ -248,6 +259,7 @@ fn text_result_collation<'e: 'x, 'x>(
             });
         }
     }
+    let strings = strings.filter(|c| c.coercibility.is_string());
     Ok(strings.map(|c| c.collation))
 }
 
@@ -273,6 +285,9 @@ fn as_text_result(val: EvalValue<'_>, collation: Collation) -> EvalValue<'_> {
         return val;
     }
     let text = match val {
+        EvalValue::Bit { value, width } => {
+            return EvalValue::Bytes(Cow::Owned(bit_to_be_bytes(value, width)));
+        }
         EvalValue::Bool(b) => u8::from(b).to_string(),
         EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => label.into_owned(),
         other => eval_value_to_string(&other),

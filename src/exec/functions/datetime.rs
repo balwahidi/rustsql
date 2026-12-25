@@ -159,11 +159,11 @@ fn split_number(v: &EvalValue<'_>) -> Option<(i128, u32)> {
 }
 
 fn split_f64(f: f64) -> Option<(i128, u32)> {
-    let micros = (f * 1e6).round();
-    (micros.abs() < 1e30).then(|| {
-        let micros = micros as i128;
+    // The fraction by itself: a date and time as a number leaves few digits for it.
+    let micros = (f.fract() * 1e6).round() as i128;
+    (f.abs() < 1e24).then(|| {
         (
-            micros / 1_000_000,
+            f.trunc() as i128 + micros / 1_000_000,
             (micros % 1_000_000).unsigned_abs() as u32,
         )
     })
@@ -186,7 +186,10 @@ fn datetime_of(v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> Option<Parsed> {
             return Some(parts_of(today + us));
         }
         v => match split_number(v) {
-            Some((n, micro)) => temporal::datetime_from_number(n).map(|p| Parsed { micro, ..p }),
+            Some((n, micro)) => temporal::datetime_from_number(n).map(|p| Parsed {
+                micro: if p.has_time { micro } else { 0 },
+                ..p
+            }),
             None => temporal::parse_datetime(&eval_value_to_string(v)),
         },
     };
@@ -198,6 +201,14 @@ fn datetime_of(v: &EvalValue<'_>, ctx: EvalCtx<'_>) -> Option<Parsed> {
                 ctx.config
                     .functions
                     .warn(1292, format!("Truncated incorrect {kind} value: '{text}'"));
+            }
+            // A seventh fraction digit can round up to the next second.
+            if p.micro >= 1_000_000 {
+                let has_time = p.has_time;
+                return p.micros().map(|us| Parsed {
+                    has_time,
+                    ..parts_of(us)
+                });
             }
             Some(p)
         }
@@ -230,7 +241,8 @@ fn time_of(call: &Call<'_, '_, '_, '_, '_>, v: &EvalValue<'_>) -> Option<ParsedT
         EvalValue::Date(_) => return Some(whole(0)),
         EvalValue::DateTime(us) => return Some(whole(us.rem_euclid(MICROS_PER_DAY))),
         v => match split_number(v) {
-            Some((n, micro)) => temporal::time_from_number(n, micro),
+            // Unlike a string, a number that is too large is no time.
+            Some((n, micro)) => temporal::time_from_number(n, micro).filter(|t| !t.truncated),
             None => temporal::parse_time(&eval_value_to_string(v)),
         },
     };
@@ -337,6 +349,15 @@ pub(in crate::exec) fn interval_amount(
         }
         return Some((sign * micros, IntervalUnit::Microsecond));
     }
+    // A date or time is the number of its digits.
+    let number;
+    let v = match v {
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
+            number = convert::temporal_number(v);
+            &number
+        }
+        v => v,
+    };
     // Seconds keep their fraction.
     let fraction_of_second = unit == IntervalUnit::Second
         && match v {
@@ -1243,7 +1264,7 @@ fn extract<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, Sql
                 day: d as u32,
                 ..Parsed::default()
             };
-            week_of(&p, 0).0
+            week_of(&p, crate::stmt_env::get().week_format.into()).0
         }
         IntervalUnit::Day => d,
         IntervalUnit::Hour => h,
@@ -1392,7 +1413,7 @@ fn period<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlE
         if call.name.eq_ignore_ascii_case("PERIOD_DIFF") {
             months(a)? - months(b)?
         } else {
-            let total = months(a)? + b.clamp(-1_000_000_000, 1_000_000_000);
+            let total = months(a)? + b;
             total.div_euclid(12) * 100 + total.rem_euclid(12) + 1
         },
     ))
@@ -1429,8 +1450,11 @@ fn from_unixtime<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a
     Ok(match fmt {
         None => EvalValue::DateTime(local),
         Some(EvalValue::Null) => EvalValue::Null,
-        Some(f) => format(&parts_of(local), &eval_value_to_string(&f), None)
-            .map_or(EvalValue::Null, text_value),
+        Some(f) => {
+            let f = eval_value_to_string(&f);
+            let out = format(&parts_of(local), &f, None).filter(|_| !f.is_empty());
+            out.map_or(EvalValue::Null, text_value)
+        }
     })
 }
 
@@ -1447,7 +1471,8 @@ fn unix_timestamp<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'
     let utc = datetime_of(&value, call.ctx)
         .and_then(|p| p.micros())
         .map(|us| us - session_offset_us(call.ctx))
-        .filter(|us| (0..=MAX_UNIX_US).contains(us))
+        // The first second is 0.
+        .filter(|us| (MICROS_PER_SEC..=MAX_UNIX_US).contains(us))
         .unwrap_or(0);
     if fsp == 0 {
         return int(utc / MICROS_PER_SEC);
@@ -1518,13 +1543,18 @@ fn clamped_time<'a>(call: &Call<'_, '_, '_, '_, '_>, micros: i64) -> EvalValue<'
     EvalValue::Time(micros.clamp(-MAX_TIME, MAX_TIME))
 }
 
-/// Whether `v` of the string kind reads as a date and time, not as a duration.
+/// The date and time that a string or number of that length stands for, instead of a duration.
 fn reads_as_datetime(v: &EvalValue<'_>) -> Option<Parsed> {
-    match v {
-        EvalValue::Date(_) | EvalValue::DateTime(_) => None,
-        EvalValue::Text(s) => temporal::parse_date_with_time(s).filter(|p| p.micros().is_some()),
-        _ => None,
-    }
+    let read = match v {
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => None,
+        EvalValue::Text(s) => temporal::parse_date_with_time(s),
+        v => split_number(v)
+            .filter(|&(n, _)| n >= 10_000_000_000)
+            .and_then(|(n, micro)| {
+                temporal::datetime_from_number(n).map(|p| Parsed { micro, ..p })
+            }),
+    };
+    read.filter(|p| p.micros().is_some())
 }
 
 fn add_time<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, SqlError> {
@@ -1587,8 +1617,10 @@ fn time_diff<'a>(call: &mut Call<'_, 'a, '_, '_, '_>) -> Result<EvalValue<'a>, S
         EvalValue::DateTime(us) => Some(*us),
         v => reads_as_datetime(v).and_then(|p| p.micros()),
     };
+    // MySQL takes a date from a date only.
+    let is_date = |v: &EvalValue<'_>| matches!(v, EvalValue::Date(_));
     Ok(match (as_datetime(&first), as_datetime(&second)) {
-        (Some(a), Some(b)) => clamped_time(call, a - b),
+        (Some(a), Some(b)) if is_date(&first) == is_date(&second) => clamped_time(call, a - b),
         (None, None) => {
             let (a, b) = (time_of(call, &first), time_of(call, &second));
             match (a, b) {
@@ -1797,6 +1829,8 @@ pub(super) fn argument_fsp(a: &ArgType<'_, '_>) -> u8 {
         ColumnType::Decimal { scale, .. } => scale.min(6),
         ColumnType::Float | ColumnType::Double => 6,
         ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Text => 6,
+        ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => 6,
+        ColumnType::Enum | ColumnType::Set => 6,
         _ => 0,
     }
 }

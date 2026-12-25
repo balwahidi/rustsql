@@ -1300,8 +1300,11 @@ fn json_modify_legs(
                             items.push(new_val);
                         }
                     }
+                    // `last - k` before the first element, or `last` in an empty array.
                     None => {
-                        // e.g. `last` on an empty array or `last - k` underflow: no-op.
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            items.insert(0, new_val);
+                        }
                     }
                 }
             }
@@ -1319,7 +1322,12 @@ fn json_modify_legs(
                             *other = JsonValue::Array(vec![prev, new_val]);
                         }
                     }
-                    None => {}
+                    None => {
+                        if matches!(mode, JsonModifyMode::Set | JsonModifyMode::Insert) {
+                            let prev = std::mem::replace(other, JsonValue::Null);
+                            *other = JsonValue::Array(vec![new_val, prev]);
+                        }
+                    }
                 }
             }
         },

@@ -615,11 +615,11 @@ impl DecimalVal {
     }
 
     /// The unscaled numbers if both are like those of one column: with the same digits after the
-    /// point, of which none are hidden or added.
+    /// point, of which none are hidden.
     #[inline]
     const fn alike(self, other: Self) -> Option<(i128, i128)> {
-        let flags = self.hidden | other.hidden | self.padding | other.padding;
-        if self.scale == other.scale && flags == 0 {
+        let flags = (self.padding | other.padding) & (BIG | WIDE_TYPE);
+        if self.scale == other.scale && self.hidden | other.hidden | flags == 0 {
             let (a, b) = (self.low, other.low);
             Some((i128::from_le_bytes(a), i128::from_le_bytes(b)))
         } else {
@@ -641,14 +641,21 @@ impl DecimalVal {
             if self.scale == other.scale {
                 return a.cmp(&b);
             }
-            if a.signum() != b.signum() {
-                return a.signum().cmp(&b.signum());
-            }
             let scale = self.scale.max(other.scale);
             if scale <= SMALL_DIGITS {
-                let at = |n: i128, digits: u8| n.checked_mul(pow10_i128(scale - digits));
+                let at = |n: i128, digits: u8| {
+                    let power = pow10_i128(scale - digits);
+                    // One multiplication of 64 bits is much faster than that of an `i128`.
+                    match (i64::try_from(n), i64::try_from(power)) {
+                        (Ok(n), Ok(power)) => Some(i128::from(n) * i128::from(power)),
+                        _ => n.checked_mul(power),
+                    }
+                };
                 if let (Some(a), Some(b)) = (at(a, self.scale), at(b, other.scale)) {
                     return a.cmp(&b);
+                }
+                if a.signum() != b.signum() {
+                    return a.signum().cmp(&b.signum());
                 }
                 let (a_unit, b_unit) = (pow10_i128(self.scale), pow10_i128(other.scale));
                 return (a / a_unit).cmp(&(b / b_unit)).then_with(|| {
@@ -673,27 +680,33 @@ impl DecimalVal {
         }
     }
 
+    #[inline]
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        if let Some((a, b)) = self.alike(rhs)
+            && let Some(sum) = a.checked_add(b)
+        {
+            return Some(Self::new(sum, self.scale));
+        }
         self.add_or_sub(rhs, i128::checked_add, rhs.is_negative())
     }
 
+    #[inline]
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
+        if let Some((a, b)) = self.alike(rhs)
+            && let Some(difference) = a.checked_sub(b)
+        {
+            return Some(Self::new(difference, self.scale));
+        }
         self.add_or_sub(rhs, i128::checked_sub, !rhs.is_negative())
     }
 
     /// `subtracts` is whether the magnitude of `rhs` is.
-    #[inline]
     fn add_or_sub(
         self,
         rhs: Self,
         op: fn(i128, i128) -> Option<i128>,
         subtracts: bool,
     ) -> Option<Self> {
-        if let Some((a, b)) = self.alike(rhs)
-            && let Some(sum) = op(a, b)
-        {
-            return Some(Self::new(sum, self.scale));
-        }
         let shown = self.shown_scale().max(rhs.shown_scale());
         let scale = self.scale.max(rhs.scale);
         let wide = self.has_wide_type() || rhs.has_wide_type();

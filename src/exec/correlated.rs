@@ -121,7 +121,10 @@ pub(super) fn run(
         return Ok(None);
     }
     match prepared(sq, key, stmt, outer, want, ctx, params) {
-        Some(prepared) => prepared.run(sq, stmt, outer, want, ctx, params),
+        Some(prepared) => {
+            let _env = crate::stmt_env::enter_query();
+            prepared.run(sq, stmt, outer, want, ctx, params)
+        }
         None => Ok(None),
     }
 }
@@ -549,10 +552,7 @@ impl CorrelatedQuery {
     }
 
     fn needed_mask(&self) -> Option<u64> {
-        needed_cols_to_mask(
-            &self.needed_cols.iter().copied().collect(),
-            self.scope.total_cols,
-        )
+        needed_cols_to_mask(&self.needed_cols, self.scope.total_cols)
     }
 
     /// The hash table, building it when that is likely to pay off.
@@ -581,6 +581,10 @@ impl CorrelatedQuery {
             }
             let max_rows = (state.runs * HASH_ROWS_PER_PROBE) as usize;
             let bt = &self.scope.tables[0];
+            // The statistics tell most large tables without a look at their rows.
+            if (bt.table_stats.as_ref()).is_some_and(|s| s.row_count / 4 > max_rows as u64) {
+                return None;
+            }
             let seen = sq
                 .store
                 .full_scan_projected(&bt.table_name, Some(0), None, Some(max_rows + 1))

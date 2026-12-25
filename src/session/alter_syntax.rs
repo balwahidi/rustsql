@@ -2,7 +2,6 @@
 //! DEFAULT`, `ADD PRIMARY KEY`, `RENAME INDEX` and those for `CHECK` constraints.
 
 use super::*;
-use crate::catalog::IndexExtra;
 use crate::exec::check_default_expr;
 
 /// What one of these actions does to a table.
@@ -73,49 +72,32 @@ fn move_column(
 fn add_primary_key(
     schema: &TableSchema,
     rows: Vec<Vec<Value>>,
-    names: &[Ident<'_>],
+    parts: &[PrimaryKeyPart<'_>],
     span: Span,
+    config: &SessionConfig,
 ) -> Result<Reshape, SqlError> {
-    if schema.has_pk() {
-        return Err(SqlError::multiple_primary_keys(Some(span)));
-    }
     let mut keyed = schema.clone();
-    let mut columns: Vec<usize> = Vec::with_capacity(names.len());
-    for name in names {
-        let (index, column) = schema.find_column(name.name.as_ref()).ok_or_else(|| {
-            SqlError::new(
-                ErrorCategory::Constraint,
-                1072,
-                "42000",
-                format!("Key column '{}' doesn't exist in table", name.name),
-                Some(name.span),
-            )
-        })?;
-        if columns.contains(&index) {
-            return Err(SqlError::duplicate_column(&column.name, Some(name.span)));
+    set_primary_key(&mut keyed, parts, config, span)?;
+    for index in 0..keyed.columns.len() {
+        if !keyed.in_primary_key(index) {
+            continue;
         }
-        validate_key_column_type(column, Some(name.span))?;
-        columns.push(index);
-        keyed.columns[index].primary_key = true;
-        keyed.columns[index].not_null = true;
         if matches!(keyed.stored_default(index), Some(Value::Null)) {
             keyed.column_defaults[index] = None;
         }
-    }
-    keyed.pk_index = match columns.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    };
-    keyed.pk_columns = columns;
-    check_primary_key(&keyed, span)?;
-    let mut seen = HashSet::with_capacity(rows.len());
-    for row in &rows {
-        if keyed.pk_columns.iter().any(|&c| row[c] == Value::Null) {
+        if rows.iter().any(|row| row[index] == Value::Null) {
             return Err(SqlError::invalid_use_of_null(
                 "Invalid use of NULL value",
                 Some(span),
             ));
         }
+    }
+    if let Some(key) = keyed.prefix_pk() {
+        validate_unique_backfill_rows(&keyed, key, &rows)?;
+        return Ok(Reshape::Rows(keyed, rows));
+    }
+    let mut seen = HashSet::with_capacity(rows.len());
+    for row in &rows {
         let key = crate::storage::encode_raw_pk(&keyed, row).map_err(SqlError::from)?;
         if !seen.insert(key) {
             let shown = primary_key_text(&keyed, row);
@@ -211,28 +193,32 @@ pub(crate) fn reshape(
                     .position(|i| i.name.eq_ignore_ascii_case(name.name.as_ref()))
             };
             let Some(index) = found(old) else {
-                return Err(SqlError::new(
-                    ErrorCategory::Constraint,
-                    1176,
-                    "42000",
-                    format!(
-                        "Key '{}' doesn't exist in table '{}'",
-                        old.name, schema.name
-                    ),
-                    Some(old.span),
-                ));
+                return Err(SqlError::no_such_key(&old.name, &schema.name, old.span));
             };
-            if found(new).is_some_and(|other| other != index)
-                || new.name.eq_ignore_ascii_case("PRIMARY")
-            {
+            if new.name.eq_ignore_ascii_case("PRIMARY") {
+                return Err(SqlError::wrong_index_name(&new.name, new.span));
+            }
+            if found(new).is_some_and(|other| other != index) {
                 return Err(SqlError::duplicate_key_name(&new.name, Some(new.span)));
             }
             let mut changed = schema.clone();
-            if let Some(extra) = schema.index_extra(&schema.indexes[index].name).cloned() {
+            if let Some(mut extra) = schema.index_extra(&schema.indexes[index].name).cloned() {
+                extra.generated = false;
                 changed.set_index_extra(&schema.indexes[index].name, IndexExtra::default());
                 changed.set_index_extra(new.name.as_ref(), extra);
             }
             changed.indexes[index].name = new.name.as_ref().to_owned();
+            Ok(Reshape::Schema(changed))
+        }
+        AlterTableAction::SetIndexVisibility { name, visible } => {
+            // An index that another action replaced is gone.
+            let Some((_, index)) = schema.find_index(&name.name) else {
+                return Ok(Reshape::Nothing);
+            };
+            let mut changed = schema.clone();
+            let mut extra = schema.index_extra(&index.name).cloned().unwrap_or_default();
+            extra.invisible = !visible;
+            changed.set_index_extra(&index.name, extra);
             Ok(Reshape::Schema(changed))
         }
         AlterTableAction::AddPrimaryKey {
@@ -240,7 +226,7 @@ pub(crate) fn reshape(
             span,
             extra,
         } => {
-            let mut added = add_primary_key(schema, rows()?, columns, *span)?;
+            let mut added = add_primary_key(schema, rows()?, columns, *span, ctx.config)?;
             if let Reshape::Rows(keyed, _) = &mut added {
                 keyed.set_index_extra("PRIMARY", extra.clone());
             }

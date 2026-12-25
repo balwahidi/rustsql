@@ -841,6 +841,8 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                     TokenKind::At => Cow::Borrowed("@"),
                     TokenKind::ColonEq => Cow::Borrowed(":="),
                     TokenKind::Dot => Cow::Borrowed("."),
+                    TokenKind::LBrace => Cow::Borrowed("{"),
+                    TokenKind::RBrace => Cow::Borrowed("}"),
                     TokenKind::Eof => unreachable!(),
                 };
                 rows = match (rows, &tok.kind) {

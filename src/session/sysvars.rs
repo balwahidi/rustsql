@@ -67,7 +67,6 @@ const U64: u64 = u64::MAX;
 const U32: u64 = u32::MAX as u64;
 const OPTIMIZER_SWITCH: &str = "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,engine_condition_pushdown=on,index_condition_pushdown=on,mrr=on,mrr_cost_based=on,block_nested_loop=on,batched_key_access=off,materialization=on,semijoin=on,loosescan=on,firstmatch=on,duplicateweedout=on,subquery_materialization_cost_based=on,use_index_extensions=on,condition_fanout_filter=on,derived_merge=on,use_invisible_indexes=off,skip_scan=on,hash_join=on,subquery_to_derived=off,prefer_ordering_index=on,hypergraph_optimizer=off,derived_condition_pushdown=on,hash_set_operations=on";
 const VERSION_OS: &str = if cfg!(windows) { "Win64" } else { "Linux" };
-const DEFAULT_GROUP_CONCAT_MAX_LEN: &str = "67108864";
 
 /// Sorted by name.
 pub(crate) const VARIABLES: &[Var] = &[
@@ -110,12 +109,7 @@ pub(crate) const VARIABLES: &[Var] = &[
     v("explicit_defaults_for_timestamp", Both, PinnedBool, "1"),
     v("foreign_key_checks", Both, Field, "1"),
     v("general_log", Global, PinnedBool, "0"),
-    v(
-        "group_concat_max_len",
-        Both,
-        Uint(4, U64),
-        DEFAULT_GROUP_CONCAT_MAX_LEN,
-    ),
+    v("group_concat_max_len", Both, Uint(4, U64), "1024"),
     v("gtid_mode", Const, Text, "OFF"),
     v("have_statement_timeout", Const, Text, "YES"),
     v("hostname", Const, Text, ""),
@@ -161,6 +155,12 @@ pub(crate) const VARIABLES: &[Var] = &[
     v("optimizer_switch", Both, Text, OPTIMIZER_SWITCH),
     v("performance_schema", Const, Bool, "1"),
     v("port", Const, Field, "3306"),
+    v(
+        "protocol_compression_algorithms",
+        Const,
+        Pinned,
+        "zlib,uncompressed",
+    ),
     v("protocol_version", Const, Uint(0, U64), "10"),
     v("rand_seed1", Session, Pinned, "0"),
     v("rand_seed2", Session, Pinned, "0"),
@@ -177,6 +177,7 @@ pub(crate) const VARIABLES: &[Var] = &[
         Uint(1, 2_147_479_552),
         "262144",
     ),
+    v("restrict_fk_on_non_standard_key", Both, Bool, "1"),
     v("resultset_metadata", Session, Pinned, "FULL"),
     v("secure_file_priv", Const, Field, ""),
     v("server_id", Global, Pinned, "1"),
@@ -389,8 +390,8 @@ impl SessionConfig {
             env.auto_inc_offset = self.var_u64("auto_increment_offset").max(1);
             env.group_concat_max_len =
                 usize::try_from(self.var_u64("group_concat_max_len")).unwrap_or(usize::MAX);
-        } else {
-            env.group_concat_max_len = 67_108_864;
+            let switch = self.var("optimizer_switch");
+            env.invisible_indexes = switch.split(',').any(|f| f == "use_invisible_indexes=on");
         }
         env
     }
@@ -432,14 +433,14 @@ const fn bit(i: u32) -> u32 {
 pub(crate) const MODE_REAL_AS_FLOAT: u32 = bit(0);
 const MODE_PIPES: u32 = bit(1);
 const MODE_ANSI_QUOTES: u32 = bit(2);
-const MODE_IGNORE_SPACE: u32 = bit(3);
+pub(crate) const MODE_IGNORE_SPACE: u32 = bit(3);
 pub(crate) const MODE_ONLY_FULL_GROUP_BY: u32 = bit(4);
 const MODE_NO_UNSIGNED_SUBTRACTION: u32 = bit(5);
 const MODE_ANSI: u32 = bit(7);
 const MODE_NO_AUTO_VALUE_ON_ZERO: u32 = bit(8);
 const MODE_NO_BACKSLASH: u32 = bit(9);
 const MODE_STRICT_TRANS: u32 = bit(10);
-const MODE_STRICT_ALL: u32 = bit(11);
+pub(crate) const MODE_STRICT_ALL: u32 = bit(11);
 const MODE_NO_ZERO_IN_DATE: u32 = bit(12);
 const MODE_NO_ZERO_DATE: u32 = bit(13);
 const MODE_ALLOW_INVALID_DATES: u32 = bit(14);
@@ -753,30 +754,48 @@ fn integer_of(val: &ResolvedSetVal) -> Option<i128> {
     }
 }
 
+/// The number that a variable is set to. One that is out of range is an error if `strict`, or else
+/// the nearest that is not.
+pub(super) fn integer_in_range(
+    name: &str,
+    val: &ResolvedSetVal,
+    min: u64,
+    max: u64,
+    strict: bool,
+    span: Span,
+) -> Result<u64, SqlError> {
+    let Some(n) = integer_of(val) else {
+        return Err(SqlError::incorrect_value_type(name, Some(span)));
+    };
+    let nearest = n.clamp(i128::from(min), i128::from(max));
+    if nearest != n {
+        if strict {
+            return Err(wrong_value(name, val, span));
+        }
+        stmt_env::warn(1292, format!("Truncated incorrect {name} value: '{n}'"));
+    }
+    Ok(nearest as u64)
+}
+
 /// The stored form of a new value of a variable without a field, `None` for `DEFAULT`.
-fn stored_value(var: &Var, val: &ResolvedSetVal, span: Span) -> Result<Option<String>, SqlError> {
+fn stored_value(
+    var: &Var,
+    val: &ResolvedSetVal,
+    strict: bool,
+    span: Span,
+) -> Result<Option<String>, SqlError> {
     let name = var.name;
     if matches!(val, ResolvedSetVal::Default) {
+        warn_of_foreign_key_variable(name, true);
         return Ok(None);
     }
     let value = match var.kind {
         Kind::Bool | Kind::PinnedBool => {
             let on = parse_bool_setting(name, val, false, span)?;
+            warn_of_foreign_key_variable(name, on);
             u8::from(on).to_string()
         }
-        Kind::Uint(min, max) => {
-            let Some(n) = integer_of(val) else {
-                return Err(SqlError::incorrect_value_type(name, Some(span)));
-            };
-            if name == "group_concat_max_len" && n < i128::from(min) {
-                return Err(wrong_value(name, val, span));
-            }
-            let clamped = n.clamp(i128::from(min), i128::from(max));
-            if clamped != n {
-                stmt_env::warn(1292, format!("Truncated incorrect {name} value: '{n}'"));
-            }
-            clamped.to_string()
-        }
+        Kind::Uint(min, max) => integer_in_range(name, val, min, max, strict, span)?.to_string(),
         Kind::Enum(names) => {
             let chosen = match integer_of(val) {
                 Some(i) => usize::try_from(i).ok().and_then(|i| names.get(i)),
@@ -812,6 +831,24 @@ fn stored_value(var: &Var, val: &ResolvedSetVal, span: Span) -> Result<Option<St
             .ok_or_else(|| wrong_value(name, val, span));
     }
     Ok(Some(value))
+}
+
+fn warn_of_foreign_key_variable(name: &str, on: bool) {
+    if name != "restrict_fk_on_non_standard_key" {
+        return;
+    }
+    let deprecated =
+        "'restrict_fk_on_non_standard_key' is deprecated and will be removed in a future release.";
+    if on {
+        stmt_env::warn(1681, deprecated);
+    } else {
+        stmt_env::warn(
+            4166,
+            format!(
+                "{deprecated} Foreign key referring to non-unique or partial keys is unsafe and may break replication."
+            ),
+        );
+    }
 }
 
 fn merge_optimizer_switch(change: &str) -> Option<String> {
@@ -1045,7 +1082,7 @@ pub(super) fn assign(
                 "SESSION variable 'net_buffer_length' is read-only. Use SET GLOBAL to assign the value",
                 Some(span),
             )),
-            _ => stored_value(var, val, span).map(|value| {
+            _ => stored_value(var, val, cfg.has_mode(MODE_STRICT_ALL), span).map(|value| {
                 match value {
                     Some(value) => cfg.vars.insert(var.name, value),
                     None => cfg.vars.remove(var.name),
@@ -1088,7 +1125,7 @@ pub(super) fn global_value(
         return Ok(None);
     }
     if !matches!(var.kind, Kind::Field) && !matches!(var.name, "sql_mode" | "time_zone") {
-        return stored_value(var, val, span);
+        return stored_value(var, val, base.has_mode(MODE_STRICT_ALL), span);
     }
     // Validate by assigning to a scratch session and read back what it holds.
     let mut scratch = SessionConfig {

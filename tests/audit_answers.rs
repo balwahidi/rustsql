@@ -193,10 +193,16 @@ answers! {
     converted_strings
     created_decimals
     created_types
+    dates_beside_numbers
     decimal_columns
     decimal_indexes
     decimals
+    digests
     duplicate_keys
+    found_rows
+    group_concat
+    group_concat_warnings
+    gtid_sets
     ids_in_upserts
     index_only_rows
     json_table
@@ -205,10 +211,13 @@ answers! {
     negated_numbers
     nulls_for_required
     nulls_in_upserts
+    odbc_escapes
     plus_signs
+    regexps
     replaced_rows
     respelled_parents
     semijoin_strings
+    settings_out_of_range
     stored_times
     subquery_values
     times_as_numbers
@@ -218,6 +227,8 @@ answers! {
     upserted_views
     upserts_beside_triggers
     user_variables
+    week_format
+    xml
     years_of_dates
     zerofill
 }

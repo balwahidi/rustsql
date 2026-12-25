@@ -243,26 +243,14 @@ fn collation_sort_key_matches_cmp_str_and_semantics() {
     );
 
     // Coercibility resolution.
-    let exp_ai = DerivedCollation {
-        collation: Collation::Utf8mb40900AiCi,
-        coercibility: Coercibility::Explicit,
-    };
-    let exp_bin = DerivedCollation {
-        collation: Collation::Utf8mb4Bin,
-        coercibility: Coercibility::Explicit,
-    };
+    let exp_ai = DerivedCollation::new(Collation::Utf8mb40900AiCi, Coercibility::Explicit);
+    let exp_bin = DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Explicit);
     let err = resolve_binary_collation(exp_ai, exp_bin, None).unwrap_err();
     assert_eq!(err.errno, 1267);
     assert_eq!(err.sqlstate, "HY000");
 
-    let imp_ai = DerivedCollation {
-        collation: Collation::Utf8mb40900AiCi,
-        coercibility: Coercibility::Implicit,
-    };
-    let imp_bin_raw = DerivedCollation {
-        collation: Collation::Binary,
-        coercibility: Coercibility::Implicit,
-    };
+    let imp_ai = DerivedCollation::new(Collation::Utf8mb40900AiCi, Coercibility::Implicit);
+    let imp_bin_raw = DerivedCollation::new(Collation::Binary, Coercibility::Implicit);
     assert_eq!(
         resolve_binary_collation(imp_ai, imp_bin_raw, None)
             .unwrap()
@@ -1956,10 +1944,16 @@ fn round1_c3_c5_c6_c7_c8_c10_c11_c12_c13_parser_ddl_and_dump() {
     exec_ok(&mut s, "CREATE TABLE f3 (a DOUBLE UNSIGNED)");
     assert_err_code(&mut s, "CREATE TABLE f4 (a REAL ZEROFILL)", 1235);
 
-    // [C-6]: COLLATE ... CHARACTER SET binary mismatch caught regardless of option order
+    // [C-6]: COLLATE ... CHARACTER SET binary mismatch caught regardless of option order. For a
+    // database, MySQL 8.4 sees two character sets then.
     assert_err_code(
         &mut s,
         "CREATE DATABASE bad_cs COLLATE utf8mb4_0900_ai_ci CHARACTER SET binary",
+        1302,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE DATABASE bad_cs CHARACTER SET binary COLLATE utf8mb4_0900_ai_ci",
         1253,
     );
     assert_err_code(
@@ -2023,7 +2017,7 @@ fn round1_c3_c5_c6_c7_c8_c10_c11_c12_c13_parser_ddl_and_dump() {
     import_logical_sql(&mut s_dst, &sql_dump).unwrap();
     assert_eq!(
         s_dst.with_catalog(|c| c.database_collation("default")),
-        Collation::Utf8mb40900AiCi
+        Collation::Utf8mb40900AiCi.into()
     );
 }
 
@@ -2682,6 +2676,18 @@ fn logical_dump_preserves_binary_table_in_case_insensitive_database() {
     );
 }
 
+/// Creates `name` as `definition` says without the checks of a statement: an older version did not
+/// compare it with the foreign keys that were waiting for it.
+fn create_as_an_older_version(s: &mut Session, name: &str, definition: &str) {
+    exec_ok(s, &format!("CREATE TABLE unchecked {definition}"));
+    s.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(s, "DROP TABLE unchecked");
+}
+
 #[test]
 fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
     let dir = TempDirGuard::new("fk_status");
@@ -2691,10 +2697,9 @@ fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
         &mut s,
         "CREATE TABLE child (id INT PRIMARY KEY, p VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, FOREIGN KEY(p) REFERENCES parent(id))",
     );
-    exec_ok(
-        &mut s,
-        "CREATE TABLE parent (id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY)",
-    );
+    let definition = "(id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY)";
+    assert_err_code(&mut s, &format!("CREATE TABLE parent {definition}"), 3780);
+    create_as_an_older_version(&mut s, "parent", definition);
     exec_ok(&mut s, "INSERT INTO parent VALUES ('a')");
     exec_ok(&mut s, "INSERT INTO child VALUES (1, 'A')");
     exec_ok(&mut s, "SET foreign_key_checks=1");

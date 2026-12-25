@@ -93,18 +93,16 @@ impl Search {
         }))
     }
 
-    fn find(&mut self, from: usize, span: Span) -> Result<Option<Vec<usize>>, SqlError> {
+    /// The match from `from` that follows the one that ended at `last_end`.
+    fn find(
+        &mut self,
+        from: usize,
+        last_end: usize,
+        span: Span,
+    ) -> Result<Option<Vec<usize>>, SqlError> {
         self.regex
-            .find(&self.text, from, &mut self.budget)
-            .map_err(|_| {
-                SqlError::new(
-                    ErrorCategory::LimitExceeded,
-                    3699,
-                    "HY000",
-                    "Timeout exceeded in regular expression match.",
-                    Some(span),
-                )
-            })
+            .find(&self.text, from, last_end, &mut self.budget)
+            .map_err(|failure| failure.error(Some(span)))
     }
 
     /// The `occurrence`th match from `from`.
@@ -115,15 +113,16 @@ impl Search {
         span: Span,
     ) -> Result<Option<Vec<usize>>, SqlError> {
         let mut left = occurrence.max(1);
+        let mut last_end = 0;
         while from <= self.text.len() {
-            let Some(m) = self.find(from, span)? else {
+            let Some(m) = self.find(from, last_end, span)? else {
                 break;
             };
             left -= 1;
             if left == 0 {
                 return Ok(Some(m));
             }
-            from = after(&m);
+            (from, last_end) = (after(&m), m[1]);
         }
         Ok(None)
     }
@@ -194,6 +193,24 @@ fn optional(
     }
 }
 
+/// The position argument of `REGEXP_SUBSTR` and `REGEXP_REPLACE`.
+fn position(call: &mut Call<'_, '_, '_, '_, '_>, i: usize) -> Result<Option<i128>, SqlError> {
+    let pos = optional(call, i, 1)?;
+    if pos.is_some_and(|pos| pos < 1) {
+        return Err(SqlError::new(
+            ErrorCategory::TypeError,
+            1583,
+            "42000",
+            format!(
+                "Incorrect parameters in the call to native function '{}'",
+                call.name.to_ascii_lowercase()
+            ),
+            Some(call.span),
+        ));
+    }
+    Ok(pos)
+}
+
 /// The start of the search from the 1-based position argument, which may be at most `last`.
 fn start(pos: i128, last: usize, span: Span) -> Result<usize, SqlError> {
     match usize::try_from(pos) {
@@ -219,32 +236,31 @@ fn instr(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlE
     let Some(mut search) = Search::new(call, &subject, &pattern, 5)? else {
         return Ok(EvalValue::Null);
     };
-    if search.text.is_empty() {
-        return Ok(EvalValue::Int(0));
+    // MySQL takes any position in an empty text.
+    if !search.text.is_empty() {
+        let from = start(pos, search.text.len(), call.span)?;
+        // It anchors `^` at the position `REGEXP_INSTR` starts from, unlike the other two.
+        search.text.drain(..from);
     }
-    let from = start(pos, search.text.len(), call.span)?;
-    // MySQL anchors `^` at the position `REGEXP_INSTR` starts from, unlike the other two.
-    search.text.drain(..from);
-    let at = match search.nth(0, occurrence, call.span)? {
-        Some(m) => from + m[end as usize] + 1,
-        None => 0,
-    };
-    Ok(EvalValue::Int(at as i128))
+    Ok(EvalValue::Int(
+        match search.nth(0, occurrence, call.span)? {
+            Some(m) => pos + m[end as usize] as i128,
+            None => 0,
+        },
+    ))
 }
 
 fn substr(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {
+    let pos = position(call, 2)?;
     let (Some(subject), Some(pattern)) = (call.string(0)?, call.string(1)?) else {
         return Ok(EvalValue::Null);
     };
-    let (Some(pos), Some(occurrence)) = (optional(call, 2, 1)?, optional(call, 3, 1)?) else {
+    let (Some(pos), Some(occurrence)) = (pos, optional(call, 3, 1)?) else {
         return Ok(EvalValue::Null);
     };
     let Some(mut search) = Search::new(call, &subject, &pattern, 4)? else {
         return Ok(EvalValue::Null);
     };
-    if search.text.is_empty() {
-        return Ok(EvalValue::Null);
-    }
     let from = start(pos, search.text.len() + 1, call.span)?;
     Ok(match search.nth(from, occurrence, call.span)? {
         Some(m) => string_value(
@@ -256,28 +272,29 @@ fn substr(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, Sql
 }
 
 fn replace(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {
+    let pos = position(call, 3)?;
     let (Some(subject), Some(pattern), Some(replacement)) =
         (call.string(0)?, call.string(1)?, call.string(2)?)
     else {
         return Ok(EvalValue::Null);
     };
-    let (Some(pos), Some(occurrence)) = (optional(call, 3, 1)?, optional(call, 4, 0)?) else {
+    let (Some(pos), Some(occurrence)) = (pos, optional(call, 4, 0)?) else {
         return Ok(EvalValue::Null);
     };
     let Some(mut search) = Search::new(call, &subject, &pattern, 5)? else {
         return Ok(EvalValue::Null);
     };
+    let mut from = start(pos, search.text.len() + 1, call.span)?;
     if search.text.is_empty() {
         return Ok(string_value(search.binary, Vec::new()));
     }
-    let mut from = start(pos, search.text.len() + 1, call.span)?;
     let replacement = chars_of(&replacement);
     // 0 replaces every match; a negative number means the first.
     let wanted = if occurrence < 0 { 1 } else { occurrence };
     let mut out = Vec::new();
-    let (mut copied, mut seen) = (0, 0);
+    let (mut copied, mut seen, mut last_end) = (0, 0, 0);
     while from <= search.text.len() {
-        let Some(m) = search.find(from, call.span)? else {
+        let Some(m) = search.find(from, last_end, call.span)? else {
             break;
         };
         seen += 1;
@@ -293,7 +310,7 @@ fn replace(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, Sq
                 break;
             }
         }
-        from = after(&m);
+        (from, last_end) = (after(&m), m[1]);
     }
     out.extend_from_slice(&search.text[copied..]);
     let out = bytes_from(&out, search.binary);

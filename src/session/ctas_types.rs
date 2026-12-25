@@ -14,16 +14,30 @@ const MAX_PRECISION: u32 = 65;
 const MAX_SCALE: u32 = 30;
 /// Characters of the longest `VARCHAR`.
 const MAX_CHARACTERS: u32 = 16_383;
+/// Bytes of the longest `VARBINARY`.
+const MAX_BYTES: u32 = 65_535;
+/// Bytes that a character can take.
+const CHARACTER_BYTES: u32 = 4;
+/// Longer than any `VARCHAR` or `VARBINARY`: what a `TEXT` or a `BLOB` can hold.
+const LONG: u32 = 1 << 24;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Null,
-    Integer { unsigned: bool },
+    Integer {
+        unsigned: bool,
+    },
     Bits,
     Year,
-    Decimal { scale: u32 },
+    Decimal {
+        scale: u32,
+    },
     Real,
     Text,
+    /// A binary string, whose length is in bytes. A literal, such as `0x41`, is text next to text.
+    Binary {
+        literal: bool,
+    },
     Moment,
 }
 
@@ -35,6 +49,8 @@ pub(super) struct Shape {
     length: u32,
     /// The column that the values are copied from, by name or by `MIN` and `MAX`.
     column: Option<ColumnDef>,
+    /// Whether all values come from `CHAR` or `BINARY` columns.
+    is_fixed: bool,
 }
 
 /// A table of the query, under the name it has there.
@@ -49,11 +65,16 @@ impl Shape {
             kind,
             length,
             column: None,
+            is_fixed: false,
         }
     }
 
     fn integer(digits: u32, unsigned: bool) -> Self {
         Self::new(Kind::Integer { unsigned }, digits + u32::from(!unsigned))
+    }
+
+    fn binary(length: u32) -> Self {
+        Self::new(Kind::Binary { literal: false }, length)
     }
 
     pub(super) fn of_column(column: &ColumnDef) -> Option<Self> {
@@ -86,10 +107,10 @@ impl Shape {
             ColumnType::DateTime | ColumnType::Timestamp => {
                 Self::new(Kind::Moment, with_fraction(19))
             }
-            ColumnType::Char(length)
-            | ColumnType::Varchar(length)
-            | ColumnType::Binary(length)
-            | ColumnType::VarBinary(length) => Self::new(Kind::Text, length),
+            ColumnType::Char(length) | ColumnType::Varchar(length) => Self::new(Kind::Text, length),
+            ColumnType::Text => Self::new(Kind::Text, LONG),
+            ColumnType::Binary(length) | ColumnType::VarBinary(length) => Self::binary(length),
+            ColumnType::Blob => Self::binary(LONG),
             ColumnType::Enum => {
                 let longest = column.enum_values.iter().map(label).max().unwrap_or(0);
                 Self::new(Kind::Text, longest)
@@ -103,6 +124,7 @@ impl Shape {
         };
         Some(Self {
             column: Some(column.clone()),
+            is_fixed: matches!(column.col_type, ColumnType::Char(_) | ColumnType::Binary(_)),
             ..shape
         })
     }
@@ -111,6 +133,7 @@ impl Shape {
     fn computed(self) -> Self {
         Self {
             column: None,
+            is_fixed: false,
             ..self
         }
     }
@@ -157,6 +180,19 @@ impl Shape {
         }
     }
 
+    /// Whether a function of strings takes the values for binary strings.
+    fn is_binary(&self) -> bool {
+        matches!(self.kind, Kind::Bits | Kind::Binary { literal: false })
+    }
+
+    /// Bytes of a value in a binary string.
+    fn byte_length(&self) -> u32 {
+        match self.kind {
+            Kind::Text => self.length.saturating_mul(CHARACTER_BYTES).min(LONG),
+            _ => self.text_length(),
+        }
+    }
+
     /// Characters of a value in a string.
     fn text_length(&self) -> u32 {
         match self.kind {
@@ -183,15 +219,28 @@ impl Shape {
             }
             _ => self.length <= INT_LENGTH,
         };
-        let is_string = matches!(
+        let is_binary = matches!(
             inferred,
-            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Enum | ColumnType::Set
+            ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
         );
+        let is_string = is_binary || inferred.is_text_like();
         match self.kind {
             Kind::Null if inferred == ColumnType::BigInt => Some(ColumnType::VarBinary(0)),
-            Kind::Text if is_string && self.length <= MAX_CHARACTERS => {
-                (self.length > 0).then_some(ColumnType::Varchar(self.length))
+            Kind::Text | Kind::Binary { .. } if self.length == 0 => None,
+            Kind::Text if is_string && self.is_fixed => Some(ColumnType::Char(self.length)),
+            Kind::Binary { .. } if is_string && self.is_fixed && self.length <= 255 => {
+                Some(ColumnType::Binary(self.length))
             }
+            Kind::Text if is_string => Some(if self.length <= MAX_CHARACTERS {
+                ColumnType::Varchar(self.length)
+            } else {
+                ColumnType::Text
+            }),
+            Kind::Binary { .. } if is_string => Some(if self.length <= MAX_BYTES {
+                ColumnType::VarBinary(self.length)
+            } else {
+                ColumnType::Blob
+            }),
             Kind::Integer { unsigned } if inferred.is_integer() => Some(match unsigned {
                 false if is_small => ColumnType::Int,
                 true if is_small => ColumnType::IntUnsigned,
@@ -245,12 +294,16 @@ fn common(shapes: Vec<Option<Shape>>) -> Option<Shape> {
     let values: Vec<_> = shapes.iter().filter(|s| s.kind != Kind::Null).collect();
     let first = values.first()?;
     let longest = values.iter().map(|s| s.length).max()?;
-    if values.iter().any(|s| s.kind == Kind::Text) {
-        // Bits next to a string are bytes.
-        return (!values.iter().any(|s| s.kind == Kind::Bits)).then(|| {
-            let length = values.iter().map(|s| s.text_length()).max().unwrap_or(0);
-            Shape::new(Kind::Text, length)
-        });
+    let is_string = |s: &&Shape| matches!(s.kind, Kind::Text | Kind::Binary { .. });
+    let has_strings = values.iter().any(is_string);
+    let has_bits = values.iter().any(|s| s.kind == Kind::Bits);
+    let has_moments = values.iter().any(|s| s.kind == Kind::Moment);
+    // Bits next to a string or a date are bytes.
+    if has_strings || (has_bits && has_moments) {
+        let has_text = values.iter().any(|s| s.kind == Kind::Text);
+        return Some(joined_with(&values, has_text, |lengths| {
+            lengths.max().unwrap_or(0)
+        }));
     }
     if !values.iter().all(|s| s.is_exact_number()) {
         return None;
@@ -273,6 +326,26 @@ fn common(shapes: Vec<Option<Shape>>) -> Option<Shape> {
         return Some(Shape::new(Kind::Decimal { scale }, whole + scale));
     }
     Some(Shape::new(Kind::Integer { unsigned }, longest))
+}
+
+/// A string made of `parts`: binary if one of them is, where a literal is none next to text.
+/// `length` works out how long it is from the lengths of the parts.
+fn joined_with(
+    parts: &[&Shape],
+    has_text: bool,
+    length: impl Fn(&mut dyn Iterator<Item = u32>) -> u32,
+) -> Shape {
+    let is_literal = |s: &&Shape| s.kind == Kind::Binary { literal: true };
+    let is_binary =
+        parts.iter().any(|s| s.is_binary()) || (!has_text && parts.iter().any(is_literal));
+    if is_binary {
+        Shape::binary(length(&mut parts.iter().map(|s| s.byte_length())))
+    } else {
+        Shape::new(
+            Kind::Text,
+            length(&mut parts.iter().map(|s| s.text_length())),
+        )
+    }
 }
 
 fn arithmetic(op: BinaryOp, left: &Shape, right: &Shape) -> Option<Shape> {
@@ -369,7 +442,12 @@ impl Shapes<'_> {
                 }
                 columns
                     .into_iter()
-                    .map(|(name, shapes)| (name, common(shapes).filter(|s| s.kind != Kind::Bits)))
+                    .map(|(name, shapes)| {
+                        let mut values = shapes.iter().flatten().filter(|s| s.kind != Kind::Null);
+                        let is_fixed = values.all(|s| s.is_fixed);
+                        let shape = common(shapes).filter(|s| s.kind != Kind::Bits);
+                        (name, shape.map(|s| Shape { is_fixed, ..s }))
+                    })
                     .collect()
             }
         }
@@ -397,6 +475,14 @@ impl Shapes<'_> {
                 Some(Shape::new(Kind::Decimal { scale }, digits(text)))
             }
             ExprKind::StrLit(text) => Some(Shape::new(Kind::Text, text.chars().count() as u32)),
+            ExprKind::HexLit(bytes) => Some(Shape::new(
+                Kind::Binary { literal: true },
+                bytes.len() as u32,
+            )),
+            ExprKind::UnaryBinary(inner) => Some(Shape::binary(self.of(inner)?.byte_length())),
+            ExprKind::ConvertUsing { expr, .. } => {
+                Some(Shape::new(Kind::Text, self.text_of(expr)?))
+            }
             ExprKind::BoolLit(_)
             | ExprKind::Not(_)
             | ExprKind::IsNull { .. }
@@ -457,6 +543,8 @@ impl Shapes<'_> {
             }
             ExprKind::Cast { expr, target } => match target {
                 CastType::Char(Some(length)) => Some(Shape::new(Kind::Text, *length)),
+                CastType::Binary(Some(length)) => Some(Shape::binary(*length)),
+                CastType::Binary(None) => Some(Shape::binary(self.of(expr)?.byte_length())),
                 CastType::Char(None) => Some(Shape::new(Kind::Text, self.text_of(expr)?)),
                 CastType::Signed => Some(Shape::integer(19, false)),
                 CastType::Unsigned => Some(Shape::integer(20, true)),
@@ -542,7 +630,21 @@ impl Shapes<'_> {
             _ => None,
         };
         let text = |length: u32| Some(Shape::new(Kind::Text, length));
-        let same_text = || text(self.text_of(args.first()?)?);
+        // A string of this length that is binary if the first argument is.
+        let like_first = |length: &dyn Fn(u32) -> Option<u32>| {
+            let first = first()?;
+            if first.is_binary() {
+                Some(Shape::binary(length(first.byte_length())?))
+            } else {
+                text(length(first.text_length())?)
+            }
+        };
+        let joined = |length: &dyn Fn(&mut dyn Iterator<Item = u32>) -> u32| {
+            let parts = self.all(args).into_iter().collect::<Option<Vec<_>>>()?;
+            let has_text = parts.iter().any(|s| s.kind == Kind::Text);
+            let parts: Vec<_> = parts.iter().collect();
+            Some(joined_with(&parts, has_text, length))
+        };
         let at_most =
             |length: u32, i: usize| constant(i).map_or(length, |n| length.min(n.max(0) as u32));
         match name.as_str() {
@@ -558,7 +660,8 @@ impl Shapes<'_> {
             }
             "IF" => common(self.all(args.get(1..)?)),
             "NULLIF" => Some(first()?.computed()).filter(|s| s.kind != Kind::Year),
-            "ELT" => common(self.all(args.get(1..)?)).filter(|s| s.kind == Kind::Text),
+            "ELT" => common(self.all(args.get(1..)?))
+                .filter(|s| matches!(s.kind, Kind::Text | Kind::Binary { .. })),
             "DIV" => {
                 let [left, right] = &self.all(args)[..] else {
                     return None;
@@ -606,29 +709,51 @@ impl Shapes<'_> {
             "XOR" | "ISNULL" | "IS TRUE" | "IS FALSE" => {
                 Some(Shape::new(Kind::Integer { unsigned: false }, 1))
             }
-            "CONCAT" => {
-                let lengths: Option<Vec<u32>> = args.iter().map(|e| self.text_of(e)).collect();
-                text(lengths?.iter().sum())
-            }
-            "CONCAT_WS" => {
-                let lengths: Option<Vec<u32>> = args.iter().map(|e| self.text_of(e)).collect();
-                let (separator, values) = lengths.as_ref()?.split_first()?;
-                let between = values.len().saturating_sub(1) as u32;
-                text(values.iter().sum::<u32>() + separator * between)
-            }
+            "CONCAT" => joined(&|lengths| lengths.fold(0, |sum, n| (sum + n).min(LONG))),
+            "CONCAT_WS" => joined(&|lengths| {
+                let separator = lengths.next().unwrap_or(0);
+                let between = args.len().saturating_sub(2) as u32;
+                let values = lengths.fold(0, |sum, n| (sum + n).min(LONG));
+                values.saturating_add(separator.saturating_mul(between))
+            }),
             "UPPER" | "UCASE" | "LOWER" | "LCASE" | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE"
-            | "SUBSTRING_INDEX" => same_text(),
-            "LEFT" | "RIGHT" => text(at_most(self.text_of(args.first()?)?, 1)),
-            "SUBSTRING" | "SUBSTR" | "MID" => {
-                let whole = self.text_of(args.first()?)?;
+            | "SUBSTRING_INDEX" => like_first(&Some),
+            "LEFT" | "RIGHT" => like_first(&|whole| Some(at_most(whole, 1))),
+            "SUBSTRING" | "SUBSTR" | "MID" => like_first(&|whole| {
                 let rest = match constant(1) {
                     Some(from @ 1..) => whole.saturating_sub((from - 1).min(whole.into()) as u32),
                     Some(from) => whole.min(from.unsigned_abs() as u32),
                     None => whole,
                 };
-                text(at_most(rest, 2))
+                Some(at_most(rest, 2))
+            }),
+            "LPAD" | "RPAD" => match constant(1) {
+                Some(length) => like_first(&|_| u32::try_from(length).ok()),
+                None => like_first(&|_| Some(LONG)),
+            },
+            // MySQL counts on a replacement of at least two characters for each one.
+            "REPLACE" => joined(&|lengths| {
+                let whole = lengths.next().unwrap_or(0);
+                let more = lengths.nth(1).unwrap_or(0).saturating_sub(2);
+                whole.saturating_mul(more.saturating_add(1)).min(LONG)
+            }),
+            "INSERT" => {
+                let parts = [first()?, self.of(args.get(3)?)?];
+                let is_text = parts.iter().any(|s| s.kind == Kind::Text);
+                Some(joined_with(&[&parts[0], &parts[1]], is_text, |lengths| {
+                    lengths.sum()
+                }))
             }
-            "LPAD" | "RPAD" => text(u32::try_from(constant(1)?).ok()?),
+            "HEX" => {
+                let shape = first()?;
+                text(match shape.kind {
+                    Kind::Text | Kind::Binary { .. } | Kind::Moment => {
+                        shape.byte_length().saturating_mul(2)
+                    }
+                    _ => 16,
+                })
+            }
+            "UNHEX" => Some(Shape::binary(first()?.byte_length().div_ceil(2))),
             _ => None,
         }
     }

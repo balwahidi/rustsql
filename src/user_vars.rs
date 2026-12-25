@@ -42,8 +42,8 @@ impl UserVars {
         collation: DerivedCollation,
         connection: Collation,
     ) {
-        let is_binary = collation.collation == Collation::Binary
-            && collation.coercibility < Coercibility::Numeric;
+        let is_binary =
+            collation.collation == Collation::Binary && collation.coercibility.is_string();
         let text = DerivedCollation::new(connection, Coercibility::Coercible);
         let (value, collation) = match value {
             Value::Null => (Value::Null, text),

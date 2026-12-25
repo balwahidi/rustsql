@@ -200,7 +200,30 @@ fn validate_slotted_layout(
     Ok((count, fe))
 }
 
+#[inline]
 fn read_slot(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    cell_count: usize,
+    free_end: usize,
+    idx: usize,
+) -> Result<(usize, usize), StorageError> {
+    let pos = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+    if idx < cell_count
+        && let Some(&[a, b, c, d]) = page.get(pos..pos + SLOT_SIZE)
+    {
+        let offset = usize::from(u16::from_le_bytes([a, b]));
+        let len = usize::from(u16::from_le_bytes([c, d]));
+        if offset >= free_end && offset + len <= PAGE_SIZE {
+            return Ok((offset, len));
+        }
+    }
+    read_bad_slot(page, page_id, cell_count, free_end, idx)
+}
+
+/// Says what is wrong with a slot.
+#[cold]
+fn read_bad_slot(
     page: &[u8; PAGE_SIZE],
     page_id: u32,
     cell_count: usize,
@@ -261,6 +284,12 @@ fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
     if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
         let (x, y) = (u64::from_be_bytes(*x), u64::from_be_bytes(*y));
         if x != y {
+            return x.cmp(&y);
+        }
+    } else if let (Some(x), Some(y)) = (a.first_chunk::<4>(), b.first_chunk::<4>()) {
+        // Such as an `INT`.
+        let (x, y) = (u32::from_be_bytes(*x), u32::from_be_bytes(*y));
+        if x != y || (a.len() == 4 && b.len() == 4) {
             return x.cmp(&y);
         }
     }
@@ -891,6 +920,23 @@ fn branch_child(
     Ok(parse_internal_cell(&page[off..off + len], page_id)?.right_child)
 }
 
+/// How the key of an internal cell compares with `target`.
+#[inline]
+fn compare_internal_cell(
+    cell: &[u8],
+    page_id: u32,
+    target: ShortKey<'_>,
+) -> Result<Ordering, StorageError> {
+    // The length of a key with a tail has another bit set, so it is not that of `key`.
+    if let Some((&[a, b, c, d, e, f], key)) = cell.split_first_chunk::<6>()
+        && usize::from(u16::from_le_bytes([a, b])) == key.len()
+        && u32::from_le_bytes([c, d, e, f]) != INVALID_PAGE_ID
+    {
+        return Ok(compare_keys(key, target.0));
+    }
+    parse_internal_cell(cell, page_id).map(|cell| cell.key.compare(target))
+}
+
 /// Finds the child branch index in an internal page whose `PageHeader` was already decoded.
 fn search_internal_branch_with_header(
     page: &[u8; PAGE_SIZE],
@@ -907,8 +953,7 @@ fn search_internal_branch_with_header(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let (off, len) = read_slot(page, page_id, count, fe, mid)?;
-        let cell = parse_internal_cell(&page[off..off + len], page_id)?;
-        if cell.key.compare(target_key).is_le() {
+        if compare_internal_cell(&page[off..off + len], page_id, target_key)?.is_le() {
             lo = mid + 1;
         } else {
             hi = mid;

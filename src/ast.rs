@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::catalog::{GeneratedStorage, IndexExtra, IndexKind, OnDeleteAction};
+use crate::catalog::{GeneratedStorage, IndexExtra, IndexKind, NamedCollation, OnDeleteAction};
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::types::{ColumnType, Value};
@@ -93,12 +93,14 @@ pub enum Statement<'a> {
     CreateDatabase {
         if_not_exists: bool,
         name: Ident<'a>,
-        collation: Option<Collation>,
+        collation: Option<NamedCollation>,
+        warnings: Vec<(u16, &'static str)>,
     },
     AlterDatabase {
         name: Option<Ident<'a>>,
         /// `None` keeps the collation.
-        collation: Option<Collation>,
+        collation: Option<NamedCollation>,
+        warnings: Vec<(u16, &'static str)>,
     },
     DropDatabase {
         if_exists: bool,
@@ -615,15 +617,12 @@ impl LimitParam {
                     .get(idx)
                     .ok_or_else(|| SqlError::unbound_placeholder(Some(span)))?;
                 match val {
-                    Value::TinyInt(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
-                    Value::Int(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
-                    Value::BigInt(n) => {
-                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
-                    }
+                    Value::Null => Ok(0),
+                    Value::TinyInt(n) => limit_from(i64::from(*n), span),
+                    Value::SmallInt(n) => limit_from(i64::from(*n), span),
+                    Value::Int(n) => limit_from(i64::from(*n), span),
+                    Value::BigInt(n) => limit_from(*n, span),
+                    Value::UInt(n) => Ok(usize::try_from(*n).unwrap_or(usize::MAX)),
                     Value::Decimal(d) if d.scale() == 0 && !d.is_negative() => {
                         usize::try_from(d.to_i128_rounded())
                             .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
@@ -654,6 +653,10 @@ impl LimitParam {
             }
         }
     }
+}
+
+fn limit_from(number: i64, span: Span) -> Result<usize, SqlError> {
+    usize::try_from(number).map_err(|_| SqlError::negative_limit(span))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -910,17 +913,10 @@ pub struct CheckConstraintAst<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineForeignKeyAst<'a> {
-    pub ref_table: QualifiedTable<'a>,
-    pub ref_column: Ident<'a>,
-    pub on_delete: OnDeleteAction,
-    pub on_update: OnDeleteAction,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyAst<'a> {
     pub name: Option<Ident<'a>>,
+    /// `FOREIGN KEY index_name (...)`: a name for the index that the key gets.
+    pub index_name: Option<Ident<'a>>,
     pub columns: Vec<Ident<'a>>,
     pub ref_table: QualifiedTable<'a>,
     pub ref_columns: Vec<Ident<'a>>,
@@ -949,6 +945,13 @@ pub enum IndexKeyPartAst<'a> {
     },
 }
 
+/// A column of a primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyPart<'a> {
+    pub name: Ident<'a>,
+    pub prefix_len: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDefAst<'a> {
     pub name: Ident<'a>,
@@ -968,9 +971,10 @@ pub struct ColumnDefAst<'a> {
     pub on_update_now: Option<u8>,
     pub invisible: bool,
     pub comment: String,
-    pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
     pub collation: Option<Collation>,
+    /// `CHARACTER SET utf8mb4` without a collation.
+    pub is_utf8mb4: bool,
     pub zerofill: bool,
     pub display_width: Option<u8>,
     pub enum_values: Vec<String>,
@@ -999,7 +1003,7 @@ pub struct CreateTableStmt<'a> {
     pub temporary: bool,
     pub table: QualifiedTable<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
-    pub table_pk: Vec<Ident<'a>>,
+    pub table_pk: Vec<PrimaryKeyPart<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
     pub check_constraints: Vec<CheckConstraintAst<'a>>,
@@ -1010,6 +1014,8 @@ pub struct CreateTableStmt<'a> {
     pub primary_extra: IndexExtra,
     pub comment: String,
     pub legacy_collation: Option<&'static str>,
+    /// `CHARACTER SET utf8mb4` without a collation.
+    pub is_utf8mb4: bool,
     /// `[IGNORE | REPLACE] [AS] query`.
     pub source: Option<Box<CreateSource<'a>>>,
     /// Warnings about the statement's text.
@@ -1097,7 +1103,7 @@ pub enum AlterTableAction<'a> {
         visible: bool,
     },
     AddPrimaryKey {
-        columns: Vec<Ident<'a>>,
+        columns: Vec<PrimaryKeyPart<'a>>,
         span: Span,
         extra: IndexExtra,
     },
@@ -1107,6 +1113,11 @@ pub enum AlterTableAction<'a> {
     RenameIndex {
         old: Ident<'a>,
         new: Ident<'a>,
+    },
+    /// `ALTER INDEX name {VISIBLE | INVISIBLE}`
+    SetIndexVisibility {
+        name: Ident<'a>,
+        visible: bool,
     },
     AddColumn(ColumnDefAst<'a>),
     DropColumn(Ident<'a>),
@@ -1682,7 +1693,7 @@ pub enum ExprKind<'a> {
     },
     Collate {
         expr: Box<Expr<'a>>,
-        collation: Collation,
+        collation: NamedCollation,
     },
     ConvertUsing {
         expr: Box<Expr<'a>>,
@@ -2263,14 +2274,11 @@ impl CheckConstraintAst<'_> {
     }
 }
 
-impl InlineForeignKeyAst<'_> {
-    pub fn into_owned(self) -> InlineForeignKeyAst<'static> {
-        InlineForeignKeyAst {
-            ref_table: self.ref_table.into_owned(),
-            ref_column: self.ref_column.into_owned(),
-            on_delete: self.on_delete,
-            on_update: self.on_update,
-            span: self.span,
+impl PrimaryKeyPart<'_> {
+    pub fn into_owned(self) -> PrimaryKeyPart<'static> {
+        PrimaryKeyPart {
+            name: self.name.into_owned(),
+            prefix_len: self.prefix_len,
         }
     }
 }
@@ -2279,6 +2287,7 @@ impl ForeignKeyAst<'_> {
     pub fn into_owned(self) -> ForeignKeyAst<'static> {
         ForeignKeyAst {
             name: self.name.map(Ident::into_owned),
+            index_name: self.index_name.map(Ident::into_owned),
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             ref_table: self.ref_table.into_owned(),
             ref_columns: self
@@ -2355,7 +2364,6 @@ impl ColumnDefAst<'_> {
             default_expr: self.default_expr.map(|d| Box::new(d.into_owned())),
             on_update_now: self.on_update_now,
             comment: self.comment,
-            references: self.references.map(InlineForeignKeyAst::into_owned),
             checks: self
                 .checks
                 .into_iter()
@@ -2367,6 +2375,7 @@ impl ColumnDefAst<'_> {
             enum_values: self.enum_values,
             float_scale: self.float_scale,
             legacy_collation: self.legacy_collation,
+            is_utf8mb4: self.is_utf8mb4,
             unsigned_number: self.unsigned_number,
             invisible: self.invisible,
             generated: self.generated.map(GeneratedColAst::into_owned),
@@ -2403,7 +2412,11 @@ impl CreateTableStmt<'_> {
                 .map(ColumnDefAst::into_owned)
                 .collect(),
             like: self.like.map(QualifiedTable::into_owned),
-            table_pk: self.table_pk.into_iter().map(Ident::into_owned).collect(),
+            table_pk: self
+                .table_pk
+                .into_iter()
+                .map(PrimaryKeyPart::into_owned)
+                .collect(),
             table_indexes: self
                 .table_indexes
                 .into_iter()
@@ -2424,6 +2437,7 @@ impl CreateTableStmt<'_> {
             primary_extra: self.primary_extra,
             comment: self.comment,
             legacy_collation: self.legacy_collation,
+            is_utf8mb4: self.is_utf8mb4,
             source: self.source.map(|source| {
                 Box::new(CreateSource {
                     mode: source.mode,
@@ -2461,7 +2475,10 @@ impl AlterTableAction<'_> {
                 span,
                 extra,
             } => AlterTableAction::AddPrimaryKey {
-                columns: columns.into_iter().map(Ident::into_owned).collect(),
+                columns: columns
+                    .into_iter()
+                    .map(PrimaryKeyPart::into_owned)
+                    .collect(),
                 span,
                 extra,
             },
@@ -2470,6 +2487,10 @@ impl AlterTableAction<'_> {
             Self::RenameIndex { old, new } => AlterTableAction::RenameIndex {
                 old: old.into_owned(),
                 new: new.into_owned(),
+            },
+            Self::SetIndexVisibility { name, visible } => AlterTableAction::SetIndexVisibility {
+                name: name.into_owned(),
+                visible,
             },
             Self::AddColumn(c) => AlterTableAction::AddColumn(c.into_owned()),
             Self::DropColumn(i) => AlterTableAction::DropColumn(i.into_owned()),
@@ -3022,14 +3043,21 @@ impl Statement<'_> {
                 if_not_exists,
                 name,
                 collation,
+                warnings,
             } => Statement::CreateDatabase {
                 if_not_exists,
                 name: name.into_owned(),
                 collation,
+                warnings,
             },
-            Self::AlterDatabase { name, collation } => Statement::AlterDatabase {
+            Self::AlterDatabase {
+                name,
+                collation,
+                warnings,
+            } => Statement::AlterDatabase {
                 name: name.map(Ident::into_owned),
                 collation,
+                warnings,
             },
             Self::DropDatabase { if_exists, name } => Statement::DropDatabase {
                 if_exists,

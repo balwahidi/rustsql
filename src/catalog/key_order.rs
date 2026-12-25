@@ -3,9 +3,9 @@
 use super::{ColumnType, IndexDef, IndexKeyPart, TableSchema};
 
 impl TableSchema {
-    /// Positions in `indexes` in the order that MySQL lists them in: unique keys before others,
-    /// among them those without `NULL`s first, then those on whole columns, then those that are
-    /// not computed. Full-text keys come last.
+    /// Positions in `indexes` in the order that MySQL lists them in: a primary key on prefixes of
+    /// columns, then unique keys before others, among them those without `NULL`s first, then those
+    /// on whole columns, then those that are not computed. Full-text keys come last.
     pub fn key_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.indexes.len()).collect();
         order.sort_by_cached_key(|&i| self.key_rank(&self.indexes[i]));
@@ -30,11 +30,12 @@ impl TableSchema {
             return None;
         }
         let first = self.key_order().into_iter().next()?;
-        let plain = (false, false, false, false, false);
-        (self.key_rank(&self.indexes[first]) == plain).then_some(first)
+        let plain = (true, false, false, false, false, false);
+        let rank = self.key_rank(&self.indexes[first]);
+        (self.indexes[first].is_primary() || rank == plain).then_some(first)
     }
 
-    fn key_rank(&self, key: &IndexDef) -> (bool, bool, bool, bool, bool) {
+    fn key_rank(&self, key: &IndexDef) -> (bool, bool, bool, bool, bool, bool) {
         let has = |test: &dyn Fn(&IndexKeyPart) -> bool| key.key_parts.iter().any(test);
         let is_nullable = |part: &IndexKeyPart| match part {
             IndexKeyPart::Column { col_idx, .. } => !self.columns[*col_idx].not_null,
@@ -61,6 +62,7 @@ impl TableSchema {
             IndexKeyPart::Expr { .. } => true,
         };
         (
+            !key.is_primary(),
             key.is_fulltext(),
             !key.unique,
             key.unique && has(&is_nullable),

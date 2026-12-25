@@ -1297,9 +1297,14 @@ pub fn sanitize_sql_for_processlist_with_mode(
     use crate::lexer::{Lexer, TokenKind};
 
     let might_have_secret = |text: &str| {
-        text.as_bytes()
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"))
+        // This looks at every byte of every statement.
+        let bytes = text.as_bytes();
+        bytes.iter().enumerate().any(|(at, &first)| {
+            matches!(first, b'i' | b'I' | b'p' | b'P')
+                && bytes[at..].first_chunk::<8>().is_some_and(|word| {
+                    word.eq_ignore_ascii_case(b"identifi") || word.eq_ignore_ascii_case(b"password")
+                })
+        })
     };
     if !might_have_secret(sql) {
         return Cow::Borrowed(sql);
@@ -1707,6 +1712,13 @@ impl Drop for CancelGuard {
 impl CancelRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn has_connection(&self, connection_id: u32) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&connection_id)
     }
 
     /// Registers `connection_id` with minimal metadata and returns an RAII `CancelGuard`.

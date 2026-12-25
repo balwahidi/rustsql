@@ -237,19 +237,38 @@ pub struct PageFlush {
     pages: Vec<(u32, PageRef)>,
     page0: Option<Box<[u8; PAGE_SIZE]>>,
     writer: Box<dyn PageWriter>,
+    /// What Page 0 was before `page0` was made, and whether it had to be written.
+    before: Option<(Superblock, bool)>,
 }
 
 impl PageFlush {
     /// Writes the pages in ascending order, then Page 0, and syncs them.
+    ///
+    /// [`StorageError::DiskFull`]: there was no room for one of the pages. Page 0 is as before and the
+    /// log still has all of them, so this can be tried again after [`Pager::cancel_flush`].
     pub fn write(&mut self) -> Result<(), StorageError> {
         for (page_id, page) in &self.pages {
-            self.writer.write_page(*page_id, page)?;
+            self.writer
+                .write_page(*page_id, page)
+                .map_err(|err| match err {
+                    StorageError::Io(err) if is_disk_full(&err) => {
+                        StorageError::DiskFull(err.to_string())
+                    }
+                    err => err,
+                })?;
         }
         if let Some(page0) = &self.page0 {
             self.writer.write_page(0, page0)?;
         }
         self.writer.sync()
     }
+}
+
+fn is_disk_full(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 /// Immutable reference-counted page image shared between the page cache and read views.
@@ -361,9 +380,12 @@ impl PageVersions {
     }
 }
 
-/// Hashes a page id for the sparse slot table of read views (one multiply instead of SipHash).
+/// Hashes a page id (one multiply instead of SipHash).
 #[derive(Default)]
-struct PageIdHasher(u64);
+pub struct PageIdHasher(u64);
+
+pub type PageMap<T> = HashMap<u32, T, BuildHasherDefault<PageIdHasher>>;
+pub type PageSet = HashSet<u32, BuildHasherDefault<PageIdHasher>>;
 
 impl Hasher for PageIdHasher {
     fn finish(&self) -> u64 {
@@ -386,7 +408,7 @@ enum PageSlots {
     /// Direct-indexed table for the main cache; bounded by `total_pages`.
     Dense(Vec<u32>),
     /// Read views touch few pages, so opening one must not cost memory per database page.
-    Sparse(HashMap<u32, u32, BuildHasherDefault<PageIdHasher>>),
+    Sparse(PageMap<u32>),
 }
 
 impl PageSlots {
@@ -566,6 +588,17 @@ impl Drop for FilePageStore {
     }
 }
 
+/// Fills `buf` from the bytes at `offset`, with one system call where the system has it.
+fn read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset);
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+}
+
 impl PageStore for FilePageStore {
     fn page_count(&self) -> Result<u32, StorageError> {
         let len = self.db_file.metadata()?.len();
@@ -590,17 +623,15 @@ impl PageStore for FilePageStore {
 
     fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
         let offset = u64::from(page_id) * PAGE_SIZE as u64;
-        let end = offset + PAGE_SIZE as u64;
-        let file_len = self.db_file.metadata()?.len();
-        if end > file_len {
-            return Err(StorageError::TruncatedFile {
-                actual_bytes: file_len,
-                expected_min_bytes: end,
-            });
+        match read_exact_at(&mut self.db_file, buf, offset) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(StorageError::TruncatedFile {
+                    actual_bytes: self.db_file.metadata()?.len(),
+                    expected_min_bytes: offset + PAGE_SIZE as u64,
+                })
+            }
+            read => Ok(read?),
         }
-        self.db_file.seek(SeekFrom::Start(offset))?;
-        self.db_file.read_exact(buf)?;
-        Ok(())
     }
 
     fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
@@ -976,6 +1007,7 @@ impl Pager {
         }
 
         debug_assert!(!self.frames.is_empty());
+        let mut is_full = false;
         let mut spared = 0;
         loop {
             if self.clock_hand >= self.frames.len() {
@@ -989,20 +1021,27 @@ impl Pager {
             }
 
             let old_pid = self.frames[h].page_id;
-            if self.frames[h].dirty && self.flushing {
+            if self.frames[h].dirty && !self.flushing && !is_full {
+                match self.store.write_page(old_pid, &self.frames[h].data) {
+                    Ok(()) => {
+                        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+                        self.stats.dirty_evictions.fetch_add(1, Ordering::Relaxed);
+                        self.frames[h].dirty = false;
+                        self.dirty_count -= 1;
+                    }
+                    Err(StorageError::Io(err)) if is_disk_full(&err) => is_full = true,
+                    Err(err) => return Err(err),
+                }
+            }
+            if self.frames[h].dirty {
                 spared += 1;
                 self.clock_hand = (h + 1) % self.frames.len();
                 if spared > self.frames.len() {
-                    // Nothing else is left: keep more pages than usual until the flush is over.
+                    // Nothing else is left: keep more pages than usual until the flush is over, or
+                    // until there is room on the disk.
                     return Ok(self.push_frame(page_id, data, since_epoch, dirty));
                 }
                 continue;
-            }
-            if self.frames[h].dirty {
-                self.store.write_page(old_pid, &self.frames[h].data)?;
-                self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
-                self.stats.dirty_evictions.fetch_add(1, Ordering::Relaxed);
-                self.dirty_count -= 1;
             }
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             self.page_slots.clear_slot(old_pid);
@@ -1046,14 +1085,15 @@ impl Pager {
         let page = if let Some(shared) = self.store.read_page_shared(page_id) {
             shared?
         } else {
-            let mut buf = Box::new([0u8; PAGE_SIZE]);
+            let mut page = PageRef::new([0u8; PAGE_SIZE]);
+            let buf = Arc::get_mut(&mut page).expect("nobody else has it yet");
             self.store
-                .read_page(page_id, &mut buf)
+                .read_page(page_id, buf)
                 .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
             self.stats.disk_reads.fetch_add(1, Ordering::Relaxed);
-            verify_page(&buf, page_id)
+            verify_page(buf, page_id)
                 .inspect_err(|err| crate::log::storage_error(&err.to_string()))?;
-            PageRef::from(buf)
+            page
         };
 
         let idx = self.insert_frame(page_id, page, 0, false)?;
@@ -1375,6 +1415,28 @@ impl Pager {
         Ok(())
     }
 
+    /// Marks in the database file that its accounts are in a file next to it. Page 0 stays as the
+    /// last checkpoint left it otherwise, and only its first sector changes, so that a crash cannot
+    /// tear it.
+    pub(crate) fn note_accounts(&mut self) -> Result<(), StorageError> {
+        if self.superblock.has_accounts {
+            return Ok(());
+        }
+        self.superblock.has_accounts = true;
+        if self.flushing {
+            // Page 0 is being written. The next checkpoint writes the mark.
+            self.superblock_dirty = true;
+            return Ok(());
+        }
+        let mut page0 = Box::new([0u8; PAGE_SIZE]);
+        self.store.read_page(0, &mut page0)?;
+        Superblock::decode_without_size_check(&page0)?;
+        Superblock::mark_accounts(&mut page0);
+        self.store.write_page(0, &page0)?;
+        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+        self.store.sync_all()
+    }
+
     /// Publishes an already WAL-synced transaction's dirty pages and updated Superblock into
     /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(
@@ -1385,7 +1447,9 @@ impl Pager {
         let old_total_pages = self.superblock.total_pages;
         let newest_view = self.versions.newest_active();
         if let Some(sb) = superblock {
-            self.superblock = sb;
+            // The mark can be younger than the transaction.
+            let has_accounts = self.superblock.has_accounts || sb.has_accounts;
+            self.superblock = Superblock { has_accounts, ..sb };
             self.superblock_dirty = true;
             self.stats
                 .total_pages
@@ -1452,12 +1516,14 @@ impl Pager {
             .map(|frame| (frame.page_id, Arc::clone(&frame.data)))
             .collect();
         pages.sort_unstable_by_key(|(pid, _)| *pid);
+        let before = checkpoint_lsn.map(|_| (self.superblock, self.superblock_dirty));
         let page0 = checkpoint_lsn.and_then(|lsn| self.next_page0(lsn, !pages.is_empty()));
         self.flushing = true;
         Ok(Some(PageFlush {
             pages,
             page0,
             writer,
+            before,
         }))
     }
 
@@ -1482,6 +1548,16 @@ impl Pager {
         let written = flush.pages.len() as u64 + u64::from(flush.page0.is_some());
         self.stats.disk_writes.fetch_add(written, Ordering::Relaxed);
         self.publish_cache_gauges();
+    }
+
+    /// Takes back what [`Self::start_flush`] began, after a [`StorageError::DiskFull`]. All pages stay
+    /// dirty. Nothing may have been published since then if Page 0 was to follow them.
+    pub fn cancel_flush(&mut self, flush: &PageFlush) {
+        self.flushing = false;
+        if let Some((superblock, dirty)) = flush.before {
+            self.superblock = superblock;
+            self.superblock_dirty = dirty;
+        }
     }
 
     /// Page 0 as a checkpoint at `checkpoint_lsn` writes it, or `None` when it stays as it is.

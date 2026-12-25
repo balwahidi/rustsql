@@ -105,6 +105,7 @@ fn eval(
     let expr = parsed(sql)?;
     let _guard = stmt_env::enter(StmtEnv {
         stored_expression: true,
+        in_query: false,
         ..stmt_env::get()
     });
     let value = eval_expr_inner(
@@ -149,7 +150,7 @@ fn context(config: &SessionConfig) -> EvalCtx<'_> {
         user_vars: None,
         dml_target_db: None,
         live_database: None,
-        database_collation: Collation::Utf8mb40900AiCi,
+        database_collation: Collation::Utf8mb40900AiCi.into(),
         spill_arena: None,
         trigger_rows: None,
         text_rows: None,
@@ -392,13 +393,12 @@ fn varies(schema: &TableSchema, sql: &str, env: StmtEnv) -> bool {
     if env.div_increment != StmtEnv::DEFAULT.div_increment && sql.contains('/') {
         return true;
     }
-    if env.week_format != StmtEnv::DEFAULT.week_format && sql.to_ascii_uppercase().contains("WEEK")
-    {
-        return true;
-    }
     let Ok(expr) = parsed(sql) else {
         return true;
     };
+    if env.week_format != StmtEnv::DEFAULT.week_format && uses_week_format(&expr) {
+        return true;
+    }
     schema
         .columns
         .iter()
@@ -407,6 +407,23 @@ fn varies(schema: &TableSchema, sql: &str, env: StmtEnv) -> bool {
             (env.tz_offset_us != 0 && col.col_type == ColumnType::Timestamp)
                 || column_varies(schema, col, env)
         })
+}
+
+/// `EXTRACT(WEEK FROM d)`, and a `WEEK(d)` that was stored without a mode: the parser adds one.
+fn uses_week_format(expr: &Expr<'_>) -> bool {
+    let mut found = match &expr.kind {
+        ExprKind::FuncCall { name, args } => match args.as_slice() {
+            [_] => name.eq_ignore_ascii_case("WEEK"),
+            [unit, _] => {
+                name.eq_ignore_ascii_case("EXTRACT")
+                    && matches!(&unit.kind, ExprKind::StrLit(unit) if unit == "WEEK")
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    scan::for_each_operand(expr, &mut |e| found = found || uses_week_format(e));
+    found
 }
 
 /// Whether `col` is computed when it is read, with another value than with the default settings.

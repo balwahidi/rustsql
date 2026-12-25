@@ -37,16 +37,30 @@ impl<'e> Concat<'e> {
             let derived = env.collation(e).ok()?;
             Some(derived.collation)
         };
+        let is_sorted = *distinct || !order_by.is_empty();
         let parts = exprs
             .iter()
             .map(|e| {
-                let node = compiler.string_operand(e, compiler.node(e)?, false);
+                let mut node = compiler.string_operand(e, compiler.node(e)?, false);
+                if let Node::TimeText { node, .. } = &mut node
+                    && (is_sorted || !matches!(e.kind, ExprKind::Column { .. }))
+                {
+                    let bits = std::mem::replace(&mut **node, Node::Const(EvalValue::Null));
+                    **node = Node::BitNumber(Box::new(bits));
+                }
                 Some((node, collation(e)?))
             })
             .collect::<Option<Vec<_>>>()?;
         let mut order = Vec::with_capacity(order_by.len());
         let mut terms = Vec::with_capacity(order_by.len());
         let mut first_stands = true;
+        // MySQL gives the values of a `DISTINCT` in their own order.
+        if *distinct && order_by.is_empty() {
+            for expr in exprs {
+                terms.push((SortDirection::Asc, collation(expr)?));
+                order.push((compiler.node(expr)?, expr.span));
+            }
+        }
         for item in order_by {
             let position = match item.expr.kind {
                 ExprKind::IntLit(n) => usize::try_from(n).ok().and_then(|n| n.checked_sub(1)),
@@ -115,10 +129,10 @@ pub(super) struct Texts<'p, 'e> {
     memory: Charge,
 }
 
-/// The value for each group, and the warnings about those that were cut.
+/// The value for each group, and for those that were cut the number of the last row.
 pub(super) struct Joined {
     pub(super) values: Vec<Value>,
-    pub(super) cut: Vec<(usize, String)>,
+    pub(super) cut: Vec<(usize, u64, Span)>,
 }
 
 impl<'p, 'e> Texts<'p, 'e> {
@@ -331,8 +345,7 @@ impl<'p, 'e> Texts<'p, 'e> {
                 out.extend_from_slice(&texts[start(entry).map_or(0, |e| e.text)..text]);
                 row_number += 1;
                 if cut_group_concat(&mut out, self.max_length, concat.is_binary) {
-                    let message = format!("Row {row_number} was cut by GROUP_CONCAT()");
-                    joined.cut.push((i, message));
+                    joined.cut.push((i, row_number, concat.expr.span));
                     break;
                 }
             }

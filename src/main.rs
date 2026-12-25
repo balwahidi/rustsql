@@ -16,11 +16,12 @@ use rustsql::{
     AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LogLevel, LoopbackServer, PitrRestoreOptions,
     PitrTarget, QueryOutput, ServerConfig, Session, SessionConfig, SqlError,
     backup_data_dir_with_report, check_import_sql, disable_wal_archiving,
-    doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql, integrity_check,
-    open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
+    doctor_report_with_backup, export_logical_sql_with_warnings, import_logical_sql,
+    integrity_check, open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
     preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
     restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
     status_report, verify_backup, verify_wal_archive_dir, verify_wal_archive_for,
+    write_private_file,
 };
 
 mod signals;
@@ -97,7 +98,7 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--bind-address <IP>] [--allow-insecure-non-loopback] [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--max-packet-bytes <N>] [--max-undo-bytes <N>] [--max-transaction-bytes <N>] [--tls-cert <PATH> --tls-key <PATH> [--tls-ca <PATH> [--tls-require-client-cert]]] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>] [--log-level <off|error|warn|info>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--bind-address <IP>] [--allow-insecure-non-loopback] [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--new-accounts] [--secure-file-priv <DIR>] [--max-connections <N>] [--max-packet-bytes <N>] [--max-undo-bytes <N>] [--max-transaction-bytes <N>] [--tls-cert <PATH> --tls-key <PATH> [--tls-ca <PATH> [--tls-require-client-cert]]] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>] [--log-level <off|error|warn|info>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
            rustsql archive-verify --wal-archive <DIR> [--data-dir <DIR> | --backup-dir <DIR>]\n  \
@@ -129,6 +130,7 @@ fn print_root_help() {
            --wal-archive-dir <DIR>  Archive WAL before checkpoint recycling (requires --data-dir)\n  \
            --backup-dir <DIR>       Confine SQL BACKUP DATABASE TO '<dir>' destinations under <DIR>\n  \
            --local-infile           Enable LOAD DATA LOCAL INFILE (default: disabled)\n  \
+           --new-accounts           Start with <USER> as the only account if rustsql.auth was lost\n  \
            --secure-file-priv <DIR> Confine server-side LOAD DATA INFILE reads to existing <DIR>\n  \
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
            --max-packet-bytes <N>   max_allowed_packet, the largest statement or parameter (default: 67108864)\n  \
@@ -176,6 +178,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut wal_archive_dir = None;
     let mut backup_dir: Option<PathBuf> = None;
     let mut local_infile = false;
+    let mut new_accounts = false;
     let mut secure_file_priv: Option<PathBuf> = None;
     let mut log_level = LogLevel::Info;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
@@ -273,6 +276,8 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             )?));
         } else if arg == "--local-infile" {
             local_infile = true;
+        } else if arg == "--new-accounts" {
+            new_accounts = true;
         } else if flag_matches(arg, "--secure-file-priv") {
             secure_file_priv = Some(PathBuf::from(take_flag_value(
                 args,
@@ -411,6 +416,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     if local_infile {
         config = config.with_local_infile(true);
     }
+    config = config.with_new_accounts(new_accounts);
     if let Some(dir) = secure_file_priv {
         config = config.with_secure_file_priv(dir);
     }
@@ -1444,10 +1450,13 @@ fn run_cli() -> ExitCode {
         CliCommand::Dump {
             data_dir,
             output_file,
-        } => match export_logical_sql_from_dir(&data_dir) {
-            Ok(sql) => {
+        } => match export_logical_sql_with_warnings(&data_dir) {
+            Ok((sql, warnings)) => {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
                 if let Some(path) = output_file {
-                    if let Err(err) = fs::write(&path, sql.as_bytes()) {
+                    if let Err(err) = write_private_file(&path, sql.as_bytes()) {
                         eprintln!(
                             "error: failed to write dump file '{}': {err}",
                             path.display()

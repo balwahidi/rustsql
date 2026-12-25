@@ -1,5 +1,7 @@
 mod backup_sort;
 mod delimiter;
+mod private_files;
+mod refused_rows;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -10,6 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
+
+pub use private_files::write_private_file;
+use private_files::{create_private_dir_all, create_private_file};
 
 use crate::ast::{
     AlterTableAction, ExprKind, ForeignKeyAst, QualifiedTable, SetAssignmentTarget,
@@ -26,7 +31,9 @@ use crate::exec::{EvalCtx, change_check, resolve_constraint};
 use crate::lexer::take_next_statement;
 use crate::parser::parse_statement;
 use crate::session::sysvars::apply_session_sql_mode;
-use crate::session::{Reshape, check_dependencies, column_extra, implicit_default, reshape};
+use crate::session::{
+    Reshape, check_dependencies, column_extra, implicit_default, reshape, try_alter,
+};
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
@@ -1706,6 +1713,8 @@ fn verify_fk_inner(
         Decimal,
         Float,
         Text(crate::collation::Collation),
+        /// The number of an `ENUM` or `SET` member.
+        Member,
         Other,
     }
     let fk_col_key_mode = |pcol: &crate::catalog::ColumnDef,
@@ -1726,6 +1735,10 @@ fn verify_fk_inner(
             FkColKeyMode::Float
         } else if pcol.col_type.is_text_like() && ccol.col_type.is_text_like() {
             FkColKeyMode::Text(pcol.collation)
+        } else if pcol.col_type == ccol.col_type
+            && matches!(pcol.col_type, ColumnType::Enum | ColumnType::Set)
+        {
+            FkColKeyMode::Member
         } else {
             FkColKeyMode::Other
         }
@@ -1792,6 +1805,16 @@ fn verify_fk_inner(
                         h.finalize().to_vec()
                     }
                 },
+                FkColKeyMode::Member => {
+                    let number = match v {
+                        Value::Enum { idx, .. } => u64::from(*idx),
+                        Value::Set { bits, .. } => *bits,
+                        _ => u64::MAX,
+                    };
+                    let mut b = vec![5u8];
+                    b.extend_from_slice(&number.to_le_bytes());
+                    b
+                }
                 FkColKeyMode::Other => {
                     let mut h = Sha256::new();
                     hash_value(&mut h, v);
@@ -1879,8 +1902,8 @@ fn verify_fk_inner(
                         {
                             incompatible = Some(SqlError::foreign_key_incompatible_types(
                                 &child.name,
-                                &parent_display,
                                 &pcol.name,
+                                &fk.name,
                                 None,
                             ));
                             break;
@@ -2041,10 +2064,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
     let mut agg_lock_risk = LockRisk::MetadataOnly;
     let mut agg_warnings = Vec::new();
     let mut agg_precheck_errors = Vec::new();
-    let mut agg_safe = true;
     if let Err(error) = check_dependencies(&sim_schema, &alter.actions) {
         agg_precheck_errors.push(error.message);
-        agg_safe = false;
     }
 
     for action in &alter.actions {
@@ -2084,6 +2105,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             | AlterTableAction::DropCheck { .. }
             | AlterTableAction::AlterCheck { .. }
             | AlterTableAction::AddPrimaryKey { .. }
+            | AlterTableAction::SetIndexVisibility { .. }
             | AlterTableAction::RenameIndex { .. } => {
                 let operation = match action {
                     AlterTableAction::MoveColumn { name, .. } => {
@@ -2097,6 +2119,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                     AlterTableAction::RenameIndex { old, .. } => {
                         format!("RENAME INDEX {}", old.name)
+                    }
+                    AlterTableAction::SetIndexVisibility { name, .. } => {
+                        format!("ALTER INDEX VISIBILITY {}", name.name)
                     }
                     AlterTableAction::AddCheck(check) => match &check.name {
                         Some(name) => format!("ADD CHECK {}", name.name),
@@ -2151,14 +2176,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 let operation = format!("ADD COLUMN {col_name}");
                 if sim_schema.find_column(col_name).is_some() {
                     precheck_errors.push(format!("Duplicate column name '{col_name}'"));
-                }
-                if col_ast.primary_key {
-                    if sim_schema.has_pk() {
-                        precheck_errors.push("Multiple primary key defined".to_owned());
-                    } else {
-                        precheck_errors
-                            .push("ALTER TABLE ADD COLUMN PRIMARY KEY is not supported".to_owned());
-                    }
                 }
                 let col_def = ColumnDef {
                     name: col_name.to_owned(),
@@ -2312,40 +2329,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         Err(err) => precheck_errors.push(err.message),
                     }
                 }
-                let inline_fk_ast = col_ast.references.as_ref().map(|inline_ref| ForeignKeyAst {
-                    name: None,
-                    columns: vec![col_ast.name.clone()],
-                    ref_table: inline_ref.ref_table.clone(),
-                    ref_columns: vec![inline_ref.ref_column.clone()],
-                    on_delete: inline_ref.on_delete,
-                    on_update: inline_ref.on_update,
-                    span: inline_ref.span,
-                });
-                if let Some(ref fk_ast) = inline_fk_ast {
-                    let check_values: Vec<&Value> = if let Some(rows) = &generated_rows {
-                        rows.iter()
-                            .map(|row| &row[sim_schema.columns.len()])
-                            .collect()
-                    } else if row_count > 0 && !is_computed {
-                        vec![&backfill]
-                    } else {
-                        Vec::new()
-                    };
-                    preview_check_fk(
-                        catalog,
-                        &sim_all_tables,
-                        &sim_db,
-                        &eff_default,
-                        &sim_table_key,
-                        &sim_rows,
-                        &sim_schema,
-                        Some(&col_def),
-                        fk_ast,
-                        &check_values,
-                        &mut precheck_errors,
-                    )?;
-                }
-
                 let est_bytes = if let Some(rows) = &generated_rows {
                     rows.iter().map(|row| encode_row(row).len() as u64).sum()
                 } else {
@@ -2373,17 +2356,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             true,
                             0,
                         ));
-                    }
-                    if let Some(ref fk_ast) = inline_fk_ast
-                        && let Some(fk_def) = build_sim_fk_def(
-                            &sim_all_tables,
-                            &sim_db,
-                            &eff_default,
-                            &sim_schema,
-                            fk_ast,
-                        )
-                    {
-                        sim_schema.foreign_keys.push(fk_def);
                     }
                     for check in &col_ast.checks {
                         let action = AlterTableAction::AddCheck(check.clone());
@@ -2448,10 +2420,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             "Cannot delete the last remaining column of a table with ALTER TABLE"
                                 .to_owned(),
                         );
-                    }
-                    if sim_schema.pk_cols().contains(&col_idx) {
-                        precheck_errors
-                            .push(format!("Cannot drop PRIMARY KEY column '{col_name}'"));
                     }
                     for fk in &sim_schema.foreign_keys {
                         if fk.columns.contains(&col_idx) {
@@ -2963,18 +2931,13 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     });
                 let operation = format!("ADD FOREIGN KEY {fk_name}");
                 preview_check_fk(
-                    catalog,
                     &sim_all_tables,
                     &sim_db,
                     &eff_default,
-                    &sim_table_key,
-                    &sim_rows,
                     &sim_schema,
-                    None,
                     fk_ast,
-                    &[],
                     &mut precheck_errors,
-                )?;
+                );
                 if precheck_errors.is_empty()
                     && let Some((parent_key, parent_schema)) = find_preview_parent_table(
                         &sim_all_tables,
@@ -3110,7 +3073,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     sim_rows.clone(),
                     0,
                     eval_ctx,
-                    None,
                 ) {
                     Ok((new_schema, new_rows, _, _)) => {
                         if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
@@ -3174,7 +3136,6 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     sim_rows.clone(),
                     0,
                     eval_ctx,
-                    None,
                 ) {
                     Ok((new_schema, new_rows, _, col_rename)) => {
                         if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
@@ -3445,7 +3406,14 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         }
         agg_warnings.extend(step.warnings);
         agg_precheck_errors.extend(step.precheck_errors);
-        agg_safe &= step.safe_to_execute;
+    }
+    // The steps say what the statement does; whether it can run only the statement itself knows.
+    let failure = try_alter(catalog, &alter, &config).err();
+    let agg_safe = failure.is_none();
+    match failure {
+        Some(error) if agg_precheck_errors.is_empty() => agg_precheck_errors.push(error.message),
+        Some(_) => {}
+        None => agg_precheck_errors.clear(),
     }
 
     Ok(MigrationPreview {
@@ -3588,20 +3556,14 @@ fn find_preview_parent_table<'a>(
         .map(|(k, s)| (k.as_str(), s))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn preview_check_fk(
-    catalog: &mut Catalog,
     all_tables: &[(String, TableSchema)],
     target_db: &str,
     eff_default: &str,
-    sim_table_key: &str,
-    sim_rows: &[Vec<Value>],
     schema: &TableSchema,
-    new_col: Option<&ColumnDef>,
     fk_ast: &ForeignKeyAst<'_>,
-    backfill_check: &[&Value],
     precheck_errors: &mut Vec<String>,
-) -> Result<(), SqlError> {
+) {
     if let Some(ref ident) = fk_ast.name
         && schema.find_foreign_key(ident.name.as_ref()).is_some()
     {
@@ -3609,11 +3571,11 @@ fn preview_check_fk(
     }
     if fk_ast.columns.is_empty() || fk_ast.columns.len() != fk_ast.ref_columns.len() {
         precheck_errors.push("Foreign key column count mismatch".to_owned());
-        return Ok(());
+        return;
     }
 
     let parent = find_preview_parent_table(all_tables, target_db, &fk_ast.ref_table, eff_default);
-    let Some((parent_key, parent_schema)) = parent else {
+    let Some((_, parent_schema)) = parent else {
         let missing_disp = match fk_ast.ref_table.schema_name() {
             Some(db) => format!("{db}.{}", fk_ast.ref_table.table_name()),
             None => fk_ast.ref_table.table_name().to_owned(),
@@ -3621,20 +3583,12 @@ fn preview_check_fk(
         precheck_errors.push(format!(
             "Referenced parent table '{missing_disp}' does not exist"
         ));
-        return Ok(());
+        return;
     };
-    let mut pcol_indices = Vec::with_capacity(fk_ast.ref_columns.len());
     for (c_ident, rc_ident) in fk_ast.columns.iter().zip(fk_ast.ref_columns.iter()) {
-        let child_col = if let Some(nc) = new_col
-            && nc.name.eq_ignore_ascii_case(c_ident.name.as_ref())
-        {
-            Some(nc)
-        } else {
-            schema.find_column(c_ident.name.as_ref()).map(|(_, c)| c)
-        };
-        let Some(cc) = child_col else {
+        let Some((_, cc)) = schema.find_column(c_ident.name.as_ref()) else {
             precheck_errors.push(format!("Unknown foreign key column '{}'", c_ident.name));
-            return Ok(());
+            return;
         };
         if (fk_ast.on_delete == crate::catalog::OnDeleteAction::SetNull
             || fk_ast.on_update == crate::catalog::OnDeleteAction::SetNull)
@@ -3645,55 +3599,21 @@ fn preview_check_fk(
                 cc.name
             ));
         }
-        let Some((pcol_idx, pcol)) = parent_schema.find_column(rc_ident.name.as_ref()) else {
+        let Some((_, pcol)) = parent_schema.find_column(rc_ident.name.as_ref()) else {
             precheck_errors.push(format!(
                 "Referenced column '{}.{}' does not exist",
                 parent_schema.name, rc_ident.name
             ));
-            return Ok(());
+            return;
         };
         if !fk_column_types_compatible(cc.col_type, pcol.col_type) {
             precheck_errors.push(format!(
                 "Incompatible column types between '{}.{}' and '{}.{}'",
                 schema.name, c_ident.name, parent_schema.name, pcol.name
             ));
-            return Ok(());
-        }
-        pcol_indices.push(pcol_idx);
-    }
-    if !backfill_check.is_empty() && pcol_indices.len() == 1 {
-        let pcol_idx = pcol_indices[0];
-        let parent_rows = if parent_key == sim_table_key {
-            sim_rows.to_vec()
-        } else {
-            scan_catalog_table_rows(catalog, parent_key)?
-        };
-        let col = &parent_schema.columns[pcol_idx];
-        let keys = parent_rows
-            .iter()
-            .map(|row| {
-                let mut key = Vec::new();
-                crate::storage::format::encode_index_col(&mut key, col, &row[pcol_idx])?;
-                Ok(key)
-            })
-            .collect::<Result<std::collections::HashSet<_>, StorageError>>()?;
-        for &value in backfill_check {
-            if matches!(value, Value::Null) {
-                continue;
-            }
-            let mut key = Vec::new();
-            if crate::storage::format::encode_index_col(&mut key, col, value).is_err()
-                || !keys.contains(&key)
-            {
-                precheck_errors.push(format!(
-                    "Backfill value '{value}' does not exist in parent '{}.{}'",
-                    parent_schema.name, col.name
-                ));
-                break;
-            }
+            return;
         }
     }
-    Ok(())
 }
 
 /// Strictly read-only `migrate-preview` entry point operating directly on a data directory.
@@ -3914,44 +3834,11 @@ fn copy_sync_and_sha256_file(src: &Path, dst: &Path) -> Result<String, SqlError>
 }
 
 fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), SqlError> {
-    let mut src_file = File::open(src).map_err(|e| {
-        SqlError::storage(format!("failed to open '{}' for copy: {e}", src.display()))
-    })?;
-    let src_perms = src_file.metadata().ok().map(|m| m.permissions());
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    // Restrict newly created files to owner-only (0600) before writing any bytes so
-    // secret files like `rustsql.auth` are never momentarily world-readable.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut dst_file = opts.open(dst).map_err(|e| {
-        SqlError::storage(format!(
-            "failed to create '{}' for copy: {e}",
-            dst.display()
-        ))
-    })?;
-    std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
-        SqlError::storage(format!(
-            "failed to copy '{}' to '{}': {e}",
-            src.display(),
-            dst.display()
-        ))
-    })?;
-    dst_file
-        .sync_all()
-        .map_err(|e| SqlError::storage(format!("failed to sync '{}': {e}", dst.display())))?;
-    // Preserve source permissions AFTER syncing so read-only files (e.g. mode 0400 rustsql.auth)
-    // can be backed up and restored cleanly without blocking `sync_all()`.
-    if let Some(perms) = src_perms {
-        dst_file.set_permissions(perms).map_err(|e| {
-            SqlError::storage(format!(
-                "failed to preserve permissions on '{}': {e}",
-                dst.display()
-            ))
-        })?;
+    if !copy_and_sync_file_private_if_exists(src, dst)? {
+        return Err(SqlError::storage(format!(
+            "failed to open '{}' for copy: it does not exist",
+            src.display()
+        )));
     }
     Ok(())
 }
@@ -4588,7 +4475,7 @@ pub fn backup_data_dir_with_report(
     }
 
     // 2. Copy rustsql.db and rustsql.wal into fresh backup_dir and hash every copied file.
-    fs::create_dir_all(dst).map_err(|e| {
+    create_private_dir_all(dst).map_err(|e| {
         SqlError::storage(format!(
             "failed to create backup directory '{}': {e}",
             dst.display()
@@ -4655,7 +4542,7 @@ pub fn backup_data_dir_with_report(
 
     let manifest_path = dst.join(BACKUP_MANIFEST_FILE);
     let json = serialize_manifest_json(&manifest);
-    let mut manifest_file = File::create(&manifest_path).map_err(|e| {
+    let mut manifest_file = create_private_file(&manifest_path).map_err(|e| {
         SqlError::storage(format!(
             "failed to write backup manifest '{}': {e}",
             manifest_path.display()
@@ -7446,6 +7333,12 @@ fn topological_table_order(
 /// Exports the entire logical database (all databases and tables in FK parent-before-child
 /// topological order, secondary/unique indexes, and deterministic `INSERT` rows) as pure SQL text.
 pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
+    export_with_warnings(catalog).map(|(sql, _)| sql)
+}
+
+/// [`export_logical_sql`], and a warning for each key and row that an import would refuse.
+fn export_with_warnings(catalog: &mut Catalog) -> Result<(String, Vec<String>), SqlError> {
+    let mut warnings = Vec::new();
     let eff_default = catalog.effective_default_db().to_owned();
     let databases = catalog.databases();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
@@ -7473,7 +7366,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
     if is_multi_db {
         for db in &databases {
             let db_coll = catalog.database_collation(db);
-            if db_coll != crate::collation::Collation::Utf8mb4Bin {
+            if db_coll != crate::catalog::NamedCollation::DEFAULT {
                 let _ = writeln!(
                     out,
                     "CREATE DATABASE IF NOT EXISTS {} DEFAULT CHARACTER SET {} COLLATE {};",
@@ -7494,7 +7387,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
     } else {
         let db_coll = catalog.database_collation(&eff_default);
-        if db_coll != crate::collation::Collation::Utf8mb4Bin {
+        if db_coll != crate::catalog::NamedCollation::DEFAULT {
             let _ = writeln!(
                 out,
                 "ALTER DATABASE DEFAULT CHARACTER SET {} COLLATE {};",
@@ -7517,30 +7410,13 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
         let next_ai = catalog.get_table_next_auto_inc(table_key);
         out.push('\n');
-        out.push_str(&schema.render_create_table_ddl_with_auto_inc(false, next_ai));
+        out.push_str(&schema.render_create_table_ddl_with_auto_inc(next_ai));
         out.push_str(";\n");
-
-        let mut idxs: Vec<&IndexDef> = schema.indexes.iter().collect();
-        idxs.sort_by(|a, b| a.name.cmp(&b.name));
-        for idx in idxs {
-            let prefix_kw = if idx.is_fulltext() {
-                "FULLTEXT "
-            } else if idx.unique {
-                "UNIQUE "
-            } else {
-                ""
-            };
-            let parts = schema.index_key_sql(idx);
-            let _ = writeln!(
-                out,
-                "CREATE {prefix_kw}INDEX {} ON {} {parts};",
-                quote_ident(&idx.name),
-                quote_ident(&schema.name)
-            );
-        }
 
         let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();
+        let full_name = format!("{}.{}", quote_ident(table_db), quote_ident(&schema.name));
+        warnings.extend(refused_rows::warnings(&full_name, schema, &rows)?);
         if !rows.is_empty() {
             let write_cols: Vec<usize> = schema
                 .columns
@@ -7691,13 +7567,20 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
     }
 
-    Ok(out)
+    Ok((out, warnings))
 }
 
 /// Read-only logical SQL export directly from a persistent data directory.
 pub fn export_logical_sql_from_dir(data_dir: impl AsRef<Path>) -> Result<String, SqlError> {
+    export_logical_sql_with_warnings(data_dir).map(|(sql, _)| sql)
+}
+
+/// [`export_logical_sql_from_dir`], and a warning for each key and row that an import would refuse.
+pub fn export_logical_sql_with_warnings(
+    data_dir: impl AsRef<Path>,
+) -> Result<(String, Vec<String>), SqlError> {
     let (mut catalog, _) = open_readonly_catalog(data_dir)?;
-    export_logical_sql(&mut catalog)
+    export_with_warnings(&mut catalog)
 }
 
 /// Lightweight token emitted by the unsupported-clause import pre-scanner with exact 1-based line.
@@ -8205,7 +8088,11 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
             let out = result?;
             report.statements_executed += 1;
             match parsed {
-                Statement::CreateTable(_) => report.tables_created += 1,
+                Statement::CreateTable(create) => {
+                    report.tables_created += 1;
+                    let unique_columns = create.columns.iter().filter(|c| c.unique).count();
+                    report.indexes_created += create.table_indexes.len() + unique_columns;
+                }
                 Statement::CreateIndex(_) => report.indexes_created += 1,
                 Statement::Set(_) | Statement::CreateTrigger(_) => {
                     session.config_mut().strict_mode = true;
@@ -8262,14 +8149,17 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
 // ============================================================================
 
 /// Runs a full read-only integrity check (WAL recovery verification, Page 0 superblock & CRC32,
-/// every B+ tree structure & overflow chain, index-to-row count parity, zero page leaks, and
-/// foreign-key referential integrity).
+/// every B+ tree structure & overflow chain, the entries of every index against the rows, zero page
+/// leaks, and foreign-key referential integrity).
 pub fn integrity_check(data_dir: impl AsRef<Path>) -> Result<IntegrityReport, SqlError> {
     let (mut catalog, recovery) = open_readonly_catalog(data_dir)?;
     let stats = catalog
         .verify_integrity()
         .map_err(SqlError::from)?
         .ok_or_else(|| SqlError::storage("expected persistent catalog for integrity check"))?;
+    if let Some(store) = catalog.persistent_store_mut() {
+        store.compare_all_indexes()?;
+    }
 
     let fk_violations = verify_foreign_keys(&mut catalog)?;
 
@@ -9044,13 +8934,8 @@ mod tests {
             "ALTER TABLE memberships DROP COLUMN member_id",
         )
         .expect("preview drop pk");
-        assert!(!drop_pk.safe_to_execute);
-        assert!(
-            drop_pk
-                .precheck_errors
-                .iter()
-                .any(|e| e.contains("PRIMARY KEY"))
-        );
+        // The key keeps its other column, as in MySQL.
+        assert!(drop_pk.safe_to_execute, "{drop_pk:?}");
 
         let add_pk = preview_alter(
             &mut catalog,

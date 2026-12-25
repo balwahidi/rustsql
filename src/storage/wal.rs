@@ -130,15 +130,46 @@ pub fn encode_page_delta(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<
         run_count += 1;
     };
 
-    for block in (0..PAGE_SIZE).step_by(BLOCK) {
-        if prev[block..block + BLOCK] == next[block..block + BLOCK] {
+    let (prev_blocks, next_blocks) = (prev.as_chunks::<BLOCK>().0, next.as_chunks::<BLOCK>().0);
+    for (number, (before, after)) in prev_blocks.iter().zip(next_blocks).enumerate() {
+        // Without a call or a branch for each part of the block: most blocks are equal.
+        let words = before
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .zip(after.as_chunks::<WORD>().0);
+        if words.fold(0, |all, (a, b)| {
+            all | (u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b))
+        }) == 0
+        {
             continue;
         }
+        let block = number * BLOCK;
         for at in (block..block + BLOCK).step_by(WORD) {
             let word = |page: &[u8; PAGE_SIZE]| {
                 u64::from_le_bytes(page[at..at + WORD].try_into().expect("eight bytes"))
             };
             let mut changed = word(prev) ^ word(next);
+            if changed == 0 {
+                continue;
+            }
+            // The changed bytes of most words are one run, which needs no look at each of them: a
+            // longer gap between two of them has all of the four bytes in the middle.
+            const { assert!(DELTA_COALESCE_GAP == 4) };
+            let first = at + changed.trailing_zeros() as usize / 8;
+            let end = at + WORD - changed.leading_zeros() as usize / 8;
+            if changed & 0x0000_FFFF_FFFF_0000 != 0 || end - first <= DELTA_COALESCE_GAP + 2 {
+                run = match run {
+                    Some((start, before)) if first - before <= DELTA_COALESCE_GAP => {
+                        Some((start, end))
+                    }
+                    open => {
+                        open.into_iter().for_each(&mut close);
+                        Some((first, end))
+                    }
+                };
+                continue;
+            }
             while changed != 0 {
                 let byte = changed.trailing_zeros() as usize / 8;
                 changed &= !(0xFF << (byte * 8));
@@ -954,8 +985,12 @@ enum FrameParse {
 }
 
 /// Refuses a data directory whose database was in use but whose log is gone: the commits since the
-/// last checkpoint were only there. A crash while the directory was being created can leave a new
-/// database without its log. With an archive the log's numbering goes on from the archive.
+/// last checkpoint were only there. A WAL archive does not replace it: it gets a log when that is
+/// complete, and nothing else says whether the lost one had commits, not even after a clean stop. An
+/// empty log is how the operator gives them up.
+///
+/// A crash while the directory was being created can leave a new database without its log. The
+/// settings of an archive and the accounts are written after the log.
 ///
 /// Refuses the remains of a restore, too, that was cut before it moved the first file into `dir`:
 /// a start would make a new, empty database there.
@@ -976,9 +1011,10 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
             stage.to_string_lossy()
         )));
     }
-    if dir.join(WAL_FILE_NAME).exists() || dir.join(WAL_ARCHIVE_CONFIG_FILE).exists() {
+    if dir.join(WAL_FILE_NAME).exists() {
         return Ok(());
     }
+    let is_archived = dir.join(WAL_ARCHIVE_CONFIG_FILE).exists();
     let mut page0 = [0u8; PAGE_SIZE];
     let superblock = File::open(&db)
         .and_then(|mut file| file.read_exact(&mut page0))
@@ -987,12 +1023,18 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
     let Some((superblock, _)) = superblock else {
         return Ok(()); // no database yet, or a damaged one, which its own checks report
     };
-    // The accounts file is first written after the log.
-    if superblock.checkpoint_lsn == 0 && !dir.join("rustsql.auth").exists() {
+    if superblock.checkpoint_lsn == 0 && !is_archived && !dir.join("rustsql.auth").exists() {
         return Ok(());
     }
+    let remedy = if super::standby::read_standby_marker(dir).is_ok_and(|marker| marker.is_some()) {
+        "set the replica up again with `rustsql replica-init` from a backup of its primary"
+    } else if is_archived {
+        "restore a backup and replay the WAL archive into a new directory (`rustsql restore --backup-dir <DIR> --target-dir <DIR> --wal-archive <DIR>`), which brings back every commit that the archive has"
+    } else {
+        "restore the directory from a backup"
+    };
     Err(StorageError::CorruptWal(format!(
-        "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or restore the directory from a backup. To give those commits up, create an empty {WAL_FILE_NAME}",
+        "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or {remedy}. To give those commits up and open the database as of its last checkpoint, create an empty {WAL_FILE_NAME}",
         dir.display()
     )))
 }
@@ -1368,6 +1410,25 @@ pub fn recover(
     recover_with_expected_timeline(page_store, wal_store, None)
 }
 
+fn older_log(generation: u64, last_lsn: u64, checkpoint_lsn: u64) -> StorageError {
+    StorageError::CorruptWal(format!(
+        "{WAL_FILE_NAME} is older than rustsql.db: it is of generation {generation} and ends at LSN {last_lsn}, but the database was checkpointed at LSN {checkpoint_lsn}. The commits since then are not in it. Put the log back that belongs to this database, or restore a backup. To give those commits up, replace {WAL_FILE_NAME} by an empty file"
+    ))
+}
+
+/// Page 0 and its LSN, `None` when there is none yet or a crash has torn it.
+fn read_superblock(
+    page_store: &mut dyn PageStore,
+) -> Result<Option<(Superblock, u64)>, StorageError> {
+    if page_store.raw_len()? < PAGE_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut page0 = Box::new([0u8; PAGE_SIZE]);
+    Ok((page_store.read_page(0, &mut page0).ok())
+        .and_then(|()| Superblock::decode_without_size_check(&page0).ok())
+        .map(|(superblock, header)| (superblock, header.lsn)))
+}
+
 /// Executes double-crash-safe Redo WAL recovery directly on raw `PageStore` + `WalStore`
 /// BEFORE `Pager::open()` validates Page 0, optionally enforcing an `expected_timeline_id`
 /// (such as from a persisted `rustsql.archive.json` binding) before mutating `page_store` or
@@ -1390,7 +1451,8 @@ pub fn recover_with_expected_timeline(
     let wal_len = wal_store.len()?;
     if wal_len == 0 {
         return Ok(RecoveryReport {
-            wal_generation: 1,
+            wal_generation: read_superblock(page_store)?
+                .map_or(1, |(sb, _)| sb.log_generation.max(1)),
             last_lsn: 0,
             last_tx_id: 0,
             checkpoint_lsn: 0,
@@ -1410,27 +1472,12 @@ pub fn recover_with_expected_timeline(
 
     // Best-effort probe of rustsql.db's current Page 0 checkpoint_lsn and timeline_id (Page 0
     // itself may be uninitialized or torn mid-checkpoint and about to be healed by WAL FPI replay).
-    let mut db_lsn = None;
-    let (db_checkpoint_lsn, db_timeline_id): (Option<u64>, Option<[u8; 16]>) = {
-        let raw_len = page_store.raw_len()?;
-        if raw_len >= PAGE_SIZE as u64 {
-            let mut page0 = Box::new([0u8; PAGE_SIZE]);
-            if page_store.read_page(0, &mut page0).is_ok() {
-                Superblock::decode_without_size_check(&page0).ok().map_or(
-                    (None, None),
-                    |(sb, hdr)| {
-                        let tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
-                        db_lsn = Some(sb.checkpoint_lsn.max(hdr.lsn));
-                        (Some(sb.checkpoint_lsn), tid)
-                    },
-                )
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        }
-    };
+    let superblock = read_superblock(page_store)?;
+    let db_lsn = superblock.map(|(sb, page_lsn)| sb.checkpoint_lsn.max(page_lsn));
+    let db_checkpoint_lsn = superblock.map(|(sb, _)| sb.checkpoint_lsn);
+    let db_timeline_id = superblock
+        .map(|(sb, _)| sb.timeline_id)
+        .filter(|tid| *tid != [0u8; 16]);
 
     if let Some(exp_tid) = expected_timeline_id
         && db_checkpoint_lsn.is_some()
@@ -1676,6 +1723,9 @@ pub fn recover_with_expected_timeline(
                     && prev_lsn < db_cp
                 {
                     return match failure {
+                        _ if superblock.is_some_and(|(sb, _)| wal_gen < sb.log_generation) => {
+                            Err(older_log(wal_gen, prev_lsn, db_cp))
+                        }
                         FrameParse::CrcMismatch {
                             page_id,
                             expected,
@@ -1780,11 +1830,21 @@ pub fn recover_with_expected_timeline(
         )));
     }
 
+    // The log reached every checkpoint before the database file did, so one that ends before the
+    // checkpoint is an older copy, which lacks the commits after it.
+    if let Some((sb, _)) = superblock
+        && prev_lsn < sb.checkpoint_lsn
+        && (first_frame_lsn.is_some() || wal_gen < sb.log_generation)
+    {
+        return Err(older_log(wal_gen, prev_lsn, sb.checkpoint_lsn));
+    }
+
     // Step 3.1: Replay committed FpiPage and PageDelta ops in strict monotonic LSN order.
     // `in_flight_pages` tracks the exact reconstructed 8 KiB page image across FPI -> Delta chains
     // so repeated crashes mid-replay ALWAYS restart cleanly from the first-touch FPI base!
     let mut in_flight_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>> = HashMap::new();
     let mut replayed_pages = 0u64;
+    let has_accounts = superblock.is_some_and(|(sb, _)| sb.has_accounts);
     for op in committed_ops {
         match op {
             CommittedPageOp::Fpi {
@@ -1793,7 +1853,14 @@ pub fn recover_with_expected_timeline(
                 let can_skip = db_checkpoint_lsn.is_some_and(|db_cp| lsn <= db_cp)
                     && existing_page_is_up_to_date(page_store, page_id, lsn);
                 if !can_skip {
-                    page_store.write_page(page_id, &page)?;
+                    if page_id == 0 && has_accounts {
+                        // The mark is not part of a transaction, so an image can be without it.
+                        let mut page0 = page.clone();
+                        Superblock::mark_accounts(&mut page0);
+                        page_store.write_page(0, &page0)?;
+                    } else {
+                        page_store.write_page(page_id, &page)?;
+                    }
                     replayed_pages += 1;
                 }
                 in_flight_pages.insert(page_id, page);
@@ -2634,7 +2701,11 @@ pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     }
 
     for target in missing.into_iter().rev() {
-        match fs::create_dir(target) {
+        let mut builder = fs::DirBuilder::new();
+        // They hold what all accounts wrote.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if !fs::metadata(target).is_ok_and(|m| m.is_dir()) {

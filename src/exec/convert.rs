@@ -703,17 +703,167 @@ fn moment_from(number: &EvalValue<'_>, reading: Reading) -> Option<i64> {
         EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
         v => exact_integer(v).unwrap_or(0),
     };
-    let fraction = if n > 0.0 {
-        (n.fract() * 1e6).round() as u32
-    } else {
-        0
+    let fraction = match number {
+        // Next to fourteen digits a `DOUBLE` has room for two or three more.
+        EvalValue::Decimal(d) if n > 0.0 => d
+            .to_string()
+            .split_once('.')
+            .map_or(0, |(_, digits)| fraction_micros(digits.as_bytes())),
+        _ if n > 0.0 => (n.fract() * 1e6).round() as u32,
+        _ => 0,
     };
     read_moment_number(whole, fraction.min(999_999), reading)
+}
+
+/// Whether a value next to a date or time column can have more digits after the point than the
+/// column.
+pub(super) fn has_digits_to_round(column: ColumnType, value: &EvalValue<'_>) -> bool {
+    let is_time = column == ColumnType::Time;
+    let is_date = matches!(
+        column,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+    );
+    match value {
+        EvalValue::Text(text) => is_time && text.contains('.'),
+        EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
+            (is_time || is_date) && double(value).is_some_and(|n| n.fract() != 0.0)
+        }
+        _ => false,
+    }
+}
+
+/// The value of a date or time column with `fsp` digits after the point that a number or string
+/// stands for. `None` if that is none.
+pub(super) fn rounded(
+    column: ColumnType,
+    fsp: u8,
+    value: &EvalValue<'_>,
+) -> Option<EvalValue<'static>> {
+    use super::functions::datetime::round_to;
+    if column == ColumnType::Time {
+        let micros = match string_of(value) {
+            Some(text) => parse_time_str(&text).ok()?,
+            None => time_of_number(double(value)?)?,
+        };
+        return Some(EvalValue::Time(round_to(micros, fsp)));
+    }
+    let number = double(value)?;
+    // Eight digits or less are a date without a time. Next to a `TIMESTAMP` they stay a number, which
+    // is before all dates.
+    if number < 1e8 {
+        if column == ColumnType::Timestamp {
+            return Some(EvalValue::Int(0));
+        }
+        return exact_moment(&EvalValue::Int(number as i128)).map(EvalValue::DateTime);
+    }
+    let micros = exact_moment(value)?;
+    Some(EvalValue::DateTime(match column {
+        ColumnType::Date => {
+            let micros = round_to(micros, 0);
+            micros - micros.rem_euclid(MICROS_PER_DAY)
+        }
+        _ => round_to(micros, fsp),
+    }))
 }
 
 /// Whether a value is a number that is no date. `0` is the zero date, which is before every date.
 pub(super) fn is_no_moment(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value) != Some(0.0) && moment_at(value).is_none()
+}
+
+/// Whether a value that is no date, not even one with a zero month or day, has no place among
+/// dates. A 0 is before all of them.
+pub(super) fn is_nowhere_among_dates(value: &EvalValue<'_>) -> bool {
+    if stored_moment(value).is_some() || is_plain_number(value) && double(value) == Some(0.0) {
+        return false;
+    }
+    match text_next_to_temporal(value) {
+        Some(text) => compared_moment(&text).is_none(),
+        None => moment_at(value).is_none(),
+    }
+}
+
+/// Next to an integer column MySQL reads a whole `DOUBLE` that is written in the statement as an
+/// integer, so that it equals only one, also beyond 2^53. Parameters have been read already.
+pub(super) fn whole_beside_integer(
+    expr: &Expr<'_>,
+    constant: &mut EvalValue<'_>,
+    column: &EvalValue<'_>,
+) {
+    if let EvalValue::Float(f) = constant
+        && f.fract() == 0.0
+        && matches!(column, EvalValue::Int(_) | EvalValue::UInt(_))
+        && !matches!(expr.kind, ExprKind::Placeholder(_))
+    {
+        *constant = EvalValue::Int(*f as i128);
+    }
+}
+
+/// The place of what is no date, before all dates.
+const NO_MOMENT: i64 = i64::MIN;
+
+/// Whether a place among dates is that of a date itself, and not that of one with a zero month or
+/// day.
+pub(super) fn is_moment(place: i64) -> bool {
+    place != NO_MOMENT && place.rem_euclid(MICROS_PER_DAY) != MICROS_PER_DAY - 1
+}
+
+/// Where a value stands among dates that it is compared with, in microseconds. A `DATE` has no
+/// time.
+pub(super) fn place_among_dates(
+    value: &EvalValue<'_>,
+    is_date: bool,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<i64, SqlError> {
+    let (place, is_whole) = match value {
+        EvalValue::Date(days) => return Ok(i64::from(*days) * MICROS_PER_DAY),
+        EvalValue::DateTime(micros) => (Some(*micros), true),
+        EvalValue::Time(time) => (Some(today(ctx) + time), true),
+        value => match text_next_to_temporal(value) {
+            Some(text) => match compared_moment(&text) {
+                Some(moment) => (Some(moment.micros), !moment.truncated),
+                None => (None, false),
+            },
+            None if double(value) == Some(0.0) => (None, true),
+            None => {
+                let place = moment_at(value);
+                (place, place.is_some())
+            }
+        },
+    };
+    if !is_whole {
+        let kind = if is_date { "date" } else { "datetime" };
+        let text = super::eval_value_to_string(value);
+        truncated(ctx, format!("Incorrect {kind} value: '{text}'"), span)?;
+    }
+    Ok(match place {
+        Some(place) if is_date && is_moment(place) => {
+            place.div_euclid(MICROS_PER_DAY) * MICROS_PER_DAY
+        }
+        place => place.unwrap_or(NO_MOMENT),
+    })
+}
+
+/// A string that is compared with a `DATE` becomes a date without a time.
+pub(super) fn cut_time(
+    value: &mut EvalValue<'_>,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<(), SqlError> {
+    let place = match &*value {
+        EvalValue::DateTime(micros) => *micros,
+        value => match text_next_to_temporal(value) {
+            Some(text) if compared_moment(&text).is_some() => {
+                place_among_dates(value, true, ctx, span)?
+            }
+            _ => return Ok(()),
+        },
+    };
+    if is_moment(place) {
+        *value = EvalValue::Date(place.div_euclid(MICROS_PER_DAY) as i32);
+    }
+    Ok(())
 }
 
 /// A date or date and time against a string or a number. What is no date sorts before all dates.
@@ -1109,6 +1259,8 @@ fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'stati
                     EvalValue::Bytes(b) => super::bytes_to_u64_be(b).map(|n| n as f64),
                     _ => None,
                 }) {
+                    // MySQL stores a `DOUBLE` without its fraction, and rounds a `DECIMAL`.
+                    Some(n) if matches!(value, EvalValue::Float(_)) => (n.trunc(), true),
                     Some(n) => (n.round(), true),
                     None => return none,
                 },
@@ -1166,9 +1318,12 @@ pub(super) fn integer_bound(
         },
         _ => return (op, value),
     };
-    // Beyond 2^53 a `DOUBLE` does not tell neighbouring integers apart.
-    if number.fract() == 0.0 || number.abs() >= 9_007_199_254_740_992.0 {
-        return (op, value);
+    // A `DOUBLE` stands for one integer, also beyond 2^53.
+    if number.fract() == 0.0 {
+        return match value {
+            EvalValue::Float(f) => (op, EvalValue::Int(f as i128)),
+            value => (op, value),
+        };
     }
     match op {
         BinaryOp::Eq => (op, EvalValue::Null),
@@ -1253,6 +1408,16 @@ impl Kinds {
         self.number
     }
 
+    /// Whether a column reads the constants, which it does not if dates compare with strings.
+    pub(super) fn read_constants(self) -> bool {
+        self.number || !self.date
+    }
+
+    /// Whether all are dates or times.
+    pub(super) fn are_moments(self) -> bool {
+        !self.number && !self.string
+    }
+
     pub(super) fn are_mixed(self) -> bool {
         self.common().is_some()
     }
@@ -1313,23 +1478,27 @@ pub(super) fn between_operands<'a>(
     Ok(())
 }
 
-/// A string constant in a `BETWEEN` whose target is a column with this date: the column reads it as
-/// a date also if the operands are compared as numbers because of the other bound.
-pub(super) fn read_as_date(constant: &mut EvalValue<'_>, date: &EvalValue<'_>) {
-    if !is_string(constant) {
-        return;
-    }
-    let Some(micros) = stored_moment(constant) else {
-        return;
-    };
-    match date {
-        EvalValue::DateTime(_) => *constant = EvalValue::DateTime(micros),
-        EvalValue::Date(_) if micros % MICROS_PER_DAY == 0 => {
-            if let Ok(days) = i32::try_from(micros / MICROS_PER_DAY) {
-                *constant = EvalValue::Date(days);
-            }
-        }
-        _ => {}
+/// A constant in a `BETWEEN` as a value of the type of its target, a `YEAR`, date or time column with
+/// the value `of_column`.
+pub(super) fn read_as_column<'a>(
+    constant: &EvalValue<'_>,
+    of_column: &EvalValue<'_>,
+) -> Option<EvalValue<'a>> {
+    match of_column {
+        EvalValue::DateTime(_) => stored_moment(constant).map(EvalValue::DateTime),
+        EvalValue::Date(_) => stored_moment(constant)
+            .filter(|micros| micros % MICROS_PER_DAY == 0)
+            .and_then(|micros| i32::try_from(micros / MICROS_PER_DAY).ok())
+            .map(EvalValue::Date),
+        EvalValue::Year(_) => match converted(ColumnType::Year, constant) {
+            (year, true) => year,
+            _ => None,
+        },
+        EvalValue::Time(_) => match converted(ColumnType::Time, constant) {
+            (time, true) => time,
+            _ => None,
+        },
+        _ => None,
     }
 }
 

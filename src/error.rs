@@ -1,3 +1,5 @@
+mod keys;
+
 use std::borrow::Cow;
 use std::fmt;
 
@@ -133,8 +135,18 @@ impl SqlError {
             ErrorCategory::TypeError,
             1210,
             "HY000",
-            "Incorrect arguments to LIMIT",
+            "Incorrect arguments to mysqld_stmt_execute",
             span,
+        )
+    }
+
+    pub fn negative_limit(span: Span) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1690,
+            "22003",
+            "signed integer value is out of range in 'mysqld_stmt_execute'",
+            Some(span),
         )
     }
 
@@ -320,6 +332,11 @@ impl SqlError {
             format!("Table '{table}' doesn't exist"),
             span,
         )
+    }
+
+    /// The table of a statement, which MySQL names together with its database.
+    pub fn unknown_table_in(db: &str, table: &str, span: Option<Span>) -> Self {
+        Self::unknown_table(&format!("{db}.{table}"), span)
     }
 
     pub fn unknown_table_drop(table: &str, span: Option<Span>) -> Self {
@@ -843,6 +860,26 @@ impl SqlError {
         )
     }
 
+    pub fn packets_out_of_order() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1156,
+            "08S01",
+            "Got packets out of order",
+            None,
+        )
+    }
+
+    pub fn corrupted_compressed_packet() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1157,
+            "08S01",
+            "Couldn't uncompress communication packet",
+            None,
+        )
+    }
+
     pub fn too_many_connections() -> Self {
         Self::new(
             ErrorCategory::Protocol,
@@ -1207,73 +1244,12 @@ impl SqlError {
         )
     }
 
-    pub fn cannot_drop_pk_column(column: &str, span: Option<Span>) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1075,
-            "42000",
-            format!("Cannot drop PRIMARY KEY column '{column}'"),
-            span,
-        )
-    }
-
-    pub fn cannot_drop_fk_column(
-        column: &str,
-        fk_name: &str,
-        referenced_by_other: bool,
-        span: Option<Span>,
-    ) -> Self {
-        let errno = if referenced_by_other { 1828 } else { 1829 };
-        Self::new(
-            ErrorCategory::Constraint,
-            errno,
-            "HY000",
-            format!(
-                "Cannot drop column '{column}': needed in a foreign key constraint '{fk_name}'"
-            ),
-            span,
-        )
-    }
-
     pub fn foreign_key_parent_missing(parent_table: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Constraint,
             1824,
             "HY000",
             format!("Failed to open the referenced table '{parent_table}'"),
-            span,
-        )
-    }
-
-    pub fn foreign_key_ref_column_missing(
-        parent_table: &str,
-        parent_col: &str,
-        span: Option<Span>,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1822,
-            "HY000",
-            format!(
-                "Failed to add the foreign key constraint. Missing referenced column '{parent_col}' in table '{parent_table}'"
-            ),
-            span,
-        )
-    }
-
-    pub fn foreign_key_incompatible_types(
-        child_col: &str,
-        parent_table: &str,
-        parent_col: &str,
-        span: Option<Span>,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            3780,
-            "HY000",
-            format!(
-                "Referencing column '{child_col}' and referenced column '{parent_table}.{parent_col}' in foreign key constraint are incompatible"
-            ),
             span,
         )
     }
@@ -1582,6 +1558,18 @@ impl SqlError {
             "42000",
             format!("Unknown character set: '{name}'"),
             span,
+        )
+    }
+
+    pub fn conflicting_charsets(first: &str, second: &str, span: Span) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1302,
+            "HY000",
+            format!(
+                "Conflicting declarations: 'CHARACTER SET {first}' and 'CHARACTER SET {second}'"
+            ),
+            Some(span),
         )
     }
 
