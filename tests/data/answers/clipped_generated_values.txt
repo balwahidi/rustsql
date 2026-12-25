@@ -1,0 +1,142 @@
+# A generated value that INSERT IGNORE cut to the range of its column. Statements that do not change
+# what it is computed from leave it alone.
+CREATE TABLE s(id INT PRIMARY KEY, k VARCHAR(10), i INT, g INT AS (i*2) STORED, KEY(g))
+INSERT IGNORE INTO s(id,k,i) VALUES (1,'a',2147483646),(2,'b',5)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'g' at row 1
+UPDATE s SET k = 'c'
+SHOW WARNINGS
+UPDATE s SET k = 'd' WHERE g = 2147483647
+SELECT * FROM s
+= 1 | d | 2147483646 | 2147483647
+= 2 | c | 5 | 10
+UPDATE s SET i = i WHERE id = 1
+! 1264 22003 Out of range value for column 'g' at row 1
+UPDATE s SET k = 'e', i = 2147483646 WHERE id = 1
+! 1264 22003 Out of range value for column 'g' at row 1
+UPDATE s SET i = 2147483645 WHERE id = 1
+! 1264 22003 Out of range value for column 'g' at row 1
+INSERT INTO s(id,k) VALUES (1,'x') ON DUPLICATE KEY UPDATE k = 'f'
+! 1264 22003 Out of range value for column 'g' at row 1
+SHOW WARNINGS
+= Error | 1264 | Out of range value for column 'g' at row 1
+UPDATE s x JOIN s y ON x.id = y.id SET x.k = 'g'
+SHOW WARNINGS
+SELECT * FROM s
+= 1 | g | 2147483646 | 2147483647
+= 2 | g | 5 | 10
+ALTER TABLE s MODIFY k VARCHAR(20)
+ALTER TABLE s MODIFY k VARCHAR(300)
+! 1264 22003 Out of range value for column 'g' at row 1
+ALTER TABLE s MODIFY i INT NOT NULL
+ALTER TABLE s MODIFY g INT AS (i*2) STORED COMMENT 'c'
+ALTER TABLE s MODIFY i BIGINT
+! 1264 22003 Out of range value for column 'g' at row 1
+SELECT * FROM s
+= 1 | g | 2147483646 | 2147483647
+= 2 | g | 5 | 10
+UPDATE IGNORE s SET i = 2147483644 WHERE id = 1
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'g' at row 1
+UPDATE s SET i = 6 WHERE id = 1
+SHOW WARNINGS
+SELECT * FROM s
+= 1 | g | 6 | 12
+= 2 | g | 5 | 10
+CREATE TRIGGER bu BEFORE UPDATE ON s FOR EACH ROW SET NEW.k = CONCAT(NEW.k, '!')
+INSERT IGNORE INTO s(id,k,i) VALUES (3,'t',2147483646)
+UPDATE s SET k = 'u' WHERE id = 3
+SELECT * FROM s
+= 1 | g | 6 | 12
+= 2 | g | 5 | 10
+= 3 | u! | 2147483646 | 2147483647
+CREATE TABLE v(id INT PRIMARY KEY, k VARCHAR(10), i INT, g INT AS (i*2) VIRTUAL)
+INSERT IGNORE INTO v(id,k,i) VALUES (1,'a',2147483646),(2,'b',5)
+SELECT * FROM v
+= 1 | a | 2147483646 | 2147483647
+= 2 | b | 5 | 10
+SHOW WARNINGS
+UPDATE v SET k = 'c'
+SHOW WARNINGS
+UPDATE v x JOIN v y ON x.id = y.id SET x.k = 'd'
+SHOW WARNINGS
+UPDATE v SET i = i WHERE id = 1
+! 1264 22003 Out of range value for column 'g' at row 1
+UPDATE v SET i = 2147483645 WHERE id = 1
+! 1264 22003 Out of range value for column 'g' at row 1
+INSERT INTO v(id,k) VALUES (1,'x') ON DUPLICATE KEY UPDATE k = 'f'
+! 1264 22003 Out of range value for column 'g' at row 1
+ALTER TABLE v MODIFY k VARCHAR(20)
+ALTER TABLE v MODIFY k VARCHAR(300)
+! 1264 22003 Out of range value for column 'g' at row 1
+ALTER TABLE v MODIFY g INT AS (i*2) VIRTUAL COMMENT 'c'
+ALTER TABLE v MODIFY g TINYINT AS (i*2) VIRTUAL
+! 1264 22003 Out of range value for column 'g' at row 1
+ALTER TABLE v ADD h TINYINT AS (i*2) VIRTUAL
+SELECT * FROM v
+= 1 | d | 2147483646 | 2147483647 | 127
+= 2 | d | 5 | 10 | 10
+SHOW WARNINGS
+CREATE TABLE w(id INT PRIMARY KEY, k VARCHAR(10), i INT, g INT AS (i*2) VIRTUAL, KEY(g))
+INSERT IGNORE INTO w(id,k,i) VALUES (1,'a',2147483646),(2,'b',5)
+UPDATE w SET k = 'c' WHERE id = 1
+! 1264 22003 Out of range value for column 'g' at row 1
+UPDATE w SET k = 'c' WHERE id = 2
+SELECT * FROM w
+= 1 | a | 2147483646 | 2147483647
+= 2 | c | 5 | 10
+CREATE TABLE p(id INT PRIMARY KEY)
+CREATE TABLE f(id INT PRIMARY KEY, p INT, i INT, g INT AS (i*2) STORED, v INT AS (i*2) VIRTUAL, FOREIGN KEY(p) REFERENCES p(id) ON UPDATE CASCADE ON DELETE SET NULL)
+INSERT INTO p VALUES (1),(2)
+INSERT IGNORE INTO f(id,p,i) VALUES (1,1,2147483646),(2,2,5)
+UPDATE p SET id = 11 WHERE id = 1
+SHOW WARNINGS
+SELECT * FROM f
+= 1 | 11 | 2147483646 | 2147483647 | 2147483647
+= 2 | 2 | 5 | 10 | 10
+DELETE FROM p WHERE id = 11
+SHOW WARNINGS
+SELECT * FROM f
+= 1 | NULL | 2147483646 | 2147483647 | 2147483647
+= 2 | 2 | 5 | 10 | 10
+CREATE TABLE c(id INT PRIMARY KEY, s VARCHAR(10), k INT, g INT AS (s) STORED, t VARCHAR(2) AS (s) STORED)
+INSERT IGNORE INTO c(id,s) VALUES (1,'12abc'),(2,'7')
+UPDATE c SET k = 1
+SHOW WARNINGS
+UPDATE c SET s = s
+! 1265 01000 Data truncated for column 'g' at row 1
+UPDATE c SET s = '13abc' WHERE id = 1
+! 1265 01000 Data truncated for column 'g' at row 1
+UPDATE c SET s = '13' WHERE id = 1
+SELECT * FROM c
+= 1 | 13 | 1 | 13 | 13
+= 2 | 7 | 1 | 7 | 7
+CREATE TABLE n(id INT PRIMARY KEY, i INT, k INT, g INT AS (i) STORED NOT NULL, v INT AS (i) VIRTUAL NOT NULL)
+INSERT IGNORE INTO n(id,i) VALUES (1,NULL)
+SELECT * FROM n
+= 1 | NULL | NULL | 0 | 0
+SHOW WARNINGS
+UPDATE n SET k = 1
+SELECT * FROM n
+= 1 | NULL | 1 | 0 | 0
+CREATE TABLE x(id INT PRIMARY KEY, s VARCHAR(10), a INT AS (s+0) VIRTUAL, d VARCHAR(2) AS (s) VIRTUAL)
+INSERT IGNORE INTO x(id,s) VALUES (1,'12abc')
+SELECT d FROM x
+= 12
+SHOW WARNINGS
+CREATE TABLE y(id INT PRIMARY KEY, i INT)
+INSERT INTO y VALUES (1,100)
+ALTER TABLE y ADD j TINYINT AS (i*2) STORED
+! 1264 22003 Out of range value for column 'j' at row 1
+ALTER TABLE y ADD j TINYINT AS (i*2) VIRTUAL
+SELECT * FROM y
+= 1 | 100 | 127
+CREATE TABLE z(id INT PRIMARY KEY, k INT, i INT, g INT AS (i*2) STORED)
+INSERT IGNORE INTO z(id,i) VALUES (1,2147483646)
+INSERT INTO z(id,k) VALUES (1,1) ON DUPLICATE KEY UPDATE k = 2
+! 1264 22003 Out of range value for column 'g' at row 1
+INSERT INTO z(id,k,i) VALUES (1,1,3) ON DUPLICATE KEY UPDATE k = 2
+! 1264 22003 Out of range value for column 'g' at row 1
+INSERT INTO z(id,k,i) VALUES (1,1,3) ON DUPLICATE KEY UPDATE i = 8
+SELECT * FROM z
+= 1 | NULL | 8 | 16

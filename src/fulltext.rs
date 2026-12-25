@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
+use crate::ast::FulltextMode;
 use crate::catalog::{IndexDef, IndexKeyPart, TableSchema};
 use crate::collation::Collation;
 use crate::error::SqlError;
@@ -8,6 +9,9 @@ use crate::storage::btree::BTree;
 use crate::storage::format::{StorageError, next_prefix_key};
 use crate::storage::pager::PageAccess;
 use crate::types::Value;
+
+mod query;
+pub use query::{BooleanClause, BooleanOp, BooleanTerm, FulltextQuery};
 
 /// A word that would make a longer key than this is not indexed. Changing it would need a rebuild of
 /// the existing indexes.
@@ -18,9 +22,6 @@ pub const MIN_TOKEN_LEN: usize = 3;
 
 /// Maximum token length (in Unicode scalar values), matching InnoDB's default `innodb_ft_max_token_size`.
 pub const MAX_TOKEN_LEN: usize = 84;
-
-/// Minimum prefix length for `word*` Boolean wildcard queries (prevents 1-char wildcard DoS).
-pub const MIN_PREFIX_TOKEN_LEN: usize = 2;
 
 /// Maximum FULLTEXT query string length scanned per `MATCH ... AGAINST` call.
 pub const MAX_FULLTEXT_QUERY_BYTES: usize = 4096;
@@ -745,271 +746,6 @@ pub fn verify_fulltext_index_invariants<R: FtKvReader + ?Sized>(
 // Query Parsing & BM25 Scoring (with MVCC Delta Reconciliation)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BooleanTerm {
-    Word {
-        text: String,
-        prefix: bool,
-    },
-    Phrase {
-        raw_words: Vec<String>,
-        index_terms: Vec<String>,
-    },
-    /// `"words"@n`: all words within `n` words of a column, in any order.
-    Near {
-        raw_words: Vec<String>,
-        index_terms: Vec<String>,
-        within: usize,
-    },
-    /// `( ... )`. An empty one matches nothing.
-    Group(Vec<BooleanClause>),
-    /// `>term` and `<term`: the term with this added to its score.
-    Ranked(Box<BooleanTerm>, i32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BooleanOp {
-    Required,
-    Prohibited,
-    Optional,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BooleanClause {
-    pub op: BooleanOp,
-    pub term: BooleanTerm,
-}
-
-/// Parses a MySQL-style `IN BOOLEAN MODE` query string supporting `+word`, `-word`, `word`,
-/// `word*`, `"exact phrase"`, `"words"@distance`, `( ... )`, `>`, `<` and `~`.
-pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
-    parse_boolean_query_as(query, None)
-}
-
-fn parse_boolean_query_as(query: &str, word_collation: Option<Collation>) -> Vec<BooleanClause> {
-    let query = cap_query_str(query);
-    let chars: Vec<(usize, char)> = query.char_indices().collect();
-    parse_boolean_group(query, &chars, &mut 0, word_collation, 0)
-}
-
-/// Deeper parentheses are read as part of the group around them.
-const MAX_BOOLEAN_GROUP_DEPTH: usize = 32;
-
-fn parse_boolean_group(
-    query: &str,
-    chars: &[(usize, char)],
-    pos: &mut usize,
-    word_collation: Option<Collation>,
-    depth: usize,
-) -> Vec<BooleanClause> {
-    let mut i = *pos;
-    let mut raw_out = Vec::new();
-    while i < chars.len() {
-        let (_, c) = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        // Parse consecutive `+`/`-` operators (last operator wins, consistent with MySQL 8.4)
-        // and allow whitespace between an operator and its target word/phrase without dropping it.
-        let mut op = BooleanOp::Optional;
-        let mut saw_op = false;
-        let mut rank = 0;
-        let mut negated = false;
-        while i < chars.len() {
-            match chars[i].1 {
-                '+' => {
-                    op = BooleanOp::Required;
-                    saw_op = true;
-                    i += 1;
-                }
-                '-' => {
-                    op = BooleanOp::Prohibited;
-                    saw_op = true;
-                    i += 1;
-                }
-                sign @ ('>' | '<') => {
-                    rank = if sign == '>' { 1 } else { -1 };
-                    saw_op = true;
-                    i += 1;
-                }
-                '~' => {
-                    negated = true;
-                    saw_op = true;
-                    i += 1;
-                }
-                ch if saw_op && ch.is_whitespace() => {
-                    i += 1;
-                }
-                _ => break,
-            }
-        }
-        if i >= chars.len() {
-            break;
-        }
-        let before = raw_out.len();
-        // Nothing can match a required word that is not indexed.
-        let mut is_unindexed = false;
-        if chars[i].1 == '(' && depth < MAX_BOOLEAN_GROUP_DEPTH {
-            i += 1;
-            let inner = parse_boolean_group(query, chars, &mut i, word_collation, depth + 1);
-            is_unindexed = inner.is_empty();
-            if !inner.is_empty() {
-                raw_out.push(BooleanClause {
-                    op,
-                    term: BooleanTerm::Group(inner),
-                });
-            }
-        } else if chars[i].1 == ')' && depth > 0 {
-            i += 1;
-            break;
-        } else if chars[i].1 == '"' {
-            i += 1;
-            let content_start = if i < chars.len() {
-                chars[i].0
-            } else {
-                query.len()
-            };
-            while i < chars.len() && chars[i].1 != '"' {
-                i += 1;
-            }
-            if i >= chars.len() {
-                // Ignore trailing unmatched quote safely rather than swallowing unintended tokens.
-                break;
-            }
-            let content_end = chars[i].0;
-            i += 1; // consume closing '"'
-            let phrase_slice = &query[content_start..content_end];
-            let raw_words = tokenize_raw_words_as(phrase_slice, word_collation);
-            let index_terms = tokenize_text_as(phrase_slice, word_collation);
-            let within = parse_distance(chars, &mut i);
-            if !raw_words.is_empty() {
-                let term = match within {
-                    Some(within) => BooleanTerm::Near {
-                        raw_words,
-                        index_terms,
-                        within,
-                    },
-                    None => BooleanTerm::Phrase {
-                        raw_words,
-                        index_terms,
-                    },
-                };
-                raw_out.push(BooleanClause { op, term });
-            }
-        } else if is_word_char(chars[i].1) {
-            let word_start = chars[i].0;
-            while i < chars.len() && is_word_char(chars[i].1) {
-                i += 1;
-            }
-            let word_end = if i < chars.len() {
-                chars[i].0
-            } else {
-                query.len()
-            };
-            let prefix = if i < chars.len() && chars[i].1 == '*' {
-                i += 1;
-                true
-            } else {
-                false
-            };
-            let lower = folded(
-                normalize_token(&query[word_start..word_end]),
-                word_collation,
-            );
-            let char_len = lower.chars().count();
-            if prefix {
-                if (MIN_PREFIX_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&char_len) {
-                    raw_out.push(BooleanClause {
-                        op,
-                        term: BooleanTerm::Word {
-                            text: lower,
-                            prefix: true,
-                        },
-                    });
-                }
-            } else if (MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&char_len) && !is_stopword(&lower) {
-                raw_out.push(BooleanClause {
-                    op,
-                    term: BooleanTerm::Word {
-                        text: lower,
-                        prefix: false,
-                    },
-                });
-            } else {
-                is_unindexed = true;
-            }
-        } else {
-            // Skip stray punctuation/operators.
-            i += 1;
-        }
-        if op == BooleanOp::Required && is_unindexed {
-            raw_out.push(BooleanClause {
-                op,
-                term: BooleanTerm::Group(Vec::new()),
-            });
-        } else if negated && op == BooleanOp::Optional {
-            // It neither finds a document nor adds to the score of one.
-            raw_out.truncate(before);
-        } else if rank != 0
-            && op != BooleanOp::Prohibited
-            && raw_out.len() > before
-            && let Some(clause) = raw_out.pop()
-        {
-            raw_out.push(BooleanClause {
-                op,
-                term: BooleanTerm::Ranked(Box::new(clause.term), rank),
-            });
-        }
-    }
-    *pos = i;
-    dedup_boolean_clauses(raw_out)
-}
-
-/// Reads the `@distance` after a phrase.
-fn parse_distance(chars: &[(usize, char)], pos: &mut usize) -> Option<usize> {
-    let mut i = *pos;
-    while chars.get(i).is_some_and(|(_, c)| c.is_whitespace()) {
-        i += 1;
-    }
-    if chars.get(i)?.1 != '@' {
-        return None;
-    }
-    i += 1;
-    let mut distance = None;
-    while let Some(digit) = chars.get(i).and_then(|(_, c)| c.to_digit(10)) {
-        distance = Some(distance.unwrap_or(0usize) * 10 + digit as usize).map(|n| n.min(1 << 20));
-        i += 1;
-    }
-    *pos = i;
-    distance
-}
-
-/// Deduplicates identical Boolean clauses per operator and drops `Optional` clauses already
-/// present as `Required`, avoiding double-counting BM25 scores on `+word +word` / `+word word`
-/// while preserving `+word -word` contradictions.
-fn dedup_boolean_clauses(raw: Vec<BooleanClause>) -> Vec<BooleanClause> {
-    let mut required_terms: Vec<BooleanTerm> = Vec::new();
-    for c in &raw {
-        if c.op == BooleanOp::Required && !required_terms.contains(&c.term) {
-            required_terms.push(c.term.clone());
-        }
-    }
-    let mut out: Vec<BooleanClause> = Vec::with_capacity(raw.len());
-    for clause in raw {
-        if clause.op == BooleanOp::Optional && required_terms.contains(&clause.term) {
-            continue;
-        }
-        if !out
-            .iter()
-            .any(|prev| prev.op == clause.op && prev.term == clause.term)
-        {
-            out.push(clause);
-        }
-    }
-    out
-}
-
 /// Overlay representing uncommitted local writes and/or MVCC historical snapshot versions
 /// relative to the committed FULLTEXT B+ tree.
 pub struct FtMvccOverlay<'a> {
@@ -1221,65 +957,14 @@ fn score_weighted_terms<R: FtKvReader + ?Sized>(
     Ok(scores)
 }
 
-/// Evaluates `MATCH(...) AGAINST(query IN NATURAL LANGUAGE MODE)`.
-pub fn eval_natural_language<R: FtKvReader + ?Sized>(
-    kv: &mut R,
-    overlay: Option<&FtMvccOverlay<'_>>,
-    word_collation: Option<Collation>,
-    query: &str,
-) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
-    eval_natural_language_with_cancel(kv, overlay, word_collation, query, &mut || Ok(()))
-}
-
-/// Evaluates `MATCH(...) AGAINST(query IN NATURAL LANGUAGE MODE)` with cancellation polling.
-pub fn eval_natural_language_with_cancel<R: FtKvReader + ?Sized>(
-    kv: &mut R,
-    overlay: Option<&FtMvccOverlay<'_>>,
-    word_collation: Option<Collation>,
-    query: &str,
-    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
-) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
-    cancel_check()?;
-    let query = cap_query_str(query);
-    let mut weighted: BTreeMap<String, f64> = BTreeMap::new();
-    for tok in tokenize_text_as(query, word_collation) {
-        *weighted.entry(tok).or_insert(0.0) += 1.0;
-    }
-    score_weighted_terms(kv, overlay, &weighted, cancel_check)
-}
-
-/// Evaluates `MATCH(...) AGAINST(query [IN NATURAL LANGUAGE MODE] WITH QUERY EXPANSION)`
-/// using a 2-pass pseudo-relevance feedback expansion over the top pass-1 documents.
-pub fn eval_query_expansion<R, F>(
+/// The documents that `query` finds, with a score other than 0. `fetch_base_row` reads the row of a
+/// document that `overlay` does not have.
+pub fn search<R, F>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     idx: &IndexDef,
     word_collation: Option<Collation>,
-    query: &str,
-    fetch_base_row: F,
-) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
-where
-    R: FtKvReader + ?Sized,
-    F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
-{
-    eval_query_expansion_with_cancel(
-        kv,
-        overlay,
-        idx,
-        word_collation,
-        query,
-        fetch_base_row,
-        &mut || Ok(()),
-    )
-}
-
-/// Evaluates `WITH QUERY EXPANSION` with cancellation polling.
-pub fn eval_query_expansion_with_cancel<R, F>(
-    kv: &mut R,
-    overlay: Option<&FtMvccOverlay<'_>>,
-    idx: &IndexDef,
-    word_collation: Option<Collation>,
-    query: &str,
+    query: &FulltextQuery,
     mut fetch_base_row: F,
     cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
@@ -1288,134 +973,59 @@ where
     F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
 {
     cancel_check()?;
-    let query = cap_query_str(query);
-    let mut base_terms: BTreeMap<String, f64> = BTreeMap::new();
-    for tok in tokenize_text_as(query, word_collation) {
-        *base_terms.entry(tok).or_insert(0.0) += 1.0;
-    }
-    if base_terms.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let pass1 = score_weighted_terms(kv, overlay, &base_terms, cancel_check)?;
-    if pass1.is_empty() {
-        return Ok(pass1);
-    }
-
-    let mut ranked: Vec<(Vec<u8>, f64)> = pass1.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut exp_counts: BTreeMap<String, u32> = BTreeMap::new();
-    for (loc, _) in ranked.into_iter().take(QUERY_EXPANSION_TOP_DOCS) {
-        cancel_check()?;
-        let tokenized;
-        let doc = match overlay.and_then(|ov| ov.delta.get(&loc)) {
-            Some(Some((_, doc))) => doc,
-            Some(None) => continue,
-            None => {
-                let Some(row) = fetch_base_row(kv, &loc)? else {
-                    continue;
-                };
-                tokenized = tokenize_row_doc(idx, word_collation, &row, loc.len());
-                &tokenized
-            }
-        };
-        for (token, &freq) in &doc.term_freqs {
-            if !base_terms.contains_key(token) {
-                let slot = exp_counts.entry(token.clone()).or_insert(0);
-                *slot = slot.saturating_add(freq);
-            }
-        }
-    }
-
-    if exp_counts.is_empty() {
-        return score_weighted_terms(kv, overlay, &base_terms, cancel_check);
-    }
-
-    let mut exp_ranked: Vec<(String, u32)> = exp_counts.into_iter().collect();
-    exp_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let max_cnt = exp_ranked[0].1.max(1) as f64;
-    let mut expanded = base_terms;
-    for (tok, cnt) in exp_ranked.into_iter().take(QUERY_EXPANSION_MAX_TERMS) {
-        // Keep expansion terms weighted strictly below original query terms so exact matches lead.
-        expanded.insert(tok, 0.5 * (cnt as f64 / max_cnt));
-    }
-    score_weighted_terms(kv, overlay, &expanded, cancel_check)
-}
-
-/// Evaluates `MATCH(...) AGAINST(query IN BOOLEAN MODE)`.
-/// Every matching document returns a score other than 0, and the others are omitted.
-pub fn eval_boolean_mode<R, F>(
-    kv: &mut R,
-    overlay: Option<&FtMvccOverlay<'_>>,
-    idx: &IndexDef,
-    word_collation: Option<Collation>,
-    query: &str,
-    fetch_base_row: F,
-) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
-where
-    R: FtKvReader + ?Sized,
-    F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
-{
-    eval_boolean_mode_with_cancel(
+    let mut search = Search {
         kv,
         overlay,
         idx,
         word_collation,
-        query,
-        fetch_base_row,
-        &mut || Ok(()),
-    )
-}
-
-/// Evaluates `IN BOOLEAN MODE` with cancellation polling.
-pub fn eval_boolean_mode_with_cancel<R, F>(
-    kv: &mut R,
-    overlay: Option<&FtMvccOverlay<'_>>,
-    idx: &IndexDef,
-    word_collation: Option<Collation>,
-    query: &str,
-    mut fetch_base_row: F,
-    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
-) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
-where
-    R: FtKvReader + ?Sized,
-    F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
-{
-    cancel_check()?;
-    let clauses = parse_boolean_query_as(query, word_collation);
-    if clauses.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let (doc_count, total_tokens) = effective_corpus_stats(kv, overlay)?;
-    if doc_count == 0 {
-        return Ok(BTreeMap::new());
-    }
-    let doc_count = doc_count as f64;
-    let mut search = BooleanSearch {
-        kv,
-        overlay,
-        idx,
-        word_collation,
-        doc_count,
-        avgdl: if total_tokens > 0 {
-            total_tokens as f64 / doc_count
-        } else {
-            1.0
-        },
+        doc_count: 0.0,
+        avgdl: 1.0,
         fetch_base_row: &mut fetch_base_row,
         cancel_check,
         rows: BTreeMap::new(),
     };
-    let mut scores = search.group(&clauses)?;
-    for score in scores.values_mut() {
-        if *score == 0.0 {
-            *score = 1.0;
+    match query.mode {
+        FulltextMode::Boolean => {
+            let mut scores = search.clauses(&query.clauses)?;
+            for score in scores.values_mut() {
+                if *score == 0.0 {
+                    *score = 1.0;
+                }
+            }
+            Ok(scores)
+        }
+        FulltextMode::NaturalLanguage => {
+            let (words, others) = weigh_words(&query.clauses);
+            search.natural_language(&words, &others)
+        }
+        FulltextMode::NaturalLanguageQueryExpansion | FulltextMode::QueryExpansion => {
+            search.query_expansion(&query.clauses)
         }
     }
-    Ok(scores)
 }
 
-struct BooleanSearch<'s, 'o, R: ?Sized, F> {
+/// The indexed words of a query in natural language mode with how often each is there, and its
+/// clauses that are more than one word.
+fn weigh_words(clauses: &[BooleanClause]) -> (BTreeMap<String, f64>, Vec<BooleanClause>) {
+    let mut words = BTreeMap::new();
+    let mut others = Vec::new();
+    for clause in clauses {
+        match &clause.term {
+            BooleanTerm::Word {
+                text,
+                prefix: false,
+            } => {
+                if query::is_indexed(text) {
+                    *words.entry(text.clone()).or_insert(0.0) += 1.0;
+                }
+            }
+            _ => others.push(clause.clone()),
+        }
+    }
+    (words, others)
+}
+
+struct Search<'s, 'o, R: ?Sized, F> {
     kv: &'s mut R,
     overlay: Option<&'s FtMvccOverlay<'o>>,
     idx: &'s IndexDef,
@@ -1427,11 +1037,102 @@ struct BooleanSearch<'s, 'o, R: ?Sized, F> {
     rows: BTreeMap<Vec<u8>, Option<Vec<Value>>>,
 }
 
-impl<R, F> BooleanSearch<'_, '_, R, F>
+impl<R, F> Search<'_, '_, R, F>
 where
     R: FtKvReader + ?Sized,
     F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
 {
+    /// The documents with any of `words` or `others`.
+    fn natural_language(
+        &mut self,
+        words: &BTreeMap<String, f64>,
+        others: &[BooleanClause],
+    ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
+        let mut scores = score_weighted_terms(self.kv, self.overlay, words, self.cancel_check)?;
+        for (loc, score) in self.clauses(others)? {
+            *scores.entry(loc).or_insert(0.0) += score;
+        }
+        Ok(scores)
+    }
+
+    /// Searches again with the words of the documents that a first search finds best.
+    fn query_expansion(
+        &mut self,
+        clauses: &[BooleanClause],
+    ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
+        let (base_terms, others) = weigh_words(clauses);
+        let pass1 = self.natural_language(&base_terms, &others)?;
+        if pass1.is_empty() {
+            return Ok(pass1);
+        }
+        // The words of a phrase are in the query too.
+        let mut known: BTreeSet<&String> = base_terms.keys().collect();
+        for clause in &others {
+            if let BooleanTerm::Phrase { index_terms, .. } = &clause.term {
+                known.extend(index_terms);
+            }
+        }
+
+        let mut ranked: Vec<(Vec<u8>, f64)> = pass1.iter().map(|(l, s)| (l.clone(), *s)).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut exp_counts: BTreeMap<String, u32> = BTreeMap::new();
+        for (loc, _) in ranked.into_iter().take(QUERY_EXPANSION_TOP_DOCS) {
+            (self.cancel_check)()?;
+            let tokenized;
+            let doc = match self.overlay.and_then(|ov| ov.delta.get(&loc)) {
+                Some(Some((_, doc))) => doc,
+                Some(None) => continue,
+                None => {
+                    let Some(row) = (self.fetch_base_row)(self.kv, &loc)? else {
+                        continue;
+                    };
+                    tokenized = tokenize_row_doc(self.idx, self.word_collation, &row, loc.len());
+                    &tokenized
+                }
+            };
+            for (token, &freq) in &doc.term_freqs {
+                if !known.contains(token) {
+                    let slot = exp_counts.entry(token.clone()).or_insert(0);
+                    *slot = slot.saturating_add(freq);
+                }
+            }
+        }
+
+        if exp_counts.is_empty() {
+            return Ok(pass1);
+        }
+
+        let mut exp_ranked: Vec<(String, u32)> = exp_counts.into_iter().collect();
+        exp_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let max_cnt = exp_ranked[0].1.max(1) as f64;
+        let mut expanded = base_terms;
+        for (tok, cnt) in exp_ranked.into_iter().take(QUERY_EXPANSION_MAX_TERMS) {
+            // Keep expansion terms weighted strictly below original query terms so exact matches lead.
+            expanded.insert(tok, 0.5 * (cnt as f64 / max_cnt));
+        }
+        self.natural_language(&expanded, &others)
+    }
+
+    /// [`Self::group`] for the clauses of the whole query.
+    fn clauses(
+        &mut self,
+        clauses: &[BooleanClause],
+    ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
+        if clauses.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let (doc_count, total_tokens) = effective_corpus_stats(self.kv, self.overlay)?;
+        if doc_count == 0 {
+            return Ok(BTreeMap::new());
+        }
+        self.doc_count = doc_count as f64;
+        if total_tokens > 0 {
+            self.avgdl = total_tokens as f64 / self.doc_count;
+        }
+        self.group(clauses)
+    }
+
     /// The documents that match `clauses` together, with their scores: every required clause, or
     /// without one any optional clause, and no prohibited one.
     fn group(&mut self, clauses: &[BooleanClause]) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
@@ -1494,49 +1195,53 @@ where
                 };
                 self.score(postings)
             }
-            // A phrase of stopwords and short words only has nothing to look up.
             BooleanTerm::Phrase {
                 raw_words,
                 index_terms,
-            }
-            | BooleanTerm::Near {
-                raw_words,
+            } => self.words_together(index_terms, raw_words, None),
+            BooleanTerm::Near {
                 index_terms,
-                ..
-            } => {
-                let within = match term {
-                    BooleanTerm::Near { within, .. } => Some(*within),
-                    _ => None,
-                };
-                let mut acc: Option<BTreeMap<Vec<u8>, u32>> = None;
-                for word in index_terms {
-                    let found = load_term_postings(self.kv, self.overlay, word, self.cancel_check)?;
-                    acc = Some(match acc {
-                        None => found,
-                        Some(mut all) => {
-                            all.retain(|loc, tf| {
-                                let more = found.get(loc);
-                                *tf = tf.saturating_add(more.copied().unwrap_or(0));
-                                more.is_some()
-                            });
-                            all
-                        }
+                within,
+            } => self.words_together(index_terms, index_terms, Some(*within)),
+        }
+    }
+
+    /// The documents that have `words` one after the other, or `within` so many words in any order.
+    /// Those of them that are in the index are `index_terms`.
+    fn words_together(
+        &mut self,
+        index_terms: &[String],
+        words: &[String],
+        within: Option<usize>,
+    ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
+        let mut acc: Option<BTreeMap<Vec<u8>, u32>> = None;
+        for word in index_terms {
+            let found = load_term_postings(self.kv, self.overlay, word, self.cancel_check)?;
+            acc = Some(match acc {
+                None => found,
+                Some(mut all) => {
+                    all.retain(|loc, tf| {
+                        let more = found.get(loc);
+                        *tf = tf.saturating_add(more.copied().unwrap_or(0));
+                        more.is_some()
                     });
+                    all
                 }
-                let mut postings = acc.unwrap_or_default();
-                let mut absent = Vec::new();
-                for loc in postings.keys() {
-                    (self.cancel_check)()?;
-                    if !self.holds_phrase(loc, raw_words, within)? {
-                        absent.push(loc.clone());
-                    }
-                }
-                for loc in absent {
-                    postings.remove(&loc);
-                }
-                self.score(postings)
+            });
+        }
+        let mut postings = acc.unwrap_or_default();
+        let mut absent = Vec::new();
+        // The index is enough to find one word.
+        for loc in postings.keys().filter(|_| words.len() > 1) {
+            (self.cancel_check)()?;
+            if !self.holds_phrase(loc, words, within)? {
+                absent.push(loc.clone());
             }
         }
+        for loc in absent {
+            postings.remove(&loc);
+        }
+        self.score(postings)
     }
 
     fn holds_phrase(
@@ -1580,6 +1285,41 @@ mod tests {
     use crate::catalog::{ColumnDef, TableSchema};
     use crate::storage::format::MAX_KEY_BYTES;
     use crate::types::ColumnType;
+
+    type Tree = BTreeMap<Vec<u8>, Vec<u8>>;
+    type Scores = Result<BTreeMap<Vec<u8>, f64>, StorageError>;
+
+    fn parse(query: &str, mode: FulltextMode) -> FulltextQuery {
+        FulltextQuery::parse(query, mode, None).expect(query)
+    }
+
+    fn eval_boolean_mode(
+        tree: &mut Tree,
+        idx: &IndexDef,
+        query: &str,
+        rows: impl FnMut(&mut Tree, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
+    ) -> Scores {
+        let query = parse(query, FulltextMode::Boolean);
+        search(tree, None, idx, None, &query, rows, &mut || Ok(()))
+    }
+
+    fn eval_natural_language(
+        tree: &mut Tree,
+        query: &str,
+        cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Scores {
+        let query = parse(query, FulltextMode::NaturalLanguage);
+        let idx = sample_schema().1;
+        search(
+            tree,
+            None,
+            &idx,
+            None,
+            &query,
+            |_, _| Ok(None),
+            cancel_check,
+        )
+    }
 
     fn make_col(name: &str, col_type: ColumnType, not_null: bool, primary_key: bool) -> ColumnDef {
         ColumnDef {
@@ -1662,25 +1402,54 @@ mod tests {
         };
 
         // Cross-column "database engine" must NOT match r1 (end of title + start of body)!
-        let res =
-            eval_boolean_mode(&mut tree, None, &idx, None, "\"database engine\"", rows).unwrap();
+        let res = eval_boolean_mode(&mut tree, &idx, "\"database engine\"", rows).unwrap();
         assert_eq!(res.keys().cloned().collect::<Vec<_>>(), vec![vec![2]]);
 
         // Prefix wildcard rust* matches both r1 ("rust") and r2 ("rustacean").
-        let res = eval_boolean_mode(&mut tree, None, &idx, None, "+rust* -fast", rows).unwrap();
+        let res = eval_boolean_mode(&mut tree, &idx, "+rust* -fast", rows).unwrap();
         assert!(res.is_empty());
-        let res = eval_boolean_mode(&mut tree, None, &idx, None, "+rust* -search", rows).unwrap();
+        let res = eval_boolean_mode(&mut tree, &idx, "+rust* -search", rows).unwrap();
         assert_eq!(res.keys().cloned().collect::<Vec<_>>(), vec![vec![2]]);
 
         // Prohibited-only query returns empty per MySQL 8.4.
-        let res = eval_boolean_mode(&mut tree, None, &idx, None, "-search", rows).unwrap();
+        let res = eval_boolean_mode(&mut tree, &idx, "-search", rows).unwrap();
         assert!(res.is_empty());
 
         delete_doc(&mut tree, &idx, None, &[1], &r1).unwrap();
         verify_fulltext_index_invariants(&mut tree, &idx.name, 1).unwrap();
         // Single-row BM25 score must be strictly > 0.
-        let nl = eval_natural_language(&mut tree, None, None, "rustacean").unwrap();
+        let nl = eval_natural_language(&mut tree, "rustacean", &mut || Ok(())).unwrap();
         assert!(nl.get(&vec![2]).copied().unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn the_order_of_the_clauses_does_not_matter() {
+        let (_, idx) = sample_schema();
+        let mut tree = Tree::new();
+        for (id, text) in [(1, "quick brown fox"), (2, "lazy dog"), (3, "brown bear")] {
+            let row = [Value::Int(id), Value::Text(text.to_owned()), Value::Null];
+            insert_doc(&mut tree, &idx, None, &[id as u8], &row).unwrap();
+        }
+        let rows = |_: &mut Tree, loc: &[u8]| {
+            let text = ["quick brown fox", "lazy dog", "brown bear"][usize::from(loc[0]) - 1];
+            Ok(Some(vec![
+                Value::Null,
+                Value::Text(text.to_owned()),
+                Value::Null,
+            ]))
+        };
+        for (one, other, expected) in [
+            ("+fox (lazy dog)", "(lazy dog) +fox", vec![1]),
+            ("+brown.fox lazy", "lazy +brown.fox", vec![1]),
+            ("-lazy.cat dog bear", "dog bear -lazy.cat", vec![3]),
+            ("\"quick brown\" b*", "b* \"quick brown\"", vec![1, 3]),
+        ] {
+            for query in [one, other] {
+                let found = eval_boolean_mode(&mut tree, &idx, query, rows).unwrap();
+                let found: Vec<u8> = found.into_keys().map(|loc| loc[0]).collect();
+                assert_eq!(found, expected, "{query}");
+            }
+        }
     }
 
     #[test]
@@ -1703,13 +1472,14 @@ mod tests {
             BTreeMap::from([(synthetic, Some(seed))]),
             Some(8),
         );
-        let results = eval_query_expansion(
+        let results = search(
             &mut tree,
             Some(&overlay),
             &idx,
             None,
-            "quantum",
+            &parse("quantum", FulltextMode::QueryExpansion),
             |_, loc| Ok((loc == [1]).then(|| related.clone())),
+            &mut || Ok(()),
         )
         .unwrap();
         assert!(results.contains_key(&[1][..]));
@@ -1726,48 +1496,6 @@ mod tests {
         );
         assert_eq!(tokenize_text("İa"), Vec::<String>::new());
 
-        // Boolean parser edge cases: chained ops, whitespace after op, unmatched quote, 1-char wildcard.
-        assert_eq!(
-            parse_boolean_query("+-fast ++rust + \"storage engine\" a* ru*"),
-            vec![
-                BooleanClause {
-                    op: BooleanOp::Prohibited,
-                    term: BooleanTerm::Word {
-                        text: "fast".to_owned(),
-                        prefix: false,
-                    },
-                },
-                BooleanClause {
-                    op: BooleanOp::Required,
-                    term: BooleanTerm::Word {
-                        text: "rust".to_owned(),
-                        prefix: false,
-                    },
-                },
-                BooleanClause {
-                    op: BooleanOp::Required,
-                    term: BooleanTerm::Phrase {
-                        raw_words: vec!["storage".to_owned(), "engine".to_owned()],
-                        index_terms: vec!["storage".to_owned(), "engine".to_owned()],
-                    },
-                },
-                BooleanClause {
-                    op: BooleanOp::Optional,
-                    term: BooleanTerm::Word {
-                        text: "ru".to_owned(),
-                        prefix: true,
-                    },
-                },
-            ]
-        );
-        assert_eq!(parse_boolean_query("+rust \"unclosed phrase").len(), 1);
-        assert!(parse_boolean_query("\"unclosed").is_empty());
-
-        // Oversized query capped safely on char boundary without panicking.
-        let huge_q = "rust ".repeat(2000);
-        let capped = parse_boolean_query(&huge_q);
-        assert_eq!(capped.len(), 1); // also exercises dedup!
-
         let mut tree: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let r1 = vec![
             Value::Int(1),
@@ -1783,42 +1511,40 @@ mod tests {
 
         // Precomposed/decomposed İstanbul match.
         assert_eq!(
-            eval_natural_language(&mut tree, None, None, "istanbul")
+            eval_natural_language(&mut tree, "istanbul", &mut || Ok(()))
                 .unwrap()
                 .len(),
             1
         );
         assert_eq!(
-            eval_natural_language(&mut tree, None, None, "İstanbul")
+            eval_natural_language(&mut tree, "İstanbul", &mut || Ok(()))
                 .unwrap()
                 .len(),
             1
         );
 
         // Duplicate +word +word and +word word produce identical score to single +word.
-        let s_single = eval_boolean_mode(&mut tree, None, &idx, None, "+rust", rows).unwrap();
-        let s_dup =
-            eval_boolean_mode(&mut tree, None, &idx, None, "+rust +rust rust", rows).unwrap();
+        let s_single = eval_boolean_mode(&mut tree, &idx, "+rust", rows).unwrap();
+        let s_dup = eval_boolean_mode(&mut tree, &idx, "+rust +rust rust", rows).unwrap();
         assert_eq!(s_single, s_dup);
 
         // Stopword-only -"to be" is symmetric with +"to be" (does not exclude r1).
         assert!(
-            eval_boolean_mode(&mut tree, None, &idx, None, "+\"to be\"", rows)
+            eval_boolean_mode(&mut tree, &idx, "+\"to be\"", rows)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            eval_boolean_mode(&mut tree, None, &idx, None, "+rust -\"to be\"", rows)
+            eval_boolean_mode(&mut tree, &idx, "+rust -\"to be\"", rows)
                 .unwrap()
                 .len(),
             1
         );
 
         // Cancellation polling returns StorageError::QueryCancelled.
-        let err = eval_natural_language_with_cancel(&mut tree, None, None, "rust", &mut || {
-            Err(StorageError::QueryCancelled)
-        })
-        .unwrap_err();
+        let err =
+            eval_natural_language(&mut tree, "rust", &mut || Err(StorageError::QueryCancelled))
+                .unwrap_err();
         assert!(matches!(err, StorageError::QueryCancelled));
 
         // Wide-PK synthetic MVCC key without room for a token still preserves tokens when loc_len_override = Some(8).

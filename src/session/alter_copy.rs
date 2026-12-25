@@ -221,7 +221,7 @@ impl Work {
                 AlterTableAction::RenameTable(_)
                 | AlterTableAction::DisableKeys
                 | AlterTableAction::EnableKeys
-                | AlterTableAction::CheckDefaults
+                | AlterTableAction::CheckTable
                 | AlterTableAction::Option(AlterOption::Algorithm(_) | AlterOption::Lock(_)) => {
                     continue;
                 }

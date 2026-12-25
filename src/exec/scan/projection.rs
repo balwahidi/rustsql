@@ -314,6 +314,8 @@ fn is_per_row(expr: &Expr<'_>) -> bool {
                 | ExprKind::QuantifiedSubquery { .. }
                 | ExprKind::AssignUserVar { .. }
                 | ExprKind::Window { .. }
+                // Needs the index, not only the row.
+                | ExprKind::MatchAgainst { .. }
         )
     })
 }

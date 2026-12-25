@@ -1,7 +1,7 @@
 //! What `IGNORE` does with a value a column cannot take: MySQL stores the closest value it can
 //! and warns, where the statement would otherwise fail.
 
-use super::{EvalCtx, EvalValue, coerce_column_value, coerce_for_column};
+use super::{EvalCtx, EvalValue, coerce_column_value, coerce_for_column, stored_json};
 use crate::catalog::ColumnDef;
 use crate::error::SqlError;
 use crate::types::{ColumnType, Value};
@@ -28,6 +28,14 @@ pub fn coerce_dml(
     }
     if !ctx.config.functions.ignores_errors() {
         return coerce_for_column(val, col, row_num, strict_mode);
+    }
+    if let EvalValue::Json(text) = &val
+        && let Some(converted) = stored_json::for_column(text, col, row_num)
+    {
+        if let Some(problem) = converted.problem {
+            ctx.config.functions.warn(problem.errno, problem.message);
+        }
+        return coerce_dml(converted.value, col, row_num, strict_mode, ctx);
     }
     let val = super::convert::for_time_column(val, col, row_num, false);
     let error = match coerce_for_column(val.clone(), col, row_num, true) {

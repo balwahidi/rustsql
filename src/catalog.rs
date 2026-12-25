@@ -33,8 +33,8 @@ use crate::storage::{
     TableLayoutMode, build_secondary_index_key_for_def, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{
-    ColumnMeta, ColumnSource, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime,
-    format_time, format_time_fsp, lob_type_name,
+    ColumnMeta, ColumnSource, ColumnType, SearchedColumn, Value, bit_to_be_bytes, format_date,
+    format_datetime, format_time, format_time_fsp, lob_type_name,
 };
 
 mod charsets;
@@ -134,6 +134,8 @@ pub struct ColumnExtra {
     /// How strong the collation of a column of a view, a derived table or a CTE is, if it is not that
     /// of a plain column. The catalog has no such columns.
     pub coercibility: Option<crate::collation::Coercibility>,
+    /// What such a column is in a table with a full-text index.
+    pub searched: Option<Arc<SearchedColumn>>,
 }
 
 impl ColumnSource {
@@ -144,6 +146,7 @@ impl ColumnSource {
             Arc::new(Self {
                 comment: extra.comment.clone(),
                 legacy_collation: extra.legacy_collation,
+                searched: None,
             })
         })
     }
@@ -154,6 +157,7 @@ impl ColumnSource {
             Arc::new(Self {
                 comment: String::new(),
                 legacy_collation: self.legacy_collation,
+                searched: None,
             })
         })
     }
@@ -2069,18 +2073,16 @@ impl Table {
     pub fn eval_fulltext(
         &self,
         idx_pos: usize,
-        query: &str,
-        mode: crate::ast::FulltextMode,
+        query: &fulltext::FulltextQuery,
         mvcc_overlay: Option<&fulltext::FtMvccOverlay<'_>>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
-        self.eval_fulltext_with_cancel(idx_pos, query, mode, mvcc_overlay, &mut || Ok(()))
+        self.eval_fulltext_with_cancel(idx_pos, query, mvcc_overlay, &mut || Ok(()))
     }
 
     pub fn eval_fulltext_with_cancel(
         &self,
         idx_pos: usize,
-        query: &str,
-        mode: crate::ast::FulltextMode,
+        query: &fulltext::FulltextQuery,
         mvcc_overlay: Option<&fulltext::FtMvccOverlay<'_>>,
         cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
@@ -2108,38 +2110,15 @@ impl Table {
         let rows = &self.rows;
         let fetch_row =
             |_: &mut fulltext::BTreeMapFtReader<'_>, loc: &[u8]| Ok(rows.get(loc).cloned());
-        let scores = match mode {
-            crate::ast::FulltextMode::NaturalLanguage => {
-                fulltext::eval_natural_language_with_cancel(
-                    &mut reader,
-                    mvcc_overlay,
-                    collation,
-                    query,
-                    cancel_check,
-                )?
-            }
-            crate::ast::FulltextMode::NaturalLanguageQueryExpansion
-            | crate::ast::FulltextMode::QueryExpansion => {
-                fulltext::eval_query_expansion_with_cancel(
-                    &mut reader,
-                    mvcc_overlay,
-                    idx,
-                    collation,
-                    query,
-                    fetch_row,
-                    cancel_check,
-                )?
-            }
-            crate::ast::FulltextMode::Boolean => fulltext::eval_boolean_mode_with_cancel(
-                &mut reader,
-                mvcc_overlay,
-                idx,
-                collation,
-                query,
-                fetch_row,
-                cancel_check,
-            )?,
-        };
+        let scores = fulltext::search(
+            &mut reader,
+            mvcc_overlay,
+            idx,
+            collation,
+            query,
+            fetch_row,
+            cancel_check,
+        )?;
         let mut out = Vec::with_capacity(scores.len());
         for (loc, score) in scores {
             cancel_check()?;

@@ -1,0 +1,279 @@
+# MATCH on the columns of a view or a derived table, which searches the index of the base table. MySQL
+# refuses it for rows that it keeps in a temporary table.
+CREATE TABLE f(id INT PRIMARY KEY, a TEXT, b TEXT, n INT, FULLTEXT KEY(a), FULLTEXT KEY(a,b))
+INSERT INTO f VALUES (1,'quick brown fox','x lazy',1),(2,'lazy dog','quick',2),(3,'brown bear','none',3),(4,NULL,'quick',4),(5,'quick quick dog','',5)
+CREATE TABLE g(id INT PRIMARY KEY, a TEXT, FULLTEXT KEY(a))
+INSERT INTO g VALUES (1,'quick'),(2,'dog')
+CREATE VIEW v AS SELECT * FROM f
+CREATE VIEW vr AS SELECT id AS k, a AS words, b FROM f
+CREATE VIEW vw AS SELECT id, a, b FROM f WHERE n < 5
+CREATE VIEW vv AS SELECT k, words FROM vr WHERE k > 1
+CREATE VIEW vj AS SELECT f.id, f.a, g.a AS ga FROM f JOIN g ON f.id = g.id
+CREATE VIEW vd AS SELECT DISTINCT a, id FROM f
+CREATE VIEW vl AS SELECT a, id FROM f LIMIT 3
+CREATE VIEW vu AS SELECT a, id FROM f UNION SELECT a, id FROM g
+CREATE VIEW vg AS SELECT a, COUNT(*) c FROM f GROUP BY a
+CREATE VIEW ve AS SELECT id, UPPER(a) AS a FROM f
+CREATE VIEW vt AS SELECT id, a FROM f
+CREATE ALGORITHM=TEMPTABLE VIEW vtt AS SELECT id, a FROM f
+CREATE ALGORITHM=MERGE VIEW vm AS SELECT id, a FROM f
+CREATE VIEW vo AS SELECT id, a FROM f ORDER BY id DESC
+CREATE VIEW vs AS SELECT id, a, (SELECT 1) x FROM f
+CREATE VIEW vmatch AS SELECT id, a, MATCH(a) AGAINST('quick') s FROM f WHERE MATCH(a) AGAINST('quick')
+CREATE VIEW v2 AS SELECT f.a, g.id FROM f, g
+SELECT id FROM v WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+= 5
+SELECT id, MATCH(a) AGAINST('quick') > 0 FROM v ORDER BY id
+= 1 | 1
+= 2 | 0
+= 3 | 0
+= 4 | 0
+= 5 | 1
+SELECT id FROM v WHERE MATCH(a,b) AGAINST('quick') ORDER BY id
+= 1
+= 2
+= 4
+= 5
+SELECT id FROM v WHERE MATCH(b,a) AGAINST('+quick -dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 4
+SELECT id FROM v WHERE MATCH(b) AGAINST('quick') ORDER BY id
+! 1191 HY000 Can't find FULLTEXT index matching the column list
+SELECT id FROM v WHERE MATCH(b) AGAINST('quick' IN BOOLEAN MODE) ORDER BY id
+! 1191 HY000 Can't find FULLTEXT index matching the column list
+SELECT k FROM vr WHERE MATCH(words) AGAINST('quick') ORDER BY k
+= 1
+= 5
+SELECT k FROM vr WHERE MATCH(words,b) AGAINST('quick') ORDER BY k
+= 1
+= 2
+= 4
+= 5
+SELECT id FROM vw WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+SELECT k FROM vv WHERE MATCH(words) AGAINST('quick') ORDER BY k
+= 5
+SELECT id FROM vj WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+SELECT id FROM vj WHERE MATCH(ga) AGAINST('quick') ORDER BY id
+= 1
+SELECT id FROM vj WHERE MATCH(a, ga) AGAINST('quick') ORDER BY id
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id FROM vd WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM vl WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM vu WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT a FROM vg WHERE MATCH(a) AGAINST('quick') ORDER BY a
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT a FROM vg WHERE MATCH(a) AGAINST('quick' IN BOOLEAN MODE) ORDER BY a
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM vtt WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM vm WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+= 5
+SELECT id FROM vo WHERE MATCH(a) AGAINST('quick')
+= 5
+= 1
+SELECT id FROM vs WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+= 5
+SELECT id, s>0 FROM vmatch ORDER BY id
+= 1 | 1
+= 5 | 1
+SELECT id FROM vmatch WHERE MATCH(a) AGAINST('dog') ORDER BY id
+= 5
+SELECT id, a FROM v2 WHERE MATCH(a) AGAINST('dog') ORDER BY id, a
+= 1 | lazy dog
+= 1 | quick quick dog
+= 2 | lazy dog
+= 2 | quick quick dog
+SELECT id FROM (SELECT * FROM f) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+= 5
+SELECT id FROM (SELECT id, a FROM f WHERE n<5) z WHERE MATCH(z.a) AGAINST('quick') ORDER BY id
+= 1
+SELECT id FROM (SELECT DISTINCT id, a FROM f) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM (SELECT id, a FROM f LIMIT 9) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM (SELECT id, a FROM f ORDER BY id LIMIT 9) z WHERE MATCH(a) AGAINST('quick' IN BOOLEAN MODE) ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM (SELECT id, a x FROM (SELECT id, a FROM f) y) z WHERE MATCH(x) AGAINST('quick') ORDER BY id
+= 1
+= 5
+SELECT z.id FROM (SELECT id, a FROM f) z JOIN g ON g.id=z.id WHERE MATCH(z.a) AGAINST('quick') ORDER BY z.id
+= 1
+SELECT z.id, MATCH(z.a) AGAINST('quick') > 0 FROM g LEFT JOIN (SELECT id, a FROM f) z ON g.id=z.id ORDER BY z.id
+= 1 | 1
+= 2 | 0
+SELECT g.id, MATCH(z.a) AGAINST('quick') > 0 FROM g LEFT JOIN (SELECT id, a FROM f WHERE id=1) z ON g.id=z.id ORDER BY g.id
+= 1 | 1
+= 2 | 0
+SELECT g.id FROM g LEFT JOIN v ON g.id=v.id AND MATCH(v.a) AGAINST('dog') ORDER BY g.id
+= 1
+= 2
+SELECT g.id, v.id FROM g LEFT JOIN v ON g.id=v.id AND MATCH(v.a) AGAINST('dog') ORDER BY g.id
+= 1 | NULL
+= 2 | 2
+WITH c AS (SELECT id, a FROM f) SELECT id FROM c WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+= 5
+WITH c AS (SELECT id, a FROM f) SELECT c.id FROM c JOIN c d ON c.id=d.id WHERE MATCH(c.a) AGAINST('quick') ORDER BY c.id
+= 1
+= 5
+SELECT id FROM (SELECT id, a FROM f UNION ALL SELECT id, a FROM g) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM (TABLE g) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+SELECT id FROM (VALUES ROW(1,'quick')) z(id,a) WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM (SELECT id, a FROM f HAVING id < 5) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM (SELECT f.id, f.a FROM f JOIN g ON f.id=g.id) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+SELECT id FROM (SELECT f.id, f.a FROM f LEFT JOIN g ON f.id=g.id) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+= 5
+SELECT id FROM (SELECT g.id, f.a FROM g LEFT JOIN f ON f.id=g.id) z WHERE MATCH(a) AGAINST('quick') ORDER BY id
+= 1
+SELECT id FROM (SELECT id, a FROM f) z ORDER BY MATCH(a) AGAINST('quick') DESC, id
+= 5
+= 1
+= 2
+= 3
+= 4
+SELECT id FROM (SELECT id, a FROM f) z HAVING MATCH(a) AGAINST('quick') ORDER BY id
+! 1054 42S22 Unknown column 'a' in 'having clause'
+SELECT SUM(MATCH(a) AGAINST('quick') > 0) FROM v
+= 2
+UPDATE v SET n = 9 WHERE MATCH(a) AGAINST('dog')
+SELECT id FROM f WHERE n = 9 ORDER BY id
+= 2
+= 5
+DELETE FROM v WHERE MATCH(a) AGAINST('bear')
+SELECT id FROM f ORDER BY id
+= 1
+= 2
+= 4
+= 5
+SELECT id FROM v WHERE MATCH(a) AGAINST('dog' WITH QUERY EXPANSION) ORDER BY id
+= 1
+= 2
+= 5
+SELECT id FROM g WHERE EXISTS (SELECT 1 FROM v WHERE v.id=g.id AND MATCH(v.a) AGAINST('quick')) ORDER BY id
+= 1
+SELECT id FROM g WHERE id IN (SELECT id FROM v WHERE MATCH(v.a) AGAINST('quick')) ORDER BY id
+= 1
+CREATE VIEW vx AS SELECT id FROM v WHERE MATCH(a) AGAINST('dog')
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+SELECT id FROM vx ORDER BY id
+! 1146 42S02 Table 'answers.vx' doesn't exist
+SELECT id FROM v WHERE MATCH(nosuch) AGAINST('dog')
+! 1054 42S22 Unknown column 'nosuch' in 'where clause'
+SELECT id FROM v WHERE MATCH(a) AGAINST(a)
+! 1210 HY000 Incorrect arguments to AGAINST
+SELECT id FROM v WHERE MATCH(n) AGAINST('dog')
+! 1191 HY000 Can't find FULLTEXT index matching the column list
+CREATE VIEW vk AS SELECT id, 'quick' AS a FROM f
+DROP VIEW v, vr
+DROP TABLE f, g
+CREATE TABLE f(id INT PRIMARY KEY, a TEXT, b TEXT, n INT, FULLTEXT KEY(a), FULLTEXT KEY(a,b))
+INSERT INTO f VALUES (1,'quick brown fox','x lazy',1),(2,'lazy dog','quick',2),(3,'brown bear','none',3),(4,NULL,'quick',4),(5,'quick quick dog','',5)
+CREATE VIEW v AS SELECT * FROM f
+CREATE VIEW vr AS SELECT id AS k, a AS words, n FROM f WHERE n < 9
+CREATE TABLE g(id INT PRIMARY KEY, n INT)
+INSERT INTO g VALUES (1,1),(2,2)
+UPDATE f SET n = 9 WHERE MATCH(a) AGAINST('dog')
+UPDATE v SET n = 8 WHERE MATCH(v.a) AGAINST('dog')
+UPDATE v SET n = 7 WHERE MATCH(a) AGAINST('dog')
+UPDATE v x SET x.n = 6 WHERE MATCH(x.a) AGAINST('dog') AND x.id = 2
+UPDATE vr SET n = n + 1 WHERE MATCH(words) AGAINST('quick') ORDER BY k LIMIT 1
+UPDATE v JOIN g ON v.id=g.id SET v.n = 100 WHERE MATCH(v.a) AGAINST('dog')
+UPDATE g JOIN (SELECT id, a FROM f) z ON z.id=g.id SET g.n = 50 WHERE MATCH(z.a) AGAINST('dog')
+SELECT * FROM g ORDER BY id
+= 1 | 1
+= 2 | 50
+UPDATE g SET n = 60 WHERE id IN (SELECT id FROM v WHERE MATCH(a) AGAINST('fox'))
+SELECT * FROM g ORDER BY id
+= 1 | 60
+= 2 | 50
+SELECT id, n FROM f ORDER BY id
+= 1 | 2
+= 2 | 100
+= 3 | 3
+= 4 | 4
+= 5 | 7
+UPDATE v SET n = MATCH(a) AGAINST('dog') > 0
+SELECT id, n FROM f ORDER BY id
+= 1 | 0
+= 2 | 1
+= 3 | 0
+= 4 | 0
+= 5 | 1
+DELETE FROM v WHERE MATCH(a) AGAINST('bear')
+DELETE v FROM v JOIN g ON v.id=g.id WHERE MATCH(v.a) AGAINST('fox')
+SELECT id FROM f ORDER BY id
+= 2
+= 4
+= 5
+SELECT id, a FROM f HAVING MATCH(a) AGAINST('dog') ORDER BY id
+= 2 | lazy dog
+= 5 | quick quick dog
+SELECT id, a FROM f HAVING MATCH(a) AGAINST('dog') > 0 AND id > 2 ORDER BY id
+= 5 | quick quick dog
+SELECT id, a, MATCH(a) AGAINST('dog') > 0 s FROM f HAVING s ORDER BY MATCH(a) AGAINST('quick') DESC, id
+= 5 | quick quick dog | 1
+= 2 | lazy dog | 1
+SELECT id, a FROM f HAVING MATCH(a) AGAINST('dog') LIMIT 1
+= 2 | lazy dog
+SELECT id, ROW_NUMBER() OVER (ORDER BY MATCH(a) AGAINST('quick') DESC, id) r FROM f ORDER BY id
+= 2 | 2
+= 4 | 3
+= 5 | 1
+SELECT id, a FROM v HAVING MATCH(a) AGAINST('dog') ORDER BY id
+= 2 | lazy dog
+= 5 | quick quick dog
+INSERT INTO g SELECT id+10, 1 FROM v WHERE MATCH(a) AGAINST('dog')
+SELECT * FROM g ORDER BY id
+= 1 | 60
+= 2 | 50
+= 12 | 1
+= 15 | 1
+CREATE TABLE nw AS SELECT id, a, MATCH(a) AGAINST('dog') > 0 m FROM v
+SELECT id, m FROM nw ORDER BY id
+= 2 | 1
+= 4 | 0
+= 5 | 1
+SHOW COLUMNS FROM v
+= id | int | NO |  | NULL | 
+= a | text | YES |  | NULL | 
+= b | text | YES |  | NULL | 
+= n | int | YES |  | NULL | 
+SELECT id FROM v WHERE MATCH(a) AGAINST('dog') FOR UPDATE
+= 2
+= 5
+SELECT id FROM (SELECT id, a FROM f) z WHERE MATCH(a) AGAINST('dog') AND id = 5
+= 5
+SELECT z.id FROM (SELECT id, a FROM f WHERE id = 5) z, (SELECT id, a FROM f WHERE id = 2) y WHERE MATCH(z.a) AGAINST('dog') AND MATCH(y.a) AGAINST('dog')
+= 5
+SELECT z.id FROM f z, f y WHERE MATCH(z.a, y.b) AGAINST('dog')
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id FROM (SELECT z.id, z.a, y.b FROM f z, f y) q WHERE MATCH(a, b) AGAINST('dog')
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT id FROM (SELECT z.id, z.a, y.b FROM v z, v y) q WHERE MATCH(a, b) AGAINST('dog')
+! 1210 HY000 Incorrect arguments to MATCH
+SELECT COUNT(*) FROM (SELECT z.id, z.a, z.b FROM v z, v y) q WHERE MATCH(a, b) AGAINST('dog')
+= 6
+WITH RECURSIVE c AS (SELECT id, a FROM f UNION ALL SELECT id+100, a FROM c WHERE id < 100) SELECT id FROM c WHERE MATCH(a) AGAINST('dog')
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes
+WITH c(x, y) AS (SELECT id, a FROM f), d AS (SELECT * FROM c) SELECT x FROM d WHERE MATCH(y) AGAINST('dog') ORDER BY x
+= 2
+= 5
+SELECT MIN(a) FROM f HAVING MATCH(a) AGAINST('dog')
+! 1054 42S22 Unknown column 'a' in 'having clause'
+SELECT id FROM (SELECT id, MIN(a) a FROM f GROUP BY id) z WHERE MATCH(a) AGAINST('dog')
+! 1214 HY000 The used table type doesn't support FULLTEXT indexes

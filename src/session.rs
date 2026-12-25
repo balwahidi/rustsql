@@ -2,6 +2,8 @@ use std::borrow::Cow;
 mod client_rules;
 mod client_show;
 mod full_group_by;
+mod fulltext_keys;
+pub(crate) use fulltext_keys::check_index as check_fulltext_index;
 pub(crate) mod sysvars;
 
 use std::cell::RefCell;
@@ -76,7 +78,8 @@ mod ignored_rows;
 mod load_rows;
 mod locked_views;
 pub(crate) use alter_plan::{
-    check_dependencies, implicit_default, in_session_zone, number_rows, plan_alter, stored_backfill,
+    check_dependencies, copies_rows, implicit_default, in_session_zone, number_rows, plan_alter,
+    stored_backfill,
 };
 mod key_text;
 mod lock_alias;
@@ -137,14 +140,14 @@ use crate::exec::{
     TextRows, TriggerRowCtx, VirtualSchemas, assign_query_rows, assigned_value,
     canonicalize_check_constraint_sql, check_constraint_references_column, check_index_parts,
     classify_param_shapes, client_rows, coerce_dml, coerce_for_column, compute_altered_columns,
-    compute_generated_columns, compute_inserted_columns, eval_check_constraints,
-    eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
-    eval_scoped_expr, eval_single_table_expr, eval_single_table_expr_with_alias,
-    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
-    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
-    execute_explain_with_options, execute_query_body, execute_select,
-    execute_select_from_locked_rows, execute_select_with_template, execute_union,
-    expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
+    compute_generated_columns, compute_inserted_columns, compute_updated_columns,
+    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
+    eval_scalar_expr_with_store, eval_scoped_expr, eval_single_table_expr,
+    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
+    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
+    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    expr_has_subquery, freeze_view_definition_wildcards, ignored_default, index_expr_type,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, omitted_default, plan_dml_row_ranges,
     preview_generated_columns, project_locked_rows, queried_value, retain_matching_rows,
@@ -194,8 +197,8 @@ use crate::storage::{
     encode_raw_pk_val, update_keeps_index_entry,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, lob_max_bytes, lob_type_name,
-    truncate_datetime_us_to_fsp,
+    ColumnMeta, ColumnType, DecimalVal, QueryOutput, SearchedColumn, Value, lob_max_bytes,
+    lob_type_name, truncate_datetime_us_to_fsp,
 };
 use cascades::Cascades;
 use dml_syntax::SetSubquery;
@@ -11599,7 +11602,7 @@ impl Session {
             apply_table_collation_inheritance(&mut base_schema, definition, db_coll.compares)?;
         }
         if let Some(ctas) = &ctas {
-            ctas.finish(&mut base_schema);
+            ctas.finish(&mut base_schema)?;
             check_default_exprs(&base_schema, self.make_eval_ctx())?;
         }
         let table_name = base_schema.name.clone();
@@ -14780,6 +14783,7 @@ impl Session {
                         &single_table_scope(&meta.schema, None, ctx),
                         &target_cols,
                         &stmt.assignments,
+                        &old_row,
                         &mut new_row,
                         1,
                         ctx,
@@ -19717,7 +19721,23 @@ fn resolve_view_chain_from_overlay(
 }
 
 fn build_view_exposed_schema(view_name: &str, chain: &ResolvedViewChain) -> TableSchema {
-    build_view_scope_schema(view_name, &chain.col_map, &chain.base_schema)
+    let base = &chain.base_schema;
+    let mut schema = build_view_scope_schema(view_name, &chain.col_map, base);
+    if base.indexes.iter().any(IndexDef::is_fulltext) {
+        let base = Arc::new(base.clone());
+        for (column, (_, base_column)) in schema.columns.iter_mut().zip(&chain.col_map) {
+            column.extra.get_or_insert_default().searched = base_column.map(|column| {
+                Arc::new(SearchedColumn {
+                    db: Some(chain.base_db.clone()),
+                    table: chain.base_table_name.clone(),
+                    schema: Arc::clone(&base),
+                    column,
+                    places: Vec::new(),
+                })
+            });
+        }
+    }
+    schema
 }
 
 fn build_view_scope_schema(
@@ -21360,7 +21380,7 @@ pub(crate) fn validate_index_key_parts(
     name: Option<&Ident<'_>>,
     key_parts_ast: &[IndexKeyPartAst<'_>],
     kind: IndexKind,
-    no_backslash_escapes: bool,
+    config: &SessionConfig,
 ) -> Result<(Vec<IndexKeyPart>, Vec<usize>), SqlError> {
     let name = name.map_or("functional_index", |n| n.name.as_ref());
     let mut parts = Vec::with_capacity(key_parts_ast.len());
@@ -21379,26 +21399,8 @@ pub(crate) fn validate_index_key_parts(
                     ));
                 }
                 if kind == IndexKind::Fulltext {
-                    if !matches!(
-                        col_def.col_type,
-                        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
-                    ) {
-                        return Err(SqlError::fulltext_bad_column(
-                            &col_def.name,
-                            Some(ident.span),
-                        ));
-                    }
-                    if col_def
-                        .generated
-                        .as_ref()
-                        .is_some_and(|g| g.storage == GeneratedStorage::Virtual)
-                    {
-                        return Err(SqlError::generated_col_unsupported(
-                            "FULLTEXT index on virtual generated column",
-                            Some(ident.span),
-                        ));
-                    }
-                    if prefix_len.is_some() {
+                    fulltext_keys::check_column(col_def, ident.span)?;
+                    if *prefix_len == Some(0) {
                         return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
                     }
                 } else {
@@ -21424,9 +21426,11 @@ pub(crate) fn validate_index_key_parts(
                     }
                 }
                 col_indices.push(pos);
+                // Such an index has whole words, whatever the length says.
+                let prefix_len = prefix_len.filter(|_| kind != IndexKind::Fulltext);
                 parts.push(IndexKeyPart::Column {
                     col_idx: pos,
-                    prefix_len: shorter_prefix(col_def, *prefix_len),
+                    prefix_len: shorter_prefix(col_def, prefix_len),
                 });
             }
             IndexKeyPartAst::Expr {
@@ -21434,21 +21438,20 @@ pub(crate) fn validate_index_key_parts(
                 expr_sql,
                 span,
             } => {
-                if kind == IndexKind::Fulltext {
-                    return Err(SqlError::incorrect_usage(
-                        "FULLTEXT",
-                        "functional key part",
-                        Some(*span),
-                    ));
-                }
                 let _refs = validate_deterministic_expr(
                     expr,
                     Some(schema),
                     &DeterministicExprContext::FunctionalIndex(name),
                 )?;
-                let (inferred_type, collation) = infer_functional_index_expr_type(schema, expr)?;
-                let canonical_sql =
-                    canonicalize_check_constraint_sql(expr_sql.as_ref(), no_backslash_escapes);
+                let (inferred_type, collation) =
+                    infer_functional_index_expr_type(schema, expr, &config.collation_connection)?;
+                if kind == IndexKind::Fulltext {
+                    return Err(fulltext_keys::no_expression(inferred_type, *span));
+                }
+                let canonical_sql = canonicalize_check_constraint_sql(
+                    expr_sql.as_ref(),
+                    config.no_backslash_escapes,
+                );
                 parts.push(IndexKeyPart::Expr {
                     expr_sql: canonical_sql,
                     inferred_type,
@@ -21456,6 +21459,9 @@ pub(crate) fn validate_index_key_parts(
                 });
             }
         }
+    }
+    if kind == IndexKind::Fulltext {
+        fulltext_keys::check_collations(col_indices.iter().map(|&c| &schema.columns[c]))?;
     }
 
     Ok((parts, col_indices))
@@ -22231,7 +22237,7 @@ fn validate_create_table_local(
             tidx.name.as_ref(),
             &tidx.key_parts,
             tidx.kind,
-            ctx.config.no_backslash_escapes,
+            ctx.config,
         );
         let (key_parts, col_indices, idx_name) =
             named_index_parts(&schema, tidx.name.as_ref(), parts)?;
@@ -22351,13 +22357,7 @@ fn build_index_def_for_alter(
     span: Span,
     config: &SessionConfig,
 ) -> Result<IndexDef, SqlError> {
-    let parts = validate_index_key_parts(
-        schema,
-        name,
-        key_parts_ast,
-        kind,
-        config.no_backslash_escapes,
-    );
+    let parts = validate_index_key_parts(schema, name, key_parts_ast, kind, config);
     let (key_parts, cols, idx_name) = named_index_parts(schema, name, parts)?;
     let mut index = IndexDef {
         name: idx_name,
@@ -22748,6 +22748,7 @@ pub(crate) fn plan_modify_or_change_column(
     all_tables: &[(String, TableSchema)],
     existing_rows: Vec<Vec<Value>>,
     existing_next_auto_inc: u64,
+    copies: bool,
     ctx: EvalCtx<'_>,
 ) -> Result<ModifyPlanResult, SqlError> {
     let old_name = old_name_ident.name.as_ref();
@@ -22873,21 +22874,7 @@ pub(crate) fn plan_modify_or_change_column(
     // Validate FULLTEXT indexes referencing `col_idx`.
     for ix in &new_schema.indexes {
         if ix.is_fulltext() && ix.columns.contains(&col_idx) {
-            if new_col_def.is_virtual() {
-                return Err(SqlError::generated_col_unsupported(
-                    "FULLTEXT index on virtual generated column",
-                    Some(new_col_ast.name.span),
-                ));
-            }
-            if !matches!(
-                new_col_def.col_type,
-                ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
-            ) {
-                return Err(SqlError::fulltext_bad_column(
-                    &new_col_def.name,
-                    Some(new_col_ast.name.span),
-                ));
-            }
+            fulltext_keys::check_column(&new_col_def, new_col_ast.name.span)?;
         }
     }
 
@@ -23067,9 +23054,8 @@ pub(crate) fn plan_modify_or_change_column(
                         Some(&new_schema),
                         &DeterministicExprContext::FunctionalIndex(&idx.name),
                     )?;
-                    let (new_ty, new_coll) = infer_functional_index_expr_type(&new_schema, &expr)?;
-                    *inferred_type = new_ty;
-                    *collation = new_coll;
+                    (*inferred_type, *collation) =
+                        index_expr_type(&new_schema, expr_sql, *collation)?;
                 }
             }
         }
@@ -23096,7 +23082,7 @@ pub(crate) fn plan_modify_or_change_column(
                 )?;
             }
             if new_schema.has_generated_column() {
-                compute_altered_columns(&new_schema, row, ctx.config)?;
+                compute_altered_columns(&new_schema, row, copies, ctx.config)?;
             }
             eval_check_constraints(&new_schema, row, ctx, None)
         })?;
@@ -23382,6 +23368,7 @@ fn exec_alter_table_persistent(
             target_db,
             storage_key,
             action,
+            plan.copies,
             ctx,
             user_filter,
         )?;
@@ -23434,6 +23421,7 @@ fn exec_alter_table_action_persistent(
     target_db: String,
     storage_key: String,
     action: &AlterTableAction<'_>,
+    copies: bool,
     ctx: EvalCtx<'_>,
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<(u64, String, String), SqlError> {
@@ -23457,7 +23445,7 @@ fn exec_alter_table_action_persistent(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
-            | AlterTableAction::CheckDefaults
+            | AlterTableAction::CheckTable
             | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddCheck(_)
             | AlterTableAction::DropCheck { .. }
@@ -23853,6 +23841,7 @@ fn exec_alter_table_action_persistent(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -23907,6 +23896,7 @@ fn exec_alter_table_action_persistent(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -24274,6 +24264,7 @@ fn exec_alter_table_in_memory(
             target_db.clone(),
             storage_key.clone(),
             action,
+            plan.copies,
             ctx,
             user_filter,
         ) {
@@ -24338,6 +24329,7 @@ fn exec_alter_table_action_in_memory(
     target_db: String,
     storage_key: String,
     action: &AlterTableAction<'_>,
+    copies: bool,
     ctx: EvalCtx<'_>,
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<(u64, String, String), SqlError> {
@@ -24357,7 +24349,7 @@ fn exec_alter_table_action_in_memory(
         match action {
             AlterTableAction::MoveColumn { .. }
             | AlterTableAction::AlterColumnDefault { .. }
-            | AlterTableAction::CheckDefaults
+            | AlterTableAction::CheckTable
             | AlterTableAction::SetColumnVisibility { .. }
             | AlterTableAction::AddCheck(_)
             | AlterTableAction::DropCheck { .. }
@@ -24789,6 +24781,7 @@ fn exec_alter_table_action_in_memory(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -24838,6 +24831,7 @@ fn exec_alter_table_action_in_memory(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -25426,7 +25420,12 @@ fn plan_update_with_fks_in_memory(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
+                                compute_generated_columns(
+                                    child_schema,
+                                    &cur_row,
+                                    &mut next_row,
+                                    ctx.config,
+                                )?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid = (child_table.layout_mode == TableLayoutMode::RowId)
                                     .then_some(1u64);
@@ -25761,7 +25760,12 @@ fn plan_update_with_fks_persistent(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
+                                compute_generated_columns(
+                                    child_schema,
+                                    &cur_row,
+                                    &mut next_row,
+                                    ctx.config,
+                                )?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid =
                                     (*child_layout == TableLayoutMode::RowId).then_some(1u64);
@@ -26187,7 +26191,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, nrow, ctx.config)?;
+                compute_generated_columns(&tbl.schema, orow, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -26353,6 +26357,7 @@ fn plan_multi_delete_with_fks_in_memory(
                                 if gc_schema.has_generated_column() {
                                     compute_generated_columns(
                                         gc_schema,
+                                        &cur_row,
                                         &mut next_row,
                                         ctx.config,
                                     )?;
@@ -26398,7 +26403,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, &mut new_row, ctx.config)?;
+                compute_generated_columns(&tbl.schema, &old_row, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(&tbl.schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(&tbl.schema, &old_row).map_err(SqlError::from)?;
@@ -26679,7 +26684,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
+                compute_generated_columns(tbl_schema, orow, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -26861,6 +26866,7 @@ fn plan_multi_delete_with_fks_persistent(
                                 if gc_schema.has_generated_column() {
                                     compute_generated_columns(
                                         gc_schema,
+                                        &cur_row,
                                         &mut next_row,
                                         ctx.config,
                                     )?;
@@ -26912,7 +26918,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
+                compute_generated_columns(tbl_schema, &old_row, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
@@ -27411,7 +27417,7 @@ fn compute_upsert_updated_row(
         ctx,
     );
     if schema.has_generated_column() {
-        compute_generated_columns(schema, &mut updated_row, ctx.config)?;
+        compute_inserted_columns(schema, &mut updated_row, ctx.config)?;
     }
     check_index_parts(schema, &updated_row, ctx.config)?;
     // Validate secondary index key sizes on updated_row upfront before mutating anything.
@@ -30579,6 +30585,7 @@ fn apply_set_assignments(
     scope: &QueryScope,
     target_cols: &[usize],
     assignments: &[crate::ast::Assignment<'_>],
+    old: &[Value],
     row: &mut [Value],
     row_num: usize,
     ctx: EvalCtx<'_>,
@@ -30586,11 +30593,6 @@ fn apply_set_assignments(
     mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(), SqlError> {
     let _env = crate::stmt_env::enter_set();
-    let before = schema
-        .columns
-        .iter()
-        .any(ColumnDef::on_update_now)
-        .then(|| row.to_vec());
     for (i, (&col_idx, assign)) in target_cols.iter().zip(assignments).enumerate() {
         // Only `DEFAULT` may name a generated column; it is computed below.
         if schema.columns[col_idx].is_generated() {
@@ -30621,11 +30623,10 @@ fn apply_set_assignments(
             )?
         };
     }
-    if let Some(before) = before {
-        stamp_on_update(schema, &before, row, |c| target_cols.contains(&c), ctx);
-    }
+    stamp_on_update(schema, old, row, |c| target_cols.contains(&c), ctx);
     if schema.has_generated_column() {
-        compute_generated_columns(schema, row, ctx.config)?;
+        let is_set = |c| target_cols.contains(&c);
+        compute_updated_columns(schema, old, row, &is_set, ctx.config)?;
     }
     check_index_parts(schema, row, ctx.config)?;
     Ok(())
@@ -30676,6 +30677,7 @@ fn prepare_updates(
             &scope,
             &target_cols,
             &stmt.assignments,
+            &old_row,
             &mut new_row,
             i + 1,
             ctx,
@@ -34629,6 +34631,7 @@ fn exec_update_concurrent(
                             &scope,
                             &target_cols,
                             &stmt.assignments,
+                            old_row,
                             &mut new_row,
                             i + 1,
                             ctx,
@@ -34663,6 +34666,7 @@ fn exec_update_concurrent(
                             &scope,
                             &target_cols,
                             &stmt.assignments,
+                            &old_row,
                             &mut new_row,
                             first + i + 1,
                             ctx,
@@ -35837,6 +35841,7 @@ fn plan_and_lock_update_fks_concurrent(
                                     if next_row != cur_row {
                                         compute_generated_columns(
                                             child_schema,
+                                            &cur_row,
                                             &mut next_row,
                                             ctx.config,
                                         )?;
@@ -36433,7 +36438,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
+                compute_generated_columns(tbl_schema, orow, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -36628,6 +36633,7 @@ fn plan_multi_delete_with_fks_concurrent(
                                 if gc_schema.has_generated_column() {
                                     compute_generated_columns(
                                         gc_schema,
+                                        &cur_row,
                                         &mut next_row,
                                         ctx.config,
                                     )?;
@@ -36675,7 +36681,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
+                compute_generated_columns(tbl_schema, &old_row, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             if tbl_schema.has_pk() {
@@ -37475,7 +37481,14 @@ fn evaluate_multi_update_rows(
                 ctx,
             );
             if bt.schema.has_generated_column() {
-                compute_generated_columns(&bt.schema, &mut slot_new, ctx.config)?;
+                let is_set = |c| targets.contains(&(slot_idx, c));
+                compute_updated_columns(
+                    &bt.schema,
+                    &before_slot,
+                    &mut slot_new,
+                    &is_set,
+                    ctx.config,
+                )?;
                 for (other_idx, other_bt) in scope.tables.iter().enumerate() {
                     if other_bt.table_name == bt.table_name
                         && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
@@ -37652,7 +37665,7 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(&child_schema, &mut new_row, ctx.config)?;
+                    compute_generated_columns(&child_schema, &old_row, &mut new_row, ctx.config)?;
                     eval_check_constraints(&child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(&child_schema, &old_row).map_err(SqlError::from)?;
@@ -37982,7 +37995,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
+                    compute_generated_columns(child_schema, &old_row, &mut new_row, ctx.config)?;
                     eval_check_constraints(child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(child_schema, &old_row).map_err(SqlError::from)?;
@@ -38390,7 +38403,12 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                 if new_row == old_row {
                                     continue;
                                 }
-                                compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
+                                compute_generated_columns(
+                                    child_schema,
+                                    &old_row,
+                                    &mut new_row,
+                                    ctx.config,
+                                )?;
                                 eval_check_constraints(child_schema, &new_row, ctx, None)?;
                                 let new_ck = if child_schema.has_pk() {
                                     encode_raw_pk(child_schema, &new_row)
@@ -41746,7 +41764,9 @@ impl Session {
             && let Some(row) = new_row.as_mut()
         {
             let mut computed = row.clone();
-            if preview_generated_columns(schema, &mut computed, &self.config).is_ok() {
+            if preview_generated_columns(schema, old_row.as_deref(), &mut computed, &self.config)
+                .is_ok()
+            {
                 *row = computed;
             }
         }
@@ -42699,7 +42719,7 @@ impl Session {
         view_checks: &[(String, String, Expr<'static>)],
     ) -> Result<(bool, Vec<Value>), SqlError> {
         if schema.has_generated_column() {
-            compute_generated_columns(schema, &mut new_row, &self.config)?;
+            compute_generated_columns(schema, &old_row, &mut new_row, &self.config)?;
         }
         check_index_parts(schema, &new_row, &self.config)?;
         for (cidx, col) in schema.columns.iter().enumerate() {
@@ -43312,7 +43332,7 @@ impl Session {
             }
         }
         if schema.has_generated_column() {
-            preview_generated_columns(schema, &mut new_row, &self.config)?;
+            preview_generated_columns(schema, None, &mut new_row, &self.config)?;
         }
         Ok((outcome, new_row))
     }
@@ -43524,7 +43544,7 @@ impl Session {
                     }
                     if schema.has_generated_column()
                         && let Err(e) =
-                            preview_generated_columns(&schema, &mut probe_row, &sess.config)
+                            preview_generated_columns(&schema, None, &mut probe_row, &sess.config)
                     {
                         if eff_stmt.mode == InsertMode::Ignore && is_ignorable_dml_constraint(&e) {
                             warnings.push(warning_from_error(e));

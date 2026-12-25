@@ -40,6 +40,18 @@ report and notes on how the code works are in `docs/audit/`.
     and spilling still works on a file system without locks.
   - `rustsql import` checks values strictly whatever `sql_mode` the file sets, and gives the session
     its old mode back even when it fails. Dumps switch foreign key checks off once, in their header.
+- **Triggers and table locks.** A statement takes the locks of its own tables and of all that their triggers and
+  views use at once, before it reads (`src/session/trigger_locks.rs`, `src/storage/lock_mgr.rs`). `LOCK TABLES`
+  does the same. If the schema has changed until it holds them, it is planned again. A transaction that has
+  rows locked passes DDL that waits, or the two would wait for each other. A circle of a table lock and a row
+  lock is not found and ends with 1205; circles of table locks give 1213.
+- **Rows around triggers.** Each row of `VALUES` or of a plain `SELECT` is computed after the triggers of the row
+  before it, as in MySQL. Rows that MySQL keeps in a temporary table (`DISTINCT`, `GROUP BY`, `UNION`) are read first.
+- **Chains of triggers** end only when the stack does (1436), see `enter_trigger` in `src/parser.rs`.
+- **Indexes on expressions over text** keep the collation of the connection that made them, and a query uses one only
+  if it compares in that collation (`src/exec/expr_keys.rs`). `rustsql dump` sets `collation_connection` for them.
+- **`AGAINST` in boolean mode** is read with the grammar of InnoDB (`src/fulltext/query.rs`), but the order of the
+  clauses never changes the result.
 - **Early lock release**: a transaction gives up its locks before its commit is synced. The next holder
   waits for it with `wait_published` before it reads. Never call that with the catalog lock held.
 - Statements that write read the latest rows under REPEATABLE READ, triggers included, as in MySQL; only
@@ -107,6 +119,15 @@ report and notes on how the code works are in `docs/audit/`.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
 
+- Triggers: not supported in a body are labels, loops, the `CASE` statement, `DECLARE`, `CALL` and `SELECT ... INTO`.
+  User variables inside a derived table are read before the first trigger runs.
+- `LAST_INSERT_ID()` after a statement that failed can differ, `INSERT ... SELECT LAST_INSERT_ID(n)` into a table with
+  triggers reports `n` as the new id (MySQL: 0), and the warning 1287 for `@a := ...` in a `SELECT` is missing.
+- `LOCK TABLES`: a write to a table whose foreign key names a missing table gives 1146 (MySQL: 1100), and an
+  ambiguous column in an `UPDATE` of two tables, one of them locked for reading, gives 1099 before 1052.
+- Rounding to the digits of a `DECIMAL` column gives no note 1265.
+- Connections of replicas have no TCP keep-alive.
+
 - Not supported: `COM_CHANGE_USER` (`changeUser` in mysql2), zstd compression, `DIV` in an index expression.
 - A few parameters of prepared statements are described with another type than MySQL's: in subqueries of
   `VALUES` and `SET`, in `MEMBER OF`, `CHAR(? USING ..)`, `KILL ?` and window frames, and next to a user
@@ -143,6 +164,9 @@ report and notes on how the code works are in `docs/audit/`.
     `n IN (SELECT 0x35 FROM t)`, `COALESCE` or `IF` of a date and a time, `GREATEST` and `LEAST` of dates, times and
     fractions, `1 NOT IN (text, LEAST(date, 1))`.
   - JSON values or strings as a condition, next to dates or hexadecimal literals.
+  - Dates next to numbers: a date expression that is a column of a derived table or a view, `DATE '..'` or
+    `STR_TO_DATE(..)` next to an integer column, `20240101 IN (date_column, 5)`, and `COALESCE(date, datetime)`
+    in `/`, `DIV`, `SUM` and `AVG`.
 - Errors not given: 1525, 1267, 1253 and 3995 in some mixed comparisons, 1690 in a few; 1241 for a scalar subquery over
   rows, which is not supported. A strict `UPDATE` gives 1292 for `s IN (SELECT n ..)`, MySQL does not.
 - `LATERAL` with `LIMIT`, and `MIN` and `MAX` of an `ENUM` through an index.
@@ -152,6 +176,7 @@ report and notes on how the code works are in `docs/audit/`.
 - `CREATE TABLE ... SELECT` of a long `GROUP_CONCAT` or XML gives `text` or `blob`, not the longer types.
 - `REGEXP` has no `\X`, `\N{}` or `(?w)`. `DECIMAL` results above 67 digits and literals of 68 to 81 digits.
 
+- A foreign key with `CASCADE` or `SET NULL` on the base column of a `STORED` column is accepted (MySQL: 1215).
 - Messages and warnings of DDL: 3144 for 3140 or 3156, 1264 for 1292, 1146 for 1049 or 1109 in a few places;
   warnings 124, 1356 and 1831 are missing; `COLUMN_DEFAULT` of view columns is `NULL`.
 - 18 of 743 strict conversions of `ALTER TABLE` differ, such as `DOUBLE` to `TIME` or text to `BIT`.

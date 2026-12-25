@@ -84,6 +84,14 @@ fn literal(value: Value, span: Span) -> Expr<'static> {
         Value::Decimal(d) => ExprKind::DecLit(Cow::Owned(d.to_string())),
         Value::Bytes(b) => ExprKind::HexLit(b),
         Value::Text(s) => ExprKind::StrLit(Cow::Owned(s)),
+        // A column for numbers takes a document as another number than a string.
+        Value::Json(s) => ExprKind::Cast {
+            expr: Box::new(Expr {
+                kind: ExprKind::StrLit(Cow::Owned(s.into_string())),
+                span,
+            }),
+            target: crate::ast::CastType::Json,
+        },
         other => ExprKind::StrLit(Cow::Owned(other.to_string())),
     };
     Expr { kind, span }

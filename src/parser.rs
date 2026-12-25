@@ -1939,7 +1939,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("INDEX")?;
         let name = self.parse_ident()?;
         // `USING` may stand on either side of `ON table`.
-        let before = if self.consume_kw("USING")? {
+        let using = if !fulltext && self.consume_kw("USING")? {
             if self.consume_kw("BTREE")? {
                 Some(crate::catalog::IndexAlgorithm::BTree)
             } else {
@@ -1951,8 +1951,12 @@ impl<'a> Parser<'a> {
         };
         self.expect_kw("ON")?;
         let table = self.parse_qualified_table()?;
-        let mut key = self.parse_key_definition()?;
-        key.extra.using = key.extra.using.or(before);
+        let kind = if fulltext {
+            IndexKind::Fulltext
+        } else {
+            IndexKind::BTree
+        };
+        let key = self.parse_key_definition(kind, using)?;
         let (algorithm, lock) = self.parse_algorithm_and_lock()?;
         Ok(CreateIndexStmt {
             name,
@@ -1962,11 +1966,7 @@ impl<'a> Parser<'a> {
             extra: key.extra,
             algorithm,
             lock,
-            kind: if fulltext {
-                IndexKind::Fulltext
-            } else {
-                IndexKind::BTree
-            },
+            kind,
         })
     }
 

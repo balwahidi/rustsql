@@ -272,6 +272,15 @@ pub(super) fn reads_numbers(name: &str) -> bool {
     }
 }
 
+/// Whether a function computes with the `DOUBLE` of its arguments, for which `COALESCE` gives another
+/// number of a date than for whole numbers (see [`choices::Row::first_date`]).
+pub(super) fn reads_doubles(name: &str) -> bool {
+    let reads_others = ["BIT_COUNT", "BIN", "OCT", "CRC32"];
+    reads_numbers(name)
+        && !matches!(resolve_scalar_func(name), Some(ScalarFunc::Operator(_)))
+        && !reads_others.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
 /// Arguments that a scan has compiled, for one row.
 pub(super) trait CompiledArgs<'a> {
     fn value(&self, i: usize) -> Result<EvalValue<'a>, SqlError>;
@@ -313,17 +322,25 @@ impl<'c, 'a, 'u> Call<'c, 'a, 'u, '_, '_> {
             None if choices::is_choice(&self.args[i]) && reads_numbers(self.name) => {
                 self.row().number(&self.args[i], self.subq.as_deref_mut())?
             }
-            None => eval_expr_with_upsert(
-                &self.args[i],
-                self.scope,
-                self.src,
-                self.aliases,
-                self.ctx,
-                self.params,
-                self.context,
-                self.upsert,
-                self.subq.as_deref_mut(),
-            )?,
+            None => {
+                let value = eval_expr_with_upsert(
+                    &self.args[i],
+                    self.scope,
+                    self.src,
+                    self.aliases,
+                    self.ctx,
+                    self.params,
+                    self.context,
+                    self.upsert,
+                    self.subq.as_deref_mut(),
+                )?;
+                if matches!(value, EvalValue::DateTime(_)) && reads_doubles(self.name) {
+                    let row = self.row();
+                    row.first_date(&self.args[i], value, &mut self.subq.as_deref_mut())?
+                } else {
+                    value
+                }
+            }
         };
         let bytes = value.owned_bytes();
         if bytes >= COUNTED_ARGUMENT_BYTES {

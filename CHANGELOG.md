@@ -43,6 +43,8 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - `GRANT` and `REVOKE` need the rights that they give or take, and statements that read a table to write another need `SELECT` on it.
 - Backups, WAL archives and dump files can be read by the server's account only, too. A packet with a wrong number ends the connection (1156). A database that had accounts does not start without its `rustsql.auth`; `serve --new-accounts` starts it with new ones.
 - `SQL SECURITY INVOKER` views check the rights of the caller.
+- Triggers run with the rights of their definer, column by column, and a definer that lost `TRIGGER` on the table stops the write (1142), as in MySQL.
+- A login over TLS no longer shows which accounts exist, and connections that never log in no longer keep replicas out.
 
 ### Fixed
 Durability:
@@ -61,6 +63,8 @@ Transactions:
 - A change of an account that cannot be saved is undone.
 - `SIGTERM` and `Ctrl+C` stop the server cleanly on Unix.
 - A transaction that gets a lock from one that is committing sees all of that commit.
+- `LOCK TABLES` and single statements lock what the triggers and views of their tables use before anything runs, a deadlock between table locks is found at once (1213), and a locked table that is renamed keeps its lock.
+- `ALTER TABLE` while a trigger of another session writes to the table could damage it, and sessions went on with the old definition of a table, a view or a trigger.
 
 Results. Several thousand expressions and random queries were compared with MySQL 8.4.10; among the errors found and fixed:
 - `UPDATE` and `DELETE` with `key = 'A' COLLATE utf8mb4_bin` changed rows with other letter cases.
@@ -91,6 +95,14 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.
 - A `DATETIME(n)` or `TIME(n)` stored in a string column has all `n` fraction digits, as in MySQL, not six or none.
 - `ALTER TABLE` converts values to a new column type as MySQL does (a `TIME` becomes that time of today) and reports the rows that it copies. The default of a new `TIMESTAMP` column is a moment, not a local time; defaults of older databases stay as they were.
+- Triggers: rows of `INSERT ... VALUES` are computed one after the other, so that they see what the triggers of the rows before have set; `NOW()` is one time for the whole statement; `USER()` is the client; `REPLACE` no longer removes a row with id 0; `NEW.x` can be selected and grouped by; and a chain of triggers may be as long as the stack allows.
+- Scripts, dumps and statements that are sent together are cut correctly around `"..."` and around triggers whose body is an `IF` without `BEGIN`.
+- The first account can log in to a server that listens on one address other than loopback.
+- `CREATE TABLE ... SELECT` of a table with generated columns makes plain columns of them, and generated columns of numbers and times take `JSON` values.
+- Indexes on the text of an expression compare in the collation of the connection that made them. Queries with another collation missed rows.
+- Full-text search: `( )`, `<`, `>`, `~` and `"words"@n` in boolean mode, phrases in natural language mode, the errors of MySQL for queries that it cannot read, `MATCH` on columns of views and derived tables, and `TIMESTAMP` values in the session's time zone.
+- `COALESCE`, `IFNULL` and `CASE` over dates next to numbers compare as in MySQL: a `DATE` stays `20240101` also where the others are `DATETIME`.
+- `IN` lists of many thousand items took a time that grew with the square of their length.
 - The warnings of a trigger's statements no longer show after the statement that fired it, and bad values in a trigger fail exactly when they do in MySQL.
 - Times can be stored in number columns (`20240102030405`), which gave error 1366.
 - `CREATE TABLE ... SELECT` and `INSERT` give omitted columns the types and defaults that MySQL gives them.

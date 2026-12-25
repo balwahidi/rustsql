@@ -608,7 +608,7 @@ fn total(a: f64, b: f64) -> Ordering {
 }
 
 /// Two numbers of any types.
-fn numbers(a: &EvalValue<'_>, b: &EvalValue<'_>) -> Option<Ordering> {
+pub(super) fn numbers(a: &EvalValue<'_>, b: &EvalValue<'_>) -> Option<Ordering> {
     match (exact_integer(a), exact_integer(b)) {
         (Some(x), Some(y)) => return Some(x.cmp(&y)),
         (Some(x), None) => {

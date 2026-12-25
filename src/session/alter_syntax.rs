@@ -169,8 +169,11 @@ pub(crate) fn reshape(
             changed.columns[index].set_default_expr(expr);
             Ok(Reshape::Schema(changed))
         }
-        AlterTableAction::CheckDefaults => {
+        AlterTableAction::CheckTable => {
             check_default_exprs(schema, ctx)?;
+            for index in &schema.indexes {
+                fulltext_keys::check_index(schema, index)?;
+            }
             Ok(Reshape::Nothing)
         }
         AlterTableAction::AddCheck(_)

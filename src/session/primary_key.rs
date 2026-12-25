@@ -22,13 +22,8 @@ pub(super) fn set_primary_key(
             prefix_len: part.prefix_len,
         })
         .collect();
-    let (key_parts, columns) = validate_index_key_parts(
-        schema,
-        None,
-        &written,
-        IndexKind::BTree,
-        config.no_backslash_escapes,
-    )?;
+    let (key_parts, columns) =
+        validate_index_key_parts(schema, None, &written, IndexKind::BTree, config)?;
     let mut index = IndexDef {
         name: "PRIMARY".to_owned(),
         columns,

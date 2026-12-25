@@ -397,7 +397,7 @@ fn selected_constant<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
     }
 }
 
-fn selected<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Expr<'e>> {
+pub(super) fn selected<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Expr<'e>> {
     let QueryBody::Select(select) = query else {
         return None;
     };
@@ -477,6 +477,22 @@ impl<'e> InItems<'e> {
         *self
             .has_column
             .get_or_init(|| self.items.iter().any(expr_has_any_column))
+    }
+}
+
+/// Next to a number, a date or time is the number that its digits spell, unless it is that of a
+/// column, which reads the number as a date.
+pub(super) fn result_as_number(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
+    if matches!(
+        value,
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
+    ) && convert::is_plain_number(other)
+        && !matches!(
+            selected_constant(expr).unwrap_or(expr).kind,
+            ExprKind::Column { .. } | ExprKind::Placeholder(_)
+        )
+    {
+        *value = convert::temporal_number(value);
     }
 }
 

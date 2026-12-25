@@ -178,20 +178,34 @@ impl<'a> Parser<'a> {
         Ok(true)
     }
 
-    /// `[USING x] (key parts) [index options]`.
-    pub(super) fn parse_key_definition(&mut self) -> Result<KeyDefinition<'a>, SqlError> {
-        let mut extra = IndexExtra::default();
-        self.parse_index_using(&mut extra)?;
+    /// `[USING x] (key parts) [index options]`, after a `using` that came before. A full-text index
+    /// has no `USING`, and no order.
+    pub(super) fn parse_key_definition(
+        &mut self,
+        kind: IndexKind,
+        using: Option<IndexAlgorithm>,
+    ) -> Result<KeyDefinition<'a>, SqlError> {
+        let mut extra = IndexExtra {
+            using,
+            ..IndexExtra::default()
+        };
+        let has_order = kind != IndexKind::Fulltext;
+        if has_order {
+            self.parse_index_using(&mut extra)?;
+        }
+        let mut ordered = None;
         self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
         let mut key_parts = Vec::with_capacity(2);
         loop {
             key_parts.push(self.parse_key_part()?);
+            let span = self.current.span;
             if self.consume_kw("DESC")? {
                 if key_parts.len() <= 64 {
                     extra.descending |= 1 << (key_parts.len() - 1);
                 }
-            } else {
-                self.consume_kw("ASC")?;
+                ordered = Some(span);
+            } else if self.consume_kw("ASC")? {
+                ordered = Some(span);
             }
             if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
@@ -201,7 +215,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
         loop {
-            if self.parse_index_using(&mut extra)? {
+            if has_order && self.parse_index_using(&mut extra)? {
             } else if self.consume_kw("VISIBLE")? {
                 extra.invisible = false;
             } else if self.consume_kw("INVISIBLE")? {
@@ -218,6 +232,13 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
+        }
+        if ordered.is_some() && (!has_order || extra.using == Some(IndexAlgorithm::Hash)) {
+            return Err(SqlError::incorrect_usage(
+                "spatial/fulltext/hash index",
+                "explicit index order",
+                ordered,
+            ));
         }
         Ok(KeyDefinition { key_parts, extra })
     }
@@ -267,7 +288,8 @@ impl<'a> Parser<'a> {
 
     /// The columns and options of a primary key.
     fn parse_primary_key(&mut self) -> Result<(Vec<PrimaryKeyPart<'a>>, IndexExtra), SqlError> {
-        let KeyDefinition { key_parts, extra } = self.parse_key_definition()?;
+        let KeyDefinition { key_parts, extra } =
+            self.parse_key_definition(IndexKind::BTree, None)?;
         let columns = key_parts
             .into_iter()
             .map(|part| match part {
@@ -386,16 +408,17 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.parse_ident()?)
         };
-        let key = self.parse_key_definition()?;
+        let kind = if fulltext {
+            IndexKind::Fulltext
+        } else {
+            IndexKind::BTree
+        };
+        let key = self.parse_key_definition(kind, None)?;
         Ok(TableIndexAst {
             name,
             key_parts: key.key_parts,
             unique,
-            kind: if fulltext {
-                IndexKind::Fulltext
-            } else {
-                IndexKind::BTree
-            },
+            kind,
             span,
             extra: key.extra,
         })

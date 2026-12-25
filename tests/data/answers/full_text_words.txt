@@ -1,0 +1,2493 @@
+# How AGAINST reads its words in both modes, with the errors of the grammar of InnoDB. Queries for which
+# the answer of MySQL depends on the order of the clauses are not here.
+CREATE TABLE f(id INT PRIMARY KEY, a VARCHAR(200), FULLTEXT KEY(a)) COLLATE utf8mb4_0900_ai_ci
+INSERT INTO f VALUES(1,'quick brown fox'),(2,'the quick dog'),(3,'brown bear'),(4,'lazy ab dog'),(5,'ab quick'),(6,'x quick the brown'),(7,'foo quick-brown'),(8,'don''t quick'),(9,'brown quick'),(10,'2024 report q1'),(11,'x 12 cats'),(12,'foo_bar_baz qux'),(13,'don fox 123')
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('++quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '+'
+SELECT id FROM f WHERE MATCH(a) AGAINST('+-quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '-'
+SELECT id FROM f WHERE MATCH(a) AGAINST('-+quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '+'
+SELECT id FROM f WHERE MATCH(a) AGAINST('--quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '-'
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+  quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+\tquick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('- quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('-' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('~' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('>' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('*' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('@' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('(' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST(')' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('()' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('""' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ +quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '+'
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick +' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick + brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick - brown' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick+' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick-' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick -' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick + +brown' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '+'
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick *' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick * brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick**' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('*quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('* quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+*quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ quick*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick *' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('qu*ck' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('q*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('+q*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('+q* +b*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('br*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('d*' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+= 8
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('a*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('ab*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('the*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('th*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+th* +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('x*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('1*' IN BOOLEAN MODE) ORDER BY id
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('12*' IN BOOLEAN MODE) ORDER BY id
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('+2024' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('20*' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('+20*' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024 report' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024*' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024 *' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('((quick))' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ (quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick brown' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick) brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick)(brown)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(quick)+(brown)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+()' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+() +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('() quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(+quick +brown)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(+quick) +fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('-(brown) +quick' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick -(brown bear)' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +(brown fox)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +(>brown <fox)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('>quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('<quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('~quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('>>quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '>'
+SELECT id FROM f WHERE MATCH(a) AGAINST('~~quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '~'
+SELECT id FROM f WHERE MATCH(a) AGAINST('+>quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '>'
+SELECT id FROM f WHERE MATCH(a) AGAINST('+~quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '~'
+SELECT id FROM f WHERE MATCH(a) AGAINST('>+quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '+'
+SELECT id FROM f WHERE MATCH(a) AGAINST('~-quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '-'
+SELECT id FROM f WHERE MATCH(a) AGAINST('-~quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '~'
+SELECT id FROM f WHERE MATCH(a) AGAINST('+<quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '<'
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick>brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick<brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick~brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick(brown)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick"brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('-"quick brown"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('- "quick brown"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ "quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+brown +"quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+brown "quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick" brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick""brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@2' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" @2' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@ 2' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" @ 2' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@x' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected FTS_TERM, expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@0' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@1' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"brown quick"@1' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"brown quick"@2' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"brown quick"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick"@1' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@-1' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '-', expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@2x' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected FTS_TERM, expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"*' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick* brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick@2' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick@brown' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('@quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick@' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick@brown' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('don''t' IN BOOLEAN MODE) ORDER BY id
+= 8
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+don''t' IN BOOLEAN MODE) ORDER BY id
+= 8
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('"don''t"' IN BOOLEAN MODE) ORDER BY id
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick-brown' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick--brown' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '-'
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -brown' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo.quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.quick' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo.bear' IN BOOLEAN MODE) ORDER BY id
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo,bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo,bear' IN BOOLEAN MODE) ORDER BY id
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick%brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick%brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('%quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick%' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+%quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick\nbrown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\n+brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+\nquick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick\nbrown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick\rbrown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick;brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick/brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick/bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick&brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick|brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('!quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick!' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('[quick]' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('{quick}' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick=brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick\\\\brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo_bar_baz' IN BOOLEAN MODE) ORDER BY id
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo_bar*' IN BOOLEAN MODE) ORDER BY id
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('_quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick_' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick:brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('''quick''' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+''quick''' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+''quick brown''' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('`quick`' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('#quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('$quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('^quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('?quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('.quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+.quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+.' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('.' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('. quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+. +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ab' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ab +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-the' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-ab +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+a.quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick.ab' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick.the' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ab.quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the.quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+ab.bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('*qui' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('*qui*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('**quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('** quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('*quick brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('* ' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('*(quick)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '(', expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('*"quick"' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected FTS_TEXT, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick"*brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"* bear' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick" *' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick**brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick* *brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('*2024' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('(*)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')', expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick*)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick @' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@'
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick@2)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@'
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick +)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')'
+SELECT id FROM f WHERE MATCH(a) AGAINST('(+)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')'
+SELECT id FROM f WHERE MATCH(a) AGAINST('("quick brown"@2)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('("quick brown"@)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')', expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('("quick brown"@ x)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected FTS_TERM, expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('(*' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('((quick)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick))' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('.*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+.* +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo.qu*' IN BOOLEAN MODE) ORDER BY id
+= 7
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.qu*' IN BOOLEAN MODE) ORDER BY id
+= 7
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo.a*' IN BOOLEAN MODE) ORDER BY id
+= 7
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('fo.a*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('ba.a*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.br*' IN BOOLEAN MODE) ORDER BY id
+= 7
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick.brown*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('bro.a*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(the) +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(the quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(the)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(ab) +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(ab quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(.) +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+("") +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"" +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"." +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"the" +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"the"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"ab" +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"ab"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"the ab" +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-"the" +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"the quick"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"the quick the"' IN BOOLEAN MODE) ORDER BY id
+= 6
+SELECT id FROM f WHERE MATCH(a) AGAINST('"ab quick"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick ab"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"x quick"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"xx quick"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick x"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"quick the brown"' IN BOOLEAN MODE) ORDER BY id
+= 6
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick the"' IN BOOLEAN MODE) ORDER BY id
+= 6
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick."' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick.brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick, brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"QUICK brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick bro"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick bro*"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick  brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"don t"' IN BOOLEAN MODE) ORDER BY id
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('"ab"@3' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"ab quick"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"the dog"@3' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick dog"@2' IN BOOLEAN MODE) ORDER BY id
+= 2
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick dog"@3' IN BOOLEAN MODE) ORDER BY id
+= 2
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown fox"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+SELECT id FROM f WHERE MATCH(a) AGAINST('"fox quick"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+SELECT id FROM f WHERE MATCH(a) AGAINST('"fox quick"@2' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown quick"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick quick"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick quick"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick"@0' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@007' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@99999999999' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@2 fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@2fox' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected FTS_TERM, expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@+2' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '+', expecting FTS_NUMB
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@ 2 fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"quick brown" +fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+SELECT id FROM f WHERE MATCH(a) AGAINST('-"quick brown" quick' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 6
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -"quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 6
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick" "brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -foo.bear' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -foo.x' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -x.foo' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('~foo.quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('>foo.bear' IN BOOLEAN MODE) ORDER BY id
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('brown >foo.bear' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.quick.brown' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.quick.lazy' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick.x.y.brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick.xx.bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(foo.bear)' IN BOOLEAN MODE) ORDER BY id
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(foo.bear quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('brown.' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+brown. +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+brown.fox +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+SELECT id FROM f WHERE MATCH(a) AGAINST('12' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+12 +cats' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+12.cats' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+cats.12' IN BOOLEAN MODE) ORDER BY id
+= 11
+SELECT id FROM f WHERE MATCH(a) AGAINST('+2024 +q1' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024x' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024report' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+2024.report' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024.5' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024.50' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024.501' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024+report' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('+2024+report' IN BOOLEAN MODE) ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('+2024-report' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('q1' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('x 12' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick''' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick''brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick''brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick''bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick''x' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick''''brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+''''''quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('qux''' IN BOOLEAN MODE) ORDER BY id
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick" brown -"dog"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick) -(dog)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('-(dog) quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('-(dog)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-(+dog +lazy) quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('-(+dog +quick) quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -(+dog +the)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(-dog quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(-dog) quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(-dog) +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(-dog quick) +brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(~dog quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('~(dog) quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('~(quick)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('~quick dog' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('dog ~quick' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('+dog ~quick' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('+dog +(~quick)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('>quick dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 4
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('<quick +dog' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(>quick <dog)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 4
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(<quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick -quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-quick quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-quick +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick% brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick %' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('%' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('%%' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+% quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+% +quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '+'
+SELECT id FROM f WHERE MATCH(a) AGAINST('% quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('" quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+" quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"+quick" -brown' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('"-quick"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"+quick -brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"(quick)"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick "brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('-quick "brown' IN BOOLEAN MODE) ORDER BY id
+= 3
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick\n brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick\n" brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\n-brown' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\r+brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\t+brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('\n' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('\t' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST(' ' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick\0brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick@@2' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick @ 2' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('@2' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('2@2' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('"@2"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('(@)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '@'
+SELECT id FROM f WHERE MATCH(a) AGAINST(')(' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('(()' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('())' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')', expecting $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('(())' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(()) +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+(()())' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('()()' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('(+) quick' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected ')'
+SELECT id FROM f WHERE MATCH(a) AGAINST('+( +quick )' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+( quick ) +( brown )' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('<(quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('>(quick)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('~(quick) brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('-(quick) brown' IN BOOLEAN MODE) ORDER BY id
+= 3
+SELECT id FROM f WHERE MATCH(a) AGAINST('+-(quick)' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected '-'
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick-(brown)' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick+(brown)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick +(brown)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo_bar.qux' IN BOOLEAN MODE) ORDER BY id
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo_bar.qux' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('_' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('__' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('___' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+___ +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo-bar' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('étude' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +étude' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick，brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick，brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick，bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick　brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick…brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('q1*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('xx*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('fox*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('FOX*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('FO*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+f* -q*' IN BOOLEAN MODE) ORDER BY id
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('-q* f*' IN BOOLEAN MODE) ORDER BY id
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('f* -q*' IN BOOLEAN MODE) ORDER BY id
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick quic*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('lazy +foo.quick' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.quick +brown' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.quick lazy +brown' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+brown lazy +foo.quick' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -foo.brown dog' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -foo.brown -lazy dog' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick -lazy -foo.brown dog' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('+dog +lazy.quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+dog +lazy.ab' IN BOOLEAN MODE) ORDER BY id
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('+lazy.dog +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+lazy.dog -quick' IN BOOLEAN MODE) ORDER BY id
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick (lazy) -foo.bear' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 4
+= 5
+= 6
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.bear +(quick)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('~foo.bear quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('~foo.bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+foo.quick ~lazy' IN BOOLEAN MODE) ORDER BY id
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('>foo.bear -quick' IN BOOLEAN MODE) ORDER BY id
+= 3
+SELECT id FROM f WHERE MATCH(a) AGAINST('-quick >foo.bear' IN BOOLEAN MODE) ORDER BY id
+= 3
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick -foo.bear -brown.x' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +brown.x fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+dog* +quick.the*' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick.ab* dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+a.b dog' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+a.b.c +dog' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-a.b dog' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('dog -a.b' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"the ab quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick the"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"dog ab"@3' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"ab lazy dog"@2' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"ab lazy dog"@3' IN BOOLEAN MODE) ORDER BY id
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"lazy ab dog"@2' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"lazy ab dog"@3' IN BOOLEAN MODE) ORDER BY id
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"lazy dog"@2' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"lazy dog"@3' IN BOOLEAN MODE) ORDER BY id
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"the"@3' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick the brown"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick the brown"@2' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"x quick the brown"@3' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick\tbrown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\tbrown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\tbear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\rbear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\\fbear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick\\vbear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('12*brown' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+12brown' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick 12 brown"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"x 12 cats"' IN BOOLEAN MODE) ORDER BY id
+= 11
+SELECT id FROM f WHERE MATCH(a) AGAINST('"12 cats"' IN BOOLEAN MODE) ORDER BY id
+= 11
+SELECT id FROM f WHERE MATCH(a) AGAINST('"cats 12"' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"foo_bar_baz"' IN BOOLEAN MODE) ORDER BY id
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('"foo_bar_baz qux"' IN BOOLEAN MODE) ORDER BY id
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo_bar_baz*' IN BOOLEAN MODE) ORDER BY id
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ab +quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa quick" +quick' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa quick"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(((((((((((((((((((((((((((((((((((((((((quick)))))))))))))))))))))))))))))))))))))))))' IN BOOLEAN MODE) ORDER BY id
+! 209 HY000 Too many nested sub-expressions in a full-text search
+SELECT id FROM f WHERE MATCH(a) AGAINST('(((((((((((((((((((((((((((((((((((((((((quick))))))))))))))))))))))))))))))))))))))))' IN BOOLEAN MODE) ORDER BY id
+! 1064 42000 syntax error, unexpected $end
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +(((((((((((((((((((((((((((((((((((((((((quick +brown))))))))))))))))))))))))))))))))))))))))) ' IN BOOLEAN MODE) ORDER BY id
+! 209 HY000 Too many nested sub-expressions in a full-text search
+SELECT id FROM f WHERE MATCH(a) AGAINST('br* "quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('br* "bear"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('qu* "fox"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('fo* "quick brown"@2' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+= 9
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('fo* +"quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('fo* -"quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('br* -"quick"' IN BOOLEAN MODE) ORDER BY id
+= 3
+SELECT id FROM f WHERE MATCH(a) AGAINST('"" br*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('br* ("quick brown")' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(br*) "quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(br*) -"quick brown"' IN BOOLEAN MODE) ORDER BY id
+= 3
+= 6
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('fo* bear' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 3
+= 7
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('fo* bear dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 4
+= 7
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('fo* do*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 4
+= 7
+= 8
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('do* fo* br*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 3
+= 4
+= 6
+= 7
+= 8
+= 9
+= 12
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fo* +br*' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox >lazy.dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox <lazy.dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox lazy.dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox ~lazy.dog' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox (-lazy)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('fox (lazy +dog)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 4
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('(lazy +dog) +fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('(lazy -dog) +fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('(lazy dog) +fox' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox +(lazy -dog)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox +(lazy +dog)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+fox -(lazy +dog)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick (dog -lazy)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +(dog -lazy)' IN BOOLEAN MODE) ORDER BY id
+= 2
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +(dog +lazy)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +(+dog)' IN BOOLEAN MODE) ORDER BY id
+= 2
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick +(-dog)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick (-dog)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick -(brown -fox)' IN BOOLEAN MODE) ORDER BY id
+= 1
+= 2
+= 5
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick -(+brown +fox)' IN BOOLEAN MODE) ORDER BY id
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the >lazy.dog' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the lazy.dog' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the lazy' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the >lazy' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the >lazy.dog -bear' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the (lazy -dog)' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+the ~foo.quick' IN BOOLEAN MODE) ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"') ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick"') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" bear') ORDER BY id
+= 1
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick" brown') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"@2') ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"brown quick"') ORDER BY id
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"brown quick" fox') ORDER BY id
+= 1
+= 9
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('"lazy ab dog"') ORDER BY id
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"ab"') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"the"') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('""') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick*') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('qui*') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('qui *') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick *') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('*') ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('*quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('* quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('* qui') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('**') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('++quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+quick -brown') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('(quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick)') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick@2') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('@') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('+') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('-') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('~quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('-quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('- quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick%brown') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('%') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick\nbrown') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick\nbrown"') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick" "brown"') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('+"quick brown"') ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('-"quick brown" lazy') ORDER BY id
+= 1
+= 4
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('q*') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('* q') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('q *') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024') ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('"2024 report"') ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('2024 *') ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('20 *') ORDER BY id
+= 10
+SELECT id FROM f WHERE MATCH(a) AGAINST('the') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('ab') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('ab.quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" "brown bear"') ORDER BY id
+= 1
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"*') ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" *') ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick" * brown') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick * brown') ORDER BY id
+= 1
+= 2
+= 3
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('don''t') ORDER BY id
+= 8
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('"don''t"') ORDER BY id
+= 8
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo.bear') ORDER BY id
+= 3
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('foo.qu *') ORDER BY id
+= 7
+= 12
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('"QUICK Brown"') ORDER BY id
+= 1
+= 7
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick bro"') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick**') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('quick * *') ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('* * quick') ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('qui *brown') ORDER BY id
+= 1
+= 3
+= 6
+= 7
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('()') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('(*)') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('( * )') ORDER BY id
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown"' WITH QUERY EXPANSION) ORDER BY id
+= 1
+= 7
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('"brown quick" fox' WITH QUERY EXPANSION) ORDER BY id
+= 1
+= 8
+= 9
+= 13
+SELECT id FROM f WHERE MATCH(a) AGAINST('"lazy ab dog"' WITH QUERY EXPANSION) ORDER BY id
+= 4
+SELECT id FROM f WHERE MATCH(a) AGAINST('"don''t"' WITH QUERY EXPANSION) ORDER BY id
+= 1
+= 2
+= 5
+= 6
+= 7
+= 8
+= 9
+SELECT id FROM f WHERE MATCH(a) AGAINST('*' WITH QUERY EXPANSION) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick brown" *' WITH QUERY EXPANSION) ORDER BY id
+! 1064 42000 syntax error, unexpected $end, expecting FTS_TERM or FTS_NUMB or '*'
+SELECT id FROM f WHERE MATCH(a) AGAINST('"quick bro"' WITH QUERY EXPANSION) ORDER BY id

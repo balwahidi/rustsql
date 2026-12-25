@@ -12,6 +12,7 @@ mod decimal_type;
 mod default_exprs;
 mod derived;
 mod exact_time;
+mod expr_keys;
 mod first_rows;
 pub(crate) mod found_rows;
 mod functions;
@@ -33,8 +34,10 @@ mod result_type;
 mod rollup;
 mod row_subquery;
 mod scan;
+mod searched;
 mod sort;
 mod stored_exprs;
+mod stored_json;
 mod stored_time;
 mod text_rows;
 mod unique_rows;
@@ -97,7 +100,7 @@ use crate::explain::{
     render_explain_tree,
 };
 use crate::fast_hash::FastSet;
-use crate::fulltext::{self, FtMvccOverlay};
+use crate::fulltext::{self, FtMvccOverlay, FulltextQuery};
 use crate::hash_join::{
     HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, numeric_join_domain,
     should_use_top_k, top_k_sort_in_place,
@@ -163,9 +166,9 @@ pub(crate) use self::default_exprs::{
 };
 pub(crate) use self::stored_exprs::{
     RowSettings, check_index_parts, compute_added_column, compute_altered_columns,
-    compute_generated_columns, compute_inserted_columns, eval_index_expr_value, index_expr_type,
-    index_row, materialize_virtual_columns_storage, preview_generated_columns, row_to_storage,
-    rows_are_in_stored_form, session_row,
+    compute_generated_columns, compute_inserted_columns, compute_updated_columns,
+    eval_index_expr_value, index_expr_type, index_row, materialize_virtual_columns_storage,
+    preview_generated_columns, row_to_storage, rows_are_in_stored_form, session_row,
 };
 use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};
 
@@ -1843,11 +1846,15 @@ impl<'a> QueryStore<'a> {
         {
             fulltext::check_words(&entry.schema, idx_pos, query)?;
         }
+        let schema = self.table_schema(name);
+        let collation = schema.and_then(|s| fulltext::word_collation(s, s.indexes.get(idx_pos)?));
+        let query = &FulltextQuery::parse(query, mode, collation)?;
         let change_flags = self.snapshot_change_flags(name)?;
         if let Some((table_id, has_local, has_hist, snap)) = change_flags
             && (has_local || has_hist)
             && let Some((_, schema, layout_mode, _)) = self.snapshot_table_meta(name)?
         {
+            let zoned = self.zoned_schema(name)?;
             let needs_pk_rekey = schema.has_pk() && layout_mode == TableLayoutMode::RowId;
             let mut raw_delta: BTreeMap<Vec<u8>, Option<Vec<Value>>> = BTreeMap::new();
             let mut push_entry = |k: Vec<u8>, val: Option<Vec<Value>>| -> Result<(), SqlError> {
@@ -1875,8 +1882,9 @@ impl<'a> QueryStore<'a> {
                 Ok(())
             };
             if has_hist {
-                for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
-                    push_entry(k, opt_row)?;
+                for (k, old_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                    let old_row = old_row.map(|row| session_row(zoned.as_ref(), row));
+                    push_entry(k, old_row.transpose()?)?;
                 }
             }
             if has_local
@@ -1912,7 +1920,6 @@ impl<'a> QueryStore<'a> {
                         *overlay,
                         idx_pos,
                         query,
-                        mode,
                         Some(&ov),
                         &mut cancel_check,
                     )
@@ -1921,14 +1928,8 @@ impl<'a> QueryStore<'a> {
                     let tbl = tables
                         .get(name)
                         .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                    tbl.eval_fulltext_with_cancel(
-                        idx_pos,
-                        query,
-                        mode,
-                        Some(&ov),
-                        &mut cancel_check,
-                    )
-                    .map_err(SqlError::from)
+                    tbl.eval_fulltext_with_cancel(idx_pos, query, Some(&ov), &mut cancel_check)
+                        .map_err(SqlError::from)
                 }
             };
         }
@@ -1939,7 +1940,6 @@ impl<'a> QueryStore<'a> {
                     *overlay,
                     idx_pos,
                     query,
-                    mode,
                     None,
                     &mut cancel_check,
                 )
@@ -1948,7 +1948,7 @@ impl<'a> QueryStore<'a> {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                tbl.eval_fulltext_with_cancel(idx_pos, query, mode, None, &mut cancel_check)
+                tbl.eval_fulltext_with_cancel(idx_pos, query, None, &mut cancel_check)
                     .map_err(SqlError::from)
             }
         }
@@ -3373,14 +3373,7 @@ fn coalesced_col_meta(scope: &QueryScope, cc: &CoalescedCol, out_name: String) -
         .map(|&(ti, li)| scope.tables[ti].schema.columns[li].col_type)
         .collect();
     let merged_type = merge_column_types(&col_types);
-    let mut meta = col_def_to_meta(
-        first_col,
-        out_name,
-        first_bt.alias.clone(),
-        not_null,
-        primary_key,
-    )
-    .with_schema(first_bt.db_name.as_deref().unwrap_or(""));
+    let mut meta = col_def_to_meta(first_bt, first_col, out_name, not_null, primary_key);
     if merged_type != first_col.col_type {
         meta.col_type = merged_type;
         meta = meta.with_zerofill(false, None).with_auto_increment(false);
@@ -3748,7 +3741,12 @@ fn schema_from_column_metas(
                 _ => col.display_width,
             },
             enum_values: Vec::new(),
-            extra: col.source.as_deref().map(|s| Box::new(s.to_extra())),
+            extra: col.source.as_deref().map(|source| {
+                Box::new(crate::catalog::ColumnExtra {
+                    searched: source.searched.clone(),
+                    ..source.to_extra()
+                })
+            }),
             generated: None,
         });
     }
@@ -3765,23 +3763,6 @@ fn schema_from_column_metas(
         default_collation: Collation::Utf8mb4Bin,
         extra: None,
     })
-}
-
-/// Keeps in the columns of a view, a derived table or a CTE how strong their collations are.
-fn keep_coercibility(
-    schema: &mut TableSchema,
-    collations: impl IntoIterator<Item = DerivedCollation>,
-) {
-    for (column, derived) in schema.columns.iter_mut().zip(collations) {
-        if column.col_type.is_text_like()
-            && matches!(
-                derived.coercibility,
-                Coercibility::Explicit | Coercibility::SysConst | Coercibility::Coercible
-            )
-        {
-            column.extra.get_or_insert_default().coercibility = Some(derived.coercibility);
-        }
-    }
 }
 
 /// Outer query execution chain for correlated subquery evaluation.
@@ -4497,6 +4478,11 @@ impl SelectBinder<'_, '_> {
             }
             _ => {
                 expr.for_each_child_mut(&mut bind)?;
+                if let ExprKind::MatchAgainst { columns, .. } = &mut expr.kind {
+                    for column in columns {
+                        changed |= self.bind_searched(column, having, context, span)?;
+                    }
+                }
                 return Ok(changed);
             }
         }
@@ -4557,6 +4543,57 @@ impl SelectBinder<'_, '_> {
             let display = format_qualified_col(schema.as_deref(), table.as_ref(), column);
             Err(SqlError::unknown_column(&display, context, Some(span)))
         }
+    }
+
+    /// [`Self::bind_nested`] for a column that the `MATCH` at `span` searches.
+    fn bind_searched<'a>(
+        &self,
+        column: &mut ColumnRefAst<'a>,
+        having: Option<&[GroupedColumn<'a>]>,
+        context: &str,
+        span: Span,
+    ) -> Result<bool, SqlError> {
+        let mut named = Expr {
+            kind: ExprKind::Column {
+                schema: column.schema.clone().map(Box::new),
+                table: column.table.clone(),
+                column: column.column.clone(),
+            },
+            span: column.column.span,
+        };
+        if !self.bind_nested(&mut named, having, context)? {
+            return Ok(false);
+        }
+        let found = match &named.kind {
+            ExprKind::SelectRef(idx) => FromColumn::of_item(&self.items[*idx]),
+            ExprKind::Column {
+                schema,
+                table,
+                column,
+            } => self.resolve_from(schema.as_deref(), table.as_ref(), column, context)?,
+            _ => None,
+        };
+        let place = self.scope.and_then(|scope| match found? {
+            FromColumn::Physical(global) => find_col_def_by_global(scope, global),
+            FromColumn::Coalesced(i) => {
+                let (table, column) = scope.coalesced_cols[i].phys_locs[0];
+                let bt = &scope.tables[table];
+                Some((bt, &bt.schema.columns[column]))
+            }
+        });
+        let Some((bt, col)) = place else {
+            return Err(searched::wrong_arguments("MATCH", span));
+        };
+        let ident = |name: &str| Ident {
+            name: Cow::Owned(name.to_owned()),
+            ..column.column.clone()
+        };
+        *column = ColumnRefAst {
+            schema: None,
+            table: Some(ident(&bt.alias)),
+            column: ident(&col.name),
+        };
+        Ok(true)
     }
 }
 
@@ -5391,6 +5428,16 @@ fn coerce_bit_value(
     } else {
         (1u64 << width) - 1
     };
+    let too_long = || {
+        if strict_mode {
+            Err(SqlError::data_too_long(&col.name, row_num))
+        } else {
+            Ok(Value::Bit {
+                value: max_val,
+                width,
+            })
+        }
+    };
     let val = match val {
         EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
             EvalValue::Int(coerce_eval_to_i128_int(&val, col, row_num)?)
@@ -5401,27 +5448,21 @@ fn coerce_bit_value(
         EvalValue::Bit { value, .. } => value,
         EvalValue::Int(n) => {
             if n < 0 || n > i128::from(max_val) {
-                return if strict_mode {
-                    Err(SqlError::data_too_long(&col.name, row_num))
-                } else {
-                    Ok(Value::Bit {
-                        value: max_val,
-                        width,
-                    })
-                };
+                return too_long();
             }
             n as u64
         }
         EvalValue::UInt(u) => u,
         EvalValue::Bool(b) => u64::from(b),
-        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
-            bytes_to_u64_be(&b).ok_or_else(|| SqlError::data_too_long(&col.name, row_num))?
-        }
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => match bytes_to_u64_be(&b) {
+            Some(number) => number,
+            None => return too_long(),
+        },
         EvalValue::Text(s) => {
             let mut acc = 0u64;
             let bytes = s.as_bytes();
             if bytes.len() > 8 {
-                return Err(SqlError::data_too_long(&col.name, row_num));
+                return too_long();
             }
             for &byte in bytes {
                 acc = (acc << 8) | u64::from(byte);
@@ -5439,14 +5480,7 @@ fn coerce_bit_value(
         }
     };
     if raw_u64 > max_val {
-        if strict_mode {
-            Err(SqlError::data_too_long(&col.name, row_num))
-        } else {
-            Ok(Value::Bit {
-                value: max_val,
-                width,
-            })
-        }
+        too_long()
     } else {
         Ok(Value::Bit {
             value: raw_u64,
@@ -5545,6 +5579,16 @@ pub fn coerce_for_column(
     row_num: usize,
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
+    if let EvalValue::Json(text) = &val
+        && let Some(converted) = stored_json::for_column(text, col, row_num)
+    {
+        match converted.problem {
+            Some(problem) if strict_mode => return Err(problem),
+            Some(problem) => crate::stmt_env::warn(problem.errno, problem.message),
+            None => {}
+        }
+        return coerce_for_column(converted.value, col, row_num, strict_mode);
+    }
     let val = convert::for_time_column(val, col, row_num, strict_mode);
     if strict_mode {
         return coerce_column_value(val, col, row_num, true);
@@ -9740,21 +9784,37 @@ fn validate_expr_full(
             Some(expr.span),
         )),
         ExprKind::MatchAgainst { columns, query, .. } => {
-            let _ = resolve_match_against_target(columns, scope, expr.span, context)?;
-            validate_expr_full(
-                query,
+            let validate = || {
+                validate_expr_full(
+                    query,
+                    scope,
+                    aliases,
+                    store,
+                    outer,
+                    ctes,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    allow_windows,
+                    upsert_ctx,
+                    depth,
+                )
+            };
+            let is_repeatable = |query: &QueryBody<'_>| {
+                store.is_none_or(|store| {
+                    validate_query_body_inner(store, query, ctx, params, None, ctes, depth + 1)
+                        .is_ok()
+                })
+            };
+            searched::check(
+                (columns, query),
+                expr.span,
                 scope,
-                aliases,
-                store,
                 outer,
-                ctes,
-                ctx,
-                params,
                 context,
-                allow_aggregates,
-                allow_windows,
-                upsert_ctx,
-                depth,
+                validate,
+                is_repeatable,
             )
         }
         ExprKind::DecLit(_) => Ok(()),
@@ -11996,8 +12056,8 @@ fn with_named_collation(meta: ColumnMeta, collation: NamedCollation) -> ColumnMe
     let mut meta = meta.with_collation(collation.compares);
     if meta.source.as_ref().and_then(|s| s.legacy_collation) != collation.legacy {
         meta.source = Some(Arc::new(ColumnSource {
-            comment: meta.comment().to_owned(),
             legacy_collation: collation.legacy,
+            ..(meta.source.as_deref().cloned()).unwrap_or_default()
         }));
     }
     meta
@@ -12698,10 +12758,27 @@ fn infer_expr_temporal_fsp(
     }
 }
 
+/// Describes the column `col` of `bt` as a column of the result.
 fn col_def_to_meta(
+    bt: &BoundTable,
     col: &ColumnDef,
     out_name: String,
-    table: impl Into<String>,
+    not_null: bool,
+    primary_key: bool,
+) -> ColumnMeta {
+    let mut meta = column_meta(col, out_name, &bt.alias, not_null, primary_key)
+        .with_schema(bt.db_name.as_deref().unwrap_or(""));
+    if let Some(origin) = searched::origin(bt, col) {
+        Arc::make_mut(meta.source.get_or_insert_default()).searched = Some(origin);
+    }
+    meta
+}
+
+/// Describes a column of the result by the column `col` whose value it has.
+fn column_meta(
+    col: &ColumnDef,
+    out_name: String,
+    table: &str,
     not_null: bool,
     primary_key: bool,
 ) -> ColumnMeta {
@@ -14352,7 +14429,9 @@ fn eval_bool_with_upsert(
                     true => row.beside(item, &v, subq.as_deref_mut())?,
                     false => row.value(item, subq.as_deref_mut())?,
                 };
-                let v = if choices::is_read_by_use(target) && convert::is_plain_number(&iv) {
+                let is_read_by_use = choices::is_read_by_use(target)
+                    || matches!(v, EvalValue::DateTime(_)) && choices::passes_a_date_on(target);
+                let v = if is_read_by_use && convert::is_plain_number(&iv) {
                     if number.is_none() {
                         number = Some(row.next_to(target, item, &iv, subq.as_deref_mut())?);
                     }
@@ -14715,7 +14794,7 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let (mut l, mut r) = (l, r);
+            let (mut l, mut r) = row.first_dates((left, l), (right, r), &mut subq)?;
             let digits = |column: &Expr<'_>| {
                 exact_time::fraction_digits(column, scope, aliases, ctx, params, subq.as_deref())
             };
@@ -14877,6 +14956,7 @@ fn equals_item<'a>(
     {
         convert::beside_date(&mut iv);
     }
+    constants::result_as_number(target, &mut v, &iv);
     convert::beside(target, false, &mut v, &iv);
     // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
     // as they are.
@@ -14957,6 +15037,8 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
         if is_of_row(left.0) || is_time_beside_text(right.0, right.1, left.0) {
             convert::beside_column(right.1, left.1);
         }
+        constants::result_as_number(left.0, left.1, right.1);
+        constants::result_as_number(right.0, right.1, left.1);
     }
     if !is_exact(left.0, right.0) {
         convert::read_quietly(left.0, left.1, right.1);
@@ -16477,8 +16559,7 @@ fn eval_expr_with_upsert<'a>(
             let Some(scope_ref) = scope else {
                 return Err(SqlError::no_fulltext_index(Some(expr.span)));
             };
-            let (table_idx, col_indices, idx_pos) =
-                resolve_match_against_target(columns, Some(scope_ref), expr.span, context)?;
+            let searched = searched::find(columns, Some(scope_ref), expr.span, context)?;
             let q_val = eval_expr_with_upsert(
                 query,
                 scope,
@@ -16490,12 +16571,9 @@ fn eval_expr_with_upsert<'a>(
                 upsert,
                 subq.as_deref_mut(),
             )?;
-            if matches!(q_val, EvalValue::Null) {
-                return Ok(EvalValue::Null);
-            }
             let query_str = match q_val.to_sql_value(query.span)? {
                 Value::Text(s) => s,
-                Value::Null => return Ok(EvalValue::Null),
+                Value::Null => return Ok(EvalValue::Float(0.0)),
                 other => other.to_string(),
             };
             let Some(sq) = subq else {
@@ -16504,67 +16582,8 @@ fn eval_expr_with_upsert<'a>(
                     Some(expr.span),
                 ));
             };
-            let bt = &scope_ref.tables[table_idx];
-            let cache_key = (expr.span.start, expr.span.end);
-            let cache_hit = matches!(
-                sq.cache.get(&cache_key),
-                Some(CachedSubquery::Fulltext {
-                    table_idx: ct,
-                    idx_pos: ci,
-                    mode: cm,
-                    query_str: cq,
-                    ..
-                }) if *ct == table_idx && *ci == idx_pos && *cm == *mode && cq == &query_str
-            );
-            if !cache_hit {
-                let key = sq.store.table_key_of(bt.db_name.as_deref(), &bt.table_name);
-                let matched = sq
-                    .store
-                    .eval_fulltext_for_table(&key, idx_pos, &query_str, *mode, ctx)?;
-                let mut scores_by_doc: HashMap<Vec<Option<String>>, f64> =
-                    HashMap::with_capacity(matched.len());
-                for (_, row, score) in matched {
-                    let key = col_indices
-                        .iter()
-                        .map(|&c| match row.get(c) {
-                            Some(Value::Text(s)) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    scores_by_doc.insert(key, score);
-                }
-                sq.cache.insert(
-                    cache_key,
-                    CachedSubquery::Fulltext {
-                        table_idx,
-                        idx_pos,
-                        mode: *mode,
-                        query_str: query_str.clone(),
-                        scores_by_doc,
-                    },
-                );
-            }
-            let Some(CachedSubquery::Fulltext { scores_by_doc, .. }) = sq.cache.get(&cache_key)
-            else {
-                unreachable!();
-            };
-            let doc_key: Vec<Option<String>> = col_indices
-                .iter()
-                .map(|&c| {
-                    let global = bt.col_offset + c;
-                    let val = match src.base() {
-                        BaseEvalSource::Row(r) => r.get(global),
-                        BaseEvalSource::Group(g) => g.first().and_then(|r| r.get(global)),
-                        BaseEvalSource::None => None,
-                    };
-                    match val {
-                        Some(Value::Text(s)) => Some(s.clone()),
-                        _ => None,
-                    }
-                })
-                .collect();
-            let score = scores_by_doc.get(&doc_key).copied().unwrap_or(0.0);
-            Ok(EvalValue::Float(score))
+            let query = (query_str, *mode, expr.span);
+            searched::score(&searched, query, scope_ref, src, sq, ctx).map(EvalValue::Float)
         }
         ExprKind::Placeholder(idx) => {
             let val = params
@@ -18317,55 +18336,6 @@ enum AccessMethod {
     FullScan,
 }
 
-fn resolve_match_against_target(
-    columns: &[ColumnRefAst<'_>],
-    scope: Option<&QueryScope>,
-    span: Span,
-    context: &str,
-) -> Result<(usize, Vec<usize>, usize), SqlError> {
-    let Some(scope) = scope else {
-        return Err(SqlError::no_fulltext_index(Some(span)));
-    };
-    if columns.is_empty() {
-        return Err(SqlError::no_fulltext_index(Some(span)));
-    }
-    let mut target_table_idx: Option<usize> = None;
-    let mut col_indices: Vec<usize> = Vec::with_capacity(columns.len());
-    for col_ref in columns {
-        let resolved = scope.resolve_column_or_coalesced(
-            col_ref.schema.as_ref(),
-            col_ref.table.as_ref(),
-            &col_ref.column,
-            context,
-        )?;
-        let ResolvedCol::Physical {
-            table_idx,
-            local_idx,
-            ..
-        } = resolved
-        else {
-            return Err(SqlError::no_fulltext_index(Some(span)));
-        };
-        match target_table_idx {
-            None => target_table_idx = Some(table_idx),
-            Some(prev) if prev != table_idx => {
-                return Err(SqlError::no_fulltext_index(Some(span)));
-            }
-            _ => {}
-        }
-        col_indices.push(local_idx);
-    }
-    let table_idx = target_table_idx.ok_or_else(|| SqlError::no_fulltext_index(Some(span)))?;
-    let bt = &scope.tables[table_idx];
-    if !bt.is_user_table() {
-        return Err(SqlError::no_fulltext_index(Some(span)));
-    }
-    let idx_pos = fulltext::find_matching_fulltext_index(&bt.schema, &col_indices)
-        .filter(|&position| !hints::is_hidden(&bt.schema, &bt.schema.indexes[position]))
-        .ok_or_else(|| SqlError::no_fulltext_index(Some(span)))?;
-    Ok((table_idx, col_indices, idx_pos))
-}
-
 fn extract_const_fulltext_query(expr: &Expr<'_>, params: &[Value]) -> Option<String> {
     match &expr.kind {
         ExprKind::StrLit(s) => Some(s.as_ref().to_owned()),
@@ -18403,14 +18373,12 @@ fn extract_fulltext_access(
             query,
             mode,
         } => {
-            let (ti, _, idx_pos) =
-                resolve_match_against_target(columns, Some(scope), expr.span, "where clause")
-                    .ok()?;
-            if ti != table_idx {
+            let found = searched::find(columns, Some(scope), expr.span, "where clause").ok()?;
+            if found.table != table_idx || !found.is_direct() {
                 return None;
             }
             let q = extract_const_fulltext_query(query, params)?;
-            Some((idx_pos, q, *mode))
+            Some((found.index, q, *mode))
         }
         ExprKind::Binary {
             op: BinaryOp::Gt,
@@ -19458,7 +19426,7 @@ fn extract_like_literal_prefix(pattern: &str, escape_char: Option<char>) -> Opti
 
 type ExtractedTablePreds = (
     BTreeMap<usize, Vec<ColPred>>,
-    HashMap<String, Vec<ColPred>>,
+    expr_keys::Preds,
     BTreeMap<usize, String>,
 );
 
@@ -19472,29 +19440,6 @@ fn extract_table_predicates(
     let (col_preds, _, _) =
         extract_table_predicates_with_exprs(where_expr, scope, target_table_idx, ctx, params)?;
     Ok(col_preds)
-}
-
-fn find_matching_expr_key_part_type(
-    schema: &TableSchema,
-    expr_key: &str,
-) -> Option<(ColumnType, Collation)> {
-    for idx in &schema.indexes {
-        if idx.is_fulltext() {
-            continue;
-        }
-        for part in &idx.key_parts {
-            if let IndexKeyPart::Expr {
-                expr_sql,
-                inferred_type,
-                collation,
-            } = part
-                && canonical_expr_key_from_sql(expr_sql, &schema.name).as_deref() == Some(expr_key)
-            {
-                return Some((*inferred_type, *collation));
-            }
-        }
-    }
-    None
 }
 
 fn expr_references_only_table(
@@ -19597,10 +19542,8 @@ fn extract_table_predicates_with_exprs(
     let mut terms = Vec::new();
     flatten_and_terms(where_expr, &mut terms);
     let mut preds: BTreeMap<usize, Vec<ColPred>> = BTreeMap::new();
-    let mut expr_preds: HashMap<String, Vec<ColPred>> = HashMap::new();
     let mut like_prefixes: BTreeMap<usize, String> = BTreeMap::new();
     let schema = &scope.tables[target_table_idx].schema;
-    let has_expr_index = schema.indexes.iter().any(IndexDef::has_expr_part);
     // Inside a trigger, `NEW.x` and `OLD.x` are constants of the statement.
     let varies = |e: &Expr<'_>| {
         expr_has_any_column(e)
@@ -19863,38 +19806,6 @@ fn extract_table_predicates_with_exprs(
                         let bc = bound_for_column(col_def, val_expr, &ev, ctx)?;
                         push_cmp_pred(preds.entry(local_idx).or_default(), eff_op, bc);
                     }
-                } else if has_expr_index {
-                    let expr_match = if !matches!(&left.kind, ExprKind::Column { .. })
-                        && expr_references_only_table(left, scope, target_table_idx)
-                        && !varies(right)
-                    {
-                        Some((left.as_ref(), *op, right.as_ref()))
-                    } else if !matches!(&right.kind, ExprKind::Column { .. })
-                        && expr_references_only_table(right, scope, target_table_idx)
-                        && !varies(left)
-                    {
-                        Some((right.as_ref(), flip_cmp(*op), left.as_ref()))
-                    } else {
-                        None
-                    };
-                    if let Some((lhs_expr, eff_op, val_expr)) = expr_match
-                        && let Some(key) = canonical_expr_key(lhs_expr, &schema.name)
-                        && let Some((idx_type, idx_coll)) =
-                            find_matching_expr_key_part_type(schema, &key)
-                        && expr_rhs_matches_index_coll(val_expr, idx_type, idx_coll, ctx)
-                    {
-                        let ev = eval_expr_inner(
-                            val_expr,
-                            None,
-                            EvalSource::None,
-                            None,
-                            ctx,
-                            params,
-                            "where clause",
-                        )?;
-                        let bc = classify_bound_const(idx_type, &ev, ctx, val_expr.span)?;
-                        push_cmp_pred(expr_preds.entry(key).or_default(), eff_op, bc);
-                    }
                 }
             }
             ExprKind::Like {
@@ -19943,147 +19854,11 @@ fn extract_table_predicates_with_exprs(
         }
     }
 
-    if has_expr_index {
-        for term in &terms {
-            match &term.kind {
-                ExprKind::IsNull { expr, negated }
-                    if !matches!(&expr.kind, ExprKind::Column { .. })
-                        && expr_references_only_table(expr, scope, target_table_idx) =>
-                {
-                    if let Some(key) = canonical_expr_key(expr, &schema.name)
-                        && find_matching_expr_key_part_type(schema, &key).is_some()
-                    {
-                        expr_preds.entry(key).or_default().push(if *negated {
-                            ColPred::IsNotNull
-                        } else {
-                            ColPred::IsNull
-                        });
-                    }
-                }
-                ExprKind::Between {
-                    expr,
-                    low,
-                    high,
-                    negated: false,
-                } if !matches!(&expr.kind, ExprKind::Column { .. })
-                    && expr_references_only_table(expr, scope, target_table_idx)
-                    && !varies(low)
-                    && !varies(high) =>
-                {
-                    if let Some(key) = canonical_expr_key(expr, &schema.name)
-                        && let Some((idx_type, idx_coll)) =
-                            find_matching_expr_key_part_type(schema, &key)
-                    {
-                        if expr_rhs_matches_index_coll(low, idx_type, idx_coll, ctx) {
-                            let lo_ev = eval_expr_inner(
-                                low,
-                                None,
-                                EvalSource::None,
-                                None,
-                                ctx,
-                                params,
-                                "where clause",
-                            )?;
-                            push_cmp_pred(
-                                expr_preds.entry(key.clone()).or_default(),
-                                BinaryOp::GtEq,
-                                classify_bound_const(idx_type, &lo_ev, ctx, low.span)?,
-                            );
-                        }
-                        if expr_rhs_matches_index_coll(high, idx_type, idx_coll, ctx) {
-                            let hi_ev = eval_expr_inner(
-                                high,
-                                None,
-                                EvalSource::None,
-                                None,
-                                ctx,
-                                params,
-                                "where clause",
-                            )?;
-                            push_cmp_pred(
-                                expr_preds.entry(key).or_default(),
-                                BinaryOp::LtEq,
-                                classify_bound_const(idx_type, &hi_ev, ctx, high.span)?,
-                            );
-                        }
-                    }
-                }
-                ExprKind::InList {
-                    expr,
-                    list,
-                    negated: false,
-                } if !matches!(&expr.kind, ExprKind::Column { .. })
-                    && expr_references_only_table(expr, scope, target_table_idx)
-                    && list.iter().all(|e| !varies(e)) =>
-                {
-                    if let Some(key) = canonical_expr_key(expr, &schema.name)
-                        && let Some((idx_type, idx_coll)) =
-                            find_matching_expr_key_part_type(schema, &key)
-                    {
-                        let mut vals = Vec::new();
-                        let mut all_ok = true;
-                        for item in list {
-                            if !expr_rhs_matches_index_coll(item, idx_type, idx_coll, ctx) {
-                                all_ok = false;
-                                break;
-                            }
-                            let iv = eval_expr_inner(
-                                item,
-                                None,
-                                EvalSource::None,
-                                None,
-                                ctx,
-                                params,
-                                "where clause",
-                            )?;
-                            match classify_bound_const(idx_type, &iv, ctx, item.span)? {
-                                BoundConst::Exact(v) => vals.push(v),
-                                BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => {}
-                                BoundConst::NonIndexable => {
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if all_ok {
-                            vals.sort_by(|a, b| sql_cmp_values_with_collation(a, b, idx_coll));
-                            vals.dedup_by(|a, b| {
-                                sql_cmp_values_with_collation(a, b, idx_coll) == Ordering::Equal
-                            });
-                            if vals.is_empty() {
-                                expr_preds.entry(key).or_default().push(ColPred::Impossible);
-                            } else if vals.len() == 1 {
-                                expr_preds
-                                    .entry(key)
-                                    .or_default()
-                                    .push(ColPred::Eq(vals.into_iter().next().unwrap()));
-                            } else {
-                                expr_preds.entry(key).or_default().push(ColPred::In(vals));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
+    let expr_preds = match schema.indexes.iter().any(IndexDef::has_expr_part) {
+        true => expr_keys::conditions(&terms, scope, target_table_idx, varies, ctx, params)?,
+        false => expr_keys::Preds::new(),
+    };
     Ok((preds, expr_preds, like_prefixes))
-}
-
-fn expr_rhs_matches_index_coll(
-    val_expr: &Expr<'_>,
-    idx_type: ColumnType,
-    idx_coll: Collation,
-    ctx: EvalCtx<'_>,
-) -> bool {
-    if !idx_type.is_text_like() {
-        return true;
-    }
-    let c_idx = DerivedCollation::new(idx_coll, Coercibility::Implicit);
-    infer_expr_collation(val_expr, None, None, ctx)
-        .and_then(|cv| resolve_binary_collation(c_idx, cv, Some(val_expr.span)))
-        .is_ok_and(|d| d.collation == idx_coll)
 }
 
 fn push_cmp_pred(out: &mut Vec<ColPred>, op: BinaryOp, bc: BoundConst) {
@@ -20418,7 +20193,7 @@ fn plan_base_table_at(
 
     let (preds, expr_preds, like_prefixes) = match where_expr {
         Some(w) => extract_table_predicates_with_exprs(w, scope, table_idx, ctx, params)?,
-        None => (BTreeMap::new(), HashMap::new(), BTreeMap::new()),
+        None => (BTreeMap::new(), expr_keys::Preds::new(), BTreeMap::new()),
     };
 
     // Check for any column-level contradiction -> Impossible WHERE (0 rows).
@@ -20437,11 +20212,12 @@ fn plan_base_table_at(
         col_summaries.insert(col_idx, sum);
     }
 
-    let mut expr_summaries: HashMap<String, ColConstraint> = HashMap::new();
-    for (ekey, list) in &expr_preds {
-        let coll = find_matching_expr_key_part_type(&bt.schema, ekey)
-            .map_or(Collation::Utf8mb4Bin, |(_, c)| c);
-        let sum = summarize_col_preds(list, coll);
+    let mut expr_summaries: HashMap<(usize, usize), ColConstraint> = HashMap::new();
+    for (&(index, part), list) in &expr_preds {
+        let IndexKeyPart::Expr { collation, .. } = bt.schema.indexes[index].key_parts[part] else {
+            continue;
+        };
+        let sum = summarize_col_preds(list, collation);
         if matches!(sum, ColConstraint::Impossible) {
             return Ok(BaseTablePlan {
                 method: AccessMethod::Impossible,
@@ -20451,7 +20227,7 @@ fn plan_base_table_at(
                 est_cost: Some(0.0),
             });
         }
-        expr_summaries.insert(ekey.clone(), sum);
+        expr_summaries.insert((index, part), sum);
     }
 
     let stats_opt = bt.table_stats.as_deref();
@@ -20846,8 +20622,8 @@ fn plan_base_table_at(
         let mut stopped_on_prefix = false;
 
         let lookup_part_constraint =
-            |part: &IndexKeyPart| -> (Option<&ColConstraint>, ColumnType, Collation, Option<u32>) {
-                match part {
+            |at: usize| -> (Option<&ColConstraint>, ColumnType, Collation, Option<u32>) {
+                match &idx.key_parts[at] {
                     IndexKeyPart::Column {
                         col_idx,
                         prefix_len,
@@ -20861,12 +20637,11 @@ fn plan_base_table_at(
                         )
                     }
                     IndexKeyPart::Expr {
-                        expr_sql,
                         inferred_type,
                         collation,
+                        ..
                     } => {
-                        let sum = canonical_expr_key_from_sql(expr_sql, &bt.schema.name)
-                            .and_then(|k| expr_summaries.get(&k));
+                        let sum = expr_summaries.get(&(idx_pos, at));
                         (sum, *inferred_type, *collation, None)
                     }
                 }
@@ -20879,8 +20654,9 @@ fn plan_base_table_at(
             } => prefix_supports_lookup(*prefix_len, bt.schema.columns[*col_idx].collation),
             IndexKeyPart::Expr { .. } => true,
         };
-        for part in idx.key_parts.iter().take_while(|p| supports_lookup(p)) {
-            let (constraint, col_type, coll, prefix_len) = lookup_part_constraint(part);
+        let lookups = idx.key_parts.iter().take_while(|p| supports_lookup(p));
+        for at in 0..lookups.count() {
+            let (constraint, col_type, coll, prefix_len) = lookup_part_constraint(at);
             match constraint {
                 Some(ColConstraint::Eq(val)) => {
                     if encode_index_col_with_prefix(&mut eq_prefix, col_type, coll, val, prefix_len)
@@ -20913,7 +20689,7 @@ fn plan_base_table_at(
             && let Some(next_part) = idx.key_parts.get(eq_cols).filter(|p| supports_lookup(p))
         {
             let (next_constraint, next_type, next_coll, next_prefix_len) =
-                lookup_part_constraint(next_part);
+                lookup_part_constraint(eq_cols);
             let is_pfx = next_prefix_len.is_some();
             match next_constraint {
                 Some(ColConstraint::In(vals)) => {
@@ -22266,9 +22042,10 @@ fn validate_or_infer_recursive_cte(
     widen_recursive_anchor(&mut anchor_metas, &anchor_branch_cols, &anchors);
     let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
     let mut anchor_schema = build_cte_schema(cte, &anchor_metas)?;
-    keep_coercibility(
+    derived::keep_details(
         &mut anchor_schema,
         anchor_merged.iter().map(|c| c.derived_collation),
+        true,
     );
 
     // 2. Validate/infer recursive branches with anchor schema bound under `cte.name`.
@@ -22317,9 +22094,10 @@ fn validate_or_infer_recursive_cte(
     }
 
     let mut final_schema = build_cte_schema(cte, &anchor_metas)?;
-    keep_coercibility(
+    derived::keep_details(
         &mut final_schema,
         anchor_merged.iter().map(|c| c.derived_collation),
+        true,
     );
     if full_validate {
         let mut order_scope = anchor_ctes.clone();
@@ -22858,7 +22636,12 @@ fn materialize_ctes_validate(
             )?;
             let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
             let mut schema = build_cte_schema(cte, &metas)?;
-            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
+            let is_kept = !derived::is_merged(&cte.query);
+            derived::keep_details(
+                &mut schema,
+                cols.iter().map(|c| c.derived_collation),
+                is_kept,
+            );
             schema
         };
         scope.push(CteEntry {
@@ -22900,7 +22683,12 @@ fn materialize_ctes_infer(
             )?;
             let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
             let mut schema = build_cte_schema(cte, &metas)?;
-            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
+            let is_kept = !derived::is_merged(&cte.query);
+            derived::keep_details(
+                &mut schema,
+                cols.iter().map(|c| c.derived_collation),
+                is_kept,
+            );
             schema
         };
         scope.push(CteEntry {
@@ -22946,7 +22734,8 @@ fn materialize_ctes_exec(
                     depth + 1,
                 )?;
                 let mut schema = build_cte_schema(cte, &columns)?;
-                keep_coercibility(&mut schema, derived_collations);
+                let is_kept = !derived::is_merged(&cte.query);
+                derived::keep_details(&mut schema, derived_collations, is_kept);
                 (schema, rows)
             };
         scope.push(CteEntry {
@@ -23284,7 +23073,12 @@ fn bind_table_ref_readonly_unhinted(
                         .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
                 let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
                 let mut view_schema = apply_view_column_names(&view, &metas, Some(name.span))?;
-                keep_coercibility(&mut view_schema, cols.iter().map(|c| c.derived_collation));
+                let is_kept = view.temptable || !derived::is_merged(&body);
+                derived::keep_details(
+                    &mut view_schema,
+                    cols.iter().map(|c| c.derived_collation),
+                    is_kept,
+                );
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
                     |a| a.name.as_ref().to_owned(),
@@ -23330,7 +23124,12 @@ fn bind_table_ref_readonly_unhinted(
             let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
             let mut schema =
                 schema_from_column_metas(alias_ident.name.as_ref(), &metas, Some(tref.span), true)?;
-            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
+            let is_kept = !derived::is_merged(query_body);
+            derived::keep_details(
+                &mut schema,
+                cols.iter().map(|c| c.derived_collation),
+                is_kept,
+            );
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
@@ -23424,7 +23223,12 @@ fn bind_table_ref_infer_unhinted(
                         .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
                 let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
                 let mut view_schema = apply_view_column_names(&view, &metas, Some(name.span))?;
-                keep_coercibility(&mut view_schema, cols.iter().map(|c| c.derived_collation));
+                let is_kept = view.temptable || !derived::is_merged(&body);
+                derived::keep_details(
+                    &mut view_schema,
+                    cols.iter().map(|c| c.derived_collation),
+                    is_kept,
+                );
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
                     |a| a.name.as_ref().to_owned(),
@@ -23470,7 +23274,12 @@ fn bind_table_ref_infer_unhinted(
             let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
             let mut schema =
                 schema_from_column_metas(alias_ident.name.as_ref(), &metas, Some(tref.span), true)?;
-            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
+            let is_kept = !derived::is_merged(query_body);
+            derived::keep_details(
+                &mut schema,
+                cols.iter().map(|c| c.derived_collation),
+                is_kept,
+            );
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
@@ -23570,7 +23379,8 @@ fn bind_table_ref_exec_unhinted(
                 } = derived::execute(store, &body, view_ctx, &[], None, None, depth + 1)
                     .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
                 let mut view_schema = apply_view_column_names(&view, &columns, Some(name.span))?;
-                keep_coercibility(&mut view_schema, derived_collations);
+                let is_kept = view.temptable || !derived::is_merged(&body);
+                derived::keep_details(&mut view_schema, derived_collations, is_kept);
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
                     |a| a.name.as_ref().to_owned(),
@@ -23647,7 +23457,8 @@ fn bind_table_ref_exec_unhinted(
                 Some(tref.span),
                 true,
             )?;
-            keep_coercibility(&mut schema, derived_collations);
+            let is_kept = !derived::is_merged(query_body);
+            derived::keep_details(&mut schema, derived_collations, is_kept);
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
@@ -24431,13 +24242,12 @@ fn expand_select_projection<'a>(
                     };
                     for (local_idx, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
+                            bt,
                             col,
                             col.name.clone(),
-                            bt.alias.clone(),
                             col.not_null && !bt.nullable_from_join,
                             col.primary_key && !bt.nullable_from_join,
-                        )
-                        .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                        );
                         items.push(ExpandedSelectItem {
                             alias_name: col.name.clone(),
                             derived_collation: col_def_derived_collation(col),
@@ -24461,13 +24271,12 @@ fn expand_select_projection<'a>(
                     for bt in matching {
                         for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
+                                bt,
                                 col,
                                 col.name.clone(),
-                                bt.alias.clone(),
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            )
-                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            );
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
                                 derived_collation: col_def_derived_collation(col),
@@ -24488,13 +24297,12 @@ fn expand_select_projection<'a>(
                                 let bt = &sc.tables[*table_idx];
                                 let col = &bt.schema.columns[*local_idx];
                                 let meta = col_def_to_meta(
+                                    bt,
                                     col,
                                     col.name.clone(),
-                                    bt.alias.clone(),
                                     col.not_null && !bt.nullable_from_join,
                                     col.primary_key && !bt.nullable_from_join,
-                                )
-                                .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                );
                                 items.push(ExpandedSelectItem {
                                     alias_name: col.name.clone(),
                                     derived_collation: col_def_derived_collation(col),
@@ -24521,13 +24329,12 @@ fn expand_select_projection<'a>(
                     for bt in &sc.tables {
                         for (local_idx, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
+                                bt,
                                 col,
                                 col.name.clone(),
-                                bt.alias.clone(),
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            )
-                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            );
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
                                 derived_collation: col_def_derived_collation(col),
@@ -24641,13 +24448,12 @@ fn expand_select_projection<'a>(
                                                 |a| a.name.as_ref().to_owned(),
                                             );
                                             let meta = col_def_to_meta(
+                                                bt,
                                                 col,
                                                 out_name.clone(),
-                                                bt.alias.clone(),
                                                 col.not_null && !bt.nullable_from_join,
                                                 col.primary_key && !bt.nullable_from_join,
-                                            )
-                                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                            );
                                             let dc = col_def_derived_collation(col);
                                             (
                                                 meta,
@@ -24686,14 +24492,8 @@ fn expand_select_projection<'a>(
                                         || column.name.as_ref().to_owned(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    let meta = col_def_to_meta(
-                                        col,
-                                        out_name.clone(),
-                                        bt.alias.clone(),
-                                        not_null,
-                                        false,
-                                    )
-                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                    let meta =
+                                        col_def_to_meta(bt, col, out_name.clone(), not_null, false);
                                     let dc = col_def_derived_collation(col);
                                     (meta, out_name, ExpandedSelectKind::Expr(expr), false, dc)
                                 } else if let Some((meta, dc)) = trigger_column(
@@ -24854,7 +24654,7 @@ fn trigger_column(
     let found = rows.resolve_type(table, column)?;
     Ok(found.map(|(col, not_null)| {
         let name = alias.unwrap_or(column).name.as_ref().to_owned();
-        let meta = col_def_to_meta(col, name, String::new(), not_null, false);
+        let meta = column_meta(col, name, "", not_null, false);
         (meta, col_def_derived_collation(col))
     }))
 }
@@ -25971,13 +25771,12 @@ fn infer_select_columns(
                     };
                     for (_, col) in bt.schema.visible_columns() {
                         let meta = col_def_to_meta(
+                            bt,
                             col,
                             col.name.clone(),
-                            bt.alias.clone(),
                             col.not_null && !bt.nullable_from_join,
                             col.primary_key && !bt.nullable_from_join,
-                        )
-                        .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                        );
                         cols.push(TypedCol {
                             derived_collation: col_def_derived_collation(col),
                             meta,
@@ -25999,13 +25798,12 @@ fn infer_select_columns(
                     for bt in matching {
                         for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
+                                bt,
                                 col,
                                 col.name.clone(),
-                                bt.alias.clone(),
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            )
-                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            );
                             cols.push(TypedCol {
                                 derived_collation: col_def_derived_collation(col),
                                 meta,
@@ -26024,13 +25822,12 @@ fn infer_select_columns(
                                 let bt = &sc.tables[*table_idx];
                                 let col = &bt.schema.columns[*local_idx];
                                 let meta = col_def_to_meta(
+                                    bt,
                                     col,
                                     col.name.clone(),
-                                    bt.alias.clone(),
                                     col.not_null && !bt.nullable_from_join,
                                     col.primary_key && !bt.nullable_from_join,
-                                )
-                                .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                );
                                 cols.push(TypedCol {
                                     derived_collation: col_def_derived_collation(col),
                                     meta,
@@ -26053,13 +25850,12 @@ fn infer_select_columns(
                     for bt in &sc.tables {
                         for (_, col) in bt.schema.visible_columns() {
                             let meta = col_def_to_meta(
+                                bt,
                                 col,
                                 col.name.clone(),
-                                bt.alias.clone(),
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            )
-                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            );
                             cols.push(TypedCol {
                                 derived_collation: col_def_derived_collation(col),
                                 meta,
@@ -26099,13 +25895,12 @@ fn infer_select_columns(
                                         |a| a.name.as_ref().to_owned(),
                                     );
                                     let meta = col_def_to_meta(
+                                        bt,
                                         col,
                                         out_name,
-                                        bt.alias.clone(),
                                         col.not_null && !bt.nullable_from_join,
                                         col.primary_key && !bt.nullable_from_join,
-                                    )
-                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                    );
                                     Some((meta, col_def_derived_collation(col)))
                                 }
                                 Ok(ResolvedCol::Coalesced(cc_idx)) => {
@@ -26139,9 +25934,7 @@ fn infer_select_columns(
                                 || column.name.as_ref().to_owned(),
                                 |a| a.name.as_ref().to_owned(),
                             );
-                            let m =
-                                col_def_to_meta(col, out_name, bt.alias.clone(), not_null, false)
-                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            let m = col_def_to_meta(bt, col, out_name, not_null, false);
                             let dc = col_def_derived_collation(col);
                             (m, false, dc)
                         } else if let Some((m, dc)) = trigger_column(
@@ -33424,149 +33217,6 @@ fn expr_is_deterministic_const(expr: &Expr<'_>) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn where_fully_covered_by_expr_key(
-    where_expr: Option<&Expr<'_>>,
-    target_expr_sql: &str,
-    table_name: &str,
-    idx_type: ColumnType,
-    idx_coll: Collation,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-) -> Result<bool, SqlError> {
-    let Some(w) = where_expr else {
-        return Ok(true);
-    };
-    let Some(target_key) = canonical_expr_key_from_sql(target_expr_sql, table_name) else {
-        return Ok(false);
-    };
-    let is_no_bound = |bound: BoundConst| match bound {
-        BoundConst::NonIndexable => true,
-        BoundConst::Exact(value) => !text_key::can_bound(idx_type, idx_coll, &value, None),
-        _ => false,
-    };
-    let mut terms = Vec::new();
-    flatten_and_terms(w, &mut terms);
-    for term in &terms {
-        match &term.kind {
-            ExprKind::Binary {
-                op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
-                left,
-                right,
-            } => {
-                let pair = if !matches!(&left.kind, ExprKind::Column { .. })
-                    && !expr_has_any_column(right)
-                    && canonical_expr_key(left, table_name).as_deref() == Some(target_key.as_str())
-                {
-                    Some(right.as_ref())
-                } else if !matches!(&right.kind, ExprKind::Column { .. })
-                    && !expr_has_any_column(left)
-                    && canonical_expr_key(right, table_name).as_deref() == Some(target_key.as_str())
-                {
-                    Some(left.as_ref())
-                } else {
-                    None
-                };
-                let Some(val_expr) = pair else {
-                    return Ok(false);
-                };
-                if !expr_is_deterministic_const(val_expr)
-                    || !expr_rhs_matches_index_coll(val_expr, idx_type, idx_coll, ctx)
-                {
-                    return Ok(false);
-                }
-                let ev = eval_expr_inner(
-                    val_expr,
-                    None,
-                    EvalSource::None,
-                    None,
-                    ctx,
-                    params,
-                    "where clause",
-                )?;
-                if is_no_bound(classify_bound_const(idx_type, &ev, ctx, val_expr.span)?) {
-                    return Ok(false);
-                }
-            }
-            ExprKind::IsNull { expr, .. }
-                if !matches!(&expr.kind, ExprKind::Column { .. })
-                    && canonical_expr_key(expr, table_name).as_deref()
-                        == Some(target_key.as_str()) => {}
-            ExprKind::Between {
-                expr,
-                low,
-                high,
-                negated: false,
-            } if !matches!(&expr.kind, ExprKind::Column { .. })
-                && !expr_has_any_column(low)
-                && !expr_has_any_column(high)
-                && canonical_expr_key(expr, table_name).as_deref() == Some(target_key.as_str()) =>
-            {
-                if !expr_is_deterministic_const(low)
-                    || !expr_is_deterministic_const(high)
-                    || !expr_rhs_matches_index_coll(low, idx_type, idx_coll, ctx)
-                    || !expr_rhs_matches_index_coll(high, idx_type, idx_coll, ctx)
-                {
-                    return Ok(false);
-                }
-                let lo_ev = eval_expr_inner(
-                    low,
-                    None,
-                    EvalSource::None,
-                    None,
-                    ctx,
-                    params,
-                    "where clause",
-                )?;
-                let hi_ev = eval_expr_inner(
-                    high,
-                    None,
-                    EvalSource::None,
-                    None,
-                    ctx,
-                    params,
-                    "where clause",
-                )?;
-                if is_no_bound(classify_bound_const(idx_type, &lo_ev, ctx, low.span)?)
-                    || is_no_bound(classify_bound_const(idx_type, &hi_ev, ctx, high.span)?)
-                {
-                    return Ok(false);
-                }
-            }
-            ExprKind::InList {
-                expr,
-                list,
-                negated: false,
-            } if !matches!(&expr.kind, ExprKind::Column { .. })
-                && list.iter().all(|e| !expr_has_any_column(e))
-                && canonical_expr_key(expr, table_name).as_deref() == Some(target_key.as_str()) =>
-            {
-                for item in list {
-                    if !expr_is_deterministic_const(item)
-                        || !expr_rhs_matches_index_coll(item, idx_type, idx_coll, ctx)
-                    {
-                        return Ok(false);
-                    }
-                    let iv = eval_expr_inner(
-                        item,
-                        None,
-                        EvalSource::None,
-                        None,
-                        ctx,
-                        params,
-                        "where clause",
-                    )?;
-                    if is_no_bound(classify_bound_const(idx_type, &iv, ctx, item.span)?) {
-                        return Ok(false);
-                    }
-                }
-            }
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn base_scan_order_mode(
     bt: &BoundTable,
     method: &AccessMethod,
@@ -33589,34 +33239,12 @@ fn base_scan_order_mode(
                 return Ok(BaseScanOrderMode::None);
             }
             if idx.has_expr_part() {
-                let Some(IndexKeyPart::Expr {
-                    expr_sql,
-                    inferred_type,
-                    collation,
-                }) = idx.key_parts.first()
-                else {
-                    return Ok(BaseScanOrderMode::None);
-                };
-                if !where_fully_covered_by_expr_key(
-                    where_expr,
-                    expr_sql,
-                    &bt.schema.name,
-                    *inferred_type,
-                    *collation,
-                    ctx,
-                    params,
-                )? {
-                    return Ok(BaseScanOrderMode::None);
-                }
-                if order_by.len() == 1
-                    && order_by[0].direction == SortDirection::Asc
-                    && canonical_expr_key(&order_by[0].expr, &bt.schema.name).is_some_and(|k| {
-                        Some(k) == canonical_expr_key_from_sql(expr_sql, &bt.schema.name)
-                    })
-                {
-                    return Ok(BaseScanOrderMode::ExactOrder);
-                }
-                return Ok(BaseScanOrderMode::None);
+                let gives_order =
+                    expr_keys::gives_order(bt, *idx_pos, where_expr, order_by, scope, ctx, params)?;
+                return Ok(match gives_order {
+                    true => BaseScanOrderMode::ExactOrder,
+                    false => BaseScanOrderMode::None,
+                });
             }
             let lead_col = idx.columns[0];
             if !where_fully_covered_by_single_col(where_expr, scope, lead_col, ctx, params)? {
@@ -35098,7 +34726,12 @@ fn explain_cte_list(
             )?;
             let metas: Vec<ColumnMeta> = cols.iter().map(|c| c.meta.clone()).collect();
             let mut schema = build_cte_schema(cte, &metas)?;
-            keep_coercibility(&mut schema, cols.iter().map(|c| c.derived_collation));
+            let is_kept = !derived::is_merged(&cte.query);
+            derived::keep_details(
+                &mut schema,
+                cols.iter().map(|c| c.derived_collation),
+                is_kept,
+            );
             inc_ctes.push(CteEntry {
                 name: cte.name.name.as_ref().to_owned(),
                 schema,
@@ -37663,11 +37296,6 @@ pub(crate) fn canonical_expr_key(expr: &Expr<'_>, table_name: &str) -> Option<St
     write_key(expr, table_name, &mut out).then_some(out)
 }
 
-pub(crate) fn canonical_expr_key_from_sql(expr_sql: &str, table_name: &str) -> Option<String> {
-    let expr = parse_expr_standalone(expr_sql, &SessionConfig::default()).ok()?;
-    canonical_expr_key(&expr, table_name)
-}
-
 /// RustSQL computes index keys from fewer functions than MySQL.
 fn not_indexable(what: &str, span: Span) -> SqlError {
     SqlError::unsupported(
@@ -37678,10 +37306,11 @@ fn not_indexable(what: &str, span: Span) -> SqlError {
 
 /// Infers `(ColumnType, Collation)` for a functional index expression and rejects bare column
 /// refs (`3762`), `JSON` return types (`3753`), and uncast `BLOB` / unbounded `BINARY` return types
-/// (`3757`).
+/// (`3757`). `connection` is the collation of the connection.
 pub(crate) fn infer_functional_index_expr_type(
     schema: &TableSchema,
     expr: &Expr<'_>,
+    connection: &str,
 ) -> Result<(ColumnType, Collation), SqlError> {
     if matches!(&expr.kind, ExprKind::Column { .. }) {
         return Err(SqlError::functional_index_on_column(Some(expr.span)));
@@ -37696,7 +37325,6 @@ pub(crate) fn infer_functional_index_expr_type(
     #[derive(Clone, Copy)]
     struct Inferred {
         ty: InferType,
-        coll: DerivedCollation,
         enum_width: Option<u32>,
     }
 
@@ -37772,25 +37400,18 @@ pub(crate) fn infer_functional_index_expr_type(
         }
     }
 
-    fn unify_branches(
-        branches: Vec<Inferred>,
-        default_coll: Collation,
-        span: Span,
-    ) -> Result<Inferred, SqlError> {
-        let mut coll = DerivedCollation::new(Collation::Binary, Coercibility::Ignorable);
+    fn unify_branches(branches: Vec<Inferred>) -> Inferred {
         let mut concrete: Vec<(ColumnType, Option<u32>)> = Vec::with_capacity(branches.len());
         for b in branches {
-            coll = resolve_binary_collation(coll, b.coll, Some(span))?;
             if let InferType::Concrete(ct) = b.ty {
                 concrete.push((ct, b.enum_width));
             }
         }
         if concrete.is_empty() {
-            return Ok(Inferred {
+            return Inferred {
                 ty: InferType::Null,
-                coll: DerivedCollation::new(default_coll, Coercibility::Ignorable),
                 enum_width: None,
-            });
+            };
         }
         let mut out_enum_width = None;
         let unified = if concrete.iter().any(|&(t, _)| t == ColumnType::Json) {
@@ -37866,18 +37487,10 @@ pub(crate) fn infer_functional_index_expr_type(
                 None => ColumnType::Text,
             }
         };
-        let out_coll = if unified.is_text_like() && coll.coercibility == Coercibility::Numeric
-            || coll.coercibility == Coercibility::Ignorable
-        {
-            DerivedCollation::new(default_coll, Coercibility::Coercible)
-        } else {
-            coll
-        };
-        Ok(Inferred {
+        Inferred {
             ty: InferType::Concrete(unified),
-            coll: out_coll,
             enum_width: out_enum_width,
-        })
+        }
     }
 
     /// The digits after the seconds that a time may have. More of them than it has do no harm.
@@ -37898,7 +37511,6 @@ pub(crate) fn infer_functional_index_expr_type(
         right: &Expr<'_>,
         schema: &TableSchema,
     ) -> Result<Inferred, SqlError> {
-        let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
         let mut infer = |e: &Expr<'_>| {
             let InferType::Concrete(ty) = infer(e, schema)?.ty else {
                 return Ok(ColumnType::BigInt);
@@ -37918,59 +37530,42 @@ pub(crate) fn infer_functional_index_expr_type(
         };
         Ok(Inferred {
             ty: InferType::Concrete(ty),
-            coll: numeric,
             enum_width: None,
         })
     }
 
     fn infer(expr: &Expr<'_>, schema: &TableSchema) -> Result<Inferred, SqlError> {
-        let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
-        let ignorable = DerivedCollation::new(Collation::Binary, Coercibility::Ignorable);
-        let default_coercible =
-            DerivedCollation::new(schema.default_collation, Coercibility::Coercible);
-        let mk = |ct: ColumnType, coll: DerivedCollation| -> Inferred {
-            Inferred {
-                ty: InferType::Concrete(ct),
-                coll,
-                enum_width: None,
-            }
+        let mk = |ct: ColumnType| Inferred {
+            ty: InferType::Concrete(ct),
+            enum_width: None,
         };
         match &expr.kind {
             ExprKind::NullLit => Ok(Inferred {
                 ty: InferType::Null,
-                coll: ignorable,
                 enum_width: None,
             }),
-            ExprKind::BoolLit(_) | ExprKind::IntLit(_) => Ok(mk(ColumnType::BigInt, numeric)),
+            ExprKind::BoolLit(_) | ExprKind::IntLit(_) => Ok(mk(ColumnType::BigInt)),
             ExprKind::DecLit(d) => {
                 if d.contains(['e', 'E']) {
-                    return Ok(mk(ColumnType::Double, numeric));
+                    return Ok(mk(ColumnType::Double));
                 }
                 Ok(match numeric_literal(d) {
-                    EvalValue::Decimal(number) => mk(decimal_type::of_literal(d, number), numeric),
-                    _ => mk(ColumnType::Double, numeric),
+                    EvalValue::Decimal(number) => mk(decimal_type::of_literal(d, number)),
+                    _ => mk(ColumnType::Double),
                 })
             }
-            ExprKind::StrLit(s) => Ok(mk(
-                ColumnType::Varchar(s.chars().count().clamp(1, 65_535) as u32),
-                default_coercible,
-            )),
-            ExprKind::HexLit(b) | ExprKind::BitLit(b) => Ok(mk(
-                ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32),
-                DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
-            )),
+            ExprKind::StrLit(s) => Ok(mk(ColumnType::Varchar(
+                s.chars().count().clamp(1, 65_535) as u32
+            ))),
+            ExprKind::HexLit(b) | ExprKind::BitLit(b) => {
+                Ok(mk(ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32)))
+            }
             ExprKind::Column { column, .. } => {
                 let (_, col) = schema.find_column(&column.name).ok_or_else(|| {
                     SqlError::unknown_column(&column.name, "functional index", Some(column.span))
                 })?;
-                let dc = if col.col_type.is_text_like() {
-                    col_def_derived_collation(col)
-                } else {
-                    numeric
-                };
                 Ok(Inferred {
                     ty: InferType::Concrete(col.col_type),
-                    coll: dc,
                     enum_width: enum_set_char_width(col),
                 })
             }
@@ -37985,22 +37580,19 @@ pub(crate) fn infer_functional_index_expr_type(
                     }
                     _ => ColumnType::BigInt,
                 };
-                Ok(mk(ct, numeric))
+                Ok(mk(ct))
             }
             ExprKind::UnaryBinary(e) => {
                 let _ = infer(e, schema)?;
-                Ok(mk(
-                    ColumnType::Blob,
-                    DerivedCollation::new(Collation::Binary, Coercibility::Explicit),
-                ))
+                Ok(mk(ColumnType::Blob))
             }
             ExprKind::Not(_)
             | ExprKind::IsNull { .. }
             | ExprKind::Between { .. }
             | ExprKind::InList { .. }
             | ExprKind::Like { .. }
-            | ExprKind::Regexp { .. } => Ok(mk(ColumnType::BigInt, numeric)),
-            ExprKind::Collate { expr: e, collation } => {
+            | ExprKind::Regexp { .. } => Ok(mk(ColumnType::BigInt)),
+            ExprKind::Collate { expr: e, .. } => {
                 let t = infer(e, schema)?;
                 Ok(Inferred {
                     ty: match t.ty {
@@ -38009,7 +37601,6 @@ pub(crate) fn infer_functional_index_expr_type(
                         }
                         ty => ty,
                     },
-                    coll: DerivedCollation::named(*collation, Coercibility::Explicit),
                     enum_width: t.enum_width,
                 })
             }
@@ -38019,50 +37610,35 @@ pub(crate) fn infer_functional_index_expr_type(
             } => {
                 let _ = infer(e, schema)?;
                 if *charset_binary {
-                    Ok(mk(
-                        ColumnType::Blob,
-                        DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
-                    ))
+                    Ok(mk(ColumnType::Blob))
                 } else {
-                    Ok(mk(ColumnType::Text, default_coercible))
+                    Ok(mk(ColumnType::Text))
                 }
             }
             ExprKind::Cast { expr: arg, target } => match target {
-                CastType::Signed => Ok(mk(ColumnType::BigInt, numeric)),
-                CastType::Unsigned => Ok(mk(ColumnType::BigIntUnsigned, numeric)),
-                CastType::Decimal { precision, scale } => Ok(mk(
-                    ColumnType::Decimal {
-                        precision: *precision,
-                        scale: *scale,
-                    },
-                    numeric,
-                )),
-                CastType::Year => Ok(mk(ColumnType::Year, numeric)),
-                CastType::Char(Some(n)) => Ok(mk(ColumnType::Varchar(*n), default_coercible)),
+                CastType::Signed => Ok(mk(ColumnType::BigInt)),
+                CastType::Unsigned => Ok(mk(ColumnType::BigIntUnsigned)),
+                CastType::Decimal { precision, scale } => Ok(mk(ColumnType::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                })),
+                CastType::Year => Ok(mk(ColumnType::Year)),
+                CastType::Char(Some(n)) => Ok(mk(ColumnType::Varchar(*n))),
                 CastType::Char(None) => {
                     let arg = infer(arg, schema)?;
                     let ty = match bounded_char_width(arg.ty, arg.enum_width) {
                         Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
                         None => ColumnType::Text,
                     };
-                    Ok(mk(ty, default_coercible))
+                    Ok(mk(ty))
                 }
-                CastType::Binary(Some(n)) => Ok(mk(
-                    ColumnType::VarBinary(*n),
-                    DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
-                )),
-                CastType::Binary(None) => Ok(mk(
-                    ColumnType::Blob,
-                    DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
-                )),
-                CastType::Double => Ok(mk(ColumnType::Double, numeric)),
-                CastType::Date => Ok(mk(ColumnType::Date, numeric)),
-                CastType::DateTime(_) => Ok(mk(ColumnType::DateTime, numeric)),
-                CastType::Time(_) => Ok(mk(ColumnType::Time, numeric)),
-                CastType::Json => Ok(mk(
-                    ColumnType::Json,
-                    DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit),
-                )),
+                CastType::Binary(Some(n)) => Ok(mk(ColumnType::VarBinary(*n))),
+                CastType::Binary(None) => Ok(mk(ColumnType::Blob)),
+                CastType::Double => Ok(mk(ColumnType::Double)),
+                CastType::Date => Ok(mk(ColumnType::Date)),
+                CastType::DateTime(_) => Ok(mk(ColumnType::DateTime)),
+                CastType::Time(_) => Ok(mk(ColumnType::Time)),
+                CastType::Json => Ok(mk(ColumnType::Json)),
             },
             ExprKind::Binary { op, left, right } => match op {
                 BinaryOp::Eq
@@ -38073,7 +37649,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 | BinaryOp::Gt
                 | BinaryOp::GtEq
                 | BinaryOp::And
-                | BinaryOp::Or => Ok(mk(ColumnType::BigInt, numeric)),
+                | BinaryOp::Or => Ok(mk(ColumnType::BigInt)),
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                     infer_arith_type(*op, left, right, schema)
                 }
@@ -38096,7 +37672,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 } else {
                     ColumnType::DateTime
                 };
-                Ok(mk(ty, numeric))
+                Ok(mk(ty))
             }
             ExprKind::Case {
                 when_clauses,
@@ -38111,7 +37687,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 if let Some(el) = else_expr {
                     branches.push(infer(el, schema)?);
                 }
-                unify_branches(branches, schema.default_collation, expr.span)
+                Ok(unify_branches(branches))
             }
             ExprKind::FuncCall { name, args } => {
                 let upper = name.to_ascii_uppercase();
@@ -38128,16 +37704,13 @@ pub(crate) fn infer_functional_index_expr_type(
                     | "JSON_MERGE_PRESERVE"
                     | "JSON_KEYS"
                     | "JSON_SEARCH"
-                    | "JSON_QUOTE" => Ok(mk(
-                        ColumnType::Json,
-                        DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit),
-                    )),
+                    | "JSON_QUOTE" => Ok(mk(ColumnType::Json)),
                     "LOWER" | "LCASE" | "UPPER" | "UCASE" => {
                         let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                            .unwrap_or_else(|| mk(ColumnType::Text));
                         // Each character becomes one character.
                         let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
@@ -38146,14 +37719,14 @@ pub(crate) fn infer_functional_index_expr_type(
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
                         };
-                        Ok(mk(out_t, inf.coll))
+                        Ok(mk(out_t))
                     }
                     "REPLACE" | "REPEAT" | "LPAD" | "RPAD" => {
                         let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                            .unwrap_or_else(|| mk(ColumnType::Text));
                         let count = match args.get(1).map(|a| &a.kind) {
                             Some(ExprKind::IntLit(k)) => u32::try_from(*k).ok(),
                             _ => None,
@@ -38180,14 +37753,14 @@ pub(crate) fn infer_functional_index_expr_type(
                             (_, Some(n)) => ColumnType::Varchar(n.clamp(1, 65_535)),
                             _ => ColumnType::Text,
                         };
-                        Ok(mk(out_t, inf.coll))
+                        Ok(mk(out_t))
                     }
                     "HEX" => {
                         let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                            .unwrap_or_else(|| mk(ColumnType::Text));
                         let digits = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
                                 Some(n.saturating_mul(8))
@@ -38202,7 +37775,7 @@ pub(crate) fn infer_functional_index_expr_type(
                             Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
                             None => ColumnType::Text,
                         };
-                        Ok(mk(out_t, default_coercible))
+                        Ok(mk(out_t))
                     }
                     "MD5" | "SHA1" | "SHA2" | "JSON_TYPE" => {
                         let length = match upper.as_str() {
@@ -38211,14 +37784,14 @@ pub(crate) fn infer_functional_index_expr_type(
                             "SHA2" => 128,
                             _ => 17,
                         };
-                        Ok(mk(ColumnType::Varchar(length), default_coercible))
+                        Ok(mk(ColumnType::Varchar(length)))
                     }
                     "LEFT" | "RIGHT" | "SUBSTRING" | "SUBSTR" | "MID" => {
                         let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                            .unwrap_or_else(|| mk(ColumnType::Text));
                         let len_idx = if matches!(upper.as_str(), "LEFT" | "RIGHT") {
                             1
                         } else {
@@ -38244,14 +37817,14 @@ pub(crate) fn infer_functional_index_expr_type(
                             (_, Some(b)) => ColumnType::Varchar(b),
                             (_, None) => ColumnType::Text,
                         };
-                        Ok(mk(out_t, inf.coll))
+                        Ok(mk(out_t))
                     }
                     "TRIM" | "LTRIM" | "RTRIM" | "REVERSE" | "SUBSTRING_INDEX" => {
                         let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                            .unwrap_or_else(|| mk(ColumnType::Text));
                         let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
                                 ColumnType::Varchar(n)
@@ -38259,18 +37832,16 @@ pub(crate) fn infer_functional_index_expr_type(
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
                         };
-                        Ok(mk(out_t, inf.coll))
+                        Ok(mk(out_t))
                     }
                     "CONCAT" | "CONCAT_WS" => {
                         let mut has_binary = false;
-                        let mut acc_coll = ignorable;
                         let mut total_w: Option<u32> = Some(0);
                         for (idx, a) in args.iter().enumerate() {
                             let ai = infer(a, schema)?;
                             if matches!(ai.ty, InferType::Concrete(bt) if is_binary_type(bt)) {
                                 has_binary = true;
                             }
-                            acc_coll = resolve_binary_collation(acc_coll, ai.coll, Some(a.span))?;
                             match bounded_char_width(ai.ty, ai.enum_width) {
                                 Some(w) => {
                                     let factor = if upper == "CONCAT_WS" && idx == 0 {
@@ -38285,23 +37856,13 @@ pub(crate) fn infer_functional_index_expr_type(
                             }
                         }
                         if has_binary {
-                            Ok(mk(
-                                ColumnType::Blob,
-                                DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
-                            ))
+                            Ok(mk(ColumnType::Blob))
                         } else {
                             let out_t = match total_w {
                                 Some(w) => ColumnType::Varchar(w.clamp(1, 65_535)),
                                 None => ColumnType::Text,
                             };
-                            let out_coll = if acc_coll.coercibility == Coercibility::Ignorable
-                                || acc_coll.coercibility == Coercibility::Numeric
-                            {
-                                default_coercible
-                            } else {
-                                acc_coll
-                            };
-                            Ok(mk(out_t, out_coll))
+                            Ok(mk(out_t))
                         }
                     }
                     "ROUND" => {
@@ -38309,7 +37870,7 @@ pub(crate) fn infer_functional_index_expr_type(
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::BigInt, numeric));
+                            .unwrap_or_else(|| mk(ColumnType::BigInt));
                         if let Some(a1) = args.get(1) {
                             let _ = infer(a1, schema)?;
                         }
@@ -38334,14 +37895,14 @@ pub(crate) fn infer_functional_index_expr_type(
                             }
                             _ => ColumnType::BigInt,
                         };
-                        Ok(mk(out_t, numeric))
+                        Ok(mk(out_t))
                     }
                     "FLOOR" | "CEIL" | "CEILING" => {
                         let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::BigInt, numeric));
+                            .unwrap_or_else(|| mk(ColumnType::BigInt));
                         let out_t = match inf.ty {
                             InferType::Concrete(
                                 ColumnType::Float
@@ -38358,27 +37919,27 @@ pub(crate) fn infer_functional_index_expr_type(
                             }
                             _ => ColumnType::BigInt,
                         };
-                        Ok(mk(out_t, numeric))
+                        Ok(mk(out_t))
                     }
-                    "JSON_UNQUOTE" | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
+                    "JSON_UNQUOTE" | "TO_BASE64" => Ok(mk(ColumnType::Text)),
                     "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
                     | "BIT_LENGTH" | "LOCATE" | "INSTR" | "POSITION" | "ASCII" | "ORD" | "SIGN"
                     | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"
                     | "WEEK" | "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" | "QUARTER"
                     | "DATEDIFF" | "TO_DAYS" | "UNIX_TIMESTAMP" | "JSON_LENGTH" | "JSON_DEPTH"
                     | "JSON_VALID" | "JSON_CONTAINS" | "JSON_CONTAINS_PATH" | "STRCMP" => {
-                        Ok(mk(ColumnType::BigInt, numeric))
+                        Ok(mk(ColumnType::BigInt))
                     }
                     "SQRT" | "POW" | "POWER" | "SIN" | "COS" | "TAN" | "LOG" | "LOG10" | "LN"
-                    | "EXP" | "PI" => Ok(mk(ColumnType::Double, numeric)),
-                    "DATE" => Ok(mk(ColumnType::Date, numeric)),
-                    "STR_TO_DATE" | "FROM_UNIXTIME" => Ok(mk(ColumnType::DateTime, numeric)),
+                    | "EXP" | "PI" => Ok(mk(ColumnType::Double)),
+                    "DATE" => Ok(mk(ColumnType::Date)),
+                    "STR_TO_DATE" | "FROM_UNIXTIME" => Ok(mk(ColumnType::DateTime)),
                     "ABS" => {
                         let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or_else(|| mk(ColumnType::BigInt, numeric));
+                            .unwrap_or_else(|| mk(ColumnType::BigInt));
                         let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Float | ColumnType::Double) => {
                                 ColumnType::Double
@@ -38391,7 +37952,7 @@ pub(crate) fn infer_functional_index_expr_type(
                             }
                             _ => ColumnType::BigInt,
                         };
-                        Ok(mk(out_t, numeric))
+                        Ok(mk(out_t))
                     }
                     "NULLIF" => {
                         if let Some(a1) = args.get(1) {
@@ -38401,7 +37962,6 @@ pub(crate) fn infer_functional_index_expr_type(
                             Some(a0) => infer(a0, schema),
                             None => Ok(Inferred {
                                 ty: InferType::Null,
-                                coll: ignorable,
                                 enum_width: None,
                             }),
                         }
@@ -38411,7 +37971,7 @@ pub(crate) fn infer_functional_index_expr_type(
                         for a in args {
                             branches.push(infer(a, schema)?);
                         }
-                        unify_branches(branches, schema.default_collation, expr.span)
+                        Ok(unify_branches(branches))
                     }
                     "IF" => {
                         let mut branches = Vec::with_capacity(2);
@@ -38421,7 +37981,7 @@ pub(crate) fn infer_functional_index_expr_type(
                         if let Some(a2) = args.get(2) {
                             branches.push(infer(a2, schema)?);
                         }
-                        unify_branches(branches, schema.default_collation, expr.span)
+                        Ok(unify_branches(branches))
                     }
                     _ => Err(not_indexable(&format!("The function '{name}'"), expr.span)),
                 }
@@ -38436,7 +37996,7 @@ pub(crate) fn infer_functional_index_expr_type(
         InferType::Concrete(ct) => decimal_type::of_index_key(expr, ct),
     };
     let coll = if ty.is_text_like() {
-        inferred.coll.collation
+        stored_exprs::key_collation(schema, expr, connection)?
     } else {
         Collation::Binary
     };

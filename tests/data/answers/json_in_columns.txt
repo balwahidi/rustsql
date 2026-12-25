@@ -1,0 +1,1667 @@
+# What columns store of JSON values: in strict mode, with IGNORE, and without a strict mode.
+# Then the example of the manual, and other places that a JSON value comes from.
+CREATE TABLE v(id INT PRIMARY KEY, j JSON)
+INSERT INTO v VALUES (1,'{"a": 12}'), (2,'{"a": -7}'), (3,'{"a": 2.5}'), (4,'{"a": 1e3}'), (5,'{"a": 99999999999}'), (6,'{"a": true}'), (7,'{"a": false}'), (8,'{"a": null}'), (9,'{"a": "12"}'), (10,'{"a": " 5"}'), (11,'{"a": "5 "}'), (12,'{"a": "2.5"}'), (13,'{"a": "12abc"}'), (14,'{"a": "abc"}'), (15,'{"a": ""}'), (16,'{"a": "99999999999999999999"}'), (17,'{"a": [1]}'), (18,'{"a": {"b": 1}}'), (19,'{"a": "2024-01-02"}'), (20,'{"a": "2024-01-02 03:04:05"}'), (21,'{"a": "10:11:12"}'), (22,'{"a": 1e300}'), (23,'{}')
+CREATE TABLE i(id INT PRIMARY KEY, x INT)
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 2
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 3
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 4
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 5
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 6
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 7
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 9
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 10
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 12
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 16
+! 3155 22003 Out of range JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 19
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 20
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 21
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 22
+! 3155 22003 Out of range JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM i
+= 1 | 12
+= 2 | -7
+= 3 | 2
+= 4 | 1000
+= 6 | 1
+= 7 | 0
+= 9 | 12
+= 10 | 5
+= 23 | NULL
+DELETE FROM i
+INSERT IGNORE INTO i SELECT id, j->'$.a' FROM v WHERE id NOT IN (16)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 20
+= Warning | 3155 | Out of range JSON value for CAST to INTEGER from column json_extract at row 21
+= Warning | 1264 | Out of range value for column 'x' at row 21
+SELECT id, x FROM i
+= 1 | 12
+= 2 | -7
+= 3 | 2
+= 4 | 1000
+= 5 | 2147483647
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 17 | 0
+= 18 | 0
+= 19 | 2024
+= 20 | 2024
+= 21 | 10
+= 22 | 2147483647
+= 23 | NULL
+DELETE FROM i
+SET sql_mode = ''
+INSERT INTO i SELECT id, j->'$.a' FROM v WHERE id NOT IN (16)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 20
+= Warning | 3155 | Out of range JSON value for CAST to INTEGER from column json_extract at row 21
+= Warning | 1264 | Out of range value for column 'x' at row 21
+SELECT id, x FROM i
+= 1 | 12
+= 2 | -7
+= 3 | 2
+= 4 | 1000
+= 5 | 2147483647
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 17 | 0
+= 18 | 0
+= 19 | 2024
+= 20 | 2024
+= 21 | 10
+= 22 | 2147483647
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE u(id INT PRIMARY KEY, x TINYINT UNSIGNED)
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 2
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 3
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 4
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 5
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 6
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 7
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 9
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 10
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 12
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 16
+! 3155 22003 Out of range JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 19
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 20
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 21
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 22
+! 3155 22003 Out of range JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM u
+= 1 | 12
+= 3 | 2
+= 6 | 1
+= 7 | 0
+= 9 | 12
+= 10 | 5
+= 23 | NULL
+DELETE FROM u
+INSERT IGNORE INTO u SELECT id, j->'$.a' FROM v WHERE id NOT IN (16)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 2
+= Warning | 1264 | Out of range value for column 'x' at row 4
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 18
+= Warning | 1264 | Out of range value for column 'x' at row 18
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 19
+= Warning | 1264 | Out of range value for column 'x' at row 19
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 20
+= Warning | 3155 | Out of range JSON value for CAST to INTEGER from column json_extract at row 21
+= Warning | 1264 | Out of range value for column 'x' at row 21
+SELECT id, x FROM u
+= 1 | 12
+= 2 | 0
+= 3 | 2
+= 4 | 255
+= 5 | 255
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 17 | 0
+= 18 | 0
+= 19 | 255
+= 20 | 255
+= 21 | 10
+= 22 | 255
+= 23 | NULL
+DELETE FROM u
+SET sql_mode = ''
+INSERT INTO u SELECT id, j->'$.a' FROM v WHERE id NOT IN (16)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 2
+= Warning | 1264 | Out of range value for column 'x' at row 4
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 18
+= Warning | 1264 | Out of range value for column 'x' at row 18
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 19
+= Warning | 1264 | Out of range value for column 'x' at row 19
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 20
+= Warning | 3155 | Out of range JSON value for CAST to INTEGER from column json_extract at row 21
+= Warning | 1264 | Out of range value for column 'x' at row 21
+SELECT id, x FROM u
+= 1 | 12
+= 2 | 0
+= 3 | 2
+= 4 | 255
+= 5 | 255
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 17 | 0
+= 18 | 0
+= 19 | 255
+= 20 | 255
+= 21 | 10
+= 22 | 255
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE d(id INT PRIMARY KEY, x DOUBLE)
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 2
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 3
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 4
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 5
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 6
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 7
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 9
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 10
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 12
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 15
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 16
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 19
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 20
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 21
+! 3156 22018 Invalid JSON value for CAST to DOUBLE from column json_extract at row 1
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 22
+INSERT INTO d SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM d
+= 1 | 12
+= 2 | -7
+= 3 | 2.5
+= 4 | 1000
+= 5 | 99999999999
+= 6 | 1
+= 7 | 0
+= 9 | 12
+= 10 | 5
+= 12 | 2.5
+= 15 | 0
+= 16 | 1e20
+= 22 | 1e300
+= 23 | NULL
+DELETE FROM d
+INSERT IGNORE INTO d SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 20
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 21
+SELECT id, x FROM d
+= 1 | 12
+= 2 | -7
+= 3 | 2.5
+= 4 | 1000
+= 5 | 99999999999
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2.5
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 16 | 1e20
+= 17 | 0
+= 18 | 0
+= 19 | 2024
+= 20 | 2024
+= 21 | 10
+= 22 | 1e300
+= 23 | NULL
+DELETE FROM d
+SET sql_mode = ''
+INSERT INTO d SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 20
+= Warning | 3156 | Invalid JSON value for CAST to DOUBLE from column json_extract at row 21
+SELECT id, x FROM d
+= 1 | 12
+= 2 | -7
+= 3 | 2.5
+= 4 | 1000
+= 5 | 99999999999
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2.5
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 16 | 1e20
+= 17 | 0
+= 18 | 0
+= 19 | 2024
+= 20 | 2024
+= 21 | 10
+= 22 | 1e300
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE n(id INT PRIMARY KEY, x DECIMAL(6,2))
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 2
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 3
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 4
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 5
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 6
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 7
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 9
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 10
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 11
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 12
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 16
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 19
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 20
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 21
+! 3156 22018 Invalid JSON value for CAST to DECIMAL from column json_extract at row 1
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM n
+= 1 | 12.00
+= 2 | -7.00
+= 3 | 2.50
+= 4 | 1000.00
+= 6 | 1.00
+= 7 | 0.00
+= 9 | 12.00
+= 10 | 5.00
+= 11 | 5.00
+= 12 | 2.50
+= 23 | NULL
+DELETE FROM n
+INSERT IGNORE INTO n SELECT id, j->'$.a' FROM v WHERE id NOT IN (22)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 15
+= Warning | 1264 | Out of range value for column 'x' at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 20
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 21
+SELECT id, x FROM n
+= 1 | 12.00
+= 2 | -7.00
+= 3 | 2.50
+= 4 | 1000.00
+= 5 | 9999.99
+= 6 | 1.00
+= 7 | 0.00
+= 8 | 0.00
+= 9 | 12.00
+= 10 | 5.00
+= 11 | 5.00
+= 12 | 2.50
+= 13 | 12.00
+= 14 | 0.00
+= 15 | 0.00
+= 16 | 9999.99
+= 17 | 0.00
+= 18 | 0.00
+= 19 | 2024.00
+= 20 | 2024.00
+= 21 | 10.00
+= 23 | NULL
+DELETE FROM n
+SET sql_mode = ''
+INSERT INTO n SELECT id, j->'$.a' FROM v WHERE id NOT IN (22)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 15
+= Warning | 1264 | Out of range value for column 'x' at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 20
+= Warning | 3156 | Invalid JSON value for CAST to DECIMAL from column json_extract at row 21
+SELECT id, x FROM n
+= 1 | 12.00
+= 2 | -7.00
+= 3 | 2.50
+= 4 | 1000.00
+= 5 | 9999.99
+= 6 | 1.00
+= 7 | 0.00
+= 8 | 0.00
+= 9 | 12.00
+= 10 | 5.00
+= 11 | 5.00
+= 12 | 2.50
+= 13 | 12.00
+= 14 | 0.00
+= 15 | 0.00
+= 16 | 9999.99
+= 17 | 0.00
+= 18 | 0.00
+= 19 | 2024.00
+= 20 | 2024.00
+= 21 | 10.00
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE b(id INT PRIMARY KEY, x BOOLEAN)
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 2
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 3
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 4
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 5
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 6
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 7
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 9
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 10
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 12
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 16
+! 3155 22003 Out of range JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 19
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 20
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 21
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 22
+! 3155 22003 Out of range JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM b
+= 1 | 12
+= 2 | -7
+= 3 | 2
+= 6 | 1
+= 7 | 0
+= 9 | 12
+= 10 | 5
+= 23 | NULL
+DELETE FROM b
+INSERT IGNORE INTO b SELECT id, j->'$.a' FROM v WHERE id NOT IN (16)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 4
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 18
+= Warning | 1264 | Out of range value for column 'x' at row 18
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 19
+= Warning | 1264 | Out of range value for column 'x' at row 19
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 20
+= Warning | 3155 | Out of range JSON value for CAST to INTEGER from column json_extract at row 21
+= Warning | 1264 | Out of range value for column 'x' at row 21
+SELECT id, x FROM b
+= 1 | 12
+= 2 | -7
+= 3 | 2
+= 4 | 127
+= 5 | 127
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 17 | 0
+= 18 | 0
+= 19 | 127
+= 20 | 127
+= 21 | 10
+= 22 | 127
+= 23 | NULL
+DELETE FROM b
+SET sql_mode = ''
+INSERT INTO b SELECT id, j->'$.a' FROM v WHERE id NOT IN (16)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 4
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 18
+= Warning | 1264 | Out of range value for column 'x' at row 18
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 19
+= Warning | 1264 | Out of range value for column 'x' at row 19
+= Warning | 3156 | Invalid JSON value for CAST to INTEGER from column json_extract at row 20
+= Warning | 3155 | Out of range JSON value for CAST to INTEGER from column json_extract at row 21
+= Warning | 1264 | Out of range value for column 'x' at row 21
+SELECT id, x FROM b
+= 1 | 12
+= 2 | -7
+= 3 | 2
+= 4 | 127
+= 5 | 127
+= 6 | 1
+= 7 | 0
+= 8 | 0
+= 9 | 12
+= 10 | 5
+= 11 | 5
+= 12 | 2
+= 13 | 12
+= 14 | 0
+= 15 | 0
+= 17 | 0
+= 18 | 0
+= 19 | 127
+= 20 | 127
+= 21 | 10
+= 22 | 127
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE c(id INT PRIMARY KEY, x CHAR(25))
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 2
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 3
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 4
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 5
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 6
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 7
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 8
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 9
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 10
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 11
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 12
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 13
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 14
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 15
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 16
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 17
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 18
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 19
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 20
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 21
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 22
+INSERT INTO c SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM c
+= 1 | 12
+= 2 | -7
+= 3 | 2.5
+= 4 | 1000.0
+= 5 | 99999999999
+= 6 | true
+= 7 | false
+= 8 | null
+= 9 | "12"
+= 10 | " 5"
+= 11 | "5 "
+= 12 | "2.5"
+= 13 | "12abc"
+= 14 | "abc"
+= 15 | ""
+= 16 | "99999999999999999999"
+= 17 | [1]
+= 18 | {"b": 1}
+= 19 | "2024-01-02"
+= 20 | "2024-01-02 03:04:05"
+= 21 | "10:11:12"
+= 22 | 1e300
+= 23 | NULL
+DELETE FROM c
+INSERT IGNORE INTO c SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+SELECT id, x FROM c
+= 1 | 12
+= 2 | -7
+= 3 | 2.5
+= 4 | 1000.0
+= 5 | 99999999999
+= 6 | true
+= 7 | false
+= 8 | null
+= 9 | "12"
+= 10 | " 5"
+= 11 | "5 "
+= 12 | "2.5"
+= 13 | "12abc"
+= 14 | "abc"
+= 15 | ""
+= 16 | "99999999999999999999"
+= 17 | [1]
+= 18 | {"b": 1}
+= 19 | "2024-01-02"
+= 20 | "2024-01-02 03:04:05"
+= 21 | "10:11:12"
+= 22 | 1e300
+= 23 | NULL
+DELETE FROM c
+SET sql_mode = ''
+INSERT INTO c SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+SELECT id, x FROM c
+= 1 | 12
+= 2 | -7
+= 3 | 2.5
+= 4 | 1000.0
+= 5 | 99999999999
+= 6 | true
+= 7 | false
+= 8 | null
+= 9 | "12"
+= 10 | " 5"
+= 11 | "5 "
+= 12 | "2.5"
+= 13 | "12abc"
+= 14 | "abc"
+= 15 | ""
+= 16 | "99999999999999999999"
+= 17 | [1]
+= 18 | {"b": 1}
+= 19 | "2024-01-02"
+= 20 | "2024-01-02 03:04:05"
+= 21 | "10:11:12"
+= 22 | 1e300
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE y(id INT PRIMARY KEY, x YEAR)
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 2
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 3
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 4
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 5
+! 1264 22003 Out of range value for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 6
+! 1366 HY000 Incorrect integer value: 'true' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 7
+! 1366 HY000 Incorrect integer value: 'false' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 8
+! 1366 HY000 Incorrect integer value: 'null' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 9
+! 1366 HY000 Incorrect integer value: '"12"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 10
+! 1366 HY000 Incorrect integer value: '" 5"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 11
+! 1366 HY000 Incorrect integer value: '"5 "' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 12
+! 1366 HY000 Incorrect integer value: '"2.5"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 13
+! 1366 HY000 Incorrect integer value: '"12abc"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 14
+! 1366 HY000 Incorrect integer value: '"abc"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 15
+! 1366 HY000 Incorrect integer value: '""' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 16
+! 1366 HY000 Incorrect integer value: '"99999999999999999999"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 17
+! 1366 HY000 Incorrect integer value: '[1]' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 18
+! 1366 HY000 Incorrect integer value: '{"b": 1}' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 19
+! 1366 HY000 Incorrect integer value: '"2024-01-02"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 20
+! 1366 HY000 Incorrect integer value: '"2024-01-02 03:04:05"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 21
+! 1366 HY000 Incorrect integer value: '"10:11:12"' for column 'x' at row 1
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM y
+= 1 | 2012
+= 3 | 2003
+= 23 | NULL
+DELETE FROM y
+INSERT IGNORE INTO y SELECT id, j->'$.a' FROM v WHERE id NOT IN (22)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 2
+= Warning | 1264 | Out of range value for column 'x' at row 4
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 1366 | Incorrect integer value: 'true' for column 'x' at row 6
+= Warning | 1366 | Incorrect integer value: 'false' for column 'x' at row 7
+= Warning | 1366 | Incorrect integer value: 'null' for column 'x' at row 8
+= Warning | 1366 | Incorrect integer value: '"12"' for column 'x' at row 9
+= Warning | 1366 | Incorrect integer value: '" 5"' for column 'x' at row 10
+= Warning | 1366 | Incorrect integer value: '"5 "' for column 'x' at row 11
+= Warning | 1366 | Incorrect integer value: '"2.5"' for column 'x' at row 12
+= Warning | 1366 | Incorrect integer value: '"12abc"' for column 'x' at row 13
+= Warning | 1366 | Incorrect integer value: '"abc"' for column 'x' at row 14
+= Warning | 1366 | Incorrect integer value: '""' for column 'x' at row 15
+= Warning | 1366 | Incorrect integer value: '"99999999999999999999"' for column 'x' at row 16
+= Warning | 1366 | Incorrect integer value: '[1]' for column 'x' at row 17
+= Warning | 1366 | Incorrect integer value: '{"b": 1}' for column 'x' at row 18
+= Warning | 1366 | Incorrect integer value: '"2024-01-02"' for column 'x' at row 19
+= Warning | 1366 | Incorrect integer value: '"2024-01-02 03:04:05"' for column 'x' at row 20
+= Warning | 1366 | Incorrect integer value: '"10:11:12"' for column 'x' at row 21
+SELECT id, x FROM y
+= 1 | 2012
+= 2 | 0000
+= 3 | 2003
+= 4 | 0000
+= 5 | 0000
+= 6 | 0000
+= 7 | 0000
+= 8 | 0000
+= 9 | 0000
+= 10 | 0000
+= 11 | 0000
+= 12 | 0000
+= 13 | 0000
+= 14 | 0000
+= 15 | 0000
+= 16 | 0000
+= 17 | 0000
+= 18 | 0000
+= 19 | 0000
+= 20 | 0000
+= 21 | 0000
+= 23 | NULL
+DELETE FROM y
+SET sql_mode = ''
+INSERT INTO y SELECT id, j->'$.a' FROM v WHERE id NOT IN (22)
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 2
+= Warning | 1264 | Out of range value for column 'x' at row 4
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 1366 | Incorrect integer value: 'true' for column 'x' at row 6
+= Warning | 1366 | Incorrect integer value: 'false' for column 'x' at row 7
+= Warning | 1366 | Incorrect integer value: 'null' for column 'x' at row 8
+= Warning | 1366 | Incorrect integer value: '"12"' for column 'x' at row 9
+= Warning | 1366 | Incorrect integer value: '" 5"' for column 'x' at row 10
+= Warning | 1366 | Incorrect integer value: '"5 "' for column 'x' at row 11
+= Warning | 1366 | Incorrect integer value: '"2.5"' for column 'x' at row 12
+= Warning | 1366 | Incorrect integer value: '"12abc"' for column 'x' at row 13
+= Warning | 1366 | Incorrect integer value: '"abc"' for column 'x' at row 14
+= Warning | 1366 | Incorrect integer value: '""' for column 'x' at row 15
+= Warning | 1366 | Incorrect integer value: '"99999999999999999999"' for column 'x' at row 16
+= Warning | 1366 | Incorrect integer value: '[1]' for column 'x' at row 17
+= Warning | 1366 | Incorrect integer value: '{"b": 1}' for column 'x' at row 18
+= Warning | 1366 | Incorrect integer value: '"2024-01-02"' for column 'x' at row 19
+= Warning | 1366 | Incorrect integer value: '"2024-01-02 03:04:05"' for column 'x' at row 20
+= Warning | 1366 | Incorrect integer value: '"10:11:12"' for column 'x' at row 21
+SELECT id, x FROM y
+= 1 | 2012
+= 2 | 0000
+= 3 | 2003
+= 4 | 0000
+= 5 | 0000
+= 6 | 0000
+= 7 | 0000
+= 8 | 0000
+= 9 | 0000
+= 10 | 0000
+= 11 | 0000
+= 12 | 0000
+= 13 | 0000
+= 14 | 0000
+= 15 | 0000
+= 16 | 0000
+= 17 | 0000
+= 18 | 0000
+= 19 | 0000
+= 20 | 0000
+= 21 | 0000
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE t(id INT PRIMARY KEY, x BIT(16))
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 2
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 3
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 4
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 5
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 6
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 7
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 8
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 9
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 10
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 11
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 12
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 13
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 14
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 15
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 16
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 17
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 18
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 19
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 20
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 21
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 22
+! 1406 22001 Data too long for column 'x' at row 1
+INSERT INTO t SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x+0 FROM t
+= 1 | 12594
+= 2 | 11575
+= 15 | 8738
+= 23 | NULL
+DELETE FROM t
+INSERT IGNORE INTO t SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+= Warning | 1406 | Data too long for column 'x' at row 3
+= Warning | 1406 | Data too long for column 'x' at row 4
+= Warning | 1406 | Data too long for column 'x' at row 5
+= Warning | 1406 | Data too long for column 'x' at row 6
+= Warning | 1406 | Data too long for column 'x' at row 7
+= Warning | 1406 | Data too long for column 'x' at row 8
+= Warning | 1406 | Data too long for column 'x' at row 9
+= Warning | 1406 | Data too long for column 'x' at row 10
+= Warning | 1406 | Data too long for column 'x' at row 11
+= Warning | 1406 | Data too long for column 'x' at row 12
+= Warning | 1406 | Data too long for column 'x' at row 13
+= Warning | 1406 | Data too long for column 'x' at row 14
+= Warning | 1406 | Data too long for column 'x' at row 16
+= Warning | 1406 | Data too long for column 'x' at row 17
+= Warning | 1406 | Data too long for column 'x' at row 18
+= Warning | 1406 | Data too long for column 'x' at row 19
+= Warning | 1406 | Data too long for column 'x' at row 20
+= Warning | 1406 | Data too long for column 'x' at row 21
+= Warning | 1406 | Data too long for column 'x' at row 22
+SELECT id, x+0 FROM t
+= 1 | 12594
+= 2 | 11575
+= 3 | 65535
+= 4 | 65535
+= 5 | 65535
+= 6 | 65535
+= 7 | 65535
+= 8 | 65535
+= 9 | 65535
+= 10 | 65535
+= 11 | 65535
+= 12 | 65535
+= 13 | 65535
+= 14 | 65535
+= 15 | 8738
+= 16 | 65535
+= 17 | 65535
+= 18 | 65535
+= 19 | 65535
+= 20 | 65535
+= 21 | 65535
+= 22 | 65535
+= 23 | NULL
+DELETE FROM t
+SET sql_mode = ''
+INSERT INTO t SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'x' at row 3
+= Warning | 1264 | Out of range value for column 'x' at row 4
+= Warning | 1264 | Out of range value for column 'x' at row 5
+= Warning | 1264 | Out of range value for column 'x' at row 6
+= Warning | 1264 | Out of range value for column 'x' at row 7
+= Warning | 1264 | Out of range value for column 'x' at row 8
+= Warning | 1264 | Out of range value for column 'x' at row 9
+= Warning | 1264 | Out of range value for column 'x' at row 10
+= Warning | 1264 | Out of range value for column 'x' at row 11
+= Warning | 1264 | Out of range value for column 'x' at row 12
+= Warning | 1264 | Out of range value for column 'x' at row 13
+= Warning | 1264 | Out of range value for column 'x' at row 14
+= Warning | 1264 | Out of range value for column 'x' at row 16
+= Warning | 1264 | Out of range value for column 'x' at row 17
+= Warning | 1264 | Out of range value for column 'x' at row 18
+= Warning | 1264 | Out of range value for column 'x' at row 19
+= Warning | 1264 | Out of range value for column 'x' at row 20
+= Warning | 1264 | Out of range value for column 'x' at row 21
+= Warning | 1264 | Out of range value for column 'x' at row 22
+SELECT id, x+0 FROM t
+= 1 | 12594
+= 2 | 11575
+= 3 | 65535
+= 4 | 65535
+= 5 | 65535
+= 6 | 65535
+= 7 | 65535
+= 8 | 65535
+= 9 | 65535
+= 10 | 65535
+= 11 | 65535
+= 12 | 65535
+= 13 | 65535
+= 14 | 65535
+= 15 | 8738
+= 16 | 65535
+= 17 | 65535
+= 18 | 65535
+= 19 | 65535
+= 20 | 65535
+= 21 | 65535
+= 22 | 65535
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE dd(id INT PRIMARY KEY, x DATE)
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 1
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 2
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 3
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 4
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 5
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 6
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 7
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 9
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 10
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 12
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 16
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 19
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 20
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 21
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 22
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM dd
+= 19 | 2024-01-02
+= 20 | 2024-01-02
+= 21 | 2010-11-12
+= 23 | NULL
+DELETE FROM dd
+INSERT IGNORE INTO dd SELECT id, j->'$.a' FROM v WHERE id NOT IN (20, 21)
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 20
+SELECT id, x FROM dd
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | 2024-01-02
+= 22 | NULL
+= 23 | NULL
+DELETE FROM dd
+SET sql_mode = ''
+INSERT INTO dd SELECT id, j->'$.a' FROM v WHERE id NOT IN (20, 21)
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 20
+SELECT id, x FROM dd
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | 2024-01-02
+= 22 | NULL
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE dt(id INT PRIMARY KEY, x DATETIME)
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 1
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 2
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 3
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 4
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 5
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 6
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 7
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 9
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 10
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 12
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 16
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 19
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 20
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 21
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 22
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM dt
+= 19 | 2024-01-02 00:00:00
+= 20 | 2024-01-02 03:04:05
+= 21 | 2010-11-12 00:00:00
+= 23 | NULL
+DELETE FROM dt
+INSERT IGNORE INTO dt SELECT id, j->'$.a' FROM v WHERE id NOT IN (21)
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 21
+SELECT id, x FROM dt
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | 2024-01-02 00:00:00
+= 20 | 2024-01-02 03:04:05
+= 22 | NULL
+= 23 | NULL
+DELETE FROM dt
+SET sql_mode = ''
+INSERT INTO dt SELECT id, j->'$.a' FROM v WHERE id NOT IN (21)
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 21
+SELECT id, x FROM dt
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | 2024-01-02 00:00:00
+= 20 | 2024-01-02 03:04:05
+= 22 | NULL
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE ts(id INT PRIMARY KEY, x TIMESTAMP NULL)
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 1
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 2
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 3
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 4
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 5
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 6
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 7
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 9
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 10
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 12
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 16
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 19
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 20
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 21
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 22
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM ts
+= 19 | 2024-01-02 00:00:00
+= 20 | 2024-01-02 03:04:05
+= 21 | 2010-11-12 00:00:00
+= 23 | NULL
+DELETE FROM ts
+INSERT IGNORE INTO ts SELECT id, j->'$.a' FROM v WHERE id NOT IN (21)
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 21
+SELECT id, x FROM ts
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | 2024-01-02 00:00:00
+= 20 | 2024-01-02 03:04:05
+= 22 | NULL
+= 23 | NULL
+DELETE FROM ts
+SET sql_mode = ''
+INSERT INTO ts SELECT id, j->'$.a' FROM v WHERE id NOT IN (21)
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 21
+SELECT id, x FROM ts
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | 2024-01-02 00:00:00
+= 20 | 2024-01-02 03:04:05
+= 22 | NULL
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE tm(id INT PRIMARY KEY, x TIME)
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 1
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 2
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 3
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 4
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 5
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 6
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 7
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 8
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 9
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 10
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 11
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 12
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 13
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 14
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 15
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 16
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 17
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 18
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 19
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 20
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 21
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 22
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO tm SELECT id, j->'$.a' FROM v WHERE id = 23
+SELECT id, x FROM tm
+= 20 | 03:04:05
+= 21 | 10:11:12
+= 23 | NULL
+DELETE FROM tm
+INSERT IGNORE INTO tm SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 22
+SELECT id, x FROM tm
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | NULL
+= 20 | 03:04:05
+= 21 | 10:11:12
+= 22 | NULL
+= 23 | NULL
+DELETE FROM tm
+SET sql_mode = ''
+INSERT INTO tm SELECT id, j->'$.a' FROM v
+SHOW WARNINGS
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 2
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 3
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 4
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 5
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 6
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 7
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 8
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 9
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 10
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 11
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 12
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 13
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 14
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 15
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 16
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 17
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 18
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 19
+= Warning | 3156 | Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 22
+SELECT id, x FROM tm
+= 1 | NULL
+= 2 | NULL
+= 3 | NULL
+= 4 | NULL
+= 5 | NULL
+= 6 | NULL
+= 7 | NULL
+= 8 | NULL
+= 9 | NULL
+= 10 | NULL
+= 11 | NULL
+= 12 | NULL
+= 13 | NULL
+= 14 | NULL
+= 15 | NULL
+= 16 | NULL
+= 17 | NULL
+= 18 | NULL
+= 19 | NULL
+= 20 | 03:04:05
+= 21 | 10:11:12
+= 22 | NULL
+= 23 | NULL
+SET sql_mode = DEFAULT
+CREATE TABLE jemp (c JSON, g INT GENERATED ALWAYS AS (c->"$.id"), INDEX i (g))
+INSERT INTO jemp (c) VALUES ('{"id": "1", "name": "Fred"}'), ('{"id": "2", "name": "Wilma"}'), ('{"id": "3", "name": "Barney"}'), ('{"id": "4", "name": "Betty"}')
+SELECT c->>"$.name" AS name FROM jemp WHERE g > 2
+= Barney
+= Betty
+SELECT g FROM jemp ORDER BY g DESC
+= 4
+= 3
+= 2
+= 1
+UPDATE jemp SET c = JSON_SET(c, '$.id', g + 10) WHERE g = 2
+SELECT g, c FROM jemp ORDER BY g
+= 1 | {"id": "1", "name": "Fred"}
+= 3 | {"id": "3", "name": "Barney"}
+= 4 | {"id": "4", "name": "Betty"}
+= 12 | {"id": 12, "name": "Wilma"}
+INSERT INTO jemp (c) VALUES ('{"id": "five"}')
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO jemp (c) VALUES ('{"id": null}')
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO jemp (c) VALUES ('{"name": "Bamm-Bamm"}')
+SELECT c->>"$.name" FROM jemp WHERE g IS NULL
+= Bamm-Bamm
+DELETE FROM jemp WHERE g IS NULL
+ALTER TABLE jemp ADD s INT AS (c->"$.id") STORED, ADD n DOUBLE AS (c->"$.id"), ADD e DECIMAL(6,2) AS (c->"$.id") STORED, ADD t CHAR(5) AS (c->"$.id")
+SELECT g, s, n, e, t FROM jemp ORDER BY g
+= 1 | 1 | 1 | 1.00 | "1"
+= 3 | 3 | 3 | 3.00 | "3"
+= 4 | 4 | 4 | 4.00 | "4"
+= 12 | 12 | 12 | 12.00 | 12
+ALTER TABLE jemp ADD z INT AS (c->"$.name") STORED
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+CREATE TABLE k(id INT PRIMARY KEY, x INT, e DATE)
+INSERT INTO k(id, x) VALUES (1, (SELECT j->'$.a' FROM v WHERE id = 6)), (2, (SELECT MAX(j->'$.a') FROM v WHERE id = 9))
+INSERT INTO k(id, x) SELECT 3, j FROM (SELECT j->'$.a' AS j FROM v WHERE id = 9 LIMIT 1) z
+INSERT INTO k(id, x) SELECT 4, IF(id = 9, j->'$.a', NULL) FROM v WHERE id = 9
+UPDATE k SET x = (SELECT j->'$.a' FROM v WHERE id = 3), e = JSON_EXTRACT('["2024-05-06"]', '$[0]') WHERE id = 1
+INSERT INTO k(id, x) SELECT 1, 0 ON DUPLICATE KEY UPDATE x = JSON_EXTRACT('["33"]', '$[0]')
+UPDATE k SET x = JSON_EXTRACT('["ab"]', '$[0]')
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+UPDATE k JOIN v ON v.id = k.id SET k.x = v.j->'$.a' WHERE k.id < 3
+SELECT * FROM k ORDER BY id
+= 1 | 12 | 2024-05-06
+= 2 | -7 | NULL
+= 3 | 12 | NULL
+= 4 | 12 | NULL
+CREATE TRIGGER tr BEFORE INSERT ON k FOR EACH ROW SET NEW.x = JSON_EXTRACT('{"a": "70"}', '$.a')
+INSERT INTO k(id) VALUES (50)
+SELECT x FROM k WHERE id = 50
+= 70
+CREATE TABLE m(id INT PRIMARY KEY, x INT DEFAULT (JSON_EXTRACT('{"a": true}', '$.a')), z INT NOT NULL DEFAULT 4, y DATE NOT NULL DEFAULT '2024-01-01')
+INSERT INTO m(id) VALUES (1)
+INSERT INTO m(id, z) VALUES (2, JSON_EXTRACT('[null]', '$[0]'))
+! 3156 22018 Invalid JSON value for CAST to INTEGER from column json_extract at row 1
+INSERT INTO m(id, y) VALUES (2, JSON_EXTRACT('[null]', '$[0]'))
+! 3156 22018 Invalid JSON value for CAST to DATE/TIME/DATETIME/TIMESTAMP from column json_extract at row 1
+INSERT INTO m(id, y) VALUES (2, JSON_EXTRACT('[null]', '$[1]'))
+! 1048 23000 Column 'y' cannot be null
+SELECT * FROM m
+= 1 | 1 | 4 | 2024-01-01
+CREATE TABLE a(id INT PRIMARY KEY, j JSON)
+INSERT INTO a VALUES (1,'5'),(2,'6.7'),(3,'"8"')
+ALTER TABLE a MODIFY j INT
+! 1366 HY000 Incorrect integer value: '"8"' for column 'j' at row 3
+DELETE FROM a WHERE id = 3
+ALTER TABLE a MODIFY j INT
+SELECT * FROM a
+= 1 | 5
+= 2 | 7

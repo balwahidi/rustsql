@@ -33,7 +33,8 @@ thread_local! {
     static CACHE: RefCell<Cache> = RefCell::default();
 }
 
-fn config() -> Rc<SessionConfig> {
+/// The settings that stored expressions are computed with.
+pub(super) fn config() -> Rc<SessionConfig> {
     CACHE.with_borrow_mut(|cache| {
         let config = cache.config.get_or_insert_with(|| {
             Rc::new(SessionConfig {
@@ -137,7 +138,7 @@ fn eval_for_write(
     (value, functions.take_warnings())
 }
 
-fn context(config: &SessionConfig) -> EvalCtx<'_> {
+pub(super) fn context(config: &SessionConfig) -> EvalCtx<'_> {
     EvalCtx {
         config,
         autocommit: true,
@@ -161,13 +162,38 @@ fn is_strict(config: &SessionConfig) -> bool {
     config.strict_mode && !config.functions.ignores_errors()
 }
 
-/// The type and collation that the keys of an index on `expr_sql` have.
+/// The type and collation that the keys of an index on `expr_sql` have after a change of the table,
+/// where they had `collation` before. As in MySQL, a text that no column gives its collation has
+/// that of the connection that created the index.
 pub(crate) fn index_expr_type(
     schema: &TableSchema,
     expr_sql: &str,
+    collation: Collation,
 ) -> Result<(ColumnType, Collation), SqlError> {
-    let expr = crate::parser::parse_expr_standalone(expr_sql, &SessionConfig::default())?;
-    infer_functional_index_expr_type(schema, &expr)
+    let _guard = stmt_env::enter(StmtEnv {
+        stored_expression: true,
+        ..stmt_env::get()
+    });
+    let connection = match collation {
+        Collation::Binary => &config().collation_connection,
+        collation => collation.name(),
+    };
+    infer_functional_index_expr_type(schema, &*parsed(expr_sql)?, connection)
+}
+
+/// The collation that the text `expr` has on a connection with the collation `connection`.
+pub(super) fn key_collation(
+    schema: &TableSchema,
+    expr: &Expr<'_>,
+    connection: &str,
+) -> Result<Collation, SqlError> {
+    let config = SessionConfig {
+        collation_connection: connection.to_owned(),
+        ..SessionConfig::default()
+    };
+    let ctx = context(&config);
+    let found = infer_expr_collation(expr, Some(&scope_of(schema)), None, ctx)?;
+    Ok(text_collation(found, ctx).compares)
 }
 
 /// Evaluates a functional index expression against a table row and coerces to `inferred_type`.
@@ -215,26 +241,87 @@ pub(crate) fn eval_index_expr_value(
 }
 
 /// Where the row comes from whose generated columns are computed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Origin {
+#[derive(Clone, Copy)]
+enum Origin<'r> {
+    /// `INSERT`, also where it changes a duplicate.
     Inserted,
-    /// A column that keeps its value gives neither an error nor a warning: the statement does not
-    /// have to change what it depends on.
-    Updated,
-    /// The same for `ALTER TABLE`, which does not look at the values of a `VIRTUAL` column.
-    Altered,
-    /// `ALTER TABLE` adds the last column; the others are as they were.
+    /// The row was `old`. A generated column that reads nothing of what changes keeps its value,
+    /// even if the value did not fit when it was stored: this gives neither an error nor a warning.
+    Updated {
+        old: &'r [Value],
+        /// Whether `UPDATE` gives a column a value, which can be the one that it has.
+        is_set: Option<&'r dyn Fn(usize) -> bool>,
+    },
+    /// Another call writes the row and reports what is wrong with it.
+    Previewed,
+    /// `ALTER TABLE`, which computes the columns again only if MySQL copies the rows for it.
+    Altered { copies: bool },
+    /// `ALTER TABLE` adds the last column; the others are as they were. It does not look at the
+    /// values of a `VIRTUAL` column.
     Added,
 }
 
-/// Computes all generated columns (`VIRTUAL` and `STORED`) of an updated row in ascending column
-/// order so later generated columns observe earlier computed generated columns.
+impl Origin<'_> {
+    /// Whether MySQL does not compute column `at` of `row`, so that it cannot fail or warn.
+    fn keeps(self, schema: &TableSchema, row: &[Value], at: usize) -> bool {
+        let is_virtual = schema.columns[at].is_virtual();
+        match self {
+            Self::Updated { old, is_set } => {
+                let is_changed =
+                    |c: usize| is_set.is_some_and(|is_set| is_set(c)) || old.get(c) != row.get(c);
+                let is_indexed = || {
+                    let mut indexes = schema.indexes.iter();
+                    indexes.any(|index| index.columns.contains(&at))
+                };
+                // `UPDATE` computes the virtual columns of the indexes for the keys of the old row.
+                !(is_set.is_some() && is_virtual && is_indexed())
+                    && !reads_changed(schema, at, &is_changed)
+            }
+            Self::Altered { copies } => !copies,
+            Self::Added => is_virtual,
+            Self::Inserted | Self::Previewed => false,
+        }
+    }
+}
+
+/// Whether the generated column `at` depends on a column that is not generated and `is_changed`.
+fn reads_changed(schema: &TableSchema, at: usize, is_changed: &dyn Fn(usize) -> bool) -> bool {
+    let Some(generated) = &schema.columns[at].generated else {
+        return is_changed(at);
+    };
+    let Ok(expr) = parsed(&generated.expr_sql) else {
+        return true;
+    };
+    // An expression only uses generated columns before its own.
+    schema.columns.iter().enumerate().any(|(c, column)| {
+        (c < at || !column.is_generated())
+            && expr_references_column(&expr, &column.name)
+            && reads_changed(schema, c, is_changed)
+    })
+}
+
+/// Computes all generated columns (`VIRTUAL` and `STORED`) of a row that was `old`, in ascending
+/// column order so later generated columns observe earlier computed generated columns.
 pub(crate) fn compute_generated_columns(
     schema: &TableSchema,
+    old: &[Value],
     row: &mut [Value],
     config: &SessionConfig,
 ) -> Result<(), SqlError> {
-    compute(schema, row, config, Origin::Updated)
+    let is_set = None;
+    compute(schema, row, config, Origin::Updated { old, is_set })
+}
+
+/// The same for `UPDATE`, which gives the columns a value for which `is_set` holds.
+pub(crate) fn compute_updated_columns(
+    schema: &TableSchema,
+    old: &[Value],
+    row: &mut [Value],
+    is_set: &dyn Fn(usize) -> bool,
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    let is_set = Some(is_set);
+    compute(schema, row, config, Origin::Updated { old, is_set })
 }
 
 pub(crate) fn compute_inserted_columns(
@@ -245,12 +332,14 @@ pub(crate) fn compute_inserted_columns(
     compute(schema, row, config, Origin::Inserted)
 }
 
+/// `copies` tells whether MySQL copies the rows of the table.
 pub(crate) fn compute_altered_columns(
     schema: &TableSchema,
     row: &mut [Value],
+    copies: bool,
     config: &SessionConfig,
 ) -> Result<(), SqlError> {
-    compute(schema, row, config, Origin::Altered)
+    compute(schema, row, config, Origin::Altered { copies })
 }
 
 pub(crate) fn compute_added_column(
@@ -265,39 +354,57 @@ fn compute(
     schema: &TableSchema,
     row: &mut [Value],
     config: &SessionConfig,
-    origin: Origin,
+    origin: Origin<'_>,
 ) -> Result<(), SqlError> {
     if !schema.has_generated_column() {
         return Ok(());
     }
+    let functions = &config.functions;
     let label = "generated column function";
     let scope = scope_of(schema);
     for (i, col) in schema.columns.iter().enumerate() {
         let Some(generated) = &col.generated else {
             continue;
         };
-        if origin == Origin::Added && i + 1 < schema.columns.len() {
+        if matches!(origin, Origin::Added) && i + 1 < schema.columns.len() {
             continue;
         }
         let sql = &generated.expr_sql;
         let store = |raw| coerce_dml(raw, col, 1, config.strict_mode, context(config));
-        let unseen = col.is_virtual() && matches!(origin, Origin::Altered | Origin::Added);
+        let unseen = col.is_virtual() && matches!(origin, Origin::Altered { .. } | Origin::Added);
         let strict = is_strict(config) && !unseen;
+        let seen = functions.warning_count();
         let (raw, warnings) = eval_for_write(&scope, row, sql, label, strict);
-        let (value, error) = match raw {
-            Ok(raw) => (store(raw)?, None),
+        let failed = match raw.map(store) {
+            Ok(Ok(value)) if warnings.is_empty() && functions.warning_count() == seen => {
+                row[i] = value;
+                continue;
+            }
+            failed => failed,
+        };
+        if origin.keeps(schema, row, i) {
+            functions.truncate_warnings(seen);
+            if col.is_virtual() {
+                row[i] = virtual_value(&scope, row, col, sql)?;
+            } else if let Origin::Updated { old, .. } = origin {
+                row[i] = old[i].clone();
+            }
+            continue;
+        }
+        let (value, error) = match failed {
+            Ok(value) => (value?, None),
             Err(error) => {
                 let value = eval(&scope, row, sql, label).and_then(store)?;
                 (value, Some(error))
             }
         };
-        let kept = matches!(origin, Origin::Updated | Origin::Altered) && value == row[i];
+        let kept = matches!(origin, Origin::Previewed | Origin::Altered { .. }) && value == row[i];
         if !unseen && !kept {
             if let Some(error) = error {
                 return Err(error);
             }
             for (code, message) in warnings {
-                config.functions.warn(code, message);
+                functions.warn(code, message);
             }
         }
         row[i] = value;
@@ -305,14 +412,40 @@ fn compute(
     Ok(())
 }
 
-/// The same for a row that another call writes, which gives the warnings.
+/// The value of a `VIRTUAL` column as a query reads it: what does not fit is cut, and nothing
+/// warns. `NULL` in a `NOT NULL` column, which only `INSERT IGNORE` leaves there, is the zero value
+/// that the statement stored in MySQL.
+fn virtual_value(
+    scope: &QueryScope,
+    row: &[Value],
+    col: &ColumnDef,
+    sql: &str,
+) -> Result<Value, SqlError> {
+    let raw = eval(scope, row, sql, "generated column function")?;
+    if col.not_null
+        && matches!(raw, EvalValue::Null)
+        && let Some(value) = ignored_default(col)
+    {
+        return Ok(value);
+    }
+    let seen = stmt_env::warning_count();
+    let value = coerce_for_column(raw, col, 1, false);
+    stmt_env::keep_warnings(seen);
+    value
+}
+
+/// The same for a row that another call writes, which gives the warnings. `old` is the row before
+/// an `UPDATE`.
 pub(crate) fn preview_generated_columns(
     schema: &TableSchema,
+    old: Option<&[Value]>,
     row: &mut [Value],
     config: &SessionConfig,
 ) -> Result<(), SqlError> {
     let seen = config.functions.warning_count();
-    let result = compute_generated_columns(schema, row, config);
+    let is_set = None;
+    let origin = old.map_or(Origin::Previewed, |old| Origin::Updated { old, is_set });
+    let result = compute(schema, row, config, origin);
     config.functions.truncate_warnings(seen);
     result
 }
@@ -363,19 +496,14 @@ pub(crate) fn materialize_virtual_columns_storage(
         if !col.is_virtual() || needed_mask.is_some_and(|mask| i >= 64 || ((mask >> i) & 1) == 0) {
             continue;
         }
-        row[i] = eval(
-            &scope,
-            row,
-            &generated.expr_sql,
-            "generated column function",
-        )
-        .and_then(|raw| coerce_for_column(raw, col, 1, false))
-        .map_err(|err| StorageError::CorruptPage {
-            page_id: 0,
-            reason: format!(
-                "failed to compute virtual column '{}.{}' as '{}': {err}",
-                schema.name, col.name, generated.expr_sql
-            ),
+        row[i] = virtual_value(&scope, row, col, &generated.expr_sql).map_err(|err| {
+            StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!(
+                    "failed to compute virtual column '{}.{}' as '{}': {err}",
+                    schema.name, col.name, generated.expr_sql
+                ),
+            }
         })?;
     }
     Ok(())

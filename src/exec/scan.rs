@@ -1717,7 +1717,7 @@ fn mixes_kinds(left: &EvalValue<'_>, right: &EvalValue<'_>) -> bool {
             || is_year_or_binary(right))
 }
 
-fn is_temporal(value: &EvalValue<'_>) -> bool {
+pub(super) fn is_temporal(value: &EvalValue<'_>) -> bool {
     matches!(
         value,
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
@@ -2563,7 +2563,11 @@ impl<'c> Compiler<'c> {
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let is_number = computes || i == 0 && matches!(func, ScalarFunc::If);
+                let is_number = if choices::passes_a_date_on(e) {
+                    functions::reads_doubles(name)
+                } else {
+                    computes || i == 0 && matches!(func, ScalarFunc::If)
+                };
                 match is_number && self.depends_on_use(e) {
                     true => self.number_node(e, choices::Use::Read, false),
                     false => self.node(e),

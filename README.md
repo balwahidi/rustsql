@@ -81,7 +81,7 @@ Useful script flags: `--data-dir <PATH>`, `--continue-on-error`, `--found-rows`,
 
 ### MySQL-Compatible Server (`serve`)
 
-RustSQL binds to `127.0.0.1` unless `--bind-address` names another address. Other addresses need TLS (`--tls-cert`, `--tls-key`), or `--allow-insecure-non-loopback` to accept plaintext on purpose. There is **no default password**. Supply the initial account password via `RUSTSQL_PASSWORD` (passing `--password` / `-p` on the command line is rejected):
+RustSQL binds to `127.0.0.1` unless `--bind-address` names another address. Other addresses need TLS (`--tls-cert`, `--tls-key`), or `--allow-insecure-non-loopback` to accept plaintext on purpose. The first account can log in from `127.0.0.1` and `::1`, and from the one address that `--bind-address` names. There is **no default password**. Supply the initial account password via `RUSTSQL_PASSWORD` (passing `--password` / `-p` on the command line is rejected):
 
 ```powershell
 # PowerShell (Windows)

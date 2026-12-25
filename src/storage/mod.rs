@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::ast::{FulltextMode, SortDirection, TriggerEvent, TriggerTiming};
+use crate::ast::{SortDirection, TriggerEvent, TriggerTiming};
 use crate::catalog::NamedCollation;
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
@@ -44,7 +44,7 @@ use crate::catalog::{
 };
 use crate::error::{Span, SqlError};
 use crate::fast_hash::FastMap;
-use crate::fulltext::{self, FtKvReader, FtMvccOverlay, PersistentFtKv};
+use crate::fulltext::{self, FtKvReader, FtMvccOverlay, FulltextQuery, PersistentFtKv};
 pub use crate::storage::format::{
     format_timeline_id_hex, generate_distinct_timeline_id, generate_timeline_id,
     parse_timeline_id_hex,
@@ -3694,8 +3694,7 @@ impl PersistentStore {
         table_name: &str,
         tx_overlay: Option<&TxOverlay>,
         idx_pos: usize,
-        query: &str,
-        mode: FulltextMode,
+        query: &FulltextQuery,
         mvcc_overlay: Option<&FtMvccOverlay<'_>>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
         self.eval_fulltext_committed_with_cancel(
@@ -3703,7 +3702,6 @@ impl PersistentStore {
             tx_overlay,
             idx_pos,
             query,
-            mode,
             mvcc_overlay,
             &mut || Ok(()),
         )
@@ -3715,8 +3713,7 @@ impl PersistentStore {
         table_name: &str,
         tx_overlay: Option<&TxOverlay>,
         idx_pos: usize,
-        query: &str,
-        mode: FulltextMode,
+        query: &FulltextQuery,
         mvcc_overlay: Option<&FtMvccOverlay<'_>>,
         cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
@@ -3765,8 +3762,7 @@ impl PersistentStore {
             pager: &mut P,
             entry: &CatalogEntry,
             idx: &IndexDef,
-            query: &str,
-            mode: FulltextMode,
+            query: &FulltextQuery,
             mvcc_overlay: Option<&FtMvccOverlay<'_>>,
             cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
         ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
@@ -3777,35 +3773,15 @@ impl PersistentStore {
                 schema: &entry.schema,
             };
             let collation = fulltext::word_collation(&entry.schema, idx);
-            let scores = match mode {
-                FulltextMode::NaturalLanguage => fulltext::eval_natural_language_with_cancel(
-                    &mut kv,
-                    mvcc_overlay,
-                    collation,
-                    query,
-                    cancel_check,
-                )?,
-                FulltextMode::NaturalLanguageQueryExpansion | FulltextMode::QueryExpansion => {
-                    fulltext::eval_query_expansion_with_cancel(
-                        &mut kv,
-                        mvcc_overlay,
-                        idx,
-                        collation,
-                        query,
-                        fetch_row,
-                        cancel_check,
-                    )?
-                }
-                FulltextMode::Boolean => fulltext::eval_boolean_mode_with_cancel(
-                    &mut kv,
-                    mvcc_overlay,
-                    idx,
-                    collation,
-                    query,
-                    fetch_row,
-                    cancel_check,
-                )?,
-            };
+            let scores = fulltext::search(
+                &mut kv,
+                mvcc_overlay,
+                idx,
+                collation,
+                query,
+                fetch_row,
+                cancel_check,
+            )?;
             let mut out = Vec::with_capacity(scores.len());
             for (loc, score) in scores {
                 cancel_check()?;
@@ -3844,22 +3820,13 @@ impl PersistentStore {
         match tx_overlay {
             Some(ov) => {
                 let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
-                run_on_pager(
-                    &mut reader,
-                    &entry,
-                    idx,
-                    query,
-                    mode,
-                    mvcc_overlay,
-                    cancel_check,
-                )
+                run_on_pager(&mut reader, &entry, idx, query, mvcc_overlay, cancel_check)
             }
             None => run_on_pager(
                 &mut self.pager,
                 &entry,
                 idx,
                 query,
-                mode,
                 mvcc_overlay,
                 cancel_check,
             ),

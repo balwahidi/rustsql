@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::catalog::TableSchema;
 use crate::collation::Collation;
 
 /// MySQL classic protocol field type codes verified against MySQL 8.4.9 in Wave A E01.
@@ -621,11 +622,25 @@ pub struct ColumnMeta {
 }
 
 /// Attributes of a table column that `INFORMATION_SCHEMA` shows for the column of a view, too.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnSource {
     pub comment: String,
     /// The collation of a column whose character set is not `utf8mb4` or `binary`.
     pub legacy_collation: Option<&'static str>,
+    /// Set if the table has a full-text index.
+    pub searched: Option<Arc<SearchedColumn>>,
+}
+
+/// The text column of a table with a full-text index that a column of a view, a derived table or a
+/// CTE is, so that `MATCH` can search it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchedColumn {
+    pub db: Option<String>,
+    pub table: String,
+    pub schema: Arc<TableSchema>,
+    pub column: usize,
+    /// Which table it was, from the inside out: where the columns of the table begin in the rows.
+    pub places: Vec<usize>,
 }
 
 impl PartialEq for ColumnMeta {

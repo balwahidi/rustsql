@@ -215,7 +215,7 @@ pub(crate) fn fill_default_exprs(
         .any(|&index| schema.columns[index].is_generated())
     {
         // The row is not complete: an error here is one of the values that are still missing.
-        let _ = preview_generated_columns(schema, row, ctx.config);
+        let _ = preview_generated_columns(schema, None, row, ctx.config);
     }
     for (index, column) in columns() {
         if let Some((_, time)) = times.iter_mut().find(|(at, _)| *at == index) {
