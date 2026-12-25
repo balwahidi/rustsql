@@ -160,9 +160,9 @@ pub(crate) use self::default_exprs::{
 };
 pub(crate) use self::stored_exprs::{
     RowSettings, check_index_parts, compute_added_column, compute_altered_columns,
-    compute_generated_columns, compute_inserted_columns, eval_index_expr_value, index_expr_type,
-    index_row, materialize_virtual_columns_storage, preview_generated_columns, row_to_storage,
-    rows_are_in_stored_form, session_row,
+    compute_generated_columns, compute_inserted_columns, compute_updated_columns,
+    eval_index_expr_value, index_expr_type, index_row, materialize_virtual_columns_storage,
+    preview_generated_columns, row_to_storage, rows_are_in_stored_form, session_row,
 };
 use join_pipeline::{CollectSink, GroupSink, JoinEnv, JoinQuery, ProjectSink, run_join};
 

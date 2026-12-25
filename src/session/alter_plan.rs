@@ -601,6 +601,17 @@ pub(crate) fn plan_alter<'a>(
     })
 }
 
+/// Whether MySQL would write the table again for `action` alone.
+pub(crate) fn copies_rows(
+    schema: &TableSchema,
+    action: &AlterTableAction<'_>,
+    config: &SessionConfig,
+) -> bool {
+    let actions = std::slice::from_ref(action);
+    let work = Work::of(schema, actions, config);
+    work.and_then(|work| work.check(actions)).unwrap_or(true)
+}
+
 /// What `ADD COLUMN ... NOT NULL` without a default gives the rows that are there already.
 pub(crate) fn implicit_default(column: &ColumnDef) -> Result<Value, SqlError> {
     Ok(match column.col_type {

@@ -81,6 +81,7 @@ macro_rules! answers {
 }
 
 answers! {
+    clipped_generated_values
     fractions_in_indexes
     tables_from_generated_columns
 }

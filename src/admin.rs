@@ -3072,6 +3072,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     &sim_all_tables,
                     sim_rows.clone(),
                     0,
+                    crate::session::copies_rows(&sim_schema, action, eval_ctx.config),
                     eval_ctx,
                 ) {
                     Ok((new_schema, new_rows, _, _)) => {
@@ -3135,6 +3136,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     &sim_all_tables,
                     sim_rows.clone(),
                     0,
+                    crate::session::copies_rows(&sim_schema, action, eval_ctx.config),
                     eval_ctx,
                 ) {
                     Ok((new_schema, new_rows, _, col_rename)) => {

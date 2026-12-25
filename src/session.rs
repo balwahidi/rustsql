@@ -76,7 +76,8 @@ mod ignored_rows;
 mod load_rows;
 mod locked_views;
 pub(crate) use alter_plan::{
-    check_dependencies, implicit_default, in_session_zone, number_rows, plan_alter, stored_backfill,
+    check_dependencies, copies_rows, implicit_default, in_session_zone, number_rows, plan_alter,
+    stored_backfill,
 };
 mod key_text;
 mod lock_alias;
@@ -134,13 +135,13 @@ use crate::exec::{
     TextRows, TriggerRowCtx, VirtualSchemas, assign_query_rows, assigned_value,
     canonicalize_check_constraint_sql, check_constraint_references_column, check_index_parts,
     classify_param_shapes, client_rows, coerce_dml, coerce_for_column, compute_altered_columns,
-    compute_generated_columns, compute_inserted_columns, eval_check_constraints,
-    eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
-    eval_scoped_expr, eval_single_table_expr, eval_single_table_expr_with_alias,
-    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
-    eval_upsert_expr, eval_view_check_options, eval_view_check_options_with_store,
-    execute_explain_with_options, execute_query_body, execute_select,
-    execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    compute_generated_columns, compute_inserted_columns, compute_updated_columns,
+    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
+    eval_scalar_expr_with_store, eval_scoped_expr, eval_single_table_expr,
+    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
+    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
+    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, omitted_default, plan_dml_row_ranges,
@@ -14822,6 +14823,7 @@ impl Session {
                         &single_table_scope(&meta.schema, None, ctx),
                         &target_cols,
                         &stmt.assignments,
+                        &old_row,
                         &mut new_row,
                         1,
                         ctx,
@@ -22783,6 +22785,7 @@ pub(crate) fn plan_modify_or_change_column(
     all_tables: &[(String, TableSchema)],
     existing_rows: Vec<Vec<Value>>,
     existing_next_auto_inc: u64,
+    copies: bool,
     ctx: EvalCtx<'_>,
 ) -> Result<ModifyPlanResult, SqlError> {
     let old_name = old_name_ident.name.as_ref();
@@ -23131,7 +23134,7 @@ pub(crate) fn plan_modify_or_change_column(
                 )?;
             }
             if new_schema.has_generated_column() {
-                compute_altered_columns(&new_schema, row, ctx.config)?;
+                compute_altered_columns(&new_schema, row, copies, ctx.config)?;
             }
             eval_check_constraints(&new_schema, row, ctx, None)
         })?;
@@ -23417,6 +23420,7 @@ fn exec_alter_table_persistent(
             target_db,
             storage_key,
             action,
+            plan.copies,
             ctx,
             user_filter,
         )?;
@@ -23469,6 +23473,7 @@ fn exec_alter_table_action_persistent(
     target_db: String,
     storage_key: String,
     action: &AlterTableAction<'_>,
+    copies: bool,
     ctx: EvalCtx<'_>,
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<(u64, String, String), SqlError> {
@@ -23888,6 +23893,7 @@ fn exec_alter_table_action_persistent(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -23942,6 +23948,7 @@ fn exec_alter_table_action_persistent(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -24309,6 +24316,7 @@ fn exec_alter_table_in_memory(
             target_db.clone(),
             storage_key.clone(),
             action,
+            plan.copies,
             ctx,
             user_filter,
         ) {
@@ -24373,6 +24381,7 @@ fn exec_alter_table_action_in_memory(
     target_db: String,
     storage_key: String,
     action: &AlterTableAction<'_>,
+    copies: bool,
     ctx: EvalCtx<'_>,
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<(u64, String, String), SqlError> {
@@ -24824,6 +24833,7 @@ fn exec_alter_table_action_in_memory(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -24873,6 +24883,7 @@ fn exec_alter_table_action_in_memory(
                     &all_tables,
                     existing_rows,
                     existing_next_auto_inc,
+                    copies,
                     ctx,
                 )?;
                 if ctx.config.foreign_key_checks {
@@ -25461,7 +25472,12 @@ fn plan_update_with_fks_in_memory(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
+                                compute_generated_columns(
+                                    child_schema,
+                                    &cur_row,
+                                    &mut next_row,
+                                    ctx.config,
+                                )?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid = (child_table.layout_mode == TableLayoutMode::RowId)
                                     .then_some(1u64);
@@ -25796,7 +25812,12 @@ fn plan_update_with_fks_persistent(
                                 }
                             }
                             if next_row != cur_row {
-                                compute_generated_columns(child_schema, &mut next_row, ctx.config)?;
+                                compute_generated_columns(
+                                    child_schema,
+                                    &cur_row,
+                                    &mut next_row,
+                                    ctx.config,
+                                )?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid =
                                     (*child_layout == TableLayoutMode::RowId).then_some(1u64);
@@ -26222,7 +26243,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, nrow, ctx.config)?;
+                compute_generated_columns(&tbl.schema, orow, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -26388,6 +26409,7 @@ fn plan_multi_delete_with_fks_in_memory(
                                 if gc_schema.has_generated_column() {
                                     compute_generated_columns(
                                         gc_schema,
+                                        &cur_row,
                                         &mut next_row,
                                         ctx.config,
                                     )?;
@@ -26433,7 +26455,7 @@ fn plan_multi_delete_with_fks_in_memory(
                 continue;
             }
             if tbl.schema.has_generated_column() {
-                compute_generated_columns(&tbl.schema, &mut new_row, ctx.config)?;
+                compute_generated_columns(&tbl.schema, &old_row, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(&tbl.schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(&tbl.schema, &old_row).map_err(SqlError::from)?;
@@ -26714,7 +26736,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
+                compute_generated_columns(tbl_schema, orow, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -26896,6 +26918,7 @@ fn plan_multi_delete_with_fks_persistent(
                                 if gc_schema.has_generated_column() {
                                     compute_generated_columns(
                                         gc_schema,
+                                        &cur_row,
                                         &mut next_row,
                                         ctx.config,
                                     )?;
@@ -26947,7 +26970,7 @@ fn plan_multi_delete_with_fks_persistent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
+                compute_generated_columns(tbl_schema, &old_row, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
@@ -27446,7 +27469,7 @@ fn compute_upsert_updated_row(
         ctx,
     );
     if schema.has_generated_column() {
-        compute_generated_columns(schema, &mut updated_row, ctx.config)?;
+        compute_inserted_columns(schema, &mut updated_row, ctx.config)?;
     }
     check_index_parts(schema, &updated_row, ctx.config)?;
     // Validate secondary index key sizes on updated_row upfront before mutating anything.
@@ -30614,6 +30637,7 @@ fn apply_set_assignments(
     scope: &QueryScope,
     target_cols: &[usize],
     assignments: &[crate::ast::Assignment<'_>],
+    old: &[Value],
     row: &mut [Value],
     row_num: usize,
     ctx: EvalCtx<'_>,
@@ -30621,11 +30645,6 @@ fn apply_set_assignments(
     mut subquery: Option<&mut SetSubquery<'_>>,
 ) -> Result<(), SqlError> {
     let _env = crate::stmt_env::enter_set();
-    let before = schema
-        .columns
-        .iter()
-        .any(ColumnDef::on_update_now)
-        .then(|| row.to_vec());
     for (i, (&col_idx, assign)) in target_cols.iter().zip(assignments).enumerate() {
         // Only `DEFAULT` may name a generated column; it is computed below.
         if schema.columns[col_idx].is_generated() {
@@ -30656,11 +30675,10 @@ fn apply_set_assignments(
             )?
         };
     }
-    if let Some(before) = before {
-        stamp_on_update(schema, &before, row, |c| target_cols.contains(&c), ctx);
-    }
+    stamp_on_update(schema, old, row, |c| target_cols.contains(&c), ctx);
     if schema.has_generated_column() {
-        compute_generated_columns(schema, row, ctx.config)?;
+        let is_set = |c| target_cols.contains(&c);
+        compute_updated_columns(schema, old, row, &is_set, ctx.config)?;
     }
     check_index_parts(schema, row, ctx.config)?;
     Ok(())
@@ -30711,6 +30729,7 @@ fn prepare_updates(
             &scope,
             &target_cols,
             &stmt.assignments,
+            &old_row,
             &mut new_row,
             i + 1,
             ctx,
@@ -34664,6 +34683,7 @@ fn exec_update_concurrent(
                             &scope,
                             &target_cols,
                             &stmt.assignments,
+                            &old_row,
                             &mut new_row,
                             i + 1,
                             ctx,
@@ -34698,6 +34718,7 @@ fn exec_update_concurrent(
                             &scope,
                             &target_cols,
                             &stmt.assignments,
+                            &old_row,
                             &mut new_row,
                             first + i + 1,
                             ctx,
@@ -35872,6 +35893,7 @@ fn plan_and_lock_update_fks_concurrent(
                                     if next_row != cur_row {
                                         compute_generated_columns(
                                             child_schema,
+                                            &cur_row,
                                             &mut next_row,
                                             ctx.config,
                                         )?;
@@ -36468,7 +36490,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, nrow, ctx.config)?;
+                compute_generated_columns(tbl_schema, orow, nrow, ctx.config)?;
             }
             deltas.push((orow.clone(), nrow.clone()));
         }
@@ -36663,6 +36685,7 @@ fn plan_multi_delete_with_fks_concurrent(
                                 if gc_schema.has_generated_column() {
                                     compute_generated_columns(
                                         gc_schema,
+                                        &cur_row,
                                         &mut next_row,
                                         ctx.config,
                                     )?;
@@ -36710,7 +36733,7 @@ fn plan_multi_delete_with_fks_concurrent(
                 continue;
             }
             if tbl_schema.has_generated_column() {
-                compute_generated_columns(tbl_schema, &mut new_row, ctx.config)?;
+                compute_generated_columns(tbl_schema, &old_row, &mut new_row, ctx.config)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             if tbl_schema.has_pk() {
@@ -37510,7 +37533,14 @@ fn evaluate_multi_update_rows(
                 ctx,
             );
             if bt.schema.has_generated_column() {
-                compute_generated_columns(&bt.schema, &mut slot_new, ctx.config)?;
+                let is_set = |c| targets.contains(&(slot_idx, c));
+                compute_updated_columns(
+                    &bt.schema,
+                    &before_slot,
+                    &mut slot_new,
+                    &is_set,
+                    ctx.config,
+                )?;
                 for (other_idx, other_bt) in scope.tables.iter().enumerate() {
                     if other_bt.table_name == bt.table_name
                         && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
@@ -37687,7 +37717,7 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(&child_schema, &mut new_row, ctx.config)?;
+                    compute_generated_columns(&child_schema, &old_row, &mut new_row, ctx.config)?;
                     eval_check_constraints(&child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(&child_schema, &old_row).map_err(SqlError::from)?;
@@ -38017,7 +38047,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     if new_row == old_row {
                         continue;
                     }
-                    compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
+                    compute_generated_columns(child_schema, &old_row, &mut new_row, ctx.config)?;
                     eval_check_constraints(child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(child_schema, &old_row).map_err(SqlError::from)?;
@@ -38425,7 +38455,12 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                 if new_row == old_row {
                                     continue;
                                 }
-                                compute_generated_columns(child_schema, &mut new_row, ctx.config)?;
+                                compute_generated_columns(
+                                    child_schema,
+                                    &old_row,
+                                    &mut new_row,
+                                    ctx.config,
+                                )?;
                                 eval_check_constraints(child_schema, &new_row, ctx, None)?;
                                 let new_ck = if child_schema.has_pk() {
                                     encode_raw_pk(child_schema, &new_row)
@@ -41761,7 +41796,9 @@ impl Session {
             && let Some(row) = new_row.as_mut()
         {
             let mut computed = row.clone();
-            if preview_generated_columns(schema, &mut computed, &self.config).is_ok() {
+            if preview_generated_columns(schema, old_row.as_deref(), &mut computed, &self.config)
+                .is_ok()
+            {
                 *row = computed;
             }
         }
@@ -42727,7 +42764,7 @@ impl Session {
         view_checks: &[(String, String, Expr<'static>)],
     ) -> Result<(bool, Vec<Value>), SqlError> {
         if schema.has_generated_column() {
-            compute_generated_columns(schema, &mut new_row, &self.config)?;
+            compute_generated_columns(schema, &old_row, &mut new_row, &self.config)?;
         }
         check_index_parts(schema, &new_row, &self.config)?;
         for (cidx, col) in schema.columns.iter().enumerate() {
@@ -43340,7 +43377,7 @@ impl Session {
             }
         }
         if schema.has_generated_column() {
-            preview_generated_columns(schema, &mut new_row, &self.config)?;
+            preview_generated_columns(schema, None, &mut new_row, &self.config)?;
         }
         Ok((outcome, new_row))
     }
@@ -43620,7 +43657,7 @@ impl Session {
                     }
                     if schema.has_generated_column()
                         && let Err(e) =
-                            preview_generated_columns(&schema, &mut probe_row, &sess.config)
+                            preview_generated_columns(&schema, None, &mut probe_row, &sess.config)
                     {
                         if eff_stmt.mode == InsertMode::Ignore && is_ignorable_dml_constraint(&e) {
                             warnings.push(warning_from_error(e));
