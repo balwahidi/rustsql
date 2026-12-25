@@ -9,6 +9,8 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 ### Upgrading
 - Expressions with `LOCATE`, `INSTR`, `POSITION`, `LIKE`, `IF`/`CASE` and times now give MySQL's results. Indexes on expressions and `VIRTUAL` columns made by an older version are therefore built again once, at the first start (or when a replica is promoted). That start takes longer on large tables, and older versions cannot open the database afterwards. Databases without such indexes are not changed.
 - Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose keys in a primary key or a unique index have become equal are all kept, and the log has a warning for each such table; so are rows whose primary key is now too long. Another index whose keys are now too long is dropped, a unique one too, and the log has an error for it. **Look at the log after the first start.** A dump of a table with equal keys cannot be imported until they are changed.
+- **Foreign keys** need a unique key in the parent table (6125), unless `restrict_fk_on_non_standard_key` is 0, and get an index of their own. `REFERENCES` behind a single column no longer makes a foreign key, as in MySQL; those that exist stay.
+- `INSERT ... VALUES` without a list of columns no longer computes the default of an `INVISIBLE` column.
 - `STORED` generated columns keep the values that the older version computed until the row is updated.
 - Backups are now written in format 4, which older versions cannot restore. Older backups can still be restored.
 - Upgrade the replicas first, then the primary. For this version a replica waits until its primary is upgraded too, and says so in `Last_Error` and the log.
@@ -23,6 +25,8 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - **Network:** `--bind-address` with TLS required beyond the loopback interface unless plaintext is allowed on purpose, IPv6, client certificates, and hosts in account names.
 - **SQL:** temporary tables, invisible columns, triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
 - **SQL that MySQL 8.4 has:** writing through views, subqueries in `ON DUPLICATE KEY UPDATE`, `FOR UPDATE` and `FOR SHARE` on views and with `OF`, `NOWAIT` and `SKIP LOCKED`, `DEFAULT (expr)` over other columns, `CHECK ... NOT ENFORCED`, and index keys of up to 3,072 bytes.
+- **Keys:** `PRIMARY KEY` over a prefix, `ALTER INDEX ... VISIBLE | INVISIBLE`, foreign keys on `ENUM`, `SET`, `BINARY` and `DECIMAL`, and `ON DELETE | UPDATE SET DEFAULT`.
+- **Character sets:** databases with `latin1`, `ascii` or `utf8mb3`, which their tables inherit, and `COLLATE` with their collations in expressions. Older versions cannot open a database that has one; those made with `utf8mb3` before stay `utf8mb4`.
 - `DECIMAL` with up to 65 digits, 30 of them after the point.
 - **Functions:** `ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, `GTID_SUBSET` and `GTID_SUBTRACT`, lookahead, lookbehind and back references in `REGEXP`, `default_week_format`, `SQL_CALC_FOUND_ROWS` with `UNION`, and the ODBC forms `{d '...'}` and `{fn ...}`.
 - **Accounts:** the privileges of MySQL 8.4 down to single columns, `SET PASSWORD`, expired passwords, locked accounts and `SHOW CREATE USER`.
@@ -69,6 +73,8 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - Types, scales and overflow errors of `DECIMAL` results, `AVG` of a wide `DECIMAL`, and `IF` and `UNION` of times and dates.
 - Comments, character sets and collations are listed as in MySQL, and `SHOW INDEX` uses MySQL's order.
 - `IF` and `CASE` that give a number next to a date lost rows, and so did `BETWEEN` on a `YEAR` column with a year of two digits.
+- `_latin1 x'..'`, `CONVERT(... USING latin1)` and `UPPER` and `LOWER` of `latin1` texts. A column with `CHARACTER SET utf8mb4` in a `latin1` table refused characters that it should hold.
+- Error 1146 names the database of the table.
 - Settings that are out of range are cut to it with a warning.
 - `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
 - `LOAD DATA LOCAL` treats bad values like `IGNORE`, and a failed `LOAD DATA` leaves user variables as they are.

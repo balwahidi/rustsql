@@ -67,6 +67,14 @@ report and notes on how the code works are in `docs/audit/`.
   must also be in `CATALOG_SECTIONS` (`src/storage/build_format.rs`).
 - **Long keys.** A B+ tree page holds up to 3,900 bytes of a key, the rest is a tail outside of it; a key
   has at most 7,168 bytes. Pages with tails carry leaf flag 2 or the internal bit `0x8000`.
+- **Later catalog sections.** `0x0200` holds flags of indexes (`src/storage/index_flags.rs`: invisible, generated and
+  `PRIMARY`), `0x0400` the character sets of databases; older versions refuse both. The next free one is
+  `0x0800`. A primary key with a prefix is a heap with a unique index named `PRIMARY` at position 0: ask
+  `has_primary_key()`, `in_primary_key()` and `is_primary()`. `SET DEFAULT` of a foreign key is rule 5.
+- **`CREATE INDEX` and `DROP INDEX`** run as `ALTER TABLE` (`alter_copy.rs`, `alter_trial.rs`). A dump writes all
+  keys inside `CREATE TABLE`.
+- **Before `TEXT_KEY_REVISION` is raised again,** keep primary keys with a prefix whose keys got too long:
+  `rebuild_tree` would drop them.
 - **Text keys.** When a collation sorts differently, raise `TEXT_KEY_REVISION` (catalog section `0x0100`);
   all text keys are then built again at the first start (`src/storage/index_rebuild.rs`).
 - **Computed index keys** (decided by the owner): when a fix gives an expression another result, raise
@@ -123,6 +131,15 @@ report and notes on how the code works are in `docs/audit/`.
 - `UPDATE ... JOIN` with several matches for a row can take another match than MySQL.
 - `CREATE TABLE ... SELECT` of a long `GROUP_CONCAT` or XML gives `text` or `blob`, not the longer types.
 - `REGEXP` has no `\X`, `\N{}` or `(?w)`. `DECIMAL` results above 67 digits and literals of 68 to 81 digits.
+
+- Messages and warnings of DDL: 3144 for 3140 or 3156, 1264 for 1292, 1146 for 1049 or 1109 in a few places;
+  warnings 124, 1356 and 1831 are missing; `COLUMN_DEFAULT` of view columns is `NULL`.
+- 18 of 743 strict conversions of `ALTER TABLE` differ, such as `DOUBLE` to `TIME` or text to `BIT`.
+- Foreign keys over columns that differ in the scale of a `DECIMAL`, the length of a `BIT`, or `DATETIME` and
+  `TIMESTAMP` are accepted (MySQL: 3780). Zero dates and `SET_VAR` hints are not supported, and the planner
+  does not use indexes over a prefix.
+- Character sets: others than `utf8mb4`, `utf8mb3`, `ascii`, `latin1` and `binary` give 1115; texts of the
+  smaller ones compare with the nearest collation of `utf8mb4`, and `LENGTH` counts their bytes in UTF-8.
 
 ## Not a problem
 
