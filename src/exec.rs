@@ -14642,28 +14642,54 @@ fn is_between<'a>(
         conform((target, &mut v), (high, &mut hi));
     } else {
         times_of_parameters([(target, &mut v), (low, &mut lo), (high, &mut hi)]);
-        let mut kinds = convert::Kinds::default();
-        for (operand, value) in [(target, &v), (low, &lo), (high, &hi)] {
-            if !matches!(value, EvalValue::Null) {
-                // A hexadecimal literal is a string here.
-                kinds.add(value);
-            } else if !is_null_of_no_type(operand, params)
-                && let Ok((col, _)) = type_of(operand)
-            {
-                kinds.add_type(col);
+        let kinds_of = |operands: [(&Expr<'_>, &EvalValue<'_>); 3]| {
+            let mut kinds = convert::Kinds::default();
+            for (operand, value) in operands {
+                if !matches!(value, EvalValue::Null) {
+                    // A hexadecimal literal is a string here.
+                    kinds.add(value);
+                } else if !is_null_of_no_type(operand, params)
+                    && let Ok((col, _)) = type_of(operand)
+                {
+                    kinds.add_type(col);
+                }
+            }
+            kinds
+        };
+        let mut kinds = kinds_of([(target, &v), (low, &lo), (high, &hi)]);
+        // A column reads a constant bound as a value of its own type also if the other bound is no
+        // constant.
+        if matches!(target.kind, ExprKind::Column { .. }) {
+            let of_column = |bound: &Expr<'_>, value: &EvalValue<'a>| {
+                if expr_has_any_column(bound) {
+                    None
+                } else {
+                    convert::read_as_column(value, &v)
+                }
+            };
+            let (as_low, as_high) = (of_column(low, &lo), of_column(high, &hi));
+            let is_text = |value: &EvalValue<'_>| matches!(value, EvalValue::Text(_));
+            let operands = [
+                (target, &v),
+                (low, as_low.as_ref().unwrap_or(&lo)),
+                (high, as_high.as_ref().unwrap_or(&hi)),
+            ];
+            let read = kinds_of(operands);
+            // Dates and times then compare as such. Next to other values a date in a string is the
+            // number of its digits.
+            if read.are_moments() && kinds.read_constants() || matches!(v, EvalValue::Year(_)) {
+                kinds = read;
+                lo = as_low.unwrap_or(lo);
+                hi = as_high.unwrap_or(hi);
+            } else if kinds.has_number() && !matches!(v, EvalValue::Time(_)) {
+                lo = as_low.filter(|_| is_text(&lo)).unwrap_or(lo);
+                hi = as_high.filter(|_| is_text(&hi)).unwrap_or(hi);
             }
         }
         if kinds.has_number() {
             v = convert::operand_number(target, v);
             lo = convert::operand_number(low, lo);
             hi = convert::operand_number(high, hi);
-            if matches!(target.kind, ExprKind::Column { .. }) {
-                for (bound, value) in [(low, &mut lo), (high, &mut hi)] {
-                    if !expr_has_any_column(bound) {
-                        convert::read_as_date(value, &v);
-                    }
-                }
-            }
         }
         convert::between_operands([&mut v, &mut lo, &mut hi], kinds, ctx, span)?;
     }

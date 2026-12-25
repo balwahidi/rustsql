@@ -184,6 +184,7 @@ answers! {
     collations
     created_decimals
     created_types
+    dates_beside_numbers
     decimal_columns
     decimal_indexes
     decimals

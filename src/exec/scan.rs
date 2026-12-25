@@ -2681,6 +2681,9 @@ impl<'c> Compiler<'c> {
                     self.convert_constant(low_expr, &mut low, &value);
                     self.convert_constant(high_expr, &mut high, &value);
                     Some(false)
+                } else if self.column_type(&value) == Some(ColumnType::Year) {
+                    // A bound that is a constant is still read as a year.
+                    Some(true)
                 } else {
                     self.are_mixed_kinds(&[&value, &low, &high])
                 };
