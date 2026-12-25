@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
@@ -4493,6 +4494,8 @@ pub struct SharedCatalog {
     checkpoint_gate: Arc<SchemaLock>,
     /// Held for a whole checkpoint, also the part before it takes `checkpoint_gate`.
     checkpoint_running: Arc<Mutex<()>>,
+    /// When the disk was too full for a checkpoint the last time, if none has succeeded since.
+    disk_full_at: Arc<Mutex<Option<Instant>>>,
     write_gate: Arc<WriteGate>,
     lock_mgr: Arc<RowLockManager>,
     mvcc: Arc<MvccVersionStore>,
@@ -4566,6 +4569,7 @@ impl SharedCatalog {
             schema_lock: Arc::new(SchemaLock::new()),
             checkpoint_gate: Arc::new(SchemaLock::new()),
             checkpoint_running: Arc::default(),
+            disk_full_at: Arc::default(),
             write_gate,
             lock_mgr: Arc::new(RowLockManager::new()),
             mvcc: Arc::new(MvccVersionStore::new()),
@@ -5130,9 +5134,17 @@ impl SharedCatalog {
     /// Best-effort non-overlapping auto-checkpoint triggered when WAL crosses threshold or cache
     /// dirty pressure exceeds 75%.
     pub fn try_checkpoint(&self) -> Result<(), StorageError> {
+        /// Not every commit has to find out that the disk is still full.
+        const RETRY_AFTER: Duration = Duration::from_secs(5);
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
         };
+        if self
+            .disk_full_at()
+            .is_some_and(|at| at.elapsed() < RETRY_AFTER)
+        {
+            return Ok(());
+        }
         let Some(_cp_guard) = wal.try_begin_checkpoint() else {
             return Ok(());
         };
@@ -5154,7 +5166,14 @@ impl SharedCatalog {
         self.run_checkpoint(wal).inspect_err(log_checkpoint_failure)
     }
 
-    /// A checkpoint that fails or panics half-way leaves the store halted.
+    fn disk_full_at(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.disk_full_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A checkpoint that fails or panics half-way leaves the store halted, unless the disk was full
+    /// before anything depended on it: the log goes on, and a later checkpoint writes the same pages.
     fn run_checkpoint(&self, wal: &Arc<WalCoordinator>) -> Result<(), StorageError> {
         let _running = self
             .checkpoint_running
@@ -5162,7 +5181,14 @@ impl SharedCatalog {
             .unwrap_or_else(PoisonError::into_inner);
         let ran = catch_unwind(AssertUnwindSafe(|| self.run_checkpoint_inner(wal)));
         let err = match ran {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(())) => {
+                *self.disk_full_at() = None;
+                return Ok(());
+            }
+            Ok(Err(err @ StorageError::DiskFull(_))) => {
+                *self.disk_full_at() = Some(Instant::now());
+                return Err(err);
+            }
             Ok(Err(err)) => err,
             Err(panic) => StorageError::Io(std::io::Error::other(format!(
                 "the checkpoint panicked: {}",
@@ -5218,7 +5244,11 @@ impl SharedCatalog {
             None => CheckpointFlush::Clean,
         };
         if let CheckpointFlush::Write(flush) = flush {
-            self.write_flush(flush)?;
+            self.write_flush(flush).map_err(|err| match err {
+                // The log already says that there was a checkpoint.
+                StorageError::DiskFull(reason) => StorageError::Io(std::io::Error::other(reason)),
+                err => err,
+            })?;
         }
         wal.finish_checkpoint_recycle(prep)?;
         if let Some(store) = self.lock().persistent_store_mut() {
@@ -5229,11 +5259,15 @@ impl SharedCatalog {
 
     /// Writes and syncs pages while other sessions read, and commit if they may.
     fn write_flush(&self, mut flush: PageFlush) -> Result<(), StorageError> {
-        flush.write()?;
+        let written = flush.write();
         if let Some(store) = self.lock().persistent_store_mut() {
-            store.finish_flush(&flush);
+            match &written {
+                Ok(()) => store.finish_flush(&flush),
+                Err(StorageError::DiskFull(_)) => store.cancel_flush(&flush),
+                Err(_) => {}
+            }
         }
-        Ok(())
+        written
     }
 
     pub fn flush(&self) -> Result<(), SqlError> {

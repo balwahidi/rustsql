@@ -26867,6 +26867,7 @@ pub fn try_execute_select_wire_text(
         _ => return Ok(None),
     };
 
+    let mut in_index_order = false;
     let (order_specs, prefix_group_limit): (Vec<(usize, SortDirection)>, bool) = if range_plan
         .is_unique_const
     {
@@ -26882,6 +26883,7 @@ pub fn try_execute_select_wire_text(
             ctx,
             params,
         )?;
+        in_index_order = mode != BaseScanOrderMode::None && !stmt.order_by.is_empty();
         match mode {
             BaseScanOrderMode::ExactOrder => (Vec::new(), false),
             BaseScanOrderMode::PrefixTieGroup => {
@@ -26921,9 +26923,13 @@ pub fn try_execute_select_wire_text(
             &order_specs,
             limit_offset,
             prefix_group_limit,
+            in_index_order,
         )
         .map_err(SqlError::from)?;
     ctx.check_cancelled()?;
+    let Some(batch) = batch else {
+        return Ok(None);
+    };
     let columns: Vec<ColumnMeta> = expanded.into_iter().map(|it| it.meta).collect();
     Ok(Some((columns, batch)))
 }
@@ -28080,6 +28086,7 @@ fn execute_select_for(
     let reduced = unused_columns::without_unused_columns(store, stmt, ctx, params, ctes, depth);
     let stmt = reduced.as_ref().unwrap_or(stmt);
     let mut joined_rows = JoinedRows::MayReduce;
+    let mut index_order = IndexOrder::Trusted;
     let warnings = Warnings::so_far(ctx);
     loop {
         let found = execute_select_once(
@@ -28094,11 +28101,15 @@ fn execute_select_for(
             telemetry.as_deref_mut(),
             wanted,
             &mut joined_rows,
+            &mut index_order,
         )?;
-        if joined_rows != JoinedRows::CannotReduce {
+        if joined_rows == JoinedRows::CannotReduce {
+            joined_rows = JoinedRows::Keep;
+        } else if index_order == IndexOrder::Broken {
+            index_order = IndexOrder::Unused;
+        } else {
             return Ok(found);
         }
-        joined_rows = JoinedRows::Keep;
         warnings.forget_later(ctx);
         if let Some(telemetry) = telemetry.as_deref_mut() {
             *telemetry = QueryExecTelemetry::default();
@@ -28201,6 +28212,15 @@ enum JoinedRows {
     Keep,
 }
 
+/// Whether rows are taken in the order of an index where that saves sorting them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexOrder {
+    Trusted,
+    /// That was tried, and a text with a shortened key came up, which has no place in the order.
+    Broken,
+    Unused,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_select_once(
     store: &mut QueryStore<'_>,
@@ -28214,6 +28234,7 @@ fn execute_select_once(
     mut telemetry: Option<&mut QueryExecTelemetry>,
     wanted: Option<&WantedRows<'_>>,
     joined_rows: &mut JoinedRows,
+    index_order: &mut IndexOrder,
 ) -> Result<QueryRows, SqlError> {
     // Stage 7: check cancellation / deadline before starting query work.
     ctx.check_cancelled()?;
@@ -28587,7 +28608,7 @@ fn execute_select_once(
         params,
         depth,
     )?;
-    if outer_ctx.is_none() && !exists_early_stop {
+    if outer_ctx.is_none() && !exists_early_stop && *index_order == IndexOrder::Trusted {
         first_rows::plan_first_rows(store, stmt, &expanded, &mut plan, ctx, params)?;
     }
     // An aggregate of an enclosing query, or in a subquery, needs the rows of the group.
@@ -28623,6 +28644,7 @@ fn execute_select_once(
     };
     if outer_ctx.is_none()
         && !exists_early_stop
+        && *index_order == IndexOrder::Trusted
         && let Some(rows) =
             ordered::try_select(store, &select, telemetry.as_deref_mut(), t_query_start)?
     {
@@ -28695,7 +28717,7 @@ fn execute_select_once(
 
     // Check if single-table index-ordered LIMIT pushdown is exact (`ExactOrder`) or can stop after
     // completing the `LIMIT`-th row's leading-column tie group (`PrefixTieGroup`) before Step 4 sort.
-    let base_order_mode = if base_bt.is_user_table()
+    let mut base_order_mode = if base_bt.is_user_table()
         && stmt.joins.is_empty()
         && !plan.has_group_or_agg
         && !plan.has_window
@@ -28715,6 +28737,22 @@ fn execute_select_once(
     } else {
         BaseScanOrderMode::None
     };
+    // With a LIMIT the rows are looked at before they are used. Otherwise they are not kept.
+    let mut long_texts = Vec::new();
+    if base_order_mode != BaseScanOrderMode::None && !exists_early_stop {
+        long_texts = order_by_long_texts(
+            base_bt,
+            &plan.base.method,
+            &stmt.order_by,
+            &plan.scope,
+            &aliases,
+        );
+        if !long_texts.is_empty()
+            && (resolved_limit.is_none() || *index_order != IndexOrder::Trusted)
+        {
+            base_order_mode = BaseScanOrderMode::None;
+        }
+    }
 
     // Split top-level AND conjuncts of WHERE BEFORE scanning so simple `IS [NOT] NULL` filters,
     // base-table-only predicates, and (for pure INNER joins) inner-table-only predicates push down
@@ -28870,7 +28908,12 @@ fn execute_select_once(
             &plan.scope,
             &aliases,
             true,
-        );
+        )
+        && base_bt
+            .schema
+            .pk_index
+            .map(|pk| &base_bt.schema.columns[pk])
+            .is_some_and(|pk| !text_key::can_shorten(pk.col_type, pk.collation));
     // For a single-table exact/tie-group query, push LIMIT into the base B+ tree scan.
     let mut base_pushdown_limit = if query_has_user_var_assign || has_lateral_join {
         None
@@ -29070,6 +29113,18 @@ fn execute_select_once(
                 base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
                 ctx,
             )?;
+            if base_order_mode != BaseScanOrderMode::None
+                && !long_texts.is_empty()
+                && may_misplace(&combined_rows, &long_texts, &plan.scope, ctx, params)?
+            {
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
             let mut memory = memory_charge(ctx);
             memory.rows(&combined_rows)?;
             _joined_memory = Some(memory);
@@ -29178,6 +29233,7 @@ fn execute_select_once(
             params,
             scope: &plan.scope,
             ticks: 0,
+            misplaced: false,
         };
         let group_plan = if row_by_row && folds_aggregates && *joined_rows == JoinedRows::MayReduce
         {
@@ -29202,13 +29258,24 @@ fn execute_select_once(
         t_top = collect_timing.then(Instant::now);
         if let Some(group_plan) = &group_plan {
             let mut sink = GroupSink::new(group_plan, stmt, &expanded, row_env);
-            run_join(
+            let joined = run_join(
                 &mut env,
                 &query,
                 source,
                 &mut sink,
                 telemetry.as_deref_mut(),
-            )?;
+            );
+            if env.misplaced {
+                drop(sink);
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
+            joined?;
             folded = sink.finish()?;
             if folded.is_none() {
                 *joined_rows = JoinedRows::CannotReduce;
@@ -29221,13 +29288,24 @@ fn execute_select_once(
             }
         } else if let Some(projection) = &projection {
             let mut sink = ProjectSink::new(projection, row_env);
-            run_join(
+            let joined = run_join(
                 &mut env,
                 &query,
                 source,
                 &mut sink,
                 telemetry.as_deref_mut(),
-            )?;
+            );
+            if env.misplaced {
+                drop(sink);
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
+            joined?;
             projected = sink.finish()?;
             if projected.is_none() {
                 *joined_rows = JoinedRows::CannotReduce;
@@ -29240,13 +29318,24 @@ fn execute_select_once(
             }
         } else {
             let mut sink = CollectSink::new(exists_stop_limit, ctx);
-            run_join(
+            let joined = run_join(
                 &mut env,
                 &query,
                 source,
                 &mut sink,
                 telemetry.as_deref_mut(),
-            )?;
+            );
+            if env.misplaced {
+                drop(sink);
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
+            joined?;
             let (rows, memory) = sink.finish();
             combined_rows = rows;
             _joined_memory = Some(memory);
@@ -33358,6 +33447,98 @@ fn base_scan_order_mode(
         }
         _ => Ok(BaseScanOrderMode::None),
     }
+}
+
+/// The items of `ORDER BY` whose texts can have shortened keys in the index or primary key that
+/// `method` reads, with the type of the key.
+fn order_by_long_texts<'a>(
+    bt: &BoundTable,
+    method: &AccessMethod,
+    order_by: &'a [crate::ast::OrderByItem<'a>],
+    scope: &QueryScope,
+    aliases: &AliasMap<'_>,
+) -> Vec<LongText<'a>> {
+    let computed = match method {
+        AccessMethod::SecondaryRange { idx_pos, .. } => {
+            match bt.schema.indexes[*idx_pos].key_parts.first() {
+                Some(IndexKeyPart::Expr {
+                    inferred_type,
+                    collation,
+                    ..
+                }) => Some((*inferred_type, *collation)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    order_by
+        .iter()
+        .filter_map(|item| {
+            let column = resolve_order_by_base_col(item, scope, aliases);
+            let (col_type, collation) = match (computed, column) {
+                (Some(computed), _) => computed,
+                (None, Some(col)) => {
+                    let col = &bt.schema.columns[col];
+                    (col.col_type, col.collation)
+                }
+                (None, None) => return None,
+            };
+            text_key::can_shorten(col_type, collation).then_some(LongText {
+                expr: &item.expr,
+                column: column.filter(|_| computed.is_none()),
+                col_type,
+                collation,
+            })
+        })
+        .collect()
+}
+
+/// An item of `ORDER BY`, see [`order_by_long_texts`].
+struct LongText<'a> {
+    expr: &'a Expr<'a>,
+    column: Option<usize>,
+    col_type: ColumnType,
+    collation: Collation,
+}
+
+/// Whether rows that were read in the order of an index may be out of the order of their values.
+fn may_misplace(
+    rows: &[Vec<Value>],
+    texts: &[LongText<'_>],
+    scope: &QueryScope,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<bool, SqlError> {
+    let warnings = Warnings::so_far(ctx);
+    for row in rows {
+        for text in texts {
+            let computed;
+            let value = match text.column {
+                Some(col) => &row[col],
+                None => {
+                    let value = eval_expr_inner(
+                        text.expr,
+                        Some(scope),
+                        EvalSource::Row(row),
+                        None,
+                        ctx,
+                        params,
+                        "order clause",
+                    )?;
+                    if matches!(value, EvalValue::Null) {
+                        continue;
+                    }
+                    computed = Value::Text(eval_value_text(&value).into_owned());
+                    &computed
+                }
+            };
+            if !text_key::can_bound(text.col_type, text.collation, value, None) {
+                return Ok(true);
+            }
+        }
+    }
+    warnings.forget_later(ctx);
+    Ok(false)
 }
 
 /// Detects a `LEFT JOIN ... WHERE inner.not_null_col IS NULL` anti-join term in `post_join_terms`,

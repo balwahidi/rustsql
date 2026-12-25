@@ -5,11 +5,19 @@
 //! allows ends with a hash instead. Equal texts still have equal keys, but the hash says nothing about
 //! the order, so such a text is never the end of a range. The rows of a range are all found, as both
 //! ends of it are shorter than what is left of a shortened key.
+//!
+//! Whoever takes the order of rows from their keys has to look at each key: one that is no longer than
+//! what is left of a shortened key is in its place, see [`LongTexts`]. Longer ones may have a shortened
+//! key next to them.
 
 use std::borrow::Cow;
 
 use sha2::{Digest, Sha256};
 
+use super::StorageError;
+use super::TableLayoutMode;
+use super::format::decode_index_col;
+use crate::catalog::{ColumnDef, IndexDef, TableSchema};
 use crate::collation::Collation;
 use crate::types::{ColumnType, Value};
 
@@ -85,8 +93,11 @@ fn is_ordered(collation: Collation, text: &str, chars: Option<usize>) -> bool {
     collation.is_binary()
         || chars.is_none_or(|n| {
             let kept = kept(limit(n));
-            // No character has as many as 32 bytes in its key for each of its own.
-            text.len() * 32 <= kept || escaped_len(&collation.sort_key(text)) <= kept
+            // No character has as many as 32 bytes in its key for each of its own, and one of ASCII
+            // that can be printed has up to four.
+            text.len() * 32 <= kept
+                || text.len() * 4 <= kept && text.bytes().all(|b| matches!(b, b' '..=b'~'))
+                || escaped_len(&collation.sort_key(text)) <= kept
         })
 }
 
@@ -115,6 +126,92 @@ pub(crate) fn prefix_key(
         key.truncate(start(&key, limit(n)).len());
     }
     key
+}
+
+/// How long a key of the column is at most if it is certainly in its place, as an index writes it.
+/// `None`: every key is.
+fn longest_in_place(col: &ColumnDef) -> Option<usize> {
+    can_shorten(col.col_type, col.collation)
+        .then(|| chars(col.col_type, None).map(|n| kept(limit(n))))
+        .flatten()
+}
+
+/// Whether texts of this type can have shortened keys.
+pub(crate) fn can_shorten(col_type: ColumnType, collation: Collation) -> bool {
+    !collation.is_binary() && chars(col_type, None).is_some()
+}
+
+/// Finds the keys of an index, or of a primary key, that may be out of place because a text has a
+/// shortened key.
+pub(crate) struct LongTexts<'s> {
+    schema: &'s TableSchema,
+    cols: &'s [usize],
+    /// A primary key of one column, which has nothing around it.
+    is_bare: bool,
+    /// The primary key that ends the key of an index.
+    locator: Option<usize>,
+    /// No key up to this length has a long text.
+    harmless: usize,
+}
+
+impl<'s> LongTexts<'s> {
+    /// `None` if no key of the index can be out of place.
+    pub(crate) fn of(
+        schema: &'s TableSchema,
+        layout_mode: TableLayoutMode,
+        index: Option<&'s IndexDef>,
+    ) -> Option<Self> {
+        let (cols, locator) = match index {
+            Some(index) if !index.is_plain_col_index() => return None,
+            Some(index) => (
+                index.columns.as_slice(),
+                schema
+                    .pk_index
+                    .filter(|_| layout_mode == TableLayoutMode::Clustered),
+            ),
+            None => (schema.pk_cols(), None),
+        };
+        let harmless = cols
+            .iter()
+            .copied()
+            .chain(locator)
+            .filter_map(|col| longest_in_place(&schema.columns[col]))
+            .min()?;
+        Some(Self {
+            schema,
+            cols,
+            is_bare: index.is_none() && cols.len() == 1,
+            locator,
+            harmless,
+        })
+    }
+
+    /// Whether another key may be on the wrong side of this one.
+    pub(crate) fn may_misplace(&self, key: &[u8]) -> Result<bool, StorageError> {
+        /// The two zeros behind a text.
+        const END: usize = 2;
+        /// The mark in front of a value that is not `NULL`, and the end.
+        const AROUND: usize = 1 + END;
+        if self.is_bare {
+            return Ok(escaped_len(key) > self.harmless);
+        }
+        if key.len() <= self.harmless {
+            return Ok(false);
+        }
+        let mut pos = 0;
+        for &col in self.cols {
+            let col = &self.schema.columns[col];
+            let start = pos;
+            decode_index_col(key, &mut pos, col)?;
+            if longest_in_place(col).is_some_and(|longest| pos - start > longest + AROUND) {
+                return Ok(true);
+            }
+        }
+        Ok(self
+            .locator
+            .and_then(|col| longest_in_place(&self.schema.columns[col]))
+            .is_some_and(|longest| key.len() - pos > longest + END))
+    }
 }
 
 #[cfg(test)]
@@ -159,5 +256,74 @@ mod tests {
             &Value::Text("ä".repeat(200)),
             None
         ));
+    }
+
+    #[test]
+    fn ascii_texts_have_short_keys() {
+        for collation in crate::collation::ALL_COLLATIONS {
+            for byte in b' '..=b'~' {
+                let text = char::from(byte).to_string().repeat(40);
+                let len = escaped_len(&collation.sort_key(&text));
+                assert!(len <= 4 * 40, "{collation:?} {byte} {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_that_may_be_out_of_place_are_found() {
+        let mut session = crate::Session::new();
+        session
+            .execute_one(
+                "CREATE TABLE t (v VARCHAR(40) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY, n INT, \
+                 b VARCHAR(40) COLLATE utf8mb4_bin, KEY k (n, v, b), KEY b (n, b), \
+                 KEY v ((LOWER(v))))",
+            )
+            .unwrap();
+        let schema = session.catalog().get_schema("t").unwrap().clone();
+        let (rowid, clustered) = (TableLayoutMode::RowId, TableLayoutMode::Clustered);
+        let index = |n: usize| Some(&schema.indexes[n]);
+        assert!(LongTexts::of(&schema, rowid, index(1)).is_none());
+        assert!(LongTexts::of(&schema, rowid, index(2)).is_none());
+        let longest = kept(limit(40));
+        let of_len = |len: usize| {
+            // One of fifteen bytes, and then letters of two.
+            let ci = Collation::Utf8mb40900AiCi;
+            let text = "\u{FDFA}".repeat(5);
+            let text = (0..90)
+                .map(|n| format!("{text}{}", "a".repeat(n)))
+                .find(|text| escaped_len(&ci.sort_key(text)) >= len)
+                .unwrap();
+            Value::Text(text)
+        };
+        for (text, expected) in [
+            (Value::Text("a".into()), false),
+            (of_len(longest - 1), false),
+            (of_len(longest + 1), true),
+            (Value::Text("\u{FDFA}".repeat(40)), true),
+        ] {
+            let other = Value::Text("x".repeat(40));
+            let row = [text, Value::Int(1), other];
+            let pk = crate::storage::encode_raw_pk(&schema, &row)
+                .unwrap()
+                .unwrap();
+            let bare = LongTexts::of(&schema, rowid, None).unwrap();
+            assert_eq!(bare.may_misplace(&pk).unwrap(), expected, "{row:?}");
+            for (n, layout, id) in [
+                (0, rowid, Some(7)),
+                (0, clustered, None),
+                (1, clustered, None),
+            ] {
+                let key = crate::storage::build_secondary_index_key_for_def(
+                    layout,
+                    &schema,
+                    &schema.indexes[n],
+                    &row,
+                    id,
+                );
+                let long = LongTexts::of(&schema, layout, index(n)).unwrap();
+                let found = long.may_misplace(&key.unwrap().0).unwrap();
+                assert_eq!(found, expected, "{n} {layout:?} {row:?}");
+            }
+        }
     }
 }
