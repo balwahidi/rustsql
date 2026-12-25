@@ -705,18 +705,19 @@ fn run_multi_dml_suite(s: &mut Session) {
         vec![vec![Value::Text("Z".into()), Value::Int(406)]]
     );
 
-    // Atomic PK swap via multi-table UPDATE!
+    // MySQL changes row by row, so a swap of two keys meets the second one.
     exec_ok(s, "CREATE TABLE sw (id INT PRIMARY KEY, v VARCHAR(8))");
     exec_ok(s, "INSERT INTO sw VALUES (1, 'one'), (2, 'two')");
-    exec_ok(
+    assert_err_code(
         s,
         "UPDATE sw a JOIN sw b ON a.id + b.id = 3 SET a.id = 3 - a.id",
+        1062,
     );
     assert_eq!(
         query_rows(s, "SELECT id, v FROM sw ORDER BY id"),
         vec![
-            vec![Value::Int(1), Value::Text("two".into())],
-            vec![Value::Int(2), Value::Text("one".into())],
+            vec![Value::Int(1), Value::Text("one".into())],
+            vec![Value::Int(2), Value::Text("two".into())],
         ]
     );
 

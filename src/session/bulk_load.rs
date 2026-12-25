@@ -365,15 +365,16 @@ impl Session {
         let names_id = id_column.is_some_and(|column| columns.contains(&column));
         let floor = std::cell::Cell::new(auto_inc_floor);
         let used_last_id = std::cell::Cell::new(false);
-        let mut next_id = |row_num| {
+        let has_made_id = std::cell::Cell::new(false);
+        let mut next_id = |_| {
             let column = &schema.columns[id_column.expect("only asked for with such a column")];
             if used_last_id.get() && column.col_type == ColumnType::BigIntUnsigned {
                 return Err(SqlError::auto_inc_read_failed(None));
             }
             let max = max_auto_inc_for_col(column);
-            let id = sc
-                .try_reserve_auto_inc(target.table_id, floor.get(), 1, max)
-                .ok_or_else(|| auto_inc_exhausted_err(column, row_num))?;
+            let id = sc.try_reserve_auto_inc(target.table_id, floor.get(), 1, max);
+            let repeats_last = !has_made_id.replace(true) || target.skips_bad_rows;
+            let id = auto_ids::usable_id(column, id, repeats_last)?;
             used_last_id.set(used_last_id.get() || id == u64::MAX);
             Ok(id)
         };
@@ -406,13 +407,10 @@ impl Session {
                     id_column,
                     names_id,
                     false,
-                    false,
                     number as usize,
                     values,
                     &mut next_id,
                     &mut given_id,
-                    &mut HashSet::new(),
-                    &mut [],
                 );
                 let row = row.and_then(|row| {
                     eval_check_constraints(schema, &row.row, ctx, None)?;

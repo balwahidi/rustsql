@@ -65,6 +65,8 @@ struct Data {
     row_count: i64,
     found_rows: u64,
     keep_found_rows: bool,
+    is_stopped: bool,
+    next_row_error: Option<SqlError>,
     previous_insert_id: u64,
     last_insert_id: Option<u64>,
     warnings: Vec<(u16, String)>,
@@ -82,6 +84,10 @@ struct Data {
     strict_writes: bool,
     /// The first warning of such a statement that is an error there.
     failure: Option<(u16, String)>,
+    /// Constants of this statement that are compared with a column.
+    constants: Vec<ConstantNote>,
+    /// Parts of its conditions that another part makes irrelevant.
+    folded_away: Vec<Span>,
     null_rule: NullRule,
     /// The types of the parameters of the statement that was prepared last.
     param_types: Vec<Option<ParamType>>,
@@ -91,6 +97,22 @@ struct Data {
     client_host: Option<String>,
     /// State of `RAND()`.
     random: u64,
+}
+
+/// What is known of a constant before rows are read.
+struct ConstantNote {
+    /// The comparison that it is in.
+    span: Span,
+    /// The constant as warnings show it, or a whole warning.
+    shown: String,
+    is_reported: bool,
+}
+
+/// A statement can compare very many constants: more than these are reported for each row.
+const MAX_CONSTANT_NOTES: usize = 256;
+
+fn is_within(span: Span, outer: Span) -> bool {
+    outer.start <= span.start && span.end <= outer.end
 }
 
 #[derive(Default)]
@@ -241,10 +263,14 @@ impl SessionFunctions {
             data.row_params.clear();
             data.strict_writes = false;
             data.failure = None;
+            data.constants.clear();
+            data.folded_away.clear();
             self.0.failed.store(false, Ordering::Relaxed);
             data.null_rule = NullRule::default();
             data.seeded.clear();
             data.keep_found_rows = false;
+            data.is_stopped = false;
+            data.next_row_error = None;
         }
     }
 
@@ -301,6 +327,25 @@ impl SessionFunctions {
     /// not count.
     pub(crate) fn keep_found_rows(&self) {
         self.data().keep_found_rows = true;
+    }
+
+    /// The row of an `INSERT` after those that it got as values could not be evaluated.
+    pub(crate) fn set_next_row_error(&self, err: SqlError) {
+        self.data().next_row_error = Some(err);
+    }
+
+    pub(crate) fn take_next_row_error(&self) -> Option<SqlError> {
+        self.data().next_row_error.take()
+    }
+
+    /// The statement has ended before its end. MySQL then sends neither its info text nor the
+    /// number of its warnings.
+    pub(crate) fn stop(&self) {
+        self.data().is_stopped = true;
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.data().is_stopped
     }
 
     /// For `SQL_CALC_FOUND_ROWS`, whose count is not the number of rows it returns.
@@ -447,6 +492,14 @@ impl SessionFunctions {
         }
     }
 
+    /// A warning that a statement gives once, whatever the number of its rows.
+    pub(crate) fn warn_once(&self, code: u16, message: String) {
+        let known = (code, message);
+        if !self.data().warnings.contains(&known) {
+            self.warn(known.0, known.1);
+        }
+    }
+
     /// After the evaluation of something that can [`Self::warn`].
     pub(crate) fn check_failure(&self, span: Span) -> Result<(), SqlError> {
         if !self.0.failed.load(Ordering::Relaxed) {
@@ -459,6 +512,78 @@ impl SessionFunctions {
         let state = strict_state(code).unwrap_or("HY000");
         let category = ErrorCategory::TypeError;
         Err(SqlError::new(category, code, state, message, Some(span)))
+    }
+
+    /// Notes a constant in the comparison at `span` whose warnings are to be reported once, or have
+    /// been. Returns whether it is new.
+    pub(crate) fn note_constant(&self, span: Span, shown: &str, is_reported: bool) -> bool {
+        let mut data = self.data();
+        let known = data
+            .constants
+            .iter_mut()
+            .find(|note| note.span == span && note.shown == shown);
+        if let Some(note) = known {
+            let is_news = is_reported && !note.is_reported;
+            note.is_reported |= is_reported;
+            return is_news;
+        }
+        if data.constants.len() >= MAX_CONSTANT_NOTES {
+            return false;
+        }
+        data.constants.push(ConstantNote {
+            span,
+            shown: shown.to_owned(),
+            is_reported,
+        });
+        true
+    }
+
+    /// Notes that the warnings after the first `known` need not be repeated for `span`.
+    pub(crate) fn note_warnings(&self, span: Span, known: usize) {
+        let mut data = self.data();
+        let new: Vec<String> = data
+            .warnings
+            .iter()
+            .skip(known)
+            .map(|(_, message)| message.clone())
+            .collect();
+        for shown in new {
+            data.constants.push(ConstantNote {
+                span,
+                shown,
+                is_reported: true,
+            });
+        }
+    }
+
+    /// Whether a warning about a constant in the comparison at `span` has been reported already.
+    /// The next one like it will have been.
+    pub(crate) fn repeats_constant(&self, span: Span, message: &str) -> bool {
+        let mut data = self.data();
+        let is_about = |shown: &str| {
+            let quoted = message
+                .strip_suffix('\'')
+                .and_then(|rest| rest.strip_suffix(shown))
+                .is_some_and(|rest| rest.ends_with('\''));
+            quoted || message == shown
+        };
+        let note = data
+            .constants
+            .iter_mut()
+            .find(|note| is_within(span, note.span) && is_about(&note.shown));
+        note.is_some_and(|note| std::mem::replace(&mut note.is_reported, true))
+    }
+
+    pub(crate) fn fold_away(&self, span: Span) {
+        let mut data = self.data();
+        if !data.folded_away.contains(&span) && data.folded_away.len() < MAX_CONSTANT_NOTES {
+            data.folded_away.push(span);
+        }
+    }
+
+    pub(crate) fn is_folded_away(&self, span: Span) -> bool {
+        let data = self.data();
+        data.folded_away.iter().any(|part| is_within(span, *part))
     }
 
     pub(crate) fn warning_count(&self) -> usize {

@@ -8497,7 +8497,7 @@ fn encode_catalog_with_revision(
         let col_count = entry.schema.columns.len();
         out.extend_from_slice(&(col_count as u16).to_le_bytes());
         for i in 0..col_count {
-            match entry.schema.column_default(i) {
+            match entry.schema.stored_default(i) {
                 None => out.push(DEF_TAG_NONE),
                 Some(Value::Null) => out.push(DEF_TAG_NULL),
                 Some(Value::Int(v)) => {

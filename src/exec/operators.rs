@@ -145,7 +145,7 @@ impl Operator {
         if !numbers {
             return values;
         }
-        let as_number = |(value, expr)| convert::literal_number(expr, value);
+        let as_number = |(value, expr)| convert::operand_number(expr, value);
         values.into_iter().zip(exprs).map(as_number).collect()
     }
 

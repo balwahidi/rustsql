@@ -3,6 +3,7 @@
 //! A column that is read straight from a table keeps its definition, apart from keys and
 //! `AUTO_INCREMENT`. Any other column takes the type of the result.
 
+use super::ctas_types::{Shape, Shapes, Source};
 use super::*;
 use crate::ast::{CreateSource, SelectProjectionItem, TableSource};
 use crate::types::ColumnMeta;
@@ -13,29 +14,17 @@ pub(crate) struct DerivedColumn {
     pub default: Option<Value>,
 }
 
-/// Whether MySQL makes an `int` of an integer expression; otherwise it is a `bigint`.
-fn fits_int(expr: &Expr<'_>) -> bool {
-    match &expr.kind {
-        ExprKind::IntLit(v) => v.unsigned_abs() < 1_000_000_000,
-        ExprKind::BoolLit(_)
-        | ExprKind::Not(_)
-        | ExprKind::IsNull { .. }
-        | ExprKind::Between { .. }
-        | ExprKind::InList { .. }
-        | ExprKind::Like { .. }
-        | ExprKind::Regexp { .. } => true,
-        ExprKind::UnaryNeg(inner) | ExprKind::UnaryPos(inner) => fits_int(inner),
-        ExprKind::Binary { left, right, .. } => fits_int(left) && fits_int(right),
-        _ => false,
-    }
-}
-
 /// The value MySQL gives a `NOT NULL` column of a computed value as its default.
 fn expression_default(column: &ColumnDef) -> Option<Value> {
     if !column.not_null
         || matches!(
             column.col_type,
-            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Json
+            ColumnType::Date
+                | ColumnType::DateTime
+                | ColumnType::Timestamp
+                | ColumnType::Json
+                | ColumnType::Text
+                | ColumnType::Blob
         )
     {
         return None;
@@ -169,6 +158,59 @@ impl Session {
             .collect()
     }
 
+    /// The tables and subqueries that a query reads, for the sizes of what it computes from them.
+    fn ctas_sources(&self, query: &QueryBody<'_>) -> Vec<Source> {
+        let mut sources: Vec<Source> = self
+            .ctas_source_tables(query)
+            .into_iter()
+            .map(|(called, table)| Source {
+                called,
+                columns: table
+                    .columns
+                    .iter()
+                    .map(|column| (column.name.clone(), Shape::of_column(column)))
+                    .collect(),
+            })
+            .collect();
+        let QueryBody::Select(select) = query else {
+            return sources;
+        };
+        let open = |query: &QueryBody<'_>| self.ctas_sources(query);
+        let read = select
+            .from
+            .iter()
+            .chain(select.joins.iter().map(|join| &join.table));
+        for reference in read {
+            let (called, names, body) = match &reference.source {
+                TableSource::Derived(body) => {
+                    let Some(alias) = &reference.alias else {
+                        continue;
+                    };
+                    (alias, None, &**body)
+                }
+                TableSource::Named { schema: None, name } => {
+                    let Some(cte) = select.ctes.iter().find(|cte| {
+                        !cte.recursive && cte.name.name.eq_ignore_ascii_case(&name.name)
+                    }) else {
+                        continue;
+                    };
+                    let called = reference.alias.as_ref().unwrap_or(name);
+                    (called, Some(&cte.columns), &*cte.query)
+                }
+                TableSource::Named { .. } => continue,
+            };
+            let mut columns = Shapes::of_query(body, &open);
+            for (column, name) in columns.iter_mut().zip(names.into_iter().flatten()) {
+                column.0 = name.name.to_string();
+            }
+            sources.push(Source {
+                called: called.name.to_string(),
+                columns,
+            });
+        }
+        sources
+    }
+
     /// Runs the query with its rows locked, so that it waits for those that others are changing.
     /// The locks are gone before the table is made: that needs the schema lock, for which nobody
     /// may wait with row locks.
@@ -223,15 +265,25 @@ impl Session {
         rows: Vec<Vec<Value>>,
     ) -> (Vec<DerivedColumn>, Vec<Vec<Value>>) {
         let tables = self.ctas_source_tables(&source.query);
+        let open = |query: &QueryBody<'_>| self.ctas_sources(query);
+        let mut shapes: Vec<_> = Shapes::of_query(&source.query, &open)
+            .into_iter()
+            .map(|(_, shape)| shape)
+            .collect();
+        if shapes.len() != columns.len() {
+            shapes = vec![None; columns.len()];
+        }
         let mut derived = columns
             .iter()
+            .zip(shapes)
             .enumerate()
-            .map(|(position, meta)| {
+            .map(|(position, (meta, shape))| {
                 derive_column(
                     &source.query,
                     &tables,
                     &columns,
                     position,
+                    shape,
                     meta,
                     table_collation,
                 )
@@ -244,9 +296,43 @@ impl Session {
     }
 }
 
+/// Whether a number fits in a column of this type.
+fn holds(col_type: ColumnType, value: &Value) -> bool {
+    let number = match value {
+        Value::BigInt(n) => i128::from(*n),
+        Value::UInt(n) => i128::from(*n),
+        Value::Decimal(d) => d.to_i128_rounded(),
+        _ => return true,
+    };
+    match col_type {
+        ColumnType::Int => i32::try_from(number).is_ok(),
+        ColumnType::IntUnsigned => u32::try_from(number).is_ok(),
+        ColumnType::Decimal { precision, scale } => {
+            number.abs() < 10i128.pow(u32::from(precision - scale))
+        }
+        _ => true,
+    }
+}
+
 /// Widens a column whose values are longer than it says: the length of what a function gives is only
 /// an estimate.
 fn fit_values<'v>(column: &mut ColumnDef, values: impl Iterator<Item = &'v Value>) {
+    let wider = match column.col_type {
+        ColumnType::Int => Some(ColumnType::BigInt),
+        ColumnType::IntUnsigned => Some(ColumnType::BigIntUnsigned),
+        ColumnType::Decimal { scale, .. } => Some(ColumnType::Decimal {
+            precision: 38,
+            scale,
+        }),
+        _ => None,
+    };
+    if let Some(wider) = wider {
+        let mut values = values;
+        if !values.all(|value| holds(column.col_type, value)) {
+            column.col_type = wider;
+        }
+        return;
+    }
     let (limit, most, long) = match column.col_type {
         ColumnType::Varchar(limit) => (limit, 16_383, ColumnType::Text),
         ColumnType::VarBinary(limit) => (limit, 65_532, ColumnType::Blob),
@@ -319,6 +405,7 @@ fn derive_column(
     tables: &[(String, TableSchema)],
     all: &[ColumnMeta],
     position: usize,
+    shape: Option<Shape>,
     meta: &ColumnMeta,
     table_collation: Collation,
 ) -> DerivedColumn {
@@ -328,7 +415,7 @@ fn derive_column(
             .filter(|(called, _)| table.is_none_or(|t| called.eq_ignore_ascii_case(t)))
             .filter_map(|(_, schema)| {
                 let (index, definition) = schema.find_column(column)?;
-                Some((definition, schema.column_default(index)))
+                Some((definition, schema.stored_default(index)))
             });
         found.next()
     });
@@ -347,19 +434,37 @@ fn derive_column(
         return DerivedColumn { column, default };
     }
     let mut col_type = meta.col_type;
-    if col_type == ColumnType::BigInt
-        && let QueryBody::Select(select) = query
-        && let Some(SelectProjectionItem::Expr { expr, .. }) = select.projection.get(position)
-        && fits_int(expr)
+    let selected = match query {
+        QueryBody::Select(select) => match select.projection.get(position) {
+            Some(SelectProjectionItem::Expr { expr, .. }) => Some(&expr.kind),
+            _ => None,
+        },
+        QueryBody::Union(_) => None,
+    };
+    let mut enum_values = Vec::new();
+    let mut is_copied = false;
+    let mut collation = Collation::from_wire_id(meta.collation_id);
+    if let Some(column) = shape.as_ref().and_then(|s| s.copied_column(col_type)) {
+        col_type = column.col_type;
+        enum_values.clone_from(&column.enum_values);
+        collation = Some(column.collation);
+        is_copied = true;
+    } else if let Some(shape) = shape
+        && let Some(computed) = shape.column_type(col_type, selected)
     {
-        col_type = ColumnType::Int;
+        col_type = computed;
     }
-    if matches!(col_type, ColumnType::Enum | ColumnType::Set) {
+    if let ColumnType::Char(length) = col_type
+        && !is_copied
+    {
+        col_type = ColumnType::Varchar(length);
+    }
+    if enum_values.is_empty() && matches!(col_type, ColumnType::Enum | ColumnType::Set) {
         // Nothing says which members a computed column has, as that of a `UNION`.
         col_type = ColumnType::Varchar(255);
     }
     let collation = if col_type.is_text_like() {
-        Collation::from_wire_id(meta.collation_id).unwrap_or(table_collation)
+        collation.unwrap_or(table_collation)
     } else {
         Collation::Binary
     };
@@ -390,7 +495,7 @@ fn derive_column(
         collation,
         zerofill: false,
         display_width: None,
-        enum_values: Vec::new(),
+        enum_values,
         generated: None,
         extra: None,
     };

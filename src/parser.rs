@@ -3,21 +3,20 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use crate::ast::{
-    AggFunc, AlterAlgorithm, AlterLock, AlterOption, AlterTableAction, AlterTableStmt, Assignment,
-    BinaryOp, CastType, CheckConstraintAst, ColumnDefAst, ColumnRefAst, CreateIndexStmt,
-    CreateTableStmt, CreateTriggerStmt, CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt,
-    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode,
-    GeneratedColAst, Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource,
-    InsertStmt, IntervalUnit, IntoFile, JoinClause, JoinType, JsonTable, JsonTableColumn,
-    JsonTableOn, JsonTableValue, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt,
-    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, ShowKind, SortDirection, StatFunc,
-    Statement, SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableLocks, TableRef,
-    TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
-    TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnit, WindowFunc, WindowSpec,
+    AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
+    ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt,
+    CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt, DropIndexStmt, ExplainFormat,
+    ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode, GeneratedColAst, Ident,
+    IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
+    IntoFile, JoinClause, JoinType, JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue,
+    LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, QualifiedTable, QueryBody, SelectLockClause,
+    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment,
+    SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt,
+    ShowKind, SortDirection, StatFunc, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
+    TableLockItem, TableLocks, TableRef, TableSource, TriggerDefiner, TriggerEvent, TriggerOrder,
+    TriggerSetTarget, TriggerStmt, TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame,
+    WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{
     GeneratedStorage, IndexExtra, IndexKind, OnDeleteAction, legacy_charset,
@@ -70,6 +69,9 @@ pub fn parse_statement_with_param_count<'a>(
 
     let mut parser = Parser::new(sql, config)?;
     let stmt = parser.parse_stmt()?;
+    if parser.found_rows_counts > usize::from(queries::counts_found_rows(&stmt)) {
+        return Err(queries::misplaced_found_rows());
+    }
 
     // Allow at most one optional trailing semicolon.
     if matches!(parser.current.kind, TokenKind::Semicolon) {
@@ -234,6 +236,8 @@ struct Parser<'a> {
     joined_literal: Option<(usize, Cow<'a, str>)>,
     /// The next `SELECT` is the statement itself, which may say `INTO`.
     into_allowed: bool,
+    /// How many `SELECT`s say `SQL_CALC_FOUND_ROWS`.
+    found_rows_counts: usize,
     /// A `WITH` list read before it was known what it introduces.
     pending_ctes: Option<Vec<CteDef<'a>>>,
     /// The `WINDOW` clause of the `SELECT` parsed last, for its `ORDER BY`.
@@ -291,6 +295,7 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             into_allowed: false,
+            found_rows_counts: 0,
             pending_ctes: None,
             real_as_float: config.has_mode(crate::session::sysvars::MODE_REAL_AS_FLOAT),
             windows: Vec::new(),
@@ -376,7 +381,6 @@ impl<'a> Parser<'a> {
             TokenKind::DecLit(s) => format!("'{s}'"),
             TokenKind::StrLit(_) => "string literal".to_string(),
             TokenKind::HexLit(_) => "hex literal".to_string(),
-            TokenKind::BitLit(_, _) => "bit literal".to_string(),
             TokenKind::LParen => "'('".to_string(),
             TokenKind::RParen => "')'".to_string(),
             TokenKind::Comma => "','".to_string(),
@@ -1419,7 +1423,13 @@ impl<'a> Parser<'a> {
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
         let table = self.parse_qualified_table()?;
-        Ok(Statement::DropIndex(DropIndexStmt { name, table }))
+        let (algorithm, lock) = self.parse_algorithm_and_lock()?;
+        Ok(Statement::DropIndex(DropIndexStmt {
+            name,
+            table,
+            algorithm,
+            lock,
+        }))
     }
 
     fn parse_alter(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -1961,16 +1971,6 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::BitLit(_, _) => {
-                let tok = self.advance()?;
-                let TokenKind::BitLit(value, width) = tok.kind else {
-                    unreachable!();
-                };
-                Ok(Expr {
-                    kind: ExprKind::BitLit(value, width),
-                    span: tok.span,
-                })
-            }
             _ => Err(self
                 .unexpected_token("DEFAULT literal value (NULL, number, boolean, string, or hex)")),
         }
@@ -2011,15 +2011,7 @@ impl<'a> Parser<'a> {
         let table = self.parse_qualified_table()?;
         let mut key = self.parse_key_definition()?;
         key.extra.using = key.extra.using.or(before);
-        let mut algorithm = AlterAlgorithm::Default;
-        let mut lock = AlterLock::Default;
-        while let Some(option) = self.parse_algorithm_or_lock()? {
-            match option {
-                AlterOption::Algorithm(value) => algorithm = value,
-                AlterOption::Lock(value) => lock = value,
-                _ => {}
-            }
-        }
+        let (algorithm, lock) = self.parse_algorithm_and_lock()?;
         Ok(CreateIndexStmt {
             name,
             table,
@@ -2494,6 +2486,7 @@ impl<'a> Parser<'a> {
             {
                 // These only advise MySQL's optimizer.
             } else if self.consume_kw("SQL_CALC_FOUND_ROWS")? {
+                self.found_rows_counts += usize::from(!calc_found_rows);
                 calc_found_rows = true;
             } else if !saw_quantifier
                 && (self.consume_kw("DISTINCT")? || self.consume_kw("DISTINCTROW")?)
@@ -2674,7 +2667,7 @@ impl<'a> Parser<'a> {
         };
 
         let mut group_by = Vec::new();
-        if from.is_some() && self.consume_kw("GROUP")? {
+        if self.consume_kw("GROUP")? {
             self.expect_kw("BY")?;
             loop {
                 group_by.push(self.parse_expr()?);
@@ -2695,10 +2688,19 @@ impl<'a> Parser<'a> {
             self.advance()?;
         }
 
-        let having = if from.is_some() && self.consume_kw("HAVING")? {
+        let having = if self.consume_kw("HAVING")? {
             Some(self.parse_expr()?)
         } else {
             None
+        };
+        let has_star = projection
+            .iter()
+            .any(|item| matches!(item, SelectProjectionItem::Wildcard { .. }));
+        let from = match from {
+            None if (having.is_some() || !group_by.is_empty()) && !has_star => {
+                Some(one_row_table(self.current.span))
+            }
+            from => from,
         };
 
         let windows = self.parse_window_clause()?;
@@ -4613,6 +4615,7 @@ impl<'a> Parser<'a> {
                 joins,
                 assignments,
                 where_clause,
+                view_checks: Vec::new(),
             })));
         }
 
@@ -8002,16 +8005,6 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::BitLit(_, _) => {
-                let tok = self.advance()?;
-                let TokenKind::BitLit(value, width) = tok.kind else {
-                    unreachable!();
-                };
-                Ok(Expr {
-                    kind: ExprKind::BitLit(value, width),
-                    span: tok.span,
-                })
-            }
             TokenKind::Question => {
                 let tok = self.advance()?;
                 let idx = self.next_placeholder;
@@ -8530,6 +8523,49 @@ fn is_database_charset(name: &str) -> bool {
 /// A character set other than UTF-8 that text can be converted to with `?` for what it lacks.
 fn is_single_byte_charset(name: &str) -> bool {
     name.eq_ignore_ascii_case("latin1") || name.eq_ignore_ascii_case("ascii")
+}
+
+/// `(SELECT 1)`, which gives a query without tables the row that it groups.
+fn one_row_table<'a>(span: Span) -> TableRef<'a> {
+    let name = |name| Ident {
+        name: Cow::Borrowed(name),
+        quoted: true,
+        span,
+    };
+    let row = SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        projection: vec![SelectProjectionItem::Expr {
+            expr: Expr {
+                kind: ExprKind::IntLit(1),
+                span,
+            },
+            alias: Some(name("")),
+            raw_text: Cow::Borrowed("1"),
+        }],
+        from: None,
+        joins: Vec::new(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        lock: None,
+        rollup: false,
+        into: Vec::new(),
+        json_table: None,
+        outfile: None,
+        calc_found_rows: false,
+        into_before_lock: false,
+        lock_of: Vec::new(),
+    };
+    TableRef {
+        source: TableSource::Derived(Box::new(QueryBody::Select(Box::new(row)))),
+        alias: Some(name("")),
+        lateral: false,
+        index_hints: Vec::new(),
+        span,
+    }
 }
 
 #[cfg(test)]

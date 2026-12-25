@@ -657,6 +657,21 @@ impl<'a> Parser<'a> {
     }
 
     /// `ALGORITHM`, `LOCK`, if one comes next.
+    pub(super) fn parse_algorithm_and_lock(
+        &mut self,
+    ) -> Result<(AlterAlgorithm, AlterLock), SqlError> {
+        let mut algorithm = AlterAlgorithm::Default;
+        let mut lock = AlterLock::Default;
+        while let Some(option) = self.parse_algorithm_or_lock()? {
+            match option {
+                AlterOption::Algorithm(value) => algorithm = value,
+                AlterOption::Lock(value) => lock = value,
+                _ => {}
+            }
+        }
+        Ok((algorithm, lock))
+    }
+
     pub(super) fn parse_algorithm_or_lock(&mut self) -> Result<Option<AlterOption<'a>>, SqlError> {
         let algorithm = self.is_kw("ALGORITHM");
         if !algorithm && !self.is_kw("LOCK") {

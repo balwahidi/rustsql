@@ -1,0 +1,466 @@
+//! Constants that are compared with a column.
+//!
+//! MySQL converts them to the type of the column once, before it reads rows. So a constant that
+//! does not fit is reported once, and also if no row is compared with it.
+
+use super::scan::expr_any;
+use super::*;
+
+/// Where the expressions of a clause find their columns.
+#[derive(Clone, Copy)]
+pub(super) struct Constants<'c> {
+    pub(super) scope: Option<&'c QueryScope>,
+    pub(super) outer: Option<&'c OuterScope<'c>>,
+    pub(super) ctx: EvalCtx<'c>,
+    pub(super) params: &'c [Value],
+    pub(super) context: &'c str,
+}
+
+impl Constants<'_> {
+    /// Converts the constants that `expr` itself, not a part of it, compares with a column.
+    pub(super) fn convert(&self, expr: &Expr<'_>) -> Result<(), SqlError> {
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                ..
+            } => self.fold(expr),
+            ExprKind::Binary {
+                op:
+                    BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::NullSafeEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq,
+                left,
+                right,
+            } => {
+                self.beside(left, &[right], expr.span, true)?;
+                self.beside(right, &[left], expr.span, true)
+            }
+            ExprKind::InSubquery { expr: x, query, .. }
+            | ExprKind::QuantifiedSubquery { expr: x, query, .. } => match selected(query) {
+                Some(constant) => self.beside(x, &[constant], expr.span, true),
+                None => Ok(()),
+            },
+            ExprKind::InList { expr: x, list, .. } => {
+                let items: Vec<&Expr<'_>> = list.iter().collect();
+                if !matches!(x.kind, ExprKind::Column { .. }) || !are_of_one_kind(&items) {
+                    return Ok(());
+                }
+                self.beside(x, &items, expr.span, list.len() == 1)
+            }
+            ExprKind::Between {
+                expr: x, low, high, ..
+            } => self.bounds(x, [low, high], expr.span),
+            _ => Ok(()),
+        }
+    }
+
+    fn is_condition(&self) -> bool {
+        matches!(self.context, "where clause" | "on clause")
+    }
+
+    /// Evaluates the constant operands of an `AND` or `OR` that rows are selected by. One that
+    /// decides the result keeps the constants in the other operand from being converted.
+    fn fold(&self, expr: &Expr<'_>) -> Result<(), SqlError> {
+        let ExprKind::Binary { op, left, right } = &expr.kind else {
+            return Ok(());
+        };
+        if !self.is_condition() {
+            return Ok(());
+        }
+        for (constant, other) in [(left, right), (right, left)] {
+            if !expr_is_deterministic_const(constant) {
+                continue;
+            }
+            let decides = match self.truth(constant)? {
+                TriBool::True => *op == BinaryOp::Or,
+                TriBool::False | TriBool::Unknown => *op == BinaryOp::And,
+            };
+            if decides {
+                self.ctx.config.functions.fold_away(other.span);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates a condition that is the same for every row, and reports what is wrong with it.
+    pub(super) fn truth(&self, constant: &Expr<'_>) -> Result<TriBool, SqlError> {
+        let functions = &self.ctx.config.functions;
+        let known = functions.warning_count();
+        let source = EvalSource::None;
+        let (ctx, params) = (self.ctx, self.params);
+        let truth = eval_bool_inner(constant, None, source, None, ctx, params, self.context)?;
+        functions.note_warnings(constant.span, known);
+        Ok(truth)
+    }
+
+    /// `x BETWEEN low AND high`: strings next to a date are compared one by one.
+    fn bounds(&self, x: &Expr<'_>, bounds: [&Expr<'_>; 2], span: Span) -> Result<(), SqlError> {
+        let Some((col_type, _)) = self.column(x) else {
+            return Ok(());
+        };
+        let is_text = |e: &Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
+        let converts = match col_type {
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
+                !bounds.into_iter().all(is_text)
+            }
+            ColumnType::Time => true,
+            _ => false,
+        };
+        if converts && bounds.into_iter().all(|bound| is_constant(bound)) {
+            self.beside(x, &bounds, span, false)?;
+        }
+        Ok(())
+    }
+
+    /// Converts `constants` to the type of `column`, if that is a column. `is_single` tells that a
+    /// string that is no date is an error.
+    fn beside(
+        &self,
+        column: &Expr<'_>,
+        constants: &[&Expr<'_>],
+        span: Span,
+        is_single: bool,
+    ) -> Result<(), SqlError> {
+        if !constants.iter().all(|constant| is_constant(constant)) {
+            return Ok(());
+        }
+        let Some((col_type, name)) = self.column(column) else {
+            // Other values are read when a row is compared, but no more than once.
+            for constant in constants {
+                if let ExprKind::StrLit(text) = &constant.kind
+                    && text.parse::<f64>().is_err()
+                {
+                    self.beside_result(column, text, span)?;
+                    self.ctx.config.functions.note_constant(span, text, false);
+                }
+            }
+            return Ok(());
+        };
+        let kind = match col_type {
+            ColumnType::Date => Kind::Moment("date", "DATE"),
+            ColumnType::DateTime => Kind::Moment("datetime", "DATETIME"),
+            ColumnType::Timestamp => Kind::Moment("datetime", "TIMESTAMP"),
+            ColumnType::Time => Kind::Time,
+            ColumnType::Decimal { .. } if is_single => Kind::Number("DECIMAL"),
+            ColumnType::Year => Kind::Year,
+            col if col.is_number() => Kind::Number("DOUBLE"),
+            ColumnType::Bit(_) if !is_single => Kind::Number("DOUBLE"),
+            ColumnType::Bit(_) => Kind::Later,
+            _ => return Ok(()),
+        };
+        for constant in constants {
+            // A list and a `BIGINT` column are looked at before it is known what rows are read.
+            let is_early =
+                !is_single || matches!(col_type, ColumnType::BigInt | ColumnType::BigIntUnsigned);
+            self.convert_one(kind, &name, constant, span, is_single, is_early)?;
+        }
+        Ok(())
+    }
+
+    /// Fails if `text` is no date but is compared with what an expression gives as one.
+    fn beside_result(&self, expr: &Expr<'_>, text: &str, span: Span) -> Result<(), SqlError> {
+        let (ctx, params) = (self.ctx, self.params);
+        let is_computed = matches!(
+            expr.kind,
+            ExprKind::FuncCall { .. } | ExprKind::Cast { .. } | ExprKind::DateAddSub { .. }
+        );
+        if !is_computed || convert::compared_moment(text).is_some() {
+            return Ok(());
+        }
+        let inferred = infer_expr_type(expr, self.scope, None, self.outer, None, ctx, params, 0);
+        let (name, type_name) = match inferred {
+            Ok((ColumnType::Date, _)) => ("date", "DATE"),
+            Ok((ColumnType::DateTime | ColumnType::Timestamp, _)) => ("datetime", "DATETIME"),
+            _ => return Ok(()),
+        };
+        let functions = &ctx.config.functions;
+        if !functions.strict_writes() {
+            return Err(wrong_value(type_name, text, span));
+        }
+        if functions.note_constant(span, text, true) {
+            functions.warn(1292, format!("Truncated incorrect {name} value: '{text}'"));
+        }
+        functions.check_failure(span)
+    }
+
+    #[allow(clippy::too_many_arguments)] // the operands and what is known of them
+    fn convert_one(
+        &self,
+        kind: Kind,
+        column: &str,
+        constant: &Expr<'_>,
+        span: Span,
+        is_single: bool,
+        is_early: bool,
+    ) -> Result<(), SqlError> {
+        let functions = &self.ctx.config.functions;
+        let is_number = matches!(
+            constant.kind,
+            ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::BoolLit(_)
+        );
+        if is_number && matches!(kind, Kind::Number(_) | Kind::Year | Kind::Later) {
+            return Ok(());
+        }
+        let Some(value) = self.value(constant) else {
+            return Ok(());
+        };
+        let text = match kind {
+            Kind::Moment(..) => convert::numeric_text(&value),
+            _ => convert::string_of(&value),
+        };
+        let shown = match &text {
+            Some(text) => text.to_string(),
+            None if matches!(value, EvalValue::Bytes(_)) => return Ok(()),
+            None => eval_value_to_string(&value),
+        };
+        // Whether this was reported before a row is read, and what is wrong with it.
+        let problem = match (kind, &text) {
+            (Kind::Moment(name, type_name), Some(text)) => {
+                let parsed = convert::compared_moment(text);
+                if parsed.is_none() && is_single && !functions.strict_writes() {
+                    return Err(wrong_value(type_name, text, span));
+                }
+                parsed.is_none_or(|m| m.truncated).then_some(name)
+            }
+            (Kind::Moment(name, _), None) => convert::is_no_moment(&value).then_some(name),
+            (Kind::Time, Some(text)) => {
+                (!text.is_empty() && parse_time_str(text).is_err()).then_some("time")
+            }
+            (Kind::Time, None) => {
+                let number = convert::double(&value);
+                let fits = |n: f64| convert::time_of_number(n).is_some();
+                (convert::is_plain_number(&value) && !number.is_none_or(fits)).then_some("time")
+            }
+            (Kind::Number(_) | Kind::Year | Kind::Later, None) => None,
+            (Kind::Number(_) | Kind::Year | Kind::Later, Some(text)) => {
+                let prefix = convert::number_prefix(text);
+                let is_wrong = match kind {
+                    Kind::Year => prefix.digits.is_empty() && prefix.rest,
+                    Kind::Number("DECIMAL") => prefix.digits.is_empty() || prefix.rest,
+                    _ => prefix.rest,
+                };
+                if !is_wrong {
+                    return Ok(());
+                }
+                // Functions are not evaluated yet, and other clauses wait for a row.
+                let is_literal = matches!(
+                    constant.kind,
+                    ExprKind::StrLit(_) | ExprKind::ScalarSubquery(_)
+                );
+                let now = (self.is_condition() || is_early)
+                    && is_literal
+                    && !matches!(kind, Kind::Later)
+                    && !functions.is_folded_away(span);
+                if functions.note_constant(span, text, now) && now {
+                    let name = match kind {
+                        Kind::Number(name) => name,
+                        _ => "DOUBLE",
+                    };
+                    functions.warn(1292, format!("Truncated incorrect {name} value: '{text}'"));
+                }
+                return functions.check_failure(constant.span);
+            }
+        };
+        if let Some(name) = problem
+            && functions.note_constant(span, &shown, true)
+        {
+            let message =
+                format!("Incorrect {name} value: '{shown}' for column '{column}' at row 1");
+            functions.warn(1292, message);
+        }
+        functions.check_failure(constant.span)
+    }
+
+    /// The value of a constant. What is wrong with its parts is reported when a row needs it.
+    fn value(&self, constant: &Expr<'_>) -> Option<EvalValue<'static>> {
+        let functions = &self.ctx.config.functions;
+        let known = functions.warning_count();
+        let constant = selected_constant(constant).unwrap_or(constant);
+        let (ctx, params) = (self.ctx, self.params);
+        let source = EvalSource::None;
+        let value = eval_expr_inner(constant, None, source, None, ctx, params, self.context);
+        functions.truncate_warnings(known);
+        match functions.check_failure(constant.span).and(value) {
+            Ok(EvalValue::Null) | Err(_) => None,
+            Ok(value) => Some(value.into_owned()),
+        }
+    }
+
+    /// The type and the name of a stored column, which may be one of an enclosing query.
+    fn column(&self, expr: &Expr<'_>) -> Option<(ColumnType, String)> {
+        let ExprKind::Column {
+            schema,
+            table,
+            column,
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let resolved = self.scope.and_then(|scope| {
+            let (table_idx, column_idx, _) = scope
+                .resolve_column(schema.as_deref(), table.as_ref(), column, self.context)
+                .ok()?;
+            let table = &scope.tables[table_idx];
+            Some((
+                table.schema.columns[column_idx].col_type,
+                table.is_user_table(),
+            ))
+        });
+        let (col_type, _) = resolved.filter(|(_, is_stored)| *is_stored).or_else(|| {
+            let (schema, table) = (schema.as_deref(), table.as_ref());
+            let outer = self.outer.filter(|_| resolved.is_none())?;
+            outer
+                .resolve_column_type(schema, table, column, self.context)
+                .ok()?
+        })?;
+        Some((col_type, column.name.to_string()))
+    }
+}
+
+/// The error for a constant that a `SELECT` cannot compare with a date.
+fn wrong_value(type_name: &str, text: &str, span: Span) -> SqlError {
+    let message = format!("Incorrect {type_name} value: '{text}'");
+    SqlError::new(ErrorCategory::TypeError, 1525, "HY000", message, Some(span))
+}
+
+/// Evaluates the condition of a statement if it is the same for every row, so that what is wrong
+/// with it is reported also if there is none.
+pub(super) fn evaluate_condition(
+    condition: &Expr<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    context: &str,
+) -> Result<(), SqlError> {
+    let is_plain = matches!(
+        condition.kind,
+        ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::NullLit
+    );
+    if context != "where clause" || is_plain || !expr_is_deterministic_const(condition) {
+        return Ok(());
+    }
+    let conditions = Conditions {
+        scope: None,
+        aliases: None,
+        ctx,
+        params,
+        context,
+    };
+    let known = ctx.config.functions.warning_count();
+    conditions.are_met(condition, EvalSource::None, None)?;
+    ctx.config.functions.note_warnings(condition.span, known);
+    Ok(())
+}
+
+/// What a constant is converted to.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// A `DATE` or a `DATETIME`.
+    Moment(&'static str, &'static str),
+    Time,
+    Number(&'static str),
+    /// Reads the start of a string.
+    Year,
+    /// A number that is only read when a row is compared.
+    Later,
+}
+
+/// Whether the constants are all strings or all numbers. Others are compared one by one.
+fn are_of_one_kind(constants: &[&Expr<'_>]) -> bool {
+    let is_text = |e: &&Expr<'_>| matches!(e.kind, ExprKind::StrLit(_));
+    let is_number = |e: &&Expr<'_>| {
+        let number = match &e.kind {
+            ExprKind::UnaryNeg(inner) => &inner.kind,
+            kind => kind,
+        };
+        matches!(
+            number,
+            ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::BoolLit(_)
+        )
+    };
+    let others = |e: &&&Expr<'_>| !matches!(e.kind, ExprKind::NullLit);
+    let values = || constants.iter().filter(others).copied();
+    values().all(|e| is_text(&e)) || values().all(|e| is_number(&e))
+}
+
+/// The expression that a subquery without tables selects.
+fn selected_constant<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
+    match &expr.kind {
+        ExprKind::ScalarSubquery(query) => selected(query),
+        _ => None,
+    }
+}
+
+fn selected<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Expr<'e>> {
+    let QueryBody::Select(select) = query else {
+        return None;
+    };
+    let is_plain = select.from.is_none()
+        && select.where_clause.is_none()
+        && select.having.is_none()
+        && select.limit.is_none();
+    match &select.projection[..] {
+        [SelectProjectionItem::Expr { expr, .. }] if is_plain => Some(expr),
+        _ => None,
+    }
+}
+
+/// Whether an expression is a subquery whose result is a constant.
+pub(super) fn is_constant_result(expr: &Expr<'_>) -> bool {
+    matches!(&expr.kind, ExprKind::ScalarSubquery(query) if is_constant_query(query))
+}
+
+/// Whether a query reads no table and selects only constants.
+pub(super) fn is_constant_query(query: &QueryBody<'_>) -> bool {
+    match query {
+        QueryBody::Select(select) => select.from.is_none()
+            && select.projection.iter().all(
+                |item| matches!(item, SelectProjectionItem::Expr { expr, .. } if is_constant(expr)),
+            ),
+        QueryBody::Union(chain) => {
+            is_constant_query(&chain.first)
+                && chain
+                    .branches
+                    .iter()
+                    .all(|branch| is_constant_query(&branch.body))
+        }
+    }
+}
+
+/// Whether the value of an expression is the same for every row. Parameters are not constants
+/// here: they take the type of what they are compared with.
+fn is_constant(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::StrLit(_) => return true,
+        ExprKind::Column { .. } => return false,
+        ExprKind::ScalarSubquery(_) => {
+            return selected_constant(expr).is_some_and(is_constant);
+        }
+        _ => {}
+    }
+    !expr_any(expr, &|kind| {
+        matches!(
+            kind,
+            ExprKind::Column { .. }
+                | ExprKind::Placeholder(_)
+                | ExprKind::UserVar(_)
+                | ExprKind::SysVar { .. }
+                | ExprKind::AssignUserVar { .. }
+                | ExprKind::Aggregate { .. }
+                | ExprKind::GroupConcat { .. }
+                | ExprKind::Window { .. }
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Exists { .. }
+                | ExprKind::InSubquery { .. }
+                | ExprKind::QuantifiedSubquery { .. }
+                | ExprKind::DefaultVal
+                | ExprKind::SelectRef(_)
+                | ExprKind::MatchAgainst { .. }
+        ) || matches!(kind, ExprKind::FuncCall { name, args }
+            if functions::is_volatile(name.as_ref(), args.len()))
+    })
+}

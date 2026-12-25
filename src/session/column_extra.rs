@@ -41,8 +41,47 @@ pub(crate) fn column_extra(
         legacy_collation: column.legacy_collation,
         unsigned: column.unsigned_number,
         invisible: column.invisible,
+        ..ColumnExtra::default()
     };
     Ok((extra != ColumnExtra::default()).then(|| Box::new(extra)))
+}
+
+/// A literal default as the catalog keeps it: that of a `TIMESTAMP` is a moment in UTC, and no
+/// default is the same as `DEFAULT NULL`, as a dump writes both alike.
+pub(crate) fn stored_default(
+    column: &mut ColumnDef,
+    default: Option<Value>,
+    ctx: EvalCtx<'_>,
+) -> Option<Value> {
+    let (moment, default) = match default {
+        Some(Value::DateTime(us)) if column.col_type == ColumnType::Timestamp => {
+            let utc = us.saturating_sub(ctx.config.tz_offset_us());
+            (true, Some(Value::DateTime(utc)))
+        }
+        other => (false, other.filter(|value| !matches!(value, Value::Null))),
+    };
+    column.set_default_is_moment(moment);
+    default
+}
+
+/// What `DEFAULT` stands for in a column that has none.
+pub(super) fn without_default(col: &ColumnDef, ctx: EvalCtx<'_>) -> Result<Value, SqlError> {
+    if !col.not_null && !col.has_no_default() {
+        return Ok(Value::Null);
+    }
+    if has_implicit_default(col)
+        && let Some(value) = ignored_default(col)
+    {
+        return Ok(value);
+    }
+    let missing = SqlError::missing_required_field(&col.name);
+    if (!ctx.config.strict_mode || ctx.config.functions.ignores_errors())
+        && let Some(value) = omitted_default(col)
+    {
+        crate::stmt_env::warn(missing.errno, missing.message);
+        return Ok(value);
+    }
+    Err(missing)
 }
 
 /// Sets the `ON UPDATE CURRENT_TIMESTAMP` columns of a row that an update has changed, except
