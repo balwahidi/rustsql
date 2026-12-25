@@ -1689,8 +1689,6 @@ impl TableSchema {
         self.render_create_table_ddl_with_auto_inc(None)
     }
 
-    /// Renders a valid `CREATE TABLE` DDL statement, optionally including an explicit
-    /// `AUTO_INCREMENT=<n>` table option when the table has an `AUTO_INCREMENT` column and `n > 1`.
     /// An index other than the primary key, as `CREATE TABLE` and `ALTER TABLE ... ADD` name it.
     pub(crate) fn index_ddl(&self, index: &IndexDef) -> String {
         let kind = if index.is_fulltext() {
@@ -1704,6 +1702,8 @@ impl TableSchema {
         format!("{kind} {} {parts}", quote_ident(&index.name))
     }
 
+    /// Renders a valid `CREATE TABLE` DDL statement, optionally including an explicit
+    /// `AUTO_INCREMENT=<n>` table option when the table has an `AUTO_INCREMENT` column and `n > 1`.
     pub fn render_create_table_ddl_with_auto_inc(&self, next_auto_inc: Option<u64>) -> String {
         let mut lines: Vec<String> = Vec::with_capacity(
             self.columns.len()
