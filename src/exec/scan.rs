@@ -1638,10 +1638,14 @@ impl Pred<'_> {
                     let [v, l, h] = operands.exprs;
                     let values = [(v, value), (l, low), (h, high)];
                     let outer = env.outer.map(OuterScope::Ctx);
-                    return is_between(values, *collation, env.ctx, env.params, *span, |e| {
+                    let type_of = |e: &Expr<'_>| {
                         let (scope, outer) = (Some(env.scope), outer.as_ref());
                         infer_expr_type(e, scope, None, outer, None, env.ctx, env.params, 0)
-                    });
+                    };
+                    let is_stored = || false;
+                    return is_between(
+                        values, *collation, env.ctx, env.params, *span, type_of, is_stored,
+                    );
                 }
                 convert::between_operands(
                     [&mut value, &mut low, &mut high],
@@ -2729,6 +2733,22 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
+                let is_apart = match (self.column_type(&value), &low, &high) {
+                    (Some(column), Node::Const(low), Node::Const(high)) => {
+                        constants::is_constant(low_expr)
+                            && constants::is_constant(high_expr)
+                            && convert::are_bounds_apart(column, [low, high])
+                    }
+                    (Some(ColumnType::Date | ColumnType::DateTime | ColumnType::Time), _, _) => {
+                        constants::is_constant(low_expr) != constants::is_constant(high_expr)
+                    }
+                    _ => false,
+                };
+                if is_apart {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
                 if !expr_has_any_column(low_expr) && !expr_has_any_column(high_expr) {
                     self.round_constant(low_expr, &mut low, &value);
                     self.round_constant(high_expr, &mut high, &value);
@@ -2797,6 +2817,13 @@ impl<'c> Compiler<'c> {
                         .ok()?;
                 let mut items = Vec::with_capacity(list.len());
                 let listed = constants::InItems::new(list);
+                if let Some(column) = self.column_type(&node)
+                    && !listed.is_converted_beside(column)
+                {
+                    return self
+                        .needs_only_the_row(expr)
+                        .then(|| self.interpreted_pred(expr));
+                }
                 for item in list {
                     let Some(constant) = self.constant(item) else {
                         return self

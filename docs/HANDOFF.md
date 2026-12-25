@@ -176,6 +176,10 @@ report and notes on how the code works are in `docs/audit/`.
     `n IN (SELECT 0x35 FROM t)`, `COALESCE` or `IF` of a date and a time, `GREATEST` and `LEAST` of dates, times and
     fractions, `1 NOT IN (text, LEAST(date, 1))`.
   - JSON values or strings as a condition, next to dates or hexadecimal literals.
+  - `BETWEEN` of a date with parameters of two kinds, such as `+d BETWEEN ? AND 99999999`; `TIME` parameters next to
+    dates (MySQL reads `10:00:00` as `2010-00-00`); lists of `IN` where only some constants are dates, such as
+    `d IN (20240105, NULL)`; rows in `IN` with numbers that have a time of day next to a date.
+  - An index on an expression that reads a `TIME` as a date, such as `CAST(LEAST(d, tm) AS DATETIME)`, can miss rows.
   - Dates next to numbers: a date expression that is a column of a derived table or a view, `DATE '..'` or
     `STR_TO_DATE(..)` next to an integer column, `20240101 IN (date_column, 5)`, and `COALESCE(date, datetime)`
     in `/`, `DIV`, `SUM` and `AVG`.

@@ -85,7 +85,10 @@ answers! {
     binary_strings_in_columns
     clipped_generated_values
     dates_behind_aliases
+    dates_behind_plus_signs
     dates_beside_parameters
+    dates_between_constants
+    dates_between_parameters
     dates_of_choices
     full_text_arguments
     full_text_columns
@@ -96,6 +99,8 @@ answers! {
     searches_in_views
     tables_from_generated_columns
     times_beside_numbers
+    times_in_lists
+    values_compared_once
     variables_beside_subqueries
 }
 

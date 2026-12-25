@@ -30,6 +30,8 @@ found most of the bugs in `docs/audit/`. Nothing here is part of the product or 
 | `node lost.cjs 34100 18` | Lost updates: 16 connections count up the same rows for 18 seconds, in both isolation levels |
 | `node matrix.cjs --port 34100 [--only between,in]` | Operators over every combination of operand types |
 | `node numfuzz.cjs 34100 1 20000` | Random numeric expressions |
+| `node datefuzz.cjs --port 34100 --old 34102 --seed 1 --count 15000` | Random dates, times, numbers and strings next to each other, also as typed parameters (`typed.cjs`); tells differences that an older build has from new ones |
+| `node oncefuzz.cjs --port 34100 --old 34102 --seed 1 --count 6000` | How often the arguments of an expression are evaluated |
 | `node collfuzz.cjs 1 utf8mb4_0900_ai_ci --port 34100` | Indexes under a collation |
 | `node record.cjs [--port 34100] ../../tests/data/answers/x.txt` | Writes MySQL's answers into the files that `tests/audit_answers.rs` replays |
 | `node ../collations/generate.cjs --check` | Whether the weights in `src/collation` are those of MySQL; without `--check` writes them |

@@ -98,7 +98,7 @@ pub(super) fn is_number_beside(expr: &Expr<'_>, value: &EvalValue<'_>, other: &E
 
 /// The operand of a comparison that `expr` stands for, behind an alias or a plus sign.
 pub(super) fn named<'x, 'a: 'x>(
-    mut expr: &'x Expr<'a>,
+    expr: &'x Expr<'a>,
     aliases: Option<&AliasMap<'a>>,
 ) -> &'x Expr<'a> {
     /// A column of a `*`, which has no expression of its own.
@@ -114,12 +114,78 @@ pub(super) fn named<'x, 'a: 'x>(
         },
         span: Span::new(0, 0, 0, 0),
     };
+    let expr = selected(expr, aliases);
+    match expr.kind {
+        ExprKind::SelectRef(item)
+            if aliases.is_some_and(|a| {
+                matches!(a.items[item].kind, ExpandedSelectKind::ColumnGlobal(_))
+            }) =>
+        {
+            COLUMN
+        }
+        _ => expr,
+    }
+}
+
+/// [`named`] next to `other`. Next to a parameter a column behind an alias or a plus sign is not read
+/// as a column.
+pub(super) fn named_beside<'x, 'a: 'x>(
+    expr: &'x Expr<'a>,
+    other: &Expr<'_>,
+    aliases: Option<&AliasMap<'a>>,
+) -> &'x Expr<'a> {
+    let operand = named(expr, aliases);
+    match (&operand.kind, &other.kind) {
+        (ExprKind::Column { .. }, ExprKind::Placeholder(_)) => expr,
+        _ => operand,
+    }
+}
+
+/// Whether an operand is a date or time column of a table, except `TIMESTAMP`, which reads short
+/// numbers in its own way.
+pub(super) fn is_stored_column(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+) -> bool {
+    let Some(scope) = scope else { return false };
+    let global = match &selected(expr, aliases).kind {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
+            match scope.resolve_column_or_coalesced(
+                schema.as_deref(),
+                table.as_ref(),
+                column,
+                "field list",
+            ) {
+                Ok(ResolvedCol::Physical { global_idx, .. }) => global_idx,
+                _ => return false,
+            }
+        }
+        ExprKind::SelectRef(item) => match aliases.map(|a| &a.items[*item].kind) {
+            Some(ExpandedSelectKind::ColumnGlobal(global)) => *global,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    find_col_def_by_global(scope, global).is_some_and(|(table, column)| {
+        table.is_user_table() && column.col_type != ColumnType::Timestamp
+    })
+}
+
+/// Like [`named`], but the alias of a column of a `*` stays an alias, whose type can be found.
+pub(super) fn selected<'x, 'a: 'x>(
+    mut expr: &'x Expr<'a>,
+    aliases: Option<&AliasMap<'a>>,
+) -> &'x Expr<'a> {
     loop {
         expr = match &expr.kind {
             ExprKind::UnaryPos(operand) => operand,
             ExprKind::SelectRef(item) => match aliases.map(|a| &a.items[*item].kind) {
                 Some(ExpandedSelectKind::Expr(selected)) => selected,
-                Some(ExpandedSelectKind::ColumnGlobal(_)) => return COLUMN,
                 _ => return expr,
             },
             _ => return expr,
@@ -183,6 +249,112 @@ pub(super) enum Use {
 }
 
 type Subqueries<'x, 's, 'q> = Option<&'x mut SubqueryExecCtx<'s, 'q>>;
+
+/// A value that is compared with several others, as in an `IN` list or a `CASE`. As in MySQL, it is
+/// evaluated once for all numbers, and once for the rest.
+pub(super) struct Compared<'r, 'x, 'a, 'c> {
+    row: &'r Row<'x, 'a, 'c>,
+    expr: &'a Expr<'a>,
+    is_read_by_use: bool,
+    operand: Option<Operand<'a>>,
+    number: Option<EvalValue<'a>>,
+}
+
+impl<'r, 'x, 'a, 'c> Compared<'r, 'x, 'a, 'c> {
+    pub(super) fn new(row: &'r Row<'x, 'a, 'c>, expr: &'a Expr<'a>) -> Self {
+        Self {
+            row,
+            expr,
+            is_read_by_use: row.is_read_by_use(expr),
+            operand: None,
+            number: None,
+        }
+    }
+
+    /// The value next to anything but a number.
+    pub(super) fn operand(
+        &mut self,
+        subq: &mut Subqueries<'_, '_, '_>,
+    ) -> Result<&Operand<'a>, SqlError> {
+        let operand = match self.operand.take() {
+            Some(operand) => operand,
+            None => self.row.operand(self.expr, subq.as_deref_mut())?,
+        };
+        Ok(self.operand.insert(operand))
+    }
+
+    /// The value next to a number, if it depends on its use.
+    pub(super) fn number(
+        &mut self,
+        subq: &mut Subqueries<'_, '_, '_>,
+    ) -> Result<Option<EvalValue<'a>>, SqlError> {
+        if self.is_read_by_use && self.number.is_none() {
+            let (row, expr) = (self.row.behind(self.expr)).unwrap_or((*self.row, self.expr));
+            self.number = Some(row.read_number(expr, subq)?);
+        }
+        Ok(self.number.clone())
+    }
+
+    /// The value of `item` and the number to compare with it, if `item` is a number that can be
+    /// known before the value is evaluated.
+    pub(super) fn number_first(
+        &mut self,
+        item: &'a Expr<'a>,
+        subq: &mut Subqueries<'_, '_, '_>,
+    ) -> Result<Option<(EvalValue<'a>, EvalValue<'a>)>, SqlError> {
+        let has_state = |kind: &ExprKind<'_>| {
+            is_user_var_assign(kind)
+                || matches!(kind, ExprKind::UserVar(_) | ExprKind::SelectRef(_))
+        };
+        if !self.is_read_by_use
+            || self.operand.is_some()
+            || self.row.is_read_by_use(item)
+            || expr_has_subquery(item)
+            || expr_is_volatile(item)
+            || has_part(item, &has_state)
+        {
+            return Ok(None);
+        }
+        let value = self.row.value(item, subq.as_deref_mut())?;
+        if !convert::is_plain_number(&value) {
+            return Ok(None);
+        }
+        Ok(self.number(subq)?.map(|number| (value, number)))
+    }
+
+    /// The value and that of `item`, each as it is next to the other. `value` is that of
+    /// [`Self::operand`].
+    fn beside(
+        &mut self,
+        value: Operand<'a>,
+        item: &'a Expr<'a>,
+        subq: &mut Subqueries<'_, '_, '_>,
+    ) -> Result<(Operand<'a>, Operand<'a>), SqlError> {
+        if !self.is_read_by_use {
+            return Ok((value, self.row.operand(item, subq.as_deref_mut())?));
+        }
+        if self.row.is_read_by_use(item) {
+            return Ok((value.clone(), {
+                let item =
+                    (self.row).next_to(item, self.expr, &value.value, subq.as_deref_mut())?;
+                item.into()
+            }));
+        }
+        let item_value = self.row.operand(item, subq.as_deref_mut())?;
+        let value = match &item_value.value {
+            other if convert::is_plain_number(other) => {
+                self.number(subq)?.map_or(value, Operand::from)
+            }
+            EvalValue::Date(_) | EvalValue::DateTime(_) if !expr_has_user_var_assign(self.expr) => {
+                let read =
+                    (self.row).next_to(self.expr, item, &item_value.value, subq.as_deref_mut())?;
+                read.into()
+            }
+            _ => value,
+        };
+        Ok((value, item_value))
+    }
+}
 
 impl<'a> Row<'_, 'a, '_> {
     pub(super) fn value(
@@ -726,18 +898,21 @@ impl<'a> Row<'_, 'a, '_> {
             }
             return Ok(else_expr);
         };
-        // A choice is read anew next to each value that it is compared with.
-        let is_read_beside = self.is_read_by_use(operand);
-        let value = self.operand(operand, subq.as_deref_mut())?;
-        if matches!(value.value, EvalValue::Null) {
-            return Ok(else_expr);
-        }
+        let mut compared = Compared::new(self, operand);
         for (when, then) in when_clauses {
-            let (value, item) = if is_read_beside {
-                self.both(operand, when, subq.as_deref_mut())?
-            } else {
-                (value.clone(), self.operand(when, subq.as_deref_mut())?)
+            let (value, item) = match compared.number_first(when, &mut subq)? {
+                Some((item, number)) => (number.into(), item.into()),
+                None => {
+                    let value = compared.operand(&mut subq)?.clone();
+                    if matches!(value.value, EvalValue::Null) {
+                        return Ok(else_expr);
+                    }
+                    compared.beside(value, when, &mut subq)?
+                }
             };
+            if matches!(value.value, EvalValue::Null) {
+                return Ok(else_expr);
+            }
             let mut collation = |e| {
                 operand_collation(
                     e,

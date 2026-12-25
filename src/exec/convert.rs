@@ -15,7 +15,7 @@ use crate::types::{
     parse_time_str, ymd_to_days, ymdhms_us_to_datetime,
 };
 
-use super::{EvalCtx, EvalValue, compare_u64_f64};
+use super::{EvalCtx, EvalValue, TriBool, compare_eval_values_collated, compare_u64_f64};
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -771,6 +771,11 @@ pub(super) fn is_no_moment(value: &EvalValue<'_>) -> bool {
     is_plain_number(value) && double(value) != Some(0.0) && moment_at(value).is_none()
 }
 
+/// Whether a number has more digits than a date without a time of day.
+pub(super) fn has_time_of_day(value: &EvalValue<'_>) -> bool {
+    is_plain_number(value) && double(value).is_some_and(|number| number >= 1e8)
+}
+
 /// Whether a value that is no date, not even one with a zero month or day, has no place among
 /// dates. A 0 is before all of them.
 pub(super) fn is_nowhere_among_dates(value: &EvalValue<'_>) -> bool {
@@ -1205,6 +1210,27 @@ pub(super) fn for_column(col: ColumnType, value: &EvalValue<'_>, strict: bool) -
     }
 }
 
+/// Whether an item of a list is a string or number that a date or time column of type `col` reads
+/// as a value of its own.
+pub(super) fn is_literal_of(col: ColumnType, item: &Expr<'_>) -> bool {
+    let value = match &item.kind {
+        ExprKind::StrLit(text) => EvalValue::Text(Cow::Borrowed(text)),
+        ExprKind::IntLit(number) => EvalValue::Int(*number),
+        ExprKind::DecLit(number) => EvalValue::Text(Cow::Borrowed(number)),
+        ExprKind::UnaryNeg(_) => return true,
+        _ => return false,
+    };
+    match (&item.kind, value) {
+        (ExprKind::DecLit(_), EvalValue::Text(digits)) => {
+            let whole = digits.split('.').next().unwrap_or_default();
+            whole
+                .parse()
+                .is_ok_and(|whole| converted(col, &EvalValue::Int(whole)).1)
+        }
+        (_, value) => converted(col, &value).1,
+    }
+}
+
 /// The value that stands for a constant next to a column, and whether all of it was read. `None`
 /// and complete means that no conversion applies.
 fn converted(col: ColumnType, value: &EvalValue<'_>) -> (Option<EvalValue<'static>>, bool) {
@@ -1476,6 +1502,172 @@ pub(super) fn between_operands<'a>(
         };
     }
     Ok(())
+}
+
+/// How a date or time column compares with the two constants of a `BETWEEN`.
+pub(super) enum Bounds {
+    /// Like other operands.
+    Unread,
+    /// With both as values of its type.
+    Read([EvalValue<'static>; 2]),
+    /// Each for itself: whether the column is not before the low one and not after the high one.
+    Apart([TriBool; 2]),
+}
+
+/// Reads the constants of a `BETWEEN` as values of the date or time column that has the value
+/// `stored`, of which at least one is a constant. MySQL replaces each that it can read by a value of the column. If it cannot read the
+/// other one, it then compares numbers, and the packed value of a date or time is greater than the
+/// number of any.
+pub(super) fn bounds_of_column(
+    stored: &EvalValue<'_>,
+    bounds: [(&Expr<'_>, &EvalValue<'_>); 2],
+    is_of_moments: impl Fn(&Expr<'_>) -> bool,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<Bounds, SqlError> {
+    // A constant that was rounded for the column is still a string or a number here.
+    let is_number = |(expr, value): (&Expr<'_>, &EvalValue<'_>)| {
+        is_plain_number(value) || matches!(expr.kind, ExprKind::DecLit(_) | ExprKind::UnaryNeg(_))
+    };
+    let is_text = |(expr, value): (&Expr<'_>, &EvalValue<'_>)| {
+        is_string(value) || matches!(expr.kind, ExprKind::StrLit(_))
+    };
+    let is_moment = |bound: (&Expr<'_>, &EvalValue<'_>)| {
+        matches!(
+            bound.1,
+            EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
+        ) && !is_number(bound)
+            && !is_text(bound)
+    };
+    let is_time = matches!(stored, EvalValue::Time(_));
+    let is_operand = |(expr, _): (&Expr<'_>, &EvalValue<'_>)| !super::constants::is_constant(expr);
+    if (bounds.into_iter()).any(|bound| {
+        is_operand(bound)
+            && (matches!(bound.0.kind, ExprKind::Placeholder(_))
+                || matches!(bound.1, EvalValue::Null))
+    }) {
+        return Ok(Bounds::Unread);
+    }
+    let has_number = bounds.into_iter().any(is_number);
+    if bounds
+        .into_iter()
+        .any(|bound| !is_operand(bound) && matches!(bound.1, EvalValue::Float(_)))
+    {
+        return Ok(Bounds::Unread);
+    }
+    // Without a number, dates and strings compare as dates, and times as times.
+    if !has_number && !(is_time && bounds.into_iter().any(is_text))
+        || !has_number
+            && (bounds.into_iter())
+                .any(|bound| is_moment(bound) && !matches!(bound.1, EvalValue::Time(_)))
+    {
+        return Ok(Bounds::Unread);
+    }
+    // The value of another operand stays as it is, and if it is a date or time it is not packed.
+    let read = bounds.map(|(expr, value)| {
+        if !is_operand((expr, value)) {
+            return constant_of_column(stored, value, ctx);
+        }
+        let operand = match value {
+            EvalValue::Date(days) => EvalValue::Date(*days),
+            EvalValue::DateTime(micros) => EvalValue::DateTime(*micros),
+            EvalValue::Time(time) => EvalValue::Time(*time),
+            _ => return None,
+        };
+        is_of_moments(expr).then_some(operand)
+    });
+    let is_kept = bounds.into_iter().zip(&read).any(|(bound, read)| {
+        read.is_some()
+            && (is_operand(bound)
+                || is_moment(bound)
+                    && std::mem::discriminant(bound.1) == std::mem::discriminant(stored))
+    });
+    match read {
+        [Some(low), Some(high)] => Ok(Bounds::Read([low, high])),
+        [None, None] if !has_number => Ok(Bounds::Unread),
+        [Some(_), None] | [None, Some(_)] if is_kept => Ok(Bounds::Unread),
+        read => {
+            let number = numeric_operand(stored.clone(), ctx, span)?;
+            let mut within = [TriBool::Unknown; 2];
+            for (i, op) in [BinaryOp::GtEq, BinaryOp::LtEq].into_iter().enumerate() {
+                within[i] = match &read[i] {
+                    Some(EvalValue::Time(0) | EvalValue::DateTime(i64::MIN)) => {
+                        compare_eval_values_collated(
+                            &number,
+                            &EvalValue::Int(0),
+                            op,
+                            Collation::Utf8mb4Bin,
+                            ctx,
+                            span,
+                        )?
+                    }
+                    Some(EvalValue::Time(..0)) => TriBool::from_bool(op == BinaryOp::GtEq),
+                    Some(_) => TriBool::from_bool(op == BinaryOp::LtEq),
+                    None => {
+                        let bound = numeric_operand(bounds[i].1.clone(), ctx, span)?;
+                        compare_eval_values_collated(
+                            &number,
+                            &bound,
+                            op,
+                            Collation::Utf8mb4Bin,
+                            ctx,
+                            span,
+                        )?
+                    }
+                };
+            }
+            Ok(Bounds::Apart(within))
+        }
+    }
+}
+
+/// A constant as a value of the date or time column that has the value `stored`.
+fn constant_of_column(
+    stored: &EvalValue<'_>,
+    constant: &EvalValue<'_>,
+    ctx: EvalCtx<'_>,
+) -> Option<EvalValue<'static>> {
+    if matches!(stored, EvalValue::Time(_)) {
+        return Some(EvalValue::Time(match constant {
+            EvalValue::Time(time) => *time,
+            EvalValue::DateTime(micros) => micros.rem_euclid(MICROS_PER_DAY),
+            EvalValue::Date(_) => 0,
+            constant => match string_of(constant) {
+                Some(text) => parse_time_str(&text).ok()?,
+                None => time_of_number(double(constant)?)?,
+            },
+        }));
+    }
+    let micros = match constant {
+        EvalValue::DateTime(micros) => *micros,
+        EvalValue::Date(days) => i64::from(*days) * MICROS_PER_DAY,
+        EvalValue::Time(time) => today(ctx) + time,
+        number if is_plain_number(number) && double(number) == Some(0.0) => i64::MIN,
+        constant => match string_of(constant) {
+            Some(text) => compared_moment(&text)?.micros,
+            None => moment_at(constant)?,
+        },
+    };
+    let is_day = matches!(stored, EvalValue::Date(_)) && micros != i64::MIN;
+    let time = if is_day {
+        micros.rem_euclid(MICROS_PER_DAY)
+    } else {
+        0
+    };
+    Some(EvalValue::DateTime(micros - time))
+}
+
+/// Whether the constants of a `BETWEEN` need [`bounds_of_column`] for a column of type `col`, as
+/// converting each of them does not do.
+pub(super) fn are_bounds_apart(col: ColumnType, bounds: [&EvalValue<'_>; 2]) -> bool {
+    let is_unread = |bound: &EvalValue<'_>| converted(col, bound).0.is_none();
+    match col {
+        ColumnType::Time => bounds.into_iter().any(is_unread),
+        ColumnType::Date | ColumnType::DateTime => {
+            bounds.into_iter().any(is_plain_number) && bounds.into_iter().any(is_unread)
+        }
+        _ => false,
+    }
 }
 
 /// A constant in a `BETWEEN` as a value of the type of its target, a `YEAR`, date or time column with
