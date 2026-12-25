@@ -376,6 +376,36 @@ pub fn row_contains_phrase(
     false
 }
 
+/// Whether one column of the row has all `words` among `within` words that follow each other.
+fn row_has_words_near(
+    idx: &IndexDef,
+    word_collation: Option<Collation>,
+    row: &[Value],
+    words: &[String],
+    within: usize,
+) -> bool {
+    let wanted: BTreeSet<&String> = words.iter().collect();
+    fulltext_col_indices(idx).into_iter().any(|col| {
+        let Some(Value::Text(text)) = row.get(col) else {
+            return false;
+        };
+        // The last place of each word: the oldest of them is where the span starts.
+        let mut last: BTreeMap<&String, usize> = BTreeMap::new();
+        let found = tokenize_raw_words_as(text, word_collation);
+        found.iter().enumerate().any(|(at, word)| {
+            let Some(word) = wanted.get(word) else {
+                return false;
+            };
+            last.insert(word, at);
+            last.len() == wanted.len()
+                && last
+                    .values()
+                    .min()
+                    .is_some_and(|&first| at - first < within)
+        })
+    })
+}
+
 /// Finds a `FULLTEXT` index on `schema` whose column set exactly matches `col_indices`
 /// (order-insensitive, matching MySQL 8.4).
 pub fn find_matching_fulltext_index(schema: &TableSchema, col_indices: &[usize]) -> Option<usize> {
@@ -725,8 +755,16 @@ pub enum BooleanTerm {
         raw_words: Vec<String>,
         index_terms: Vec<String>,
     },
-    /// `( ... )`.
+    /// `"words"@n`: all words within `n` words of a column, in any order.
+    Near {
+        raw_words: Vec<String>,
+        index_terms: Vec<String>,
+        within: usize,
+    },
+    /// `( ... )`. An empty one matches nothing.
     Group(Vec<BooleanClause>),
+    /// `>term` and `<term`: the term with this added to its score.
+    Ranked(Box<BooleanTerm>, i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -743,7 +781,7 @@ pub struct BooleanClause {
 }
 
 /// Parses a MySQL-style `IN BOOLEAN MODE` query string supporting `+word`, `-word`, `word`,
-/// `word*`, `"exact phrase"`, `+"exact phrase"`, and `-"exact phrase"`.
+/// `word*`, `"exact phrase"`, `"words"@distance`, `( ... )`, `>`, `<` and `~`.
 pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
     parse_boolean_query_as(query, None)
 }
@@ -776,6 +814,8 @@ fn parse_boolean_group(
         // and allow whitespace between an operator and its target word/phrase without dropping it.
         let mut op = BooleanOp::Optional;
         let mut saw_op = false;
+        let mut rank = 0;
+        let mut negated = false;
         while i < chars.len() {
             match chars[i].1 {
                 '+' => {
@@ -788,6 +828,16 @@ fn parse_boolean_group(
                     saw_op = true;
                     i += 1;
                 }
+                sign @ ('>' | '<') => {
+                    rank = if sign == '>' { 1 } else { -1 };
+                    saw_op = true;
+                    i += 1;
+                }
+                '~' => {
+                    negated = true;
+                    saw_op = true;
+                    i += 1;
+                }
                 ch if saw_op && ch.is_whitespace() => {
                     i += 1;
                 }
@@ -797,9 +847,13 @@ fn parse_boolean_group(
         if i >= chars.len() {
             break;
         }
+        let before = raw_out.len();
+        // Nothing can match a required word that is not indexed.
+        let mut is_unindexed = false;
         if chars[i].1 == '(' && depth < MAX_BOOLEAN_GROUP_DEPTH {
             i += 1;
             let inner = parse_boolean_group(query, chars, &mut i, word_collation, depth + 1);
+            is_unindexed = inner.is_empty();
             if !inner.is_empty() {
                 raw_out.push(BooleanClause {
                     op,
@@ -828,14 +882,20 @@ fn parse_boolean_group(
             let phrase_slice = &query[content_start..content_end];
             let raw_words = tokenize_raw_words_as(phrase_slice, word_collation);
             let index_terms = tokenize_text_as(phrase_slice, word_collation);
+            let within = parse_distance(chars, &mut i);
             if !raw_words.is_empty() {
-                raw_out.push(BooleanClause {
-                    op,
-                    term: BooleanTerm::Phrase {
+                let term = match within {
+                    Some(within) => BooleanTerm::Near {
+                        raw_words,
+                        index_terms,
+                        within,
+                    },
+                    None => BooleanTerm::Phrase {
                         raw_words,
                         index_terms,
                     },
-                });
+                };
+                raw_out.push(BooleanClause { op, term });
             }
         } else if is_word_char(chars[i].1) {
             let word_start = chars[i].0;
@@ -876,14 +936,53 @@ fn parse_boolean_group(
                         prefix: false,
                     },
                 });
+            } else {
+                is_unindexed = true;
             }
         } else {
             // Skip stray punctuation/operators.
             i += 1;
         }
+        if op == BooleanOp::Required && is_unindexed {
+            raw_out.push(BooleanClause {
+                op,
+                term: BooleanTerm::Group(Vec::new()),
+            });
+        } else if negated && op == BooleanOp::Optional {
+            // It neither finds a document nor adds to the score of one.
+            raw_out.truncate(before);
+        } else if rank != 0
+            && op != BooleanOp::Prohibited
+            && raw_out.len() > before
+            && let Some(clause) = raw_out.pop()
+        {
+            raw_out.push(BooleanClause {
+                op,
+                term: BooleanTerm::Ranked(Box::new(clause.term), rank),
+            });
+        }
     }
     *pos = i;
     dedup_boolean_clauses(raw_out)
+}
+
+/// Reads the `@distance` after a phrase.
+fn parse_distance(chars: &[(usize, char)], pos: &mut usize) -> Option<usize> {
+    let mut i = *pos;
+    while chars.get(i).is_some_and(|(_, c)| c.is_whitespace()) {
+        i += 1;
+    }
+    if chars.get(i)?.1 != '@' {
+        return None;
+    }
+    i += 1;
+    let mut distance = None;
+    while let Some(digit) = chars.get(i).and_then(|(_, c)| c.to_digit(10)) {
+        distance = Some(distance.unwrap_or(0usize) * 10 + digit as usize).map(|n| n.min(1 << 20));
+        i += 1;
+    }
+    *pos = i;
+    distance
 }
 
 /// Deduplicates identical Boolean clauses per operator and drops `Optional` clauses already
@@ -1244,7 +1343,7 @@ where
 }
 
 /// Evaluates `MATCH(...) AGAINST(query IN BOOLEAN MODE)`.
-/// Guarantees every matching document returns score `> 0.0` and non-matching documents are omitted.
+/// Every matching document returns a score other than 0, and the others are omitted.
 pub fn eval_boolean_mode<R, F>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
@@ -1309,7 +1408,7 @@ where
     };
     let mut scores = search.group(&clauses)?;
     for score in scores.values_mut() {
-        if *score <= 0.0 {
+        if *score == 0.0 {
             *score = 1.0;
         }
     }
@@ -1380,6 +1479,13 @@ where
     fn term(&mut self, term: &BooleanTerm) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
         match term {
             BooleanTerm::Group(clauses) => self.group(clauses),
+            BooleanTerm::Ranked(term, by) => {
+                let mut found = self.term(term)?;
+                for score in found.values_mut() {
+                    *score += f64::from(*by);
+                }
+                Ok(found)
+            }
             BooleanTerm::Word { text, prefix } => {
                 let postings = if *prefix {
                     load_prefix_postings(self.kv, self.overlay, text, self.cancel_check)?
@@ -1392,7 +1498,16 @@ where
             BooleanTerm::Phrase {
                 raw_words,
                 index_terms,
+            }
+            | BooleanTerm::Near {
+                raw_words,
+                index_terms,
+                ..
             } => {
+                let within = match term {
+                    BooleanTerm::Near { within, .. } => Some(*within),
+                    _ => None,
+                };
                 let mut acc: Option<BTreeMap<Vec<u8>, u32>> = None;
                 for word in index_terms {
                     let found = load_term_postings(self.kv, self.overlay, word, self.cancel_check)?;
@@ -1412,7 +1527,7 @@ where
                 let mut absent = Vec::new();
                 for loc in postings.keys() {
                     (self.cancel_check)()?;
-                    if !self.holds_phrase(loc, raw_words)? {
+                    if !self.holds_phrase(loc, raw_words, within)? {
                         absent.push(loc.clone());
                     }
                 }
@@ -1424,7 +1539,12 @@ where
         }
     }
 
-    fn holds_phrase(&mut self, loc: &[u8], words: &[String]) -> Result<bool, StorageError> {
+    fn holds_phrase(
+        &mut self,
+        loc: &[u8],
+        words: &[String],
+        within: Option<usize>,
+    ) -> Result<bool, StorageError> {
         if !self.rows.contains_key(loc) {
             let row = match self.overlay.and_then(|ov| ov.delta.get(loc)) {
                 Some(entry) => entry.as_ref().map(|(row, _)| row.clone()),
@@ -1432,9 +1552,10 @@ where
             };
             self.rows.insert(loc.to_vec(), row);
         }
-        Ok(self.rows[loc]
-            .as_ref()
-            .is_some_and(|row| row_contains_phrase(self.idx, self.word_collation, row, words)))
+        Ok(self.rows[loc].as_ref().is_some_and(|row| match within {
+            Some(within) => row_has_words_near(self.idx, self.word_collation, row, words, within),
+            None => row_contains_phrase(self.idx, self.word_collation, row, words),
+        }))
     }
 
     fn score(

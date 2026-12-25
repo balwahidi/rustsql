@@ -98,6 +98,7 @@ use trigger_rules::TriggerPart;
 mod table_charset;
 mod temp_tables;
 mod trigger_access;
+mod trigger_locks;
 mod trigger_rules;
 mod unnamed_columns;
 mod upsert_names;
@@ -9650,7 +9651,10 @@ impl Session {
                 for j in &mu.joins {
                     collect_named_from_table_ref(&j.table, &mut named);
                 }
-                let has_unqualified = mu.assignments.iter().any(|a| a.table.is_none());
+                let unqualified: Vec<&str> = (mu.assignments.iter())
+                    .filter(|a| a.table.is_none())
+                    .map(|a| a.column.name.as_ref())
+                    .collect();
                 let written_qualifiers: HashSet<String> = mu
                     .assignments
                     .iter()
@@ -9665,7 +9669,10 @@ impl Session {
                             .filter(|(_, other_tbl, _)| other_tbl.eq_ignore_ascii_case(tbl))
                             .count()
                             == 1;
-                    let is_written = has_unqualified || alias_matches || tbl_matches;
+                    let is_written = alias_matches
+                        || tbl_matches
+                        || (unqualified.iter())
+                            .any(|column| self.has_column_for_lock(sc.as_deref(), tbl, column));
                     let mode = if is_written {
                         TableLockMode::StmtWrite
                     } else {
@@ -10366,14 +10373,16 @@ impl Session {
         stmt: &Statement<'_>,
     ) -> Result<StmtTableLockGuard, SqlError> {
         let (tables, views) = self.plan_stmt_table_locks(stmt)?;
-        let guard = self.acquire_planned_table_locks(tables, views)?;
-        if let Some(explicit) = &self.explicit_table_locks {
+        // What a trigger uses was locked under the names it has there.
+        if let Some(explicit) = &self.explicit_table_locks
+            && self.trigger_stack.depth == 0
+        {
             let db = self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE);
             lock_alias::check_locked_names(stmt, &explicit.names, db, &|db, table| {
                 self.is_temporary_name(db, table)
             })?;
         }
-        Ok(guard)
+        self.acquire_planned_table_locks(tables, views)
     }
 
     fn acquire_load_data_table_lock(
@@ -10426,6 +10435,8 @@ impl Session {
         // As in MySQL, the tables that foreign keys reach are locked with these. A statement
         // cannot name them, so they get no name below.
         let named: BTreeSet<TableLockKey> = base_tables.keys().cloned().collect();
+        self.add_trigger_locks(&mut base_tables, &mut view_entries, &mut names)?;
+        self.add_names_in_views(&view_entries, &mut names);
         self.expand_fk_locks_for_writes(&mut base_tables, true, true, true);
         for (key, (mode, _)) in &mut base_tables {
             if !named.contains(key) {
@@ -41121,7 +41132,7 @@ impl Session {
         };
 
         let order_ref = order_owned.as_ref().map(|(f, s)| (*f, s.as_str()));
-        match &mut self.catalog {
+        let created = match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 let (target_db, trig_def) = validate_and_build(cat)?;
                 let inserted = cat.create_trigger_in_db(
@@ -41134,6 +41145,7 @@ impl Session {
                 if inserted {
                     cat.bump_schema_version();
                 }
+                inserted
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -41190,7 +41202,21 @@ impl Session {
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
                 }
+                inserted
             }
+        };
+        if !created {
+            let db = ct.name.schema_name().or(self.config.database.as_deref());
+            self.last_warnings.push(WarningEntry {
+                level: "Note",
+                code: 4099,
+                message: format!(
+                    "Trigger '{}' already exists on the table '{}'.'{}'.",
+                    ct.name.table_name(),
+                    db.unwrap_or(DEFAULT_DATABASE),
+                    ct.table.table_name(),
+                ),
+            });
         }
         Ok(QueryOutput::Exec {
             matched_rows: 0,
@@ -41324,6 +41350,13 @@ impl Session {
 
         if !removed && !if_exists {
             return Err(SqlError::trigger_does_not_exist(Some(name.span())));
+        }
+        if !removed {
+            self.last_warnings.push(WarningEntry {
+                level: "Note",
+                code: 1360,
+                message: "Trigger does not exist".to_owned(),
+            });
         }
         Ok(QueryOutput::Exec {
             matched_rows: 0,
@@ -41721,6 +41754,18 @@ impl Session {
             ));
         }
 
+        // BEFORE triggers read the generated columns of the row as the statement gives it, also after
+        // one of them has changed it. A value that cannot be computed is left to the write itself.
+        if timing == TriggerTiming::Before
+            && schema.has_generated_column()
+            && let Some(row) = new_row.as_mut()
+        {
+            let mut computed = row.clone();
+            if preview_generated_columns(schema, &mut computed, &self.config).is_ok() {
+                *row = computed;
+            }
+        }
+
         let prev_user = self.config.current_user.clone();
         let prev_host = self.config.current_host.clone();
         let prev_db = self.config.database.clone();
@@ -41765,17 +41810,6 @@ impl Session {
                         ..crate::stmt_env::get()
                     });
                     let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
-                    // A BEFORE trigger reads the generated columns of the row as it now stands.
-                    // A value that cannot be computed yet is left to the write itself.
-                    if timing == TriggerTiming::Before
-                        && schema.has_generated_column()
-                        && let Some(row) = new_row.as_mut()
-                    {
-                        let mut computed = row.clone();
-                        if preview_generated_columns(schema, &mut computed, &self.config).is_ok() {
-                            *row = computed;
-                        }
-                    }
                     if let Some(ref acct_store) = self.account_store
                         && let Some(user) = self.config.current_user.as_deref()
                     {

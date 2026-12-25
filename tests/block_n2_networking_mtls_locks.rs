@@ -2043,12 +2043,10 @@ fn trigger_writes_respect_table_locks_and_keep_the_lease_until_commit() {
     owner.exec_ok("UNLOCK TABLES");
     assert_eq!(owner.query_rows("SELECT id FROM source_t").len(), 0);
 
-    // Explicit mode requires the trigger's table to be included with write access.
+    // As in MySQL, a table's lock covers what its triggers use.
     writer.exec_ok("LOCK TABLES source_t WRITE");
-    assert!(matches!(
-        writer.query("INSERT INTO source_t VALUES (1)"),
-        WireReply::Err { errno: 1100, .. }
-    ));
+    writer.exec_ok("INSERT INTO source_t VALUES (3)");
+    writer.exec_ok("UNLOCK TABLES");
     writer.exec_ok("LOCK TABLES source_t WRITE, audit_t WRITE");
     writer.exec_ok("INSERT INTO source_t VALUES (1)");
     writer.exec_ok("UNLOCK TABLES");
@@ -2061,7 +2059,7 @@ fn trigger_writes_respect_table_locks_and_keep_the_lease_until_commit() {
     ));
     writer.exec_ok("COMMIT");
     owner.exec_ok("LOCK TABLES audit_t READ");
-    assert_eq!(owner.query_rows("SELECT id FROM audit_t").len(), 2);
+    assert_eq!(owner.query_rows("SELECT id FROM audit_t").len(), 3);
     owner.exec_ok("UNLOCK TABLES");
     owner.quit();
     writer.quit();

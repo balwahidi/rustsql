@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{QueryBody, Statement, TableRef, TableSource};
+use crate::ast::{InsertSource, QueryBody, Statement, TableRef, TableSource};
 use crate::error::SqlError;
 
 /// The names each table `(database, table)` was locked under, and whether for writing.
@@ -16,6 +16,58 @@ pub(super) fn check_locked_names(
     session_db: &str,
     is_temporary: &dyn Fn(Option<&str>, &str) -> bool,
 ) -> Result<(), SqlError> {
+    for (schema, table, alias, write) in names_in(stmt) {
+        if is_temporary(schema, table) {
+            continue;
+        }
+        let key = (
+            schema.unwrap_or(session_db).to_ascii_lowercase(),
+            table.to_owned(),
+        );
+        let Some(names) = locked.get(&key) else {
+            continue;
+        };
+        let mut same = names.iter().filter(|(name, _)| name == alias).peekable();
+        if same.peek().is_none() {
+            return Err(SqlError::table_not_locked(alias));
+        }
+        if write && !same.any(|(_, for_writing)| *for_writing) {
+            return Err(SqlError::table_locked_read_only(alias));
+        }
+    }
+    Ok(())
+}
+
+/// Adds the names that `stmt`, a statement of a trigger, uses for its tables.
+pub(super) fn add_names_of(stmt: &Statement<'_>, session_db: &str, locked: &mut LockedNames) {
+    for (schema, table, alias, write) in names_in(stmt) {
+        let db = schema.unwrap_or(session_db).to_ascii_lowercase();
+        (locked.entry((db, table.to_owned())))
+            .or_default()
+            .push((alias.to_owned(), write));
+    }
+}
+
+/// Adds the names that `body`, the query of a view, uses for its tables.
+pub(super) fn add_names_in_query(
+    body: &QueryBody<'_>,
+    view_db: &str,
+    write: bool,
+    locked: &mut LockedNames,
+) {
+    let mut refs = Vec::new();
+    from_query(body, &mut refs);
+    for (schema, table, alias, _) in refs {
+        let db = schema.unwrap_or(view_db).to_ascii_lowercase();
+        (locked.entry((db, table.to_owned())))
+            .or_default()
+            .push((alias.to_owned(), write));
+    }
+}
+
+/// The database, table and name of each table in a `FROM` clause or `DML` target, and whether the
+/// statement changes it.
+fn names_in<'a>(stmt: &'a Statement<'_>) -> Vec<(Option<&'a str>, &'a str, &'a str, bool)> {
     let mut refs: Vec<(Option<&str>, &str, &str, bool)> = Vec::new();
     let mut ctes = HashSet::new();
     match stmt {
@@ -35,6 +87,9 @@ pub(super) fn check_locked_names(
         Statement::Insert(s) => {
             let name = s.table.table_name();
             refs.push((s.table.schema_name(), name, name, true));
+            if let InsertSource::Query(query) = &s.source {
+                from_query(query, &mut refs);
+            }
         }
         Statement::Update(s) => {
             let name = s.table.table_name();
@@ -66,24 +121,8 @@ pub(super) fn check_locked_names(
         }
         _ => {}
     }
-    for (schema, table, alias, write) in refs {
-        if (schema.is_none() && ctes.contains(table)) || is_temporary(schema, table) {
-            continue;
-        }
-        let key = (
-            schema.unwrap_or(session_db).to_ascii_lowercase(),
-            table.to_owned(),
-        );
-        let Some(names) = locked.get(&key) else {
-            continue;
-        };
-        match names.iter().find(|(name, _)| name == alias) {
-            None => return Err(SqlError::table_not_locked(alias)),
-            Some((_, false)) if write => return Err(SqlError::table_locked_read_only(alias)),
-            Some(_) => {}
-        }
-    }
-    Ok(())
+    refs.retain(|(schema, table, ..)| schema.is_some() || !ctes.contains(table));
+    refs
 }
 
 fn from_table<'a>(

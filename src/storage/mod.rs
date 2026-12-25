@@ -3809,7 +3809,7 @@ impl PersistentStore {
             let mut out = Vec::with_capacity(scores.len());
             for (loc, score) in scores {
                 cancel_check()?;
-                if score <= 0.0 {
+                if score == 0.0 {
                     continue;
                 }
                 let row_opt = if let Some(ov) = mvcc_overlay

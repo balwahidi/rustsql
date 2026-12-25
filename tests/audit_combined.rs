@@ -508,3 +508,197 @@ fn a_table_reached_twice_is_released_after_commit() {
         );
     });
 }
+
+// `LOCK TABLES` covers what the triggers of a table use. The expected results are MySQL 8.4's.
+#[test]
+fn lock_tables_covers_what_triggers_use() {
+    on_both_catalogs(|sc| {
+        let mut a = session(sc);
+        all(
+            &mut a,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY)",
+                "CREATE TABLE log (n INT)",
+                "CREATE TABLE seen (n INT)",
+                "CREATE TABLE source (n INT)",
+                "CREATE VIEW v AS SELECT id FROM t",
+                "CREATE TRIGGER ti AFTER INSERT ON t FOR EACH ROW INSERT INTO log VALUES (NEW.id)",
+                "CREATE TRIGGER li AFTER INSERT ON log FOR EACH ROW
+                   INSERT INTO seen SELECT COUNT(*) FROM source AS s",
+                "LOCK TABLES t WRITE",
+                "INSERT INTO t VALUES (1)",
+                "UPDATE log SET n = n + 1",
+            ],
+        );
+        // The tables can be named as the triggers name them, and not in another way.
+        assert_eq!(rows(&mut a, "SELECT n FROM log"), ["2"]);
+        assert_eq!(rows(&mut a, "SELECT n FROM seen"), ["0"]);
+        assert_eq!(rows(&mut a, "SELECT n FROM source AS s"), [""; 0]);
+        assert_eq!(errno(&mut a, "SELECT n FROM log AS other"), 1100);
+        assert_eq!(errno(&mut a, "SELECT n FROM source"), 1100);
+        assert_eq!(errno(&mut a, "UPDATE source SET n = 1"), 1100);
+
+        // Another session waits for them.
+        let mut b = session(sc);
+        assert_eq!(errno(&mut b, "SELECT n FROM seen"), 1205);
+        assert_eq!(errno(&mut b, "INSERT INTO source VALUES (1)"), 1205);
+        rows(&mut b, "SELECT n FROM source");
+
+        // A lock for reading does not fire triggers, so it covers the table alone.
+        all(&mut a, &["LOCK TABLES t READ"]);
+        assert_eq!(errno(&mut a, "SELECT n FROM log"), 1100);
+        all(&mut b, &["INSERT INTO source VALUES (1)"]);
+
+        // Through a view, whose table has the name that the view uses.
+        all(&mut a, &["LOCK TABLES v WRITE", "INSERT INTO v VALUES (2)"]);
+        assert_eq!(rows(&mut a, "SELECT id FROM t ORDER BY id"), ["1", "2"]);
+        assert_eq!(errno(&mut a, "SELECT id FROM t AS other"), 1100);
+        assert_eq!(rows(&mut a, "SELECT n FROM seen ORDER BY n"), ["0", "1"]);
+        all(&mut a, &["UNLOCK TABLES"]);
+    });
+}
+
+#[test]
+fn a_joined_update_locks_the_table_that_has_the_column() {
+    on_both_catalogs(|sc| {
+        let mut a = session(sc);
+        all(
+            &mut a,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, x INT)",
+                "CREATE TABLE s (id INT PRIMARY KEY, y INT)",
+                "INSERT INTO t VALUES (1, 1)",
+                "INSERT INTO s VALUES (1, 1)",
+                "LOCK TABLES t WRITE, s READ",
+                "UPDATE t JOIN s ON t.id = s.id SET x = 5",
+            ],
+        );
+        assert_eq!(
+            errno(&mut a, "UPDATE t JOIN s ON t.id = s.id SET y = 5"),
+            1099
+        );
+        assert_eq!(
+            errno(&mut a, "UPDATE t JOIN s ON t.id = s.id SET x = 6, y = 6"),
+            1099
+        );
+        assert_eq!(rows(&mut a, "SELECT x FROM t"), ["5"]);
+        // A session that only reads the other table does not have to wait for its readers.
+        all(&mut a, &["LOCK TABLES s READ"]);
+        let mut b = session(sc);
+        all(&mut b, &["UPDATE t JOIN s ON t.id = s.id SET x = 7"]);
+        assert_eq!(
+            errno(&mut b, "UPDATE t JOIN s ON t.id = s.id SET y = 7"),
+            1205
+        );
+        all(&mut a, &["UNLOCK TABLES"]);
+    });
+}
+
+#[test]
+fn if_not_exists_and_if_exists_of_triggers_say_what_they_skipped() {
+    on_both_catalogs(|sc| {
+        let mut a = session(sc);
+        all(
+            &mut a,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY)",
+                "CREATE TABLE s (id INT PRIMARY KEY)",
+                "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET @z = 1",
+                "CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON t FOR EACH ROW SET @z = 2",
+            ],
+        );
+        assert_eq!(
+            rows(&mut a, "SHOW WARNINGS"),
+            ["Note,4099,Trigger 'tr' already exists on the table 'app'.'t'."]
+        );
+        let err = a
+            .execute_one(
+                "CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON s FOR EACH ROW SET @z = 3",
+            )
+            .unwrap_err();
+        assert_eq!((err.errno, err.sqlstate.as_ref()), (4100, "HY000"));
+        assert_eq!(
+            err.message,
+            "Trigger 'app'.'tr' already exists on a different table. The 'IF NOT EXISTS' clause \
+             is only supported for triggers associated with the same table."
+        );
+        all(&mut a, &["DROP TRIGGER IF EXISTS missing"]);
+        assert_eq!(
+            rows(&mut a, "SHOW WARNINGS"),
+            ["Note,1360,Trigger does not exist"]
+        );
+    });
+}
+
+// MySQL computes them once, before the first trigger, and again when it writes the row.
+#[test]
+fn before_triggers_all_read_the_generated_columns_of_the_statement() {
+    on_both_catalogs(|sc| {
+        let mut a = session(sc);
+        all(
+            &mut a,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT AS (a + 1), c INT)",
+                "CREATE TRIGGER t1 BEFORE INSERT ON t FOR EACH ROW
+                   SET NEW.a = NEW.a + 100, @one = NEW.b",
+                "CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW FOLLOWS t1 SET NEW.c = NEW.b",
+                "INSERT INTO t (id, a) VALUES (1, 1)",
+            ],
+        );
+        assert_eq!(rows(&mut a, "SELECT a, b, c, @one FROM t"), ["101,102,2,2"]);
+    });
+}
+
+#[test]
+fn boolean_full_text_operators_match_as_in_mysql() {
+    on_both_catalogs(|sc| {
+        let mut a = session(sc);
+        all(
+            &mut a,
+            &[
+                "CREATE TABLE f (id INT PRIMARY KEY, t TEXT, FULLTEXT (t))",
+                "INSERT INTO f VALUES (1, 'the quick brown fox'), (2, 'quick silver'),
+                   (3, 'brown bear in the woods'), (4, 'dont stop database'),
+                   (5, 'database systems with the bear'), (6, NULL)",
+            ],
+        );
+        for (query, found) in [
+            // Nothing holds a word that is not indexed, so a required one matches nothing.
+            ("+the +quick", ""),
+            ("+the brown", ""),
+            ("+ab +brown", ""),
+            ("+(the) brown", ""),
+            ("+(the brown)", "1 3"),
+            ("-the +brown", "1 3"),
+            ("the brown", "1 3"),
+            // `~` neither finds a row nor removes one.
+            ("~quick", ""),
+            ("~quick brown", "1 3"),
+            ("~quick +brown", "1 3"),
+            ("+quick ~silver", "1 2"),
+            // `<` can lower the score below 0 and still finds the row.
+            ("<quick", "1 2"),
+            ("<quick >bear", "1 2 3 5"),
+            // All words within so many words, in any order.
+            ("\"woods bear\"@8", "3"),
+            ("\"brown woods\"@4", ""),
+            ("\"brown woods\"@5", "3"),
+            ("+\"woods brown\" @5", "3"),
+            ("\"brown woods\"", ""),
+        ] {
+            let sql = format!(
+                "SELECT id FROM f WHERE MATCH (t) AGAINST ('{query}' IN BOOLEAN MODE) ORDER BY id"
+            );
+            assert_eq!(rows(&mut a, &sql).join(" "), found, "{query}");
+        }
+        // The rows with what `>` raises come first.
+        assert_eq!(
+            rows(
+                &mut a,
+                "SELECT id FROM f WHERE MATCH (t) AGAINST ('<quick >bear' IN BOOLEAN MODE)
+                 ORDER BY MATCH (t) AGAINST ('<quick >bear' IN BOOLEAN MODE) DESC, id"
+            )[..2],
+            ["3", "5"]
+        );
+    });
+}

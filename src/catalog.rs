@@ -1021,8 +1021,15 @@ pub fn insert_trigger_in_map(
     if_not_exists: bool,
     span: Option<Span>,
 ) -> Result<bool, SqlError> {
-    if resolve_trigger_key_in_map(triggers, canonical_db, &trig.name, eff_default).is_some() {
+    if let Some(key) = resolve_trigger_key_in_map(triggers, canonical_db, &trig.name, eff_default) {
         if if_not_exists {
+            if triggers[key].table_name != trig.table_name {
+                return Err(SqlError::trigger_exists_on_other_table(
+                    canonical_db,
+                    &trig.name,
+                    span,
+                ));
+            }
             return Ok(false);
         }
         return Err(SqlError::trigger_already_exists(span));
@@ -2136,7 +2143,7 @@ impl Table {
         let mut out = Vec::with_capacity(scores.len());
         for (loc, score) in scores {
             cancel_check()?;
-            if score <= 0.0 {
+            if score == 0.0 {
                 continue;
             }
             let row_opt = if let Some(ov) = mvcc_overlay

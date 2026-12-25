@@ -1867,6 +1867,19 @@ impl SqlError {
         )
     }
 
+    pub fn trigger_exists_on_other_table(db: &str, name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            4100,
+            "HY000",
+            format!(
+                "Trigger '{db}'.'{name}' already exists on a different table. The 'IF NOT EXISTS' \
+                 clause is only supported for triggers associated with the same table."
+            ),
+            span,
+        )
+    }
+
     pub fn trigger_does_not_exist(span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::UnknownTable,
