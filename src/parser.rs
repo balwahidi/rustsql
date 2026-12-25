@@ -382,6 +382,7 @@ impl<'a> Parser<'a> {
             TokenKind::DecLit(s) => format!("'{s}'"),
             TokenKind::StrLit(_) => "string literal".to_string(),
             TokenKind::HexLit(_) => "hex literal".to_string(),
+            TokenKind::BitLit(_) => "bit literal".to_string(),
             TokenKind::LParen => "'('".to_string(),
             TokenKind::RParen => "')'".to_string(),
             TokenKind::Comma => "','".to_string(),
@@ -1962,13 +1963,15 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::HexLit(_) => {
+            TokenKind::HexLit(_) | TokenKind::BitLit(_) => {
                 let tok = self.advance()?;
-                let TokenKind::HexLit(bytes) = tok.kind else {
-                    unreachable!();
+                let kind = match tok.kind {
+                    TokenKind::HexLit(bytes) => ExprKind::HexLit(bytes),
+                    TokenKind::BitLit(bytes) => ExprKind::BitLit(bytes),
+                    _ => unreachable!(),
                 };
                 Ok(Expr {
-                    kind: ExprKind::HexLit(bytes),
+                    kind,
                     span: tok.span,
                 })
             }
@@ -7801,6 +7804,8 @@ impl<'a> Parser<'a> {
                         ),
                     });
                 }
+                // As in MySQL, `DISTINCT` means nothing for the smallest and the largest value.
+                let distinct = distinct && !matches!(func, AggFunc::Min | AggFunc::Max);
                 return Ok(Expr {
                     kind: ExprKind::Aggregate {
                         func,
@@ -7919,13 +7924,15 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::HexLit(_) => {
+            TokenKind::HexLit(_) | TokenKind::BitLit(_) => {
                 let tok = self.advance()?;
-                let TokenKind::HexLit(bytes) = tok.kind else {
-                    unreachable!();
+                let kind = match tok.kind {
+                    TokenKind::HexLit(bytes) => ExprKind::HexLit(bytes),
+                    TokenKind::BitLit(bytes) => ExprKind::BitLit(bytes),
+                    _ => unreachable!(),
                 };
                 Ok(Expr {
-                    kind: ExprKind::HexLit(bytes),
+                    kind,
                     span: tok.span,
                 })
             }

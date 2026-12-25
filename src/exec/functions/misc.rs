@@ -302,7 +302,7 @@ fn name_const_type(args: &[ArgType<'_, '_>]) -> Result<ResultType, SqlError> {
                 | ExprKind::DecLit(_)
                 | ExprKind::StrLit(_)
                 | ExprKind::HexLit(_)
-                | ExprKind::BitLit(..)
+                | ExprKind::BitLit(_)
         )
     };
     let value = match &args[1].expr.kind {

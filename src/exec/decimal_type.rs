@@ -87,9 +87,9 @@ pub(super) fn of_size((precision, scale): Size) -> ColumnType {
     }
 }
 
-/// Whether arithmetic with `expr` is unsigned. The literal `b'1'` is signed.
+/// Whether arithmetic with `expr` is unsigned, as it is with `0x01`, but not with `b'1'`.
 pub(super) fn is_unsigned(expr: &Expr<'_>, col: ColumnType) -> bool {
-    is_unsigned_type(col) && !matches!(expr.kind, ExprKind::BitLit(..))
+    is_unsigned_type(col) || convert::is_hex_literal(expr) && !convert::is_bit_literal(expr)
 }
 
 /// The type of `+ - * / %` for operands of these types.

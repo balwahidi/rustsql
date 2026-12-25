@@ -500,7 +500,7 @@ impl<'a> Parser<'a> {
         let follows = match next.kind {
             // `N'...'` is one word only without a space.
             TokenKind::StrLit(_) => !national || next.span.start == end,
-            TokenKind::HexLit(_) => introducer,
+            TokenKind::HexLit(_) | TokenKind::BitLit(_) => introducer,
             _ => false,
         };
         if !follows {
@@ -514,7 +514,7 @@ impl<'a> Parser<'a> {
                 kind: ExprKind::StrLit(text),
                 span: token.span,
             },
-            TokenKind::HexLit(bytes) => {
+            TokenKind::HexLit(bytes) | TokenKind::BitLit(bytes) => {
                 let hex = Expr {
                     kind: ExprKind::HexLit(bytes),
                     span: token.span,

@@ -548,7 +548,7 @@ pub(super) fn is_volatile(name: &str, argc: usize) -> bool {
 }
 
 pub(in crate::exec) fn is_number_literal(expr: &Expr<'_>) -> bool {
-    matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..))
+    matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::BitLit(_))
 }
 
 /// The text of `v` where it is read as a number.
@@ -593,7 +593,7 @@ pub(in crate::exec) fn double_of(arg: &Expr<'_>, v: &EvalValue<'_>, ctx: EvalCtx
     }
 }
 
-/// A string, temporal or hexadecimal argument of `ABS`, `CEIL`, `FLOOR` or `ROUND` as the number
+/// A string, `ENUM`, temporal or hexadecimal argument of `ABS`, `CEIL`, `FLOOR` or `ROUND` as the number
 /// MySQL computes with.
 pub(super) fn numeric_argument<'a>(
     arg: &Expr<'_>,
@@ -601,9 +601,7 @@ pub(super) fn numeric_argument<'a>(
     ctx: EvalCtx<'_>,
 ) -> EvalValue<'a> {
     match v {
-        EvalValue::Bytes(ref b) if is_number_literal(arg) => {
-            EvalValue::UInt(bytes_to_u64_be(b).unwrap_or(0))
-        }
+        EvalValue::Bytes(_) if is_number_literal(arg) => convert::literal_number(arg, v),
         EvalValue::Text(_) if convert::is_own_number(arg) => convert::own_number(arg, v),
         EvalValue::Text(_)
         | EvalValue::Json(_)
@@ -611,7 +609,9 @@ pub(super) fn numeric_argument<'a>(
         | EvalValue::RawStringBytes(_)
         | EvalValue::Date(_)
         | EvalValue::DateTime(_)
-        | EvalValue::Time(_) => EvalValue::Float(double_of(arg, &v, ctx)),
+        | EvalValue::Time(_)
+        | EvalValue::Enum { .. }
+        | EvalValue::Set { .. } => EvalValue::Float(double_of(arg, &v, ctx)),
         v => v,
     }
 }
@@ -636,5 +636,7 @@ pub(super) fn read_as_double(arg: &Expr<'_>, col: ColumnType) -> bool {
                 | ColumnType::DateTime
                 | ColumnType::Timestamp
                 | ColumnType::Time
+                | ColumnType::Enum
+                | ColumnType::Set
         )
 }

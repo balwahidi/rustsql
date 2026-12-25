@@ -48,9 +48,7 @@ pub(super) fn state(
         });
     }
     Some(match v {
-        EvalValue::Bytes(b) if !matches!(arg.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..)) => {
-            Stat::ByteBits(b.to_vec())
-        }
+        EvalValue::Bytes(b) if !functions::is_number_literal(arg) => Stat::ByteBits(b.to_vec()),
         EvalValue::Bytes(b) => Stat::Bits(b.iter().fold(0, |acc, &b| acc << 8 | u64::from(b))),
         EvalValue::Int(n) => Stat::Bits(*n as u64),
         EvalValue::UInt(n) => Stat::Bits(*n),

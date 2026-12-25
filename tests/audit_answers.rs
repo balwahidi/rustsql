@@ -177,9 +177,13 @@ macro_rules! answers {
 }
 
 answers! {
+    aggregate_numbers
     binary_numbers
     binary_strings
+    bit_literals
     collations
+    created_decimals
+    created_types
     decimal_columns
     decimal_indexes
     decimals
@@ -188,7 +192,9 @@ answers! {
     json_values
     stored_times
     times_as_numbers
+    times_in_choices
     unsigned_numbers
     user_variables
+    years_of_dates
     zerofill
 }

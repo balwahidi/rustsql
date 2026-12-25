@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use super::{EvalCtx, EvalValue, TriBool, convert, eval_truth, eval_value_to_string};
-use crate::ast::{Expr, ExprKind};
+use crate::ast::Expr;
 use crate::collation::{Coercibility, Collation, DerivedCollation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{ColumnType, DecimalVal, parse_date_str, parse_datetime_str, parse_time_str};
@@ -110,7 +110,7 @@ impl Operator {
     /// Whether operands of which `binary` says that they are binary strings are taken byte by
     /// byte. A hexadecimal literal is a number unless the other operand is a binary string.
     fn takes_bytes(self, exprs: &[Expr<'_>], binary: impl Fn(usize) -> bool) -> bool {
-        let is_literal = |i: usize| matches!(exprs[i].kind, ExprKind::HexLit(_));
+        let is_literal = |i: usize| super::functions::is_number_literal(&exprs[i]);
         match self {
             Self::BitAnd | Self::BitOr | Self::BitXor => {
                 binary(0) && binary(1) && !(is_literal(0) && is_literal(1))

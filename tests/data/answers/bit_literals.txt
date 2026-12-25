@@ -1,0 +1,30 @@
+# Bit literals are binary strings, and signed numbers.
+SELECT b'1' - 2
+= -1
+SELECT 0b11 - 5, -b'1', b'1' DIV -1, b'101' + 0, b'11' * -1
+= -2 | -1 | -1 | 5 | -3
+SELECT 0x01 - 2
+! 1690 22003 BIGINT UNSIGNED value is out of range in '(0x01 - 2)'
+SELECT HEX(b'1000001'), HEX(b''), b'1' = 1, b'1000001' = 'A'
+= 41 |  | 1 | 1
+SELECT (SELECT b'1') - 2, IF(1, b'1', 1) - 2
+= -1 | -1
+SELECT 5 IN (SELECT b'101'), 5 IN (b'101', 7)
+= 1 | 1
+SELECT CONV(b'1010', 10, 2), HEX(b'1010'), BIT_COUNT(b'1111'), b'1100' | b'11', b'1100' & 5
+= 1010 | 0A | 4 | 15 | 4
+DROP TABLE IF EXISTS bl
+CREATE TABLE bl(id INT PRIMARY KEY, b BIT(8), n INT, u INT UNSIGNED)
+INSERT INTO bl VALUES (1, b'101', b'101', b'11'), (2, 5, 0x05, 0x03)
+SELECT id, n + b'1', n - b'111' FROM bl ORDER BY id
+= 1 | 6 | -2
+= 2 | 6 | -2
+SELECT id, u - b'111' FROM bl
+! 1690 22003 BIGINT UNSIGNED value is out of range in '(`answers`.`bl`.`u` - 0x07)'
+SELECT id FROM bl WHERE n - b'111' < 0 ORDER BY id
+= 1
+= 2
+SELECT id FROM bl WHERE b = b'101' ORDER BY id
+= 1
+= 2
+DROP TABLE bl

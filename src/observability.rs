@@ -807,6 +807,7 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                     TokenKind::IntLit(_)
                     | TokenKind::DecLit(_)
                     | TokenKind::HexLit(_)
+                    | TokenKind::BitLit(_)
                     | TokenKind::StrLit(_) => Cow::Borrowed("?"),
                     TokenKind::LParen => Cow::Borrowed("("),
                     TokenKind::RParen => Cow::Borrowed(")"),
