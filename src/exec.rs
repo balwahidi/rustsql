@@ -37,6 +37,7 @@ mod unique_rows;
 mod unused_columns;
 mod upsert_subquery;
 mod written_tables;
+mod year_source;
 mod zerofill;
 pub use written_tables::NamedColumn;
 
@@ -2292,11 +2293,22 @@ pub fn assigned_value<'a>(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> EvalValue<'a> {
+    if column.col_type == ColumnType::Year {
+        return year_source::Source::of(expr).convert(value);
+    }
     // An integer that a string column takes has no zeros of a `ZEROFILL`.
     if !stores_times_as_text(column) || matches!(value, EvalValue::Int(_) | EvalValue::UInt(_)) {
         return value;
     }
     time_as_text(expr, value, scope, store, ctx, params)
+}
+
+/// The result of `expr`, which has a subquery, as `column` takes it, see [`assigned_value`].
+pub(crate) fn queried_value(expr: &Expr<'_>, mut value: Value, column: &ColumnDef) -> Value {
+    if column.col_type == ColumnType::Year {
+        year_source::Source::of(expr).convert_value(&mut value);
+    }
+    value
 }
 
 /// The columns of a table as an expression over one of its rows sees them.
@@ -2334,6 +2346,18 @@ pub fn assign_query_rows(
     schema: &TableSchema,
     targets: &[usize],
 ) {
+    for (index, (from, &to)) in columns.iter().zip(targets).enumerate() {
+        if schema.columns[to].col_type == ColumnType::Year
+            && matches!(
+                from.col_type,
+                ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+            )
+        {
+            let source = year_source::Source::of_result(query, index, from);
+            rows.iter_mut()
+                .for_each(|row| source.convert_value(&mut row[index]));
+        }
+    }
     let texts: Vec<(usize, u8)> = columns
         .iter()
         .zip(targets)
@@ -5377,7 +5401,10 @@ fn coerce_text(
 pub(crate) fn to_store<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
     match value {
         EvalValue::Bytes(bytes)
-            if !matches!(expr.kind, ExprKind::HexLit(_) | ExprKind::Placeholder(_)) =>
+            if !matches!(
+                expr.kind,
+                ExprKind::HexLit(_) | ExprKind::BitLit(_) | ExprKind::Placeholder(_)
+            ) =>
         {
             EvalValue::RawStringBytes(bytes)
         }
@@ -7865,7 +7892,7 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -7956,7 +7983,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::CurrentUser
@@ -8056,7 +8083,7 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -8139,7 +8166,7 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -8227,7 +8254,7 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -8372,7 +8399,7 @@ pub(crate) fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -8480,7 +8507,10 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
             }
             s
         }
-        ExprKind::BitLit(v, w) => format!("b'{v:0width$b}'", width = (*w as usize).max(1)),
+        ExprKind::BitLit(bytes) => {
+            let bits: String = bytes.iter().map(|b| format!("{b:08b}")).collect();
+            format!("b'{}'", bits.trim_start_matches('0'))
+        }
         ExprKind::Collate { expr: e, collation } => {
             format!(
                 "{} COLLATE {}",
@@ -8877,7 +8907,7 @@ fn collect_expr_outer_table_refs_best_effort(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -9247,7 +9277,7 @@ fn collect_expr_table_refs(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -9696,7 +9726,7 @@ fn validate_expr_full(
         | ExprKind::IntLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId => Ok(()),
         ExprKind::DefaultVal => Err(SqlError::syntax(
@@ -11158,8 +11188,9 @@ fn infer_expr_type(
             _ => (ColumnType::Double, true),
         }),
         ExprKind::StrLit(s) => Ok((ColumnType::Varchar(s.chars().count() as u32), true)),
-        ExprKind::HexLit(bytes) => Ok((ColumnType::VarBinary(bytes.len() as u32), true)),
-        ExprKind::BitLit(_, width) => Ok((ColumnType::Bit(*width), true)),
+        ExprKind::HexLit(bytes) | ExprKind::BitLit(bytes) => {
+            Ok((ColumnType::VarBinary(bytes.len() as u32), true))
+        }
         ExprKind::Collate { expr: e, .. } => {
             infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)
         }
@@ -12034,7 +12065,7 @@ fn derive_collation(
         ExprKind::Placeholder(idx) => {
             Ok(runtime(RuntimeOperand::Param(*idx)).unwrap_or(conn_coercible()))
         }
-        ExprKind::HexLit(_) | ExprKind::BitLit(_, _) => Ok(DerivedCollation {
+        ExprKind::HexLit(_) | ExprKind::BitLit(_) => Ok(DerivedCollation {
             collation: Collation::Binary,
             coercibility: Coercibility::Coercible,
         }),
@@ -13450,14 +13481,18 @@ fn eval_exists_subquery(
 fn literal_set(query: &QueryBody<'_>, beside: &EvalValue<'_>) -> Option<CachedInSet> {
     let expr = convert::hex_literal_of(query).filter(|_| convert::is_plain_number(beside))?;
     let bytes = match &expr.kind {
-        ExprKind::HexLit(bytes) => EvalValue::Bytes(Cow::Borrowed(bytes.as_ref())),
+        ExprKind::HexLit(bytes) | ExprKind::BitLit(bytes) => {
+            EvalValue::Bytes(Cow::Borrowed(bytes.as_ref()))
+        }
         _ => return None,
     };
-    let EvalValue::UInt(number) = convert::literal_number(expr, bytes) else {
-        return None;
+    let number = match convert::literal_number(expr, bytes) {
+        EvalValue::UInt(n) => Value::UInt(n),
+        EvalValue::Int(n) => Value::BigInt(n as i64),
+        _ => return None,
     };
     Some(build_cached_in_set(
-        vec![vec![Value::UInt(number)]],
+        vec![vec![number]],
         DerivedCollation::numeric(),
         Collation::Binary,
     ))
@@ -13804,7 +13839,7 @@ fn collect_uncorrelated_in_expr(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -16143,11 +16178,9 @@ fn eval_expr_with_upsert<'a>(
         ExprKind::IntLit(n) => Ok(integer_literal(*n)),
         ExprKind::DecLit(raw) => Ok(numeric_literal(raw)),
         ExprKind::StrLit(s) => Ok(EvalValue::Text(Cow::Borrowed(s.as_ref()))),
-        ExprKind::HexLit(bytes) => Ok(EvalValue::Bytes(Cow::Borrowed(bytes.as_ref()))),
-        ExprKind::BitLit(value, width) => Ok(EvalValue::Bit {
-            value: *value,
-            width: *width,
-        }),
+        ExprKind::HexLit(bytes) | ExprKind::BitLit(bytes) => {
+            Ok(EvalValue::Bytes(Cow::Borrowed(bytes.as_ref())))
+        }
         ExprKind::SysVar { name, scope } => {
             let (_, val) = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok(val)
@@ -16786,8 +16819,6 @@ fn apply_to_operand<'a>(
                 EvalValue::UInt(u) => Ok(EvalValue::Decimal(DecimalVal::from_i128(-i128::from(u)))),
                 EvalValue::Year(y) => Ok(EvalValue::Int(-i128::from(y))),
                 EvalValue::Bit { value, .. } => Ok(EvalValue::Int(-i128::from(value))),
-                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(-i128::from(idx))),
-                EvalValue::Set { bits, .. } => Ok(EvalValue::Int(-i128::from(bits))),
                 EvalValue::Float32(f) => Ok(EvalValue::Float(normalize_f64(-f64::from(f)))),
                 EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(-f))),
                 EvalValue::Decimal(d) => d
@@ -16801,6 +16832,8 @@ fn apply_to_operand<'a>(
                 | EvalValue::Time(_)
                 | EvalValue::Bytes(_)
                 | EvalValue::Text(_)
+                | EvalValue::Enum { .. }
+                | EvalValue::Set { .. }
                 | EvalValue::Json(_)
                 | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                     "Unary '-' requires a numeric operand",
@@ -17005,8 +17038,8 @@ impl SumAcc {
             EvalValue::UInt(u) => Ok((Self::Int(i128::from(*u)), 1)),
             EvalValue::Year(y) => Ok((Self::Int(i128::from(*y)), 1)),
             EvalValue::Bit { value, .. } => Ok((Self::Int(i128::from(*value)), 1)),
-            EvalValue::Enum { idx, .. } => Ok((Self::Int(i128::from(*idx)), 1)),
-            EvalValue::Set { bits, .. } => Ok((Self::Int(i128::from(*bits)), 1)),
+            EvalValue::Enum { idx, .. } => Ok((Self::Float(f64::from(*idx)), 1)),
+            EvalValue::Set { bits, .. } => Ok((Self::Float(*bits as f64), 1)),
             EvalValue::Bool(b) => Ok((Self::Int(i128::from(*b)), 1)),
             EvalValue::Decimal(d) => Ok((Self::Decimal(*d), 1)),
             EvalValue::Float32(f) => Ok((Self::Float(f64::from(*f)), 1)),
@@ -17079,10 +17112,10 @@ impl SumAcc {
                 self.add_eval(&EvalValue::Int(i128::from(*value)), ctx, span)
             }
             EvalValue::Enum { idx, .. } => {
-                self.add_eval(&EvalValue::Int(i128::from(*idx)), ctx, span)
+                self.add_eval(&EvalValue::Float(f64::from(*idx)), ctx, span)
             }
             EvalValue::Set { bits, .. } => {
-                self.add_eval(&EvalValue::Int(i128::from(*bits)), ctx, span)
+                self.add_eval(&EvalValue::Float(*bits as f64), ctx, span)
             }
             EvalValue::Float32(f) => self.add_eval(&EvalValue::Float(f64::from(*f)), ctx, span),
             EvalValue::Int(n) => {
@@ -19198,7 +19231,7 @@ fn expr_references_only_table(
             | ExprKind::DecLit(_)
             | ExprKind::StrLit(_)
             | ExprKind::HexLit(_)
-            | ExprKind::BitLit(_, _)
+            | ExprKind::BitLit(_)
             | ExprKind::Placeholder(_) => true,
             ExprKind::Column {
                 schema,
@@ -21425,7 +21458,7 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -24562,7 +24595,7 @@ fn record_expr_deps_with_aliases(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -28764,7 +28797,7 @@ fn execute_select_once(
                 | ExprKind::DecLit(_)
                 | ExprKind::StrLit(_)
                 | ExprKind::HexLit(_)
-                | ExprKind::BitLit(_, _)
+                | ExprKind::BitLit(_)
                 | ExprKind::Placeholder(_)
                 | ExprKind::Column { .. }
                 | ExprKind::SysVar { .. }
@@ -29973,7 +30006,7 @@ fn collect_window_exprs<'a>(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -32868,7 +32901,7 @@ fn expr_is_deterministic_const(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_) => true,
         ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -36631,7 +36664,7 @@ pub(crate) fn validate_deterministic_expr(
             | ExprKind::DecLit(_)
             | ExprKind::StrLit(_)
             | ExprKind::HexLit(_)
-            | ExprKind::BitLit(_, _) => Ok(()),
+            | ExprKind::BitLit(_) => Ok(()),
             ExprKind::SysVar { .. } | ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => {
                 Err(ctx_kind.disallowed(Disallowed::Variable, expr.span))
             }
@@ -36854,9 +36887,12 @@ pub(crate) fn canonical_expr_key(expr: &Expr<'_>, table_name: &str) -> Option<St
                     let _ = write!(out, "{byte:02x}");
                 }
             }
-            ExprKind::BitLit(v, w) => {
+            ExprKind::BitLit(b) => {
                 use std::fmt::Write as _;
-                let _ = write!(out, "b:{w}:{v}");
+                out.push_str("b:");
+                for byte in b.iter() {
+                    let _ = write!(out, "{byte:02x}");
+                }
             }
             ExprKind::Column {
                 schema,
@@ -37405,14 +37441,13 @@ pub(crate) fn infer_functional_index_expr_type(
                 ColumnType::Varchar(s.chars().count().clamp(1, 65_535) as u32),
                 default_coercible,
             )),
-            ExprKind::HexLit(b) => Ok(mk(
+            ExprKind::HexLit(b) | ExprKind::BitLit(b) => Ok(mk(
                 ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32),
                 DerivedCollation {
                     collation: Collation::Binary,
                     coercibility: Coercibility::Coercible,
                 },
             )),
-            ExprKind::BitLit(_, w) => Ok(mk(ColumnType::Bit((*w).clamp(1, 64)), numeric)),
             ExprKind::Column { column, .. } => {
                 let (_, col) = schema.find_column(&column.name).ok_or_else(|| {
                     SqlError::unknown_column(&column.name, "functional index", Some(column.span))
@@ -39210,7 +39245,7 @@ pub(crate) fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_, _)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)

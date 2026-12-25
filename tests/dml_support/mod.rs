@@ -10,7 +10,8 @@
 //!
 //! `?` runs a statement that may wait for a lock, and `.` ends one that does. A statement
 //! that waits for a table rather than for rows `-> waits for the table`. A change gives the
-//! number of affected rows, and warnings follow after `|`. Without `->` any success will do.
+//! number of affected rows as for a client with `CLIENT_FOUND_ROWS`, and warnings follow after `|`.
+//! Its info text, if the script gives one, comes last after `#`. Without `->` any success will do.
 
 #![allow(dead_code)]
 
@@ -49,6 +50,7 @@ impl Drop for TempDir {
 pub fn session(sc: &SharedCatalog) -> Session {
     let config = SessionConfig {
         database: Some("app".to_owned()),
+        found_rows: true,
         ..SessionConfig::default()
     };
     let mut session = Session::with_shared_catalog(config, sc.clone());
@@ -72,6 +74,9 @@ pub fn shown(session: &Session, result: Result<QueryOutput, SqlError>) -> String
         Ok(QueryOutput::Exec { affected_rows, .. }) => affected_rows.to_string(),
         Err(err) => format!("{} {}", err.errno, err.message),
     };
+    if session.reported_warnings() == 0 {
+        return line;
+    }
     // An error is among the warnings too.
     for warning in (session.last_warnings().iter()).filter(|w| Some(w.code) != errno) {
         line += &format!(" | {} {}", warning.code, warning.message);
@@ -112,6 +117,10 @@ impl Running {
 
 /// Runs one script on a new catalog.
 pub fn run_script(sc: &SharedCatalog, script: &str) {
+    run_with(&mut || session(sc), Some(sc), script);
+}
+
+fn run_with(new_session: &mut dyn FnMut() -> Session, sc: Option<&SharedCatalog>, script: &str) {
     let mut sessions: HashMap<char, Session> = HashMap::new();
     let mut waiting: HashMap<char, Running> = HashMap::new();
     for line in script.lines().map(str::trim) {
@@ -135,7 +144,7 @@ pub fn run_script(sc: &SharedCatalog, script: &str) {
             sessions.insert(name, session);
             continue;
         }
-        let mut session = sessions.remove(&name).unwrap_or_else(|| session(sc));
+        let mut session = sessions.remove(&name).unwrap_or_else(&mut *new_session);
         if kind == ':' {
             let result = session.execute_one(sql);
             if let Err(err) = &result
@@ -143,14 +152,21 @@ pub fn run_script(sc: &SharedCatalog, script: &str) {
             {
                 panic!("{line}\n  -> {err}");
             }
-            let got = shown(&session, result);
+            let mut got = shown(&session, result);
+            if sql == "SHOW WARNINGS" {
+                got.truncate(got.find(" | ").unwrap_or(got.len()));
+            }
             if let Some(expected) = expected {
-                assert_eq!(got, expected, "\n  {name}: {sql}");
+                if expected.contains(" # ") {
+                    got += &format!(" # {}", session.last_info().unwrap_or("no info"));
+                }
+                assert_eq!(got.trim(), expected, "\n  {name}: {sql}");
             }
             sessions.insert(name, session);
             continue;
         }
         assert_eq!(kind, '?', "{line}");
+        let sc = sc.expect("a session without a server does not wait");
         let waiters = sc.lock_metrics().active_waiters;
         let running = Running::start(session, sql);
         if expected == Some("waits for the table") {
@@ -182,4 +198,28 @@ pub fn check(tag: &str, script: &str) {
     let tmp = TempDir::new(tag);
     run_script(&SharedCatalog::open(&tmp.0).unwrap(), script);
     run_script(&SharedCatalog::new(), script);
+}
+
+/// Runs a script in which no session waits as `check` does, and then as one session that has the
+/// database for itself.
+pub fn check_everywhere(tag: &str, script: &str) {
+    check(tag, script);
+    let config = SessionConfig {
+        database: Some("app".to_owned()),
+        found_rows: true,
+        ..SessionConfig::default()
+    };
+    let one = |script: &str| -> String {
+        let lines = script
+            .lines()
+            .map(|line| line.trim().replacen("0:", "A:", 1));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let script = one(script);
+    let tmp = TempDir::new(tag);
+    drop(SharedCatalog::open(&tmp.0).unwrap());
+    let mut stored = Some(Session::open_with_config(config.clone(), &tmp.0).unwrap());
+    run_with(&mut || stored.take().unwrap(), None, &script);
+    let mut in_memory = Some(Session::with_config(config));
+    run_with(&mut || in_memory.take().unwrap(), None, &script);
 }

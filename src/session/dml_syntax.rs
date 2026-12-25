@@ -85,28 +85,20 @@ impl Session {
         if !rows.iter().flatten().any(expr_has_subquery) {
             return Ok(None);
         }
+        if let Some(at) = (rows.iter()).position(|row| row.len() != rows[0].len()) {
+            return Err(SqlError::column_count_mismatch(at + 1));
+        }
         let target = self.row_target(stmt)?;
         let mut bound = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
-            if let Some(target) = &target
-                && row.len() == target.columns.len()
-                && self.subqueries_read_row(row)
-            {
-                bound.push(self.bind_row_in_order(target, row, index + 1, params)?);
-                continue;
+            match self.bind_row(target.as_ref(), row, index + 1, params) {
+                Ok(values) => bound.push(values),
+                Err(err) if index > 0 && !new_rows::is_found_first(&err) => {
+                    self.config.functions.set_next_row_error(err);
+                    break;
+                }
+                Err(err) => return Err(err),
             }
-            let mut values = Vec::with_capacity(row.len());
-            for expr in row {
-                values.push(if expr_has_subquery(expr) {
-                    let value = self.read_and_lock(|sess| {
-                        sess.eval_tableless_expr(expr, params, "field list", true)
-                    })?;
-                    literal(value, expr.span)
-                } else {
-                    expr.clone().into_owned()
-                });
-            }
-            bound.push(values);
         }
         let mut owned = InsertStmt {
             mode: stmt.mode,
@@ -121,6 +113,34 @@ impl Session {
         .into_owned();
         owned.source = InsertSource::Values(bound);
         Ok(Some(owned))
+    }
+
+    /// The row `row` of a `VALUES` list with the values of its subqueries.
+    fn bind_row(
+        &mut self,
+        target: Option<&RowTarget>,
+        row: &[Expr<'_>],
+        row_num: usize,
+        params: &[Value],
+    ) -> Result<Vec<Expr<'static>>, SqlError> {
+        if let Some(target) = target
+            && row.len() == target.columns.len()
+            && self.subqueries_read_row(row)
+        {
+            return self.bind_row_in_order(target, row, row_num, params);
+        }
+        let mut values = Vec::with_capacity(row.len());
+        for expr in row {
+            values.push(if expr_has_subquery(expr) {
+                let value = self.read_and_lock(|sess| {
+                    sess.eval_tableless_expr(expr, params, "field list", true)
+                })?;
+                literal(value, expr.span)
+            } else {
+                expr.clone().into_owned()
+            });
+        }
+        Ok(values)
     }
 
     /// The table that `stmt` inserts into, unless it names a view.
@@ -214,8 +234,7 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         self.warn_of_into(select);
-        let QueryOutput::Rows { columns, mut rows } =
-            self.exec_query_stmt(QueryRef::Select(select), params)?
+        let QueryOutput::Rows { columns, mut rows } = self.exec_counting_select(select, params)?
         else {
             unreachable!("a SELECT returns rows");
         };
@@ -309,7 +328,12 @@ pub(super) fn eval_row_reading_columns(
         let value = if matches!(expr.kind, ExprKind::DefaultVal) {
             resolve_insert_default_eval_value(schema, col_idx, &row, ctx)?
         } else if let Some(subquery) = subquery.as_mut().filter(|_| expr_has_subquery(expr)) {
-            sql_value_to_eval_value(subquery(i, expr, &row, &schema.columns[col_idx])?)
+            let column = &schema.columns[col_idx];
+            sql_value_to_eval_value(queried_value(
+                expr,
+                subquery(i, expr, &row, column)?,
+                column,
+            ))
         } else {
             let value =
                 eval_single_table_expr(expr, Some(schema), Some(&row), ctx, params, "field list")?;
@@ -412,13 +436,7 @@ impl Session {
         else {
             return;
         };
-        // MySQL does not count a row that a `CHECK` rejected.
-        let checked = outcome
-            .warnings
-            .iter()
-            .filter(|w| matches!(w.code, 3819 | 1369))
-            .count() as u64;
-        let records = self.config.functions.records().saturating_sub(checked);
+        let records = self.config.functions.records();
         let duplicates = if stmt.mode == InsertMode::Replace {
             affected_rows.saturating_sub(records)
         } else if stmt.mode == InsertMode::Ignore {

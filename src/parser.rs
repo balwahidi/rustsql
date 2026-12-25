@@ -70,6 +70,9 @@ pub fn parse_statement_with_param_count<'a>(
 
     let mut parser = Parser::new(sql, config)?;
     let stmt = parser.parse_stmt()?;
+    if parser.found_rows_counts > usize::from(queries::counts_found_rows(&stmt)) {
+        return Err(queries::misplaced_found_rows());
+    }
 
     // Allow at most one optional trailing semicolon.
     if matches!(parser.current.kind, TokenKind::Semicolon) {
@@ -234,6 +237,8 @@ struct Parser<'a> {
     joined_literal: Option<(usize, Cow<'a, str>)>,
     /// The next `SELECT` is the statement itself, which may say `INTO`.
     into_allowed: bool,
+    /// How many `SELECT`s say `SQL_CALC_FOUND_ROWS`.
+    found_rows_counts: usize,
     /// A `WITH` list read before it was known what it introduces.
     pending_ctes: Option<Vec<CteDef<'a>>>,
     /// The `WINDOW` clause of the `SELECT` parsed last, for its `ORDER BY`.
@@ -291,6 +296,7 @@ impl<'a> Parser<'a> {
         let current = lexer.next_token()?;
         Ok(Self {
             into_allowed: false,
+            found_rows_counts: 0,
             pending_ctes: None,
             real_as_float: config.has_mode(crate::session::sysvars::MODE_REAL_AS_FLOAT),
             windows: Vec::new(),
@@ -376,6 +382,7 @@ impl<'a> Parser<'a> {
             TokenKind::DecLit(s) => format!("'{s}'"),
             TokenKind::StrLit(_) => "string literal".to_string(),
             TokenKind::HexLit(_) => "hex literal".to_string(),
+            TokenKind::BitLit(_) => "bit literal".to_string(),
             TokenKind::LParen => "'('".to_string(),
             TokenKind::RParen => "')'".to_string(),
             TokenKind::Comma => "','".to_string(),
@@ -1925,13 +1932,15 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::HexLit(_) => {
+            TokenKind::HexLit(_) | TokenKind::BitLit(_) => {
                 let tok = self.advance()?;
-                let TokenKind::HexLit(bytes) = tok.kind else {
-                    unreachable!();
+                let kind = match tok.kind {
+                    TokenKind::HexLit(bytes) => ExprKind::HexLit(bytes),
+                    TokenKind::BitLit(bytes) => ExprKind::BitLit(bytes),
+                    _ => unreachable!(),
                 };
                 Ok(Expr {
-                    kind: ExprKind::HexLit(bytes),
+                    kind,
                     span: tok.span,
                 })
             }
@@ -2450,6 +2459,7 @@ impl<'a> Parser<'a> {
             {
                 // These only advise MySQL's optimizer.
             } else if self.consume_kw("SQL_CALC_FOUND_ROWS")? {
+                self.found_rows_counts += usize::from(!calc_found_rows);
                 calc_found_rows = true;
             } else if !saw_quantifier
                 && (self.consume_kw("DISTINCT")? || self.consume_kw("DISTINCTROW")?)
@@ -7737,6 +7747,8 @@ impl<'a> Parser<'a> {
                         ),
                     });
                 }
+                // As in MySQL, `DISTINCT` means nothing for the smallest and the largest value.
+                let distinct = distinct && !matches!(func, AggFunc::Min | AggFunc::Max);
                 return Ok(Expr {
                     kind: ExprKind::Aggregate {
                         func,
@@ -7855,13 +7867,15 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::HexLit(_) => {
+            TokenKind::HexLit(_) | TokenKind::BitLit(_) => {
                 let tok = self.advance()?;
-                let TokenKind::HexLit(bytes) = tok.kind else {
-                    unreachable!();
+                let kind = match tok.kind {
+                    TokenKind::HexLit(bytes) => ExprKind::HexLit(bytes),
+                    TokenKind::BitLit(bytes) => ExprKind::BitLit(bytes),
+                    _ => unreachable!(),
                 };
                 Ok(Expr {
-                    kind: ExprKind::HexLit(bytes),
+                    kind,
                     span: tok.span,
                 })
             }

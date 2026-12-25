@@ -1738,7 +1738,7 @@ pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Exp
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(..)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -2332,7 +2332,7 @@ impl<'c> Compiler<'c> {
                 if Operator::from_name(name).is_some_and(Operator::is_compiled)
                     && matches!(args.len(), 1 | 2)
                     // What a hexadecimal literal is depends on the other operand.
-                    && !args.iter().any(|a| matches!(a.kind, ExprKind::HexLit(_))) =>
+                    && !args.iter().any(functions::is_number_literal) =>
             {
                 Some(Node::Operator {
                     op: Operator::from_name(name)?,

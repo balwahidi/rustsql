@@ -445,7 +445,7 @@ pub(super) fn depends_on_use(
         if is_untyped_null_expr(branch, params) {
             return false;
         }
-        if matches!(branch.kind, ExprKind::HexLit(_))
+        if super::functions::is_number_literal(branch)
             || depends_on_use(branch, scope, outer, ctx, params)
         {
             return true;

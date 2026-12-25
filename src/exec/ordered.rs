@@ -488,7 +488,7 @@ fn is_stable_constant(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(..)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_) => true,
         ExprKind::UnaryNeg(e) | ExprKind::UnaryPos(e) => is_stable_constant(e),
         ExprKind::Binary { left, right, .. } => {

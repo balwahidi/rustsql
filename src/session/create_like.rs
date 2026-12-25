@@ -14,5 +14,6 @@ pub(super) fn schema_like(source: &TableSchema, name: &str) -> TableSchema {
         index.root_page_id = 0;
     }
     schema.foreign_keys.clear();
+    schema.sort_new_keys();
     schema
 }
