@@ -947,7 +947,7 @@ fn block_b3_insert_ignore_auto_inc_and_overflow_safety() {
         assert_err_code(
             s,
             "INSERT INTO ai_norm (id, email) VALUES (2147483647, 'x@x'), (NULL, 'b@x')",
-            1264,
+            1062,
         );
         exec_ok(s, "INSERT INTO ai_norm (email) VALUES ('c@x')");
         assert_eq!(
@@ -1182,8 +1182,7 @@ fn block_b3_pr7_devin_review_regressions() {
             "{label}: skipped INSERT IGNORE upsert must not consume auto_inc id 3"
         );
 
-        // Finding #6: Plain unordered UPDATE supports atomic PK swaps & UNIQUE swaps,
-        // while explicit ORDER BY still enforces sequential validation!
+        // Finding #6: an UPDATE validates its rows one by one, with ORDER BY and without.
         exec_ok(
             s,
             "CREATE TABLE swap_t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(16))",
@@ -1192,41 +1191,24 @@ fn block_b3_pr7_devin_review_regressions() {
             s,
             "INSERT INTO swap_t VALUES (1, 10, 'one'), (2, 20, 'two')",
         );
-        // Atomic PK swap (no ORDER BY)
-        assert_eq!(
-            exec_ok(
-                s,
-                "UPDATE swap_t SET id = CASE WHEN id = 1 THEN 2 ELSE 1 END"
-            )
-            .2,
-            2,
-            "{label}: plain PK swap must succeed atomically"
+        // MySQL changes row by row, so the first row meets the key of the second one.
+        assert_err_code(
+            s,
+            "UPDATE swap_t SET id = CASE WHEN id = 1 THEN 2 ELSE 1 END",
+            1062,
+        );
+        assert_err_code(
+            s,
+            "UPDATE swap_t SET u = CASE WHEN id = 1 THEN 20 ELSE 10 END",
+            1062,
         );
         assert_eq!(
             query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
             vec![
-                vec![Value::Int(1), Value::Int(20), Value::Text("two".into())],
-                vec![Value::Int(2), Value::Int(10), Value::Text("one".into())],
+                vec![Value::Int(1), Value::Int(10), Value::Text("one".into())],
+                vec![Value::Int(2), Value::Int(20), Value::Text("two".into())],
             ],
-            "{label}: rows after plain PK swap"
-        );
-        // Atomic UNIQUE swap (no ORDER BY)
-        assert_eq!(
-            exec_ok(
-                s,
-                "UPDATE swap_t SET u = CASE WHEN id = 1 THEN 10 ELSE 20 END"
-            )
-            .2,
-            2,
-            "{label}: plain UNIQUE swap must succeed atomically"
-        );
-        assert_eq!(
-            query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
-            vec![
-                vec![Value::Int(1), Value::Int(10), Value::Text("two".into())],
-                vec![Value::Int(2), Value::Int(20), Value::Text("one".into())],
-            ],
-            "{label}: rows after plain UNIQUE swap"
+            "{label}: rows after the refused swaps"
         );
         // Explicit ORDER BY ASC PK bump still fails 1062 and rolls back cleanly!
         assert_err_code(s, "UPDATE swap_t SET id = id + 1 ORDER BY id ASC", 1062);
@@ -1238,8 +1220,8 @@ fn block_b3_pr7_devin_review_regressions() {
         assert_eq!(
             query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
             vec![
-                vec![Value::Int(2), Value::Int(10), Value::Text("two".into())],
-                vec![Value::Int(3), Value::Int(20), Value::Text("one".into())],
+                vec![Value::Int(2), Value::Int(10), Value::Text("one".into())],
+                vec![Value::Int(3), Value::Int(20), Value::Text("two".into())],
             ],
             "{label}: rows after ORDER BY DESC PK bump"
         );

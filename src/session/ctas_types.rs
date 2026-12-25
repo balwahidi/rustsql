@@ -256,7 +256,22 @@ impl Shape {
                 })
             }
             Kind::Year if inferred.is_integer() => Some(ColumnType::Year),
-            // The type of an exact number is already that of MySQL.
+            // The inferred type is that of MySQL but for integers, of which only the shape knows
+            // how many digits they have.
+            Kind::Decimal { scale } if self.length <= MAX_PRECISION && self.length > 0 => {
+                let is_smaller = match inferred {
+                    ColumnType::Decimal {
+                        precision,
+                        scale: digits,
+                    } => u32::from(digits) == scale && self.length <= precision.into(),
+                    // `GREATEST(b, 1)` with a `BIT` column.
+                    _ => inferred.is_integer(),
+                };
+                is_smaller.then_some(ColumnType::Decimal {
+                    precision: self.length as u8,
+                    scale: scale as u8,
+                })
+            }
             _ => None,
         }
     }
@@ -301,12 +316,15 @@ fn common(shapes: Vec<Option<Shape>>) -> Option<Shape> {
     let has_decimal = values
         .iter()
         .any(|s| matches!(s.kind, Kind::Decimal { .. }));
+    let unsigned = values.iter().all(|s| s.is_unsigned());
+    if bits > 0 && unsigned {
+        return Some(Shape::new(Kind::Integer { unsigned }, BIGINT_LENGTH));
+    }
     if has_decimal || bits > 0 {
         let scale = values.iter().map(|s| s.scale()).max()?;
         let whole = values.iter().map(|s| s.precision() - s.scale()).max()?;
         return Some(Shape::new(Kind::Decimal { scale }, whole + scale));
     }
-    let unsigned = values.iter().all(|s| s.is_unsigned());
     Some(Shape::new(Kind::Integer { unsigned }, longest))
 }
 

@@ -37,6 +37,8 @@ use crate::types::{
 };
 
 mod charsets;
+mod foreign_key_text;
+mod key_order;
 mod table_extra;
 pub use charsets::{charset_max_bytes, charsets, collations};
 pub use table_extra::{
@@ -634,6 +636,11 @@ pub enum OnDeleteAction {
 }
 
 impl OnDeleteAction {
+    /// Whether a change of the parent changes its children, where it is not refused.
+    pub(crate) fn changes_children(self) -> bool {
+        matches!(self, Self::Cascade | Self::SetNull)
+    }
+
     pub fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             1 => Some(Self::Restrict),
@@ -1379,30 +1386,10 @@ impl TableSchema {
         self.extra.as_ref().map_or("", |e| e.comment.as_str())
     }
 
-    /// The secondary indexes in the order in which MySQL lists them: unique keys first, of which
-    /// those without `NULL` and then those of whole columns, and full-text keys last. Keys with a
-    /// virtual column come after others of their kind.
+    /// The secondary indexes in the order in which MySQL lists them, see [`Self::key_order`].
     pub fn indexes_as_listed(&self) -> Vec<&IndexDef> {
-        let mut indexes: Vec<&IndexDef> = self.indexes.iter().collect();
-        indexes.sort_by_key(|index| {
-            let part = |found: fn(&ColumnDef, Option<u32>) -> bool, of_expr| {
-                index.key_parts.iter().any(|part| match part {
-                    IndexKeyPart::Column {
-                        col_idx,
-                        prefix_len,
-                    } => found(&self.columns[*col_idx], *prefix_len),
-                    IndexKeyPart::Expr { .. } => of_expr,
-                })
-            };
-            (
-                index.is_fulltext(),
-                !index.unique,
-                index.unique && part(|column, _| !column.not_null, true),
-                index.unique && part(|_, prefix| prefix.is_some(), false),
-                part(|column, _| column.is_virtual(), true),
-            )
-        });
-        indexes
+        let order = self.key_order();
+        order.into_iter().map(|i| &self.indexes[i]).collect()
     }
 
     /// The attributes of the index called `name` (`PRIMARY` for the primary key).
