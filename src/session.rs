@@ -14764,7 +14764,7 @@ impl Session {
         let table_id = meta.table_id;
         let row = LockKey::PrimaryRow {
             table_id,
-            key: raw_pk.clone(),
+            key: raw_pk.as_slice().into(),
         };
         for (key, mode) in [
             (LockKey::Table { table_id }, LockMode::IntentExclusive),
@@ -32129,7 +32129,7 @@ fn allocate_and_lock_auto_inc_concurrent_row(
             sc,
             LockKey::PrimaryRow {
                 table_id,
-                key: pk.clone(),
+                key: pk.as_slice().into(),
             },
             lock_timeout,
         )?;
@@ -32145,7 +32145,7 @@ fn allocate_and_lock_auto_inc_concurrent_row(
                     LockKey::UniqueKey {
                         table_id,
                         index_id: idx_pos as u32,
-                        key: prefix,
+                        key: prefix.into(),
                     },
                     lock_timeout,
                 )?;
@@ -32629,7 +32629,7 @@ fn exec_insert_replace_concurrent(
                                 sc,
                                 LockKey::PrimaryRow {
                                     table_id: lk_tid,
-                                    key: lk_ck.clone(),
+                                    key: lk_ck.as_slice().into(),
                                 },
                                 lock_timeout,
                             )?;
@@ -32872,7 +32872,7 @@ fn exec_insert_concurrent(
         if let Some(ref raw_pk) = entry.raw_pk {
             lock_keys.push(LockKey::PrimaryRow {
                 table_id,
-                key: raw_pk.clone(),
+                key: raw_pk.as_slice().into(),
             });
         }
         for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -32888,7 +32888,7 @@ fn exec_insert_concurrent(
                 lock_keys.push(LockKey::UniqueKey {
                     table_id,
                     index_id: idx_pos as u32,
-                    key: prefix,
+                    key: prefix.into(),
                 });
             }
         }
@@ -33032,7 +33032,10 @@ fn exec_insert_concurrent(
                 acquire_tx_lock(
                     tx,
                     sc,
-                    LockKey::PrimaryRow { table_id, key: pk },
+                    LockKey::PrimaryRow {
+                        table_id,
+                        key: pk.into(),
+                    },
                     lock_timeout,
                 )?;
             }
@@ -33048,7 +33051,7 @@ fn exec_insert_concurrent(
                             LockKey::UniqueKey {
                                 table_id,
                                 index_id: idx_pos as u32,
-                                key: prefix,
+                                key: prefix.into(),
                             },
                             lock_timeout,
                         )?;
@@ -33297,7 +33300,7 @@ fn exec_insert_concurrent(
                             sc,
                             LockKey::PrimaryRow {
                                 table_id,
-                                key: ck.clone(),
+                                key: ck.as_slice().into(),
                             },
                             lock_timeout,
                         )?;
@@ -33354,7 +33357,7 @@ fn exec_insert_concurrent(
                     if pk_changed {
                         extra_locks.push(LockKey::PrimaryRow {
                             table_id,
-                            key: new_ck.clone(),
+                            key: new_ck.as_slice().into(),
                         });
                     }
                     for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -33373,7 +33376,7 @@ fn exec_insert_concurrent(
                                 extra_locks.push(LockKey::UniqueKey {
                                     table_id,
                                     index_id: idx_pos as u32,
-                                    key: new_prefix,
+                                    key: new_prefix.into(),
                                 });
                             }
                         }
@@ -34165,7 +34168,7 @@ impl DmlRowSource<'_> {
         }
         let key = LockKey::PrimaryRow {
             table_id: self.table_id,
-            key: ck.to_vec(),
+            key: ck.into(),
         };
         if self.wait != SelectLockWait::Wait {
             return match try_acquire_tx_lock_mode(tx, sc, key, lock_mode)? {
@@ -34398,7 +34401,7 @@ fn delete_with_cascades_concurrent(
                             sc,
                             LockKey::PrimaryRow {
                                 table_id: child_tid,
-                                key: ck.clone(),
+                                key: ck.as_slice().into(),
                             },
                             lock_timeout,
                         )?;
@@ -34774,7 +34777,7 @@ fn exec_update_concurrent(
                 if u.pk_changed {
                     extra_locks.push(LockKey::PrimaryRow {
                         table_id,
-                        key: u.new_ck.clone(),
+                        key: u.new_ck.as_slice().into(),
                     });
                 }
                 if unique_changed_any {
@@ -34792,7 +34795,7 @@ fn exec_update_concurrent(
                             extra_locks.push(LockKey::UniqueKey {
                                 table_id,
                                 index_id: idx_pos as u32,
-                                key: new_prefix,
+                                key: new_prefix.into(),
                             });
                         }
                     }
@@ -35091,12 +35094,12 @@ fn exec_delete_concurrent(
 
 fn lock_key_rank(k: &LockKey) -> (u8, u32, u32, &[u8]) {
     match k {
-        LockKey::PrimaryRow { table_id, key } => (0, *table_id, 0, key.as_slice()),
+        LockKey::PrimaryRow { table_id, key } => (0, *table_id, 0, &key[..]),
         LockKey::UniqueKey {
             table_id,
             index_id,
             key,
-        } => (1, *table_id, *index_id, key.as_slice()),
+        } => (1, *table_id, *index_id, &key[..]),
         LockKey::NewKeys { table_id } => (2, *table_id, 0, &[]),
         LockKey::Table { table_id } => (0, *table_id, 0, &[]),
     }
@@ -35199,7 +35202,7 @@ fn want_removed_entry_locks(
         let key = LockKey::UniqueKey {
             table_id,
             index_id: pos as u32,
-            key: prefix,
+            key: prefix.into(),
         };
         if !sc.lock_mgr().holds(tx.tx_id, &key, LockMode::Exclusive) {
             wanted.push((key, LockMode::Exclusive));
@@ -35221,7 +35224,7 @@ fn restrict_wait_key<'a>(
     for ck in keys {
         let key = LockKey::PrimaryRow {
             table_id: child_tid,
-            key: ck.clone(),
+            key: ck.as_slice().into(),
         };
         if is_synthetic_heap_key(ck) || !sc.lock_mgr().write_locked_by_other(tx.tx_id, &key) {
             return None;
@@ -35404,7 +35407,7 @@ fn fk_reference_locks(
                     {
                         wanted.insert(LockKey::PrimaryRow {
                             table_id: ptid,
-                            key: ck.clone(),
+                            key: ck.as_slice().into(),
                         });
                     }
                 }
@@ -35433,13 +35436,13 @@ fn fk_reference_locks(
                     wanted.insert(LockKey::UniqueKey {
                         table_id: ptid,
                         index_id: idx_pos as u32,
-                        key: prefix,
+                        key: prefix.into(),
                     });
                 }
             } else if let Some(key) = encode_raw_pk(&parent, &probe).map_err(SqlError::from)? {
                 wanted.insert(LockKey::PrimaryRow {
                     table_id: ptid,
-                    key,
+                    key: key.into(),
                 });
             }
         }
@@ -35623,13 +35626,13 @@ fn plan_and_lock_update_fks_concurrent(
         if !is_synthetic_heap_key(&u.old_ck) {
             target_locked.insert(LockKey::PrimaryRow {
                 table_id,
-                key: u.old_ck.clone(),
+                key: u.old_ck.as_slice().into(),
             });
         }
         if u.pk_changed && !is_synthetic_heap_key(&u.new_ck) {
             target_locked.insert(LockKey::PrimaryRow {
                 table_id,
-                key: u.new_ck.clone(),
+                key: u.new_ck.as_slice().into(),
             });
         }
         for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -35640,7 +35643,7 @@ fn plan_and_lock_update_fks_concurrent(
                     target_locked.insert(LockKey::UniqueKey {
                         table_id,
                         index_id: idx_pos as u32,
-                        key: new_prefix,
+                        key: new_prefix.into(),
                     });
                 }
             }
@@ -35935,7 +35938,7 @@ fn plan_and_lock_update_fks_concurrent(
                         if !is_synthetic_heap_key(old_ck) {
                             let lk = LockKey::PrimaryRow {
                                 table_id: *tid,
-                                key: old_ck.clone(),
+                                key: old_ck.as_slice().into(),
                             };
                             if !target_locked.contains(&lk)
                                 && !locked_extra.contains(&lk)
@@ -35947,7 +35950,7 @@ fn plan_and_lock_update_fks_concurrent(
                         if pk_changed && !is_synthetic_heap_key(&new_ck) {
                             let lk = LockKey::PrimaryRow {
                                 table_id: *tid,
-                                key: new_ck.clone(),
+                                key: new_ck.as_slice().into(),
                             };
                             if !target_locked.contains(&lk)
                                 && !locked_extra.contains(&lk)
@@ -35967,7 +35970,7 @@ fn plan_and_lock_update_fks_concurrent(
                                 let lk = LockKey::UniqueKey {
                                     table_id: *tid,
                                     index_id: idx_pos as u32,
-                                    key: new_prefix,
+                                    key: new_prefix.into(),
                                 };
                                 if !target_locked.contains(&lk) && !locked_extra.contains(&lk) {
                                     need_locks.push(lk);
@@ -38424,7 +38427,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                 if !is_synthetic_heap_key(&old_ck) {
                                     let lk = LockKey::PrimaryRow {
                                         table_id: *child_tid,
-                                        key: old_ck.clone(),
+                                        key: old_ck.as_slice().into(),
                                     };
                                     if !locked_extra.contains(&lk)
                                         && tx.write_buf.get_mutation(*child_tid, &old_ck).is_none()
@@ -38436,7 +38439,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                     pk_changed_any = true;
                                     let lk = LockKey::PrimaryRow {
                                         table_id: *child_tid,
-                                        key: new_ck.clone(),
+                                        key: new_ck.as_slice().into(),
                                     };
                                     if !locked_extra.contains(&lk) {
                                         need_locks.push(lk);
@@ -38468,7 +38471,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                                 let lk = LockKey::UniqueKey {
                                                     table_id: *child_tid,
                                                     index_id: idx_pos as u32,
-                                                    key: new_prefix,
+                                                    key: new_prefix.into(),
                                                 };
                                                 if !locked_extra.contains(&lk) {
                                                     need_locks.push(lk);
@@ -39317,7 +39320,7 @@ fn exec_multi_update_concurrent(
                         sc,
                         LockKey::PrimaryRow {
                             table_id: tid,
-                            key: ck.clone(),
+                            key: ck.as_slice().into(),
                         },
                         mode,
                         lock_timeout,
@@ -39374,7 +39377,7 @@ fn exec_multi_update_concurrent(
                 pk_changed_any = true;
                 extra_locks.push(LockKey::PrimaryRow {
                     table_id,
-                    key: new_ck.clone(),
+                    key: new_ck.as_slice().into(),
                 });
             }
             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -39404,7 +39407,7 @@ fn exec_multi_update_concurrent(
                             extra_locks.push(LockKey::UniqueKey {
                                 table_id,
                                 index_id: idx_pos as u32,
-                                key: new_prefix,
+                                key: new_prefix.into(),
                             });
                         }
                     }
@@ -39979,7 +39982,7 @@ fn exec_multi_delete_concurrent(
                         sc,
                         LockKey::PrimaryRow {
                             table_id: tid,
-                            key: ck.clone(),
+                            key: ck.as_slice().into(),
                         },
                         mode,
                         lock_timeout,
@@ -40073,7 +40076,7 @@ fn exec_multi_delete_concurrent(
                                 sc,
                                 LockKey::PrimaryRow {
                                     table_id: tid,
-                                    key: ck.clone(),
+                                    key: ck.as_slice().into(),
                                 },
                                 LockMode::Exclusive,
                                 lock_timeout,
@@ -42178,7 +42181,7 @@ impl Session {
         if let Some(pk) = pk {
             keys.push(LockKey::PrimaryRow {
                 table_id,
-                key: pk.to_vec(),
+                key: pk.into(),
             });
         }
         for (pos, idx) in schema
@@ -42193,7 +42196,7 @@ impl Session {
                 keys.push(LockKey::UniqueKey {
                     table_id,
                     index_id: pos as u32,
-                    key,
+                    key: key.into(),
                 });
             }
         }
@@ -42233,7 +42236,7 @@ impl Session {
                 sc,
                 LockKey::PrimaryRow {
                     table_id,
-                    key: key.clone(),
+                    key: key.as_slice().into(),
                 },
                 LockMode::Exclusive,
                 timeout,
@@ -42645,7 +42648,7 @@ impl Session {
                         &sc,
                         LockKey::PrimaryRow {
                             table_id,
-                            key: old_ck.clone(),
+                            key: old_ck.as_slice().into(),
                         },
                         lock_timeout,
                     )?;
@@ -42971,7 +42974,7 @@ impl Session {
                         &sc,
                         LockKey::PrimaryRow {
                             table_id,
-                            key: old_ck.clone(),
+                            key: old_ck.as_slice().into(),
                         },
                         lock_timeout,
                     )?;
@@ -42983,7 +42986,7 @@ impl Session {
                             &sc,
                             LockKey::PrimaryRow {
                                 table_id,
-                                key: new_ck.clone(),
+                                key: new_ck.as_slice().into(),
                             },
                             lock_timeout,
                         )?;
@@ -43002,7 +43005,7 @@ impl Session {
                                     LockKey::UniqueKey {
                                         table_id,
                                         index_id: idx_pos as u32,
-                                        key: np,
+                                        key: np.into(),
                                     },
                                     lock_timeout,
                                 )?;
@@ -45142,7 +45145,7 @@ impl Session {
                                     &sc,
                                     LockKey::PrimaryRow {
                                         table_id: tid,
-                                        key: ck.clone(),
+                                        key: ck.as_slice().into(),
                                     },
                                     mode,
                                     lock_timeout,
@@ -45736,7 +45739,7 @@ impl Session {
                                     &sc,
                                     LockKey::PrimaryRow {
                                         table_id: tid,
-                                        key: ck.clone(),
+                                        key: ck.as_slice().into(),
                                     },
                                     mode,
                                     lock_timeout,

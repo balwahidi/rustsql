@@ -6500,12 +6500,16 @@ pub fn retain_matching_rows<K>(
         params,
         context: "where clause",
     };
+    let ranges = conditions.int_ranges(expr);
     let mut keep = Vec::with_capacity(rows.len());
     for (i, (key, row)) in rows.iter().enumerate() {
         if i % 256 == 0 {
             ctx.check_cancelled()?;
         }
-        let is_met = conditions.are_met(expr, EvalSource::Row(row), None)?;
+        let is_met = match ranges.as_ref().and_then(|ranges| ranges.are_met(row)) {
+            Some(is_met) => is_met,
+            None => conditions.are_met(expr, EvalSource::Row(row), None)?,
+        };
         keep.push(is_met);
         if is_met && is_last(key) {
             break;

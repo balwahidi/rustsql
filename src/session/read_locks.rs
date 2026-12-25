@@ -64,7 +64,10 @@ impl ReadLocks {
                     keys.push(table);
                 } else {
                     let rows = reads.keys.into_iter();
-                    keys.extend(rows.map(|key| LockKey::PrimaryRow { table_id, key }));
+                    keys.extend(rows.map(|key| LockKey::PrimaryRow {
+                        table_id,
+                        key: key.into(),
+                    }));
                 }
             }
         }

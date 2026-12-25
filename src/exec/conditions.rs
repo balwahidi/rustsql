@@ -205,6 +205,101 @@ impl Conditions<'_, '_> {
     }
 }
 
+/// The range that a column of integers has to be in.
+struct IntRange {
+    column: usize,
+    low: i128,
+    high: i128,
+}
+
+/// A condition that only compares columns of integers with constants, so that it can be decided
+/// without evaluating its expressions for each row.
+pub(super) struct IntRanges(Vec<IntRange>);
+
+impl IntRanges {
+    /// Whether the row meets the condition, or `None` if that takes the expression, as for `NULL`.
+    pub(super) fn are_met(&self, row: &[Value]) -> Option<bool> {
+        let mut is_met = true;
+        for range in &self.0 {
+            let value = match *row.get(range.column)? {
+                Value::TinyInt(n) => i128::from(n),
+                Value::SmallInt(n) => i128::from(n),
+                Value::Int(n) => i128::from(n),
+                Value::BigInt(n) => i128::from(n),
+                Value::UInt(n) => i128::from(n),
+                _ => return None,
+            };
+            is_met &= range.low <= value && value <= range.high;
+        }
+        Some(is_met)
+    }
+}
+
+impl Conditions<'_, '_> {
+    /// `expr` as ranges of the columns of a single table, if it is nothing else.
+    pub(super) fn int_ranges(&self, expr: &Expr<'_>) -> Option<IntRanges> {
+        let mut ranges = Vec::new();
+        self.add_int_ranges(expr, &mut ranges)?;
+        Some(IntRanges(ranges))
+    }
+
+    fn add_int_ranges(&self, expr: &Expr<'_>, ranges: &mut Vec<IntRange>) -> Option<()> {
+        let (column, low, high) = match &expr.kind {
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => {
+                self.add_int_ranges(left, ranges)?;
+                return self.add_int_ranges(right, ranges);
+            }
+            ExprKind::Binary { op, left, right } => {
+                let n = self.int_constant(right)?;
+                let (low, high) = match op {
+                    BinaryOp::Eq => (n, n),
+                    BinaryOp::Lt => (i128::MIN, n - 1),
+                    BinaryOp::LtEq => (i128::MIN, n),
+                    BinaryOp::Gt => (n + 1, i128::MAX),
+                    BinaryOp::GtEq => (n, i128::MAX),
+                    _ => return None,
+                };
+                (left, low, high)
+            }
+            ExprKind::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => (expr, self.int_constant(low)?, self.int_constant(high)?),
+            _ => return None,
+        };
+        let (_, def) = self.column(column)?;
+        let columns = &self.scope?.tables.first()?.schema.columns;
+        let column = columns.iter().position(|c| std::ptr::eq(c, def))?;
+        // How a negative number compares with an unsigned one is left to the expression.
+        let is_plain = def.col_type.is_integer() && !def.col_type.is_unsigned();
+        is_plain.then(|| ranges.push(IntRange { column, low, high }))
+    }
+
+    /// The value of a constant that fits into a `BIGINT`.
+    fn int_constant(&self, expr: &Expr<'_>) -> Option<i128> {
+        let n = match &expr.kind {
+            ExprKind::IntLit(n) => *n,
+            ExprKind::UnaryNeg(inner) => match inner.kind {
+                ExprKind::IntLit(n) => n.checked_neg()?,
+                _ => return None,
+            },
+            ExprKind::Placeholder(i) => match self.params.get(*i)? {
+                Value::Int(n) => i128::from(*n),
+                Value::BigInt(n) => i128::from(*n),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        i64::try_from(n).is_ok().then_some(n)
+    }
+}
+
 fn is_integer_constant(expr: &Expr<'_>) -> bool {
     match &expr.kind {
         ExprKind::IntLit(_) | ExprKind::BoolLit(_) => true,

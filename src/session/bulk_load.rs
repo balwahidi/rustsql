@@ -53,11 +53,14 @@ impl Target {
     fn lock_key(&self, place: usize, key: Vec<u8>) -> LockKey {
         let table_id = self.table_id;
         match place.checked_sub(1) {
-            None => LockKey::PrimaryRow { table_id, key },
+            None => LockKey::PrimaryRow {
+                table_id,
+                key: key.into(),
+            },
             Some(i) => LockKey::UniqueKey {
                 table_id,
                 index_id: self.unique[i] as u32,
-                key,
+                key: key.into(),
             },
         }
     }

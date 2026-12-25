@@ -513,13 +513,13 @@ pub enum LockKey {
     /// Exclusive write lock on a primary row `(table_id, canonical_key)`.
     /// `canonical_key` is `raw_pk` for any table with a PK (Clustered or RowId wide-PK)
     /// and 8-byte `row_id` for heap tables.
-    PrimaryRow { table_id: u32, key: Vec<u8> },
+    PrimaryRow { table_id: u32, key: Arc<[u8]> },
     /// Exclusive lock on a non-null unique secondary index key `(table_id, index_id, prefix)`
     /// serializing concurrent inserts/updates that target the same unique value (`1062`).
     UniqueKey {
         table_id: u32,
         index_id: u32,
-        key: Vec<u8>,
+        key: Arc<[u8]>,
     },
     /// A whole table: `Shared` for a statement that writes what it read in all of its rows,
     /// `IntentExclusive` for everyone who locks a row of it exclusively or adds one.
@@ -813,7 +813,7 @@ fn lock_key_display(key: &LockKey) -> (u32, String) {
     let (table_id, raw, mut out) = match key {
         LockKey::PrimaryRow { table_id, key } => {
             let cap = key.len().saturating_mul(2).min(MAX_DISPLAY_LEN);
-            (*table_id, key.as_slice(), String::with_capacity(cap))
+            (*table_id, &key[..], String::with_capacity(cap))
         }
         LockKey::UniqueKey {
             table_id,
@@ -827,7 +827,7 @@ fn lock_key_display(key: &LockKey) -> (u32, String) {
                 .min(MAX_DISPLAY_LEN);
             let mut s = String::with_capacity(cap);
             let _ = write!(s, "idx={index_id}:");
-            (*table_id, key.as_slice(), s)
+            (*table_id, &key[..], s)
         }
         LockKey::Table { table_id } | LockKey::NewKeys { table_id } => {
             (*table_id, &[][..], String::new())
@@ -2258,7 +2258,7 @@ mod tests {
     fn pk(id: u32) -> LockKey {
         LockKey::PrimaryRow {
             table_id: 1,
-            key: id.to_be_bytes().to_vec(),
+            key: id.to_be_bytes().to_vec().into(),
         }
     }
 
@@ -2326,7 +2326,7 @@ mod tests {
         assert_eq!(try_lock(pk(2)), TryLockResult::Contended);
         let elsewhere = LockKey::PrimaryRow {
             table_id: 2,
-            key: vec![1],
+            key: vec![1].into(),
         };
         assert_eq!(try_lock(elsewhere), TryLockResult::NewlyAcquired);
         let short = Duration::from_millis(30);
@@ -2640,7 +2640,7 @@ mod tests {
     fn lock_key_display_enforces_128_char_bound_and_unique_prefix() {
         let exact_64 = LockKey::PrimaryRow {
             table_id: 7,
-            key: vec![0xab; 64],
+            key: vec![0xab; 64].into(),
         };
         let (tid, disp) = lock_key_display(&exact_64);
         assert_eq!(tid, 7);
@@ -2649,7 +2649,7 @@ mod tests {
 
         let over_64 = LockKey::PrimaryRow {
             table_id: 7,
-            key: vec![0xcd; 65],
+            key: vec![0xcd; 65].into(),
         };
         let (_, disp_over) = lock_key_display(&over_64);
         assert_eq!(disp_over.len(), 128);
@@ -2659,7 +2659,7 @@ mod tests {
         let uk_short = LockKey::UniqueKey {
             table_id: 9,
             index_id: 3,
-            key: vec![0x01, 0x2a],
+            key: vec![0x01, 0x2a].into(),
         };
         let (uk_tid, uk_disp) = lock_key_display(&uk_short);
         assert_eq!(uk_tid, 9);
@@ -2668,7 +2668,7 @@ mod tests {
         let uk_long = LockKey::UniqueKey {
             table_id: 9,
             index_id: 12,
-            key: vec![0xef; 100],
+            key: vec![0xef; 100].into(),
         };
         let (_, uk_long_disp) = lock_key_display(&uk_long);
         assert!(uk_long_disp.starts_with("idx=12:"));

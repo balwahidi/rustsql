@@ -543,7 +543,7 @@ impl DmlRowSource<'_> {
                 if !is_own {
                     let key = LockKey::PrimaryRow {
                         table_id: self.table_id,
-                        key: ck.clone(),
+                        key: ck.as_slice().into(),
                     };
                     match try_acquire_tx_lock_mode(tx, sc, key, lock_mode)? {
                         TryLockResult::Contended => {
@@ -586,7 +586,10 @@ fn release_new_locks(
     rows: impl Iterator<Item = (u32, Vec<u8>)>,
 ) {
     for (table_id, key) in rows {
-        let key = LockKey::PrimaryRow { table_id, key };
+        let key = LockKey::PrimaryRow {
+            table_id,
+            key: key.into(),
+        };
         sc.lock_mgr().release_key(tx.tx_id, &key);
         tx.write_buf.unrecord_stmt_lock(&key);
     }
@@ -892,7 +895,7 @@ fn lock_joined_row(
 ) -> Result<Option<bool>, SqlError> {
     let key = LockKey::PrimaryRow {
         table_id: *table_id,
-        key: ck.clone(),
+        key: ck.as_slice().into(),
     };
     let mode = lock_mode(clause);
     if clause.wait == SelectLockWait::Wait {

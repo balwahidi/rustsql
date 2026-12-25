@@ -132,7 +132,7 @@ fn removed_entries(
             entries.push(LockKey::UniqueKey {
                 table_id,
                 index_id: index_id as u32,
-                key: before,
+                key: before.into(),
             });
         }
     }
