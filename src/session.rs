@@ -94,6 +94,7 @@ use read_locks::{ReadLocks, StateBefore};
 mod temp_tables;
 mod trigger_access;
 mod upsert_names;
+mod unnamed_columns;
 mod upsert_rows;
 mod used_tables;
 mod view_access;
@@ -27579,6 +27580,7 @@ fn stage_and_validate_insert_rows(
             failed: None,
         });
     }
+    let schema = &*unnamed_columns::with_defaults_of(schema, stmt);
 
     let ignore = ctx.config.functions.ignores_errors();
     if !ignore {
@@ -43275,6 +43277,7 @@ impl Session {
                         for (name, value) in input.names.iter().zip(row) {
                             ctx.set_user_var(name, value, None)?;
                         }
+                let with_defaults = unnamed_columns::with_defaults_of(&schema, eff_stmt);
                         ctx.now_utc_us = input.now_utc_us;
                         ctx.dml_target_db = Some(&input.plan.target_db);
                         apply_load_assignments(
@@ -43299,7 +43302,7 @@ impl Session {
                         let (nr_opt, om_opt) = sess.fire_triggers_with_omitted(
                             &target_db,
                             &trigs.before_insert,
-                            &schema,
+                            &with_defaults,
                             TriggerTiming::Before,
                             TriggerEvent::Insert,
                             None,
