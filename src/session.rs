@@ -11650,7 +11650,7 @@ impl Session {
             apply_table_collation_inheritance(&mut base_schema, definition, db_coll.compares)?;
         }
         if let Some(ctas) = &ctas {
-            ctas.finish(&mut base_schema);
+            ctas.finish(&mut base_schema)?;
             check_default_exprs(&base_schema, self.make_eval_ctx())?;
         }
         let table_name = base_schema.name.clone();

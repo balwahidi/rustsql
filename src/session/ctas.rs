@@ -1,7 +1,8 @@
 //! The columns of `CREATE TABLE ... SELECT`.
 //!
-//! A column that is read straight from a table keeps its definition, apart from keys and
-//! `AUTO_INCREMENT`. Any other column takes the type of the result.
+//! A column that is read straight from a table keeps its definition, apart from keys,
+//! `AUTO_INCREMENT` and the expression of a generated column. Any other column takes the type of
+//! the result.
 
 use super::ctas_types::{Shape, Shapes, Source};
 use super::*;
@@ -38,6 +39,8 @@ pub(crate) struct CtasTable<'a> {
     pub definition: CreateTableStmt<'a>,
     /// Columns that the query alone describes, by their position in the table.
     pub derived: Vec<(usize, DerivedColumn)>,
+    /// A generated column of the definition that the query gives a value.
+    computed: Option<String>,
 }
 
 impl<'a> CtasTable<'a> {
@@ -48,13 +51,19 @@ impl<'a> CtasTable<'a> {
             definition.columns.drain(..).map(Some).collect();
         let mut selected = Vec::with_capacity(columns.len());
         let mut derived = Vec::new();
+        let mut computed = None;
         for found in columns {
             let named = explicit.iter_mut().find(|c| {
                 c.as_ref()
                     .is_some_and(|c| c.name.name.eq_ignore_ascii_case(&found.column.name))
             });
             match named.and_then(Option::take) {
-                Some(column) => selected.push((column, None)),
+                Some(column) => {
+                    if computed.is_none() && column.generated.is_some() {
+                        computed = Some(found.column.name);
+                    }
+                    selected.push((column, None));
+                }
                 None => {
                     let column = placeholder(&found.column, stmt.table.span());
                     selected.push((column, Some(found)));
@@ -71,11 +80,19 @@ impl<'a> CtasTable<'a> {
         CtasTable {
             definition,
             derived,
+            computed,
         }
     }
 
     /// Replaces the placeholders of the derived columns in the validated table.
-    pub(crate) fn finish(&self, schema: &mut TableSchema) {
+    pub(crate) fn finish(&self, schema: &mut TableSchema) -> Result<(), SqlError> {
+        if let Some(column) = &self.computed {
+            return Err(SqlError::generated_col_value_not_allowed(
+                column,
+                &schema.name,
+                None,
+            ));
+        }
         for (position, found) in &self.derived {
             let keyed = &schema.columns[*position];
             let mut column = found.column.clone();
@@ -87,6 +104,7 @@ impl<'a> CtasTable<'a> {
                 .clone()
                 .filter(|v| !(matches!(v, Value::Null) && schema.columns[*position].not_null));
         }
+        Ok(())
     }
 }
 
@@ -446,6 +464,8 @@ fn derive_column(
     if let Some((definition, default)) = copied {
         let mut column = definition.clone();
         column.name.clone_from(&meta.name);
+        // The new table holds the values. Its columns may not even have the names of the expression.
+        column.generated = None;
         column.not_null = meta.not_null;
         column.primary_key = false;
         column.auto_increment = false;
