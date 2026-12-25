@@ -1,5 +1,5 @@
 //! `ALTER TABLE` actions that only reshape a table: `FIRST`/`AFTER`, `ALTER COLUMN ...
-//! DEFAULT`, `ADD PRIMARY KEY` and `RENAME INDEX`.
+//! DEFAULT`, `ADD PRIMARY KEY`, `RENAME INDEX` and those for `CHECK` constraints.
 
 use super::*;
 use crate::catalog::IndexExtra;
@@ -39,7 +39,7 @@ fn move_column(
     moved.columns = order.iter().map(|&i| schema.columns[i].clone()).collect();
     moved.column_defaults = order
         .iter()
-        .map(|&i| schema.column_default(i).cloned())
+        .map(|&i| schema.stored_default(i).cloned())
         .collect();
     moved.pk_index = schema.pk_index.map(|i| new_position[i]);
     for column in &mut moved.pk_columns {
@@ -98,7 +98,7 @@ fn add_primary_key(
         columns.push(index);
         keyed.columns[index].primary_key = true;
         keyed.columns[index].not_null = true;
-        if matches!(keyed.column_default(index), Some(Value::Null)) {
+        if matches!(keyed.stored_default(index), Some(Value::Null)) {
             keyed.column_defaults[index] = None;
         }
     }
@@ -107,6 +107,7 @@ fn add_primary_key(
         _ => None,
     };
     keyed.pk_columns = columns;
+    check_primary_key(&keyed, span)?;
     let mut seen = HashSet::with_capacity(rows.len());
     for row in &rows {
         if keyed.pk_columns.iter().any(|&c| row[c] == Value::Null) {
@@ -171,9 +172,11 @@ pub(crate) fn reshape(
             let value = match default {
                 Some(expr) => Some(evaluate_column_default(expr, column, ctx)?),
                 None => None,
-            }
-            .filter(|value| !matches!(value, Value::Null));
+            };
             let mut changed = schema.clone();
+            let column = &mut changed.columns[index];
+            let value = stored_default(column, value, ctx);
+            column.set_no_default(default.is_none() && default_expr.is_none() && !column.not_null);
             changed.column_defaults.resize(changed.columns.len(), None);
             changed.column_defaults[index] = value;
             changed.columns[index].default_current_timestamp = false;
@@ -187,6 +190,12 @@ pub(crate) fn reshape(
         AlterTableAction::CheckDefaults => {
             check_default_exprs(schema, ctx)?;
             Ok(Reshape::Nothing)
+        }
+        AlterTableAction::AddCheck(_)
+        | AlterTableAction::DropCheck { .. }
+        | AlterTableAction::AlterCheck { .. } => {
+            let changed = change_check(schema, action, rows, ctx)?;
+            Ok(changed.map_or(Reshape::Nothing, Reshape::Schema))
         }
         AlterTableAction::SetColumnVisibility { name, visible } => {
             let index = column_index(schema, name)?;

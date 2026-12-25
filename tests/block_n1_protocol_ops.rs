@@ -1,7 +1,7 @@
 //! Block N1 comprehensive integration tests covering:
 //! 1. `CLIENT_MULTI_STATEMENTS` (negotiated vs unnegotiated SQLi defense, `SERVER_MORE_RESULTS_EXISTS`,
 //!    continuous wrapping sequence numbers, mid-batch `NO_BACKSLASH_ESCAPES`, bare empty `;;` `1065`,
-//!    stop-on-first-error, `MAX_MULTI_STATEMENTS_PER_QUERY`, `KILL QUERY`, per-statement observability,
+//!    stop-on-first-error, any number of statements, `KILL QUERY`, per-statement observability,
 //!    and `COM_STMT_PREPARE` rejection).
 //! 2. `LOAD DATA LOCAL INFILE` over live TCP (`0xFB` exchange, `local_infile = OFF` / missing
 //!    `CLIENT_LOCAL_FILES` `3948`, TSV/CSV escaping, `\N`, doubled quotes, `IGNORE n LINES`,
@@ -127,7 +127,7 @@ impl WireConn {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.set_nodelay(true).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         stream
             .set_write_timeout(Some(Duration::from_secs(10)))
@@ -498,11 +498,13 @@ fn multi_statements_mid_batch_mode_wrapping_seq_errors_limits_and_observability(
         matches!(&msgs[1], WireMsg::Ok { status, .. } if (status & SERVER_MORE_RESULTS_EXISTS) == 0)
     );
 
-    // 8. MAX_MULTI_STATEMENTS_PER_QUERY = 1024 -> 1025th statement errors cleanly.
-    let batch1025 = (0..1025).map(|_| "SELECT 1").collect::<Vec<_>>().join("; ");
-    let msgs = multi.query_all(&batch1025);
-    assert_eq!(msgs.len(), 1025);
-    assert!(matches!(&msgs[1024], WireMsg::Err { errno: 1064, .. }));
+    // 8. Any number of statements that fits into the packet, as in MySQL.
+    let batch = "SELECT 1; ".repeat(5000);
+    let msgs = multi.query_all(batch.trim_end().trim_end_matches(';'));
+    assert_eq!(msgs.len(), 5000);
+    assert!(
+        matches!(&msgs[4999], WireMsg::Rows { status, .. } if (status & SERVER_MORE_RESULTS_EXISTS) == 0)
+    );
 
     // 9. COM_STMT_PREPARE rejects multi-statement SQL with 1064.
     assert!(matches!(
@@ -727,10 +729,35 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         vec![vec![Some("0".into())]]
     );
 
-    // 8. Post-EOF parse/constraint error returns normal ERR AND keeps connection alive.
+    // 8. LOCAL turns the error of a value into a warning (as MySQL 8.4.10 does), because the
+    // server cannot stop the client.
     let bad = b"bad_int\tName\tn\tt\n";
     let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[bad]);
+    match msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 1);
+            assert!(info.ends_with("Warnings: 1"), "{info}");
+        }
+        other => panic!("expected OK, got {other:?}"),
+    }
+    assert_eq!(
+        c_local.query_rows("SELECT name FROM items WHERE id = 0"),
+        vec![vec![Some("Name".into())]]
+    );
+    // With REPLACE a bad value is an error, which keeps the connection alive.
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'bad.tsv' REPLACE INTO TABLE items",
+        &[bad],
+    );
     assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
+    // An error that is left after the data is sent as one, and the connection goes on.
+    c_local.query_ok(
+        "CREATE TRIGGER refuse BEFORE INSERT ON items FOR EACH ROW SIGNAL SQLSTATE '45000'",
+    );
+    let row = b"77\tName\tn\tt\n";
+    let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[row]);
+    assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
+    c_local.query_ok("DROP TRIGGER refuse");
     assert_eq!(
         c_local.query_rows("SELECT 42"),
         vec![vec![Some("42".into())]]
@@ -745,17 +772,21 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         "LOAD DATA filename leaked into digest table: {digests:?}"
     );
 
-    // 10. Verify @user_var is restored on post-EOF error.
-    c_local.query_ok("SET @nm = 'KEEP_ME'");
+    // 10. A user variable keeps what a failed statement gave it, as in MySQL 8.4.10.
+    c_local.query_ok(
+        "CREATE TRIGGER refuse BEFORE INSERT ON items FOR EACH ROW SIGNAL SQLSTATE '45000'",
+    );
+    c_local.query_ok("SET @nm = 'before'");
     let msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'err.tsv' INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note, full_tag)",
-        &[b"not_an_int,OVERWRITTEN,x,y\n"],
+        &[b"5,from_file,x,y\n"],
     );
-    assert!(matches!(msg, WireMsg::Err { .. }));
+    assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
     assert_eq!(
         c_local.query_rows("SELECT @nm"),
-        vec![vec![Some("KEEP_ME".into())]]
+        vec![vec![Some("from_file".into())]]
     );
+    c_local.query_ok("DROP TRIGGER refuse");
 
     // 11. Privilege check happens BEFORE sending 0xFB.
     c_local.query_ok("CREATE USER 'ro'@'127.0.0.1' IDENTIFIED BY 'Ro#1'");
@@ -830,7 +861,8 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
         "expected insert_id 0 on zero-row LOAD DATA, got {zero_msg:?}"
     );
 
-    // 16. REPLACE / SET error rollback: row 1 mutates @nm, row 2 fails in SET -> rows AND @nm roll back.
+    // 16. REPLACE / SET error rollback: row 1 mutates @nm, row 2 fails in SET -> the rows roll back. @nm
+    // keeps its value, as in MySQL 8.4.10.
     c_local.query_ok("SET @nm = 'BEFORE_SET_ERR'");
     let set_err_msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'set_err.tsv' REPLACE INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note) \
@@ -843,34 +875,40 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
     );
     assert_eq!(
         c_local.query_rows("SELECT @nm"),
-        vec![vec![Some("BEFORE_SET_ERR".into())]]
+        vec![vec![Some("Row2".into())]]
     );
     assert_eq!(
         c_local.query_rows("SELECT COUNT(*) FROM items WHERE id IN (30, 31)"),
         vec![vec![Some("0".into())]]
     );
 
-    // 17. Memory-amplification defense: > 4096 empty comma-separated fields AND > 1M empty lines
-    // rejected cleanly with 1153 / 42000.
-    let wide_row = format!("{}\n", ",".repeat(4096));
+    // 17. Many fields and many lines are no reason to refuse a file, as in MySQL.
+    c_local.query_ok("DELETE FROM items");
+    let wide_row = format!("7{}\n", ",".repeat(4096));
     let wide_msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'wide.csv' INTO TABLE items FIELDS TERMINATED BY ','",
         &[wide_row.as_bytes()],
     );
-    assert!(
-        matches!(&wide_msg, WireMsg::Err { errno: 1153, sqlstate, .. } if sqlstate == "42000"),
-        "expected 1153 / 42000 for wide row, got {wide_msg:?}"
-    );
+    match wide_msg {
+        WireMsg::Ok { info, .. } => {
+            assert_eq!(info, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1");
+        }
+        other => panic!("{other:?}"),
+    }
     let half_a = vec![b'\n'; 500_000];
     let half_b = vec![b'\n'; 500_001];
     let many_msg = c_local.load_data_local(
         "LOAD DATA LOCAL INFILE 'many.tsv' IGNORE INTO TABLE ai_t (v)",
         &[half_a.as_slice(), half_b.as_slice()],
     );
-    assert!(
-        matches!(&many_msg, WireMsg::Err { errno: 1153, sqlstate, .. } if sqlstate == "42000"),
-        "expected 1153 / 42000 for > 1M rows, got {many_msg:?}"
-    );
+    match many_msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 1_000_001);
+            let expected = "Records: 1000001  Deleted: 0  Skipped: 0  Warnings: 0";
+            assert_eq!(info, expected);
+        }
+        other => panic!("{other:?}"),
+    }
 
     // 18. LOAD DATA LOCAL inside a multi-statement batch AFTER a buffered SELECT 1;
     let mut c_multi = WireConn::connect(

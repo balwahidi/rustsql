@@ -1157,7 +1157,7 @@ fn m1_load_data_update_indexes_and_indirect_1442() {
     let dir = TempDirGuard::new("load_data_idx_1442");
     let priv_dir = dir.path().join("secure_files");
     fs::create_dir_all(&priv_dir).unwrap();
-    fs::write(priv_dir.join("rows.csv"), "1,alpha\n2,beta\n").unwrap();
+    fs::write(priv_dir.join("rows.csv"), "1,alpha,x,y\n2,beta,0,0\n").unwrap();
 
     let mut server_cfg = ServerConfig::new(0, "root", "Root#1234", "default");
     server_cfg.secure_file_priv = Some(priv_dir.clone());
@@ -2582,5 +2582,6 @@ fn load_data_set_observes_previous_row_trigger_and_keeps_rollback_atomic() {
         1048,
     );
     assert!(query_rows(&mut s, "SELECT id FROM counted").is_empty());
-    assert_eq!(query_scalar(&mut s, "SELECT @seen"), Value::BigInt(0));
+    // The rows are gone, but a user variable keeps its value (checked with MySQL 8.4.10).
+    assert_eq!(query_scalar(&mut s, "SELECT @seen"), Value::BigInt(3));
 }

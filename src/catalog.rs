@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::btree_map::Keys;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -40,6 +41,7 @@ mod key_order;
 mod table_extra;
 pub use table_extra::{
     IndexAlgorithm, IndexExtra, TableExtra, charset_has, legacy_charset, legacy_collation,
+    legacy_max_bytes,
 };
 
 /// Mutable borrows of an in-memory catalog's table and view maps.
@@ -116,6 +118,11 @@ pub struct ColumnExtra {
     pub unsigned: bool,
     /// `INVISIBLE`: neither `*` nor an `INSERT` without a column list includes the column.
     pub invisible: bool,
+    /// The literal default of a `TIMESTAMP` is a moment, kept in UTC. Without it, as older versions
+    /// wrote it, it is a time in the zone of whoever inserts.
+    pub default_is_moment: bool,
+    /// `ALTER COLUMN ... DROP DEFAULT` of a column that can be `NULL`: an `INSERT` has to name it.
+    pub no_default: bool,
 }
 
 impl ColumnDef {
@@ -134,11 +141,32 @@ impl ColumnDef {
     }
 
     pub fn set_invisible(&mut self, invisible: bool) {
-        if self.is_invisible() != invisible {
-            self.extra.get_or_insert_default().invisible = invisible;
-            if self.extra.as_deref() == Some(&ColumnExtra::default()) {
-                self.extra = None;
-            }
+        self.set_flag(invisible, |extra| &mut extra.invisible);
+    }
+
+    pub fn default_is_moment(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.default_is_moment)
+    }
+
+    pub(crate) fn set_default_is_moment(&mut self, moment: bool) {
+        self.set_flag(moment, |extra| &mut extra.default_is_moment);
+    }
+
+    pub fn has_no_default(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.no_default)
+    }
+
+    pub(crate) fn set_no_default(&mut self, none: bool) {
+        self.set_flag(none, |extra| &mut extra.no_default);
+    }
+
+    fn set_flag(&mut self, value: bool, flag: impl FnOnce(&mut ColumnExtra) -> &mut bool) {
+        if !value && self.extra.is_none() {
+            return;
+        }
+        *flag(self.extra.get_or_insert_default()) = value;
+        if self.extra.as_deref() == Some(&ColumnExtra::default()) {
+            self.extra = None;
         }
     }
 
@@ -319,6 +347,16 @@ impl ColumnDef {
 
     /// Formats a `Value` for display in the text wire protocol, applying `TIME(fsp)` and
     /// `ZEROFILL` formatting where declared on this column.
+    /// A literal default as `SHOW CREATE TABLE` and `INFORMATION_SCHEMA` give it.
+    pub(crate) fn default_text(&self, value: &Value) -> String {
+        match value {
+            Value::DateTime(_) | Value::Time(_) => {
+                crate::exec::temporal_text(&crate::exec::value_to_eval(value), self.temporal_fsp)
+            }
+            _ => value.to_string(),
+        }
+    }
+
     pub fn format_value_text(&self, val: &Value) -> String {
         match val {
             Value::Time(us) => format_time_fsp(*us, self.temporal_fsp.min(6)),
@@ -761,6 +799,8 @@ pub struct CheckConstraintDef {
     pub name: String,
     /// Raw SQL predicate expression validated on DDL and evaluated on DML.
     pub expr_sql: String,
+    /// `false` for `NOT ENFORCED`: rows may violate it.
+    pub enforced: bool,
 }
 
 /// Definition of a SQL `TRIGGER` persisted in Catalog V12+ (`CATALOG_EXT_TRIGGERS = 0x0010`).
@@ -1442,8 +1482,25 @@ impl TableSchema {
             .find(|(_, chk)| chk.name.eq_ignore_ascii_case(name))
     }
 
-    /// Returns the explicit literal DEFAULT value for column `idx`, if defined.
-    pub fn column_default(&self, idx: usize) -> Option<&Value> {
+    /// Puts the checks in the order of their names, as MySQL shows and evaluates them.
+    pub(crate) fn sort_checks(&mut self) {
+        self.check_constraints
+            .sort_by_cached_key(|check| check.name.to_lowercase());
+    }
+
+    /// The literal `DEFAULT` of column `idx`, if it has one, in the time zone of the session.
+    pub fn column_default(&self, idx: usize) -> Option<Cow<'_, Value>> {
+        let value = self.stored_default(idx)?;
+        Some(match value {
+            Value::DateTime(us) if self.columns[idx].default_is_moment() => Cow::Owned(
+                Value::DateTime(us.saturating_add(crate::stmt_env::tz_offset_us())),
+            ),
+            _ => Cow::Borrowed(value),
+        })
+    }
+
+    /// The literal `DEFAULT` of column `idx` as the catalog keeps it.
+    pub(crate) fn stored_default(&self, idx: usize) -> Option<&Value> {
         self.column_defaults.get(idx).and_then(Option::as_ref)
     }
 
@@ -1556,8 +1613,9 @@ impl TableSchema {
                 format!(" DEFAULT ({expr})")
             } else {
                 match self.column_default(idx) {
-                    Some(val) => format!(" DEFAULT {}", default_literal(val)),
+                    Some(val) => format!(" DEFAULT {}", default_literal(col, &val)),
                     None if col.not_null
+                        || col.has_no_default()
                         || col.auto_increment
                         || matches!(col.col_type, ColumnType::Text | ColumnType::Blob) =>
                     {
@@ -1610,7 +1668,9 @@ impl TableSchema {
                 lines.push(format!("  {kind} {} {parts}", quote_ident(&idx.name)));
             }
         }
-        for fk in &self.foreign_keys {
+        let mut foreign_keys: Vec<&ForeignKeyDef> = self.foreign_keys.iter().collect();
+        foreign_keys.sort_by_cached_key(|fk| fk.name.to_lowercase());
+        for fk in foreign_keys {
             let fk_cols = fk
                 .columns
                 .iter()
@@ -1645,9 +1705,14 @@ impl TableSchema {
         for chk in &self.check_constraints {
             // Expressions stored before comments were dropped may still hold one.
             lines.push(format!(
-                "  CONSTRAINT {} CHECK ({})",
+                "  CONSTRAINT {} CHECK ({}){}",
                 quote_ident(&chk.name),
-                crate::exec::canonicalize_check_constraint_sql(&chk.expr_sql, false)
+                crate::exec::canonicalize_check_constraint_sql(&chk.expr_sql, false),
+                if chk.enforced {
+                    ""
+                } else {
+                    " /*!80016 NOT ENFORCED */"
+                }
             ));
         }
         let auto_inc_tail = if self.auto_increment_index().is_some()
@@ -1733,8 +1798,9 @@ fn charset_of(collation: &'static str) -> &'static str {
 }
 
 /// A literal `DEFAULT` as `SHOW CREATE TABLE` writes it: quoted, apart from bit and hex values.
-fn default_literal(value: &Value) -> String {
+fn default_literal(column: &ColumnDef, value: &Value) -> String {
     match value {
+        Value::DateTime(_) | Value::Time(_) => format!("'{}'", column.default_text(value)),
         Value::TinyInt(_)
         | Value::SmallInt(_)
         | Value::Int(_)

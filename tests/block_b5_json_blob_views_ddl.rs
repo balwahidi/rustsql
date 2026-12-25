@@ -508,11 +508,12 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
             "backend={backend}"
         );
 
-        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with 1406
+        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with
+        // 1265, and not with 1406 as in an INSERT
         let err_trunc = s
             .execute_one("ALTER TABLE users MODIFY COLUMN code VARCHAR(1);")
             .unwrap_err();
-        assert_eq!(err_trunc.errno, 1406, "backend={backend}");
+        assert_eq!(err_trunc.errno, 1265, "backend={backend}");
         assert_eq!(
             select_rows(s, "SELECT code FROM users WHERE code = 'a1';"),
             vec![vec![Value::Text("a1".into())]],
@@ -539,10 +540,19 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
             "backend={backend}"
         );
 
-        // ALTER TABLE RENAME COLUMN updates indexes, referencing FKs, and CHECK constraints!
-        s.execute_one("ALTER TABLE users RENAME COLUMN age TO years;")
-            .unwrap();
-        // CHECK constraint was rewritten to reference `years`!
+        // MySQL 8.4 refuses to rename a column that a CHECK constraint reads.
+        assert_eq!(
+            s.execute_one("ALTER TABLE users RENAME COLUMN age TO years;")
+                .unwrap_err()
+                .errno,
+            3959,
+            "backend={backend}"
+        );
+        s.execute_one(
+            "ALTER TABLE users DROP CHECK chk_age, RENAME COLUMN age TO years, \
+             ADD CONSTRAINT chk_age CHECK (years >= 0);",
+        )
+        .unwrap();
         assert_eq!(
             s.execute_one("INSERT INTO users (id, years) VALUES (4, -5);")
                 .unwrap_err()
@@ -573,6 +583,8 @@ fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() 
         s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
             .unwrap_err(); // row 2 has NULL!
         s.execute_one("UPDATE users SET years = 18 WHERE years IS NULL;")
+            .unwrap();
+        s.execute_one("ALTER TABLE users DROP CHECK chk_age;")
             .unwrap();
         s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
             .unwrap();
@@ -2015,11 +2027,22 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             "backend={backend}"
         );
 
-        // Finding #7: Renaming CHECK-constrained column to a SQL keyword (`order`, `select`)
+        // Finding #7: CHECK-constrained column named like a SQL keyword (`order`, `select`).
+        // MySQL 8.4 renames it only when the same statement drops the constraint.
         s.execute_one("CREATE TABLE chk_kw (id INT PRIMARY KEY, x INT, CHECK (x > 0));")
             .unwrap();
-        s.execute_one("ALTER TABLE chk_kw RENAME COLUMN x TO `order`;")
-            .unwrap();
+        assert_eq!(
+            s.execute_one("ALTER TABLE chk_kw RENAME COLUMN x TO `order`;")
+                .unwrap_err()
+                .errno,
+            3959,
+            "backend={backend}"
+        );
+        s.execute_one(
+            "ALTER TABLE chk_kw DROP CHECK chk_kw_chk_1, RENAME COLUMN x TO `order`, \
+             ADD CHECK (`order` > 0);",
+        )
+        .unwrap();
         s.execute_one("INSERT INTO chk_kw VALUES (1, 5);").unwrap();
         assert_eq!(
             s.execute_one("INSERT INTO chk_kw VALUES (2, -1);")
@@ -2028,8 +2051,11 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             3819,
             "backend={backend}"
         );
-        s.execute_one("ALTER TABLE chk_kw CHANGE COLUMN `order` `select` INT;")
-            .unwrap();
+        s.execute_one(
+            "ALTER TABLE chk_kw DROP CHECK chk_kw_chk_1, CHANGE COLUMN `order` `select` INT, \
+             ADD CHECK (`select` > 0);",
+        )
+        .unwrap();
         s.execute_one("INSERT INTO chk_kw VALUES (3, 7);").unwrap();
         assert_eq!(
             s.execute_one("UPDATE chk_kw SET `select` = 0 WHERE id = 1;")
@@ -3249,7 +3275,11 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             1235,
             "backend={backend}"
         );
-        // Multi-UPDATE joining read-only view succeeds; attempting to mutate view fails 1288
+        // Multi-UPDATE joining a view succeeds; changing a view that groups rows fails with 1288
+        s.execute_one(
+            "CREATE VIEW v_sum AS SELECT id, SUM(bonus) AS bonus FROM m_src GROUP BY id;",
+        )
+        .unwrap();
         s.execute_one(
             "UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = p.score + v.bonus;",
         )
@@ -3263,19 +3293,39 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+            s.execute_one("UPDATE v_sum v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+            s.execute_one("DELETE v FROM v_sum v JOIN m_par p ON v.id = p.id;")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
+
+        // A view of the rows of one table can be written, as in MySQL.
+        let bonus = |s: &mut Session| select_rows(s, "SELECT id, bonus FROM m_src ORDER BY id;");
+        let before = bonus(s);
+        s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+            .unwrap();
+        assert_eq!(
+            bonus(s),
+            vec![
+                vec![Value::Int(1), Value::Int(0)],
+                vec![Value::Int(2), Value::Int(0)],
+            ],
+            "backend={backend}"
+        );
+        s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+            .unwrap();
+        assert!(bonus(s).is_empty(), "backend={backend}");
+        s.execute_one("INSERT INTO m_src VALUES (1, 5), (2, 15);")
+            .unwrap();
+        assert_eq!(bonus(s), before, "backend={backend}");
 
         // 4. Multi-UPDATE CHECK violation rolls back atomically (3819)
         assert_eq!(

@@ -870,10 +870,10 @@ impl Session {
                 if c.kind == IndexKind::Fulltext {
                     return Some(Err(no_fulltext()));
                 }
-                self.rebuild_temporary(&c.table, |s| s.exec_create_index_stmt(c))
+                self.rebuild_temporary(&c.table, |s| s.create_index(c))
             }
             Statement::DropIndex(d) if on(&d.table) => {
-                self.rebuild_temporary(&d.table, |s| s.exec_drop_index_stmt(d))
+                self.rebuild_temporary(&d.table, |s| s.drop_index(d))
             }
             Statement::ShowCreateTable(table) if on(table) => {
                 let output = self.run_on_temporary(&[], |s| s.exec_show_create_table(table));
@@ -1132,7 +1132,8 @@ impl Session {
                     ..
                 } => return Err(no_fulltext()),
                 AlterTableAction::RenameTable(name) => {
-                    if let (Some(db), Some(temp)) = (name.schema_name(), &self.temp) {
+                    let db = name.schema_name().or(self.config.database.as_deref());
+                    if let (Some(db), Some(temp)) = (db, &self.temp) {
                         let known = self.with_catalog(|cat| cat.resolve_database(db));
                         let known = known
                             .ok_or_else(|| SqlError::unknown_database(db, Some(name.span())))?;

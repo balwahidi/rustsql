@@ -1,13 +1,18 @@
 mod aggregates;
 mod cast_number;
+mod checks;
+mod choices;
 mod column_rules;
-mod convert;
+mod conditions;
+mod constants;
+pub(crate) mod convert;
 mod correlated;
 mod default_exprs;
+mod derived;
 mod first_rows;
 mod functions;
 mod hints;
-mod ignore;
+pub(crate) mod ignore;
 mod json_table;
 pub(crate) mod lock_clauses;
 mod non_strict;
@@ -27,8 +32,11 @@ mod text_rows;
 mod unique_rows;
 mod unused_columns;
 mod upsert_subquery;
+mod written_tables;
+pub use written_tables::NamedColumn;
 
-pub(crate) use self::ignore::{coerce_dml, ignored_default};
+use self::conditions::Conditions;
+pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
 pub use self::param_types::ParamType;
 pub(crate) use self::param_types::bind_param_types;
@@ -83,6 +91,7 @@ use crate::json::{
     parse_json, parse_json_path, require_single_target_path, text_at_path,
 };
 use crate::lexer::{Lexer, TokenKind};
+use crate::memory::Charge;
 use crate::parser::{
     MAX_STORED_SQL_BYTES, enter_view, parse_expr_standalone, parse_query_body_standalone,
     parse_view_body,
@@ -90,8 +99,7 @@ use crate::parser::{
 use crate::regex::{RegexFlags, regex_is_match};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig, sysvars};
 use crate::spill::{
-    Charge, ExternalPairSorter, SpillArena, SpillBudget, estimate_row_bytes, run_spilled_distinct,
-    run_spilled_group_by,
+    ExternalPairSorter, SpillArena, estimate_row_bytes, run_spilled_distinct, run_spilled_group_by,
 };
 use crate::stats::{
     ColumnStats, TableStats, estimate_eq_selectivity, estimate_in_list_selectivity,
@@ -124,6 +132,10 @@ use crate::types::{
 use self::other_tables::{FoundTable, key_elsewhere};
 use self::result_type::{CommonType, Digits, as_result_type, common_type, is_converted};
 mod join_pipeline;
+pub(crate) use self::checks::{
+    add_new_checks, change_check, check_not_read_auto_increment, check_prefix, next_number,
+    rename_table, resolve_constraint,
+};
 pub(crate) use self::default_exprs::{
     check_added_default, check_default_expr, check_default_exprs, check_not_read_by_default,
     default_expr_value, default_reads_columns, fill_added_column, fill_default_exprs,
@@ -289,7 +301,7 @@ impl<'a> EvalCtx<'a> {
         vars.borrow().get(&key).cloned().unwrap_or(Value::Null)
     }
 
-    pub fn set_user_var(&self, name: &str, val: Value) {
+    pub fn set_user_var(&self, name: &str, val: Value) -> Result<(), SqlError> {
         if let Some(vars) = self.user_vars {
             let key = name.to_ascii_lowercase();
             if let Some(file_vars) = self.file_byte_vars {
@@ -300,9 +312,27 @@ impl<'a> EvalCtx<'a> {
                 Value::Decimal(d) => Value::Decimal(d.unhidden()),
                 other => other,
             };
+            let is_big = estimate_row_bytes(std::slice::from_ref(&val)) > COUNTED_VARIABLE_BYTES;
             vars.borrow_mut().insert(key, val);
+            if is_big {
+                self.config
+                    .memory
+                    .hold_variables(variable_bytes(&vars.borrow()))?;
+            }
         }
+        Ok(())
     }
+}
+
+/// Smaller variables are counted at the end of the statement.
+const COUNTED_VARIABLE_BYTES: usize = 4096;
+
+/// The memory that user variables take.
+pub(crate) fn variable_bytes(vars: &HashMap<String, Value>) -> u64 {
+    let bytes = |(name, value): (&String, &Value)| {
+        name.len() + estimate_row_bytes(std::slice::from_ref(value))
+    };
+    vars.iter().map(bytes).sum::<usize>() as u64
 }
 
 /// Optional Stage 6 MVCC snapshot & transaction write-buffer overlay for `QueryStore` reads.
@@ -1254,6 +1284,7 @@ impl<'a> QueryStore<'a> {
                 )
             });
         }
+        let _counted = crate::memory::count_rows_read();
         if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
         {
@@ -1539,6 +1570,7 @@ impl<'a> QueryStore<'a> {
                 )
             });
         }
+        let _counted = crate::memory::count_rows_read();
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
             && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
@@ -1895,6 +1927,7 @@ impl<'a> QueryStore<'a> {
         limit: Option<usize>,
         ctx: EvalCtx<'_>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let _counted = crate::memory::count_rows_read();
         let mut matched = self.eval_fulltext_for_table(name, idx_pos, query, mode, ctx)?;
         matched.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let mut out = Vec::with_capacity(matched.len());
@@ -1934,6 +1967,7 @@ impl<'a> QueryStore<'a> {
                 store.full_scan_projected(name, l.needed, l.filter, l.limit)
             });
         }
+        let _counted = crate::memory::count_rows_read();
         let zoned = self.zoned_schema(name)?;
         if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
             && (has_local || has_hist)
@@ -2070,6 +2104,15 @@ pub enum EvalValue<'a> {
 }
 
 impl EvalValue<'_> {
+    /// Bytes of a string that this value holds itself.
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Text(Cow::Owned(s)) | Self::Json(Cow::Owned(s)) => s.len(),
+            Self::Bytes(Cow::Owned(b)) | Self::RawStringBytes(Cow::Owned(b)) => b.len(),
+            _ => 0,
+        }
+    }
+
     pub fn into_owned(self) -> EvalValue<'static> {
         match self {
             Self::Null => EvalValue::Null,
@@ -2722,10 +2765,8 @@ impl Warnings {
 
 /// A charge on the memory limit of the statement that `ctx` belongs to.
 fn memory_charge(ctx: EvalCtx<'_>) -> Charge {
-    Charge::new(ctx.spill_arena.map_or_else(
-        || Arc::new(SpillBudget::new(ctx.config.max_spill_bytes)),
-        |arena| Arc::clone(arena.budget()),
-    ))
+    let limit = crate::spill::memory_for_spill_limit(ctx.config.max_spill_bytes);
+    ctx.config.memory.charge(limit)
 }
 
 /// One active non-recursive CTE entry (either schema-only during validation/inference or
@@ -2829,7 +2870,8 @@ struct JoinUsingCond {
     pairs: Vec<JoinUsingPair>,
 }
 
-type OuterRefSpanLog = std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>>;
+/// The table and the byte span of each column reference.
+type OuterRefSpanLog = std::rc::Rc<std::cell::RefCell<Vec<(usize, (usize, usize))>>>;
 
 /// Combined column scope across `FROM` and all `JOIN` tables.
 #[derive(Debug, Clone)]
@@ -2925,13 +2967,6 @@ impl QueryScope {
             using_conds: Vec::new(),
             outer_ref_spans: None,
             aggregates: Default::default(),
-        }
-    }
-
-    #[inline]
-    fn record_outer_ref_span(&self, span: Span) {
-        if let Some(ref spans) = self.outer_ref_spans {
-            spans.borrow_mut().push((span.start, span.end));
         }
     }
 
@@ -3669,18 +3704,18 @@ impl<'a> OuterScope<'a> {
                 ..
             }) => {
                 if next.is_none() {
-                    sc.record_outer_ref_span(column.span);
+                    sc.log_place(t_idx, column.span);
                 }
                 let bt = &sc.tables[t_idx];
                 let col = &bt.schema.columns[local_idx];
                 Ok(Some((bt, col, col.not_null && !bt.nullable_from_join)))
             }
             Ok(ResolvedCol::Coalesced(cc_idx)) => {
-                if next.is_none() {
-                    sc.record_outer_ref_span(column.span);
-                }
                 let cc = &sc.coalesced_cols[cc_idx];
                 let (t_idx, local_idx) = cc.phys_locs[0];
+                if next.is_none() {
+                    sc.log_place(t_idx, column.span);
+                }
                 let bt = &sc.tables[t_idx];
                 let col = &bt.schema.columns[local_idx];
                 let nn = cc.phys_locs.iter().any(|&(ti, li)| {
@@ -3710,6 +3745,8 @@ enum CachedInFamily {
 
 #[derive(Debug, Clone)]
 struct CachedInSet {
+    /// Whether the values are not constants, so that a `TIME` next to a string is its text.
+    are_of_rows: bool,
     is_empty: bool,
     has_null: bool,
     family: Option<CachedInFamily>,
@@ -5313,6 +5350,7 @@ pub fn coerce_for_column(
     row_num: usize,
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
+    let val = convert::for_time_column(val, col, row_num, strict_mode);
     if strict_mode {
         return coerce_column_value(val, col, row_num, true);
     }
@@ -5698,7 +5736,8 @@ fn coerce_to_column_type(
             };
             if col.col_type == ColumnType::Timestamp
                 && strict_mode
-                && !(1_000_000..=TIMESTAMP_MAX_US).contains(&us)
+                && !(1_000_000..=TIMESTAMP_MAX_US)
+                    .contains(&us.saturating_sub(crate::stmt_env::tz_offset_us()))
             {
                 return Err(SqlError::new(
                     ErrorCategory::TypeError,
@@ -6176,18 +6215,14 @@ pub fn eval_single_table_where_with_cache(
         cache: &mut cache.entries,
         uncorrelated: &cache.uncorrelated,
     };
-    Ok(eval_bool_with_upsert(
-        expr,
-        Some(scope),
-        EvalSource::Row(row),
-        None,
+    (Conditions {
+        scope: Some(scope),
+        aliases: None,
         ctx,
         params,
-        "where clause",
-        None,
-        Some(&mut subq),
-    )?
-    .is_true())
+        context: "where clause",
+    })
+    .are_met(expr, EvalSource::Row(row), Some(&mut subq))
 }
 
 /// Evaluates a single-table `UPDATE`/`DELETE` `WHERE` clause that may contain correlated or
@@ -6291,7 +6326,7 @@ pub fn validate_single_table_where_collecting_outer_spans(
         None,
         0,
     )?;
-    let out = spans.borrow().iter().copied().collect();
+    let out = spans.borrow().iter().map(|&(_, span)| span).collect();
     Ok(out)
 }
 
@@ -6316,7 +6351,8 @@ pub fn validate_single_table_expr_with_alias(
             false,
         )
     });
-    validate_expr(expr, scope.as_ref(), None, ctx, params, context, false)
+    validate_expr(expr, scope.as_ref(), None, ctx, params, context, false)?;
+    constants::evaluate_condition(expr, ctx, params, context)
 }
 
 pub fn eval_single_table_expr_with_alias<'a>(
@@ -6367,19 +6403,18 @@ pub fn eval_single_table_where_with_alias(
     params: &[Value],
 ) -> Result<bool, SqlError> {
     let scope = stored_exprs::row_scope(target_db(ctx), schema, alias);
-    Ok(eval_bool_inner(
-        expr,
-        Some(&scope),
-        EvalSource::Row(row),
-        None,
+    (Conditions {
+        scope: Some(&scope),
+        aliases: None,
         ctx,
         params,
-        "where clause",
-    )?
-    .is_true())
+        context: "where clause",
+    })
+    .are_met(expr, EvalSource::Row(row), None)
 }
 
-/// Keeps the rows for which `expr` (without subqueries) is true.
+/// Keeps the rows for which `expr` (without subqueries) is true. After a row that `is_last` says
+/// is the last one wanted, no other is looked at.
 pub fn retain_matching_rows<K>(
     expr: &Expr<'_>,
     schema: &TableSchema,
@@ -6387,6 +6422,7 @@ pub fn retain_matching_rows<K>(
     rows: &mut Vec<(K, Vec<Value>)>,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    mut is_last: impl FnMut(&K) -> bool,
 ) -> Result<(), SqlError> {
     let db_name = ctx
         .dml_target_db
@@ -6399,23 +6435,23 @@ pub fn retain_matching_rows<K>(
         TableLayoutMode::Clustered,
         false,
     );
+    let conditions = Conditions {
+        scope: Some(&scope),
+        aliases: None,
+        ctx,
+        params,
+        context: "where clause",
+    };
     let mut keep = Vec::with_capacity(rows.len());
-    for (i, (_, row)) in rows.iter().enumerate() {
+    for (i, (key, row)) in rows.iter().enumerate() {
         if i % 256 == 0 {
             ctx.check_cancelled()?;
         }
-        keep.push(
-            eval_bool_inner(
-                expr,
-                Some(&scope),
-                EvalSource::Row(row),
-                None,
-                ctx,
-                params,
-                "where clause",
-            )?
-            .is_true(),
-        );
+        let is_met = conditions.are_met(expr, EvalSource::Row(row), None)?;
+        keep.push(is_met);
+        if is_met && is_last(key) {
+            break;
+        }
     }
     let mut keep = keep.into_iter();
     rows.retain(|_| keep.next().unwrap_or(false));
@@ -6458,18 +6494,14 @@ pub fn eval_single_table_where_with_cache_and_alias(
         cache: &mut cache.entries,
         uncorrelated: &cache.uncorrelated,
     };
-    Ok(eval_bool_with_upsert(
-        expr,
-        Some(scope),
-        EvalSource::Row(row),
-        None,
+    (Conditions {
+        scope: Some(scope),
+        aliases: None,
         ctx,
         params,
-        "where clause",
-        None,
-        Some(&mut subq),
-    )?
-    .is_true())
+        context: "where clause",
+    })
+    .are_met(expr, EvalSource::Row(row), Some(&mut subq))
 }
 
 /// Whether `expr` names a column, outside subqueries.
@@ -6704,7 +6736,7 @@ pub fn validate_multi_table_join_scope(
         coalesced_cols: Vec::new(),
         star_layout: Vec::new(),
         using_conds: Vec::new(),
-        outer_ref_spans: None,
+        outer_ref_spans: Some(Default::default()),
         aggregates: Default::default(),
     };
     finalize_natural_using_scope(&mut scope, joins)?;
@@ -7077,29 +7109,31 @@ pub fn eval_keyed_join_with_store(
                                             cache: &mut subq_cache,
                                             uncorrelated: &uncorrelated,
                                         };
-                                        eval_bool_with_upsert(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&combined),
-                                            None,
+                                        (Conditions {
+                                            scope: Some(on_scope.as_ref()),
+                                            aliases: None,
                                             ctx,
                                             params,
-                                            "on clause",
-                                            None,
+                                            context: "on clause",
+                                        })
+                                        .are_met(
+                                            on_expr,
+                                            EvalSource::Row(&combined),
                                             Some(&mut sq),
                                         )?
-                                        .is_true()
                                     } else {
-                                        eval_bool_inner(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&combined),
-                                            None,
+                                        (Conditions {
+                                            scope: Some(on_scope.as_ref()),
+                                            aliases: None,
                                             ctx,
                                             params,
-                                            "on clause",
+                                            context: "on clause",
+                                        })
+                                        .are_met(
+                                            on_expr,
+                                            EvalSource::Row(&combined),
+                                            None,
                                         )?
-                                        .is_true()
                                     }
                                 }
                             }
@@ -7156,29 +7190,31 @@ pub fn eval_keyed_join_with_store(
                                             cache: &mut subq_cache,
                                             uncorrelated: &uncorrelated,
                                         };
-                                        eval_bool_with_upsert(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&combined),
-                                            None,
+                                        (Conditions {
+                                            scope: Some(on_scope.as_ref()),
+                                            aliases: None,
                                             ctx,
                                             params,
-                                            "on clause",
-                                            None,
+                                            context: "on clause",
+                                        })
+                                        .are_met(
+                                            on_expr,
+                                            EvalSource::Row(&combined),
                                             Some(&mut sq),
                                         )?
-                                        .is_true()
                                     } else {
-                                        eval_bool_inner(
-                                            on_expr,
-                                            Some(on_scope.as_ref()),
-                                            EvalSource::Row(&combined),
-                                            None,
+                                        (Conditions {
+                                            scope: Some(on_scope.as_ref()),
+                                            aliases: None,
                                             ctx,
                                             params,
-                                            "on clause",
+                                            context: "on clause",
+                                        })
+                                        .are_met(
+                                            on_expr,
+                                            EvalSource::Row(&combined),
+                                            None,
                                         )?
-                                        .is_true()
                                     }
                                 }
                             }
@@ -7230,29 +7266,23 @@ pub fn eval_keyed_join_with_store(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                eval_bool_with_upsert(
-                    w,
-                    Some(&scope),
-                    EvalSource::Row(&item.row),
-                    None,
+                (Conditions {
+                    scope: Some(&scope),
+                    aliases: None,
                     ctx,
                     params,
-                    "where clause",
-                    None,
-                    Some(&mut sq),
-                )?
-                .is_true()
+                    context: "where clause",
+                })
+                .are_met(w, EvalSource::Row(&item.row), Some(&mut sq))?
             } else {
-                eval_bool_inner(
-                    w,
-                    Some(&scope),
-                    EvalSource::Row(&item.row),
-                    None,
+                (Conditions {
+                    scope: Some(&scope),
+                    aliases: None,
                     ctx,
                     params,
-                    "where clause",
-                )?
-                .is_true()
+                    context: "where clause",
+                })
+                .are_met(w, EvalSource::Row(&item.row), None)?
             };
             if keep {
                 filtered.push(item);
@@ -7296,6 +7326,8 @@ pub fn project_locked_rows(
         }
     }
     let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
+    let mut memory = memory_charge(ctx);
+    memory.rows(&rows)?;
     let mut out_rows = Vec::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         if (row_idx & 0xFF) == 0 {
@@ -7317,6 +7349,7 @@ pub fn project_locked_rows(
             params,
             Some(&mut sq),
         )?;
+        memory.add(estimate_row_bytes(&proj))?;
         out_rows.push(proj);
     }
     Ok(client_rows(columns, out_rows))
@@ -7507,6 +7540,8 @@ pub fn execute_select_from_locked_rows(
 
     let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    // Counts `rows_with_keys`.
+    let mut result_memory = memory_charge(ctx);
 
     if has_group_or_agg {
         let groups: Vec<Vec<Vec<Value>>> = if stmt.group_by.is_empty() {
@@ -7561,18 +7596,14 @@ pub fn execute_select_from_locked_rows(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                if eval_bool_with_upsert(
-                    h,
-                    Some(scope),
-                    src,
-                    Some(&aliases),
+                if (Conditions {
+                    scope: Some(scope),
+                    aliases: Some(&aliases),
                     ctx,
                     params,
-                    "having clause",
-                    None,
-                    Some(&mut sq),
-                )?
-                .is_true()
+                    context: "having clause",
+                })
+                .are_met(h, src, Some(&mut sq))?
                 {
                     kept.push(group_rows);
                 }
@@ -7662,6 +7693,7 @@ pub fn execute_select_from_locked_rows(
             } else {
                 Vec::new()
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     } else {
@@ -7680,18 +7712,14 @@ pub fn execute_select_from_locked_rows(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                if eval_bool_with_upsert(
-                    h,
-                    Some(scope),
-                    src,
-                    Some(&aliases),
+                if (Conditions {
+                    scope: Some(scope),
+                    aliases: Some(&aliases),
                     ctx,
                     params,
-                    "having clause",
-                    None,
-                    Some(&mut sq),
-                )?
-                .is_true()
+                    context: "having clause",
+                })
+                .are_met(h, src, Some(&mut sq))?
                 {
                     kept.push(row);
                 }
@@ -7781,6 +7809,7 @@ pub fn execute_select_from_locked_rows(
             } else {
                 Vec::new()
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     }
@@ -8089,7 +8118,12 @@ fn group_function_misuse(span: Span) -> SqlError {
     )
 }
 
-fn no_tables_used(span: Span) -> SqlError {
+/// The error for `*` or `table.*` in a query without tables.
+fn no_tables_used(schema: Option<&Ident<'_>>, table: Option<&Ident<'_>>, span: Span) -> SqlError {
+    if let Some(table) = table {
+        let name = format_qualified_col(None, schema, table);
+        return SqlError::unknown_table_drop(&name, Some(table.span));
+    }
     SqlError::new(
         crate::error::ErrorCategory::Syntax,
         1096,
@@ -8415,7 +8449,7 @@ fn query_body_has_user_var_assign(body: &QueryBody<'_>) -> bool {
     }
 }
 
-fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
+pub(crate) fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
     match &expr.kind {
         ExprKind::AssignUserVar { .. } => true,
         ExprKind::NullLit
@@ -9728,10 +9762,21 @@ fn validate_expr_full(
         }
         .note(expr);
     }
+    constants::Constants {
+        scope,
+        outer,
+        ctx,
+        params,
+        context,
+    }
+    .convert(expr)?;
     match &expr.kind {
-        ExprKind::SelectRef(idx) => match aliases.map(|am| &am.items[*idx].kind) {
-            Some(&ExpandedSelectKind::Expr(e)) if !allow_windows && expr_has_window(e) => {
-                Err(SqlError::window_not_allowed(context, Some(expr.span)))
+        ExprKind::SelectRef(idx) => match aliases.map(|am| &am.items[*idx]) {
+            Some(item)
+                if !allow_windows
+                    && matches!(item.kind, ExpandedSelectKind::Expr(e) if expr_has_window(e)) =>
+            {
+                Err(SqlError::alias_of_window(&item.alias_name, Some(expr.span)))
             }
             _ => Ok(()),
         },
@@ -9819,9 +9864,13 @@ fn validate_expr_full(
                     column,
                     context,
                 ) {
-                    Ok(_) => {
+                    Ok(found) => {
                         if outer.is_none() {
-                            sc.record_outer_ref_span(column.span);
+                            let table = match found {
+                                ResolvedCol::Physical { table_idx, .. } => table_idx,
+                                ResolvedCol::Coalesced(i) => sc.coalesced_cols[i].phys_locs[0].0,
+                            };
+                            sc.log_place(table, column.span);
                         }
                         return Ok(());
                     }
@@ -10201,15 +10250,25 @@ fn validate_expr_full(
             Ok(())
         }
         ExprKind::FuncCall { name, args } => {
-            // `WITH ROLLUP` rewrites the calls it allows before they get here.
-            if name.eq_ignore_ascii_case("GROUPING") {
-                return Err(SqlError::new(
-                    ErrorCategory::TypeError,
-                    1111,
-                    "HY000",
-                    "Invalid use of group function",
-                    Some(expr.span),
-                ));
+            if let Some(error) = rollup::invalid_grouping(name, args, expr.span) {
+                for arg in args {
+                    validate_expr_full(
+                        arg,
+                        scope,
+                        aliases,
+                        store,
+                        outer,
+                        ctes,
+                        ctx,
+                        params,
+                        context,
+                        allow_aggregates,
+                        allow_windows,
+                        upsert_ctx,
+                        depth,
+                    )?;
+                }
+                return Err(error);
             }
             // Outside an upsert `VALUES()` is `NULL`.
             if name.eq_ignore_ascii_case("VALUES")
@@ -11965,6 +12024,18 @@ fn infer_expr_type(
     }
 }
 
+/// About the memory that a value takes as part of a JSON document.
+fn json_bytes(value: &EvalValue<'_>) -> usize {
+    let text = match value {
+        EvalValue::Text(s) => s.len(),
+        // Its values are in a tree.
+        EvalValue::Json(s) => s.len() * 4,
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.len() * 2,
+        _ => 0,
+    };
+    size_of::<JsonValue>() + text
+}
+
 fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlError> {
     match val {
         EvalValue::Null => Ok(JsonValue::Null),
@@ -13288,6 +13359,7 @@ fn build_cached_in_set(
         }
     }
     CachedInSet {
+        are_of_rows: false,
         is_empty,
         has_null,
         family,
@@ -13315,6 +13387,22 @@ fn eval_in_set(
     if cached.values.is_empty() {
         // Non-empty result set containing only NULLs.
         return Ok(TriBool::Unknown);
+    }
+    if let EvalValue::Text(text) = lhs
+        && negated
+        && cached.family == Some(CachedInFamily::Numeric)
+    {
+        // MySQL looks the number up in a table of the results, without a warning.
+        let number = EvalValue::Float(convert::number_prefix(text).value);
+        return eval_in_set(&number, cached, negated, ctx, span);
+    }
+    if cached.are_of_rows
+        && cached.family == Some(CachedInFamily::Text)
+        && matches!(lhs, EvalValue::Time(_))
+    {
+        let mut lhs = lhs.clone();
+        convert::time_as_text(&mut lhs);
+        return eval_in_set(&lhs, cached, negated, ctx, span);
     }
     let lhs_fam = eval_value_in_family(lhs);
     if lhs_fam.is_some() && lhs_fam == cached.family && cached.family != Some(CachedInFamily::Mixed)
@@ -13602,6 +13690,7 @@ fn eval_in_subquery(
             resolved,
         );
         let mut rebuilt = rebuilt;
+        rebuilt.are_of_rows = cached.are_of_rows;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_in_set(lhs, &rebuilt, negated, ctx, expr_span);
@@ -13658,7 +13747,8 @@ fn eval_in_subquery(
         }
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
-    let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
+    let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
+    in_set.are_of_rows = !constants::is_constant_query(query);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -13683,6 +13773,14 @@ fn eval_quantified_set(
     }
     if op == BinaryOp::Neq && quantifier == SubqueryQuantifier::All {
         return eval_in_set(lhs, cached, true, ctx, span);
+    }
+    if cached.are_of_rows
+        && cached.family == Some(CachedInFamily::Text)
+        && matches!(lhs, EvalValue::Time(_))
+    {
+        let mut lhs = lhs.clone();
+        convert::time_as_text(&mut lhs);
+        return eval_quantified_set(&lhs, op, quantifier, cached, span, ctx);
     }
     if cached.is_empty {
         return Ok(TriBool::from_bool(quantifier == SubqueryQuantifier::All));
@@ -13768,6 +13866,7 @@ fn eval_quantified_subquery(
             cached.rhs_collation,
             resolved,
         );
+        rebuilt.are_of_rows = cached.are_of_rows;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_quantified_set(lhs, op, quantifier, &rebuilt, expr_span, ctx);
@@ -13824,7 +13923,8 @@ fn eval_quantified_subquery(
         }
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
-    let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
+    let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
+    in_set.are_of_rows = !constants::is_constant_query(query);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -14074,6 +14174,20 @@ fn eval_bool_with_upsert(
     upsert: Option<UpsertEvalCtx<'_, '_>>,
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<TriBool, SqlError> {
+    let row = choices::Row {
+        scope,
+        src,
+        aliases,
+        ctx,
+        params,
+        context,
+        upsert,
+    };
+    // In a value MySQL evaluates the operands as they stand.
+    let in_order = |left, right| match context {
+        "field list" => (left, right),
+        _ => conditions::constant_first(left, right),
+    };
     match &expr.kind {
         ExprKind::NullLit => Ok(TriBool::Unknown),
         ExprKind::BoolLit(b) => Ok(TriBool::from_bool(*b)),
@@ -14086,6 +14200,7 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
+            let (left, right) = in_order(left, right);
             let l = eval_bool_with_upsert(
                 left,
                 scope,
@@ -14097,7 +14212,7 @@ fn eval_bool_with_upsert(
                 upsert,
                 subq.as_deref_mut(),
             )?;
-            if l == TriBool::False && expr_has_subquery(right) {
+            if l == TriBool::False {
                 return Ok(TriBool::False);
             }
             let r = eval_bool_with_upsert(
@@ -14110,6 +14225,7 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
+            let (left, right) = in_order(left, right);
             let l = eval_bool_with_upsert(
                 left,
                 scope,
@@ -14121,7 +14237,7 @@ fn eval_bool_with_upsert(
                 upsert,
                 subq.as_deref_mut(),
             )?;
-            if l == TriBool::True && expr_has_subquery(right) {
+            if l == TriBool::True {
                 return Ok(TriBool::True);
             }
             let r = eval_bool_with_upsert(
@@ -14133,10 +14249,24 @@ fn eval_bool_with_upsert(
             expr: inner,
             negated,
         } => {
-            let v = eval_expr_with_upsert(
-                inner, scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
-            let is_null = matches!(v, EvalValue::Null);
+            let mut is_null = false;
+            for operand in conditions::nullable_parts(inner).into_iter().flatten() {
+                is_null = is_null
+                    || matches!(
+                        eval_expr_with_upsert(
+                            operand,
+                            scope,
+                            src,
+                            aliases,
+                            ctx,
+                            params,
+                            context,
+                            upsert,
+                            subq.as_deref_mut(),
+                        )?,
+                        EvalValue::Null
+                    );
+            }
             Ok(TriBool::from_bool(if *negated {
                 !is_null
             } else {
@@ -14149,39 +14279,7 @@ fn eval_bool_with_upsert(
             high,
             negated,
         } => {
-            let v = eval_expr_with_upsert(
-                target,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let lo = eval_expr_with_upsert(
-                low,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let hi = eval_expr_with_upsert(
-                high,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let [v, lo, hi] = row.numbers_together([target, low, high], &mut subq)?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14226,17 +14324,6 @@ fn eval_bool_with_upsert(
             list,
             negated,
         } => {
-            let v = eval_expr_with_upsert(
-                target,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14246,6 +14333,9 @@ fn eval_bool_with_upsert(
                         | ExprKind::ConnectionId
                 )
             };
+            let v = row.value(target, subq.as_deref_mut())?;
+            // What a choice is next to a number.
+            let mut number = None;
             // The whole list compares under one collation, aggregated over every operand.
             let coll = if is_numeric_lit(target) && list.iter().all(is_numeric_lit) {
                 Collation::Utf8mb4Bin
@@ -14256,18 +14346,19 @@ fn eval_bool_with_upsert(
             };
             let mut acc = TriBool::False;
             for item in list {
-                let iv = eval_expr_with_upsert(
-                    item,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let eq = equals_item((target, v.clone()), (item, iv), list, coll, ctx, expr.span)?;
+                let iv = match convert::is_plain_number(&v) {
+                    true => row.beside(item, &v, subq.as_deref_mut())?,
+                    false => row.value(item, subq.as_deref_mut())?,
+                };
+                let v = if choices::is_choice(target) && convert::is_plain_number(&iv) {
+                    if number.is_none() {
+                        number = Some(row.beside(target, &iv, subq.as_deref_mut())?);
+                    }
+                    number.clone().unwrap_or(EvalValue::Null)
+                } else {
+                    v.clone()
+                };
+                let eq = equals_item((target, v), (item, iv), list, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {
                     // As in MySQL, the items after it are not evaluated.
@@ -14587,28 +14678,7 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
-            let l = eval_expr_with_upsert(
-                left,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let r = eval_expr_with_upsert(
-                right,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
+            let (l, r) = row.both(left, right, subq.as_deref_mut())?;
             let is_numeric_lit = |e: &Expr<'_>| {
                 matches!(
                     e.kind,
@@ -14627,12 +14697,7 @@ fn eval_bool_with_upsert(
             };
             compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
         }
-        _ => {
-            let value = eval_expr_with_upsert(
-                expr, scope, src, aliases, ctx, params, context, upsert, subq,
-            )?;
-            eval_truth(&convert::literal_number(expr, value), ctx, expr.span)
-        }
+        _ => eval_truth(&row.number(expr, subq)?, ctx, expr.span),
     }
 }
 
@@ -14694,8 +14759,8 @@ fn is_between<'a>(
         return Ok(TriBool::Unknown);
     }
     if matches!(target.kind, ExprKind::Column { .. })
-        && !expr_has_any_column(low)
-        && !expr_has_any_column(high)
+        && !is_of_row(low)
+        && !is_of_row(high)
         && matches!(
             v,
             EvalValue::Int(_)
@@ -14723,9 +14788,9 @@ fn is_between<'a>(
             }
         }
         if kinds.has_number() {
-            v = convert::literal_number(target, v);
-            lo = convert::literal_number(low, lo);
-            hi = convert::literal_number(high, hi);
+            v = convert::operand_number(target, v);
+            lo = convert::operand_number(low, lo);
+            hi = convert::operand_number(high, hi);
         }
         convert::between_operands([&mut v, &mut lo, &mut hi], kinds, ctx, span)?;
     }
@@ -14745,6 +14810,12 @@ fn equals_item<'a>(
 ) -> Result<TriBool, SqlError> {
     if list.len() == 1 {
         return compare_operands((target, v), (item, iv), BinaryOp::Eq, collation, ctx, span);
+    }
+    if matches!(v, EvalValue::Date(_))
+        && matches!(target.kind, ExprKind::Column { .. })
+        && are_number_literals(list)
+    {
+        convert::beside_date(&mut iv);
     }
     convert::beside(target, false, &mut v, &iv);
     // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
@@ -14768,6 +14839,17 @@ fn equals_item<'a>(
     compare_eval_values_collated(&v, &iv, BinaryOp::Eq, collation, ctx, span)
 }
 
+/// Whether an `IN` list has only numbers, which all become dates next to a `DATE` column.
+fn are_number_literals(list: &[Expr<'_>]) -> bool {
+    list.iter()
+        .all(|item| matches!(item.kind, ExprKind::IntLit(_) | ExprKind::DecLit(_)))
+}
+
+/// Whether an operand can have another value for each row.
+fn is_of_row(expr: &Expr<'_>) -> bool {
+    expr_has_any_column(expr) && !constants::is_constant_result(expr)
+}
+
 /// [`convert::beside`] for both operands of a comparison.
 fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
     let temporal = |v: &EvalValue<'_>| {
@@ -14777,15 +14859,40 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
         )
     };
     if temporal(left.1) != temporal(right.1) {
-        if expr_has_any_column(right.0) || is_time_beside_text(left.0, left.1, right.0) {
+        if is_of_row(right.0) || is_time_beside_text(left.0, left.1, right.0) {
             convert::beside_column(left.1, right.1);
         }
-        if expr_has_any_column(left.0) || is_time_beside_text(right.0, right.1, left.0) {
+        if is_of_row(left.0) || is_time_beside_text(right.0, right.1, left.0) {
             convert::beside_column(right.1, left.1);
         }
     }
+    // Next to a column a constant is not read as a `DOUBLE`.
+    let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
+        expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
+    };
+    if !is_exact(left.0, right.0) {
+        convert::read_quietly(left.0, left.1, right.1);
+    }
+    if !is_exact(right.0, left.0) {
+        convert::read_quietly(right.0, right.1, left.1);
+    }
     null_if_no_date(left.0, left.1, right.1);
     null_if_no_date(right.0, right.1, left.1);
+    let is_date_column = |expr: &Expr<'_>, value: &EvalValue<'_>| {
+        matches!(expr.kind, ExprKind::Column { .. }) && matches!(value, EvalValue::Date(_))
+    };
+    if expr_is_deterministic_const(right.0) {
+        if is_date_column(left.0, left.1) {
+            convert::beside_date(right.1);
+        }
+        convert::beside_no_date(left.1, right.1);
+    }
+    if expr_is_deterministic_const(left.0) {
+        if is_date_column(right.0, right.1) {
+            convert::beside_date(left.1);
+        }
+        convert::beside_no_date(right.1, left.1);
+    }
     if matches!(left.1, EvalValue::Bytes(_) | EvalValue::Year(_))
         || matches!(right.1, EvalValue::Bytes(_) | EvalValue::Year(_))
     {
@@ -14912,7 +15019,7 @@ fn number_truth(value: &EvalValue<'_>, span: Span) -> Result<TriBool, SqlError> 
     }))
 }
 
-fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
+pub(crate) fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
     match val {
         Value::Null => EvalValue::Null,
         Value::TinyInt(v) => EvalValue::Int(i128::from(*v)),
@@ -15222,7 +15329,7 @@ fn eval_scalar_func_loosely<'a>(
             }
         }
         ScalarFunc::If => {
-            let cond = convert::literal_number(&args[0], call.value(0)?);
+            let cond = call.number(0)?;
             let is_true = branch_truth(&cond, ctx, args[0].span)?.is_true();
             let chosen = if is_true { 1 } else { 2 };
             let val = call.value(chosen)?;
@@ -16231,7 +16338,7 @@ fn eval_expr_with_upsert<'a>(
                 value, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
             let sql_val = ev.to_sql_value(expr.span)?;
-            ctx.set_user_var(name.as_ref(), sql_val);
+            ctx.set_user_var(name.as_ref(), sql_val)?;
             if matches!(ev, EvalValue::RawStringBytes(_))
                 && let Some(vars) = ctx.file_byte_vars
             {
@@ -16511,8 +16618,7 @@ fn eval_expr_with_upsert<'a>(
         | ExprKind::UnaryNeg(inner)
         | ExprKind::UnaryBinary(inner)
         | ExprKind::Cast { expr: inner, .. } => {
-            let mut value = eval_expr_with_upsert(
-                inner,
+            let row = choices::Row {
                 scope,
                 src,
                 aliases,
@@ -16520,8 +16626,8 @@ fn eval_expr_with_upsert<'a>(
                 params,
                 context,
                 upsert,
-                subq.as_deref_mut(),
-            )?;
+            };
+            let mut value = row.operand_of(expr, inner, subq.as_deref_mut())?;
             if reads_a_string(expr) {
                 value = subq_string_operand(inner, value, scope, aliases, ctx, params, &subq);
             }
@@ -16548,126 +16654,16 @@ fn eval_expr_with_upsert<'a>(
                 TriBool::Unknown => Ok(EvalValue::Null),
             }
         }
-        ExprKind::Case {
-            operand,
-            when_clauses,
-            else_expr,
-        } => {
-            let mut chosen = else_expr.as_deref();
-            if let Some(op_expr) = operand {
-                let op_val = eval_expr_with_upsert(
-                    op_expr,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                if !matches!(op_val, EvalValue::Null) {
-                    for (when_expr, then_expr) in when_clauses {
-                        let w_val = eval_expr_with_upsert(
-                            when_expr,
-                            scope,
-                            src,
-                            aliases,
-                            ctx,
-                            params,
-                            context,
-                            upsert,
-                            subq.as_deref_mut(),
-                        )?;
-                        let coll = resolve_binary_collation(
-                            operand_collation(op_expr, scope, aliases, ctx, params, &mut subq)?,
-                            operand_collation(when_expr, scope, aliases, ctx, params, &mut subq)?,
-                            Some(when_expr.span),
-                        )?
-                        .collation;
-                        let (mut x, mut w_val) = (op_val.clone(), w_val);
-                        // `CASE y WHEN 1` does not read the constant as a year.
-                        convert::beside(op_expr, false, &mut x, &w_val);
-                        convert::beside(when_expr, false, &mut w_val, &x);
-                        if compare_eval_values_collated(
-                            &x,
-                            &w_val,
-                            BinaryOp::Eq,
-                            coll,
-                            ctx,
-                            when_expr.span,
-                        )?
-                        .is_true()
-                        {
-                            chosen = Some(then_expr);
-                            break;
-                        }
-                    }
-                }
-            } else {
-                for (cond_expr, then_expr) in when_clauses {
-                    let truth = if can_be_json(cond_expr) {
-                        let value = eval_expr_with_upsert(
-                            cond_expr,
-                            scope,
-                            src,
-                            aliases,
-                            ctx,
-                            params,
-                            context,
-                            upsert,
-                            subq.as_deref_mut(),
-                        )?;
-                        branch_truth(&value, ctx, cond_expr.span)?
-                    } else {
-                        eval_bool_with_upsert(
-                            cond_expr,
-                            scope,
-                            src,
-                            aliases,
-                            ctx,
-                            params,
-                            context,
-                            upsert,
-                            subq.as_deref_mut(),
-                        )?
-                    };
-                    if truth.is_true() {
-                        chosen = Some(then_expr);
-                        break;
-                    }
-                }
-            }
-            let Some(chosen) = chosen else {
-                return Ok(EvalValue::Null);
-            };
-            let val = eval_expr_with_upsert(
-                chosen,
-                scope,
-                src,
-                aliases,
-                ctx,
-                params,
-                context,
-                upsert,
-                subq.as_deref_mut(),
-            )?;
-            let branches = when_clauses
-                .iter()
-                .map(|(_, then_expr)| then_expr)
-                .chain(else_expr.as_deref());
-            as_result_type(
-                val,
-                chosen,
-                branches,
-                Digits::OfBranch,
-                scope,
-                aliases,
-                ctx,
-                params,
-                &mut subq,
-            )
+        ExprKind::Case { .. } => choices::Row {
+            scope,
+            src,
+            aliases,
+            ctx,
+            params,
+            context,
+            upsert,
         }
+        .choice(expr, subq),
         ExprKind::FuncCall { name, args } => {
             // Outside an upsert, the registry's `VALUES` gives `NULL`.
             if name.eq_ignore_ascii_case("VALUES")
@@ -16726,82 +16722,41 @@ fn eval_expr_with_upsert<'a>(
                     upsert,
                     subq,
                     compiled: None,
+                    memory: None,
                 },
             )
         }
-        ExprKind::Binary { op, left, right } => match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
-                let l = eval_expr_with_upsert(
-                    left,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let r = eval_expr_with_upsert(
-                    right, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
-                let l = convert::literal_number(left, l);
-                eval_arithmetic(*op, l, convert::literal_number(right, r), ctx, expr.span)
+        ExprKind::Binary {
+            op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod),
+            left,
+            right,
+        } => {
+            let row = choices::Row {
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+            };
+            let l = row.number(left, subq.as_deref_mut())?;
+            let r = row.number(right, subq)?;
+            match op {
+                BinaryOp::Div => eval_division(l, r, ctx, expr.span),
+                BinaryOp::Mod => eval_modulo(l, r, ctx, expr.span),
+                op => eval_arithmetic(*op, l, r, ctx, expr.span),
             }
-            BinaryOp::Div => {
-                let l = eval_expr_with_upsert(
-                    left,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let r = eval_expr_with_upsert(
-                    right, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
-                let l = convert::literal_number(left, l);
-                eval_division(l, convert::literal_number(right, r), ctx, expr.span)
+        }
+        ExprKind::Binary { .. } => {
+            match eval_bool_with_upsert(
+                expr, scope, src, aliases, ctx, params, context, upsert, subq,
+            )? {
+                TriBool::True => Ok(EvalValue::Bool(true)),
+                TriBool::False => Ok(EvalValue::Bool(false)),
+                TriBool::Unknown => Ok(EvalValue::Null),
             }
-            BinaryOp::Mod => {
-                let l = eval_expr_with_upsert(
-                    left,
-                    scope,
-                    src,
-                    aliases,
-                    ctx,
-                    params,
-                    context,
-                    upsert,
-                    subq.as_deref_mut(),
-                )?;
-                let r = eval_expr_with_upsert(
-                    right, scope, src, aliases, ctx, params, context, upsert, subq,
-                )?;
-                let l = convert::literal_number(left, l);
-                eval_modulo(l, convert::literal_number(right, r), ctx, expr.span)
-            }
-            BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::NullSafeEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-            | BinaryOp::And
-            | BinaryOp::Or => {
-                match eval_bool_with_upsert(
-                    expr, scope, src, aliases, ctx, params, context, upsert, subq,
-                )? {
-                    TriBool::True => Ok(EvalValue::Bool(true)),
-                    TriBool::False => Ok(EvalValue::Bool(false)),
-                    TriBool::Unknown => Ok(EvalValue::Null),
-                }
-            }
-        },
+        }
         ExprKind::Aggregate {
             func,
             distinct,
@@ -16962,7 +16917,7 @@ fn apply_to_operand<'a>(
             value => value,
         }),
         ExprKind::UnaryNeg(_) => {
-            let value = convert::literal_number(operand, value);
+            let value = convert::operand_number(operand, value);
             match convert::numeric_operand(value, ctx, expr.span)? {
                 // Beyond `BIGINT` on either side the result is a `DECIMAL`, as in MySQL.
                 EvalValue::Int(n) => n
@@ -17016,7 +16971,13 @@ fn apply_to_operand<'a>(
                 | CastType::Double
                 | CastType::Year),
             ..
-        } => cast_number::cast(operand, &value, *target, ctx, expr.span),
+        } => {
+            let value = match target {
+                CastType::Decimal { .. } | CastType::Double => convert::own_number(operand, value),
+                _ => value,
+            };
+            cast_number::cast(operand, &value, *target, ctx, expr.span)
+        }
         ExprKind::Cast { target, .. } => {
             let value = match (value, target) {
                 (value @ EvalValue::Float(_), CastType::Char(_)) => {
@@ -17471,6 +17432,7 @@ fn eval_aggregate(
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
+    let mut memory = memory_charge(ctx);
     match func {
         AggFunc::Stat(stat) => {
             let arg_expr = args.first().expect("the aggregate has an argument");
@@ -17479,17 +17441,8 @@ fn eval_aggregate(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
+                let row = choices::Row::of_group(scope, r, ctx, params);
+                let v = row.argument(arg_expr, subq.as_deref_mut())?;
                 let row = aggregates::state(stat, arg_expr, &v, ctx);
                 aggregates::add(stat, &mut total, row, span)?;
             }
@@ -17519,7 +17472,11 @@ fn eval_aggregate(
                         let coll =
                             operand_collation(arg_expr, scope, None, ctx, params, &mut subq)?
                                 .collation;
-                        seen.insert(GroupKey::with_collation(v, coll));
+                        // The value and its key.
+                        let bytes = 2 * estimate_row_bytes(std::slice::from_ref(&v));
+                        if seen.insert(GroupKey::with_collation(v, coll)) {
+                            memory.add(bytes)?;
+                        }
                     }
                 }
                 Ok(EvalValue::Int(seen.len() as i128))
@@ -17555,17 +17512,8 @@ fn eval_aggregate(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
+                let row = choices::Row::of_group(scope, r, ctx, params);
+                let v = row.argument(arg_expr, subq.as_deref_mut())?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
@@ -17573,7 +17521,10 @@ fn eval_aggregate(
                     let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll =
                         operand_collation(arg_expr, scope, None, ctx, params, &mut subq)?.collation;
-                    s.insert(GroupKey::with_collation(sql_v, coll));
+                    let bytes = 2 * estimate_row_bytes(std::slice::from_ref(&sql_v));
+                    if s.insert(GroupKey::with_collation(sql_v, coll)) {
+                        memory.add(bytes)?;
+                    }
                     continue;
                 }
                 let _ = acc.add_eval(&v, "SUM", ctx, span)?;
@@ -17593,17 +17544,8 @@ fn eval_aggregate(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let v = eval_expr_with_upsert(
-                    arg_expr,
-                    scope,
-                    EvalSource::Row(r),
-                    None,
-                    ctx,
-                    params,
-                    "field list",
-                    None,
-                    subq.as_deref_mut(),
-                )?;
+                let row = choices::Row::of_group(scope, r, ctx, params);
+                let v = row.argument(arg_expr, subq.as_deref_mut())?;
                 if matches!(v, EvalValue::Null) {
                     continue;
                 }
@@ -17611,7 +17553,10 @@ fn eval_aggregate(
                     let sql_v = as_materialized(v).to_sql_value(arg_expr.span)?;
                     let coll =
                         operand_collation(arg_expr, scope, None, ctx, params, &mut subq)?.collation;
-                    s.insert(GroupKey::with_collation(sql_v, coll));
+                    let bytes = 2 * estimate_row_bytes(std::slice::from_ref(&sql_v));
+                    if s.insert(GroupKey::with_collation(sql_v, coll)) {
+                        memory.add(bytes)?;
+                    }
                     continue;
                 }
                 if acc.add_eval(&v, "AVG", ctx, span)? {
@@ -17674,6 +17619,7 @@ fn eval_aggregate(
             }
             let arg_expr = args.first().expect("JSON_ARRAYAGG(expr) has argument");
             let mut items = Vec::with_capacity(group_rows.len());
+            let mut all_bytes = 0;
             for (row_idx, r) in group_rows.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
@@ -17689,8 +17635,13 @@ fn eval_aggregate(
                     None,
                     subq.as_deref_mut(),
                 )?;
+                let bytes = json_bytes(&v);
+                memory.add(bytes)?;
+                all_bytes += bytes;
                 items.push(eval_to_json_value(&v, arg_expr.span)?);
             }
+            // The text, which grows by doubling.
+            memory.add(all_bytes * 2)?;
             let arr = JsonValue::Array(items);
             Ok(EvalValue::Json(Cow::Owned(arr.to_canonical_string())))
         }
@@ -17701,6 +17652,7 @@ fn eval_aggregate(
             let key_expr = &args[0];
             let val_expr = &args[1];
             let mut map = BTreeMap::new();
+            let mut all_bytes = 0;
             for (row_idx, r) in group_rows.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
@@ -17732,9 +17684,13 @@ fn eval_aggregate(
                     None,
                     subq.as_deref_mut(),
                 )?;
+                let bytes = key_str.len() + json_bytes(&vv);
+                memory.add(bytes)?;
+                all_bytes += bytes;
                 let jval = eval_to_json_value(&vv, val_expr.span)?;
                 map.insert(JsonKey(key_str), jval);
             }
+            memory.add(all_bytes * 2)?;
             let obj = JsonValue::Object(map);
             Ok(EvalValue::Json(Cow::Owned(obj.to_canonical_string())))
         }
@@ -17753,6 +17709,10 @@ fn eval_group_concat(
     params: &[Value],
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<EvalValue<'static>, SqlError> {
+    let mut memory = memory_charge(ctx);
+    let max_length = crate::stmt_env::get().group_concat_max_len;
+    // Bytes of `entries`, if they stay in this order and all of them are used.
+    let mut length = 0;
     let mut entries = Vec::with_capacity(group_rows.len());
     let mut distinct_colls = Vec::new();
     if distinct {
@@ -17821,6 +17781,17 @@ fn eval_group_concat(
             )?;
             keys.push(k);
         }
+        if order_by.is_empty() && !distinct {
+            // The rest will be cut off.
+            if length > max_length {
+                continue;
+            }
+            length += item.len();
+        }
+        // Twice, as the result needs it too.
+        let parts_bytes: usize = parts.iter().map(Vec::len).sum();
+        memory
+            .add(item.len() * 2 + parts_bytes + estimate_row_bytes(&keys) + size_of_val(&item))?;
         entries.push((item, parts, keys));
     }
 
@@ -22513,7 +22484,10 @@ fn execute_recursive_cte(
     let rec_branches = &flat_branches[rec_start..];
     let dedup = rec_branches.iter().any(|&(all, _, _)| !all);
     let mut total = if dedup {
-        TotalRows::Unique(UniqueRows::new(column_collations(&final_metas)))
+        TotalRows::Unique(Box::new(UniqueRows::new(
+            column_collations(&final_metas),
+            ctx,
+        )))
     } else {
         TotalRows::All(Vec::new())
     };
@@ -22765,7 +22739,7 @@ fn materialize_ctes_exec(
             if cte.recursive && query_body_references_cte(&cte.query, cte.name.name.as_ref()) {
                 execute_recursive_cte(store, cte, ctx, params, outer_ctx, &scope, depth)?
             } else {
-                let QueryRows { columns, rows, .. } = execute_query_body_inner(
+                let QueryRows { columns, rows, .. } = derived::execute(
                     store,
                     &cte.query,
                     ctx,
@@ -22773,7 +22747,6 @@ fn materialize_ctes_exec(
                     outer_ctx,
                     Some(&scope),
                     depth + 1,
-                    false,
                 )?;
                 let schema = build_cte_schema(cte, &columns)?;
                 (schema, rows)
@@ -23390,17 +23363,9 @@ fn bind_table_ref_exec_unhinted(
                     ),
                     ..ctx
                 };
-                let QueryRows { columns, rows, .. } = execute_query_body_inner(
-                    store,
-                    &body,
-                    view_ctx,
-                    &[],
-                    None,
-                    None,
-                    depth + 1,
-                    false,
-                )
-                .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
+                let QueryRows { columns, rows, .. } =
+                    derived::execute(store, &body, view_ctx, &[], None, None, depth + 1)
+                        .map_err(|e| map_view_expand_err(&view.name, e, Some(name.span)))?;
                 let view_schema = apply_view_column_names(&view, &columns, Some(name.span))?;
                 let bound_alias = tref.alias.as_ref().map_or_else(
                     || name.name.as_ref().to_owned(),
@@ -23466,7 +23431,7 @@ fn bind_table_ref_exec_unhinted(
                     false,
                 ),
             };
-            let QueryRows { columns, rows, .. } = result?;
+            let QueryRows { columns, rows, .. } = derived::as_derived(query_body, result?);
             let schema = schema_from_column_metas(
                 alias_ident.name.as_ref(),
                 &columns,
@@ -23543,7 +23508,7 @@ fn on_clause_scope<'a>(
         coalesced_cols: scope.coalesced_cols.clone(),
         star_layout: scope.star_layout.clone(),
         using_conds: Vec::new(),
-        outer_ref_spans: None,
+        outer_ref_spans: scope.outer_ref_spans.clone(),
         aggregates: Default::default(),
     })
 }
@@ -24242,14 +24207,14 @@ fn expand_select_projection<'a>(
                 span,
             } => {
                 let Some(sc) = scope else {
-                    return Err(no_tables_used(*span));
+                    return Err(no_tables_used(schema.as_ref(), table.as_ref(), *span));
                 };
                 if let (Some(s_ident), Some(t_ident)) = (schema, table) {
                     let Some((_, bt)) = sc.find_table_by_schema_and_name(
                         s_ident.name.as_ref(),
                         t_ident.name.as_ref(),
                     ) else {
-                        return Err(SqlError::unknown_table(
+                        return Err(SqlError::unknown_table_drop(
                             &format!("{}.{}", s_ident.name, t_ident.name),
                             Some(t_ident.span),
                         ));
@@ -24278,7 +24243,7 @@ fn expand_select_projection<'a>(
                         .filter(|t| t.alias.eq_ignore_ascii_case(t_ident.name.as_ref()))
                         .collect();
                     if matching.is_empty() {
-                        return Err(SqlError::unknown_table(
+                        return Err(SqlError::unknown_table_drop(
                             t_ident.name.as_ref(),
                             Some(t_ident.span),
                         ));
@@ -25386,6 +25351,29 @@ fn build_plan<'a>(
             None,
             depth,
         )?;
+        if let ExprKind::SelectRef(item) = g.kind
+            && let ExpandedSelectKind::Expr(selected) = expanded[item].kind
+            && scope.aggregates_in(|| {
+                validate_expr_full(
+                    selected,
+                    Some(&scope),
+                    None,
+                    Some(store),
+                    outer,
+                    ctes,
+                    ctx,
+                    params,
+                    "field list",
+                    true,
+                    true,
+                    None,
+                    depth,
+                )
+            })?
+        {
+            let name = &expanded[item].alias_name;
+            return Err(SqlError::cannot_group_on(name, Some(g.span)));
+        }
     }
     if let Some(ref h) = stmt.having {
         validate_expr_full(
@@ -25404,22 +25392,39 @@ fn build_plan<'a>(
             depth,
         )?;
     }
-    for ob in &stmt.order_by {
-        validate_expr_full(
-            &ob.expr,
-            Some(&scope),
-            Some(&aliases),
-            Some(store),
-            outer,
-            ctes,
-            ctx,
-            params,
-            "order clause",
-            true,
-            true,
-            None,
-            depth,
-        )?;
+    let has_own_agg = |e: &Expr<'_>| outer_aggregates::has_own(e, Some(&scope), outer);
+    let has_agg_in_select = expanded.iter().any(|it| match it.kind {
+        ExpandedSelectKind::Expr(e) => has_own_agg(e),
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
+    });
+    let has_agg_in_having = stmt.having.as_ref().is_some_and(has_own_agg);
+    let is_aggregated = !stmt.group_by.is_empty()
+        || has_agg_in_select
+        || has_agg_in_having
+        || scope.aggregates_in_subquery();
+    for (i, ob) in stmt.order_by.iter().enumerate() {
+        let aggregates_in_subquery = scope.aggregates_in(|| {
+            validate_expr_full(
+                &ob.expr,
+                Some(&scope),
+                Some(&aliases),
+                Some(store),
+                outer,
+                ctes,
+                ctx,
+                params,
+                "order clause",
+                true,
+                true,
+                None,
+                depth,
+            )
+        })?;
+        if !is_aggregated
+            && (aggregates_in_subquery || has_own_agg(&ob.expr) && !expr_has_window(&ob.expr))
+        {
+            return Err(SqlError::aggregate_in_order(i + 1, Some(ob.expr.span)));
+        }
     }
 
     let needed = collect_all_needed_cols(stmt, expanded, &scope);
@@ -25498,12 +25503,6 @@ fn build_plan<'a>(
         }
     }
 
-    let has_own_agg = |e: &Expr<'_>| outer_aggregates::has_own(e, Some(&scope), outer);
-    let has_agg_in_select = expanded.iter().any(|it| match it.kind {
-        ExpandedSelectKind::Expr(e) => has_own_agg(e),
-        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
-    });
-    let has_agg_in_having = stmt.having.as_ref().is_some_and(has_own_agg);
     let has_agg_in_order = stmt.order_by.iter().any(|ob| has_own_agg(&ob.expr));
     let has_group_or_agg = !stmt.group_by.is_empty()
         || has_agg_in_select
@@ -25676,7 +25675,10 @@ fn infer_select_columns(
         return Ok(json_table::columns(table));
     }
     if stmt.rollup {
-        let stmt = &*rollup::expand_wildcards(store, stmt, ctx, params, outer, ctes, depth)?;
+        let stmt = &*rollup::resolve_names(store, stmt, ctx, params, outer, ctes, depth)?;
+        if let Some(query) = rollup::below_windows(stmt, outer.is_some())? {
+            return infer_select_columns(store, &query, ctx, params, outer, ctes, depth);
+        }
         let detail = rollup::detail_level(stmt)?;
         let mut columns = infer_select_columns(store, &detail, ctx, params, outer, ctes, depth)?;
         rollup::mark_nullable(
@@ -25716,14 +25718,14 @@ fn infer_select_columns(
                 span,
             } => {
                 let Some(sc) = scope_ref else {
-                    return Err(no_tables_used(*span));
+                    return Err(no_tables_used(schema.as_ref(), table.as_ref(), *span));
                 };
                 if let (Some(s_ident), Some(t_ident)) = (schema, table) {
                     let Some((_, bt)) = sc.find_table_by_schema_and_name(
                         s_ident.name.as_ref(),
                         t_ident.name.as_ref(),
                     ) else {
-                        return Err(SqlError::unknown_table(
+                        return Err(SqlError::unknown_table_drop(
                             &format!("{}.{}", s_ident.name, t_ident.name),
                             Some(t_ident.span),
                         ));
@@ -25750,7 +25752,7 @@ fn infer_select_columns(
                         .filter(|t| t.alias.eq_ignore_ascii_case(t_ident.name.as_ref()))
                         .collect();
                     if matching.is_empty() {
-                        return Err(SqlError::unknown_table(
+                        return Err(SqlError::unknown_table_drop(
                             t_ident.name.as_ref(),
                             Some(t_ident.span),
                         ));
@@ -26208,7 +26210,10 @@ fn validate_select_inner(
         return Ok(json_table::columns(table));
     }
     if stmt.rollup {
-        let stmt = &*rollup::expand_wildcards(store, stmt, ctx, params, outer, ctes, depth)?;
+        let stmt = &*rollup::resolve_names(store, stmt, ctx, params, outer, ctes, depth)?;
+        if let Some(query) = rollup::below_windows(stmt, outer.is_some())? {
+            return validate_select_inner(store, &query, ctx, params, outer, ctes, depth);
+        }
         let detail = rollup::detail_level(stmt)?;
         let mut columns = validate_select_inner(store, &detail, ctx, params, outer, ctes, depth)?;
         rollup::mark_nullable(
@@ -27409,7 +27414,7 @@ fn apply_set_op_step(
     }
     let max_bytes = ctx.spill_arena.map(|_| ctx.config.tmp_table_size);
     if op == SetOpKind::Union {
-        let mut unique = UniqueRows::new(column_collations(output_cols));
+        let mut unique = UniqueRows::new(column_collations(output_cols), ctx);
         let mut bytes = 0usize;
         let mut rows = left.into_iter().chain(right);
         for (i, row) in rows.by_ref().enumerate() {
@@ -28077,8 +28082,7 @@ fn lateral_rows(
     {
         return json_table_rows(store, table, stmt, ctx, params, Some(outer), ctes, depth);
     }
-    let found =
-        execute_query_body_inner(store, query, ctx, params, Some(outer), ctes, depth, false)?;
+    let found = derived::execute(store, query, ctx, params, Some(outer), ctes, depth)?;
     Ok(found.rows)
 }
 
@@ -28316,18 +28320,14 @@ fn execute_select_once(
                 cache: &mut subq_cache,
                 uncorrelated: &uncorrelated,
             };
-            eval_bool_with_upsert(
-                w,
-                None,
-                EvalSource::None,
-                None,
+            (Conditions {
+                scope: None,
+                aliases: None,
                 ctx,
                 params,
-                "where clause",
-                None,
-                Some(&mut sq),
-            )?
-            .is_true()
+                context: "where clause",
+            })
+            .are_met(w, EvalSource::None, Some(&mut sq))?
         } else {
             true
         };
@@ -28380,18 +28380,14 @@ fn execute_select_once(
                 cache: &mut subq_cache,
                 uncorrelated: &uncorrelated,
             };
-            let passed = eval_bool_with_upsert(
-                h,
-                None,
-                base_src.into_eval_source(),
-                Some(&aliases),
+            let passed = (Conditions {
+                scope: None,
+                aliases: Some(&aliases),
                 ctx,
                 params,
-                "having clause",
-                None,
-                Some(&mut sq),
-            )?
-            .is_true();
+                context: "having clause",
+            })
+            .are_met(h, base_src.into_eval_source(), Some(&mut sq))?;
             if let Some(tel) = telemetry.as_deref_mut() {
                 tel.having_filter = Some(OpTiming::from_elapsed(
                     t_hav.map_or(Duration::ZERO, |s| s.elapsed()),
@@ -28458,6 +28454,7 @@ fn execute_select_once(
             base_src.into_eval_source()
         };
 
+        let mut memory = memory_charge(ctx);
         let mut row = Vec::with_capacity(expanded.len());
         for item in &expanded {
             let val = match item.kind {
@@ -28485,6 +28482,7 @@ fn execute_select_once(
                     unreachable!()
                 }
             };
+            memory.add(estimate_row_bytes(std::slice::from_ref(&val)))?;
             row.push(val);
         }
         let mut rows = vec![row];
@@ -29030,6 +29028,9 @@ fn execute_select_once(
                 base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
                 ctx,
             )?;
+            let mut memory = memory_charge(ctx);
+            memory.rows(&combined_rows)?;
+            _joined_memory = Some(memory);
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
                 tel.base_scan =
                     OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
@@ -29054,18 +29055,14 @@ fn execute_select_once(
                         cache: &mut subq_cache,
                         uncorrelated: &uncorrelated,
                     };
-                    if !eval_bool_with_upsert(
-                        term,
-                        Some(&plan.scope),
-                        EvalSource::Row(&row),
-                        None,
+                    if !(Conditions {
+                        scope: Some(&plan.scope),
+                        aliases: None,
                         ctx,
                         params,
-                        "where clause",
-                        None,
-                        Some(&mut sq),
-                    )?
-                    .is_true()
+                        context: "where clause",
+                    })
+                    .are_met(term, EvalSource::Row(&row), Some(&mut sq))?
                     {
                         keep = false;
                         break;
@@ -29283,6 +29280,8 @@ fn execute_select_once(
     let aggregates = aggregates.as_ref();
 
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    // Counts `rows_with_keys`.
+    let mut result_memory = memory_charge(ctx);
     let has_win_order_key: bool;
 
     if plan.has_group_or_agg {
@@ -29436,18 +29435,14 @@ fn execute_select_once(
                         cache: &mut subq_cache,
                         uncorrelated: &uncorrelated,
                     };
-                    if !eval_bool_with_upsert(
-                        h,
-                        Some(&plan.scope),
-                        src,
-                        Some(&aliases),
+                    if !(Conditions {
+                        scope: Some(&plan.scope),
+                        aliases: Some(&aliases),
                         ctx,
                         params,
-                        "having clause",
-                        None,
-                        Some(&mut sq),
-                    )?
-                    .is_true()
+                        context: "having clause",
+                    })
+                    .are_met(h, src, Some(&mut sq))?
                     {
                         continue;
                     }
@@ -29630,6 +29625,7 @@ fn execute_select_once(
                     Some(&mut sq),
                 )?
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     } else {
@@ -29651,18 +29647,14 @@ fn execute_select_once(
                         cache: &mut subq_cache,
                         uncorrelated: &uncorrelated,
                     };
-                    if !eval_bool_with_upsert(
-                        h,
-                        Some(&plan.scope),
-                        src,
-                        Some(&aliases),
+                    if !(Conditions {
+                        scope: Some(&plan.scope),
+                        aliases: Some(&aliases),
                         ctx,
                         params,
-                        "having clause",
-                        None,
-                        Some(&mut sq),
-                    )?
-                    .is_true()
+                        context: "having clause",
+                    })
+                    .are_met(h, src, Some(&mut sq))?
                     {
                         continue;
                     }
@@ -29702,18 +29694,14 @@ fn execute_select_once(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                if eval_bool_with_upsert(
-                    h,
-                    Some(&plan.scope),
-                    src,
-                    Some(&aliases),
+                if (Conditions {
+                    scope: Some(&plan.scope),
+                    aliases: Some(&aliases),
                     ctx,
                     params,
-                    "having clause",
-                    None,
-                    Some(&mut sq),
-                )?
-                .is_true()
+                    context: "having clause",
+                })
+                .are_met(h, src, Some(&mut sq))?
                 {
                     kept.push(row);
                 }
@@ -29786,14 +29774,16 @@ fn execute_select_once(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                rows.push(eval_expanded_row(
+                let row = eval_expanded_row(
                     &expanded,
                     &plan.scope,
                     EvalSource::Row(row),
                     ctx,
                     params,
                     Some(&mut sq),
-                )?);
+                )?;
+                result_memory.add(estimate_row_bytes(&row))?;
+                rows.push(row);
             }
             if let Some(tel) = telemetry {
                 tel.total_output_rows = rows.len() as u64;
@@ -29904,6 +29894,7 @@ fn execute_select_once(
             } else {
                 Vec::new()
             };
+            result_memory.add(estimate_row_bytes(&proj) + estimate_row_bytes(&sort_keys))?;
             rows_with_keys.push((proj, sort_keys));
         }
     }
@@ -31593,6 +31584,7 @@ fn evaluate_windows<'a>(
     }
 
     let n = sources.len();
+    let mut memory = memory_charge(ctx);
     let mut values: HashMap<usize, Vec<Value>> = HashMap::with_capacity(win_exprs.len());
     let mut last_order: Option<Vec<usize>> = None;
 
@@ -32612,6 +32604,7 @@ fn evaluate_windows<'a>(
         for value in &mut out_vals {
             *value = window_value(std::mem::replace(value, Value::Null));
         }
+        memory.add(estimate_row_bytes(&out_vals))?;
         values.insert(expr_ptr_key(win_expr), out_vals);
         if has_win_order {
             last_order = Some(order);
@@ -36552,6 +36545,8 @@ pub(crate) enum DeterministicExprContext<'a> {
         name: &'a str,
         /// The column whose definition contains the constraint.
         only_column: Option<&'a str>,
+        /// Whether `ALTER TABLE` adds it, which has another error for an unknown column.
+        altered: bool,
     },
     /// The name of the column.
     Default(&'a str),
@@ -36611,6 +36606,7 @@ impl DeterministicExprContext<'_> {
             ]
             .iter()
             .any(|f| f.eq_ignore_ascii_case(name)),
+            Self::Check { .. } if name.eq_ignore_ascii_case("DEFAULT") => true,
             // With an argument its result depends on the time zone of the session.
             _ if name.eq_ignore_ascii_case("UNIX_TIMESTAMP") => false,
             _ => !is_nondeterministic_func_name(name, arg_count),
@@ -36696,6 +36692,19 @@ impl DeterministicExprContext<'_> {
             Self::GeneratedCol(_) => "generated column function",
             Self::FunctionalIndex(_) => "functional index",
             Self::Default(_) => "default value expression",
+            Self::Check {
+                name,
+                only_column: Some(_),
+                ..
+            } => return SqlError::column_check_references_other(name, Some(span)),
+            Self::Check {
+                name,
+                altered: true,
+                ..
+            } => {
+                let clause = format!("check constraint {name} expression");
+                return SqlError::unknown_column(column, &clause, Some(span));
+            }
             Self::Check { name, .. } => {
                 return SqlError::new(
                     ErrorCategory::UnknownColumn,
@@ -36710,8 +36719,8 @@ impl DeterministicExprContext<'_> {
     }
 }
 
-/// Shared validator for the expressions of a table definition. `CHECK` constraints may read an
-/// `AUTO_INCREMENT` column, which MySQL refuses. Without a schema columns are not looked up.
+/// Shared validator for the expressions of a table definition. Without a schema columns are not
+/// looked up.
 /// Returns deduplicated column indices referenced by `expr`.
 pub(crate) fn validate_deterministic_expr(
     expr: &Expr<'_>,
@@ -36816,6 +36825,7 @@ pub(crate) fn validate_deterministic_expr(
                     DeterministicExprContext::Check {
                         name,
                         only_column: Some(only),
+                        ..
                     } if !column.name.eq_ignore_ascii_case(only) => {
                         return Err(SqlError::column_check_references_other(
                             name,
@@ -37623,7 +37633,7 @@ pub(crate) fn infer_functional_index_expr_type(
                     Ok(mk(ColumnType::Text, default_coercible))
                 }
             }
-            ExprKind::Cast { expr: _, target } => match target {
+            ExprKind::Cast { expr: arg, target } => match target {
                 CastType::Signed => Ok(mk(ColumnType::BigInt, numeric)),
                 CastType::Unsigned => Ok(mk(ColumnType::BigIntUnsigned, numeric)),
                 CastType::Decimal { precision, scale } => Ok(mk(
@@ -37635,7 +37645,14 @@ pub(crate) fn infer_functional_index_expr_type(
                 )),
                 CastType::Year => Ok(mk(ColumnType::Year, numeric)),
                 CastType::Char(Some(n)) => Ok(mk(ColumnType::Varchar(*n), default_coercible)),
-                CastType::Char(None) => Ok(mk(ColumnType::Text, default_coercible)),
+                CastType::Char(None) => {
+                    let arg = infer(arg, schema)?;
+                    let ty = match bounded_char_width(arg.ty, arg.enum_width) {
+                        Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
+                        None => ColumnType::Text,
+                    };
+                    Ok(mk(ty, default_coercible))
+                }
                 CastType::Binary(Some(n)) => Ok(mk(
                     ColumnType::VarBinary(*n),
                     DerivedCollation {
@@ -37740,10 +37757,10 @@ pub(crate) fn infer_functional_index_expr_type(
                             .map(|a| infer(a, schema))
                             .transpose()?
                             .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
-                        // Unicode case folding can expand chars up to 3x (e.g., 'ß' -> 'SS', 'ﬃ' -> 'FFI').
+                        // Each character becomes one character.
                         let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
-                                ColumnType::Varchar(n.saturating_mul(3).clamp(1, 65_535))
+                                ColumnType::Varchar(n)
                             }
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
@@ -37756,11 +37773,64 @@ pub(crate) fn infer_functional_index_expr_type(
                             .map(|a| infer(a, schema))
                             .transpose()?
                             .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
-                        let out_t = match inf.ty {
-                            InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
+                        let count = match args.get(1).map(|a| &a.kind) {
+                            Some(ExprKind::IntLit(k)) => u32::try_from(*k).ok(),
+                            _ => None,
+                        };
+                        let text = bounded_char_width(inf.ty, inf.enum_width);
+                        let width = match upper.as_str() {
+                            "LPAD" | "RPAD" => count,
+                            "REPEAT" => text.zip(count).map(|(n, k)| n.saturating_mul(k)),
+                            _ => {
+                                let width_of = |i: usize| match args.get(i) {
+                                    Some(a) => infer(a, schema)
+                                        .map(|arg| bounded_char_width(arg.ty, arg.enum_width)),
+                                    None => Ok(None),
+                                };
+                                let (from, to) = (width_of(1)?, width_of(2)?);
+                                text.zip(from).zip(to).map(|((n, from), to)| {
+                                    let found = n.checked_div(from).unwrap_or(0);
+                                    n.saturating_add(found.saturating_mul(to.saturating_sub(from)))
+                                })
+                            }
+                        };
+                        let out_t = match (inf.ty, width) {
+                            (InferType::Concrete(bt), _) if is_binary_type(bt) => ColumnType::Blob,
+                            (_, Some(n)) => ColumnType::Varchar(n.clamp(1, 65_535)),
                             _ => ColumnType::Text,
                         };
                         Ok(mk(out_t, inf.coll))
+                    }
+                    "HEX" => {
+                        let inf = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                        let digits = match inf.ty {
+                            InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
+                                Some(n.saturating_mul(8))
+                            }
+                            InferType::Concrete(
+                                ColumnType::Binary(n) | ColumnType::VarBinary(n),
+                            ) => Some(n.saturating_mul(2)),
+                            _ => bounded_char_width(inf.ty, inf.enum_width)
+                                .map(|n| n.saturating_mul(2).max(16)),
+                        };
+                        let out_t = match digits {
+                            Some(n) => ColumnType::Varchar(n.clamp(1, 65_535)),
+                            None => ColumnType::Text,
+                        };
+                        Ok(mk(out_t, default_coercible))
+                    }
+                    "MD5" | "SHA1" | "SHA2" | "JSON_TYPE" => {
+                        let length = match upper.as_str() {
+                            "MD5" => 32,
+                            "SHA1" => 40,
+                            "SHA2" => 128,
+                            _ => 17,
+                        };
+                        Ok(mk(ColumnType::Varchar(length), default_coercible))
                     }
                     "LEFT" | "RIGHT" | "SUBSTRING" | "SUBSTR" | "MID" => {
                         let inf = args
@@ -37944,8 +38014,7 @@ pub(crate) fn infer_functional_index_expr_type(
                         };
                         Ok(mk(out_t, numeric))
                     }
-                    "JSON_UNQUOTE" | "JSON_TYPE" | "HEX" | "MD5" | "SHA1" | "SHA2"
-                    | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
+                    "JSON_UNQUOTE" | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
                     "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
                     | "BIT_LENGTH" | "LOCATE" | "INSTR" | "POSITION" | "ASCII" | "ORD" | "SIGN"
                     | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"
@@ -39108,19 +39177,32 @@ fn collect_select_wildcard_rewrites(
 
 /// Validates a `CHECK` constraint expression against `schema` under the creator's SQL mode,
 /// returning the canonicalized (`no_backslash_escapes = false`) SQL string for storage.
-pub fn validate_check_constraint_expr(
+fn validate_check_constraint_expr(
     constraint_name: &str,
     expr_sql: &str,
     schema: &TableSchema,
     ctx: EvalCtx<'_>,
     single_col_only: Option<&str>,
+    altered: bool,
 ) -> Result<String, SqlError> {
     let expr = parse_expr_standalone(expr_sql, ctx.config)?;
     let check = DeterministicExprContext::Check {
         name: constraint_name,
         only_column: single_col_only,
+        altered,
     };
-    validate_deterministic_expr(&expr, Some(schema), &check)?;
+    if !checks::is_condition(&expr) {
+        return Err(checks::not_a_condition(constraint_name));
+    }
+    // What a check cannot contain comes before the columns.
+    validate_deterministic_expr(&expr, None, &check)?;
+    let read = validate_deterministic_expr(&expr, Some(schema), &check)?;
+    if read
+        .iter()
+        .any(|&column| schema.columns[column].auto_increment)
+    {
+        return Err(checks::reads_auto_increment(constraint_name));
+    }
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
     let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
     let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
@@ -39155,6 +39237,7 @@ pub fn validate_stored_check_constraint_expr(
     let check = DeterministicExprContext::Check {
         name: constraint_name,
         only_column: None,
+        altered: false,
     };
     validate_deterministic_expr(&expr, Some(schema), &check)?;
     validate_single_table_expr(&expr, Some(schema), canonical_ctx, &[], "check constraint")?;
@@ -39186,7 +39269,7 @@ pub fn eval_check_constraints(
     };
     let canonical_ctx = EvalCtx { config, ..ctx };
     let scope = stored_exprs::row_scope(None, schema, None);
-    for chk in &schema.check_constraints {
+    for chk in schema.check_constraints.iter().filter(|chk| chk.enforced) {
         let expr = stored_exprs::parsed(&chk.expr_sql)?;
         let res = eval_bool_inner(
             &expr,

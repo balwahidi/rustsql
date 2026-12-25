@@ -646,6 +646,7 @@ fn decode_row_for_schema(bytes: &[u8], schema: &TableSchema) -> Result<Vec<Value
     if schema.has_virtual_column() {
         crate::exec::materialize_virtual_columns_storage(schema, &mut row, None)?;
     }
+    crate::memory::row_was_read(&row)?;
     Ok(row)
 }
 
@@ -671,6 +672,7 @@ fn decode_row_projected_for_schema(
     if schema.has_virtual_column() {
         crate::exec::materialize_virtual_columns_storage(schema, &mut row, needed_mask)?;
     }
+    crate::memory::row_was_read(&row)?;
     Ok(Some(row))
 }
 
@@ -881,6 +883,8 @@ pub struct PersistentStore {
     staged: VecDeque<StagedTx>,
     staged_pages: HashMap<u32, PageRef>,
     staged_epoch: u64,
+    /// How many commits were staged since the store was opened.
+    staged_commits: u64,
     wal: Arc<WalCoordinator>,
     write_gate: Arc<WriteGate>,
     halted_error: Option<String>,
@@ -1360,6 +1364,7 @@ impl PersistentStore {
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
+            staged_commits: 0,
             wal,
             write_gate,
             halted_error: None,
@@ -1405,6 +1410,7 @@ impl PersistentStore {
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: self.staged_epoch,
+            staged_commits: self.staged_commits,
             wal: Arc::clone(&self.wal),
             write_gate: Arc::clone(&self.write_gate),
             halted_error: None,
@@ -1466,6 +1472,7 @@ impl PersistentStore {
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
+            staged_commits: 0,
             wal,
             write_gate,
             halted_error: None,
@@ -1585,6 +1592,12 @@ impl PersistentStore {
 
     pub fn staged_epoch(&self) -> u64 {
         self.staged_epoch
+    }
+
+    /// How many commits were staged since the store was opened. An overlay is only good for as long
+    /// as this stays the same.
+    pub fn staged_commits(&self) -> u64 {
+        self.staged_commits
     }
 
     pub fn has_staged_commits(&self) -> bool {
@@ -4684,34 +4697,7 @@ impl PersistentStore {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{old_key}'"),
             })?;
-        entry.schema.name = new_display_name.to_owned();
-        for chk in &mut entry.schema.check_constraints {
-            chk.expr_sql = crate::exec::rewrite_check_constraint_table(
-                &chk.expr_sql,
-                &old_display,
-                new_display_name,
-            );
-        }
-        for col in &mut entry.schema.columns {
-            if let Some(ref mut g) = col.generated {
-                g.expr_sql = crate::exec::rewrite_check_constraint_table(
-                    &g.expr_sql,
-                    &old_display,
-                    new_display_name,
-                );
-            }
-        }
-        for idx in &mut entry.schema.indexes {
-            for part in &mut idx.key_parts {
-                if let IndexKeyPart::Expr { expr_sql, .. } = part {
-                    *expr_sql = crate::exec::rewrite_check_constraint_table(
-                        expr_sql,
-                        &old_display,
-                        new_display_name,
-                    );
-                }
-            }
-        }
+        crate::exec::rename_table(&mut entry.schema, new_display_name);
         // If moving across databases, adjust outgoing FKs on the moved table so their parent
         // database resolution remains exact before updating incoming FKs across all tables.
         if !old_db.eq_ignore_ascii_case(&new_db) {
@@ -4818,26 +4804,6 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Attaches a validated `CHECK` constraint to `table_name` inside `overlay`.
-    pub fn alter_table_add_check_in_tx(
-        &mut self,
-        overlay: &mut TxOverlay,
-        table_name: &str,
-        check: CheckConstraintDef,
-    ) -> Result<(), StorageError> {
-        let entry = Arc::make_mut(&mut overlay.staged_entries)
-            .get_mut(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?;
-        entry.schema.check_constraints.push(check);
-        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
-        overlay.catalog_dirty = true;
-        self.persist_catalog_in_tx(overlay)?;
-        Ok(())
-    }
-
     /// Replaces the catalog entry of `table_name` where no stored row or index changes.
     pub fn alter_table_replace_schema_in_tx(
         &mut self,
@@ -4852,26 +4818,6 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
         entry.schema = schema;
-        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
-        overlay.catalog_dirty = true;
-        self.persist_catalog_in_tx(overlay)?;
-        Ok(())
-    }
-
-    /// Drops `CHECK` constraint at `chk_pos` from `table_name` inside `overlay`.
-    pub fn alter_table_drop_check_in_tx(
-        &mut self,
-        overlay: &mut TxOverlay,
-        table_name: &str,
-        chk_pos: usize,
-    ) -> Result<(), StorageError> {
-        let entry = Arc::make_mut(&mut overlay.staged_entries)
-            .get_mut(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?;
-        entry.schema.check_constraints.remove(chk_pos);
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -5119,34 +5065,7 @@ impl PersistentStore {
             let new_db = new_db_ref.to_owned();
             let new_display = new_disp_ref.to_owned();
             if let Some(mut entry) = entries_mut.remove(old_key) {
-                entry.schema.name = new_display.clone();
-                for chk in &mut entry.schema.check_constraints {
-                    chk.expr_sql = crate::exec::rewrite_check_constraint_table(
-                        &chk.expr_sql,
-                        &old_display,
-                        &new_display,
-                    );
-                }
-                for col in &mut entry.schema.columns {
-                    if let Some(ref mut g) = col.generated {
-                        g.expr_sql = crate::exec::rewrite_check_constraint_table(
-                            &g.expr_sql,
-                            &old_display,
-                            &new_display,
-                        );
-                    }
-                }
-                for idx in &mut entry.schema.indexes {
-                    for part in &mut idx.key_parts {
-                        if let IndexKeyPart::Expr { expr_sql, .. } = part {
-                            *expr_sql = crate::exec::rewrite_check_constraint_table(
-                                expr_sql,
-                                &old_display,
-                                &new_display,
-                            );
-                        }
-                    }
-                }
+                crate::exec::rename_table(&mut entry.schema, &new_display);
                 if !old_db.eq_ignore_ascii_case(&new_db) {
                     if table_has_triggers_in_map(
                         &overlay.staged_triggers,
@@ -5971,6 +5890,7 @@ impl PersistentStore {
             self.fpi_logged_pages.insert(*pid);
             self.staged_pages.insert(*pid, Arc::clone(img));
         }
+        self.staged_commits += 1;
         self.staged.push_back(StagedTx {
             commit_lsn: enq.commit_lsn,
             dirty_pages: enq.stamped_pages,
@@ -6803,12 +6723,12 @@ fn scan_rows_with_pager<P: PageAccess + ?Sized>(
         }
         Ok(out)
     } else {
-        let raw_entries = BTree::scan_all(pager, entry.root_page_id)?;
-        let mut out = Vec::with_capacity(raw_entries.len());
-        for (key, val_bytes) in raw_entries {
-            let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
-            out.push((key, row));
-        }
+        let mut out = Vec::new();
+        let visit = |key: &[u8], bytes: &[u8]| {
+            out.push((key.to_vec(), decode_row_for_schema(bytes, &entry.schema)?));
+            Ok(true)
+        };
+        BTree::visit_range(pager, entry.root_page_id, None, true, None, true, visit)?;
         Ok(out)
     }
 }
@@ -8576,7 +8496,7 @@ fn encode_catalog_with_revision(
         let col_count = entry.schema.columns.len();
         out.extend_from_slice(&(col_count as u16).to_le_bytes());
         for i in 0..col_count {
-            match entry.schema.column_default(i) {
+            match entry.schema.stored_default(i) {
                 None => out.push(DEF_TAG_NONE),
                 Some(Value::Null) => out.push(DEF_TAG_NULL),
                 Some(Value::Int(v)) => {
@@ -9413,6 +9333,7 @@ fn decode_catalog(
                 check_constraints.push(CheckConstraintDef {
                     name: cname,
                     expr_sql,
+                    enforced: true,
                 });
             }
         }
@@ -9429,7 +9350,7 @@ fn decode_catalog(
             Collation::Utf8mb4Bin
         };
 
-        let schema = TableSchema {
+        let mut schema = TableSchema {
             name: name.clone(),
             columns,
             pk_index,
@@ -9441,6 +9362,7 @@ fn decode_catalog(
             default_collation,
             extra: None,
         };
+        schema.sort_checks();
         if entries
             .insert(
                 storage_key.clone(),
@@ -10150,6 +10072,7 @@ mod tests {
             check_constraints: vec![CheckConstraintDef {
                 name: "orders_chk_1".to_owned(),
                 expr_sql: "active >= 0".to_owned(),
+                enforced: true,
             }],
             default_collation: Collation::Utf8mb4Bin,
             extra: None,

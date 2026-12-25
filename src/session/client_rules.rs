@@ -87,6 +87,10 @@ impl Session {
             env.tz_offset_us = 0;
         }
         let guard = stmt_env::enter(env);
+        let memory = self.config.memory.clone();
+        let _memory = crate::memory::enter(&memory, self.config.max_spill_bytes);
+        // The client has the last one, or does not want it any more.
+        memory.result_is_gone();
         let _temporary = self.enter_temporary()?;
         stmt_env::take_warnings();
         let result = if stmt.rewrites_table {
@@ -95,20 +99,26 @@ impl Session {
             self.convert_buffered_rows().and_then(|()| run(self))
         };
         drop(guard);
+        let variables = crate::exec::variable_bytes(&self.user_vars.borrow());
+        if variables != memory.variable_bytes() {
+            // Big ones have been counted when they were set.
+            let _ = memory.hold_variables(variables);
+        }
         self.collect_env_warnings();
         result
     }
 
     pub(super) fn collect_env_warnings(&mut self) {
-        self.last_warnings.extend(
-            stmt_env::take_warnings()
-                .into_iter()
-                .map(|(code, message)| WarningEntry {
-                    level: "Warning",
-                    code,
-                    message,
-                }),
-        );
+        self.last_warnings
+            .extend(
+                stmt_env::take_warnings()
+                    .into_iter()
+                    .map(|(level, code, message)| WarningEntry {
+                        level,
+                        code,
+                        message,
+                    }),
+            );
     }
 
     /// Applies the transaction characteristics in force and refuses writes in a `READ ONLY`

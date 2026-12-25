@@ -433,27 +433,25 @@ fn generated_columns_errors_and_dml_enforcement() {
         Value::Int(14)
     );
 
-    // LOAD DATA: omitting generated col works; explicit target or SET fails with 3105.
+    // LOAD DATA: without a column list the file has a value for the generated column too, and that
+    // one does not matter, nor does one in SET.
     let csv_path = import_dir.path().join("gen_load.csv");
+    let load = "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ','";
     fs::write(&csv_path, "3,11\n").unwrap();
-    exec_ok(
-        &mut s,
-        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ','",
-    );
-    assert_eq!(
-        query_scalar(&mut s, "SELECT b FROM g WHERE id = 3"),
-        Value::Int(22)
-    );
-    assert_err_code(
-        &mut s,
-        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ',' (id, a, b)",
-        3105,
-    );
-    assert_err_code(
-        &mut s,
-        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ',' (id, a) SET b = 99",
-        3105,
-    );
+    assert_err_code(&mut s, load, 1261);
+    for (id, line, columns) in [
+        (3, "3,11\n", " (id, a)"),
+        (4, "4,11,5\n", ""),
+        (5, "5,11,5\n", " (id, a, b)"),
+        (6, "6,11\n", " (id, a) SET b = 99"),
+    ] {
+        fs::write(&csv_path, line).unwrap();
+        exec_ok(&mut s, &format!("{load}{columns}"));
+        assert_eq!(
+            query_scalar(&mut s, &format!("SELECT b FROM g WHERE id = {id}")),
+            Value::Int(22)
+        );
+    }
 
     // 3108: DROP COLUMN with dependent generated column.
     assert_err_code(&mut s, "ALTER TABLE g DROP COLUMN a", 3108);
@@ -495,15 +493,22 @@ fn generated_columns_alter_fk_cascade_and_dump_import() {
             Value::Int(45)
         );
 
-        // ALTER TABLE RENAME COLUMN & CHANGE COLUMN rewrite generated col expressions.
-        exec_ok(&mut s, "ALTER TABLE c RENAME COLUMN pid TO parent_id");
-        exec_ok(
+        // MySQL 8.4 refuses to rename a column that a generated column reads.
+        assert_err_code(&mut s, "ALTER TABLE c RENAME COLUMN pid TO parent_id", 3108);
+        assert_err_code(
             &mut s,
-            "ALTER TABLE c ADD COLUMN tag VARCHAR(32) AS (CONCAT('P', parent_id)) VIRTUAL",
+            "ALTER TABLE c CHANGE COLUMN pid parent_id INT NOT NULL",
+            3108,
         );
         exec_ok(
             &mut s,
-            "ALTER TABLE c CHANGE COLUMN parent_id ref_id INT NOT NULL",
+            "ALTER TABLE c DROP COLUMN p_triple, DROP COLUMN p_double, RENAME COLUMN pid TO ref_id",
+        );
+        exec_ok(
+            &mut s,
+            "ALTER TABLE c ADD COLUMN p_double INT AS (ref_id * 2) STORED, \
+             ADD COLUMN p_triple INT AS (ref_id * 3) STORED, \
+             ADD COLUMN tag VARCHAR(32) AS (CONCAT('P', ref_id)) VIRTUAL",
         );
         assert_eq!(
             query_rows(&mut s, "SELECT ref_id, p_double, p_triple, tag FROM c"),
@@ -834,9 +839,23 @@ fn functional_indexes_explain_order_alter_and_dump() {
         assert_eq!(is_stats[0][0], Value::Null);
         assert!(val_to_string(&is_stats[0][1]).contains('+'));
 
-        // RENAME COLUMN & CHANGE COLUMN rewrite functional index expressions.
-        exec_ok(&mut s, "ALTER TABLE users RENAME COLUMN email TO mail");
-        exec_ok(&mut s, "ALTER TABLE users CHANGE COLUMN a x INT NOT NULL");
+        // MySQL 8.4 refuses to rename a column that a functional index reads.
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE users RENAME COLUMN email TO mail",
+            3837,
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE users CHANGE COLUMN a x INT NOT NULL",
+            3837,
+        );
+        exec_ok(
+            &mut s,
+            "ALTER TABLE users DROP INDEX uk_email_lower, DROP INDEX idx_sum, \
+             RENAME COLUMN email TO mail, CHANGE COLUMN a x INT NOT NULL, \
+             ADD UNIQUE KEY uk_email_lower ((LOWER(mail))), ADD KEY idx_sum ((x + b))",
+        );
         assert_err_code(
             &mut s,
             "INSERT INTO users VALUES (6, 'bob@example.com', 1, 1, NULL)",
@@ -1856,8 +1875,9 @@ fn audit_r1_alter_modify_add_rename_view_load_and_sql_mode() {
             &mut s,
             "CREATE TABLE pfx_m (id INT PRIMARY KEY, s VARCHAR(32), KEY idx_s (s(10)))",
         );
-        assert_err_code(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s INT", 1089);
-        assert_err_code(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s VARCHAR(5)", 1089);
+        // The key has the whole column when the prefix is no longer shorter.
+        exec_ok(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s VARCHAR(5)");
+        exec_ok(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s INT");
 
         // #3: MODIFY refreshes functional index metadata on valid change.
         exec_ok(
@@ -2189,8 +2209,12 @@ fn audit_r1_functional_prefix_inmem_collation_inference_and_fulltext() {
         );
         assert_err_code(
             &mut s,
-            "CREATE TABLE bad_cast (id INT PRIMARY KEY, s VARCHAR(16), KEY ((CAST(s AS CHAR))))",
-            1071,
+            "CREATE TABLE bad_cast (id INT PRIMARY KEY, s TEXT, KEY ((CAST(s AS CHAR))))",
+            3757,
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE good_cast (id INT PRIMARY KEY, s VARCHAR(16), KEY ((CAST(s AS CHAR))))",
         );
     }
 
@@ -2243,7 +2267,7 @@ fn audit_r1_functional_prefix_inmem_collation_inference_and_fulltext() {
         exec_ok(
             &mut s,
             "CREATE TABLE wide_ft (
-                pk VARCHAR(1600) COLLATE utf8mb4_bin PRIMARY KEY,
+                pk VARCHAR(1600) CHARACTER SET latin1 COLLATE latin1_bin PRIMARY KEY,
                 body TEXT,
                 FULLTEXT KEY ft_w (body)
             )",
@@ -2581,7 +2605,8 @@ fn round2_audit_regressions() {
         assert_eq!(err_upd.message, expected);
     }
 
-    // #7: admin::preview_alter rewrites generated column and functional index expr_sql on RENAME.
+    // #7: admin::preview_alter rewrites generated column and functional index expr_sql when the
+    // table is renamed. MySQL 8.4 does not rename a column that one of them reads.
     {
         let dir = TempDirGuard::new("r2_preview_alter");
         let mut s = Session::open(dir.path()).unwrap();
@@ -2603,7 +2628,11 @@ fn round2_audit_regressions() {
                 )
             })
             .unwrap();
-        assert!(p_col.safe_to_execute, "{p_col:?}");
+        assert!(!p_col.safe_to_execute, "{p_col:?}");
+        assert_eq!(
+            p_col.precheck_errors,
+            ["Column 'first_name' has a generated column dependency."]
+        );
         let p_tbl = s
             .with_catalog_mut(|c| {
                 rustsql::admin::preview_alter(c, "ALTER TABLE r2_prev RENAME TO r2_prev_new")

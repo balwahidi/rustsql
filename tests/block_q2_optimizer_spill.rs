@@ -1681,18 +1681,20 @@ fn analyze_wide_index_reopens_with_all_prefixes() {
             dir.path(),
         )
         .unwrap();
-        exec_ok(
-            &mut s,
-            &format!(
-                "CREATE TABLE wide (id INT PRIMARY KEY,{definitions}, INDEX wide_idx ({}))",
-                cols.join(",")
-            ),
-        );
+        // An index has at most 16 columns, as in MySQL.
+        let create = |parts: usize| {
+            let parts = cols[..parts].join(",");
+            format!(
+                "CREATE TABLE wide (id INT PRIMARY KEY,{definitions}, INDEX wide_idx ({parts}))"
+            )
+        };
+        assert_eq!(s.execute_one(&create(17)).unwrap_err().errno, 1070);
+        exec_ok(&mut s, &create(16));
         exec_ok(&mut s, "INSERT INTO wide(id) VALUES (1)");
         query_rows(&mut s, "ANALYZE TABLE wide");
     }
     let mut s = Session::open(dir.path()).unwrap();
-    assert_eq!(query_rows(&mut s, "SHOW INDEX FROM wide").1.len(), 258);
+    assert_eq!(query_rows(&mut s, "SHOW INDEX FROM wide").1.len(), 17);
 }
 
 #[test]

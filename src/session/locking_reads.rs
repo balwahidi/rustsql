@@ -504,7 +504,7 @@ impl DmlRowSource<'_> {
                 rows: mut found,
                 seen_at,
                 by_index,
-            } = self.find(tx, sc, &known, read_ahead)?;
+            } = self.find(tx, sc, &known, read_ahead, &[])?;
             scan_order::sort_as_read(self.schema, by_index, &mut found)?;
             let is_all = read_ahead.is_none_or(|limit| {
                 found

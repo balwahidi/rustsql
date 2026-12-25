@@ -378,6 +378,7 @@ impl SessionConfig {
             tz_offset_us: self.tz_offset_us(),
             zero_div_warn: zero,
             zero_div_error: zero && writes && self.strict_mode,
+            now_us: self.now_us(),
             ..StmtEnv::DEFAULT
         };
         if !self.vars.is_empty() {

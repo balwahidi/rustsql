@@ -337,7 +337,7 @@ impl<'a> Parser<'a> {
             let key = self.parse_table_foreign_key_after_name(cname, start_span)?;
             into.foreign_keys.push(key);
         } else if self.is_kw("CHECK") {
-            let check = self.parse_check_constraint(cname, start_span)?;
+            let check = self.parse_check_constraint(cname, None, start_span)?;
             into.check_constraints.push(check);
         } else if self.is_kw("PRIMARY") {
             let span = self.advance()?.span;
@@ -600,7 +600,7 @@ impl<'a> Parser<'a> {
                 self.parse_table_foreign_key_after_name(cname, start_span)?,
             )
         } else if self.is_kw("CHECK") {
-            AlterTableAction::AddCheck(self.parse_check_constraint(cname, start_span)?)
+            AlterTableAction::AddCheck(self.parse_check_constraint(cname, None, start_span)?)
         } else if self.starts_index_definition(constraint)? {
             add_index(self.parse_index_definition(cname, start_span)?)
         } else if constraint {
@@ -657,6 +657,21 @@ impl<'a> Parser<'a> {
     }
 
     /// `ALGORITHM`, `LOCK`, if one comes next.
+    pub(super) fn parse_algorithm_and_lock(
+        &mut self,
+    ) -> Result<(AlterAlgorithm, AlterLock), SqlError> {
+        let mut algorithm = AlterAlgorithm::Default;
+        let mut lock = AlterLock::Default;
+        while let Some(option) = self.parse_algorithm_or_lock()? {
+            match option {
+                AlterOption::Algorithm(value) => algorithm = value,
+                AlterOption::Lock(value) => lock = value,
+                _ => {}
+            }
+        }
+        Ok((algorithm, lock))
+    }
+
     pub(super) fn parse_algorithm_or_lock(&mut self) -> Result<Option<AlterOption<'a>>, SqlError> {
         let algorithm = self.is_kw("ALGORITHM");
         if !algorithm && !self.is_kw("LOCK") {
