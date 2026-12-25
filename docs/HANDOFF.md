@@ -1,14 +1,15 @@
-# Hand-over: branch `fix/audit-critical`
+# Hand-over
 
 State on 2026-12-25. Delete this file when its list is done.
 
-## What the branch holds
+## What `main` holds
 
 Everything that was on `fix/audit-dml`, `fix/audit-clients`, `fix/audit-convert`, `fix/combined` and
-the branches of the three open pull requests (block N2, blocks I1/I2, block M1), merged onto the
+the branches of pull requests #21, #22 and #23 (block N2, blocks I1/I2, block M1), merged onto the
 audit fixes, and the three commits of the cloud branch `main-i8o87i` (lost database file, spill
-directories, `mysqldump` import). All of those branches are ancestors of this one, so nothing has to
-be fetched from them.
+directories, `mysqldump` import). `fix/audit-critical` was merged into
+`main` on 2026-12-25. All of those branches are ancestors of `main`, so nothing has to be fetched from
+them.
 
 ## State of the tests
 
@@ -298,7 +299,10 @@ Everything that was slower. Up to about 1.05 that is within the noise.
 distinct values of an index are read by jumps (`jump_in_leaf` in `src/storage/btree.rs`): within the leaf,
 then in its neighbour, then from the root. A jump has to look in its own leaf first, because after an entry
 with overflow pages the scan has not done that yet. `perf2.cjs` repeats the query only 8 times, and its
-first repeats are slower than the later ones on both servers.
+first repeats are slower than the later ones on both servers. On the merged code (`f887a75`), with 80 and
+150 repeats that take turns with MySQL and the build before (two rounds), `d distinct int` has a median of
+1.11 and 1.13 ms (MySQL 1.98 and 2.30), and `s str_to_date names` 24.4 and 25.8 ms (MySQL 25.1 and 29.1):
+ahead of MySQL, the second one by little.
 
 Not in `perf2.cjs`: `UPDATE ... SET a=a` of 1,000 rows, which changes nothing, took 1.6x. 3.9 million rows in
 statements of 5,000, into a table with a second index, took 106 s against 71 s (once, both servers at
