@@ -132,46 +132,46 @@ rustsql import  --data-dir ./mydb-imported --input ./mydb.sql
 
 ## Speed against MySQL 8.4
 
-`tools/compare/perf2.cjs` runs 84 kinds of statements, one at a time on one connection, on both servers in turn. Measured on 2026-12-25 with MySQL 8.4.10 (`8.4.10-0ubuntu0.25.10.1`) on the same Linux machine (4 virtual CPUs, Intel Xeon at 2.3 GHz, 15 GB of memory), 100,000 rows in the main table; the average of two runs, in which each time is a median:
+`tools/compare/perf2.cjs` runs 84 kinds of statements and 10 kinds of larger writes, one at a time on one connection, on both servers in turn. Measured on 2026-12-25 with MySQL 8.4.10 (`8.4.10-0ubuntu0.25.10.1`) on the same Linux machine (4 virtual CPUs, Intel Xeon at 2.3 GHz, 15 GB of memory), 100,000 rows in the main table; the average of two runs, in which each time is a median. The table is for the 84:
 
 | RustSQL against MySQL | Statements |
 |---|---:|
-| faster by more than 5% | 67 |
-| between that and 10% slower | 14 |
-| slower by more than 10% | 3 |
+| faster by more than 5% | 71 |
+| between that and 10% slower | 11 |
+| slower by more than 10% | 2 |
 
-The geometric mean of the times is 0.66 of MySQL's. Of the three, only an `UPDATE` of 1,000 rows was slower in both runs by more than 15% (1.17 times MySQL's time). `MIN` and `MAX` from an index took 1.10 times and `JSON_TABLE` over a column 1.14 times, the latter with 0.87 in one run and 1.41 in the other. Runs differ by about 20%, for some statements by more. Some of the others:
+The geometric mean of the times is 0.66 of MySQL's. The two are `SELECT DISTINCT` of an indexed integer column (1.22 times MySQL's time) and `STR_TO_DATE` with names of months (1.10). Of the 10 writes of 1,000 rows each, two are slower by more than 10%: an `UPDATE` of a column without an index (1.22) and `INSERT ... SELECT` (1.14); their geometric mean is 0.90. Runs differ by about 20%, for some statements by more. Some of the others:
 
 | Statement | Time relative to MySQL |
 |---|---:|
-| `COUNT(*)` of a table | 0.06 |
-| grouping by a column with many values | 0.16 |
-| join of three tables with `GROUP BY` | 0.20 |
-| `UNION` that removes duplicates | 0.23 |
+| `COUNT(*)` of a table | 0.05 |
+| grouping by a column with many values | 0.18 |
+| join of three tables with `GROUP BY` | 0.27 |
+| `UNION` that removes duplicates | 0.24 |
 | `IN (SELECT ...)` | 0.51 |
-| `INSERT` of one row | 0.78 |
-| all rows of a table | 0.83 |
-| `INSERT` of 1,000 rows | 0.85 |
-| `STR_TO_DATE` with names of months | 0.91 |
-| `DELETE` of 100 rows | 0.97 |
-| one row by primary key | 1.08 |
-| join of a few rows by key | 1.08 |
+| `INSERT` of one row | 0.60 |
+| all rows of a table | 0.98 |
+| `INSERT` of 1,000 rows | 0.93 |
+| `STR_TO_DATE` with names of months | 1.10 |
+| `DELETE` of 100 rows | 0.91 |
+| one row by primary key | 0.93 |
+| join of a few rows by key | 1.07 |
 
-Many connections at once, on the same day and machine, with the client on it too. Both servers sync the log before they answer a write (`innodb_flush_log_at_trx_commit=1`, no binary log). Statements per second, the median of three runs of 1.5 seconds:
+Many connections at once, on the same day and machine, with the client on it too. Both servers sync the log before they answer a write (`innodb_flush_log_at_trx_commit=1`, no binary log). Statements per second, the median of nine runs of 1.5 seconds. The machine was faster than for the earlier numbers of this table, so only compare the two servers:
 
 | Statement | Connections | RustSQL | MySQL |
 |---|---:|---:|---:|
-| one row by primary key | 1 | 6,777 | 7,374 |
-| | 8 | 28,663 | 29,280 |
-| | 32 | 31,101 | 37,665 |
-| `UPDATE` of one row by primary key | 1 | 2,473 | 1,423 |
-| | 8 | 8,983 | 7,411 |
-| | 32 | 10,207 | 10,362 |
-| `INSERT` of one row with `AUTO_INCREMENT` | 1 | 2,415 | 1,955 |
-| | 8 | 6,215 | 11,023 |
-| | 32 | 6,943 | 13,051 |
+| one row by primary key | 1 | 13,786 | 13,265 |
+| | 8 | 55,066 | 55,883 |
+| | 32 | 67,849 | 72,321 |
+| `UPDATE` of one row by primary key | 1 | 6,367 | 3,911 |
+| | 8 | 16,107 | 12,806 |
+| | 32 | 23,718 | 20,710 |
+| `INSERT` of one row with `AUTO_INCREMENT` | 1 | 5,962 | 4,657 |
+| | 8 | 12,870 | 15,942 |
+| | 32 | 17,366 | 21,879 |
 
-Inserts from many connections into one table reach about half of MySQL's rate. Tables larger than the memory have not been measured on this version.
+Inserts from many connections into one table are still slower: about 0.8 of MySQL's rate into a small table, and 0.7 into one of 3.9 million rows. Tables larger than the memory of the machine have not been measured on this version.
 
 ## Earlier measurements on Windows (`0.1.0-rc`)
 

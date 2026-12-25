@@ -213,26 +213,37 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 ## Still slower than MySQL 8.4
 
 Ratios to MySQL 8.4.10 (`8.4.10-0ubuntu0.25.10.1`) on the same machine with `tools/compare/perf2.cjs`,
-100,000 rows, two runs of all 84 queries, 2026-12-25; 1.0x is equal, higher is slower. Runs vary by
-about 20%, some queries by more. 67 are faster by more than 5%, 3 slower by more than 10%; the
-geometric mean is 0.66.
+100,000 rows, two runs, 2026-12-25; 1.0x is equal, higher is slower. Runs vary by about 20%, some
+queries by more. Of the 84 queries 71 are faster by more than 5% and 2 slower by more than 10%, and the
+geometric mean is 0.66. Of the 10 bulk writes (`b ...`) 4 are faster and 2 slower, mean 0.90.
 
 | Query | Time |
 |---|---|
-| update of 1,000 rows | 1.15-1.2x |
-| `MIN` and `MAX` from an index | 1.1x |
-| `JSON_TABLE` over a column | 0.9-1.4x; 1.0x in a longer run |
-| one row by key, join of a few rows by key | 1.05-1.15x |
+| bulk update of 1,000 rows, column without an index | 1.2x |
+| `SELECT DISTINCT` of an indexed integer column | 1.2x |
+| `INSERT ... SELECT` of 1,000 rows | 1.1-1.2x |
+| `STR_TO_DATE` with names of months | 1.0-1.2x |
+| join of a few rows by key | 1.0-1.1x |
+| `UPDATE ... SET a=a` of 1,000 rows, which changes nothing (not in `perf2.cjs`) | 1.6x |
 
-The profile of the update is flat: no function takes more than 8% of it (`malloc`). The reads by key spend
-their time on allocations and on parsing and planning each statement again; the names of
-the result columns, copied twice for each statement, are the largest part that could go. A digest is made before the reply is
-sent, so that the statistics are there when the client has its answer.
+Inside a transaction the bulk writes are about as fast as in MySQL or faster; the commit costs more. The
+profile is flat: `malloc` and `free` lead, then the tree of buffered rows and the versions kept for
+other readers. The reads by key spend their time on allocations and on parsing and planning each
+statement again; the names of the result columns, copied twice for each statement, are the largest part
+that could go. A digest is made before the reply is sent, so that the statistics are there when the
+client has its answer.
 
-With 8 and 32 connections, reads by key reach 0.8-1.0 of MySQL's rate, updates of one row 1.0-1.2, and
-inserts of one row with `AUTO_INCREMENT` into the same table only 0.5-0.6 (table in `README.md`).
-About seven commits share a sync, as for the updates, so the group commit works; writers go through one
-queue that hands over with a context switch, and each of these inserts also encodes the catalog.
+With 8 and 32 connections (table in `README.md`) reads by key reach 0.94-0.99 of MySQL's rate, updates of
+one row 1.15-1.25, and inserts of one row with `AUTO_INCREMENT` only 0.8, or 0.7 (11,444 against
+16,037 per second at 32) into a table of 3.9 million rows. The group commit works. 20 microseconds more
+under the catalog lock cost 16% of the inserts at 32 connections, and 5% outside of it, so the lock counts
+most. These were tried without a clear gain: the check of the keys together with the commit, or
+queued on its own; and the next log file prepared before a checkpoint.
+
+A setting to try for large tables: the comparison gives MySQL a buffer pool of 64 MB, and our page cache
+has 32 MB. With 3.9 million rows a cache of 64 MB alone gained nothing, but with a checkpoint every
+256 MB of log instead of 64 MB inserts at 32 connections were 10-16% faster. It costs the memory, a
+log of up to four times the size, and a recovery that has as much more to replay. The defaults stay.
 
 To find what became slower, count instructions with callgrind: wall times of two builds differ by up to
 20% for no reason, counts by about 1% if the pages
