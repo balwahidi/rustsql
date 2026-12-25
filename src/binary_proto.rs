@@ -19,7 +19,7 @@ use rustls_pki_types::{
 use crate::auth::{ClientCertInfo, parse_x509_cert_dn_info};
 
 use crate::error::{ErrorCategory, SqlError};
-use crate::exec::{ParamKind, ParamType};
+use crate::exec::{ParamKind, ParamType, ParamTypes};
 use crate::protocol::{
     CHARSET_BINARY, FIELD_FLAG_BINARY, FIELD_FLAG_UNSIGNED, encode_column_definition_with_charset,
     encode_eof_packet, encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int,
@@ -144,7 +144,7 @@ pub struct PreparedStatement {
     /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
     pub cached_param_types: Option<Vec<(u8, u8)>>,
     /// The types that the places of the parameters give them.
-    param_types: Vec<Option<ParamType>>,
+    param_types: ParamTypes,
     long_data: LongData,
     _slot: Option<Arc<PreparedStmtSlot>>,
 }
@@ -248,7 +248,7 @@ impl PreparedStmtStore {
                 num_params,
                 num_cols,
                 cached_param_types: None,
-                param_types: Vec::new(),
+                param_types: ParamTypes::default(),
                 long_data: LongData::default(),
                 _slot: slot,
             },
@@ -256,7 +256,7 @@ impl PreparedStmtStore {
         Ok(stmt_id)
     }
 
-    pub(crate) fn set_param_types(&mut self, stmt_id: u32, types: Vec<Option<ParamType>>) {
+    pub(crate) fn set_param_types(&mut self, stmt_id: u32, types: ParamTypes) {
         if let Some(stmt) = self.stmts.get_mut(&stmt_id) {
             stmt.param_types = types;
         }
@@ -457,11 +457,12 @@ pub fn write_stmt_prepare_response<W: Write>(
 /// values, and per-parameter non-UTF-8 string-wire metadata.
 #[derive(Debug, Clone)]
 pub struct DecodedStmtExecute {
+    pub stmt_id: u32,
     pub sql: String,
     pub prepare_db: Option<String>,
     pub params: Vec<Value>,
     pub string_wire_raw: Vec<bool>,
-    pub param_types: Vec<Option<ParamType>>,
+    pub param_types: ParamTypes,
 }
 
 /// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
@@ -530,11 +531,12 @@ pub fn decode_stmt_execute_full(
     let types_of_places = stmt.param_types.clone();
     if num_params == 0 {
         return Ok(DecodedStmtExecute {
+            stmt_id,
             sql,
             prepare_db,
             params: Vec::new(),
             string_wire_raw: Vec::new(),
-            param_types: Vec::new(),
+            param_types: types_of_places,
         });
     }
 
@@ -624,6 +626,7 @@ pub fn decode_stmt_execute_full(
     }
 
     Ok(DecodedStmtExecute {
+        stmt_id,
         sql,
         prepare_db,
         params,

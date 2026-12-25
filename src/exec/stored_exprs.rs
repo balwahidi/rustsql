@@ -105,6 +105,7 @@ fn eval(
     let expr = parsed(sql)?;
     let _guard = stmt_env::enter(StmtEnv {
         stored_expression: true,
+        in_query: false,
         ..stmt_env::get()
     });
     let value = eval_expr_inner(
@@ -149,7 +150,7 @@ fn context(config: &SessionConfig) -> EvalCtx<'_> {
         user_vars: None,
         dml_target_db: None,
         live_database: None,
-        database_collation: Collation::Utf8mb40900AiCi,
+        database_collation: Collation::Utf8mb40900AiCi.into(),
         spill_arena: None,
         trigger_rows: None,
         text_rows: None,

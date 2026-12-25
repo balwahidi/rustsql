@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{TriggerDef, ViewDef};
-use crate::collation::Collation;
+use crate::catalog::{NamedCollation, TriggerDef, ViewDef};
 use crate::stats::TableStats;
 use crate::storage::CatalogEntry;
 use crate::storage::format::{
@@ -174,7 +173,7 @@ struct StatementSavepoint {
     prev_views: Arc<BTreeMap<String, ViewDef>>,
     prev_triggers: Arc<BTreeMap<String, TriggerDef>>,
     prev_databases: Arc<BTreeSet<String>>,
-    prev_database_collations: Arc<BTreeMap<String, Collation>>,
+    prev_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     prev_table_stats: Arc<BTreeMap<String, TableStats>>,
     prev_default_db: Option<String>,
     prev_databases_explicit: bool,
@@ -198,7 +197,7 @@ pub struct OverlaySavepoint {
     staged_views: Arc<BTreeMap<String, ViewDef>>,
     staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     staged_databases: Arc<BTreeSet<String>>,
-    staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    staged_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     staged_default_db: Option<String>,
     staged_databases_explicit: bool,
@@ -221,7 +220,7 @@ pub struct TxOverlay {
     pub staged_views: Arc<BTreeMap<String, ViewDef>>,
     pub staged_triggers: Arc<BTreeMap<String, TriggerDef>>,
     pub staged_databases: Arc<BTreeSet<String>>,
-    pub staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    pub staged_database_collations: Arc<BTreeMap<String, NamedCollation>>,
     pub staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     pub staged_default_db: Option<String>,
     pub staged_databases_explicit: bool,
@@ -241,7 +240,7 @@ impl TxOverlay {
         base_views: Arc<BTreeMap<String, ViewDef>>,
         base_triggers: Arc<BTreeMap<String, TriggerDef>>,
         base_databases: Arc<BTreeSet<String>>,
-        base_database_collations: Arc<BTreeMap<String, Collation>>,
+        base_database_collations: Arc<BTreeMap<String, NamedCollation>>,
         base_table_stats: Arc<BTreeMap<String, TableStats>>,
         base_default_db: Option<String>,
         base_databases_explicit: bool,

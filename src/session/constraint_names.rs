@@ -16,11 +16,23 @@ fn checks(table: &TableSchema) -> impl Iterator<Item = &str> {
         .map(|check| check.name.as_str())
 }
 
+/// Refuses a foreign key that does not say as many columns of the other table as it has.
+pub(super) fn check_foreign_key_columns(key: &ForeignKeyAst<'_>) -> Result<(), SqlError> {
+    if key.columns.len() == key.ref_columns.len() {
+        return Ok(());
+    }
+    let name = key.name.as_ref().map(|name| name.name.as_ref());
+    Err(SqlError::foreign_key_columns_mismatch(name, key.span))
+}
+
 /// The foreign keys of a `CREATE TABLE`, those without a name numbered from 1 as they are written.
 pub(super) fn name_foreign_keys<'a>(
     table: &str,
     keys: &[ForeignKeyAst<'a>],
 ) -> Result<Vec<ForeignKeyAst<'a>>, SqlError> {
+    for key in keys {
+        check_foreign_key_columns(key)?;
+    }
     let mut number = 0;
     let mut named = keys.to_vec();
     for key in named.iter_mut().filter(|key| key.name.is_none()) {
@@ -82,35 +94,66 @@ pub(super) fn check_constraint_names<K: AsRef<str>, S: Borrow<TableSchema>>(
     Ok(())
 }
 
-/// The same for the names that constraints get from new names of their tables.
+/// Checks the names of the constraints of a new table, and that it has what the foreign keys that
+/// were made without it refer to.
+pub(super) fn check_new_table<K: AsRef<str>, S: Borrow<TableSchema>, I: Iterator<Item = (K, S)>>(
+    key: &str,
+    table: &TableSchema,
+    tables: impl Fn() -> I,
+    eff_default: &str,
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    check_constraint_names(key, table, None, tables(), eff_default)?;
+    let name = split_storage_table_key(key, eff_default);
+    check_waiting(&waiting_for(name, tables(), eff_default), table, config)
+}
+
+/// The same for tables that get new names, and the names that constraints get from those.
 pub(super) fn check_renamed_constraints(
     catalog: &Catalog,
     renames: &[(String, String)],
+    config: &SessionConfig,
 ) -> Result<(), SqlError> {
     let eff_default = catalog.effective_default_db();
-    let has_constraints = |key: &String| {
-        catalog.get_schema(key).is_ok_and(|table| {
-            !table.foreign_keys.is_empty() || !table.check_constraints.is_empty()
-        })
+    let schemas = || {
+        let names = catalog.table_names();
+        names.filter_map(|key| Some((key, catalog.get_schema(key).ok()?)))
     };
-    if !renames.iter().any(|(old, _)| has_constraints(old)) {
+    let is_concerned = |(key, table): (&str, &TableSchema)| {
+        !table.foreign_keys.is_empty()
+            || !table.check_constraints.is_empty() && renames.iter().any(|(old, _)| old == key)
+    };
+    if !schemas().any(is_concerned) {
         return Ok(());
     }
-    let mut tables: BTreeMap<String, TableSchema> = catalog
-        .table_names()
-        .filter_map(|key| Some((key.to_owned(), catalog.get_schema(key).ok()?.clone())))
+    let mut tables: BTreeMap<String, TableSchema> = schemas()
+        .map(|(key, table)| (key.to_owned(), table.clone()))
         .collect();
     for (old, new) in renames {
         let Some(before) = tables.remove(old) else {
             continue;
         };
         let mut table = before.clone();
-        let (old_database, _) = split_storage_table_key(old, eff_default);
+        let (old_database, old_name) = split_storage_table_key(old, eff_default);
         let (database, name) = split_storage_table_key(new, eff_default);
         rename_table(&mut table, name);
+        let waiting = waiting_for((database, name), tables.iter(), eff_default);
+        check_waiting(&waiting, &table, config)?;
         let stays = database.eq_ignore_ascii_case(old_database);
         let before = stays.then_some(&before);
         check_constraint_names(new, &table, before, tables.iter(), eff_default)?;
+        for (child_key, child) in &mut tables {
+            let (child_database, _) = split_storage_table_key(child_key, eff_default);
+            for key in &mut child.foreign_keys {
+                let parent = key.ref_db.as_deref().unwrap_or(child_database);
+                if parent.eq_ignore_ascii_case(old_database)
+                    && key.ref_table.eq_ignore_ascii_case(old_name)
+                {
+                    key.ref_db = Some(database.to_owned());
+                    name.clone_into(&mut key.ref_table);
+                }
+            }
+        }
         tables.insert(new.clone(), table);
     }
     Ok(())

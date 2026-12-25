@@ -409,6 +409,26 @@ fn selected<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Expr<'e>> {
     }
 }
 
+/// A constant next to a date or time column that has fewer digits after the point, as MySQL reads it
+/// before it compares: a number, and next to a `TIME` also a string, is rounded to the digits of the
+/// column. `None` if it is compared as it is, like parameters and `TIME '...'`.
+pub(super) fn rounded(
+    column: ColumnType,
+    fsp: impl FnOnce() -> u8,
+    constant: &Expr<'_>,
+    value: &EvalValue<'_>,
+) -> Option<EvalValue<'static>> {
+    if !convert::has_digits_to_round(column, value) || !is_constant(constant) {
+        return None;
+    }
+    convert::rounded(column, fsp(), value)
+}
+
+/// Whether an `IN` list is converted to the type of a column as a whole.
+pub(super) fn is_converted_list(list: &[Expr<'_>]) -> bool {
+    list.len() == 1 || are_of_one_kind(&list.iter().collect::<Vec<_>>())
+}
+
 /// Whether an expression is a subquery whose result is a constant.
 pub(super) fn is_constant_result(expr: &Expr<'_>) -> bool {
     matches!(&expr.kind, ExprKind::ScalarSubquery(query) if is_constant_query(query))

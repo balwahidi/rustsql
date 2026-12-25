@@ -37,16 +37,30 @@ impl<'e> Concat<'e> {
             let derived = env.collation(e).ok()?;
             Some(derived.collation)
         };
+        let is_sorted = *distinct || !order_by.is_empty();
         let parts = exprs
             .iter()
             .map(|e| {
-                let node = compiler.string_operand(e, compiler.node(e)?, false);
+                let mut node = compiler.string_operand(e, compiler.node(e)?, false);
+                if let Node::TimeText { node, .. } = &mut node
+                    && (is_sorted || !matches!(e.kind, ExprKind::Column { .. }))
+                {
+                    let bits = std::mem::replace(&mut **node, Node::Const(EvalValue::Null));
+                    **node = Node::BitNumber(Box::new(bits));
+                }
                 Some((node, collation(e)?))
             })
             .collect::<Option<Vec<_>>>()?;
         let mut order = Vec::with_capacity(order_by.len());
         let mut terms = Vec::with_capacity(order_by.len());
         let mut first_stands = true;
+        // MySQL gives the values of a `DISTINCT` in their own order.
+        if *distinct && order_by.is_empty() {
+            for expr in exprs {
+                terms.push((SortDirection::Asc, collation(expr)?));
+                order.push((compiler.node(expr)?, expr.span));
+            }
+        }
         for item in order_by {
             let position = match item.expr.kind {
                 ExprKind::IntLit(n) => usize::try_from(n).ok().and_then(|n| n.checked_sub(1)),

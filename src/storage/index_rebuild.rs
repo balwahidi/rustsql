@@ -2,16 +2,19 @@
 //! those of texts.
 
 use super::*;
-use crate::catalog::{OLD_PRIMARY, RowMark};
+use crate::catalog::{NamedCollation, OLD_PRIMARY, RowMark};
 use crate::log::{self, LogLevel};
 
 /// The results that the keys of indexes on expressions and `VIRTUAL` columns are made with. It goes
 /// up when an expression gets another result that such a key can hold: `PersistentStore` then
 /// builds these indexes again the first time it opens a database of an older build.
-pub(super) const INDEX_KEY_REVISION: u32 = 3;
+pub(super) const INDEX_KEY_REVISION: u32 = 5;
 
 /// The same for the keys of texts with a collation that does not compare bytes, in all indexes and
 /// primary keys: [`Collation::sort_key`], [`text_key`] and the words of full-text indexes.
+/// A primary key with a prefix is a unique index here, and no database with one has keys below
+/// revision 1. Whoever raises this has to keep one whose keys became too long, as
+/// [`repeated_keys`] does for other primary keys: `rebuild_tree` would drop it.
 pub(super) const TEXT_KEY_REVISION: u32 = 1;
 
 /// Rows that are read or written at a time.
@@ -45,10 +48,12 @@ impl KeyRevisions {
 }
 
 /// The revisions that a catalog has a section for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct SavedRevisions {
     pub(super) computed: Option<u32>,
     pub(super) text: Option<u32>,
+    /// Not a revision: the default character sets of databases, which go elsewhere.
+    pub(super) database_charsets: BTreeMap<String, NamedCollation>,
 }
 
 impl SavedRevisions {
@@ -931,7 +936,14 @@ mod tests {
                 computed: revision,
                 ..KeyRevisions::CURRENT
             };
-            encode_catalog_ext_tlvs(&mut out, &store.entries, &store.triggers, revisions).unwrap();
+            encode_catalog_ext_tlvs(
+                &mut out,
+                &store.entries,
+                &store.triggers,
+                &store.database_collations,
+                revisions,
+            )
+            .unwrap();
             out
         };
         let decode = |store: &PersistentStore, bytes: &[u8]| {

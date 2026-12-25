@@ -141,6 +141,7 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         let query = QueryRef::Select(stmt);
+        let _env = crate::stmt_env::enter_query();
         self.exec_locking_query(query, params, |tx, sc, schemas, names, env| {
             exec_locking_select_on_tx(tx, sc, schemas, names, stmt, clauses, env)
         })

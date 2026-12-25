@@ -1,0 +1,187 @@
+//! A disk that is full while a checkpoint writes the pages: nothing is lost, writes go on, and the
+//! next checkpoint writes the same pages once there is room.
+
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use rustsql::catalog::SharedCatalog;
+
+use rustsql::storage::format::{PAGE_SIZE, StorageError};
+use rustsql::storage::pager::{PageStore, PageWriter};
+use rustsql::storage::wal::FaultDiskBackend;
+use rustsql::storage::{PersistentStore, PersistentStoreConfig};
+use rustsql::{Catalog, QueryOutput, Session, SessionConfig};
+
+/// The pages of `disk`, on which only a few more fit while `full` is set.
+struct SmallDisk<P> {
+    pages: P,
+    disk: FaultDiskBackend,
+    full: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
+}
+
+struct Writer {
+    pages: Box<dyn PageStore>,
+    full: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
+    room: usize,
+}
+
+fn no_room(refused: &AtomicUsize) -> StorageError {
+    refused.fetch_add(1, Ordering::SeqCst);
+    StorageError::Io(io::Error::from(io::ErrorKind::StorageFull))
+}
+
+impl<P: PageStore> PageStore for SmallDisk<P> {
+    fn page_count(&self) -> Result<u32, StorageError> {
+        self.pages.page_count()
+    }
+    fn read_page(&mut self, id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        self.pages.read_page(id, buf)
+    }
+    fn write_page(&mut self, id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err(no_room(&self.refused));
+        }
+        self.pages.write_page(id, buf)
+    }
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        self.pages.sync_all()
+    }
+    fn truncate_pages(&mut self, count: u32) -> Result<(), StorageError> {
+        self.pages.truncate_pages(count)
+    }
+    fn page_writer(&self) -> Result<Option<Box<dyn PageWriter>>, StorageError> {
+        Ok(Some(Box::new(Writer {
+            pages: Box::new(self.disk.new_handles().0),
+            full: Arc::clone(&self.full),
+            refused: Arc::clone(&self.refused),
+            room: 3,
+        })))
+    }
+}
+
+impl PageWriter for Writer {
+    fn write_page(&mut self, id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        if self.full.load(Ordering::SeqCst) {
+            if self.room == 0 {
+                return Err(no_room(&self.refused));
+            }
+            self.room -= 1;
+        }
+        self.pages.write_page(id, buf)
+    }
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.pages.sync_all()
+    }
+}
+
+struct Server {
+    disk: FaultDiskBackend,
+    full: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
+    catalog: SharedCatalog,
+    session: Session,
+}
+
+impl Server {
+    fn open(disk: FaultDiskBackend, max_cached_pages: usize) -> Self {
+        let (full, refused) = (Arc::default(), Arc::default());
+        let (pages, wal) = disk.new_handles();
+        let pages = SmallDisk {
+            pages,
+            disk: disk.clone(),
+            full: Arc::clone(&full),
+            refused: Arc::clone(&refused),
+        };
+        let config = PersistentStoreConfig {
+            max_cached_pages,
+            ..PersistentStoreConfig::default()
+        };
+        let (store, _) =
+            PersistentStore::open_with_stores(Box::new(pages), Box::new(wal), config).unwrap();
+        let catalog = SharedCatalog::from_catalog(Catalog::from_persistent_store(store));
+        let session = Session::with_shared_catalog(SessionConfig::default(), catalog.clone());
+        Self {
+            disk,
+            full,
+            refused,
+            catalog,
+            session,
+        }
+    }
+
+    fn insert(&mut self, ids: std::ops::Range<usize>) {
+        for from in ids.clone().step_by(50) {
+            let rows: Vec<String> = (from..ids.end.min(from + 50))
+                .map(|id| format!("({id}, {}, '{}')", id * 7 % 1000, "x".repeat(900)))
+                .collect();
+            let sql = format!("INSERT INTO t VALUES {}", rows.join(", "));
+            self.session.execute_one(&sql).expect("insert");
+        }
+    }
+
+    fn check(&mut self, count: usize) {
+        let sum: usize = (0..count).sum();
+        for index in ["PRIMARY", "k"] {
+            let sql = format!("SELECT COUNT(*), SUM(id) FROM t FORCE INDEX ({index}) WHERE k >= 0");
+            match self.session.execute_one(&sql) {
+                Ok(QueryOutput::Rows { rows, .. }) => {
+                    let row: Vec<String> = rows[0].iter().map(ToString::to_string).collect();
+                    assert_eq!(row, [count.to_string(), sum.to_string()], "{index}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        match self.session.execute_one("CHECK TABLE t") {
+            Ok(QueryOutput::Rows { rows, .. }) => {
+                assert_eq!(rows.last().unwrap()[3].to_string(), "OK", "{rows:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, k INT, x TEXT, KEY k (k))";
+
+#[test]
+fn writes_go_on_after_a_checkpoint_on_a_full_disk() {
+    // With few cached pages, others have to stay in memory while they cannot be written.
+    for max_cached_pages in [4096, 40] {
+        for gets_room in [true, false] {
+            let mut server = Server::open(FaultDiskBackend::new(), max_cached_pages);
+            server.session.execute_one(TABLE).unwrap();
+            server.insert(0..500);
+            server.catalog.checkpoint().expect("there is room");
+            // Automatic checkpoints find the disk full as well, which no commit reports.
+            server.full.store(true, Ordering::SeqCst);
+            server.insert(500..900);
+            for round in 0..3 {
+                let err = server.catalog.checkpoint().expect_err("the disk is full");
+                assert!(matches!(err, StorageError::DiskFull(_)), "{err}");
+                assert!(!server.catalog.is_halted());
+                server.insert(900 + round * 100..1000 + round * 100);
+            }
+            assert!(server.refused.load(Ordering::SeqCst) > 0);
+            server.check(1200);
+
+            let mut count = 1200;
+            if gets_room {
+                server.full.store(false, Ordering::SeqCst);
+                server.catalog.checkpoint().expect("there is room again");
+                server.check(1200);
+                server.insert(1200..1300);
+                count = 1300;
+            }
+            let disk = server.disk.clone();
+            drop(server);
+            disk.simulate_power_loss();
+            let mut server = Server::open(disk, max_cached_pages);
+            server.check(count);
+            server.insert(count..count + 50);
+            server.catalog.checkpoint().unwrap();
+            server.check(count + 50);
+        }
+    }
+}

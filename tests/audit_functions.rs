@@ -362,7 +362,10 @@ fn comparison_functions() {
                 "GREATEST(CAST('2024-01-01' AS DATETIME),CAST('2024-01-02' AS DATE))",
                 "2024-01-02 00:00:00",
             ),
-            ("GREATEST(CAST('2024-01-01' AS DATE),20250101)", "20250101"),
+            (
+                "GREATEST(CAST('2024-01-01' AS DATE),20250101)",
+                "2025-01-01",
+            ),
             ("GREATEST(1)", "E1582"),
             ("INTERVAL(23,1,15,17,30)", "3"),
             ("INTERVAL(10,1,10,100,1000)", "2"),

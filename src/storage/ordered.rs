@@ -10,6 +10,7 @@ use crate::storage::btree::{ScanBounds, ScanStep};
 use crate::storage::format::{
     decode_index_col, decode_row_projected, decode_secondary_index_key, next_prefix_key,
 };
+use crate::storage::text_key::LongTexts;
 
 /// Whether a stored row, given in its encoded form, may be wanted.
 pub(crate) type RowTest<'a> = &'a dyn Fn(&[u8], &[ColumnDef]) -> bool;
@@ -49,6 +50,8 @@ pub(crate) struct IndexBatch {
     /// Key of the last entry read. A further read continues with it as an exclusive bound.
     pub last_key: Option<Vec<u8>>,
     pub skipped: u64,
+    /// The rows may not be in the order of their values: a text has a shortened key.
+    pub misplaced: bool,
 }
 
 /// What an index entry says about its row.
@@ -153,8 +156,16 @@ impl KeyShape<'_> {
 }
 
 impl IndexBatch {
-    fn note_key(&mut self, key: &[u8], keep: bool) {
+    fn note_key(
+        &mut self,
+        key: &[u8],
+        keep: bool,
+        long: Option<&LongTexts<'_>>,
+    ) -> Result<(), StorageError> {
         self.read += 1;
+        if let Some(long) = long.filter(|_| !self.misplaced) {
+            self.misplaced = long.may_misplace(key)?;
+        }
         match &mut self.last_key {
             Some(last) => {
                 last.clear();
@@ -165,6 +176,7 @@ impl IndexBatch {
         if keep {
             self.keys.push(key.to_vec());
         }
+        Ok(())
     }
 }
 
@@ -185,6 +197,7 @@ fn read_pages<P: PageAccess + ?Sized>(
         None => (entry.root_page_id, true),
     };
     let columns = &entry.schema.columns;
+    let long = LongTexts::of(shape.schema, shape.layout_mode, shape.index);
     let mut batch = IndexBatch::default();
     // Rows still to read from the primary tree: `(primary key, position in batch.rows)`.
     let mut fetch: Vec<(Vec<u8>, usize)> = Vec::new();
@@ -213,7 +226,7 @@ fn read_pages<P: PageAccess + ?Sized>(
                     }
                 }
             }
-            batch.note_key(key, keep);
+            batch.note_key(key, keep, long.as_ref())?;
             shape.distinct_step(key, read.distinct_cols, read.reverse)
         },
     )?;
@@ -400,10 +413,11 @@ pub(crate) fn read_index_in_memory(
                 ),
             })
     };
+    let long = LongTexts::of(shape.schema, shape.layout_mode, shape.index);
     let mut batch = IndexBatch::default();
     let take = |batch: &mut IndexBatch, key: &[u8], row: Vec<Value>| {
         batch.rows.push(row);
-        batch.note_key(key, read.keep_keys);
+        batch.note_key(key, read.keep_keys, long.as_ref())?;
         shape.distinct_step(key, read.distinct_cols, read.reverse)
     };
     let take_entry = |batch: &mut IndexBatch, key: &[u8], map_value: &[u8]| {

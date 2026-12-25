@@ -6,13 +6,45 @@
 
 use std::borrow::Cow;
 
-use super::Parser;
+use super::{Parser, to_legacy_charset};
 use crate::ast::{BinaryOp, Expr, ExprKind, JoinClause, TableRef};
+use crate::catalog::legacy_charset;
+use crate::charset::Narrow;
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::lexer::{Lexer, TokenKind};
 
 fn cover(a: Span, b: Span) -> Span {
     Span::new(a.start, b.end, a.line, a.column)
+}
+
+/// The text that the bytes of a hexadecimal or bit literal are in `charset`.
+fn text_in(charset: &str, bytes: &[u8]) -> Result<String, SqlError> {
+    if charset.eq_ignore_ascii_case("latin1") {
+        return Narrow::Latin1.decode(bytes);
+    }
+    if charset.eq_ignore_ascii_case("ascii") {
+        let held = |&b: &u8| if b.is_ascii() { char::from(b) } else { '?' };
+        return Ok(bytes.iter().map(held).collect());
+    }
+    let charset = match charset.eq_ignore_ascii_case("utf8") {
+        true => "utf8mb3".to_owned(),
+        false => charset.to_ascii_lowercase(),
+    };
+    let valid = std::str::from_utf8(bytes);
+    let end = match valid {
+        Ok(text) if charset == "utf8mb4" => return Ok(text.to_owned()),
+        Ok(text) => match text.char_indices().find(|(_, c)| c.len_utf8() > 3) {
+            Some((at, _)) => at,
+            None => return Ok(text.to_owned()),
+        },
+        Err(error) => error.valid_up_to(),
+    };
+    let bad: String = (bytes[end..].iter().take(3))
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    Err(SqlError::invalid_utf8_string(format!(
+        "Invalid {charset} character string: '{bad}'"
+    )))
 }
 
 fn call<'a>(name: &'static str, args: Vec<Expr<'a>>, span: Span) -> Expr<'a> {
@@ -550,34 +582,50 @@ impl<'a> Parser<'a> {
         if !follows {
             return Ok(None);
         }
+        let next_is_text = matches!(next.kind, TokenKind::StrLit(_));
         let start = self.advance()?.span;
         let token = self.advance()?;
-        let span = cover(start, token.span);
         let literal = match token.kind {
             TokenKind::StrLit(text) => Expr {
                 kind: ExprKind::StrLit(text),
                 span: token.span,
             },
             TokenKind::HexLit(bytes) | TokenKind::BitLit(bytes) => {
-                let hex = Expr {
-                    kind: ExprKind::HexLit(bytes),
-                    span: token.span,
-                };
                 if binary {
-                    return Ok(Some(hex));
+                    return Ok(Some(Expr {
+                        kind: ExprKind::HexLit(bytes),
+                        span: token.span,
+                    }));
                 }
-                return Ok(Some(Expr {
-                    kind: ExprKind::ConvertUsing {
-                        expr: Box::new(hex),
-                        charset_binary: false,
-                    },
-                    span,
-                }));
+                Expr {
+                    kind: ExprKind::StrLit(Cow::Owned(text_in(&word[1..], &bytes)?)),
+                    span: token.span,
+                }
             }
             _ => unreachable!("peeked a literal"),
         };
-        let literal = self.join_adjacent_strings(literal)?;
+        let literal = if next_is_text {
+            self.join_adjacent_strings(literal)?
+        } else {
+            // Its column has the name that was written, not the text.
+            let expr = Box::new(literal);
+            let kind = ExprKind::ConvertUsing {
+                expr,
+                charset_binary: false,
+            };
+            Expr {
+                kind,
+                span: token.span,
+            }
+        };
         let span = cover(start, literal.span);
+        // Only a collation tells the character set of the literal from that of the connection.
+        let is_legacy = !word.eq_ignore_ascii_case("_utf8")
+            && word.strip_prefix('_').and_then(legacy_charset).is_some();
+        if is_legacy && self.is_kw("COLLATE") {
+            let kind = to_legacy_charset(literal, Cow::Borrowed(&word[1..]), start);
+            return Ok(Some(Expr { kind, span }));
+        }
         Ok(Some(if binary {
             Expr {
                 kind: ExprKind::UnaryBinary(Box::new(literal)),

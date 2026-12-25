@@ -1480,6 +1480,14 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
                     Value::BigInt(0),
                     Value::BigInt(1),
                 ],
+                // The index of the foreign key.
+                vec![
+                    Value::Text("Post".to_owned()),
+                    Value::Text("Post_authorId_fkey".to_owned()),
+                    Value::Text("authorId".to_owned()),
+                    Value::BigInt(1),
+                    Value::BigInt(1),
+                ],
                 vec![
                     Value::Text("User".to_owned()),
                     Value::Text("PRIMARY".to_owned()),
@@ -2109,6 +2117,18 @@ fn block_t_live_tcp_wire_protocol_and_privileges() {
 // 5. Adversarial Block T Review Regressions (Findings #1–#7)
 // ============================================================================
 
+/// Creates `name` as `definition` says without the checks of a statement: an older version did not
+/// compare it with the foreign keys that were waiting for it.
+fn create_as_an_older_version(s: &mut Session, name: &str, definition: &str) {
+    exec_ok(s, &format!("CREATE TABLE unchecked {definition}"));
+    s.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(s, "DROP TABLE unchecked");
+}
+
 #[test]
 fn block_t_adversarial_review_regressions() {
     // Findings #1, #2, #4, #5, #6 across ALL 4 backends (owned in-memory, owned persistent,
@@ -2116,7 +2136,8 @@ fn block_t_adversarial_review_regressions() {
     run_on_all_backends("adv_regressions", |s, backend| {
         // ------------------------------------------------------------------
         // Finding #1 (HIGH): Forward mismatched-type FK created under
-        // FOREIGN_KEY_CHECKS = 0 must NEVER return StorageError::CorruptPage (1030)!
+        // FOREIGN_KEY_CHECKS = 0 must NEVER return StorageError::CorruptPage (1030)! As in MySQL,
+        // the parent is refused now, but an older version could make one.
         // ------------------------------------------------------------------
         exec_ok(s, "SET FOREIGN_KEY_CHECKS = 0");
         exec_ok(
@@ -2127,7 +2148,9 @@ fn block_t_adversarial_review_regressions() {
                 FOREIGN KEY (pid) REFERENCES adv_parent(id) \
              )",
         );
-        exec_ok(s, "CREATE TABLE adv_parent (id INT PRIMARY KEY)");
+        let definition = "(id INT PRIMARY KEY)";
+        assert_err_code(s, &format!("CREATE TABLE adv_parent {definition}"), 3780);
+        create_as_an_older_version(s, "adv_parent", definition);
         exec_ok(s, "INSERT INTO adv_parent VALUES (1)");
         exec_ok(s, "INSERT INTO adv_child VALUES (1, 'seed')");
 
@@ -2141,10 +2164,9 @@ fn block_t_adversarial_review_regressions() {
                 FOREIGN KEY (a, b) REFERENCES adv_cparent(a, b) \
              )",
         );
-        exec_ok(
-            s,
-            "CREATE TABLE adv_cparent (a INT, b INT, PRIMARY KEY (a, b))",
-        );
+        let definition = "(a INT, b INT, PRIMARY KEY (a, b))";
+        assert_err_code(s, &format!("CREATE TABLE adv_cparent {definition}"), 3780);
+        create_as_an_older_version(s, "adv_cparent", definition);
         exec_ok(s, "INSERT INTO adv_cparent VALUES (1, 2)");
 
         // Matching-type forward FK to verify parent DELETE still enforces 1451.
@@ -2412,8 +2434,8 @@ fn block_t_adversarial_review_regressions() {
     let p2 = preview_alter(
         &mut cat,
         "ALTER TABLE t ADD COLUMN score INT DEFAULT 10, ADD INDEX idx_score (score), \
-         ADD CONSTRAINT chk_s CHECK (score >= 0), RENAME COLUMN score TO pts, \
-         MODIFY COLUMN pts BIGINT NOT NULL",
+         ADD CONSTRAINT chk_s CHECK (score >= 0), RENAME COLUMN name TO label, \
+         ADD INDEX idx_label (label, score)",
     )
     .expect("preview chained dependent multi-action ALTER");
     assert!(
@@ -2422,6 +2444,14 @@ fn block_t_adversarial_review_regressions() {
         p2.precheck_errors
     );
     assert!(p2.precheck_errors.is_empty());
+
+    // MySQL finds the columns to rename and to modify in the table as it was before the statement,
+    // and so does the statement itself here.
+    let chained = "ALTER TABLE t ADD COLUMN score INT DEFAULT 10, RENAME COLUMN score TO pts, \
+                   MODIFY COLUMN pts BIGINT NOT NULL";
+    let p3 = preview_alter(&mut cat, chained).expect("preview RENAME of a new column");
+    assert!(!p3.safe_to_execute);
+    assert_eq!(p3.precheck_errors, ["Unknown column 'score' in 't'"]);
 
     // Negative check: duplicate UNIQUE backfill value across 2 existing rows MUST still be caught!
     let p_dup = preview_alter(

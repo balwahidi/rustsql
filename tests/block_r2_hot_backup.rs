@@ -1893,6 +1893,18 @@ fn hot_backup_rejects_replaced_root_and_preserves_readonly_auth() {
     assert!(!moved.join("redirect").exists());
 }
 
+/// Creates `name` as `definition` says without the checks of a statement: an older version did not
+/// compare it with the foreign keys that were waiting for it.
+fn create_as_an_older_version(s: &mut Session, name: &str, definition: &str) {
+    exec_ok(s, &format!("CREATE TABLE unchecked {definition}"));
+    s.with_catalog_mut(|catalog| {
+        let mut schema = catalog.get_schema("unchecked").unwrap().clone();
+        schema.name = name.to_owned();
+        catalog.create_table(schema).unwrap();
+    });
+    exec_ok(s, "DROP TABLE unchecked");
+}
+
 #[test]
 fn hot_backup_reports_incompatible_forward_fk_even_with_identical_index_bytes() {
     let root = TempDirGuard::new("incompatible_fk");
@@ -1907,7 +1919,10 @@ fn hot_backup_reports_incompatible_forward_fk_even_with_identical_index_bytes() 
         &mut s,
         "CREATE TABLE child (id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES parent(id))",
     );
-    exec_ok(&mut s, "CREATE TABLE parent (id DATE PRIMARY KEY)");
+    let definition = "(id DATE PRIMARY KEY)";
+    let refused = s.execute_one(&format!("CREATE TABLE parent {definition}"));
+    assert_eq!(refused.unwrap_err().errno, 3780);
+    create_as_an_older_version(&mut s, "parent", definition);
     // DATE encodes Unix epoch day zero just like INT 0.
     exec_ok(&mut s, "INSERT INTO parent VALUES ('1970-01-01')");
     exec_ok(&mut s, "INSERT INTO child VALUES (1,0)");

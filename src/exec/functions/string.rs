@@ -806,7 +806,8 @@ pub(super) const FUNCTIONS: &[Function] = &[
         names: &["TO_BASE64"],
         result: |args| {
             let number = args[0].collation.coercibility == Coercibility::Numeric;
-            let bytes = u64::from(args[0].chars()) * if number { 1 } else { 4 };
+            let is_text = !number && !args[0].is_binary();
+            let bytes = u64::from(args[0].chars()) * if is_text { 4 } else { 1 };
             Ok(text_result(false, base64_len(bytes), args[0].not_null))
         },
         eval: to_base64,

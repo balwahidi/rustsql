@@ -16,8 +16,8 @@ use rustsql::{
     AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LogLevel, LoopbackServer, PitrRestoreOptions,
     PitrTarget, QueryOutput, ServerConfig, Session, SessionConfig, SqlError,
     backup_data_dir_with_report, check_import_sql, disable_wal_archiving,
-    doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql, integrity_check,
-    open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
+    doctor_report_with_backup, export_logical_sql_with_warnings, import_logical_sql,
+    integrity_check, open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
     preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
     restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
     status_report, verify_backup, verify_wal_archive_dir, verify_wal_archive_for,
@@ -1450,8 +1450,11 @@ fn run_cli() -> ExitCode {
         CliCommand::Dump {
             data_dir,
             output_file,
-        } => match export_logical_sql_from_dir(&data_dir) {
-            Ok(sql) => {
+        } => match export_logical_sql_with_warnings(&data_dir) {
+            Ok((sql, warnings)) => {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
                 if let Some(path) = output_file {
                     if let Err(err) = write_private_file(&path, sql.as_bytes()) {
                         eprintln!(

@@ -3640,7 +3640,9 @@ fn split_host_port(addr: &str) -> Result<(&str, u16), String> {
 /// `timeline_id` on Page 0 (`generation += 1`, `sync_all()`), and recycles `rustsql.wal` to `gen + 1`.
 pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteReport, SqlError> {
     use crate::storage::pager::{FilePageStore, PageStore};
-    use crate::storage::wal::{FileWalStore, WalHeader, WalStore, recover_with_expected_timeline};
+    use crate::storage::wal::{
+        FileWalStore, WalHeader, WalStore, check_log_present, recover_with_expected_timeline,
+    };
 
     let dir = data_dir.as_ref();
     // Checked before anything is opened: on any other directory, change nothing.
@@ -3652,6 +3654,7 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
     }
     let mut page_store = FilePageStore::open(dir).map_err(SqlError::from)?;
     let settings = crate::runtime_config::OfflinePromotionSettings::load(dir)?;
+    check_log_present(dir).map_err(SqlError::from)?;
     let mut wal_store = FileWalStore::open(dir).map_err(SqlError::from)?;
 
     let report = recover_with_expected_timeline(&mut page_store, &mut wal_store, None)

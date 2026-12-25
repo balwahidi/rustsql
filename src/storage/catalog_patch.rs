@@ -10,7 +10,7 @@ use super::{
     PAGE_HEADER_SIZE, PageHeader, PageType, PersistentStore, StorageError, TableStats, TriggerDef,
     TxOverlay, ViewDef,
 };
-use crate::collation::Collation;
+use crate::catalog::NamedCollation;
 use crate::fast_hash::FastMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub(super) struct EncodedCatalog {
     views: Arc<BTreeMap<String, ViewDef>>,
     triggers: Arc<BTreeMap<String, TriggerDef>>,
     databases: Arc<BTreeSet<String>>,
-    database_collations: Arc<BTreeMap<String, Collation>>,
+    database_collations: Arc<BTreeMap<String, NamedCollation>>,
     table_stats: Arc<BTreeMap<String, TableStats>>,
     default_db: Option<String>,
     databases_explicit: bool,

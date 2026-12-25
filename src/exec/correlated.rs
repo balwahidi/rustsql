@@ -121,7 +121,10 @@ pub(super) fn run(
         return Ok(None);
     }
     match prepared(sq, key, stmt, outer, want, ctx, params) {
-        Some(prepared) => prepared.run(sq, stmt, outer, want, ctx, params),
+        Some(prepared) => {
+            let _env = crate::stmt_env::enter_query();
+            prepared.run(sq, stmt, outer, want, ctx, params)
+        }
         None => Ok(None),
     }
 }

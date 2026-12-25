@@ -5,7 +5,8 @@
 //!
 //! A string bound to a number is read as one where that changes a result: `'2.50' + id` is a
 //! `DOUBLE`, but `? + id` with the same string is an exact number. Those places are arithmetic,
-//! `ROUND`, `TRUNCATE`, the functions that return one of their arguments, and `LIMIT`.
+//! `ROUND`, `TRUNCATE`, the functions that return one of their arguments, and `LIMIT`. A parameter
+//! that is compared with a column also reads some numbers in another way than a constant does.
 
 use super::*;
 use crate::ast::{LimitClause, LimitParam};
@@ -76,11 +77,173 @@ enum TextAs {
     Count,
 }
 
+/// Where a parameter is compared with a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// `=` or `<>`.
+    Equality,
+    /// `<=>`.
+    NullSafe,
+    /// `<`, `<=`, `>` or `>=`.
+    Order,
+    /// The bounds of a `BETWEEN`.
+    Low,
+    High,
+    /// An item of an `IN` list.
+    Item,
+    /// All of an `IN` list, which is compared as with `=`.
+    OnlyItem,
+}
+
+impl Place {
+    /// Whether the parameter is all that the column is compared with.
+    fn is_alone(self) -> bool {
+        matches!(
+            self,
+            Self::Equality | Self::NullSafe | Self::Order | Self::OnlyItem
+        )
+    }
+}
+
+/// Any `YEAR` between the year 0 and the others.
+const NO_YEAR: i64 = 100;
+
+/// The number that a value is, if it is one or a string of one.
+fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Text(text) => DecimalVal::parse_str(text)
+            .map(|d| d.to_f64())
+            .ok()
+            .or_else(|| text.parse().ok())
+            .filter(|n: &f64| n.is_finite()),
+        value => {
+            let value = value_to_eval(value);
+            convert::is_plain_number(&value)
+                .then(|| convert::double(&value))
+                .flatten()
+        }
+    }
+}
+
+/// The last moment of the month, if `value` is a day after its end such as 2024-02-30. MySQL
+/// compares it with dates by its digits, and it equals none.
+fn end_of_month_before(value: &Value) -> Option<i64> {
+    let (year, month, day) = match value {
+        Value::Text(text) => {
+            let date = crate::temporal::parse_datetime(text)?;
+            (date.year, date.month, date.day)
+        }
+        value => {
+            let mut digits = number(value).filter(|n| (1e4..1e14).contains(n))? as u64;
+            if digits >= 100_000_000 {
+                digits /= 1_000_000;
+            }
+            let year = match (digits / 10_000) as u32 {
+                year @ 0..70 => year + 2000,
+                year @ 70..100 => year + 1900,
+                year => year,
+            };
+            (year, (digits / 100 % 100) as u32, (digits % 100) as u32)
+        }
+    };
+    let days = |day: u32| ymd_to_days(year as i32, month as u8, day as u8);
+    if !(29..=31).contains(&day) || days(day).is_some() {
+        return None;
+    }
+    let last = (28..day).rev().find_map(days)?;
+    Some((i64::from(last) + 1) * MICROS_PER_DAY - 1)
+}
+
+/// What a number, or a string of one, that is bound to a parameter stands for next to a column,
+/// if that is not what the same constant in the statement stands for:
+///
+/// - Next to a `YEAR` one or two digits are no year, and a string of zeros is the year 0.
+/// - Next to a `DATE` a number keeps its time, and a day after the end of its month stands there.
+///   Eight digits or less have no time, which only `IN` sees for a fraction.
+/// - Next to a `TIME` a number that is no time matches nothing.
+/// - Next to an integer a whole `DOUBLE` is that integer, as in the statement.
+fn compared_value(column: ColumnType, place: Place, value: &Value) -> Option<Value> {
+    let is_text = matches!(value, Value::Text(_));
+    match column {
+        ColumnType::Year => {
+            let n = number(value)?;
+            let whole = n.trunc();
+            if n < 0.0 || whole > 2155.0 {
+                None
+            } else if whole >= 1901.0 {
+                let year = match place {
+                    Place::Low => n.ceil(),
+                    Place::Item if n != whole => return None,
+                    _ => whole,
+                };
+                Some(Value::BigInt(year as i64))
+            } else if n == 0.0 || whole == 0.0 && place == Place::Order {
+                Some(Value::BigInt(0))
+            } else {
+                Some(Value::BigInt(NO_YEAR))
+            }
+        }
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
+            if let Some(end) = end_of_month_before(value) {
+                return match place {
+                    Place::Item => None,
+                    Place::Equality | Place::NullSafe | Place::OnlyItem => Some(Value::BigInt(0)),
+                    _ => Some(Value::DateTime(end)),
+                };
+            }
+            if is_text {
+                return None;
+            }
+            let n = number(value)?;
+            if (0.0..1.0).contains(&n) {
+                return place.is_alone().then_some(Value::BigInt(0));
+            }
+            // A number of eight digits or less has no time.
+            let value = match column {
+                ColumnType::Date if n < 1e8 && !matches!(place, Place::Item | Place::OnlyItem) => {
+                    return None;
+                }
+                _ if n < 1e8 => EvalValue::Int(n as i128),
+                _ => value_to_eval(value),
+            };
+            convert::stored_moment(&value).map(Value::DateTime)
+        }
+        ColumnType::Time => {
+            let n = number(value)?;
+            let time = match value {
+                Value::Text(text) if text.contains(['e', 'E']) => None,
+                Value::Text(text) => crate::temporal::parse_time(text).map(|t| t.micros),
+                _ if place.is_alone() => convert::time_of_number(n),
+                _ => return None,
+            };
+            match (time, value) {
+                (Some(time), Value::Text(_)) => Some(Value::Time(time)),
+                (Some(_), _) => None,
+                // `NULL <=> NULL` is true.
+                (None, _) => (place != Place::NullSafe).then_some(Value::Null),
+            }
+        }
+        column if column.is_integer() => match value {
+            Value::Float(f) if f.fract() == 0.0 && place.is_alone() => {
+                let whole = *f as i128;
+                i64::try_from(whole)
+                    .map(Value::BigInt)
+                    .or_else(|_| u64::try_from(whole).map(Value::UInt))
+                    .ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The type of a parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParamType {
     pub kind: ParamKind,
     text_as: TextAs,
+    /// The column that it is compared with, see [`compared_value`].
+    beside: Option<(ColumnType, Place)>,
 }
 
 impl ParamType {
@@ -90,6 +253,12 @@ impl ParamType {
     }
 
     fn bind(self, value: &mut Value) {
+        if let Some((column, place)) = self.beside {
+            if let Some(compared) = compared_value(column, place, value) {
+                *value = compared;
+            }
+            return;
+        }
         let Value::Text(text) = value else {
             return;
         };
@@ -139,7 +308,15 @@ fn leading_count(text: &str) -> u64 {
     }
 }
 
-/// Gives the strings among `params` the types that the statement was prepared with.
+/// The types of a prepared statement's parameters.
+#[derive(Debug, Clone, Default)]
+pub struct ParamTypes {
+    pub(crate) types: Vec<Option<ParamType>>,
+    /// The version of the schema they were found with, or `None` to find them each time.
+    pub(crate) schema: Option<u64>,
+}
+
+/// Gives `params` the types that the statement was prepared with.
 pub(crate) fn bind_param_types(types: &[Option<ParamType>], params: &mut [Value]) {
     for (param_type, value) in types.iter().zip(params) {
         if let Some(param_type) = param_type {
@@ -156,6 +333,7 @@ pub(crate) fn describe_count(functions: &SessionFunctions, count: LimitParam) {
         let param_type = ParamType {
             kind: COUNT,
             text_as: TextAs::Count,
+            beside: None,
         };
         functions.set_param_type(index, param_type, false);
     }
@@ -180,6 +358,7 @@ pub(crate) fn describe_value(functions: &SessionFunctions, column: &ColumnDef, v
         let param_type = ParamType {
             kind: column.col_type.into(),
             text_as: TextAs::Text,
+            beside: None,
         };
         give(functions, value, param_type, true);
     }
@@ -271,6 +450,10 @@ impl Context<'_, '_> {
             }
             _ => {}
         }
+        self.column_type(expr).map(ParamKind::from)
+    }
+
+    fn column_type(&self, expr: &Expr<'_>) -> Option<ColumnType> {
         let inferred = infer_expr_type(
             expr,
             self.scope,
@@ -281,7 +464,7 @@ impl Context<'_, '_> {
             self.params,
             self.depth,
         );
-        Some(inferred.ok()?.0.into())
+        inferred.ok().map(|(column, ..)| column)
     }
 
     fn describe(&self, expr: &Expr<'_>, kind: ParamKind) {
@@ -290,8 +473,41 @@ impl Context<'_, '_> {
 
     fn give(&self, expr: &Expr<'_>, kind: ParamKind, text_as: TextAs) {
         if is_open(expr) {
-            let param_type = ParamType { kind, text_as };
+            let param_type = ParamType {
+                kind,
+                text_as,
+                beside: None,
+            };
             give(&self.ctx.config.functions, expr, param_type, false);
+        }
+    }
+
+    /// Notes the parameters that are compared with `column`, if that is a column.
+    fn compare<'e>(
+        &self,
+        column: &Expr<'_>,
+        others: impl IntoIterator<Item = &'e Expr<'e>>,
+        place: Place,
+    ) {
+        if !matches!(column.kind, ExprKind::Column { .. }) {
+            return;
+        }
+        let mut others = others
+            .into_iter()
+            .filter(|other| matches!(other.kind, ExprKind::Placeholder(_)))
+            .peekable();
+        if others.peek().is_none() {
+            return;
+        }
+        if let Some(column) = self.column_type(column) {
+            let param_type = ParamType {
+                kind: column.into(),
+                text_as: TextAs::Text,
+                beside: Some((column, place)),
+            };
+            for other in others {
+                give(&self.ctx.config.functions, other, param_type, false);
+            }
         }
     }
 
@@ -343,16 +559,37 @@ impl Context<'_, '_> {
                         operands.for_each(|operand| self.describe(operand, INTEGER));
                     }
                     _ if is_arithmetic(*op) => self.share(operands, TextAs::Number, Double),
-                    _ => self.share(operands, TextAs::Text, Text),
+                    _ => {
+                        let place = match op {
+                            BinaryOp::Eq | BinaryOp::Neq => Some(Place::Equality),
+                            BinaryOp::NullSafeEq => Some(Place::NullSafe),
+                            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                                Some(Place::Order)
+                            }
+                            _ => None,
+                        };
+                        if let Some(place) = place {
+                            self.compare(left, [right.as_ref()], place);
+                            self.compare(right, [left.as_ref()], place);
+                        }
+                        self.share(operands, TextAs::Text, Text);
+                    }
                 }
             }
             ExprKind::Between {
                 expr, low, high, ..
             } => {
+                self.compare(expr, [low.as_ref()], Place::Low);
+                self.compare(expr, [high.as_ref()], Place::High);
                 let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
                 self.share(operands.into_iter(), TextAs::Text, Text);
             }
             ExprKind::InList { expr, list, .. } => {
+                let place = match list.len() {
+                    1 => Place::OnlyItem,
+                    _ => Place::Item,
+                };
+                self.compare(expr, list, place);
                 let operands = std::iter::once(expr.as_ref()).chain(list);
                 self.share(operands, TextAs::Text, Text);
             }

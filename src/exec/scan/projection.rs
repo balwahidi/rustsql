@@ -282,6 +282,10 @@ fn coalesced_columns(compiler: &Compiler<'_>, expr: &Expr<'_>) -> Option<Vec<usi
         columns.push(column);
         types.push(column_type);
     }
+    // The result of `BIT` columns is a number.
+    if types.iter().any(|t| matches!(t, ColumnType::Bit(_))) {
+        return None;
+    }
     // Values of different types are converted to the type they have in common, unless the client
     // sees no difference.
     let is_binary = |t: &ColumnType| {

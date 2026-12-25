@@ -92,6 +92,7 @@ pub(super) fn eval_row_in_subquery(
         }
     };
     let (rows, rhs_collations) = &*found;
+    let drops_times = dates::is_joined(expr_span, sq.uncorrelated);
     let collations = lhs
         .iter()
         .enumerate()
@@ -111,14 +112,22 @@ pub(super) fn eval_row_in_subquery(
         let mut matched = TriBool::True;
         for (i, (left, _)) in lhs.iter().enumerate() {
             let right = value_to_eval(&row[i]);
-            matched = matched.and(compare_eval_values_collated(
-                left,
-                &right,
-                BinaryOp::Eq,
-                collations[i],
-                ctx,
-                expr_span,
-            )?);
+            let same_day = if drops_times {
+                dates::is_day_in(left, std::slice::from_ref(&row[i]), ctx, expr_span)?
+            } else {
+                None
+            };
+            matched = matched.and(match same_day {
+                Some(same_day) => TriBool::from_bool(same_day),
+                None => compare_eval_values_collated(
+                    left,
+                    &right,
+                    BinaryOp::Eq,
+                    collations[i],
+                    ctx,
+                    expr_span,
+                )?,
+            });
             if matched == TriBool::False {
                 break;
             }

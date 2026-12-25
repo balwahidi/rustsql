@@ -1044,14 +1044,17 @@ enum Node<'e> {
     Call(Box<FuncCall<'e>>),
     /// A function call that needs less than that.
     Native(Box<Native<'e>>, Span),
-    /// A date and time as a string with this many fraction digits. Other values stay as they are.
+    /// A date and time as a string with this many fraction digits, unless there is no number of
+    /// them, and a `BIT` as its bytes. Other values stay as they are.
     TimeText {
         node: Box<Node<'e>>,
-        fsp: u8,
+        fsp: Option<u8>,
         is_binary: bool,
     },
     /// A date and time with this many fraction digits as a number.
     TimeNumber(Box<Node<'e>>, u8),
+    /// A `BIT` as a number. Other values stay as they are.
+    BitNumber(Box<Node<'e>>),
     /// The integers of a `ZEROFILL` column as strings with this many digits.
     ZeroFilled(Box<Node<'e>>, u8),
     /// An operand whose string is read as a number.
@@ -1373,10 +1376,14 @@ impl EvalValue<'_> {
 }
 
 /// See [`Node::TimeText`].
-fn time_as_text(value: EvalValue<'_>, fsp: u8, is_binary: bool) -> EvalValue<'_> {
-    if !matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)) {
-        return value;
+fn time_as_text(value: EvalValue<'_>, fsp: Option<u8>, is_binary: bool) -> EvalValue<'_> {
+    if let EvalValue::Bit { value, width } = value {
+        return EvalValue::Bytes(Cow::Owned(bit_to_be_bytes(value, width)));
     }
+    let Some(fsp) = fsp.filter(|_| matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)))
+    else {
+        return value;
+    };
     let text = temporal_text(&value, fsp);
     if is_binary {
         EvalValue::Bytes(Cow::Owned(text.into_bytes()))
@@ -1484,6 +1491,10 @@ impl<'e> Node<'e> {
                 is_binary,
             } => Ok(time_as_text(node.eval(row, env)?, *fsp, *is_binary)),
             Self::TimeNumber(node, fsp) => Ok(exact_time::number(node.eval(row, env)?, *fsp)),
+            Self::BitNumber(node) => Ok(match node.eval(row, env)? {
+                EvalValue::Bit { value, .. } => EvalValue::UInt(value),
+                value => value,
+            }),
             Self::ZeroFilled(node, width) => Ok(zerofill::fill(node.eval(row, env)?, *width)),
             Self::Number(expr, node) => Ok(convert::operand_number(expr, node.eval(row, env)?)),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
@@ -1617,6 +1628,7 @@ impl Pred<'_> {
                 }
                 if let Some(operands) = operands
                     && (kinds.are_mixed()
+                        || matches!(value, EvalValue::Year(_))
                         || matches!(low, EvalValue::Null)
                         || matches!(high, EvalValue::Null))
                 {
@@ -2037,6 +2049,15 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    /// Whether an operand is computed for each row (see [`is_computed`]) or a column of a table
+    /// that has no stored types, as the result of a subquery.
+    fn compares_by_row<const N: usize>(&self, operands: [&Node<'_>; N]) -> bool {
+        is_computed(operands)
+            || operands
+                .iter()
+                .any(|node| matches!(node, Node::Column(_)) && self.column_type(node).is_none())
+    }
+
     /// The value of an expression that is the same for every row.
     fn constant(&self, expr: &Expr<'_>) -> Option<EvalValue<'static>> {
         if varies(expr) {
@@ -2224,8 +2245,9 @@ impl<'c> Compiler<'c> {
         exprs: [&'e Expr<'e>; 2],
         span: Span,
     ) -> Pred<'e> {
-        let operands =
-            is_computed([&left, &right]).then(|| Box::new(Operands::new(exprs, [&left, &right])));
+        let operands = self
+            .compares_by_row([&left, &right])
+            .then(|| Box::new(Operands::new(exprs, [&left, &right])));
         let split = |node: Node<'e>| match node {
             Node::Int(int, general) => (Some(int), *general),
             node => (self.int_node(&node), node),
@@ -2436,7 +2458,10 @@ impl<'c> Compiler<'c> {
         }
         let is_other_column = matches!(
             self.column_type(&node),
-            Some(t) if !matches!(t, ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time)
+            Some(t) if !matches!(
+                t,
+                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time | ColumnType::Bit(_)
+            )
         );
         let is_text = match &node {
             Node::Call(call) => matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower),
@@ -2447,17 +2472,19 @@ impl<'c> Compiler<'c> {
             return node;
         }
         let outer = self.env.outer.map(OuterScope::Ctx);
-        let fsp = infer_expr_temporal_fsp(
-            expr,
-            Some(self.env.scope),
-            None,
-            None,
-            outer.as_ref(),
-            None,
-            Some(self.env.ctx),
-            self.env.params,
-            0,
-        );
+        let fsp = (!stmt_env::get().stored_expression).then(|| {
+            infer_expr_temporal_fsp(
+                expr,
+                Some(self.env.scope),
+                None,
+                None,
+                outer.as_ref(),
+                None,
+                Some(self.env.ctx),
+                self.env.params,
+                0,
+            )
+        });
         match node {
             Node::Const(value) => Node::Const(time_as_text(value, fsp, is_binary)),
             node => Node::TimeText {
@@ -2624,6 +2651,7 @@ impl<'c> Compiler<'c> {
                 if self.is_read_beside(left, right)
                     || self.is_read_beside(right, left)
                     || self.is_column_pair_to_interpret(&l, &r)
+                    || self.is_day_of_outer_row([left, right], [&l, &r])
                     || self.is_result_to_interpret(left, &l, &r)
                     || self.is_result_to_interpret(right, &r, &l)
                     || self.is_invalid_date(&l, &r)
@@ -2637,8 +2665,12 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
+                self.round_constant(left, &mut l, &r);
+                self.round_constant(right, &mut r, &l);
                 self.convert_constant(left, &mut l, &r);
                 self.convert_constant(right, &mut r, &l);
+                self.whole_beside_integer(left, &mut l, &r);
+                self.whole_beside_integer(right, &mut r, &l);
                 Some(
                     self.int_range(*op, &l, &r)
                         .or_else(|| self.int_range(swap_sides(*op), &r, &l))
@@ -2673,6 +2705,10 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
+                if !expr_has_any_column(low_expr) && !expr_has_any_column(high_expr) {
+                    self.round_constant(low_expr, &mut low, &value);
+                    self.round_constant(high_expr, &mut high, &value);
+                }
                 let mixed = if self
                     .column_type(&value)
                     .is_some_and(convert::reads_constants)
@@ -2681,6 +2717,8 @@ impl<'c> Compiler<'c> {
                 {
                     self.convert_constant(low_expr, &mut low, &value);
                     self.convert_constant(high_expr, &mut high, &value);
+                    self.whole_beside_integer(low_expr, &mut low, &value);
+                    self.whole_beside_integer(high_expr, &mut high, &value);
                     Some(false)
                 } else if self.column_type(&value) == Some(ColumnType::Year) {
                     // A bound that is a constant is still read as a year.
@@ -2693,7 +2731,7 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
-                let is_computed = is_computed([&value, &low, &high]);
+                let is_computed = self.compares_by_row([&value, &low, &high]);
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -2739,6 +2777,9 @@ impl<'c> Compiler<'c> {
                             .then(|| self.interpreted_pred(expr));
                     };
                     let mut constant = Node::Const(constant);
+                    if constants::is_converted_list(list) {
+                        self.round_constant(item, &mut constant, &node);
+                    }
                     let year_list =
                         list.len() > 1 && self.column_type(&node) == Some(ColumnType::Year);
                     if year_list
@@ -2763,7 +2804,7 @@ impl<'c> Compiler<'c> {
                 }
                 let pred = self.int_in(&node, &items).unwrap_or_else(|| {
                     let mut in_list = InList::new(items, collation, expr.span);
-                    if is_computed([&node]) {
+                    if self.compares_by_row([&node]) {
                         in_list.compare_by_expression(value, list);
                     }
                     Pred::In(node, in_list)
@@ -2899,6 +2940,26 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    /// See [`constants::rounded`].
+    fn round_constant(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+        if let (Node::Const(value), Node::Column(idx)) = (constant, other)
+            && let Some((_, column)) = find_col_def_by_global(self.env.scope, *idx)
+            && let Some(rounded) =
+                constants::rounded(column.col_type, || column.temporal_fsp, expr, value)
+        {
+            *value = rounded;
+        }
+    }
+
+    /// See [`convert::whole_beside_integer`].
+    fn whole_beside_integer(&self, expr: &Expr<'_>, constant: &mut Node<'_>, other: &Node<'_>) {
+        if let Node::Const(value) = constant
+            && self.column_type(other).is_some_and(ColumnType::is_integer)
+        {
+            convert::whole_beside_integer(expr, value, &EvalValue::Int(0));
+        }
+    }
+
     /// Whether two columns compare otherwise than a column and a constant would: a `TIME` with a
     /// string, or a date with a number.
     fn is_column_pair_to_interpret(&self, left: &Node<'_>, right: &Node<'_>) -> bool {
@@ -2906,6 +2967,18 @@ impl<'c> Compiler<'c> {
             (self.column_type(left), self.column_type(right)),
             (Some(a), Some(b)) if is_temporal_type(a) != is_temporal_type(b)
         )
+    }
+
+    /// Whether a column compares with one of an enclosing query, which is a constant here, and one
+    /// is a `DATE` and the other a string (see [`dates`]).
+    fn is_day_of_outer_row(&self, exprs: [&Expr<'_>; 2], nodes: [&Node<'_>; 2]) -> bool {
+        let is_date = |node: &Node<'_>| match node {
+            Node::Const(value) => matches!(value, EvalValue::Date(_)),
+            _ => self.column_type(node) == Some(ColumnType::Date),
+        };
+        nodes.iter().any(|node| matches!(node, Node::Const(_)))
+            && is_date(nodes[0]) != is_date(nodes[1])
+            && dates::have_no_time(exprs[0], exprs[1])
     }
 
     /// Whether the result of a subquery compares with a column as another column would and only one

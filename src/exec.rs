@@ -7,6 +7,7 @@ mod conditions;
 mod constants;
 pub(crate) mod convert;
 mod correlated;
+mod dates;
 mod decimal_type;
 mod default_exprs;
 mod derived;
@@ -44,9 +45,10 @@ mod zerofill;
 pub use written_tables::NamedColumn;
 
 use self::conditions::Conditions;
+pub(crate) use self::dates::enter_joining_change;
 pub(crate) use self::ignore::{coerce_dml, ignored_default, omitted_default};
 pub use self::json_table::JsonTablePlan;
-pub use self::param_types::{ParamKind, ParamType};
+pub use self::param_types::{ParamKind, ParamType, ParamTypes};
 pub(crate) use self::param_types::{
     bind_param_types, describe_count, describe_query_values, describe_value,
 };
@@ -78,12 +80,13 @@ use crate::ast::{
     WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
 };
 use crate::catalog::{
-    ColumnDef, DEFAULT_DATABASE, IndexDef, IndexKeyPart, Table, TableSchema, ViewDef,
-    encode_storage_table_key, is_reserved_database_name, legacy_collation, resolve_database_in_set,
+    ColumnDef, DEFAULT_DATABASE, IndexDef, IndexKeyPart, NamedCollation, Table, TableSchema,
+    ViewDef, encode_storage_table_key, is_reserved_database_name, resolve_database_in_set,
     resolve_table_key_in_map,
 };
 use crate::collation::{
-    Coercibility, Collation, DerivedCollation, aggregate_collations, resolve_binary_collation,
+    Coercibility, Collation, DerivedCollation, TextCharset, aggregate_collations,
+    resolve_binary_collation,
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::explain::{
@@ -252,7 +255,7 @@ pub struct EvalCtx<'a> {
     /// execution (when `config.database` is temporarily switched to the prepare-time database).
     pub live_database: Option<Option<&'a str>>,
     /// Active database default collation (used for `@@collation_database` and schema metadata).
-    pub database_collation: Collation,
+    pub database_collation: NamedCollation,
     /// Block Q2: optional per-query bounded disk-spill arena (`None` disables spilling).
     pub spill_arena: Option<&'a SpillArena>,
     /// Where the outermost `SELECT` may leave its rows as text.
@@ -263,10 +266,11 @@ pub struct EvalCtx<'a> {
 
 #[inline]
 pub(crate) fn session_connection_collation(ctx: EvalCtx<'_>) -> Collation {
-    let name = &ctx.config.collation_connection;
-    Collation::from_name(name)
-        .or_else(|| legacy_collation(name).map(|(_, _, compares)| compares))
-        .unwrap_or(Collation::Utf8mb4Bin)
+    connection_collation(ctx).compares
+}
+
+fn connection_collation(ctx: EvalCtx<'_>) -> NamedCollation {
+    NamedCollation::from_name(&ctx.config.collation_connection).unwrap_or(NamedCollation::DEFAULT)
 }
 
 impl<'a> EvalCtx<'a> {
@@ -284,7 +288,7 @@ impl<'a> EvalCtx<'a> {
             user_vars: None,
             dml_target_db: None,
             live_database: None,
-            database_collation: Collation::Utf8mb4Bin,
+            database_collation: NamedCollation::DEFAULT,
             spill_arena: None,
             text_rows: None,
             trigger_rows: None,
@@ -323,8 +327,9 @@ impl<'a> EvalCtx<'a> {
     ) -> Result<(), SqlError> {
         if let Some(vars) = self.user_vars {
             let connection = session_connection_collation(*self);
-            let collation = collation
-                .unwrap_or_else(|| DerivedCollation::new(connection, Coercibility::Coercible));
+            let collation = collation.unwrap_or_else(|| {
+                DerivedCollation::named(connection_collation(*self), Coercibility::Coercible)
+            });
             let is_big = estimate_row_bytes(std::slice::from_ref(&value)) > COUNTED_VARIABLE_BYTES;
             vars.borrow_mut().set(name, value, collation, connection);
             if is_big {
@@ -2244,6 +2249,9 @@ fn as_string_operand<'a>(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> EvalValue<'a> {
+    if let EvalValue::Bit { value, width } = v {
+        return EvalValue::Bytes(Cow::Owned(bit_to_be_bytes(value, width)));
+    }
     if matches!(v, EvalValue::Int(_) | EvalValue::UInt(_)) {
         return match zerofill::width(expr, scope, aliases, outer) {
             Some(width) => zerofill::fill(v, width),
@@ -2306,6 +2314,13 @@ pub fn assigned_value<'a>(
     // An integer that a string column takes has no zeros of a `ZEROFILL`.
     if !stores_times_as_text(column) || matches!(value, EvalValue::Int(_) | EvalValue::UInt(_)) {
         return value;
+    }
+    if let EvalValue::Bit { value: bits, .. } = value {
+        // [`coerce_for_column`] stores those of a column.
+        return match expr.kind {
+            ExprKind::Column { .. } => value,
+            _ => EvalValue::UInt(bits),
+        };
     }
     time_as_text(expr, value, scope, store, ctx, params)
 }
@@ -2496,6 +2511,44 @@ fn push_in_case(out: &mut String, s: &str, upper: bool) {
 /// The string made of the bytes of binary strings.
 fn binary_string(bytes: Vec<u8>) -> EvalValue<'static> {
     EvalValue::Bytes(Cow::Owned(bytes))
+}
+
+/// A value as a string of at most `max_len` characters. A binary string that is no text gives
+/// `NULL`, or what comes before the error in a mode that is not strict.
+fn characters_of_bytes(
+    value: EvalValue<'_>,
+    max_len: Option<u32>,
+    ctx: EvalCtx<'_>,
+) -> EvalValue<'static> {
+    let bytes = match &value {
+        EvalValue::Bit { value, width } => Some(Cow::Owned(bit_to_be_bytes(*value, *width))),
+        value => binary_bytes(value).map(Cow::Borrowed),
+    };
+    let s = match bytes {
+        Some(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_owned(),
+            Err(error) => {
+                let (text, rest) = bytes.split_at(error.valid_up_to());
+                let start: String = rest.iter().take(3).map(|b| format!("{b:02X}")).collect();
+                let message = format!("Invalid utf8mb4 character string: '{start}'");
+                ctx.config.functions.warn(1300, message);
+                if ctx.config.strict_mode {
+                    return EvalValue::Null;
+                }
+                String::from_utf8_lossy(text).into_owned()
+            }
+        },
+        None => eval_value_to_string(&value),
+    };
+    let end = max_len.and_then(|n| Some((n, s.char_indices().nth(n as usize)?.0)));
+    EvalValue::Text(Cow::Owned(match end {
+        Some((n, end)) => {
+            let message = format!("Truncated incorrect CHAR({n}) value: '{s}'");
+            ctx.config.functions.warn(1292, message);
+            s[..end].to_owned()
+        }
+        None => s,
+    }))
 }
 
 /// The bytes of a binary string.
@@ -3245,12 +3298,16 @@ fn eval_coalesced_ref<'r>(row: &'r [Value], globals: &[usize]) -> &'r Value {
 
 fn col_def_derived_collation(c: &ColumnDef) -> DerivedCollation {
     if c.col_type.is_text_like() {
-        DerivedCollation::new(c.collation, Coercibility::Implicit)
+        let legacy = c.extra.as_deref().and_then(|e| e.legacy_collation);
+        let compares = c.collation;
+        DerivedCollation::named(NamedCollation { compares, legacy }, Coercibility::Implicit)
     } else if matches!(
         c.col_type,
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
     ) {
         DerivedCollation::new(Collation::Binary, Coercibility::Implicit)
+    } else if matches!(c.col_type, ColumnType::Bit(_)) {
+        DerivedCollation::bits()
     } else {
         DerivedCollation::numeric()
     }
@@ -3300,7 +3357,7 @@ fn coalesced_col_meta(scope: &QueryScope, cc: &CoalescedCol, out_name: String) -
     }
     let dc = coalesced_col_derived_collation(scope, cc);
     if meta.col_type.is_text_like() {
-        meta = meta.with_collation(dc.collation);
+        meta = with_named_collation(meta, dc.as_named());
     }
     meta
 }
@@ -3820,6 +3877,8 @@ enum CachedInFamily {
 struct CachedInSet {
     /// Whether the values are not constants, so that a `TIME` next to a string is its text.
     are_of_rows: bool,
+    /// A `DATE` compares with a string among them, or a string with a `DATE`, without its time.
+    drops_times: bool,
     is_empty: bool,
     has_null: bool,
     family: Option<CachedInFamily>,
@@ -4155,13 +4214,16 @@ fn default_derived_for_meta(meta: &ColumnMeta, is_untyped_null: bool) -> Derived
         return DerivedCollation::ignorable();
     }
     if meta.col_type.is_text_like() {
-        let coll = Collation::from_wire_id(meta.collation_id).unwrap_or(Collation::Utf8mb4Bin);
+        let coll = NamedCollation {
+            compares: Collation::from_wire_id(meta.collation_id).unwrap_or(Collation::Utf8mb4Bin),
+            legacy: meta.source.as_ref().and_then(|s| s.legacy_collation),
+        };
         let coerc = if !meta.table.is_empty() {
             Coercibility::Implicit
         } else {
             Coercibility::Coercible
         };
-        DerivedCollation::new(coll, coerc)
+        DerivedCollation::named(coll, coerc)
     } else if matches!(
         meta.col_type,
         ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
@@ -4172,6 +4234,8 @@ fn default_derived_for_meta(meta: &ColumnMeta, is_untyped_null: bool) -> Derived
             Coercibility::Coercible
         };
         DerivedCollation::new(Collation::Binary, coerc)
+    } else if matches!(meta.col_type, ColumnType::Bit(_)) {
+        DerivedCollation::bits()
     } else {
         DerivedCollation::numeric()
     }
@@ -5721,6 +5785,7 @@ fn coerce_to_column_type(
                         )
                     })?
                 }
+                EvalValue::Bit { value, .. } => value.to_string(),
                 other => eval_value_to_string(&other),
             };
             // MySQL 8.4 strips trailing spaces when storing into CHAR(N).
@@ -5824,8 +5889,9 @@ fn coerce_to_column_type(
                 row_num,
                 strict_mode,
             ),
-            EvalValue::Bit { value, width } => coerce_string_len(
-                Cow::Owned(String::from_utf8_lossy(&bit_to_be_bytes(value, width)).into_owned()),
+            // A `BIT` column is copied as a number.
+            EvalValue::Bit { value, .. } => coerce_string_len(
+                Cow::Owned(value.to_string()),
                 max_chars as usize,
                 col,
                 row_num,
@@ -5851,8 +5917,8 @@ fn coerce_to_column_type(
             | EvalValue::Json(s)
             | EvalValue::Enum { label: s, .. }
             | EvalValue::Set { label: s, .. } => coerce_text(s, col, row_num, strict_mode),
-            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
-                match String::from_utf8(b.into_owned()) {
+            EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) | EvalValue::Bit { .. } => {
+                match String::from_utf8(eval_value_to_bytes(&val).into_owned()) {
                     Ok(s) => coerce_text(Cow::Owned(s), col, row_num, strict_mode),
                     Err(err) if !strict_mode => {
                         let s = String::from_utf8_lossy(err.as_bytes()).into_owned();
@@ -5920,7 +5986,8 @@ fn coerce_to_column_type(
             let bytes = match val {
                 EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
-                other => eval_value_to_string(&other).into_bytes(),
+                // Only here are the bytes of a `BIT` column copied.
+                other => eval_value_to_bytes(&other).into_owned(),
             };
             match lob_max_bytes(col.col_type, col.display_width) {
                 Some(max) if bytes.len() > max as usize => {
@@ -5938,6 +6005,7 @@ fn coerce_to_column_type(
             let mut bytes = match val {
                 EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
+                EvalValue::Bit { value, .. } => value.to_string().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
             let limit = max_bytes as usize;
@@ -5954,6 +6022,7 @@ fn coerce_to_column_type(
             let mut bytes = match val {
                 EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
+                EvalValue::Bit { value, .. } => value.to_string().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
             let limit = fixed_bytes as usize;
@@ -6141,6 +6210,7 @@ pub fn eval_single_table_where_with_cache(
     ctx.check_cancelled()?;
     if !cache.initialized {
         collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
+        dates::note_joined(expr, &mut cache.uncorrelated);
         let db_name = ctx
             .dml_target_db
             .or(ctx.config.database.as_deref())
@@ -6419,6 +6489,7 @@ pub fn eval_single_table_where_with_cache_and_alias(
     ctx.check_cancelled()?;
     if !cache.initialized {
         collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
+        dates::note_joined(expr, &mut cache.uncorrelated);
         let db_name = ctx
             .dml_target_db
             .or(ctx.config.database.as_deref())
@@ -6947,6 +7018,7 @@ pub fn eval_keyed_join_with_store(
                     0,
                     &mut uncorrelated,
                 );
+                dates::note_joined(on_expr, &mut uncorrelated);
             }
         }
     }
@@ -6968,6 +7040,7 @@ pub fn eval_keyed_join_with_store(
         )?;
         if expr_has_subquery(w) {
             collect_uncorrelated_in_expr(w, store, active_ctes, ctx, params, 0, &mut uncorrelated);
+            dates::note_joined(w, &mut uncorrelated);
         }
     }
 
@@ -7830,10 +7903,7 @@ pub fn try_extract_dml_point_pk(
     let pk_col_def = &schema.columns[pk_col];
     if pk_col_def.col_type.is_text_like() {
         // The key finds the row only if the comparison has the collation of the column.
-        let column = DerivedCollation {
-            collation: pk_col_def.collation,
-            coercibility: Coercibility::Implicit,
-        };
+        let column = col_def_derived_collation(pk_col_def);
         let constant = infer_expr_collation(val_expr, None, None, ctx)?;
         let common = resolve_binary_collation(column, constant, Some(expr.span))?;
         if common.collation != pk_col_def.collation {
@@ -7850,7 +7920,7 @@ pub fn try_extract_dml_point_pk(
         params,
         "where clause",
     )?;
-    match classify_bound_const(pk_col_def.col_type, &rhs, ctx, val_expr.span)? {
+    match bound_for_column(pk_col_def, val_expr, &rhs, ctx)? {
         BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => Ok(Some(None)),
         BoundConst::Exact(val) => match encode_raw_pk_val(pk_col_def, &val) {
             Ok(raw_pk) => Ok(Some(Some(raw_pk))),
@@ -10714,6 +10784,9 @@ fn summand(val: &EvalValue<'_>) -> EvalValue<'static> {
     }
 }
 
+/// The longest `VARBINARY`.
+const MAX_VARBINARY: u32 = 65_535;
+
 fn merge_column_types(types: &[ColumnType]) -> ColumnType {
     if types.is_empty() {
         return ColumnType::BigInt;
@@ -10769,6 +10842,23 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
             })
             .collect();
         return merge_column_types(&numbers);
+    }
+    if types.iter().any(is_bit) {
+        // Next to a string or a date, it is a binary string.
+        let length = |t: &ColumnType| match *t {
+            ColumnType::Bit(n) => n.into(),
+            ColumnType::VarBinary(n) | ColumnType::Binary(n) => n,
+            ColumnType::Varchar(n) | ColumnType::Char(n) => n.saturating_mul(4),
+            _ => 64,
+        };
+        let is_long =
+            |t: &ColumnType| matches!(t, ColumnType::Blob | ColumnType::Text | ColumnType::Json);
+        let longest = types.iter().map(length).max().unwrap_or(1).max(1);
+        return if types.iter().any(is_long) || longest > MAX_VARBINARY {
+            ColumnType::Blob
+        } else {
+            ColumnType::VarBinary(longest)
+        };
     }
     if types.iter().all(|t| {
         matches!(
@@ -11966,12 +12056,53 @@ fn infer_expr_collation(
 
 /// The collation of a result column of a string type. Numbers and dates that were unified into a
 /// string take the connection collation.
-fn text_collation(d: DerivedCollation, ctx: EvalCtx<'_>) -> Collation {
+fn text_collation(d: DerivedCollation, ctx: EvalCtx<'_>) -> NamedCollation {
     if d.coercibility == Coercibility::Numeric {
-        session_connection_collation(ctx)
+        connection_collation(ctx)
     } else {
-        d.collation
+        d.as_named()
     }
+}
+
+/// Describes a column of texts in the character set of `collation`.
+fn with_named_collation(meta: ColumnMeta, collation: NamedCollation) -> ColumnMeta {
+    let mut meta = meta.with_collation(collation.compares);
+    if meta.source.as_ref().and_then(|s| s.legacy_collation) != collation.legacy {
+        meta.source = Some(Arc::new(ColumnSource {
+            comment: meta.comment().to_owned(),
+            legacy_collation: collation.legacy,
+        }));
+    }
+    meta
+}
+
+/// 1253: `COLLATE` names a collation of another character set. Texts of `utf8mb4` and binary
+/// strings may take any `utf8mb4` collation. What is stored already is not refused: a literal does
+/// not know the connection that it was written in, and an older build took any collation.
+fn check_collate(
+    of: DerivedCollation,
+    collation: NamedCollation,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<(), SqlError> {
+    let charset = of.as_named();
+    let env = crate::stmt_env::get();
+    let is_stored = ctx.active_views.len() > usize::from(env.new_view)
+        || ctx.trigger_rows.is_some()
+        || env.stored_expression;
+    if of.charset == TextCharset::Unknown
+        || of.coercibility >= Coercibility::Numeric
+        || is_stored
+        || (charset.legacy.is_none() && collation.legacy.is_none())
+        || charset.charset_name() == collation.charset_name()
+    {
+        return Ok(());
+    }
+    Err(SqlError::collation_charset_mismatch(
+        collation.name(),
+        charset.charset_name(),
+        Some(span),
+    ))
 }
 
 /// The collation `target IN (list)` compares under.
@@ -11982,10 +12113,10 @@ fn in_list_collation(
     derive: &mut dyn FnMut(&Expr<'_>) -> Result<DerivedCollation, SqlError>,
 ) -> Result<Collation, SqlError> {
     let mut acc = derive(target)?;
-    let mut any_string = acc.coercibility < Coercibility::Numeric;
+    let mut any_string = acc.coercibility.is_string();
     for item in list {
         let c = derive(item)?;
-        any_string |= c.coercibility < Coercibility::Numeric;
+        any_string |= c.coercibility.is_string();
         acc = aggregate_collations(acc, c, Some(span))?;
     }
     if any_string && acc.coercibility == Coercibility::None {
@@ -12038,9 +12169,11 @@ fn derive_collation(
     let numeric = DerivedCollation::numeric();
     let ignorable = DerivedCollation::ignorable();
     // Looked up on demand: it parses the session setting, and comparisons derive per row.
-    let conn_coercible = || DerivedCollation {
-        collation: session_connection_collation(ctx),
-        coercibility: Coercibility::Coercible,
+    let connection = |c: Coercibility| DerivedCollation::named(connection_collation(ctx), c);
+    let conn_coercible = || connection(Coercibility::Coercible);
+    let unknown = || DerivedCollation {
+        charset: TextCharset::Unknown,
+        ..conn_coercible()
     };
     let json = DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit);
     // A string built from numbers or dates takes the connection collation.
@@ -12048,15 +12181,15 @@ fn derive_collation(
         if d.coercibility >= Coercibility::Numeric {
             conn_coercible()
         } else {
-            d
+            d.of_bytes()
         }
     };
     // Date arithmetic returns text for a text operand and a temporal value otherwise.
     let temporal = |d: DerivedCollation| {
-        if d.coercibility >= Coercibility::Numeric {
-            numeric
-        } else {
+        if d.coercibility.is_string() {
             conn_coercible()
+        } else {
+            numeric
         }
     };
     macro_rules! derive {
@@ -12074,6 +12207,22 @@ fn derive_collation(
             acc
         }};
     }
+    // `IF` and `CASE` keep the bits of a `BIT` if they give nothing else but `NULL`.
+    macro_rules! choice {
+        ($exprs:expr) => {{
+            let mut acc = ignorable;
+            let mut has_number = false;
+            for e in $exprs {
+                let c = derive!(e);
+                has_number |= c.coercibility == Coercibility::Numeric;
+                acc = aggregate_collations(acc, c, Some(e.span))?;
+            }
+            if has_number && acc.coercibility == Coercibility::Bits {
+                acc = numeric;
+            }
+            acc
+        }};
+    }
     match &expr.kind {
         ExprKind::NullLit => Ok(ignorable),
         ExprKind::BoolLit(_)
@@ -12084,10 +12233,10 @@ fn derive_collation(
         ExprKind::Placeholder(idx) => {
             Ok(runtime(RuntimeOperand::Param(*idx)).unwrap_or(conn_coercible()))
         }
-        ExprKind::HexLit(_) | ExprKind::BitLit(_) => Ok(DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Coercible,
-        }),
+        ExprKind::HexLit(_) | ExprKind::BitLit(_) => Ok(DerivedCollation::new(
+            Collation::Binary,
+            Coercibility::Coercible,
+        )),
         ExprKind::SysVar {
             name,
             scope: var_scope,
@@ -12101,10 +12250,7 @@ fn derive_collation(
                 || name.eq_ignore_ascii_case("sql_mode")
                 || name.eq_ignore_ascii_case("time_zone")
             {
-                Ok(DerivedCollation {
-                    collation: session_connection_collation(ctx),
-                    coercibility: Coercibility::SysConst,
-                })
+                Ok(connection(Coercibility::SysConst))
             } else {
                 Ok(match resolve_sysvar(name, *var_scope, ctx, expr.span) {
                     Ok((ct, _)) if !ct.is_text_like() => numeric,
@@ -12119,44 +12265,47 @@ fn derive_collation(
         ExprKind::AssignUserVar { value, .. } => {
             let assigned = derive!(value);
             Ok(match assigned.coercibility {
-                Coercibility::Numeric => numeric,
+                Coercibility::Numeric | Coercibility::Bits => numeric,
                 Coercibility::Ignorable => {
                     DerivedCollation::new(Collation::Binary, Coercibility::Implicit)
                 }
-                _ => DerivedCollation::new(assigned.collation, Coercibility::Implicit),
+                _ => DerivedCollation {
+                    coercibility: Coercibility::Implicit,
+                    ..assigned
+                },
             })
         }
-        ExprKind::CurrentUser => Ok(DerivedCollation {
-            collation: session_connection_collation(ctx),
-            coercibility: Coercibility::SysConst,
-        }),
-        ExprKind::Collate { collation, .. } => Ok(DerivedCollation {
-            collation: *collation,
-            coercibility: Coercibility::Explicit,
-        }),
+        ExprKind::CurrentUser => Ok(connection(Coercibility::SysConst)),
+        ExprKind::Collate {
+            expr: inner,
+            collation,
+        } => {
+            check_collate(derive!(inner), *collation, ctx, inner.span)?;
+            Ok(DerivedCollation::named(*collation, Coercibility::Explicit))
+        }
         ExprKind::UnaryPos(e) => Ok(derive!(e)),
-        ExprKind::UnaryBinary(_) => Ok(DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Implicit,
-        }),
-        ExprKind::ConvertUsing { charset_binary, .. } => Ok(DerivedCollation {
-            collation: if *charset_binary {
+        ExprKind::UnaryBinary(_) => Ok(DerivedCollation::new(
+            Collation::Binary,
+            Coercibility::Implicit,
+        )),
+        ExprKind::ConvertUsing { charset_binary, .. } => Ok(DerivedCollation::new(
+            if *charset_binary {
                 Collation::Binary
             } else {
                 session_connection_collation(ctx)
             },
-            coercibility: Coercibility::Coercible,
-        }),
+            Coercibility::Coercible,
+        )),
         ExprKind::Cast { target, .. } => match target {
-            CastType::Binary(_) => Ok(DerivedCollation {
-                collation: Collation::Binary,
-                coercibility: Coercibility::Coercible,
-            }),
+            CastType::Binary(_) => Ok(DerivedCollation::new(
+                Collation::Binary,
+                Coercibility::Coercible,
+            )),
             CastType::Char(_) => Ok(conn_coercible()),
             _ => Ok(numeric),
         },
         ExprKind::SelectRef(idx) => {
-            Ok(aliases.map_or(conn_coercible(), |am| am.items[*idx].derived_collation))
+            Ok(aliases.map_or(unknown(), |am| am.items[*idx].derived_collation))
         }
         ExprKind::Column {
             schema,
@@ -12196,7 +12345,7 @@ fn derive_collation(
             {
                 Ok(col_def_derived_collation(col))
             } else {
-                Ok(runtime(RuntimeOperand::OuterColumn(expr)).unwrap_or(conn_coercible()))
+                Ok(runtime(RuntimeOperand::OuterColumn(expr)).unwrap_or_else(unknown))
             }
         }
         ExprKind::ScalarSubquery(query) => {
@@ -12207,7 +12356,7 @@ fn derive_collation(
             when_clauses,
             else_expr,
             ..
-        } => Ok(aggregate!(
+        } => Ok(choice!(
             when_clauses
                 .iter()
                 .map(|(_, then_e)| then_e)
@@ -12220,19 +12369,21 @@ fn derive_collation(
             let Some(first) = args.first() else {
                 return Ok(match func {
                     ScalarFunc::Registry(f) => {
-                        let connection = session_connection_collation(ctx);
+                        let connection = conn_coercible();
                         return functions::result_collation(f, 0, connection, |_| Ok(ignorable));
                     }
-                    ScalarFunc::Database | ScalarFunc::Version => DerivedCollation {
-                        collation: session_connection_collation(ctx),
-                        coercibility: Coercibility::SysConst,
-                    },
+                    ScalarFunc::Database | ScalarFunc::Version => {
+                        connection(Coercibility::SysConst)
+                    }
                     _ => numeric,
                 });
             };
             match func {
-                ScalarFunc::Coalesce | ScalarFunc::IfNull => Ok(aggregate!(args)),
-                ScalarFunc::If => Ok(aggregate!(args.iter().skip(1))),
+                ScalarFunc::Coalesce | ScalarFunc::IfNull => Ok(match aggregate!(args) {
+                    d if d.coercibility == Coercibility::Bits => numeric,
+                    d => d,
+                }),
+                ScalarFunc::If => Ok(choice!(args.iter().skip(1))),
                 ScalarFunc::NullIf => Ok(derive!(first)),
                 ScalarFunc::Concat | ScalarFunc::ConcatWs => Ok(text(aggregate!(args))),
                 ScalarFunc::Lower
@@ -12249,10 +12400,10 @@ fn derive_collation(
                 | ScalarFunc::Lpad
                 | ScalarFunc::Rpad => Ok(text(derive!(first))),
                 ScalarFunc::Hex => Ok(conn_coercible()),
-                ScalarFunc::Unhex => Ok(DerivedCollation {
-                    collation: Collation::Binary,
-                    coercibility: Coercibility::Coercible,
-                }),
+                ScalarFunc::Unhex => Ok(DerivedCollation::new(
+                    Collation::Binary,
+                    Coercibility::Coercible,
+                )),
                 ScalarFunc::JsonType | ScalarFunc::JsonUnquote => Ok(DerivedCollation::new(
                     Collation::Utf8mb4Bin,
                     Coercibility::Coercible,
@@ -12294,12 +12445,19 @@ fn derive_collation(
                         numeric
                     })
                 }
-                ScalarFunc::Registry(f) => functions::result_collation(
-                    f,
-                    args.len(),
-                    session_connection_collation(ctx),
-                    |i| derive_collation(&args[i], scope, aliases, ctx, runtime),
-                ),
+                ScalarFunc::Registry(_)
+                    if name.as_ref() == functions::CONVERT_LOSSY
+                        && let [_, charset] = args.as_slice()
+                        && let ExprKind::StrLit(charset) = &charset.kind
+                        && let Some(collation) = NamedCollation::of_charset(charset) =>
+                {
+                    Ok(DerivedCollation::named(collation, Coercibility::Implicit))
+                }
+                ScalarFunc::Registry(f) => {
+                    functions::result_collation(f, args.len(), conn_coercible(), |i| {
+                        derive_collation(&args[i], scope, aliases, ctx, runtime)
+                    })
+                }
             }
         }
         ExprKind::Aggregate { func, args, .. } => match func {
@@ -13107,18 +13265,7 @@ fn eval_cast_value(
             }
             Ok(EvalValue::Bytes(Cow::Owned(bytes)))
         }
-        CastType::Char(max_len) => {
-            let s = eval_value_to_string(&val);
-            let out = match max_len.and_then(|n| Some((n, s.char_indices().nth(n as usize)?.0))) {
-                Some((n, end)) => {
-                    let message = format!("Truncated incorrect CHAR({n}) value: '{s}'");
-                    ctx.config.functions.warn(1292, message);
-                    s[..end].to_owned()
-                }
-                None => s,
-            };
-            Ok(EvalValue::Text(Cow::Owned(out)))
-        }
+        CastType::Char(max_len) => Ok(characters_of_bytes(val, max_len, ctx)),
         CastType::Date => Ok(functions::datetime::cast_date(&val, ctx)),
         CastType::DateTime(fsp) => Ok(functions::datetime::cast_datetime(&val, fsp, ctx)),
         CastType::Json => match &val {
@@ -13225,6 +13372,7 @@ fn build_cached_in_set(
     }
     CachedInSet {
         are_of_rows: false,
+        drops_times: false,
         is_empty,
         has_null,
         family,
@@ -13268,6 +13416,14 @@ fn eval_in_set(
         let mut lhs = lhs.clone();
         convert::time_as_text(&mut lhs);
         return eval_in_set(&lhs, cached, negated, ctx, span);
+    }
+    if cached.drops_times
+        && let Some(found) = dates::is_day_in(lhs, &cached.values, ctx, span)?
+    {
+        return Ok(match found {
+            false if cached.has_null => TriBool::Unknown,
+            found => TriBool::from_bool(found != negated),
+        });
     }
     let lhs_fam = eval_value_in_family(lhs);
     if lhs_fam.is_some() && lhs_fam == cached.family && cached.family != Some(CachedInFamily::Mixed)
@@ -13329,6 +13485,22 @@ fn eval_in_set(
     } else {
         TriBool::from_bool(negated)
     })
+}
+
+/// Whether a query is `SELECT column` without a table, which MySQL replaces with the column.
+fn is_only_a_column(query: &QueryBody<'_>) -> bool {
+    let QueryBody::Select(stmt) = query else {
+        return false;
+    };
+    let is_plain = stmt.from.is_none()
+        && stmt.where_clause.is_none()
+        && stmt.having.is_none()
+        && stmt.limit.is_none();
+    is_plain
+        && matches!(
+            stmt.projection.as_slice(),
+            [SelectProjectionItem::Expr { expr, .. }] if matches!(expr.kind, ExprKind::Column { .. })
+        )
 }
 
 /// The label of an `ENUM` or `SET` value, without its number. Other values stay as they are.
@@ -13409,7 +13581,14 @@ fn eval_scalar_subquery_val(
     };
     let val = match rows.len() {
         0 => Value::Null,
-        1 => label_of(rows.pop().expect("1 row").pop().expect("1 col")),
+        1 => {
+            let value = rows.pop().expect("1 row").pop().expect("1 col");
+            if is_only_a_column(query) {
+                value
+            } else {
+                label_of(value)
+            }
+        }
         _ => {
             let error = SqlError::subquery_more_than_one_row(Some(expr_span));
             if !ctx.config.functions.ignores_errors() {
@@ -13560,6 +13739,7 @@ fn eval_in_subquery(
         );
         let mut rebuilt = rebuilt;
         rebuilt.are_of_rows = cached.are_of_rows;
+        rebuilt.drops_times = cached.drops_times;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_in_set(lhs, &rebuilt, negated, ctx, expr_span);
@@ -13618,6 +13798,7 @@ fn eval_in_subquery(
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -13736,6 +13917,7 @@ fn eval_quantified_subquery(
             resolved,
         );
         rebuilt.are_of_rows = cached.are_of_rows;
+        rebuilt.drops_times = cached.drops_times;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_quantified_set(lhs, op, quantifier, &rebuilt, expr_span, ctx);
@@ -13794,6 +13976,7 @@ fn eval_quantified_subquery(
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.drops_times = dates::is_joined(expr_span, sq.uncorrelated);
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -13994,12 +14177,14 @@ fn collect_uncorrelated_subqueries_for_select(
             && expr_has_subquery(on)
         {
             collect_uncorrelated_in_expr(on, store, ctes, ctx, params, depth, &mut out);
+            dates::note_joined(on, &mut out);
         }
     }
     if let Some(ref w) = stmt.where_clause
         && expr_has_subquery(w)
     {
         collect_uncorrelated_in_expr(w, store, ctes, ctx, params, depth, &mut out);
+        dates::note_joined(w, &mut out);
     }
     for g in &stmt.group_by {
         if expr_has_subquery(g) {
@@ -14171,8 +14356,16 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
-            let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
             let sq = subq.as_deref();
+            let (mut lo, mut hi) = (lo, hi);
+            if !expr_has_any_column(low) && !expr_has_any_column(high) {
+                let digits = |column: &Expr<'_>| {
+                    exact_time::fraction_digits(column, scope, aliases, ctx, params, sq)
+                };
+                round_beside((target, &v), (low, &mut lo), digits);
+                round_beside((target, &v), (high, &mut hi), digits);
+            }
+            let operands = [(&**target, v), (&**low, lo), (&**high, hi)];
             let outer = sq.and_then(|sq| sq.outer).map(OuterScope::Ctx);
             let res = is_between(operands, coll, ctx, params, expr.span, |operand| {
                 infer_expr_type(
@@ -14219,14 +14412,27 @@ fn eval_bool_with_upsert(
                     true => row.beside(item, &v, subq.as_deref_mut())?,
                     false => row.value(item, subq.as_deref_mut())?,
                 };
-                let v = if choices::is_choice(target) && convert::is_plain_number(&iv) {
+                let v = if choices::is_read_by_use(target) && convert::is_plain_number(&iv) {
                     if number.is_none() {
-                        number = Some(row.beside(target, &iv, subq.as_deref_mut())?);
+                        number = Some(row.next_to(target, item, &iv, subq.as_deref_mut())?);
                     }
                     number.clone().unwrap_or(EvalValue::Null)
                 } else {
                     v.clone()
                 };
+                let mut iv = iv;
+                if constants::is_converted_list(list) {
+                    round_beside((target, &v), (item, &mut iv), |column| {
+                        exact_time::fraction_digits(
+                            column,
+                            scope,
+                            aliases,
+                            ctx,
+                            params,
+                            subq.as_deref(),
+                        )
+                    });
+                }
                 let eq = equals_item((target, v), (item, iv), list, coll, ctx, expr.span)?;
                 acc = acc.or(eq);
                 if acc == TriBool::True {
@@ -14547,7 +14753,7 @@ fn eval_bool_with_upsert(
             left,
             right,
         } => {
-            let (l, r) = if choices::is_choice(left) || choices::is_choice(right) {
+            let (l, r) = if choices::is_read_by_use(left) || choices::is_read_by_use(right) {
                 row.both(left, right, subq.as_deref_mut())?
             } else {
                 let l = row.value(left, subq.as_deref_mut())?;
@@ -14569,6 +14775,12 @@ fn eval_bool_with_upsert(
             } else {
                 Collation::Utf8mb4Bin
             };
+            let (mut l, mut r) = (l, r);
+            let digits = |column: &Expr<'_>| {
+                exact_time::fraction_digits(column, scope, aliases, ctx, params, subq.as_deref())
+            };
+            round_beside((left, &l), (right, &mut r), digits);
+            round_beside((right, &r), (left, &mut l), digits);
             compare_operands((left, l), (right, r), *op, coll, ctx, expr.span)
         }
         _ => eval_truth(&row.number(expr, subq)?, ctx, expr.span),
@@ -14614,6 +14826,7 @@ fn compare_operands<'a>(
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<TriBool, SqlError> {
+    dates::cut_times((left, &mut l), (right, &mut r), ctx, span)?;
     conform((left, &mut l), (right, &mut r));
     reject_invalid_temporal((left, &l), (right, &r), ctx)?;
     compare_eval_values_collated(&l, &r, op, collation, ctx, span)
@@ -14765,10 +14978,39 @@ const fn is_bare_number(value: &EvalValue<'_>) -> bool {
     )
 }
 
+/// Rounds a constant to the `digits` after the point that a date or time column has, see
+/// [`constants::rounded`].
+fn round_beside(
+    (column, stored): (&Expr<'_>, &EvalValue<'_>),
+    (constant, value): (&Expr<'_>, &mut EvalValue<'_>),
+    digits: impl FnOnce(&Expr<'_>) -> u8,
+) {
+    let col_type = match stored {
+        EvalValue::Time(_) => ColumnType::Time,
+        EvalValue::DateTime(_) => ColumnType::DateTime,
+        EvalValue::Date(_) => ColumnType::Date,
+        _ => return,
+    };
+    if matches!(column.kind, ExprKind::Column { .. })
+        && let Some(rounded) = constants::rounded(col_type, || digits(column), constant, value)
+    {
+        *value = rounded;
+    }
+}
+
 /// [`convert::beside`] for both operands of a comparison.
 fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut EvalValue<'a>)) {
-    // Two numbers are compared as they are.
+    // Next to a column a constant is not read as a `DOUBLE`.
+    let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
+        expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
+    };
     if is_bare_number(left.1) && is_bare_number(right.1) {
+        if matches!(left.1, EvalValue::Float(_)) && is_exact(left.0, right.0) {
+            convert::whole_beside_integer(left.0, left.1, right.1);
+        }
+        if matches!(right.1, EvalValue::Float(_)) && is_exact(right.0, left.0) {
+            convert::whole_beside_integer(right.0, right.1, left.1);
+        }
         return;
     }
     let temporal = |v: &EvalValue<'_>| {
@@ -14785,10 +15027,6 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
             convert::beside_column(right.1, left.1);
         }
     }
-    // Next to a column a constant is not read as a `DOUBLE`.
-    let is_exact = |constant: &Expr<'_>, other: &Expr<'_>| {
-        expr_is_deterministic_const(constant) && matches!(other.kind, ExprKind::Column { .. })
-    };
     if !is_exact(left.0, right.0) {
         convert::read_quietly(left.0, left.1, right.1);
     }
@@ -14854,7 +15092,7 @@ fn times_of_parameters(operands: [(&Expr<'_>, &mut EvalValue<'_>); 3]) {
 fn null_if_no_date(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
     if matches!(expr.kind, ExprKind::Placeholder(_))
         && matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_))
-        && convert::stored_moment(value).is_none()
+        && convert::is_nowhere_among_dates(value)
     {
         *value = EvalValue::Null;
     }
@@ -15281,8 +15519,15 @@ fn eval_scalar_func_loosely<'a>(
                 return Ok(binary_string(b.to_vec()));
             }
             let s = eval_value_text(&v);
+            let upper = matches!(func, ScalarFunc::Upper);
+            if functions::latin1_differs(&s, upper)
+                && functions::is_latin1(call.arg_types()?[0].collation)
+            {
+                let text = functions::latin1_in_case(&s, upper);
+                return Ok(EvalValue::Text(Cow::Owned(text)));
+            }
             let mut out = String::with_capacity(s.len());
-            push_in_case(&mut out, &s, matches!(func, ScalarFunc::Upper));
+            push_in_case(&mut out, &s, upper);
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Length | ScalarFunc::CharLength | ScalarFunc::BitLength => {
@@ -16849,7 +17094,7 @@ fn apply_to_operand<'a>(
                     eval_value_to_bytes(&value).into_owned(),
                 )))
             } else {
-                Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&value))))
+                Ok(characters_of_bytes(value, None, ctx))
             }
         }
         // `+x` is `x`, except that an `ENUM` or a `SET` becomes its number.
@@ -16909,7 +17154,7 @@ fn apply_to_operand<'a>(
             EvalValue::Text(Cow::Borrowed(s)) => Ok(EvalValue::Bytes(Cow::Borrowed(s.as_bytes()))),
             EvalValue::Text(Cow::Owned(s)) => Ok(EvalValue::Bytes(Cow::Owned(s.into_bytes()))),
             other => Ok(EvalValue::Bytes(Cow::Owned(
-                eval_value_to_string(&other).into_bytes(),
+                eval_value_to_bytes(&other).into_owned(),
             ))),
         },
         ExprKind::Cast {
@@ -17648,20 +17893,26 @@ fn eval_group_concat(
     // Bytes of `entries`, if they stay in this order and all of them are used.
     let mut length = 0;
     let mut entries = Vec::with_capacity(group_rows.len());
-    let mut distinct_colls = Vec::new();
     let is_binary = is_binary_together(
         exprs
             .iter()
             .map(|expr| infer_expr_collation(expr, scope, None, ctx)),
     );
+    let mut collations = Vec::new();
     if distinct {
         for expr in exprs {
             let derived = operand_collation(expr, scope, None, ctx, params, &mut subq)?;
-            distinct_colls.push(derived.collation);
+            collations.push(derived.collation);
         }
     }
     let mut order_exprs = Vec::with_capacity(order_by.len());
     let mut dirs = Vec::with_capacity(order_by.len());
+    // MySQL gives the values of a `DISTINCT` in their own order.
+    if distinct && order_by.is_empty() {
+        order_exprs.extend(exprs);
+        dirs.extend(collations.iter().map(|&c| (SortDirection::Asc, c)));
+    }
+    let is_sorted = distinct || !order_by.is_empty();
     for ob in order_by {
         let key = match ob.expr.kind {
             ExprKind::IntLit(n) if n >= 1 && (n as usize) <= exprs.len() => &exprs[n as usize - 1],
@@ -17678,7 +17929,7 @@ fn eval_group_concat(
             ctx.check_cancelled()?;
         }
         let mut item = Vec::new();
-        let mut parts = Vec::with_capacity(distinct_colls.len());
+        let mut parts = Vec::with_capacity(collations.len());
         let mut has_null = false;
         for (idx, e) in exprs.iter().enumerate() {
             let v = eval_expr_with_upsert(
@@ -17696,12 +17947,20 @@ fn eval_group_concat(
                 has_null = true;
                 break;
             }
-            let v = subq_string_operand(e, v, scope, None, ctx, params, &subq);
+            let v = match v {
+                // Only a column that is not put in order gives its bytes.
+                EvalValue::Bit { value, .. }
+                    if is_sorted || !matches!(e.kind, ExprKind::Column { .. }) =>
+                {
+                    EvalValue::UInt(value)
+                }
+                v => subq_string_operand(e, v, scope, None, ctx, params, &subq),
+            };
             let part = eval_value_to_bytes(&v);
             item.extend_from_slice(&part);
             if distinct {
                 parts.push(match std::str::from_utf8(&part) {
-                    Ok(text) => distinct_colls[idx].sort_key(text).into_owned(),
+                    Ok(text) => collations[idx].sort_key(text).into_owned(),
                     Err(_) => part.into_owned(),
                 });
             }
@@ -17709,7 +17968,7 @@ fn eval_group_concat(
         if has_null {
             continue;
         }
-        let mut keys = Vec::with_capacity(order_by.len());
+        let mut keys = Vec::with_capacity(order_exprs.len());
         for &key_expr in &order_exprs {
             let k = eval_projected_with_subq(
                 key_expr,
@@ -17723,7 +17982,7 @@ fn eval_group_concat(
             )?;
             keys.push(k);
         }
-        if order_by.is_empty() && !distinct {
+        if !is_sorted {
             // The rest will be cut off.
             if length > max_length {
                 continue;
@@ -17741,7 +18000,7 @@ fn eval_group_concat(
         return Ok(EvalValue::Null);
     }
 
-    if !order_by.is_empty() && entries.len() > 1 {
+    if is_sorted && entries.len() > 1 {
         entries.sort_by(|a, b| compare_order_keys(&a.2, &b.2, &dirs));
     }
 
@@ -18149,6 +18408,7 @@ fn resolve_match_against_target(
         return Err(SqlError::no_fulltext_index(Some(span)));
     }
     let idx_pos = fulltext::find_matching_fulltext_index(&bt.schema, &col_indices)
+        .filter(|&position| !hints::is_hidden(&bt.schema, &bt.schema.indexes[position]))
         .ok_or_else(|| SqlError::no_fulltext_index(Some(span)))?;
     Ok((table_idx, col_indices, idx_pos))
 }
@@ -18900,6 +19160,18 @@ fn classify_i128_bound_bigint(n: i128) -> BoundConst {
 /// `2^53`: smaller whole numbers are all exact as `f64`.
 const MAX_EXACT_INT_IN_F64: f64 = 9_007_199_254_740_992.0;
 
+/// [`classify_bound_const`] for a constant that is compared with `column`.
+fn bound_for_column(
+    column: &ColumnDef,
+    constant: &Expr<'_>,
+    value: &EvalValue<'_>,
+    ctx: EvalCtx<'_>,
+) -> Result<BoundConst, SqlError> {
+    let rounded = constants::rounded(column.col_type, || column.temporal_fsp, constant, value);
+    let value = rounded.as_ref().unwrap_or(value);
+    classify_bound_const(column.col_type, value, ctx, constant.span)
+}
+
 fn classify_bound_const(
     col_type: ColumnType,
     ev: &EvalValue<'_>,
@@ -19431,10 +19703,7 @@ fn extract_table_predicates_with_exprs(
                     let col_def = &schema.columns[local_idx];
                     let col_type = col_def.col_type;
                     let push_ok = if col_type.is_text_like() {
-                        let c_col = DerivedCollation {
-                            collation: col_def.collation,
-                            coercibility: Coercibility::Implicit,
-                        };
+                        let c_col = col_def_derived_collation(col_def);
                         let c_lo = infer_expr_collation(low, None, None, ctx)?;
                         let c_hi = infer_expr_collation(high, None, None, ctx)?;
                         resolve_binary_collation(
@@ -19476,12 +19745,12 @@ fn extract_table_predicates_with_exprs(
                         push_cmp_pred(
                             preds.entry(local_idx).or_default(),
                             BinaryOp::GtEq,
-                            classify_bound_const(col_type, &lo_ev, ctx, low.span)?,
+                            bound_for_column(col_def, low, &lo_ev, ctx)?,
                         );
                         push_cmp_pred(
                             preds.entry(local_idx).or_default(),
                             BinaryOp::LtEq,
-                            classify_bound_const(col_type, &hi_ev, ctx, high.span)?,
+                            bound_for_column(col_def, high, &hi_ev, ctx)?,
                         );
                     }
                 }
@@ -19508,10 +19777,7 @@ fn extract_table_predicates_with_exprs(
                     let col_def = &schema.columns[local_idx];
                     let col_type = col_def.col_type;
                     let push_ok = if col_type.is_text_like() {
-                        let c_col = DerivedCollation {
-                            collation: col_def.collation,
-                            coercibility: Coercibility::Implicit,
-                        };
+                        let c_col = col_def_derived_collation(col_def);
                         list.iter().all(|item| {
                             infer_expr_collation(item, None, None, ctx)
                                 .and_then(|ci| resolve_binary_collation(c_col, ci, Some(item.span)))
@@ -19523,6 +19789,7 @@ fn extract_table_predicates_with_exprs(
                     if push_ok {
                         let mut vals = Vec::new();
                         let mut all_indexable = true;
+                        let rounds = constants::is_converted_list(list);
                         for item in list {
                             let iv = eval_expr_inner(
                                 item,
@@ -19533,7 +19800,11 @@ fn extract_table_predicates_with_exprs(
                                 params,
                                 "where clause",
                             )?;
-                            match classify_bound_const(col_type, &iv, ctx, item.span)? {
+                            let bound = match rounds {
+                                true => bound_for_column(col_def, item, &iv, ctx)?,
+                                false => classify_bound_const(col_type, &iv, ctx, item.span)?,
+                            };
+                            match bound {
                                 BoundConst::Exact(v) => vals.push(v),
                                 BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => {}
                                 BoundConst::NonIndexable => {
@@ -19613,10 +19884,7 @@ fn extract_table_predicates_with_exprs(
                     let col_def = &schema.columns[local_idx];
                     let col_type = col_def.col_type;
                     let push_ok = if col_type.is_text_like() {
-                        let c_col = DerivedCollation {
-                            collation: col_def.collation,
-                            coercibility: Coercibility::Implicit,
-                        };
+                        let c_col = col_def_derived_collation(col_def);
                         infer_expr_collation(val_expr, None, None, ctx)
                             .and_then(|cv| resolve_binary_collation(c_col, cv, Some(val_expr.span)))
                             .is_ok_and(|d| d.collation == col_def.collation)
@@ -19639,7 +19907,7 @@ fn extract_table_predicates_with_exprs(
                             ev,
                             ctx.config.functions.strict_writes(),
                         );
-                        let bc = classify_bound_const(col_type, &ev, ctx, val_expr.span)?;
+                        let bc = bound_for_column(col_def, val_expr, &ev, ctx)?;
                         push_cmp_pred(preds.entry(local_idx).or_default(), eff_op, bc);
                     }
                 } else if has_expr_index {
@@ -19859,10 +20127,7 @@ fn expr_rhs_matches_index_coll(
     if !idx_type.is_text_like() {
         return true;
     }
-    let c_idx = DerivedCollation {
-        collation: idx_coll,
-        coercibility: Coercibility::Implicit,
-    };
+    let c_idx = DerivedCollation::new(idx_coll, Coercibility::Implicit);
     infer_expr_collation(val_expr, None, None, ctx)
         .and_then(|cv| resolve_binary_collation(c_idx, cv, Some(val_expr.span)))
         .is_ok_and(|d| d.collation == idx_coll)
@@ -21159,7 +21424,8 @@ fn plan_join_step<'a>(
         }
 
         let from_on = from_where_idx.is_none();
-        let inner_type = bt.schema.columns[local_idx].col_type;
+        let inner_column = &bt.schema.columns[local_idx];
+        let inner_type = inner_column.col_type;
 
         if refs.is_empty() {
             // Constant equality on inner table column: eligible for index probe prefix, NOT a hash-join key.
@@ -21174,7 +21440,7 @@ fn plan_join_step<'a>(
                     clause_ctx,
                 )
                 && let Ok(BoundConst::Exact(v)) =
-                    classify_bound_const(inner_type, &ev, ctx, other_expr.span)
+                    bound_for_column(inner_column, other_expr, &ev, ctx)
             {
                 eq_sources.entry(local_idx).or_insert((
                     JoinKeySource::ConstVal(v),
@@ -24332,9 +24598,9 @@ fn expand_select_projection<'a>(
                         let mut meta =
                             ColumnMeta::new(out_name.clone(), "", col_type, false, false);
                         if col_type.is_text_like() {
-                            if let Some(c) = Collation::from_wire_id(cols[0].meta.collation_id) {
-                                meta = meta.with_collation(c);
-                            }
+                            meta.collation_id = cols[0].meta.collation_id;
+                            let source = cols[0].meta.source.as_ref();
+                            meta.source = source.and_then(|s| s.of_value());
                         } else if matches!(
                             cols[0].meta.col_type,
                             ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
@@ -24465,21 +24731,21 @@ fn expand_select_projection<'a>(
                                     || s.as_ref().to_owned(),
                                     |a| a.name.as_ref().to_owned(),
                                 );
-                                let conn_coll = session_connection_collation(ctx);
+                                let conn_coll = connection_collation(ctx);
                                 let meta = ColumnMeta::new(
                                     out_name.clone(),
                                     "",
                                     ColumnType::Varchar(s.chars().count() as u32),
                                     true,
                                     false,
-                                )
-                                .with_collation(conn_coll);
+                                );
+                                let meta = with_named_collation(meta, conn_coll);
                                 (
                                     meta,
                                     out_name,
                                     ExpandedSelectKind::Expr(expr),
                                     false,
-                                    DerivedCollation::new(conn_coll, Coercibility::Coercible),
+                                    DerivedCollation::named(conn_coll, Coercibility::Coercible),
                                 )
                             }
                             _ => {
@@ -24535,7 +24801,7 @@ fn expand_select_projection<'a>(
                                             .map(|c| c.derived_collation)
                                         })?;
                                     if col_type.is_text_like() {
-                                        meta = meta.with_collation(text_collation(d, ctx));
+                                        meta = with_named_collation(meta, text_collation(d, ctx));
                                     }
                                     d
                                 };
@@ -25601,7 +25867,7 @@ fn merge_union_column_metas(
                 ));
             }
             if acc.coercibility != Coercibility::Ignorable {
-                meta = meta.with_collation(acc.collation);
+                meta = with_named_collation(meta, acc.as_named());
                 acc
             } else {
                 default_derived_for_meta(&meta, all_untyped_null)
@@ -25880,18 +26146,14 @@ fn infer_select_columns(
                         let out_name = alias
                             .as_ref()
                             .map_or_else(|| s.as_ref().to_owned(), |a| a.name.as_ref().to_owned());
-                        let conn_coll = session_connection_collation(ctx);
+                        let conn_coll = connection_collation(ctx);
+                        let length = s.chars().count() as u32;
+                        let meta =
+                            ColumnMeta::new(out_name, "", ColumnType::Varchar(length), true, false);
                         (
-                            ColumnMeta::new(
-                                out_name,
-                                "",
-                                ColumnType::Varchar(s.chars().count() as u32),
-                                true,
-                                false,
-                            )
-                            .with_collation(conn_coll),
+                            with_named_collation(meta, conn_coll),
                             false,
-                            DerivedCollation::new(conn_coll, Coercibility::Coercible),
+                            DerivedCollation::named(conn_coll, Coercibility::Coercible),
                         )
                     }
                     ExprKind::ScalarSubquery(query) => {
@@ -25997,7 +26259,7 @@ fn infer_select_columns(
                                 .map(|c| c.derived_collation)
                             })?;
                             if col_type.is_text_like() {
-                                meta = meta.with_collation(text_collation(d, ctx));
+                                meta = with_named_collation(meta, text_collation(d, ctx));
                             }
                             d
                         };
@@ -26020,7 +26282,9 @@ fn infer_select_columns(
                                 .min(6),
                             );
                         }
-                        meta.source = extreme_source(expr, scope_ref);
+                        if let Some(source) = extreme_source(expr, scope_ref) {
+                            meta.source = Some(source);
+                        }
                         (meta, is_untyped_null, derived_collation)
                     }
                 };
@@ -26819,6 +27083,7 @@ pub fn try_execute_select_wire_text(
         _ => return Ok(None),
     };
 
+    let mut in_index_order = false;
     let (order_specs, prefix_group_limit): (Vec<(usize, SortDirection)>, bool) = if range_plan
         .is_unique_const
     {
@@ -26834,6 +27099,7 @@ pub fn try_execute_select_wire_text(
             ctx,
             params,
         )?;
+        in_index_order = mode != BaseScanOrderMode::None && !stmt.order_by.is_empty();
         match mode {
             BaseScanOrderMode::ExactOrder => (Vec::new(), false),
             BaseScanOrderMode::PrefixTieGroup => {
@@ -26873,9 +27139,13 @@ pub fn try_execute_select_wire_text(
             &order_specs,
             limit_offset,
             prefix_group_limit,
+            in_index_order,
         )
         .map_err(SqlError::from)?;
     ctx.check_cancelled()?;
+    let Some(batch) = batch else {
+        return Ok(None);
+    };
     let columns: Vec<ColumnMeta> = expanded.into_iter().map(|it| it.meta).collect();
     Ok(Some((columns, batch)))
 }
@@ -27320,6 +27590,10 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
         ColumnType::Time | ColumnType::Year | ColumnType::Enum | ColumnType::Set => val,
         ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => match val {
             Value::Bytes(_) => val,
+            // The digits of the number, unlike in an expression.
+            Value::Bit { value, .. } => {
+                Value::Bytes(value.to_string().into_bytes().into_boxed_slice())
+            }
             other => Value::Bytes(
                 eval_value_to_string(&value_to_eval(&other))
                     .into_bytes()
@@ -28029,9 +28303,11 @@ fn execute_select_for(
             rows,
         });
     }
+    let _env = crate::stmt_env::enter_query();
     let reduced = unused_columns::without_unused_columns(store, stmt, ctx, params, ctes, depth);
     let stmt = reduced.as_ref().unwrap_or(stmt);
     let mut joined_rows = JoinedRows::MayReduce;
+    let mut index_order = IndexOrder::Trusted;
     let warnings = Warnings::so_far(ctx);
     loop {
         let found = execute_select_once(
@@ -28046,11 +28322,15 @@ fn execute_select_for(
             telemetry.as_deref_mut(),
             wanted,
             &mut joined_rows,
+            &mut index_order,
         )?;
-        if joined_rows != JoinedRows::CannotReduce {
+        if joined_rows == JoinedRows::CannotReduce {
+            joined_rows = JoinedRows::Keep;
+        } else if index_order == IndexOrder::Broken {
+            index_order = IndexOrder::Unused;
+        } else {
             return Ok(found);
         }
-        joined_rows = JoinedRows::Keep;
         warnings.forget_later(ctx);
         if let Some(telemetry) = telemetry.as_deref_mut() {
             *telemetry = QueryExecTelemetry::default();
@@ -28153,6 +28433,15 @@ enum JoinedRows {
     Keep,
 }
 
+/// Whether rows are taken in the order of an index where that saves sorting them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexOrder {
+    Trusted,
+    /// That was tried, and a text with a shortened key came up, which has no place in the order.
+    Broken,
+    Unused,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_select_once(
     store: &mut QueryStore<'_>,
@@ -28166,6 +28455,7 @@ fn execute_select_once(
     mut telemetry: Option<&mut QueryExecTelemetry>,
     wanted: Option<&WantedRows<'_>>,
     joined_rows: &mut JoinedRows,
+    index_order: &mut IndexOrder,
 ) -> Result<QueryRows, SqlError> {
     // Stage 7: check cancellation / deadline before starting query work.
     ctx.check_cancelled()?;
@@ -28539,7 +28829,7 @@ fn execute_select_once(
         params,
         depth,
     )?;
-    if outer_ctx.is_none() && !exists_early_stop {
+    if outer_ctx.is_none() && !exists_early_stop && *index_order == IndexOrder::Trusted {
         first_rows::plan_first_rows(store, stmt, &expanded, &mut plan, ctx, params)?;
     }
     // An aggregate of an enclosing query, or in a subquery, needs the rows of the group.
@@ -28575,6 +28865,7 @@ fn execute_select_once(
     };
     if outer_ctx.is_none()
         && !exists_early_stop
+        && *index_order == IndexOrder::Trusted
         && let Some(rows) =
             ordered::try_select(store, &select, telemetry.as_deref_mut(), t_query_start)?
     {
@@ -28647,7 +28938,7 @@ fn execute_select_once(
 
     // Check if single-table index-ordered LIMIT pushdown is exact (`ExactOrder`) or can stop after
     // completing the `LIMIT`-th row's leading-column tie group (`PrefixTieGroup`) before Step 4 sort.
-    let base_order_mode = if base_bt.is_user_table()
+    let mut base_order_mode = if base_bt.is_user_table()
         && stmt.joins.is_empty()
         && !plan.has_group_or_agg
         && !plan.has_window
@@ -28667,6 +28958,22 @@ fn execute_select_once(
     } else {
         BaseScanOrderMode::None
     };
+    // With a LIMIT the rows are looked at before they are used. Otherwise they are not kept.
+    let mut long_texts = Vec::new();
+    if base_order_mode != BaseScanOrderMode::None && !exists_early_stop {
+        long_texts = order_by_long_texts(
+            base_bt,
+            &plan.base.method,
+            &stmt.order_by,
+            &plan.scope,
+            &aliases,
+        );
+        if !long_texts.is_empty()
+            && (resolved_limit.is_none() || *index_order != IndexOrder::Trusted)
+        {
+            base_order_mode = BaseScanOrderMode::None;
+        }
+    }
 
     // Split top-level AND conjuncts of WHERE BEFORE scanning so simple `IS [NOT] NULL` filters,
     // base-table-only predicates, and (for pure INNER joins) inner-table-only predicates push down
@@ -28822,7 +29129,12 @@ fn execute_select_once(
             &plan.scope,
             &aliases,
             true,
-        );
+        )
+        && base_bt
+            .schema
+            .pk_index
+            .map(|pk| &base_bt.schema.columns[pk])
+            .is_some_and(|pk| !text_key::can_shorten(pk.col_type, pk.collation));
     // For a single-table exact/tie-group query, push LIMIT into the base B+ tree scan.
     let mut base_pushdown_limit = if query_has_user_var_assign || has_lateral_join {
         None
@@ -29022,6 +29334,18 @@ fn execute_select_once(
                 base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
                 ctx,
             )?;
+            if base_order_mode != BaseScanOrderMode::None
+                && !long_texts.is_empty()
+                && may_misplace(&combined_rows, &long_texts, &plan.scope, ctx, params)?
+            {
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
             let mut memory = memory_charge(ctx);
             memory.rows(&combined_rows)?;
             _joined_memory = Some(memory);
@@ -29130,6 +29454,7 @@ fn execute_select_once(
             params,
             scope: &plan.scope,
             ticks: 0,
+            misplaced: false,
         };
         let group_plan = if row_by_row && folds_aggregates && *joined_rows == JoinedRows::MayReduce
         {
@@ -29154,13 +29479,24 @@ fn execute_select_once(
         t_top = collect_timing.then(Instant::now);
         if let Some(group_plan) = &group_plan {
             let mut sink = GroupSink::new(group_plan, stmt, &expanded, row_env);
-            run_join(
+            let joined = run_join(
                 &mut env,
                 &query,
                 source,
                 &mut sink,
                 telemetry.as_deref_mut(),
-            )?;
+            );
+            if env.misplaced {
+                drop(sink);
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
+            joined?;
             folded = sink.finish()?;
             if folded.is_none() {
                 *joined_rows = JoinedRows::CannotReduce;
@@ -29173,13 +29509,24 @@ fn execute_select_once(
             }
         } else if let Some(projection) = &projection {
             let mut sink = ProjectSink::new(projection, row_env);
-            run_join(
+            let joined = run_join(
                 &mut env,
                 &query,
                 source,
                 &mut sink,
                 telemetry.as_deref_mut(),
-            )?;
+            );
+            if env.misplaced {
+                drop(sink);
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
+            joined?;
             projected = sink.finish()?;
             if projected.is_none() {
                 *joined_rows = JoinedRows::CannotReduce;
@@ -29192,13 +29539,24 @@ fn execute_select_once(
             }
         } else {
             let mut sink = CollectSink::new(exists_stop_limit, ctx);
-            run_join(
+            let joined = run_join(
                 &mut env,
                 &query,
                 source,
                 &mut sink,
                 telemetry.as_deref_mut(),
-            )?;
+            );
+            if env.misplaced {
+                drop(sink);
+                *index_order = IndexOrder::Broken;
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    derived_collations,
+                    rows: Vec::new(),
+                });
+            }
+            joined?;
             let (rows, memory) = sink.finish();
             combined_rows = rows;
             _joined_memory = Some(memory);
@@ -32701,7 +33059,8 @@ fn where_fully_covered_by_single_col(
         return Ok(true);
     };
     let schema = &scope.tables[0].schema;
-    let col_type = schema.columns[target_col].col_type;
+    let column_def = &schema.columns[target_col];
+    let col_type = column_def.col_type;
     // A range over the keys has no end where the key of the value is shortened, see `can_bound`.
     let is_exact_bound = |bound: BoundConst| matches!(bound, BoundConst::Exact(value) if can_bound(&schema.columns[target_col], &value));
     let mut terms = Vec::new();
@@ -32772,7 +33131,7 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !is_exact_bound(classify_bound_const(col_type, &ev, ctx, val_expr.span)?) {
+                if !is_exact_bound(bound_for_column(column_def, val_expr, &ev, ctx)?) {
                     return Ok(false);
                 }
             }
@@ -32840,8 +33199,8 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !is_exact_bound(classify_bound_const(col_type, &lo_ev, ctx, low.span)?)
-                    || !is_exact_bound(classify_bound_const(col_type, &hi_ev, ctx, high.span)?)
+                if !is_exact_bound(bound_for_column(column_def, low, &lo_ev, ctx)?)
+                    || !is_exact_bound(bound_for_column(column_def, high, &hi_ev, ctx)?)
                 {
                     return Ok(false);
                 }
@@ -33310,6 +33669,98 @@ fn base_scan_order_mode(
         }
         _ => Ok(BaseScanOrderMode::None),
     }
+}
+
+/// The items of `ORDER BY` whose texts can have shortened keys in the index or primary key that
+/// `method` reads, with the type of the key.
+fn order_by_long_texts<'a>(
+    bt: &BoundTable,
+    method: &AccessMethod,
+    order_by: &'a [crate::ast::OrderByItem<'a>],
+    scope: &QueryScope,
+    aliases: &AliasMap<'_>,
+) -> Vec<LongText<'a>> {
+    let computed = match method {
+        AccessMethod::SecondaryRange { idx_pos, .. } => {
+            match bt.schema.indexes[*idx_pos].key_parts.first() {
+                Some(IndexKeyPart::Expr {
+                    inferred_type,
+                    collation,
+                    ..
+                }) => Some((*inferred_type, *collation)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    order_by
+        .iter()
+        .filter_map(|item| {
+            let column = resolve_order_by_base_col(item, scope, aliases);
+            let (col_type, collation) = match (computed, column) {
+                (Some(computed), _) => computed,
+                (None, Some(col)) => {
+                    let col = &bt.schema.columns[col];
+                    (col.col_type, col.collation)
+                }
+                (None, None) => return None,
+            };
+            text_key::can_shorten(col_type, collation).then_some(LongText {
+                expr: &item.expr,
+                column: column.filter(|_| computed.is_none()),
+                col_type,
+                collation,
+            })
+        })
+        .collect()
+}
+
+/// An item of `ORDER BY`, see [`order_by_long_texts`].
+struct LongText<'a> {
+    expr: &'a Expr<'a>,
+    column: Option<usize>,
+    col_type: ColumnType,
+    collation: Collation,
+}
+
+/// Whether rows that were read in the order of an index may be out of the order of their values.
+fn may_misplace(
+    rows: &[Vec<Value>],
+    texts: &[LongText<'_>],
+    scope: &QueryScope,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<bool, SqlError> {
+    let warnings = Warnings::so_far(ctx);
+    for row in rows {
+        for text in texts {
+            let computed;
+            let value = match text.column {
+                Some(col) => &row[col],
+                None => {
+                    let value = eval_expr_inner(
+                        text.expr,
+                        Some(scope),
+                        EvalSource::Row(row),
+                        None,
+                        ctx,
+                        params,
+                        "order clause",
+                    )?;
+                    if matches!(value, EvalValue::Null) {
+                        continue;
+                    }
+                    computed = Value::Text(eval_value_text(&value).into_owned());
+                    &computed
+                }
+            };
+            if !text_key::can_bound(text.col_type, text.collation, value, None) {
+                return Ok(true);
+            }
+        }
+    }
+    warnings.forget_later(ctx);
+    Ok(false)
 }
 
 /// Detects a `LEFT JOIN ... WHERE inner.not_null_col IS NULL` anti-join term in `post_join_terms`,
@@ -36772,32 +37223,11 @@ pub(crate) fn validate_deterministic_expr(
             | ExprKind::QuantifiedSubquery { .. }
             | ExprKind::DefaultVal
             | ExprKind::SelectRef(_) => Err(ctx_kind.disallowed(Disallowed::Unnamed, expr.span)),
-            ExprKind::Column {
-                schema: q_schema,
-                table,
-                column,
-            } => {
+            ExprKind::Column { column, .. } => {
                 let Some(schema) = schema else {
                     return Ok(());
                 };
-                // MySQL does not look at the table that a `DEFAULT` names.
-                let checks_table = !matches!(ctx_kind, DeterministicExprContext::Default(_));
-                if let Some(s) = q_schema
-                    && checks_table
-                {
-                    let tname = table.as_ref().map_or("", |t| t.name.as_ref());
-                    return Err(ctx_kind.unknown_column(
-                        &format!("{}.{}.{}", s.name, tname, column.name),
-                        column.span,
-                    ));
-                }
-                if let Some(t) = table
-                    && checks_table
-                    && !t.name.eq_ignore_ascii_case(&schema.name)
-                {
-                    return Err(ctx_kind
-                        .unknown_column(&format!("{}.{}", t.name, column.name), column.span));
-                }
+                // MySQL does not look at the table that a definition names.
                 let Some((col_idx, col_def)) = schema.find_column(&column.name) else {
                     return Err(ctx_kind.unknown_column(&column.name, column.span));
                 };
@@ -37050,7 +37480,7 @@ pub(crate) fn canonical_expr_key(expr: &Expr<'_>, table_name: &str) -> Option<St
             }
             ExprKind::Collate { expr: e, collation } => {
                 use std::fmt::Write as _;
-                let _ = write!(out, "coll({},", collation.wire_id());
+                let _ = write!(out, "coll({},", collation.name());
                 if !write_key(e, table_name, out) {
                     return false;
                 }
@@ -37326,10 +37756,7 @@ pub(crate) fn infer_functional_index_expr_type(
         default_coll: Collation,
         span: Span,
     ) -> Result<Inferred, SqlError> {
-        let mut coll = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Ignorable,
-        };
+        let mut coll = DerivedCollation::new(Collation::Binary, Coercibility::Ignorable);
         let mut concrete: Vec<(ColumnType, Option<u32>)> = Vec::with_capacity(branches.len());
         for b in branches {
             coll = resolve_binary_collation(coll, b.coll, Some(span))?;
@@ -37340,10 +37767,7 @@ pub(crate) fn infer_functional_index_expr_type(
         if concrete.is_empty() {
             return Ok(Inferred {
                 ty: InferType::Null,
-                coll: DerivedCollation {
-                    collation: default_coll,
-                    coercibility: Coercibility::Ignorable,
-                },
+                coll: DerivedCollation::new(default_coll, Coercibility::Ignorable),
                 enum_width: None,
             });
         }
@@ -37424,10 +37848,7 @@ pub(crate) fn infer_functional_index_expr_type(
         let out_coll = if unified.is_text_like() && coll.coercibility == Coercibility::Numeric
             || coll.coercibility == Coercibility::Ignorable
         {
-            DerivedCollation {
-                collation: default_coll,
-                coercibility: Coercibility::Coercible,
-            }
+            DerivedCollation::new(default_coll, Coercibility::Coercible)
         } else {
             coll
         };
@@ -37456,10 +37877,7 @@ pub(crate) fn infer_functional_index_expr_type(
         right: &Expr<'_>,
         schema: &TableSchema,
     ) -> Result<Inferred, SqlError> {
-        let numeric = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Numeric,
-        };
+        let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
         let mut infer = |e: &Expr<'_>| {
             let InferType::Concrete(ty) = infer(e, schema)?.ty else {
                 return Ok(ColumnType::BigInt);
@@ -37485,18 +37903,10 @@ pub(crate) fn infer_functional_index_expr_type(
     }
 
     fn infer(expr: &Expr<'_>, schema: &TableSchema) -> Result<Inferred, SqlError> {
-        let numeric = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Numeric,
-        };
-        let ignorable = DerivedCollation {
-            collation: Collation::Binary,
-            coercibility: Coercibility::Ignorable,
-        };
-        let default_coercible = DerivedCollation {
-            collation: schema.default_collation,
-            coercibility: Coercibility::Coercible,
-        };
+        let numeric = DerivedCollation::new(Collation::Binary, Coercibility::Numeric);
+        let ignorable = DerivedCollation::new(Collation::Binary, Coercibility::Ignorable);
+        let default_coercible =
+            DerivedCollation::new(schema.default_collation, Coercibility::Coercible);
         let mk = |ct: ColumnType, coll: DerivedCollation| -> Inferred {
             Inferred {
                 ty: InferType::Concrete(ct),
@@ -37526,20 +37936,14 @@ pub(crate) fn infer_functional_index_expr_type(
             )),
             ExprKind::HexLit(b) | ExprKind::BitLit(b) => Ok(mk(
                 ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32),
-                DerivedCollation {
-                    collation: Collation::Binary,
-                    coercibility: Coercibility::Coercible,
-                },
+                DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
             )),
             ExprKind::Column { column, .. } => {
                 let (_, col) = schema.find_column(&column.name).ok_or_else(|| {
                     SqlError::unknown_column(&column.name, "functional index", Some(column.span))
                 })?;
                 let dc = if col.col_type.is_text_like() {
-                    DerivedCollation {
-                        collation: col.collation,
-                        coercibility: Coercibility::Implicit,
-                    }
+                    col_def_derived_collation(col)
                 } else {
                     numeric
                 };
@@ -37566,10 +37970,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 let _ = infer(e, schema)?;
                 Ok(mk(
                     ColumnType::Blob,
-                    DerivedCollation {
-                        collation: Collation::Binary,
-                        coercibility: Coercibility::Explicit,
-                    },
+                    DerivedCollation::new(Collation::Binary, Coercibility::Explicit),
                 ))
             }
             ExprKind::Not(_)
@@ -37582,10 +37983,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 let t = infer(e, schema)?;
                 Ok(Inferred {
                     ty: t.ty,
-                    coll: DerivedCollation {
-                        collation: *collation,
-                        coercibility: Coercibility::Explicit,
-                    },
+                    coll: DerivedCollation::named(*collation, Coercibility::Explicit),
                     enum_width: t.enum_width,
                 })
             }
@@ -37597,10 +37995,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 if *charset_binary {
                     Ok(mk(
                         ColumnType::Blob,
-                        DerivedCollation {
-                            collation: Collation::Binary,
-                            coercibility: Coercibility::Coercible,
-                        },
+                        DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                     ))
                 } else {
                     Ok(mk(ColumnType::Text, default_coercible))
@@ -37628,17 +38023,11 @@ pub(crate) fn infer_functional_index_expr_type(
                 }
                 CastType::Binary(Some(n)) => Ok(mk(
                     ColumnType::VarBinary(*n),
-                    DerivedCollation {
-                        collation: Collation::Binary,
-                        coercibility: Coercibility::Coercible,
-                    },
+                    DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                 )),
                 CastType::Binary(None) => Ok(mk(
                     ColumnType::Blob,
-                    DerivedCollation {
-                        collation: Collation::Binary,
-                        coercibility: Coercibility::Coercible,
-                    },
+                    DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                 )),
                 CastType::Double => Ok(mk(ColumnType::Double, numeric)),
                 CastType::Date => Ok(mk(ColumnType::Date, numeric)),
@@ -37646,10 +38035,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 CastType::Time(_) => Ok(mk(ColumnType::Time, numeric)),
                 CastType::Json => Ok(mk(
                     ColumnType::Json,
-                    DerivedCollation {
-                        collation: Collation::Utf8mb4Bin,
-                        coercibility: Coercibility::Implicit,
-                    },
+                    DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit),
                 )),
             },
             ExprKind::Binary { op, left, right } => match op {
@@ -37718,10 +38104,7 @@ pub(crate) fn infer_functional_index_expr_type(
                     | "JSON_SEARCH"
                     | "JSON_QUOTE" => Ok(mk(
                         ColumnType::Json,
-                        DerivedCollation {
-                            collation: Collation::Utf8mb4Bin,
-                            coercibility: Coercibility::Implicit,
-                        },
+                        DerivedCollation::new(Collation::Utf8mb4Bin, Coercibility::Implicit),
                     )),
                     "LOWER" | "LCASE" | "UPPER" | "UCASE" => {
                         let inf = args
@@ -37878,10 +38261,7 @@ pub(crate) fn infer_functional_index_expr_type(
                         if has_binary {
                             Ok(mk(
                                 ColumnType::Blob,
-                                DerivedCollation {
-                                    collation: Collation::Binary,
-                                    coercibility: Coercibility::Coercible,
-                                },
+                                DerivedCollation::new(Collation::Binary, Coercibility::Coercible),
                             ))
                         } else {
                             let out_t = match total_w {
@@ -39136,6 +39516,9 @@ fn validate_check_constraint_expr(
     }
     // What a check cannot contain comes before the columns.
     validate_deterministic_expr(&expr, None, &check)?;
+    // Without the tables that it names, which MySQL does not look at.
+    let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
+    let expr = parse_expr_standalone(&canonical, &canonical_config(ctx.config))?;
     let read = validate_deterministic_expr(&expr, Some(schema), &check)?;
     if read
         .iter()
@@ -39144,7 +39527,6 @@ fn validate_check_constraint_expr(
         return Err(checks::reads_auto_increment(constraint_name));
     }
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
-    let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
     let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
     if canonical.len() > max_stored {
         return Err(SqlError::limit_exceeded(
@@ -39157,6 +39539,14 @@ fn validate_check_constraint_expr(
     Ok(canonical)
 }
 
+/// The configuration that a stored expression is read with.
+fn canonical_config(config: &SessionConfig) -> SessionConfig {
+    SessionConfig {
+        no_backslash_escapes: false,
+        ..config.clone()
+    }
+}
+
 /// Re-validates an already-stored (canonical `no_backslash_escapes = false`) `CHECK` constraint
 /// expression against `schema` (independent of the caller's live `NO_BACKSLASH_ESCAPES` setting).
 pub fn validate_stored_check_constraint_expr(
@@ -39165,10 +39555,7 @@ pub fn validate_stored_check_constraint_expr(
     schema: &TableSchema,
     ctx: EvalCtx<'_>,
 ) -> Result<(), SqlError> {
-    let canonical_cfg = SessionConfig {
-        no_backslash_escapes: false,
-        ..ctx.config.clone()
-    };
+    let canonical_cfg = canonical_config(ctx.config);
     let canonical_ctx = EvalCtx {
         config: &canonical_cfg,
         ..ctx

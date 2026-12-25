@@ -18,7 +18,6 @@ use crate::binary_proto::{
 use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
 use crate::error::SqlError;
-use crate::exec::bind_param_types;
 use crate::log;
 use crate::memory::SessionMemory;
 use crate::observability::{
@@ -3223,9 +3222,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             });
                             Ok(())
                         } else {
-                            match session.prepare_statement(sql) {
-                                Ok((num_params, cols)) => {
-                                    let param_types = session.config().functions.take_param_types();
+                            match session.prepare_with_types(sql) {
+                                Ok((num_params, cols, param_types)) => {
                                     let prepare_db = session.config().database.clone();
                                     match prepared_stmts.insert_with_db(
                                         sql.to_owned(),
@@ -3251,7 +3249,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                                 reply_seq,
                                                 stmt_id,
                                                 num_params,
-                                                &param_types,
+                                                &param_types.types,
                                                 collation_id,
                                                 &cols,
                                                 current_db,
@@ -3324,7 +3322,15 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             }
                         }
                     }
-                    bind_param_types(&decoded.param_types, &mut decoded.params);
+                    if session.bind_params(
+                        &decoded.sql,
+                        decoded.prepare_db.as_deref(),
+                        &mut decoded.param_types,
+                        &mut decoded.params,
+                    ) {
+                        prepared_stmts
+                            .set_param_types(decoded.stmt_id, decoded.param_types.clone());
+                    }
                     let no_backslash_escapes = session.config().no_backslash_escapes;
                     cancel_guard.set_command_with_mode(
                         "Execute",

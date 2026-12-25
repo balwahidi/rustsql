@@ -7,19 +7,19 @@ use crate::ast::{
     ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt,
     CreateViewStmt, CteDef, DefaultExprAst, DeleteStmt, DropIndexStmt, ExplainFormat,
     ExplainOptions, Expr, ExprKind, ForeignKeyAst, FulltextMode, GeneratedColAst, Ident,
-    IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
-    IntoFile, JoinClause, JoinType, JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue,
-    LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
-    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, QualifiedTable, QueryBody, SelectLockClause,
-    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment,
-    SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt,
-    ShowKind, SortDirection, StatFunc, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
+    IndexKeyPartAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, IntoFile, JoinClause,
+    JoinType, JsonTable, JsonTableColumn, JsonTableOn, JsonTableValue, LimitClause, LimitParam,
+    LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget,
+    MultiUpdateStmt, OrderByItem, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
+    SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget,
+    SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, ShowKind,
+    SortDirection, StatFunc, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
     TableLockItem, TableLocks, TableRef, TableSource, TriggerDefiner, TriggerEvent, TriggerOrder,
     TriggerSetTarget, TriggerStmt, TriggerTiming, UpdateStmt, ViewCheckOption, WindowFrame,
     WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{
-    GeneratedStorage, IndexExtra, IndexKind, OnDeleteAction, legacy_charset,
+    GeneratedStorage, IndexExtra, IndexKind, NamedCollation, OnDeleteAction, legacy_charset,
     legacy_collation as legacy_collation_of,
 };
 use crate::collation::Collation;
@@ -29,6 +29,7 @@ use crate::session::SessionConfig;
 use crate::types::{ColumnType, LOB_LONG, LOB_MEDIUM, LOB_PLAIN, LOB_TINY, lob_class_for};
 
 mod accounts;
+mod databases;
 mod ddl;
 mod type_size;
 use ddl::{
@@ -786,73 +787,12 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_ident()?;
-            let mut db_collation: Option<(Collation, String, Span)> = None;
-            let mut db_charset: Option<(String, Span)> = None;
-            // Accept optional `[DEFAULT] CHARACTER SET / CHARSET [=] utf8mb4|binary` and `[DEFAULT] COLLATE [=] ...`
-            loop {
-                let had_default = self.consume_kw("DEFAULT")?;
-                if self.consume_kw("CHARACTER")? {
-                    self.expect_kw("SET")?;
-                    if matches!(self.current.kind, TokenKind::Eq) {
-                        self.advance()?;
-                    }
-                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs) {
-                        return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
-                    }
-                    db_charset = Some((cs.to_ascii_lowercase(), cs_span));
-                } else if self.consume_kw("CHARSET")? {
-                    if matches!(self.current.kind, TokenKind::Eq) {
-                        self.advance()?;
-                    }
-                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs) {
-                        return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
-                    }
-                    db_charset = Some((cs.to_ascii_lowercase(), cs_span));
-                } else if self.consume_kw("COLLATE")? {
-                    if matches!(self.current.kind, TokenKind::Eq) {
-                        self.advance()?;
-                    }
-                    let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
-                    let Some(coll) = Collation::from_name(&coll_name) else {
-                        return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
-                    };
-                    db_collation = Some((coll, coll_name.into_owned(), coll_span));
-                } else if self.consume_encryption_option()? {
-                } else if had_default {
-                    return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
-                } else {
-                    break;
-                }
-            }
-            if let (Some((cs, _)), Some((coll, coll_name, coll_span))) =
-                (&db_charset, &db_collation)
-            {
-                let norm = if cs.starts_with("utf8") {
-                    "utf8mb4"
-                } else {
-                    cs.as_str()
-                };
-                if coll.charset_name() != norm {
-                    return Err(SqlError::collation_charset_mismatch(
-                        coll_name,
-                        cs,
-                        Some(*coll_span),
-                    ));
-                }
-            }
-            let final_collation = db_collation.map(|(c, _, _)| c).or_else(|| {
-                if db_charset.as_ref().map(|(s, _)| s.as_str()) == Some("binary") {
-                    Some(Collation::Binary)
-                } else {
-                    None
-                }
-            });
+            let collation = self.parse_database_options(false)?;
             Ok(Statement::CreateDatabase {
                 if_not_exists,
                 name,
-                collation: final_collation,
+                collation,
+                warnings: std::mem::take(&mut self.ddl_warnings),
             })
         } else if self.is_kw("TABLE") || self.is_kw("TEMPORARY") {
             self.parse_create_table_body()
@@ -1484,81 +1424,11 @@ impl<'a> Parser<'a> {
             } else {
                 Some(self.parse_ident()?)
             };
-            let mut collation: Option<(Collation, String, Span)> = None;
-            let mut charset: Option<String> = None;
-            let mut parsed_any = false;
-            loop {
-                if self.consume_encryption_option()? || self.consume_read_only_option()? {
-                    parsed_any = true;
-                    continue;
-                }
-                let had_default = self.consume_kw("DEFAULT")?;
-                if self.consume_kw("CHARACTER")? {
-                    self.expect_kw("SET")?;
-                    if matches!(self.current.kind, TokenKind::Eq) {
-                        self.advance()?;
-                    }
-                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs) {
-                        return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
-                    }
-                    charset = Some(cs.to_ascii_lowercase());
-                    parsed_any = true;
-                } else if self.consume_kw("CHARSET")? {
-                    if matches!(self.current.kind, TokenKind::Eq) {
-                        self.advance()?;
-                    }
-                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !is_database_charset(&cs) {
-                        return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
-                    }
-                    charset = Some(cs.to_ascii_lowercase());
-                    parsed_any = true;
-                } else if self.consume_kw("COLLATE")? {
-                    if matches!(self.current.kind, TokenKind::Eq) {
-                        self.advance()?;
-                    }
-                    let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
-                    let Some(coll) = Collation::from_name(&coll_name) else {
-                        return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
-                    };
-                    collation = Some((coll, coll_name.into_owned(), coll_span));
-                    parsed_any = true;
-                } else if had_default {
-                    return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
-                } else {
-                    break;
-                }
-            }
-            if !parsed_any {
-                return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
-            }
-            if let (Some(cs), Some((coll, coll_name, coll_span))) = (&charset, &collation) {
-                let norm = if cs.starts_with("utf8") {
-                    "utf8mb4"
-                } else {
-                    cs.as_str()
-                };
-                if coll.charset_name() != norm {
-                    return Err(SqlError::collation_charset_mismatch(
-                        coll_name,
-                        cs,
-                        Some(*coll_span),
-                    ));
-                }
-            }
-            let effective = collation.map(|(c, _, _)| c).or_else(|| {
-                charset.map(|cs| {
-                    if cs == "binary" {
-                        Collation::Binary
-                    } else {
-                        Collation::Utf8mb4Bin
-                    }
-                })
-            });
+            let collation = self.parse_database_options(true)?;
             Ok(Statement::AlterDatabase {
                 name,
-                collation: effective,
+                collation,
+                warnings: std::mem::take(&mut self.ddl_warnings),
             })
         } else {
             Err(self.unexpected_token("DATABASE, TABLE, or USER"))
@@ -1673,6 +1543,13 @@ impl<'a> Parser<'a> {
                     is_generic_constraint: !is_check,
                     enforced,
                 }
+            } else if self.consume_kw("INDEX")? {
+                let name = self.parse_ident()?;
+                let visible = self.consume_kw("VISIBLE")?;
+                if !visible {
+                    self.expect_kw("INVISIBLE")?;
+                }
+                AlterTableAction::SetIndexVisibility { name, visible }
             } else {
                 self.parse_alter_column_default()?
             }
@@ -1767,52 +1644,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_fk_referential_actions(
-        &mut self,
-    ) -> Result<(OnDeleteAction, OnDeleteAction), SqlError> {
-        let mut on_delete = OnDeleteAction::Restrict;
-        let mut on_update = OnDeleteAction::Restrict;
-        while self.consume_kw("ON")? {
-            let is_delete = if self.consume_kw("DELETE")? {
-                true
-            } else if self.consume_kw("UPDATE")? {
-                false
-            } else {
-                return Err(self.unexpected_token("DELETE or UPDATE"));
-            };
-            let action = if self.consume_kw("RESTRICT")? {
-                OnDeleteAction::Restrict
-            } else if self.consume_kw("CASCADE")? {
-                OnDeleteAction::Cascade
-            } else if self.consume_kw("NO")? {
-                self.expect_kw("ACTION")?;
-                OnDeleteAction::NoAction
-            } else if self.consume_kw("SET")? {
-                if self.consume_kw("NULL")? {
-                    OnDeleteAction::SetNull
-                } else {
-                    let span = self.current.span;
-                    return Err(SqlError::unsupported(
-                        "Unsupported SET referential action; supported: RESTRICT, CASCADE, NO ACTION, SET NULL",
-                        Some(span),
-                    ));
-                }
-            } else {
-                let span = self.current.span;
-                return Err(SqlError::unsupported(
-                    "Unsupported referential action; supported: RESTRICT, CASCADE, NO ACTION, SET NULL",
-                    Some(span),
-                ));
-            };
-            if is_delete {
-                on_delete = action;
-            } else {
-                on_update = action;
-            }
-        }
-        Ok((on_delete, on_update))
-    }
-
     fn parse_table_foreign_key_after_name(
         &mut self,
         name: Option<Ident<'a>>,
@@ -1820,17 +1651,25 @@ impl<'a> Parser<'a> {
     ) -> Result<ForeignKeyAst<'a>, SqlError> {
         self.expect_kw("FOREIGN")?;
         self.expect_kw("KEY")?;
-        // Optional MySQL index name before `(col_list)` when not using CONSTRAINT name.
-        if !matches!(self.current.kind, TokenKind::LParen) {
-            let _ = self.parse_ident()?;
-        }
+        let index_name = if matches!(self.current.kind, TokenKind::LParen) {
+            None
+        } else {
+            Some(self.parse_ident()?)
+        };
         let fk_cols = self.parse_ident_list_parens()?;
         self.expect_kw("REFERENCES")?;
         let ref_table = self.parse_qualified_table()?;
-        let ref_cols = self.parse_ident_list_parens()?;
+        // Without columns, MySQL says that their number is wrong.
+        let ref_cols = if matches!(self.current.kind, TokenKind::LParen) {
+            self.parse_ident_list_parens()?
+        } else {
+            Vec::new()
+        };
+        self.parse_foreign_key_match()?;
         let (on_delete, on_update) = self.parse_fk_referential_actions()?;
         Ok(ForeignKeyAst {
             name,
+            index_name,
             columns: fk_cols,
             ref_table,
             ref_columns: ref_cols,
@@ -3388,6 +3227,7 @@ impl<'a> Parser<'a> {
                 primary_extra: IndexExtra::default(),
                 comment: String::new(),
                 legacy_collation: None,
+                is_utf8mb4: false,
                 source: None,
                 warnings: Vec::new(),
             });
@@ -3428,6 +3268,7 @@ impl<'a> Parser<'a> {
             ));
         }
         let (default_collation, legacy_collation) = options.collation()?;
+        let is_utf8mb4 = options.is_utf8mb4();
         Ok(CreateTableStmt {
             if_not_exists,
             temporary,
@@ -3443,6 +3284,7 @@ impl<'a> Parser<'a> {
             primary_extra: elements.primary_extra,
             comment: options.comment.unwrap_or_default(),
             legacy_collation,
+            is_utf8mb4,
             source,
             warnings: std::mem::take(&mut self.ddl_warnings),
         })
@@ -3473,7 +3315,6 @@ impl<'a> Parser<'a> {
         let mut on_update_now = None;
         let mut invisible = false;
         let mut comment = String::new();
-        let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
         let mut col_charset: Option<(String, Span)> = None;
         let mut col_collation: Option<(Collation, String, Span)> = None;
@@ -3633,30 +3474,6 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 on_update_now = Some(self.parse_on_update_now()?);
-            } else if self.is_kw("REFERENCES") {
-                let ref_span = self.advance()?.span;
-                if references.is_some() {
-                    return Err(SqlError::syntax(
-                        "Duplicate REFERENCES constraint on column",
-                        Some(ref_span),
-                    ));
-                }
-                let ref_table = self.parse_qualified_table()?;
-                let ref_cols = self.parse_ident_list_parens()?;
-                if ref_cols.len() != 1 {
-                    return Err(SqlError::syntax(
-                        "Inline column REFERENCES must specify a single referenced column",
-                        Some(ref_span),
-                    ));
-                }
-                let (on_delete, on_update) = self.parse_fk_referential_actions()?;
-                references = Some(InlineForeignKeyAst {
-                    ref_table,
-                    ref_column: ref_cols.into_iter().next().expect("1 col"),
-                    on_delete,
-                    on_update,
-                    span: ref_span,
-                });
             } else if self.is_kw("CONSTRAINT") {
                 let start_span = self.advance()?.span;
                 let cname = if self.is_kw("CHECK") {
@@ -3814,8 +3631,9 @@ impl<'a> Parser<'a> {
             on_update_now,
             invisible,
             comment,
-            references,
             checks,
+            is_utf8mb4: final_collation.is_none()
+                && matches!(&col_charset, Some((charset, _)) if charset == "utf8mb4"),
             collation: final_collation,
             zerofill,
             display_width,
@@ -6866,7 +6684,7 @@ impl<'a> Parser<'a> {
         }
         while self.consume_kw("COLLATE")? {
             let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
-            let Some(collation) = Collation::from_name(&coll_name) else {
+            let Some(collation) = NamedCollation::from_name(&coll_name) else {
                 return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
             };
             self.grow(self.height)?;
@@ -7466,14 +7284,7 @@ impl<'a> Parser<'a> {
                 if !is_cast && self.consume_kw("USING")? {
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
                     if is_single_byte_charset(&cs) || cs.eq_ignore_ascii_case("utf8mb3") {
-                        let cs = Expr {
-                            kind: ExprKind::StrLit(cs),
-                            span: cs_span,
-                        };
-                        return Ok(ExprKind::FuncCall {
-                            name: Cow::Borrowed("CHARSET LOSSY"),
-                            args: vec![expr, cs],
-                        });
+                        return Ok(to_legacy_charset(expr, cs, cs_span));
                     }
                     let charset_binary = if cs.eq_ignore_ascii_case("binary") {
                         true
@@ -7493,10 +7304,15 @@ impl<'a> Parser<'a> {
                 } else {
                     self.expect_kind("','", |k| matches!(k, TokenKind::Comma))?;
                 }
-                let target = self.parse_cast_type(expr.span)?;
-                Ok(ExprKind::Cast {
+                let (target, charset) = self.parse_cast_target(expr.span)?;
+                let span = expr.span;
+                let cast = ExprKind::Cast {
                     expr: Box::new(expr),
                     target,
+                };
+                Ok(match charset {
+                    Some(charset) => to_legacy_charset(Expr { kind: cast, span }, charset, span),
+                    None => cast,
                 })
             })();
             self.leave_nesting();
@@ -8340,6 +8156,51 @@ impl<'a> Parser<'a> {
 
     /// `of` is where the expression is that gets the type.
     fn parse_cast_type(&mut self, of: Span) -> Result<CastType, SqlError> {
+        Ok(self.parse_cast_target(of)?.0)
+    }
+
+    /// The type, and the character set of a `CHAR` if it is `utf8mb3`, `ascii` or `latin1`.
+    #[inline(never)]
+    fn parse_cast_target(
+        &mut self,
+        of: Span,
+    ) -> Result<(CastType, Option<Cow<'a, str>>), SqlError> {
+        if !(self.consume_kw("CHAR")? || self.consume_kw("NCHAR")? || self.consume_kw("VARCHAR")?) {
+            return Ok((self.parse_other_cast_type(of)?, None));
+        }
+        let max_len = if matches!(self.current.kind, TokenKind::LParen) {
+            self.advance()?;
+            let tok = self.expect_kind("CHAR length", |k| matches!(k, TokenKind::IntLit(_)))?;
+            let TokenKind::IntLit(n) = tok.kind else {
+                unreachable!();
+            };
+            let len = u32::try_from(n).map_err(|_| {
+                SqlError::syntax(format!("CHAR length out of range: {n}"), Some(tok.span))
+            })?;
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            Some(len)
+        } else {
+            None
+        };
+        if self.consume_kw("CHARACTER")? {
+            self.expect_kw("SET")?;
+        } else if !self.consume_kw("CHARSET")? {
+            return Ok((CastType::Char(max_len), None));
+        }
+        let (name, span) = self.parse_word_or_str("character set name")?;
+        let is = |known: &&str| name.eq_ignore_ascii_case(known);
+        if is(&"binary") {
+            Ok((CastType::Binary(max_len), None))
+        } else if ["utf8mb4", "utf8"].iter().any(&is) {
+            Ok((CastType::Char(max_len), None))
+        } else if ["utf8mb3", "ascii", "latin1"].iter().any(is) {
+            Ok((CastType::Char(max_len), Some(name)))
+        } else {
+            Err(SqlError::unknown_charset(&name, Some(span)))
+        }
+    }
+
+    fn parse_other_cast_type(&mut self, of: Span) -> Result<CastType, SqlError> {
         if self.consume_kw("YEAR")? {
             Ok(CastType::Year)
         } else if self.consume_kw("SIGNED")? {
@@ -8352,46 +8213,6 @@ impl<'a> Parser<'a> {
             let owner = self.lexer.source().get(of.start..of.end).unwrap_or("");
             let (precision, scale) = self.parse_decimal_size(owner)?;
             Ok(CastType::Decimal { precision, scale })
-        } else if self.consume_kw("CHAR")?
-            || self.consume_kw("NCHAR")?
-            || self.consume_kw("VARCHAR")?
-        {
-            let max_len = if matches!(self.current.kind, TokenKind::LParen) {
-                self.advance()?;
-                let tok = self.expect_kind("CHAR length", |k| matches!(k, TokenKind::IntLit(_)))?;
-                let TokenKind::IntLit(n) = tok.kind else {
-                    unreachable!();
-                };
-                let len = u32::try_from(n).map_err(|_| {
-                    SqlError::syntax(format!("CHAR length out of range: {n}"), Some(tok.span))
-                })?;
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                Some(len)
-            } else {
-                None
-            };
-            let charset = if self.consume_kw("CHARACTER")? {
-                self.expect_kw("SET")?;
-                Some(self.parse_word_or_str("character set name")?)
-            } else if self.consume_kw("CHARSET")? {
-                Some(self.parse_word_or_str("character set name")?)
-            } else {
-                None
-            };
-            match charset {
-                None => Ok(CastType::Char(max_len)),
-                Some((name, _)) if name.eq_ignore_ascii_case("binary") => {
-                    Ok(CastType::Binary(max_len))
-                }
-                Some((name, _))
-                    if ["utf8mb4", "utf8mb3", "utf8", "ascii", "latin1"]
-                        .iter()
-                        .any(|known| name.eq_ignore_ascii_case(known)) =>
-                {
-                    Ok(CastType::Char(max_len))
-                }
-                Some((name, span)) => Err(SqlError::unknown_charset(&name, Some(span))),
-            }
         } else if self.consume_kw("BINARY")? {
             let max_len = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -8437,11 +8258,13 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The character sets a database can default to; `utf8` and `utf8mb3` are stored as `utf8mb4`.
-fn is_database_charset(name: &str) -> bool {
-    ["utf8mb4", "utf8mb3", "utf8", "binary"]
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known))
+/// `expr` as a text of `utf8mb3`, `ascii` or `latin1`.
+fn to_legacy_charset<'a>(expr: Expr<'a>, charset: Cow<'a, str>, span: Span) -> ExprKind<'a> {
+    let kind = ExprKind::StrLit(charset);
+    ExprKind::FuncCall {
+        name: Cow::Borrowed("CHARSET LOSSY"),
+        args: vec![expr, Expr { kind, span }],
+    }
 }
 
 /// A character set other than UTF-8 that text can be converted to with `?` for what it lacks.

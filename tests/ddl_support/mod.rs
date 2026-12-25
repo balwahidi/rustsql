@@ -99,3 +99,18 @@ pub fn on_each_backend(name: &str, test: impl Fn(&mut Session)) {
         Catalog::new(),
     ));
 }
+
+/// The keys and constraints of `SHOW CREATE TABLE`, a line each.
+pub fn keys(s: &mut Session, table: &str) -> Vec<String> {
+    let QueryOutput::Rows { rows, .. } = run(s, &format!("SHOW CREATE TABLE {table}")) else {
+        panic!("no rows");
+    };
+    let definition = rows[0][1].to_string();
+    let lines = definition
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "));
+    lines
+        .filter(|line| !line.starts_with('`'))
+        .map(|line| line.trim_end_matches(',').to_owned())
+        .collect()
+}

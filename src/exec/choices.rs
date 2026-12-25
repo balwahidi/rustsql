@@ -110,6 +110,11 @@ impl<'a> Row<'_, 'a, '_> {
             return self.number_for(what_for, value, subq);
         }
         if nullif.is_some() || !is_choice(expr) {
+            if nullif.is_none()
+                && let Some(number) = self.number_of_dates(expr, &mut subq)?
+            {
+                return Ok(number);
+            }
             let mut value = self.value(expr, subq.as_deref_mut())?;
             if what_for == Use::Compute && exact_time::is_time(&value) {
                 value = exact_time::number(value, self.fraction_digits(expr, &subq));
@@ -134,6 +139,35 @@ impl<'a> Row<'_, 'a, '_> {
         })
     }
 
+    /// The number of a `GREATEST` or `LEAST` that compares its arguments as dates.
+    fn number_of_dates(
+        &self,
+        expr: &'a Expr<'a>,
+        subq: &mut Subqueries<'_, '_, '_>,
+    ) -> Result<Option<EvalValue<'a>>, SqlError> {
+        let ExprKind::FuncCall { name, args } = &expr.kind else {
+            return Ok(None);
+        };
+        if !is_extremum(name) {
+            return Ok(None);
+        }
+        functions::compare::number_of_dates(&mut functions::Call {
+            name,
+            args,
+            span: expr.span,
+            scope: self.scope,
+            src: self.src,
+            aliases: self.aliases,
+            ctx: self.ctx,
+            params: self.params,
+            context: self.context,
+            upsert: self.upsert,
+            subq: subq.as_deref_mut(),
+            compiled: None,
+            memory: None,
+        })
+    }
+
     /// How many fraction digits the type of a date or time has.
     fn fraction_digits(&self, expr: &Expr<'_>, subq: &Subqueries<'_, '_, '_>) -> u8 {
         exact_time::fraction_digits(
@@ -153,6 +187,17 @@ impl<'a> Row<'_, 'a, '_> {
         operand: &'a Expr<'a>,
         mut subq: Subqueries<'_, '_, '_>,
     ) -> Result<EvalValue<'a>, SqlError> {
+        let reads_number = match &expr.kind {
+            ExprKind::UnaryNeg(_) => true,
+            ExprKind::Cast { target, .. } => matches!(
+                target,
+                CastType::Decimal { .. } | CastType::Double | CastType::Signed | CastType::Unsigned
+            ),
+            _ => false,
+        };
+        if reads_number && let Some(number) = self.number_of_dates(operand, &mut subq)? {
+            return Ok(number);
+        }
         let is_number = is_choice(operand)
             && match &expr.kind {
                 ExprKind::UnaryNeg(_) => true,
@@ -196,13 +241,13 @@ impl<'a> Row<'_, 'a, '_> {
         subq: &mut Subqueries<'_, '_, '_>,
     ) -> Result<[EvalValue<'a>; N], SqlError> {
         let mut values = [const { EvalValue::Null }; N];
-        if !operands.iter().any(|e| is_choice(e)) {
+        if !operands.iter().any(|e| is_read_by_use(e)) {
             for (value, expr) in values.iter_mut().zip(operands) {
                 *value = self.value(expr, subq.as_deref_mut())?;
             }
             return Ok(values);
         }
-        let is_deferred = |e: &Expr<'_>| is_choice(e) && !expr_has_user_var_assign(e);
+        let is_deferred = |e: &Expr<'_>| is_read_by_use(e) && !expr_has_user_var_assign(e);
         for (value, expr) in values.iter_mut().zip(operands) {
             if !is_deferred(expr) {
                 *value = self.value(expr, subq.as_deref_mut())?;
@@ -222,12 +267,27 @@ impl<'a> Row<'_, 'a, '_> {
         for (value, expr) in values.iter_mut().zip(operands) {
             if is_deferred(expr) {
                 *value = match numbers {
-                    true => self.number_for(Use::Read, expr, subq.as_deref_mut())?,
+                    true => self.read_number(expr, subq)?,
                     false => self.value(expr, subq.as_deref_mut())?,
                 };
             }
         }
         Ok(values)
+    }
+
+    /// The value of an operand that can depend on its use, next to a number.
+    fn read_number(
+        &self,
+        expr: &'a Expr<'a>,
+        subq: &mut Subqueries<'_, '_, '_>,
+    ) -> Result<EvalValue<'a>, SqlError> {
+        if is_choice(expr) {
+            return self.number_for(Use::Read, expr, subq.as_deref_mut());
+        }
+        match self.number_of_dates(expr, subq)? {
+            Some(number) => Ok(number),
+            None => self.value(expr, subq.as_deref_mut()),
+        }
     }
 
     /// The value of an operand next to `other`: a number next to a number, and a date next to a
@@ -244,6 +304,13 @@ impl<'a> Row<'_, 'a, '_> {
         if !matches!(other, EvalValue::Date(_) | EvalValue::DateTime(_)) {
             return self.value(expr, subq);
         }
+        let own_type = self.common_type(expr, &mut subq)?;
+        if matches!(
+            own_type,
+            CommonType::Decimal(..) | CommonType::Integer { .. } | CommonType::Double { .. }
+        ) {
+            return self.value(expr, subq);
+        }
         let mut chosen = expr;
         while is_choice(chosen) {
             match self.chosen(chosen, subq.as_deref_mut())? {
@@ -251,7 +318,7 @@ impl<'a> Row<'_, 'a, '_> {
                 None => return Ok(EvalValue::Null),
             }
         }
-        let value = self.value(chosen, subq.as_deref_mut())?;
+        let value = self.value(chosen, subq)?;
         let has_only_literals = || {
             branches(expr).iter().all(|branch| {
                 matches!(
@@ -264,10 +331,7 @@ impl<'a> Row<'_, 'a, '_> {
         // rows has to be a date.
         if has_only_literals()
             || convert::is_plain_number(&value)
-                && !matches!(
-                    self.common_type(expr, &mut subq)?,
-                    CommonType::Text(_) | CommonType::DateTime { .. }
-                )
+                && !matches!(own_type, CommonType::Text(_) | CommonType::DateTime { .. })
         {
             return Ok(value);
         }
@@ -287,17 +351,43 @@ impl<'a> Row<'_, 'a, '_> {
         mut subq: Subqueries<'_, '_, '_>,
     ) -> Result<(EvalValue<'a>, EvalValue<'a>), SqlError> {
         // What the other operand is decides how a choice is read.
-        if is_choice(left) && !is_choice(right) && !expr_has_user_var_assign(left) {
+        if is_read_by_use(left) && !is_read_by_use(right) && !expr_has_user_var_assign(left) {
             let r = self.value(right, subq.as_deref_mut())?;
-            return Ok((self.beside(left, &r, subq)?, r));
+            return Ok((self.next_to(left, right, &r, subq)?, r));
         }
         let l = self.value(left, subq.as_deref_mut())?;
-        let r = if is_choice(right) {
-            self.beside(right, &l, subq)?
+        let r = if is_read_by_use(right) {
+            self.next_to(right, left, &l, subq)?
         } else {
             self.value(right, subq)?
         };
         Ok((l, r))
+    }
+
+    /// The value of a choice next to the value of `other`. If it is a string by its type, it has no
+    /// time next to a `DATE` (see [`dates`]).
+    pub(super) fn next_to(
+        &self,
+        expr: &'a Expr<'a>,
+        other: &Expr<'_>,
+        other_value: &EvalValue<'_>,
+        mut subq: Subqueries<'_, '_, '_>,
+    ) -> Result<EvalValue<'a>, SqlError> {
+        if !is_choice(expr) {
+            return match convert::is_plain_number(other_value) {
+                true => self.read_number(expr, &mut subq),
+                false => self.value(expr, subq),
+            };
+        }
+        let mut value = self.beside(expr, other_value, subq.as_deref_mut())?;
+        if matches!(other_value, EvalValue::Date(_))
+            && matches!(value, EvalValue::DateTime(_))
+            && dates::have_no_time(expr, other)
+            && matches!(self.common_type(expr, &mut subq)?, CommonType::Text(_))
+        {
+            convert::cut_time(&mut value, self.ctx, expr.span)?;
+        }
+        Ok(value)
     }
 
     /// The branch that `expr`, an `IF` or `CASE`, gives for this row.
@@ -423,6 +513,15 @@ pub(super) fn is_choice(expr: &Expr<'_>) -> bool {
     }
 }
 
+fn is_extremum(name: &str) -> bool {
+    name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST")
+}
+
+/// Whether what an expression gives can depend on what it is compared with.
+pub(super) fn is_read_by_use(expr: &Expr<'_>) -> bool {
+    is_choice(expr) || matches!(&expr.kind, ExprKind::FuncCall { name, .. } if is_extremum(name))
+}
+
 /// The first argument of a `NULLIF`.
 fn value_of_nullif<'e>(expr: &'e Expr<'e>) -> Option<&'e Expr<'e>> {
     match &expr.kind {
@@ -461,6 +560,12 @@ pub(super) fn depends_on_use(
         && let Some(value) = args.first()
     {
         return depends_on_use(value, scope, outer, ctx, params);
+    }
+    if let ExprKind::FuncCall { name, args } = &expr.kind
+        && is_extremum(name)
+    {
+        let types = arg_types(args, scope, None, outer, None, ctx, params, 0);
+        return types.map_or(true, |types| functions::compare::is_of_dates(name, &types));
     }
     if !is_choice(expr) {
         return false;

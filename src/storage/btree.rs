@@ -920,7 +920,6 @@ fn branch_child(
     Ok(parse_internal_cell(&page[off..off + len], page_id)?.right_child)
 }
 
-/// Finds the child branch index in an internal page whose `PageHeader` was already decoded.
 /// How the key of an internal cell compares with `target`.
 #[inline]
 fn compare_internal_cell(
@@ -938,6 +937,7 @@ fn compare_internal_cell(
     parse_internal_cell(cell, page_id).map(|cell| cell.key.compare(target))
 }
 
+/// Finds the child branch index in an internal page whose `PageHeader` was already decoded.
 fn search_internal_branch_with_header(
     page: &[u8; PAGE_SIZE],
     page_id: u32,
