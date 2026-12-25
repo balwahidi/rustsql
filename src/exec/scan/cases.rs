@@ -172,6 +172,17 @@ impl<'e> InList<'e> {
     }
 
     pub(super) fn has(&self, value: &EvalValue<'_>, ctx: EvalCtx<'_>) -> Result<TriBool, SqlError> {
+        // Most lists hold integers and are asked for one.
+        if let (Some(Keys::Ints(keys)), EvalValue::Int(n)) = (&self.keys, value)
+            && !self.has_special
+        {
+            let is_key = i64::try_from(*n).is_ok_and(|n| keys.contains_key(&n));
+            return Ok(match is_key {
+                true => TriBool::True,
+                false if self.has_null => TriBool::Unknown,
+                false => TriBool::False,
+            });
+        }
         if let Some(operands) = &self.operands
             && self.mixes_kinds(value)
         {

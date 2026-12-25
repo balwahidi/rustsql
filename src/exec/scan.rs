@@ -2433,10 +2433,11 @@ impl<'c> Compiler<'c> {
             self.column_type(&node),
             Some(t) if !matches!(t, ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time)
         );
-        let is_text = matches!(
-            &node,
-            Node::Call(call) if matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower)
-        );
+        let is_text = match &node {
+            Node::Call(call) => matches!(call.func, ScalarFunc::Upper | ScalarFunc::Lower),
+            Node::Native(native, _) => native.is_text(),
+            _ => false,
+        };
         if is_other_column || is_text || stmt_env::get().stored_expression {
             return node;
         }

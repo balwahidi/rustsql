@@ -196,6 +196,12 @@ impl<'a> Row<'_, 'a, '_> {
         subq: &mut Subqueries<'_, '_, '_>,
     ) -> Result<[EvalValue<'a>; N], SqlError> {
         let mut values = [const { EvalValue::Null }; N];
+        if !operands.iter().any(|e| is_choice(e)) {
+            for (value, expr) in values.iter_mut().zip(operands) {
+                *value = self.value(expr, subq.as_deref_mut())?;
+            }
+            return Ok(values);
+        }
         let is_deferred = |e: &Expr<'_>| is_choice(e) && !expr_has_user_var_assign(e);
         for (value, expr) in values.iter_mut().zip(operands) {
             if !is_deferred(expr) {
