@@ -3128,6 +3128,9 @@ impl PersistentStore {
     /// Encodes projected columns straight from borrowed B+ tree page slices into a single flat
     /// `WireTextRowBatch::arena`, optionally sorting in place on up to 4 raw-encoded sort columns
     /// and applying `limit_offset`, eliminating per-row `Value`/`String`/`Vec` allocations.
+    ///
+    /// Returns `None` if the rows are wanted `in_index_order`, and that may not be the order of their
+    /// values because a text has a shortened key.
     #[allow(clippy::too_many_arguments)]
     pub fn scan_secondary_wire_text(
         &mut self,
@@ -3141,7 +3144,8 @@ impl PersistentStore {
         order_specs: &[(usize, SortDirection)],
         limit_offset: Option<(usize, usize)>,
         prefix_group_limit: bool,
-    ) -> Result<WireTextRowBatch, StorageError> {
+        in_index_order: bool,
+    ) -> Result<Option<WireTextRowBatch>, StorageError> {
         let entry = self
             .entries
             .get(table_name)
@@ -3161,10 +3165,10 @@ impl PersistentStore {
         let fetch_limit = match limit_offset {
             Some((offset, count)) => {
                 if count == 0 {
-                    return Ok(WireTextRowBatch {
+                    return Ok(Some(WireTextRowBatch {
                         arena: Vec::new(),
                         rows: Vec::new(),
-                    });
+                    }));
                 }
                 if order_specs.is_empty() || prefix_group_limit {
                     Some(offset.saturating_add(count))
@@ -3185,6 +3189,9 @@ impl PersistentStore {
         }
         let lead_col_type = leading_index_part_type(idx_def, columns);
         let use_prefix_group = prefix_group_limit && fetch_limit.is_some();
+        let long = text_key::LongTexts::of(&entry.schema, entry.layout_mode, Some(idx_def))
+            .filter(|_| in_index_order);
+        let mut misplaced = false;
 
         #[derive(Clone, Copy, Default)]
         struct WireSortEntry {
@@ -3217,6 +3224,12 @@ impl PersistentStore {
                             return Ok(false);
                         }
                     }
+                    if let Some(long) = &long
+                        && long.may_misplace(sec_key)?
+                    {
+                        misplaced = true;
+                        return Ok(false);
+                    }
                     if sec_key.len() < 8 {
                         return Err(StorageError::CorruptPage {
                             page_id: idx_def.root_page_id,
@@ -3243,12 +3256,15 @@ impl PersistentStore {
                 },
             )?;
 
+            if misplaced {
+                return Ok(None);
+            }
             let n = rids.len();
             if n == 0 {
-                return Ok(WireTextRowBatch {
+                return Ok(Some(WireTextRowBatch {
                     arena: Vec::new(),
                     rows: Vec::new(),
-                });
+                }));
             }
             arena.reserve(n.saturating_mul(proj_cols.len().saturating_mul(16).max(32)));
             if !order_specs.is_empty() {
@@ -3363,6 +3379,12 @@ impl PersistentStore {
                             return Ok(false);
                         }
                     }
+                    if let Some(long) = &long
+                        && long.may_misplace(sec_key)?
+                    {
+                        misplaced = true;
+                        return Ok(false);
+                    }
                     let (_, loc) = decode_secondary_index_key_for_def(
                         sec_key,
                         columns,
@@ -3386,12 +3408,15 @@ impl PersistentStore {
                     Ok(true)
                 },
             )?;
+            if misplaced {
+                return Ok(None);
+            }
             let n = pks.len();
             if n == 0 {
-                return Ok(WireTextRowBatch {
+                return Ok(Some(WireTextRowBatch {
                     arena: Vec::new(),
                     rows: Vec::new(),
-                });
+                }));
             }
             arena.reserve(n.saturating_mul(proj_cols.len().saturating_mul(16).max(32)));
             if !order_specs.is_empty() {
@@ -3477,7 +3502,7 @@ impl PersistentStore {
             rows.push((item.payload_start, item.payload_len));
         }
 
-        Ok(WireTextRowBatch { arena, rows })
+        Ok(Some(WireTextRowBatch { arena, rows }))
     }
     #[allow(clippy::too_many_arguments)]
     pub fn count_secondary_index_in_tx(

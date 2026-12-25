@@ -55,6 +55,8 @@ pub(super) struct JoinEnv<'e, 's> {
     pub(super) params: &'e [Value],
     pub(super) scope: &'e QueryScope,
     pub(super) ticks: u32,
+    /// The join was given up because its first rows may not be in the order of the index.
+    pub(super) misplaced: bool,
 }
 
 impl<'e, 's> JoinEnv<'e, 's> {

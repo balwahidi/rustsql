@@ -95,12 +95,13 @@ mod used_tables;
 mod view_access;
 mod view_names;
 mod view_writes;
+use crate::storage::text_key::LongTexts;
 pub(crate) use alter_syntax::{Reshape, reshape};
 use constraint_names::{check_constraint_names, check_renamed_constraints, name_foreign_keys};
-pub(crate) use key_lengths::limit_index;
 use key_lengths::{
     check_primary_key, limit_added_unique, limit_all_keys, limit_keys_of_column, shorter_prefix,
 };
+pub(crate) use key_lengths::limit_index;
 
 use crate::exec::lock_clauses;
 use crate::exec::other_tables;
@@ -34623,6 +34624,10 @@ impl DmlRowSource<'_> {
                     memory.add(matched.iter().map(bytes).sum())?;
                     out.extend(matched);
                     if found >= limit {
+                        if !order_by.is_empty() && self.may_misplace(&out)? {
+                            drop(view);
+                            return self.find(tx, sc, latest, None, order_by);
+                        }
                         return Ok(done(out));
                     }
                     if exhausted {
@@ -34672,12 +34677,26 @@ impl DmlRowSource<'_> {
     /// Whether `order_by` names the first columns of the primary key.
     fn is_order_of_keys(&self, order_by: &[OrderByItem<'_>]) -> bool {
         let keys = self.schema.pk_cols();
-        order_by.len() <= keys.len() && order_by.iter().zip(keys).all(|(item, &key)| {
+        self.schema.has_usable_pk() && order_by.len() <= keys.len() && order_by.iter().zip(keys).all(|(item, &key)| {
             let name = &self.schema.columns[key].name;
             item.direction == crate::ast::SortDirection::Asc
                 && matches!(&item.expr.kind, ExprKind::Column { schema: None, table: None, column }
                         if column.name.eq_ignore_ascii_case(name))
         })
+    }
+
+    /// Whether rows may not be in the order of their primary keys, as one of these has a shortened
+    /// text.
+    fn may_misplace(&self, rows: &[KeyedRow]) -> Result<bool, SqlError> {
+        let Some(long) = LongTexts::of(self.schema, self.layout_mode, None) else {
+            return Ok(false);
+        };
+        for (ck, _) in rows {
+            if long.may_misplace(ck).map_err(SqlError::from)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The place of a row in index `idx_pos`, or `None` for the order of canonical keys.

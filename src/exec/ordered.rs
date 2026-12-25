@@ -7,6 +7,7 @@ use super::*;
 use crate::storage::btree::ScanBounds;
 use crate::storage::format::decode_index_col;
 use crate::storage::ordered::{IndexBatch, IndexRead, RowTest, read_index_in_memory};
+use crate::storage::text_key::LongTexts;
 
 /// A key bound and whether the key itself belongs to the range.
 type Bound = Option<(Vec<u8>, bool)>;
@@ -44,6 +45,8 @@ struct Merge {
     /// Committed rows read ahead.
     committed: VecDeque<(Vec<u8>, Vec<Value>)>,
     noted: Noted,
+    /// See [`Rows::misplaced`].
+    misplaced: bool,
 }
 
 /// What goes into the [`read_log`].
@@ -226,6 +229,13 @@ impl IndexCursor {
                 added.push((key, row));
             }
         }
+        let index = spec.index.map(|i| &schema.indexes[i]);
+        let mut misplaced = false;
+        if let Some(long) = LongTexts::of(&schema, layout_mode, index) {
+            for (key, _) in &added {
+                misplaced |= long.may_misplace(key).map_err(SqlError::from)?;
+            }
+        }
         added.sort_by(|a, b| a.0.cmp(&b.0));
         if spec.reverse {
             added.reverse();
@@ -241,6 +251,7 @@ impl IndexCursor {
                 added: added.into(),
                 committed: VecDeque::new(),
                 noted,
+                misplaced,
             })),
         }))
     }
@@ -268,6 +279,7 @@ impl IndexCursor {
                 added: VecDeque::new(),
                 committed: VecDeque::new(),
                 noted,
+                misplaced: false,
             })),
         }))
     }
@@ -335,6 +347,7 @@ impl IndexCursor {
                 read: batch.read,
                 rows: batch.rows,
                 last: self.done,
+                misplaced: batch.misplaced,
             });
         }
 
@@ -344,6 +357,7 @@ impl IndexCursor {
             if !self.done && self.merge.as_ref().is_some_and(|m| m.committed.is_empty()) {
                 let batch = self.read(store, Some(want.clamp(64, 1024)), 0, true, None)?;
                 let merge = self.merge.as_mut().expect("merged read");
+                merge.misplaced |= batch.misplaced;
                 for (key, row) in batch.keys.into_iter().zip(batch.rows) {
                     // Without a primary key a row is known by its RowID, the end of every key.
                     let ck = match encode_raw_pk(&merge.schema, &row).map_err(SqlError::from)? {
@@ -394,6 +408,7 @@ impl IndexCursor {
             read: out.len() as u64,
             last: (out.len() as u64) < want,
             rows: out,
+            misplaced: self.merge.as_ref().is_some_and(|merge| merge.misplaced),
         })
     }
 }
@@ -406,6 +421,8 @@ pub(super) struct Rows {
     pub(super) read: u64,
     /// The range is used up.
     pub(super) last: bool,
+    /// They may not be in the order of their values, as a text has a shortened key.
+    pub(super) misplaced: bool,
 }
 
 /// Fewer row lookups than this are never a reason to leave an index.
@@ -1342,7 +1359,16 @@ fn read_matching(
     let mut chunk = count.map_or(MAX_CHUNK, |c| c.saturating_add(to_skip).clamp(1, MAX_CHUNK));
     while wanted != Some(0) {
         q.ctx.check_cancelled()?;
-        let Rows { rows, read, last } = cursor.next_rows(store, Some(chunk), test)?;
+        let Rows {
+            rows,
+            read,
+            last,
+            misplaced,
+        } = cursor.next_rows(store, Some(chunk), test)?;
+        if misplaced {
+            q.ctx.config.functions.truncate_warnings(known_warnings);
+            return Ok(None);
+        }
         examined += read;
         let have_passed = filter
             .as_ref()
@@ -1492,7 +1518,12 @@ fn summarize(
             else {
                 return Ok(None);
             };
-            let rows = cursor.next_rows(store, ask, None)?.rows;
+            let Rows {
+                rows, misplaced, ..
+            } = cursor.next_rows(store, ask, None)?;
+            if misplaced && !q.stmt.order_by.is_empty() {
+                return Ok(None);
+            }
             read = rows.len() as u64;
             if most.is_some_and(|m| read > m) {
                 return Ok(None);
