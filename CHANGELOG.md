@@ -14,13 +14,14 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - Upgrade the replicas first, then the primary. For this version a replica waits until its primary is upgraded too, and says so in `Last_Error` and the log.
 - `CREATE SQL SECURITY INVOKER VIEW` was accepted but had no effect: such views read their tables with the rights of the administrator. They are now checked against the caller's rights. **Views created before the upgrade have lost the clause; create them again.**
 - **Accounts:** an account that relied on `GRANT OPTION` alone to give away rights it does not hold, or that wrote to tables whose rows its statements read without having `SELECT` on them, now gets an error as in MySQL.
+- A log that is older than the database or the WAL archive is refused.
 - A database without its log is refused, unless the log is not needed or a WAL archive is configured. Restore a backup instead of copying `rustsql.db` alone.
 
 ### Added
 - **Replication, point-in-time recovery and hot backup:** asynchronous replicas (`--replica-of`, `replica-init`, `replica-promote`), a WAL archive with `restore --target-time | --target-lsn | --target-tx`, and `BACKUP DATABASE TO` while the server runs.
 - **Network:** `--bind-address` with TLS required beyond the loopback interface unless plaintext is allowed on purpose, IPv6, client certificates, and hosts in account names.
 - **SQL:** temporary tables, invisible columns, triggers, `CHECK` constraints, generated columns, expression, prefix and descending indexes, full-text search, window functions, recursive common table expressions, `JSON_TABLE` and the JSON functions, `ROLLUP`, `INTERSECT` and `EXCEPT`, `LOAD DATA`, `SELECT ... INTO OUTFILE`, a `time_zone` offset for each session and changeable `sql_mode`.
-- **SQL that MySQL 8.4 has:** writing through views, subqueries in `ON DUPLICATE KEY UPDATE`, `FOR UPDATE OF`, `DEFAULT (expr)` over other columns, `CHECK ... NOT ENFORCED`, and index keys of up to 3,072 bytes.
+- **SQL that MySQL 8.4 has:** writing through views, subqueries in `ON DUPLICATE KEY UPDATE`, `FOR UPDATE` and `FOR SHARE` on views and with `OF`, `NOWAIT` and `SKIP LOCKED`, `DEFAULT (expr)` over other columns, `CHECK ... NOT ENFORCED`, and index keys of up to 3,072 bytes.
 - `DECIMAL` with up to 65 digits, 30 of them after the point.
 - **Accounts:** the privileges of MySQL 8.4 down to single columns, `SET PASSWORD`, expired passwords, locked accounts and `SHOW CREATE USER`.
 - **Limits:** the memory of one query and of all queries together (`--max-query-memory-bytes`, `--max-total-query-memory-bytes`). `LOAD DATA` reads files of any size without holding them in memory.
@@ -34,13 +35,14 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - Data files, logs, spill files and backups of the data can be read by the server's account only.
 - A client has ten seconds to log in. Passwords in `PREPARE ... FROM` do not show in the process list.
 - `GRANT` and `REVOKE` need the rights that they give or take, and statements that read a table to write another need `SELECT` on it.
-- Backups, WAL archives and dump files can be read by the server's account only, too. A packet with a wrong number ends the connection (1156), and a start without `rustsql.auth` is logged.
+- Backups, WAL archives and dump files can be read by the server's account only, too. A packet with a wrong number ends the connection (1156). A database that had accounts does not start without its `rustsql.auth`; `serve --new-accounts` starts it with new ones.
 - `SQL SECURITY INVOKER` views check the rights of the caller.
 
 ### Fixed
 Durability:
 - A database of an older version starts although a primary key of a `TEXT` or of several long columns gets longer than a page allows. Before, the first start failed, and every one after it.
 - The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start. Damage followed by a later commit is still refused.
+- An older copy of the log beside the database is refused. Before, the commits in between were lost without a word.
 - The log is replaced in one step, so that a crash at that moment cannot lose it. An interrupted restore is refused instead of opened.
 - A broken foreign key in the data no longer stops every backup of the server; it is reported.
 
@@ -71,6 +73,7 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.
 - A `DATETIME(n)` or `TIME(n)` stored in a string column has all `n` fraction digits, as in MySQL, not six or none.
 - `ALTER TABLE` converts values to a new column type as MySQL does (a `TIME` becomes that time of today) and reports the rows that it copies. The default of a new `TIMESTAMP` column is a moment, not a local time; defaults of older databases stay as they were.
+- The warnings of a trigger's statements no longer show after the statement that fired it, and bad values in a trigger fail exactly when they do in MySQL.
 - Times can be stored in number columns (`20240102030405`), which gave error 1366.
 - `CREATE TABLE ... SELECT` and `INSERT` give omitted columns the types and defaults that MySQL gives them.
 

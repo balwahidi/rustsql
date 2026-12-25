@@ -82,12 +82,12 @@ report and notes on how the code works are in `docs/audit/`.
 - `JSON_TABLE`: 14 unusual conversions to `DATE`, `TIME` and `ENUM` differ, and a `DECIMAL` in the document
   is rounded as a `DOUBLE`.
 
-- A server without its `rustsql.auth` starts without the accounts that were created, with a warning in the log. A missing log is
-  refused, but not with a WAL archive; nor is a clean log of an earlier generation (needs a format change).
+- Lost files that are not noticed: with a WAL archive, a missing log opens at the last checkpoint if the
+  archive holds nothing later; an older copy of the log of the same generation; an older database beside a
+  later log without commits. A standby without `rustsql.auth` creates a new one, as at its first start.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
 
-- Warnings of statements inside a trigger are shown after the statement that fired it.
 - `group_concat_max_len` is 67,108,864 by default (MySQL: 1,024). `MIN(e) + 0` of an
   `ENUM` gives the member's number; MySQL reads the text as a number and gives 0.
 
@@ -109,7 +109,15 @@ report and notes on how the code works are in `docs/audit/`.
   older versions allowed; `rustsql import` then refuses the file with 1062 or 1071.
 - If the disk is full at a checkpoint, writes stop until the restart. No commit is lost.
 - `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
-- `FOR UPDATE` and `FOR SHARE` over a view give 1235; MySQL locks the rows below it.
+
+- Locks: no gap locks for ranges. Full scans, tables without a primary key and more than 10,000 rows lock the
+  whole table. `UPDATE` and `FOR UPDATE` do not wait for a row of which only another transaction's
+  uncommitted version matches. Locking clauses in subqueries, derived tables and `UNION` give 1235.
+- Joins in locking reads and in DML of several tables are nested loops over full tables.
+- DML: the depth limit of cascades (15, error 3008) is not applied; `DELETE` of several tables takes parents
+  and children in any order; a row that a view's check option refuses uses up its `AUTO_INCREMENT` value.
+- Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
+  kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
 
 ## Not a problem
 
