@@ -15015,6 +15015,7 @@ fn equals_item<'a>(
     {
         convert::beside_date(&mut iv);
     }
+    constants::result_as_number(target, &mut v, &iv);
     convert::beside(target, false, &mut v, &iv);
     // In a list a `YEAR` reads decimals, and strings if all are strings, as years; integers stay
     // as they are.
@@ -15104,6 +15105,8 @@ fn conform<'a>(left: (&Expr<'_>, &mut EvalValue<'a>), right: (&Expr<'_>, &mut Ev
         if is_of_row(left.0) || is_time_beside_text(right.0, right.1, left.0) {
             convert::beside_column(right.1, left.1);
         }
+        constants::result_as_number(left.0, left.1, right.1);
+        constants::result_as_number(right.0, right.1, left.1);
     }
     if !is_exact(left.0, right.0) {
         convert::read_quietly(left.0, left.1, right.1);

@@ -424,6 +424,22 @@ pub(super) fn rounded(
     convert::rounded(column, fsp(), value)
 }
 
+/// Next to a number, a date or time is the number that its digits spell, unless it is that of a
+/// column, which reads the number as a date.
+pub(super) fn result_as_number(expr: &Expr<'_>, value: &mut EvalValue<'_>, other: &EvalValue<'_>) {
+    if matches!(
+        value,
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_)
+    ) && convert::is_plain_number(other)
+        && !matches!(
+            selected_constant(expr).unwrap_or(expr).kind,
+            ExprKind::Column { .. } | ExprKind::Placeholder(_)
+        )
+    {
+        *value = convert::temporal_number(value);
+    }
+}
+
 /// Whether an `IN` list is converted to the type of a column as a whole.
 pub(super) fn is_converted_list(list: &[Expr<'_>]) -> bool {
     list.len() == 1 || are_of_one_kind(&list.iter().collect::<Vec<_>>())
