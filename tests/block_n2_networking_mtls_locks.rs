@@ -2156,3 +2156,117 @@ fn a_stranger_does_not_learn_which_accounts_exist() {
     }
     server.shutdown();
 }
+
+/// The address from which this machine reaches others, if it has one.
+fn own_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Sends nothing.
+    socket.connect("192.0.2.1:9").ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
+}
+
+/// Connections to the one address that a server listens on come from that address if they are made
+/// on the same machine, never from 127.0.0.1. So the first account has to be there, too.
+#[test]
+fn a_server_on_one_address_can_be_administered() {
+    let Some(address) = own_address() else {
+        eprintln!("not run: this machine has no address but loopback");
+        return;
+    };
+    let dir = TempDirGuard::new("one_address");
+    let config = |data: &str| {
+        ServerConfig::new(0, "root", "pw", "appdb")
+            .with_data_dir(dir.path().join(data))
+            .with_bind_address(address)
+            .with_allow_insecure_non_loopback(true)
+    };
+    let connect = |server: &LoopbackServer, user: &str, password: &str| {
+        let addr = SocketAddr::new(address, server.port());
+        WireClient::connect_addr(addr, user, password, "", None, false)
+    };
+
+    let mut server = LoopbackServer::bind(config("new")).unwrap();
+    let mut root = connect(&server, "root", "pw").unwrap();
+    root.exec_ok("CREATE USER helper IDENTIFIED BY 'pw'");
+    root.quit();
+    server.shutdown();
+    drop(server);
+    // It stays the administrator, who may give SUPER, and keeps its password.
+    let mut server = LoopbackServer::bind(config("new")).unwrap();
+    let mut root = connect(&server, "root", "pw").unwrap();
+    root.exec_ok("GRANT SUPER ON *.* TO helper");
+    root.exec_ok("ALTER USER USER() IDENTIFIED BY 'changed'");
+    root.quit();
+    server.shutdown();
+    drop(server);
+    let mut server = LoopbackServer::bind(config("new")).unwrap();
+    assert!(connect(&server, "root", "pw").is_err());
+    connect(&server, "root", "changed").unwrap().quit();
+    server.shutdown();
+    drop(server);
+
+    // An account of that name that can log in from there stays the only one, with its rights.
+    for (data, host) in [("exact", address.to_string()), ("any", "%".to_owned())] {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut server = LoopbackServer::bind(config(data).with_bind_address(loopback)).unwrap();
+        let mut root = WireClient::connect(server.port(), "root", "pw", "", None, false).unwrap();
+        root.exec_ok(&format!("CREATE USER root@'{host}' IDENTIFIED BY 'own'"));
+        root.quit();
+        server.shutdown();
+        drop(server);
+        let mut server = LoopbackServer::bind(config(data)).unwrap();
+        assert!(connect(&server, "root", "pw").is_err());
+        let mut root = connect(&server, "root", "own").unwrap();
+        root.expect_err("CREATE USER other IDENTIFIED BY 'pw'", 1227);
+        root.expect_err("GRANT SUPER ON *.* TO root@'%'", 1227);
+        let only = !server
+            .accounts()
+            .account_exists("root", &address.to_string());
+        assert_eq!(only, host == "%");
+        root.quit();
+        server.shutdown();
+    }
+}
+
+/// The first account of a replica has `SUPER`, without which nobody could promote it, wherever it
+/// logs in from.
+#[test]
+fn every_first_account_of_a_replica_has_super() {
+    let dir = TempDirGuard::new("replica_super");
+    let backup = dir.path().join("backup");
+    let mut primary = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "pw", "appdb").with_data_dir(dir.path().join("primary")),
+    )
+    .unwrap();
+    assert!(!primary.accounts().has_super("root", "127.0.0.1"));
+    primary.hot_backup(&backup).unwrap();
+    primary.shutdown();
+
+    let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let has_ipv6 = std::net::TcpListener::bind((ipv6, 0)).is_ok();
+    let addresses = own_address()
+        .into_iter()
+        .chain(has_ipv6.then_some(ipv6))
+        .chain([IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    for (number, address) in addresses.enumerate() {
+        let data = dir.path().join(format!("replica{number}"));
+        rustsql::admin::seed_replica_from_backup(&backup, &data).unwrap();
+        let mut replica = LoopbackServer::bind(
+            ServerConfig::new(0, "root", "pw", "appdb")
+                .with_data_dir(&data)
+                .with_bind_address(address)
+                .with_allow_insecure_non_loopback(true)
+                .with_replica_of("127.0.0.1:9", "root", "pw"),
+        )
+        .unwrap();
+        for host in ["127.0.0.1", &address.to_string()] {
+            assert!(replica.accounts().has_super("root", host), "root@{host}");
+        }
+        let addr = SocketAddr::new(address, replica.port());
+        let mut root = WireClient::connect_addr(addr, "root", "pw", "", None, false).unwrap();
+        root.exec_ok("PROMOTE REPLICA");
+        root.quit();
+        replica.shutdown();
+    }
+}

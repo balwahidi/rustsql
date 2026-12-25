@@ -964,6 +964,8 @@ impl fmt::Display for LegacyTableGrantConflict {
 
 struct AccountStoreInner {
     bootstrap_user: Option<String>,
+    /// The host of the administrator that the server creates, besides the loopback ones.
+    bootstrap_host: Option<String>,
     accounts: AccountMap,
     persist_path: Option<PathBuf>,
     /// The version of the file as it is on disk.
@@ -976,11 +978,19 @@ impl AccountStoreInner {
     fn new(accounts: AccountMap, persist_path: Option<PathBuf>, format_version: u32) -> Self {
         Self {
             bootstrap_user: None,
+            bootstrap_host: None,
             accounts,
             persist_path,
             format_version,
             fast_hashes: HashMap::new(),
         }
+    }
+
+    /// Whether the server has created this account for its administrator.
+    fn is_bootstrap(&self, user: &str, host: &str) -> bool {
+        self.bootstrap_user.as_deref() == Some(user)
+            && (matches!(host, DEFAULT_ACCOUNT_HOST | "::1")
+                || self.bootstrap_host.as_deref() == Some(host))
     }
 
     /// `SHA256(SHA256(password))` of an account, if it is known.
@@ -1058,19 +1068,22 @@ impl AccountStore {
         let path = path.into();
         let store = match path.exists() {
             true => Self::open_existing(path)?,
-            false => {
-                if let Some(dir) = path.parent() {
-                    fs::create_dir_all(dir)?;
-                }
-                Self::from_inner(AccountStoreInner::new(
-                    AccountMap::new(),
-                    Some(path),
-                    AUTH_FILE_VERSION,
-                ))
-            }
+            false => Self::new_file(path)?,
         };
         store.ensure_bootstrap_admin(bootstrap_user, bootstrap_password)?;
         Ok(store)
+    }
+
+    /// A store without accounts. The file is written with the first one.
+    pub(crate) fn new_file(path: PathBuf) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(Self::from_inner(AccountStoreInner::new(
+            AccountMap::new(),
+            Some(path),
+            AUTH_FILE_VERSION,
+        )))
     }
 
     /// Ensures the configured bootstrap admin account exists, seeding and persisting it if absent.
@@ -1079,34 +1092,55 @@ impl AccountStore {
         bootstrap_user: &str,
         bootstrap_password: &str,
     ) -> io::Result<()> {
-        self.ensure_bootstrap_loopback(bootstrap_user, bootstrap_password, DEFAULT_ACCOUNT_HOST)
+        self.ensure_bootstrap_host(
+            bootstrap_user,
+            bootstrap_password,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Privilege::ALL_WITH_GRANT,
+        )?;
+        Ok(())
     }
 
-    pub(crate) fn ensure_bootstrap_loopback(
+    /// Lets the administrator of the command line log in from `address`. Returns whether an account
+    /// was created for that. The ones for loopback addresses are there after every start. For
+    /// another address there is a new one only if none of the administrator's accounts is used
+    /// there; one that is there stays as it is, also if it can do less.
+    pub(crate) fn ensure_bootstrap_host(
         &self,
         bootstrap_user: &str,
         bootstrap_password: &str,
-        host: &str,
-    ) -> io::Result<()> {
-        if !matches!(host, DEFAULT_ACCOUNT_HOST | "::1") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bootstrap requires a loopback host",
-            ));
-        }
+        address: IpAddr,
+        privileges: Privilege,
+    ) -> io::Result<bool> {
+        let address = normalize_ip(address);
         let admin = Account::new(
             bootstrap_user,
-            host,
+            address.to_string(),
             bootstrap_password,
-            Privilege::ALL_WITH_GRANT,
+            privileges,
         )
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-        self.lock().bootstrap_user = Some(bootstrap_user.to_owned());
-        self.change(std::convert::identity, |accounts| {
-            let key = (admin.username.clone(), admin.host.clone());
-            accounts.entry(key).or_insert(admin);
-            Ok(())
-        })
+        let key = (admin.username.clone(), admin.host.clone());
+        let created = self.change(std::convert::identity, |accounts| {
+            let found = match address.is_loopback() {
+                true => accounts.contains_key(&key),
+                false => Self::find_best_matching_key(accounts, bootstrap_user, address).is_some(),
+            };
+            if !found {
+                accounts.insert(key.clone(), admin);
+            }
+            Ok::<_, io::Error>(!found)
+        })?;
+        let mut inner = self.lock();
+        inner.bootstrap_user = Some(bootstrap_user.to_owned());
+        // One that somebody else has made with fewer rights must not gain any by its name.
+        if !address.is_loopback()
+            && (inner.accounts.get(&key))
+                .is_some_and(|admin| admin.global_privs.contains(Privilege::ALL_WITH_GRANT))
+        {
+            inner.bootstrap_host = Some(key.1);
+        }
+        Ok(created)
     }
 
     /// The file as a build that writes `version` would leave it, without what that build does not
@@ -2797,6 +2831,45 @@ mod tests {
         }
         let (low, high) = (fastest.iter().min().unwrap(), fastest.iter().max().unwrap());
         assert!(*high < *low * 2, "{fastest:?}");
+    }
+
+    #[test]
+    fn the_first_account_is_also_made_for_the_address_of_the_server() {
+        let create = |store: &AccountStore, address: &str| {
+            let address = address.parse().unwrap();
+            store
+                .ensure_bootstrap_host("root", "pw", address, Privilege::ALL_WITH_GRANT)
+                .unwrap()
+        };
+        let store = AccountStore::new_in_memory("root", "pw").unwrap();
+        for (address, host) in [
+            ("::1", "::1"),
+            ("::ffff:192.0.2.7", "192.0.2.7"),
+            ("2001:DB8:0::5", "2001:db8::5"),
+        ] {
+            assert!(create(&store, address));
+            assert!(!create(&store, address), "it is there now");
+            assert!(store.has_privilege("root", host, None, None, Privilege::ALL_WITH_GRANT));
+            assert!(store.is_bootstrap("root", host));
+        }
+        assert!(!create(&store, "127.0.0.1"));
+        assert!(!store.is_bootstrap("root", "192.0.2.8"));
+
+        // Whoever fits already is enough, and gains nothing.
+        for host in [
+            "%",
+            "192.0.2.%",
+            "192.0.2.0/24",
+            "192.0.2.7",
+            "::ffff:192.0.2.7",
+        ] {
+            let store = AccountStore::new_in_memory("root", "pw").unwrap();
+            (store.create_user("root", Some(host), "own", false, None, None)).unwrap();
+            assert!(!create(&store, "192.0.2.7"), "{host}");
+            assert!(!store.is_bootstrap("root", host), "{host}");
+            assert!(!store.has_privilege("root", host, None, None, Privilege::SELECT));
+            assert!(create(&store, "198.51.100.1") != (host == "%"), "{host}");
+        }
     }
 
     #[test]
