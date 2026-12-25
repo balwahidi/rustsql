@@ -1265,6 +1265,9 @@ pub fn decode_index_col_typed(
                     .get(*pos..end)
                     .ok_or_else(|| corrupt("truncated DECIMAL in index key".to_owned()))?;
                 *pos = end;
+                if let Some(number) = decimal_codec::narrow_key(slice, precision) {
+                    return Ok(Value::Decimal(DecimalVal::new(number, scale)));
+                }
                 Ok(Value::Decimal(decimal_codec::read_key(
                     slice, precision, scale,
                 )?))

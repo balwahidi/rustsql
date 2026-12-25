@@ -53,8 +53,16 @@ pub(super) fn append_key(
     Ok(())
 }
 
-/// The number of a key that [`append_key`] wrote.
+/// The unscaled number of a key of 16 bytes. Callers build the value from it in its final place:
+/// a `DecimalVal` that is moved out of a `Result` is read back in other pieces than it was
+/// written in, and the processor waits for that on each row.
 #[inline]
+pub(super) fn narrow_key(key: &[u8], precision: u8) -> Option<i128> {
+    let key = <[u8; 16]>::try_from(key).ok()?;
+    (precision <= NARROW).then(|| (u128::from_be_bytes(key) ^ (1 << 127)) as i128)
+}
+
+/// The number of a key that [`append_key`] wrote.
 pub(super) fn read_key(key: &[u8], precision: u8, scale: u8) -> Result<DecimalVal, StorageError> {
     if precision <= NARROW {
         return Ok(DecimalVal::new(super::decode_i128_key(key)?, scale));
