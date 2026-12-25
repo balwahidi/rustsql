@@ -42,6 +42,8 @@ Durability:
 Transactions:
 - `UPDATE`, `DELETE` and the statements of triggers read the latest rows under `REPEATABLE READ`, as in MySQL, so that no update of another transaction is lost.
 - Statements that read rows to write others lock what they read under `REPEATABLE READ` and `SERIALIZABLE`, and a write of a unique value that an open transaction is removing waits instead of failing.
+- Rows are changed and checked one by one, as in MySQL: `UPDATE t SET id = id + 1` and an `UPDATE` that swaps two unique values fail with 1062 when they meet a row that is still to be changed (add `ORDER BY`, or change the rows in two steps). `UPDATE IGNORE` and `DELETE IGNORE` of several tables skip single rows.
+- `ON UPDATE CASCADE` of a table on itself is refused with 1451, and a table that has used its last `AUTO_INCREMENT` value gives 1062.
 - `SIGTERM` and `Ctrl+C` stop the server cleanly on Unix.
 - A transaction that gets a lock from one that is committing sees all of that commit.
 

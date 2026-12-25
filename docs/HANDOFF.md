@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,197 tests in 86 binaries, none ignored, debug build, 2026-12-24.
+The full suite passes on Linux: 1,255 tests in 91 binaries, none ignored, debug build, 2026-12-24.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -87,7 +87,6 @@ report and notes on how the code works are in `docs/audit/`.
   `DATETIME`, MySQL a `DATE`; two equal warnings of one row are given once.
 - A time in a user variable or parameter has no type, so a string column gets six digits or none of its
   fraction. Generated string columns and indexes keep that form too, because their keys depend on it.
-- `UPDATE IGNORE` with a `BEFORE` trigger that sets a `NOT NULL` column to `NULL` gives an error.
 - Warnings of statements inside a trigger are shown after the statement that fired it.
 - Parameters in comparisons, `VALUES` and `LIMIT` are described as strings to a prepared statement.
 - `IF(c, datetime, time)` and a `UNION` of both give the text of each, not a common `DATETIME`.
@@ -142,8 +141,7 @@ encodes the whole catalog, though it writes only the pages that change.
 
 Comments in some `INFORMATION_SCHEMA` tables, `DECIMAL` beyond
 38 digits, `ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, the GTID
-functions, full `SHOW CHARACTER SET`, `UPDATE t SET id = id + 1` in MySQL's row order (`1062`),
-multi-table `IGNORE`, `SQL_CALC_FOUND_ROWS` with `UNION`. `COMPATIBILITY.md` has the
+functions, full `SHOW CHARACTER SET`, and a few forms of `SQL_CALC_FOUND_ROWS`. `COMPATIBILITY.md` has the
 details.
 
 ## Not done
