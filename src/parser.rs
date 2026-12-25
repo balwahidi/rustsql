@@ -918,22 +918,8 @@ impl<'a> Parser<'a> {
     fn parse_trigger_body(&mut self) -> Result<(Vec<TriggerStmt<'a>>, Cow<'a, str>), SqlError> {
         let body_start = self.current.span.start;
         let opening_comment = self.current_exec_comment;
-        let stmts = if self.is_kw("BEGIN") && !matches!(self.peek()?.kind, TokenKind::Semicolon) {
-            self.advance()?;
-            let mut body = Vec::new();
-            while !self.is_kw("END") {
-                if matches!(self.current.kind, TokenKind::Eof) {
-                    return Err(self.unexpected_token("END"));
-                }
-                let s = self.parse_trigger_stmt()?;
-                body.push(s);
-                self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
-            }
-            self.expect_kw("END")?;
-            body
-        } else {
-            vec![self.parse_trigger_stmt()?]
-        };
+        let mut stmts = Vec::new();
+        self.parse_trigger_stmt(&mut stmts)?;
         let body = self.lexer.source()[body_start..self.last_token_end].trim();
         let closing_comment = self.last_token_exec_comment;
         let body_sql = if opening_comment == closing_comment {
@@ -952,7 +938,8 @@ impl<'a> Parser<'a> {
             return Ok((stmts, body_sql));
         }
         // Store the executed token stream so a logical dump needs no version directives.
-        let mut lexer = Lexer::new(&body_sql, self.lexer.no_backslash_escapes());
+        let mut lexer = Lexer::new(&body_sql, self.lexer.no_backslash_escapes())
+            .with_ansi_quotes(self.lexer.ansi_quotes());
         let mut sql = String::new();
         let mut prev_end = 0;
         loop {
@@ -969,28 +956,51 @@ impl<'a> Parser<'a> {
         Ok((stmts, Cow::Owned(sql)))
     }
 
-    /// Only dispatches, so that the frames of nested `IF`s stay small.
-    fn parse_trigger_stmt(&mut self) -> Result<TriggerStmt<'a>, SqlError> {
+    /// Only dispatches, so that the frames of nested blocks stay small. The statements of a
+    /// `BEGIN ... END` block, which declares nothing, run like those around it.
+    fn parse_trigger_stmt(&mut self, out: &mut Vec<TriggerStmt<'a>>) -> Result<(), SqlError> {
         let sp = self.current.span;
-        if self.consume_kw("IF")? {
-            self.parse_trigger_if(sp)
-        } else {
-            self.parse_simple_trigger_stmt()
+        if self.consume_kw("BEGIN")? {
+            return self.parse_trigger_block(sp, out);
         }
+        out.push(if self.consume_kw("IF")? {
+            self.parse_trigger_if(sp)?
+        } else {
+            self.parse_simple_trigger_stmt()?
+        });
+        Ok(())
+    }
+
+    fn parse_trigger_block(
+        &mut self,
+        sp: Span,
+        out: &mut Vec<TriggerStmt<'a>>,
+    ) -> Result<(), SqlError> {
+        self.enter_nesting(sp)?;
+        while !self.is_kw("END") {
+            if matches!(self.current.kind, TokenKind::Eof) {
+                return Err(self.unexpected_token("END"));
+            }
+            self.parse_trigger_stmt(out)?;
+            self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+        }
+        self.expect_kw("END")?;
+        self.leave_nesting();
+        Ok(())
     }
 
     /// The statements of one branch of an `IF`.
     fn parse_trigger_branch(&mut self, what: &str) -> Result<Vec<TriggerStmt<'a>>, SqlError> {
+        if self.is_kw("ELSEIF") || self.is_kw("ELSE") || self.is_kw("END") {
+            return Err(self.unexpected_token(what));
+        }
         let mut stmts = Vec::new();
         while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
             if matches!(self.current.kind, TokenKind::Eof) {
                 return Err(self.unexpected_token("END IF"));
             }
-            stmts.push(self.parse_trigger_stmt()?);
+            self.parse_trigger_stmt(&mut stmts)?;
             self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
-        }
-        if stmts.is_empty() {
-            return Err(self.unexpected_token(what));
         }
         Ok(stmts)
     }
@@ -1039,7 +1049,6 @@ impl<'a> Parser<'a> {
             || self.is_kw("ALTER")
             || self.is_kw("TRUNCATE")
             || self.is_kw("RENAME")
-            || self.is_kw("BEGIN")
             || self.is_kw("START")
             || self.is_kw("COMMIT")
             || self.is_kw("ROLLBACK")
@@ -2756,7 +2765,8 @@ impl<'a> Parser<'a> {
         let Some(rest) = self.lexer.source().get(self.current.span.start..) else {
             return false;
         };
-        let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes());
+        let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes())
+            .with_ansi_quotes(self.lexer.ansi_quotes());
         let mut steps = 0usize;
         while steps <= MAX_EXPR_DEPTH {
             let Ok(tok) = probe.next_token() else {
@@ -2796,7 +2806,8 @@ impl<'a> Parser<'a> {
         let Some(rest) = self.lexer.source().get(self.current.span.start..) else {
             return false;
         };
-        let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes());
+        let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes())
+            .with_ansi_quotes(self.lexer.ansi_quotes());
         let mut depth = 0usize;
         let mut saw_query_kw = false;
         let mut query_depth = 0usize;

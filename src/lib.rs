@@ -77,7 +77,7 @@ pub use collation::{
 };
 pub use dump_text::sql_text_from_bytes;
 pub use error::{ErrorCategory, Span, SqlError};
-pub use lexer::{split_statements, take_next_statement, take_next_statement_for_exec};
+pub use lexer::{QuoteRules, split_statements, take_next_statement, take_next_statement_for_exec};
 pub use log::LogLevel;
 pub use metrics_http::MetricsHttpServer;
 pub use observability::{

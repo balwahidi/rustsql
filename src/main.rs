@@ -20,8 +20,8 @@ use rustsql::{
     integrity_check, open_locked_readonly_catalog, parse_pitr_timestamp_utc, parse_statement,
     preview_alter_data_dir, promote_replica_offline, prune_wal_archive_dir, restore_backup,
     restore_backup_pitr, seed_replica_from_backup, split_statements, sql_text_from_bytes,
-    status_report, verify_backup, verify_wal_archive_dir, verify_wal_archive_for,
-    write_private_file,
+    status_report, take_next_statement, verify_backup, verify_wal_archive_dir,
+    verify_wal_archive_for, write_private_file,
 };
 
 mod signals;
@@ -1740,11 +1740,11 @@ fn run_cli() -> ExitCode {
                 return ExitCode::from(2);
             }
 
-            let statements = split_statements(&script, config.no_backslash_escapes);
+            // A script that changes the `sql_mode` is not read-only, so its start mode is enough here.
             let readonly_dir = data_dir
                 .as_ref()
                 .is_some_and(|dir| dir.join(DB_FILE_NAME).exists())
-                && script_is_strictly_readonly(&statements, &config);
+                && script_is_strictly_readonly(&split_statements(&script, &config), &config);
             let mut session = match data_dir {
                 Some(dir) if readonly_dir => {
                     match open_locked_readonly_catalog(&dir, DEFAULT_MAX_CACHED_PAGES) {
@@ -1769,7 +1769,12 @@ fn run_cli() -> ExitCode {
             let mut had_error = false;
             let mut executed_any_write = false;
 
-            for sql in statements {
+            let mut remaining = script.as_str();
+            while let Some((sql, rest)) = take_next_statement(remaining, session.config()) {
+                remaining = rest;
+                if sql.is_empty() {
+                    continue;
+                }
                 let is_write = !readonly_dir && !stmt_is_strictly_readonly(sql, session.config());
                 match session.execute_one(sql) {
                     Ok(result) => {
