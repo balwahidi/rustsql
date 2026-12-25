@@ -1714,6 +1714,13 @@ impl CancelRegistry {
         Self::default()
     }
 
+    pub(crate) fn has_connection(&self, connection_id: u32) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&connection_id)
+    }
+
     /// Registers `connection_id` with minimal metadata and returns an RAII `CancelGuard`.
     pub fn register(&self, connection_id: u32, username: impl Into<String>) -> CancelGuard {
         self.register_connection(

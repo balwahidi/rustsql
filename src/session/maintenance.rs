@@ -121,10 +121,17 @@ impl Session {
             return Ok(None);
         }
         let (_, key, _) = self.lookup_table_schema(table, false)?;
+        let cancel_flag = self.cancel_flag.clone();
+        let is_stopped = || {
+            (cancel_flag.as_deref())
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        };
         let problem = |cat: &mut Catalog| match cat.persistent_store_mut() {
-            Some(store) => Ok(store
-                .check_table(&key)
-                .unwrap_or_else(|err| Some(err.to_string()))),
+            Some(store) => match store.check_table_until(&key, &is_stopped) {
+                Err(_) if is_stopped() => Err(SqlError::query_interrupted()),
+                Err(err) => Ok(Some(err.to_string())),
+                Ok(problem) => Ok(problem),
+            },
             // Rows and indexes in memory are only changed together.
             None => Ok(None),
         };

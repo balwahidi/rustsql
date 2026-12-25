@@ -628,3 +628,49 @@ fn a_session_with_its_own_file_reopens_long_keys() {
     drop(s);
     PAIRS[1].check(&mut open(), &mut rng);
 }
+
+/// Some characters weigh as much as many others. A key of such a text ends with a hash, which is no
+/// end of a range, so the condition has to be tested for each row.
+#[test]
+fn a_shortened_key_does_not_widen_a_range() {
+    on_each_backend("long_shortened", |s| {
+        let columns = "n INT, v VARCHAR(60) COLLATE utf8mb4_0900_ai_ci";
+        for (table, key) in [
+            ("p", ", PRIMARY KEY (v)"),
+            ("k", ", KEY (v)"),
+            ("e", ", KEY ((LOWER(v)))"),
+            ("plain", ""),
+        ] {
+            run(s, &format!("CREATE TABLE {table} ({columns}{key})"));
+            for (n, start) in ["a", "b", "c", "d"].iter().enumerate() {
+                let long = "\u{FDFA}".repeat(50);
+                run(
+                    s,
+                    &format!(
+                        "INSERT INTO {table} VALUES ({n}, '{start}'), ({n} + 10, '{start}{long}')"
+                    ),
+                );
+            }
+        }
+        let end = format!("b{}", "\u{FDFA}".repeat(50));
+        for condition in ["< ?", "<= ?", "> ?", ">= ?", "= ?", "BETWEEN 'a' AND ?"] {
+            let condition = condition.replace('?', &format!("'{end}'"));
+            for (select, rest) in [
+                ("COUNT(*)", ""),
+                ("n", "ORDER BY n LIMIT 3"),
+                ("LEFT(v, 1)", "ORDER BY v LIMIT 3"),
+            ] {
+                let sql =
+                    |table, v| format!("SELECT {select} FROM {table} WHERE {v} {condition} {rest}");
+                let expected = rows(s, &sql("plain", "v"));
+                for (table, v) in [("p", "v"), ("k", "v"), ("e", "LOWER(v)")] {
+                    assert_eq!(
+                        rows(s, &sql(table, v)),
+                        expected,
+                        "{table} {condition} {rest}"
+                    );
+                }
+            }
+        }
+    });
+}

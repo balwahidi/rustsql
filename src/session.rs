@@ -67,9 +67,9 @@ mod dml_forms;
 mod dml_reads;
 mod dml_syntax;
 mod foreign_key_details;
-mod found_rows;
 mod ignored_rows;
 mod load_rows;
+mod locked_views;
 pub(crate) use alter_plan::{
     check_dependencies, implicit_default, in_session_zone, number_rows, plan_alter, stored_backfill,
 };
@@ -87,8 +87,10 @@ mod removed_keys;
 mod row_faults;
 mod scan_order;
 use read_locks::{ReadLocks, StateBefore};
+use trigger_rules::TriggerPart;
 mod temp_tables;
 mod trigger_access;
+mod trigger_rules;
 mod upsert_names;
 mod upsert_rows;
 mod used_tables;
@@ -136,6 +138,7 @@ use crate::exec::{
     expr_references_column, fill_added_column, fill_default_exprs, next_number, rename_table,
     resolve_constraint,
 };
+use crate::exec::{describe_count, describe_query_values, describe_value};
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
     parse_trigger_body_standalone, parse_view_body, set_statement_height, statement_height,
@@ -1235,6 +1238,9 @@ struct TriggerExecStack {
     read_tables: Vec<(String, String)>,
     depth: usize,
     active_omitted: Option<Vec<bool>>,
+    /// One of the statements that led to the running trigger fails on bad values.
+    has_strict_caller: bool,
+    warnings_before: trigger_rules::WarningsBefore,
 }
 
 const MAX_TRIGGER_DEPTH: usize = 16;
@@ -2060,6 +2066,8 @@ pub struct Session {
     handshake_collation: Option<u8>,
     /// Protocol version and cipher of an encrypted connection.
     tls: Option<(String, String)>,
+    /// Whether the packets to and from the client are compressed.
+    compressed: bool,
     // Block M1: active trigger recursion stack and `NEW`/`OLD` pseudo-row context.
     trigger_stack: TriggerExecStack,
     active_trigger_ctx: Option<TriggerRowCtx>,
@@ -2093,6 +2101,8 @@ struct PlanFingerprint {
     no_auto_value_on_zero: bool,
     ansi_quotes: bool,
     pipes_as_concat: bool,
+    /// The parser gives it to a `WEEK` without a mode.
+    week_format: u64,
     strict_mode: bool,
     collation_connection: String,
     database_collation: Collation,
@@ -2195,6 +2205,7 @@ impl Session {
             tx_options: Default::default(),
             handshake_collation: None,
             tls: None,
+            compressed: false,
             trigger_stack: TriggerExecStack::default(),
             active_trigger_ctx: None,
             temp: None,
@@ -2252,6 +2263,7 @@ impl Session {
             tx_options: Default::default(),
             handshake_collation: None,
             tls: None,
+            compressed: false,
             trigger_stack: TriggerExecStack::default(),
             active_trigger_ctx: None,
             temp: None,
@@ -2339,6 +2351,7 @@ impl Session {
             tx_options: Default::default(),
             handshake_collation: None,
             tls: None,
+            compressed: false,
             trigger_stack: TriggerExecStack::default(),
             active_trigger_ctx: None,
             temp: None,
@@ -3295,6 +3308,7 @@ impl Session {
             no_auto_value_on_zero: self.config.no_auto_value_on_zero,
             ansi_quotes: self.config.ansi_quotes,
             pipes_as_concat: self.config.pipes_as_concat,
+            week_format: self.config.var_u64("default_week_format"),
             strict_mode: self.config.strict_mode,
             collation_connection: self.config.collation_connection.clone(),
             database_collation,
@@ -5052,12 +5066,13 @@ impl Session {
                     }
                     Err(e) => return Err(e),
                 };
-                let expected_cols = if ins.columns.is_empty() {
-                    schema.visible_columns().count()
+                let mut columns: Vec<&ColumnDef> = Vec::new();
+                if ins.columns.is_empty() {
+                    columns.extend(schema.visible_columns().map(|(_, column)| column));
                 } else {
                     let mut seen: HashSet<usize> = HashSet::with_capacity(ins.columns.len());
                     for col_ident in &ins.columns {
-                        let (idx, _) =
+                        let (idx, column) =
                             schema.find_column(col_ident.name.as_ref()).ok_or_else(|| {
                                 SqlError::unknown_column(
                                     col_ident.name.as_ref(),
@@ -5071,9 +5086,10 @@ impl Session {
                                 Some(col_ident.span),
                             ));
                         }
+                        columns.push(column);
                     }
-                    ins.columns.len()
-                };
+                }
+                let expected_cols = columns.len();
                 match &ins.source {
                     InsertSource::Values(rows) => {
                         let mut ctx = self.make_eval_ctx();
@@ -5082,7 +5098,8 @@ impl Session {
                             if row_exprs.len() != expected_cols {
                                 return Err(SqlError::column_count_mismatch(r_idx + 1));
                             }
-                            for expr in row_exprs {
+                            for (expr, column) in row_exprs.iter().zip(&columns) {
+                                describe_value(&self.config.functions, column, expr);
                                 if !matches!(expr.kind, ExprKind::DefaultVal)
                                     && !expr_has_subquery(expr)
                                 {
@@ -5103,6 +5120,7 @@ impl Session {
                         if query_cols.len() != expected_cols {
                             return Err(SqlError::column_count_mismatch(1));
                         }
+                        describe_query_values(&self.config.functions, &columns, query);
                     }
                 }
                 if !ins.on_duplicate.is_empty() {
@@ -5164,13 +5182,16 @@ impl Session {
                                 Some(tbl.span),
                             ));
                         }
-                        if schema.find_column(assign.column.name.as_ref()).is_none() {
-                            return Err(SqlError::unknown_column(
-                                assign.column.name.as_ref(),
-                                "field list",
-                                Some(assign.column.span),
-                            ));
-                        }
+                        let (_, column) = schema
+                            .find_column(assign.column.name.as_ref())
+                            .ok_or_else(|| {
+                                SqlError::unknown_column(
+                                    assign.column.name.as_ref(),
+                                    "field list",
+                                    Some(assign.column.span),
+                                )
+                            })?;
+                        describe_value(&self.config.functions, column, &assign.value);
                         if !matches!(assign.value.kind, ExprKind::DefaultVal)
                             && !expr_has_subquery(&assign.value)
                         {
@@ -5222,6 +5243,7 @@ impl Session {
                     }
                 }
                 if let Some(lim) = upd.limit {
+                    describe_count(&self.config.functions, lim);
                     lim.check_bound(dummy_params.len())?;
                 }
                 Ok(Vec::new())
@@ -5304,6 +5326,7 @@ impl Session {
                     }
                 }
                 if let Some(lim) = del.limit {
+                    describe_count(&self.config.functions, lim);
                     lim.check_bound(dummy_params.len())?;
                 }
                 Ok(Vec::new())
@@ -6052,10 +6075,24 @@ impl Session {
         self.tls = tls;
     }
 
-    /// `Ssl_cipher` and `Ssl_version`, empty on a connection without TLS.
-    fn add_tls_status(&self, rows: &mut Vec<(&'static str, String)>) {
+    pub(crate) fn set_compressed(&mut self, compressed: bool) {
+        self.compressed = compressed;
+    }
+
+    /// `Ssl_cipher` and `Ssl_version`, empty on a connection without TLS, and `Compression`.
+    fn add_connection_status(&self, rows: &mut Vec<(&'static str, String)>) {
         let (version, cipher) = self.tls.clone().unwrap_or_default();
-        for (name, value) in [("Ssl_cipher", cipher), ("Ssl_version", version)] {
+        let (compression, algorithm, level) = match self.compressed {
+            true => ("ON", "zlib", "6"),
+            false => ("OFF", "", "0"),
+        };
+        for (name, value) in [
+            ("Compression", compression.to_owned()),
+            ("Compression_algorithm", algorithm.to_owned()),
+            ("Compression_level", level.to_owned()),
+            ("Ssl_cipher", cipher),
+            ("Ssl_version", version),
+        ] {
             let at = rows.partition_point(|(other, _)| *other < name);
             rows.insert(at, (name, value));
         }
@@ -6252,6 +6289,11 @@ impl Session {
             }
         };
 
+        let found_rows = self.config.functions.found_rows();
+        if crate::exec::found_rows::is_used(stmt) {
+            let message = crate::exec::found_rows::DEPRECATED.to_owned();
+            self.config.functions.warn(1287, message);
+        }
         let result = match stmt {
             Statement::Select(s) if !s.into.is_empty() && s.outfile.is_none() => {
                 self.exec_select_into(s, params)
@@ -6269,7 +6311,10 @@ impl Session {
                 if_exists,
             } => self.exec_missing_routine(kind, name, *if_exists),
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
-            Statement::Union(u) => self.exec_union(u, params),
+            Statement::Union(u) if crate::exec::found_rows::is_used(stmt) => {
+                self.exec_query_body(&QueryBody::Union(u.clone()), params)
+            }
+            Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
             Statement::Explain { options, body } => {
                 self.exec_query_stmt(QueryRef::Explain(*options, body), params)
             }
@@ -6456,6 +6501,10 @@ impl Session {
             Statement::PromoteReplica => self.exec_promote_replica(),
             Statement::Shutdown => self.exec_shutdown(),
         };
+        if let Ok(output) = &result {
+            let functions = &self.config.functions;
+            crate::exec::found_rows::note_written(stmt, output, functions, found_rows);
+        }
 
         if result.is_ok() {
             _stmt_table_locks.retain_writes(self.active_tx.as_mut());
@@ -7055,6 +7104,7 @@ impl Session {
             "tx_isolation",
         ];
         let lower = var_name.to_ascii_lowercase();
+        let strict = self.config.has_mode(sysvars::MODE_STRICT_ALL);
         let require_persist_enabled = || -> Result<(), SqlError> {
             if matches!(scope, SetScope::Persist | SetScope::PersistOnly)
                 && !self
@@ -7095,6 +7145,7 @@ impl Session {
                     crate::server::DEFAULT_MAX_CONNECTIONS as u64,
                     1,
                     MAX_MAX_CONNECTIONS as u64,
+                    strict,
                     span,
                 )? as usize;
                 require_persist_enabled()?;
@@ -7104,7 +7155,8 @@ impl Session {
                 if !self.caller_is_super_or_admin() {
                     return Err(SqlError::system_variables_admin_required(Some(span)));
                 }
-                let ms = parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, span)?;
+                let ms =
+                    parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, strict, span)?;
                 require_persist_enabled()?;
                 Ok(DynamicGlobalValue::MaxExecutionTimeMs(ms))
             }
@@ -7118,6 +7170,7 @@ impl Session {
                     DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
                     1,
                     MAX_INNODB_LOCK_WAIT_TIMEOUT_SECS,
+                    strict,
                     span,
                 )?;
                 require_persist_enabled()?;
@@ -7133,6 +7186,7 @@ impl Session {
                     DEFAULT_CTE_MAX_RECURSION_DEPTH as u64,
                     0,
                     u64::from(u32::MAX),
+                    strict,
                     span,
                 )? as u32;
                 require_persist_enabled()?;
@@ -7156,6 +7210,7 @@ impl Session {
                     crate::binary_proto::DEFAULT_MAX_PREPARED_STMTS as u64,
                     0,
                     crate::binary_proto::MAX_PREPARED_STMT_COUNT as u64,
+                    strict,
                     span,
                 )? as usize;
                 require_persist_enabled()?;
@@ -7171,6 +7226,7 @@ impl Session {
                     crate::protocol::DEFAULT_MAX_PACKET_BYTES as u64,
                     MIN_DYNAMIC_MAX_ALLOWED_PACKET as u64,
                     MAX_MAX_ALLOWED_PACKET as u64,
+                    strict,
                     span,
                 )? as usize;
                 require_persist_enabled()?;
@@ -8465,7 +8521,7 @@ impl Session {
             shared_cat,
             owned_cat,
         );
-        self.add_tls_status(&mut rows);
+        self.add_connection_status(&mut rows);
         if let Some(pat) = like {
             let pat_lc = pat.to_ascii_lowercase();
             rows.retain(|(name, _)| sql_like_match(&name.to_ascii_lowercase(), &pat_lc, '\\'));
@@ -16478,33 +16534,12 @@ fn parse_u64_setting(
     default_val: u64,
     min_val: u64,
     max_val: u64,
+    strict: bool,
     span: Span,
 ) -> Result<u64, SqlError> {
     match val {
         ResolvedSetVal::Default => Ok(default_val),
-        ResolvedSetVal::Val(v) => {
-            let parsed = match v {
-                Value::TinyInt(n) if *n >= 0 => Some(u64::from(*n as u8)),
-                Value::Int(n) if *n >= 0 => Some(*n as u64),
-                Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                _ => None,
-            };
-            match parsed {
-                Some(n) if (min_val..=max_val).contains(&n) => Ok(n),
-                _ => Err(SqlError::invalid_setting(
-                    var_name,
-                    &val.display_for_error(),
-                    &format!("expected integer between {min_val} and {max_val}"),
-                    Some(span),
-                )),
-            }
-        }
-        ResolvedSetVal::Ident(s) => Err(SqlError::invalid_setting(
-            var_name,
-            s,
-            &format!("expected integer between {min_val} and {max_val}"),
-            Some(span),
-        )),
+        _ => sysvars::integer_in_range(var_name, val, min_val, max_val, strict, span),
     }
 }
 
@@ -16601,6 +16636,7 @@ fn apply_sysvar_assignment(
     if let Some(done) = sysvars::assign(cfg, &lower, val, span) {
         return done;
     }
+    let strict = cfg.has_mode(sysvars::MODE_STRICT_ALL);
     match lower.as_str() {
         "autocommit" => {
             *autocommit = parse_bool_setting("autocommit", val, true, span)?;
@@ -16613,6 +16649,7 @@ fn apply_sysvar_assignment(
                 cfg.server_lock_wait_timeout_secs,
                 1,
                 1_073_741_824,
+                strict,
                 span,
             )?;
             cfg.lock_wait_timeout_ms = secs.saturating_mul(1000);
@@ -16625,6 +16662,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
                 1,
                 DEFAULT_METADATA_LOCK_WAIT_TIMEOUT_SECS,
+                strict,
                 span,
             )?;
             Ok(())
@@ -16636,6 +16674,7 @@ fn apply_sysvar_assignment(
                 cfg.server_max_execution_time_ms,
                 0,
                 u64::MAX,
+                strict,
                 span,
             )?;
             cfg.max_execution_time_ms = if ms == 0 { None } else { Some(ms) };
@@ -16648,6 +16687,7 @@ fn apply_sysvar_assignment(
                 u64::from(cfg.server_cte_max_recursion_depth),
                 0,
                 u64::from(u32::MAX),
+                strict,
                 span,
             )?;
             cfg.cte_max_recursion_depth = depth as usize;
@@ -16684,12 +16724,12 @@ fn apply_sysvar_assignment(
         }
         "net_read_timeout" => {
             cfg.net_read_timeout =
-                parse_u64_setting("net_read_timeout", val, 30, 1, 31_536_000, span)?;
+                parse_u64_setting("net_read_timeout", val, 30, 1, 31_536_000, strict, span)?;
             Ok(())
         }
         "net_write_timeout" => {
             cfg.net_write_timeout =
-                parse_u64_setting("net_write_timeout", val, 60, 1, 31_536_000, span)?;
+                parse_u64_setting("net_write_timeout", val, 60, 1, 31_536_000, strict, span)?;
             Ok(())
         }
         "information_schema_stats_expiry" => {
@@ -16699,6 +16739,7 @@ fn apply_sysvar_assignment(
                 86_400,
                 0,
                 u64::from(u32::MAX),
+                strict,
                 span,
             )?;
             Ok(())
@@ -16710,6 +16751,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_SORT_BUFFER_SIZE as u64,
                 MIN_SORT_BUFFER_SIZE as u64,
                 MAX_SORT_BUFFER_SIZE as u64,
+                strict,
                 span,
             )? as usize;
             Ok(())
@@ -16721,6 +16763,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_TMP_TABLE_SIZE as u64,
                 MIN_TMP_TABLE_SIZE as u64,
                 MAX_TMP_TABLE_SIZE as u64,
+                strict,
                 span,
             )? as usize;
             Ok(())
@@ -16732,6 +16775,7 @@ fn apply_sysvar_assignment(
                 DEFAULT_TMP_TABLE_SIZE as u64,
                 MIN_TMP_TABLE_SIZE as u64,
                 MAX_TMP_TABLE_SIZE as u64,
+                strict,
                 span,
             )? as usize;
             Ok(())
@@ -28056,6 +28100,7 @@ fn validate_upsert_assignments(
                 Some(assign.value.span),
             ));
         }
+        describe_value(&ctx.config.functions, col_def, &assign.value);
         // Those with a subquery are checked by `prepare_upsert`.
         if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             let params = &upsert_names::with_source_row(ctx, 1, params);
@@ -38033,6 +38078,7 @@ fn resolve_multi_update_targets(
             ));
         }
         let target_col = &scope.tables[slot_idx].schema.columns[col_idx];
+        describe_value(&ctx.config.functions, target_col, &assign.value);
         if target_col.is_generated() && !matches!(assign.value.kind, ExprKind::DefaultVal) {
             return Err(SqlError::generated_col_value_not_allowed(
                 &target_col.name,
@@ -42494,6 +42540,11 @@ impl Session {
         let prev_trigger_ctx = self.active_trigger_ctx.take();
         let prev_omitted = self.trigger_stack.active_omitted.take();
         let prev_rules = self.config.functions.write_rules();
+        let prev_info = self.last_info.take();
+        let was_strict = self.trigger_stack.has_strict_caller;
+        self.trigger_stack.has_strict_caller |= self.config.functions.strict_writes();
+        let before = self.warnings_before();
+        let prev_warnings = std::mem::replace(&mut self.trigger_stack.warnings_before, before);
         self.trigger_stack.active_omitted = omitted_no_default;
         self.trigger_stack.depth += 1;
 
@@ -42568,6 +42619,12 @@ impl Session {
         self.config.restore_sql_modes(prev_modes);
         self.config.collation_connection = prev_collation;
         self.config.functions.set_write_rules(prev_rules);
+        self.last_info = prev_info;
+        if matches!(res, Ok(Ok(_))) {
+            self.forget_trigger_warnings();
+        }
+        self.trigger_stack.has_strict_caller = was_strict;
+        self.trigger_stack.warnings_before = prev_warnings;
         self.last_insert_id = prev_last_insert_id;
         self.last_ok_insert_id = prev_last_ok_insert_id;
         self.active_trigger_ctx = prev_trigger_ctx;
@@ -42580,10 +42637,7 @@ impl Session {
 
     fn exec_trigger_stmts(&mut self, stmts: &[TriggerStmt<'_>]) -> Result<(), SqlError> {
         for s in stmts {
-            // The mode the trigger was created with counts, and an `IGNORE` of another statement
-            // does not.
-            let rules = (self.config.strict_mode, false);
-            self.config.functions.set_write_rules(rules);
+            self.forget_trigger_warnings();
             match s {
                 TriggerStmt::Set(items) => {
                     for it in items {
@@ -42605,6 +42659,7 @@ impl Session {
                             }
                             TriggerSetTarget::UserVar { name, value, .. } => {
                                 self.check_trigger_expr_privileges(value)?;
+                                let _env = self.enter_trigger_part(TriggerPart::UserVariable);
                                 let assign = Expr {
                                     kind: ExprKind::AssignUserVar {
                                         name: name.as_ref().into(),
@@ -42656,6 +42711,7 @@ impl Session {
                                     ));
                                 }
                                 self.check_trigger_expr_privileges(value)?;
+                                let _env = self.enter_trigger_part(TriggerPart::NewColumn);
                                 let raw = self.eval_trigger_scalar_expr(
                                     value,
                                     "field list",
@@ -42694,7 +42750,9 @@ impl Session {
                     let mut matched = false;
                     for (cond, body) in branches {
                         self.check_trigger_expr_privileges(cond)?;
+                        let env = self.enter_trigger_part(TriggerPart::Condition);
                         let val = self.eval_trigger_scalar_expr(cond, "trigger IF", false)?;
+                        drop(env);
                         if value_is_truthy(&val) {
                             self.exec_trigger_stmts(body)?;
                             matched = true;
@@ -42711,6 +42769,7 @@ impl Session {
                     mysql_errno,
                     span,
                 } => {
+                    let _env = self.enter_trigger_part(TriggerPart::Condition);
                     let state_str = sqlstate.as_ref();
                     let is_warning = state_str.starts_with("01");
                     let is_not_found = state_str.starts_with("02");
@@ -42781,6 +42840,7 @@ impl Session {
                     self.check_temporary_reads(dml)?;
                     dml_forms::check_target_not_read(dml, self.config.database.as_deref())?;
                     let mut table_locks = self.acquire_stmt_table_locks(dml)?;
+                    let _env = self.enter_trigger_part(TriggerPart::Statement(dml));
                     let null_rule = dml_syntax::null_rule(dml, self.config.strict_mode);
                     let outer_rule = self.config.functions.set_null_rule(null_rule);
                     let done = match dml.as_ref() {

@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,301 tests in 93 binaries, none ignored, debug build, 2026-12-25.
+The full suite passes on Linux: 1,381 tests in 100 binaries, none ignored, debug build, 2026-12-25.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -45,6 +45,10 @@ report and notes on how the code works are in `docs/audit/`.
 - Statements that write read the latest rows under REPEATABLE READ, triggers included, as in MySQL; only
   a plain `SELECT` reads the snapshot.
 - The log is replaced through `rustsql.wal.new` and a rename. A database without its log is refused.
+- **`utf8mb4_bin`**, the default collation, is `NO PAD` on purpose (`COMPATIBILITY.md`). In MySQL it is
+  `PAD SPACE`, so `WHERE s = 'a '` also finds `'a'` there.
+- **Accounts of a replica** are its own: the first one comes from its `--user` and `RUSTSQL_PASSWORD`, and
+  `GRANT` and the like are not replicated.
 - **Lock order** is unchanged: backup, metadata locks, schema lock, row locks, checkpoint gate, write
   gate, catalog, then MVCC and WAL. Never take the catalog lock twice on one thread.
 - **Broken foreign keys in backups:** reported, and the backup or restore goes on (decided by the owner).
@@ -73,35 +77,60 @@ report and notes on how the code works are in `docs/audit/`.
 
 ## Known problems
 
-- A command that starts with a wrong sequence id is accepted (MySQL: 1156).
-- `rustsql backup` makes its directory with mode 0755 and its manifest with 0644, and
-  `rustsql dump --output` its file with 0644. The data files in a backup are 0600.
-- If saving a change of the accounts fails, it stays in memory (found by reading, not reproduced).
 - Timing-sensitive tests: `audit_locks`, the 150 ms limit in stage 6, one in `audit_subqueries`, and
   `replica_matches_primary_under_concurrent_writes...` when the machine is busy.
-- `JSON_TABLE`: 14 unusual conversions to `DATE`, `TIME` and `ENUM` differ, and a `DECIMAL` in the document
-  is rounded as a `DOUBLE`.
 
-- A missing `rustsql.auth` starts silently without the accounts that were created. A missing log is
-  refused, but not with a WAL archive; nor is a clean log of an earlier generation (needs a format change).
+- Lost files that are not noticed: with a WAL archive, a missing log opens at the last checkpoint if the
+  archive holds nothing later; an older copy of the log of the same generation; an older database beside a
+  later log without commits. A standby without `rustsql.auth` creates a new one, as at its first start.
 - `UPDATE ... LIMIT` without `ORDER BY` takes the first rows of the index that is read. On a table of a few
   rows MySQL reads the primary key instead, and so takes other rows.
 
-- Warnings of statements inside a trigger are shown after the statement that fired it.
-- Parameters in comparisons, `VALUES` and `LIMIT` are described as strings to a prepared statement.
-- `group_concat_max_len` is 67,108,864 by default (MySQL: 1,024). `MIN(e) + 0` of an
-  `ENUM` gives the member's number; MySQL reads the text as a number and gives 0.
-- A replica that is newer than its primary reads computed indexes with the old keys until it is
-  promoted, and a replica that is older stops when its primary has such an index. Upgrade both together.
-- `rustsql check` does not compare index keys with the rows; `CHECK TABLE` does.
+- Not supported: `COM_CHANGE_USER` (`changeUser` in mysql2), zstd compression, `DIV` in an index expression.
+- A few parameters of prepared statements are described with another type than MySQL's: in subqueries of
+  `VALUES` and `SET`, in `MEMBER OF`, `CHAR(? USING ..)`, `KILL ?` and window frames, and next to a user
+  variable. `LIMIT ?` takes a whole `DOUBLE`, because mysql2 sends all numbers so.
+- `LOAD DATA` reports only the first bad column of a row that fails, counts at most 1,024 warnings in its
+  answer, and mixes 1062 with conversion warnings in another order. Some 1292 warnings of comparisons are
+  missing.
+- `CHECK TABLE` holds the schema and catalog locks while it reads, so other sessions wait.
+- `--max-transaction-bytes` stays: recovery and replicas read a transaction from the log as a whole. Beyond
+  it a statement fails with 1197.
+- `ORDER BY` through an index is wrong among texts whose keys are shortened (`src/storage/text_key.rs`), and
+  so are the rows of a `LIMIT` after it. That takes characters like `㌀`, which weigh as much as several.
+- The first start of an older database drops an index whose keys got too long, a unique one too, with an
+  error in the log. Primary keys are kept (`src/storage/repeated_keys.rs`).
+- `rustsql dump` does not warn of rows with equal keys, or of keys longer than 3,072 bytes, which
+  older versions allowed; `rustsql import` then refuses the file with 1062 or 1071.
+- If the disk is full at a checkpoint, writes stop until the restart. No commit is lost.
+- `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id), MODIFY id INT AUTO_INCREMENT` gives 1075; MySQL accepts it.
 
-- `FOR UPDATE` and `FOR SHARE` over a view give 1235; MySQL locks the rows below it.
+- Locks: no gap locks for ranges. Full scans, tables without a primary key and more than 10,000 rows lock the
+  whole table. `UPDATE` and `FOR UPDATE` do not wait for a row of which only another transaction's
+  uncommitted version matches. Locking clauses in subqueries, derived tables and `UNION` give 1235.
+- Joins in locking reads and in DML of several tables are nested loops over full tables.
+- DML: the depth limit of cascades (15, error 3008) is not applied; `DELETE` of several tables takes parents
+  and children in any order; a row that a view's check option refuses uses up its `AUTO_INCREMENT` value.
+- Warnings and messages: `@@warning_count` and `@@error_count` are unknown (1193); warnings of different
+  kinds of one statement come in another order; 1305 and 1356 lack the name of the database.
+
+- Comparisons that differ (`COMPATIBILITY.md` has more): `ts IN (20240101, 'x')`; `n IN (SELECT 0x35 FROM t)`;
+  `COALESCE(date, time) = number`; `time BETWEEN 1.5 AND date`; `GREATEST` and `LEAST` of a date and a number;
+  `>= ALL` and `<= ANY` between numbers and strings; `1 NOT IN (text, LEAST(date, 1))`. 1267, 1525, 1253 and
+  3995 are missing in some mixed comparisons.
+- `MAX` of a `BIT` from a derived table, `BIT` in `ROLLUP`, `COALESCE(bit, text)` next to text and
+  `MAX(enum) OVER (ORDER BY enum)`. `HAVING` on a grouped expression with `ROLLUP` can give 1054.
+- `UPDATE ... JOIN` with several matches for a row can take another match than MySQL.
+- `CREATE TABLE ... SELECT` of a long `GROUP_CONCAT` or XML gives `text` or `blob`, not the longer types.
+- `REGEXP` has no `\X`, `\N{}` or `(?w)`. `DECIMAL` results above 67 digits and literals of 68 to 81 digits.
 
 ## Not a problem
 
+- MySQL 8.4.10 gives wrong rows for a CTE with `INTERSECT` or `EXCEPT` that is read twice, `'0.00' INTERSECT
+  decimal` with a second column, a `SET` or `ENUM` `IN` a set operation, and `(s, enum) NOT IN (...)`.
 - `perf2.cjs` can print `RESULTS DIFFER` for `g by month` and `g rollup`: MySQL describes some integer
   columns as `INT` or `BIGINT` depending on whether it uses a temporary table. The values are equal.
-  For `g group_concat` it cuts the text at 1,024 bytes, and `j limit no sort` asks for no order.
+  `j limit no sort` asks for no order.
 - `SELECT id AS b ... FROM v GROUP BY b`, where the view or derived table `v` also has a column `b`:
   RustSQL groups by the column, as for a table and as MySQL documents. MySQL 8.4.10 gives the same
   warning (1052) for both but groups by the alias when `v` is a view.
@@ -152,9 +181,7 @@ encodes the whole catalog, though it writes only the pages that change.
 
 ## Missing against MySQL
 
-`ExtractValue`, `UpdateXML`, `STATEMENT_DIGEST`, the GTID functions, and a few forms of
-`SQL_CALC_FOUND_ROWS`. `COMPATIBILITY.md` has the
-details.
+`COMPATIBILITY.md` has the list.
 
 ## Not done
 
@@ -163,11 +190,5 @@ details.
 
 ## Needs the owner's decision
 
-- How a replica gets its startup account.
 - The licence.
-- Collations, where a fix changes the keys of existing indexes. `utf8mb4_bin`, the default, is
-  `NO PAD` on purpose (`COMPATIBILITY.md`); in MySQL it is `PAD SPACE`, so `WHERE s = 'a '` also finds
-  `'a'` there. `utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_cs` and `utf8mb4_unicode_ci` sort punctuation and
-  symbols by code point and not by their UCA weights (`'a_b'` comes after `'a%'` here, before it in
-  MySQL). `utf8mb4_general_ci` sorts `[ \ ] ^ _` and the backtick before the letters (MySQL: after) and
-  takes `ø` as equal to `o`, as does `utf8mb4_unicode_ci`; in MySQL they differ.
+

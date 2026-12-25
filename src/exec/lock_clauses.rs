@@ -96,6 +96,15 @@ pub(crate) fn has_shared_rows(
     table: &TableRef<'_>,
     session_db: Option<&str>,
 ) -> bool {
+    is_user_table(stmt, table, session_db) && !other_tables::is_temporary(table, session_db)
+}
+
+/// Whether `table`, of the `FROM` of `stmt`, names a table or view of a user.
+pub(crate) fn is_user_table(
+    stmt: &SelectStmt<'_>,
+    table: &TableRef<'_>,
+    session_db: Option<&str>,
+) -> bool {
     let Some(name) = table.table_name_ident() else {
         return false;
     };
@@ -104,7 +113,6 @@ pub(crate) fn has_shared_rows(
         |name: &str| (stmt.ctes.iter()).any(|cte| cte.name.name.eq_ignore_ascii_case(name));
     !(schema.is_none() && is_cte(&name.name))
         && !(schema.or(session_db)).is_some_and(crate::catalog::is_reserved_database_name)
-        && !other_tables::is_temporary(table, session_db)
 }
 
 /// Whether some clause of `stmt` is `FOR UPDATE`.

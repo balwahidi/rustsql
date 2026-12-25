@@ -48,6 +48,8 @@ pub enum TokenKind<'a> {
     At,
     ColonEq,
     Dot,
+    LBrace,
+    RBrace,
     Eof,
 }
 
@@ -645,6 +647,14 @@ impl<'a> Lexer<'a> {
             b'~' => {
                 self.bump();
                 TokenKind::Tilde
+            }
+            b'{' => {
+                self.bump();
+                TokenKind::LBrace
+            }
+            b'}' => {
+                self.bump();
+                TokenKind::RBrace
             }
             b'+' => {
                 self.bump();

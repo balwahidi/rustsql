@@ -251,7 +251,26 @@ impl<'a> Row<'_, 'a, '_> {
                 None => return Ok(EvalValue::Null),
             }
         }
-        let value = self.value(chosen, subq)?;
+        let value = self.value(chosen, subq.as_deref_mut())?;
+        let has_only_literals = || {
+            branches(expr).iter().all(|branch| {
+                matches!(
+                    branch.kind,
+                    ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::StrLit(_)
+                )
+            })
+        };
+        // A number compares with a date as a number. Only the string of an expression that reads
+        // rows has to be a date.
+        if has_only_literals()
+            || convert::is_plain_number(&value)
+                && !matches!(
+                    self.common_type(expr, &mut subq)?,
+                    CommonType::Text(_) | CommonType::DateTime { .. }
+                )
+        {
+            return Ok(value);
+        }
         convert::moment_or_null(
             value,
             matches!(other, EvalValue::Date(_)),

@@ -1,0 +1,62 @@
+# The warning 1260 of GROUP_CONCAT.
+CREATE TABLE g(id INT PRIMARY KEY, k INT, s VARCHAR(20))
+INSERT INTO g VALUES (1,1,'abcdef'),(2,1,'ghijkl'),(3,2,'mnopqr'),(4,2,'s'),(5,3,'t')
+SET group_concat_max_len=8
+SELECT k, GROUP_CONCAT(s) FROM g GROUP BY k
+= 1 | abcdef,g
+= 2 | mnopqr,s
+= 3 | t
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT k, GROUP_CONCAT(s ORDER BY id) x FROM g GROUP BY k ORDER BY x
+= 1 | abcdef,g
+= 2 | mnopqr,s
+= 3 | t
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT k, UPPER(GROUP_CONCAT(s ORDER BY id)) x FROM g GROUP BY k HAVING x<>'' ORDER BY x
+= 1 | ABCDEF,G
+= 2 | MNOPQR,S
+= 3 | T
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT k, GROUP_CONCAT(s), COUNT(*) FROM g GROUP BY k WITH ROLLUP
+= 1 | abcdef,g | 2
+= 2 | mnopqr,s | 2
+= 3 | t | 1
+= NULL | abcdef,g | 5
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(s) FROM g
+= abcdef,g
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT k, (SELECT GROUP_CONCAT(s) FROM g h WHERE h.k=g.k) FROM g GROUP BY k
+= 1 | abcdef,g
+= 2 | mnopqr,s
+= 3 | t
+SELECT DISTINCT GROUP_CONCAT(s) FROM g GROUP BY k
+= abcdef,g
+= mnopqr,s
+= t
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT IF(k=1, GROUP_CONCAT(s), 'x') FROM g GROUP BY k
+= abcdef,g
+= x
+= x
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT * FROM (SELECT GROUP_CONCAT(s) c FROM g GROUP BY k) d
+= abcdef,g
+= mnopqr,s
+= t
+SHOW WARNINGS
+= Warning | 1260 | Row 2 was cut by GROUP_CONCAT()
+SELECT GROUP_CONCAT(DISTINCT s ORDER BY s DESC SEPARATOR ' | ') FROM g
+= t | s | 
+SHOW WARNINGS
+= Warning | 1260 | Row 3 was cut by GROUP_CONCAT()

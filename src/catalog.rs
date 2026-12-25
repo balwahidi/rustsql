@@ -5192,7 +5192,7 @@ impl SharedCatalog {
         // Persist `cp_frame_lsn` onto Page 0 BEFORE recycling `rustsql.wal` so restarts while the
         // new WAL generation is empty never reuse `cp_frame_lsn`.
         let flush = match self.lock().persistent_store_mut() {
-            Some(store) => store.start_page0_flush(prep.cp_frame_lsn)?,
+            Some(store) => store.start_page0_flush(prep.cp_frame_lsn, prep.new_gen)?,
             None => CheckpointFlush::Clean,
         };
         if let CheckpointFlush::Write(flush) = flush {
@@ -5249,6 +5249,19 @@ impl SharedCatalog {
 
     pub fn has_database(&self, db: &str) -> bool {
         self.lock().has_database(db)
+    }
+
+    /// Whether the database has had a file with accounts.
+    pub fn has_accounts(&self) -> bool {
+        (self.lock().persistent_store()).is_some_and(PersistentStore::has_accounts)
+    }
+
+    /// Records in the database that there is a file with its accounts.
+    pub fn note_accounts(&self) -> Result<(), StorageError> {
+        match self.lock().persistent_store_mut() {
+            Some(store) => store.note_accounts(),
+            None => Ok(()),
+        }
     }
 
     /// Seeds or ensures a startup database exists obeying the strict lock hierarchy

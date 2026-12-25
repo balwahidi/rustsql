@@ -1660,7 +1660,12 @@ impl Pred<'_> {
                 expr,
             } => match value.eval(row, env)? {
                 EvalValue::Null => TriBool::Unknown,
-                EvalValue::Text(s) => TriBool::from_bool(regex.is_match(&s) != *negated),
+                EvalValue::Text(s) => {
+                    let matched = regex
+                        .is_match(&s)
+                        .map_err(|failure| failure.error(Some(expr.span)))?;
+                    TriBool::from_bool(matched != *negated)
+                }
                 _ => interpret_condition(expr, row, env)?,
             },
             Self::Truth(node, span) => eval_truth(&node.eval(row, env)?, env.ctx, *span)?,
@@ -2677,6 +2682,9 @@ impl<'c> Compiler<'c> {
                     self.convert_constant(low_expr, &mut low, &value);
                     self.convert_constant(high_expr, &mut high, &value);
                     Some(false)
+                } else if self.column_type(&value) == Some(ColumnType::Year) {
+                    // A bound that is a constant is still read as a year.
+                    Some(true)
                 } else {
                     self.are_mixed_kinds(&[&value, &low, &high])
                 };
@@ -3747,8 +3755,8 @@ impl<'p, 'e> Groups<'p, 'e> {
             values.insert(expr_ptr_key(concat.expr), column);
         }
         // Their warnings come in the order of the groups.
-        cut_texts.sort_by_key(|&(place, _)| place);
-        for (group, _) in &mut cut_texts {
+        cut_texts.sort_by_key(|&(place, ..)| place);
+        for (group, ..) in &mut cut_texts {
             *group = order[*group] as usize;
         }
         let first_rows = if sorts_late {
@@ -3875,6 +3883,16 @@ pub(super) fn scan_base_table<'e>(
     if !is_table_scan && scan.index().is_none() {
         return Ok(None);
     }
+    // The caller only wants to have the column of its `NULL` check if something else reads it, but
+    // the values of an index entry that are not wanted are `NULL`.
+    let checked = match pushed_filter {
+        Some(RowColFilter::IsNull(c) | RowColFilter::IsNotNull(c)) => 1u64.checked_shl(c as u32),
+        None => Some(0),
+    };
+    let scan = &Scan {
+        needed: scan.needed.zip(checked).map(|(mask, column)| mask | column),
+        ..*scan
+    };
     let compiler = Compiler::new(env);
     let (with_subquery, simple): (Vec<_>, Vec<_>) =
         terms.iter().partition(|term| expr_has_subquery(term));

@@ -124,16 +124,23 @@ impl WireConn {
         if deprecate_eof {
             caps |= CLIENT_DEPRECATE_EOF;
         }
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        stream.set_nodelay(true).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-
-        let (_, greet) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+        // The server may still count a connection that has just been closed.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut stream, greet) = loop {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream.set_nodelay(true).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(120)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let (_, greet) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+            if greet[0] == 10 || Instant::now() > deadline {
+                break (stream, greet);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!(greet[0], 10);
         let mut pos = 1;
         while greet[pos] != 0 {
@@ -956,7 +963,8 @@ fn load_data_local_infile_wire_semantics_security_and_rollback() {
     let wrong_seq = rseq.wrapping_add(2);
     write_packet(&mut bad_seq.stream, wrong_seq, b"50\tBad\tok\tt\n").unwrap();
     bad_seq.stream.flush().unwrap();
-    let mut err_seq = wrong_seq.wrapping_add(1);
+    // The error has the number that the packet should have had, as everywhere in MySQL.
+    let mut err_seq = rseq.wrapping_add(1);
     let resp = bad_seq.read_one_msg(&mut err_seq);
     assert!(
         matches!(&resp, WireMsg::Err { errno: 1156, sqlstate, .. } if sqlstate == "08S01"),

@@ -1,6 +1,6 @@
 //! `AES_ENCRYPT`, `AES_DECRYPT` and `COMPRESS` with its companions. AES is the mode MySQL uses
 //! unless `block_encryption_mode` is changed, AES-128-ECB; it is not written to run in constant
-//! time. Compressed data is a zlib stream (RFC 1950/1951).
+//! time. Compressed data is a zlib stream (RFC 1950/1951), also in the compressed protocol.
 
 use std::sync::OnceLock;
 
@@ -271,32 +271,38 @@ struct Matches<'d> {
 const WINDOW: usize = 32_768;
 
 impl Matches<'_> {
+    /// Records position `i`. Returns the newest one with the same hash.
+    fn record(&mut self, i: usize) -> usize {
+        let Some(&[a, b, c]) = self.data.get(i..).and_then(|rest| rest.first_chunk()) else {
+            return usize::MAX;
+        };
+        let h =
+            (usize::from(a) << 10 ^ usize::from(b) << 5 ^ usize::from(c)) & (self.head.len() - 1);
+        let newest = std::mem::replace(&mut self.head[h], i);
+        self.prev[i % WINDOW] = newest;
+        newest
+    }
+
     /// The length and distance of the longest earlier match at `i`, which is then recorded.
     /// As in zlib, a match never starts at the first byte.
     fn at(&mut self, i: usize) -> (usize, usize) {
-        let data = self.data;
-        if i + 2 >= data.len() {
-            return (0, 0);
-        }
-        let h =
-            (usize::from(data[i]) << 10 ^ usize::from(data[i + 1]) << 5 ^ usize::from(data[i + 2]))
-                & (self.head.len() - 1);
-        let mut at = self.head[h];
-        self.prev[i % WINDOW] = at;
-        self.head[h] = i;
+        let mut at = self.record(i);
         let (mut best, mut distance) = (0, 0);
-        let limit = (data.len() - i).min(258);
+        let here = &self.data[i..];
+        let here = &here[..here.len().min(258)];
         for _ in 0..128 {
             if at == 0 || at == usize::MAX || i - at > WINDOW - 262 {
                 break;
             }
-            let n = (0..limit)
-                .take_while(|&k| data[at + k] == data[i + k])
-                .count();
-            if n > best {
-                (best, distance) = (n, i - at);
-                if n == limit {
-                    break;
+            let there = &self.data[at..];
+            // Another one has to be longer than the best.
+            if there[best] == here[best] {
+                let n = here.iter().zip(there).take_while(|(a, b)| a == b).count();
+                if n > best {
+                    (best, distance) = (n, i - at);
+                    if n == here.len() {
+                        break;
+                    }
                 }
             }
             let next = self.prev[at % WINDOW];
@@ -359,7 +365,7 @@ fn deflate(data: &[u8], out: Vec<u8>) -> Vec<u8> {
             DISTANCE_EXTRA[code],
         );
         for k in i + 2..i + length {
-            matches.at(k);
+            matches.record(k);
         }
         i += length;
         here = if i < data.len() {
@@ -521,16 +527,32 @@ fn inflate(data: &[u8], limit: usize) -> Option<(Vec<u8>, usize)> {
     }
 }
 
+/// Appends `data` to `out` as a zlib stream.
+pub(crate) fn zlib_pack(data: &[u8], mut out: Vec<u8>) -> Vec<u8> {
+    out.extend([0x78, 0x9c]);
+    let mut out = deflate(data, out);
+    out.extend(adler32(data).to_be_bytes());
+    out
+}
+
+/// The data of a zlib stream, `None` if it is broken or gives more than `limit` bytes.
+pub(crate) fn zlib_unpack(stream: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let header = stream.first_chunk::<2>()?;
+    if header[0] & 0x0f != 8 || u16::from_be_bytes(*header) % 31 != 0 || header[1] & 0x20 != 0 {
+        return None;
+    }
+    let (out, used) = inflate(&stream[2..], limit)?;
+    let sum = stream[2 + used..].first_chunk::<4>()?;
+    (*sum == adler32(&out).to_be_bytes()).then_some(out)
+}
+
 /// What `COMPRESS` gives: the length in four bytes, a zlib stream, and `.` after a final space
 /// (which a `CHAR` column would strip).
 fn compress(data: &[u8]) -> Vec<u8> {
     if data.is_empty() {
         return Vec::new();
     }
-    let mut header = (data.len() as u32).to_le_bytes().to_vec();
-    header.extend([0x78, 0x9c]);
-    let mut out = deflate(data, header);
-    out.extend(adler32(data).to_be_bytes());
+    let mut out = zlib_pack(data, (data.len() as u32).to_le_bytes().to_vec());
     if out.last() == Some(&b' ') {
         out.push(b'.');
     }
@@ -591,15 +613,7 @@ fn uncompress(call: &mut Call<'_, '_, '_, '_, '_>) -> Value_ {
         );
         return Ok(EvalValue::Null);
     }
-    let body = &s.bytes[4..];
-    let zlib = body
-        .first_chunk::<2>()
-        .is_some_and(|h| h[0] & 0x0f == 8 && u16::from_be_bytes(*h) % 31 == 0 && h[1] & 0x20 == 0);
-    let out = zlib.then(|| inflate(&body[2..], max)).flatten();
-    let out = out.filter(|(out, used)| {
-        body[2 + used..].first_chunk::<4>() == Some(&adler32(out).to_be_bytes())
-    });
-    let Some((out, _)) = out else {
+    let Some(out) = zlib_unpack(&s.bytes[4..], max) else {
         call.warn(1259, "ZLIB: Input data corrupted".into());
         return Ok(EvalValue::Null);
     };

@@ -1399,6 +1399,25 @@ pub fn recover(
     recover_with_expected_timeline(page_store, wal_store, None)
 }
 
+fn older_log(generation: u64, last_lsn: u64, checkpoint_lsn: u64) -> StorageError {
+    StorageError::CorruptWal(format!(
+        "{WAL_FILE_NAME} is older than rustsql.db: it is of generation {generation} and ends at LSN {last_lsn}, but the database was checkpointed at LSN {checkpoint_lsn}. The commits since then are not in it. Put the log back that belongs to this database, or restore a backup. To give those commits up, replace {WAL_FILE_NAME} by an empty file"
+    ))
+}
+
+/// Page 0 and its LSN, `None` when there is none yet or a crash has torn it.
+fn read_superblock(
+    page_store: &mut dyn PageStore,
+) -> Result<Option<(Superblock, u64)>, StorageError> {
+    if page_store.raw_len()? < PAGE_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut page0 = Box::new([0u8; PAGE_SIZE]);
+    Ok((page_store.read_page(0, &mut page0).ok())
+        .and_then(|()| Superblock::decode_without_size_check(&page0).ok())
+        .map(|(superblock, header)| (superblock, header.lsn)))
+}
+
 /// Executes double-crash-safe Redo WAL recovery directly on raw `PageStore` + `WalStore`
 /// BEFORE `Pager::open()` validates Page 0, optionally enforcing an `expected_timeline_id`
 /// (such as from a persisted `rustsql.archive.json` binding) before mutating `page_store` or
@@ -1421,7 +1440,8 @@ pub fn recover_with_expected_timeline(
     let wal_len = wal_store.len()?;
     if wal_len == 0 {
         return Ok(RecoveryReport {
-            wal_generation: 1,
+            wal_generation: read_superblock(page_store)?
+                .map_or(1, |(sb, _)| sb.log_generation.max(1)),
             last_lsn: 0,
             last_tx_id: 0,
             checkpoint_lsn: 0,
@@ -1441,27 +1461,12 @@ pub fn recover_with_expected_timeline(
 
     // Best-effort probe of rustsql.db's current Page 0 checkpoint_lsn and timeline_id (Page 0
     // itself may be uninitialized or torn mid-checkpoint and about to be healed by WAL FPI replay).
-    let mut db_lsn = None;
-    let (db_checkpoint_lsn, db_timeline_id): (Option<u64>, Option<[u8; 16]>) = {
-        let raw_len = page_store.raw_len()?;
-        if raw_len >= PAGE_SIZE as u64 {
-            let mut page0 = Box::new([0u8; PAGE_SIZE]);
-            if page_store.read_page(0, &mut page0).is_ok() {
-                Superblock::decode_without_size_check(&page0).ok().map_or(
-                    (None, None),
-                    |(sb, hdr)| {
-                        let tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
-                        db_lsn = Some(sb.checkpoint_lsn.max(hdr.lsn));
-                        (Some(sb.checkpoint_lsn), tid)
-                    },
-                )
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        }
-    };
+    let superblock = read_superblock(page_store)?;
+    let db_lsn = superblock.map(|(sb, page_lsn)| sb.checkpoint_lsn.max(page_lsn));
+    let db_checkpoint_lsn = superblock.map(|(sb, _)| sb.checkpoint_lsn);
+    let db_timeline_id = superblock
+        .map(|(sb, _)| sb.timeline_id)
+        .filter(|tid| *tid != [0u8; 16]);
 
     if let Some(exp_tid) = expected_timeline_id
         && db_checkpoint_lsn.is_some()
@@ -1707,6 +1712,9 @@ pub fn recover_with_expected_timeline(
                     && prev_lsn < db_cp
                 {
                     return match failure {
+                        _ if superblock.is_some_and(|(sb, _)| wal_gen < sb.log_generation) => {
+                            Err(older_log(wal_gen, prev_lsn, db_cp))
+                        }
                         FrameParse::CrcMismatch {
                             page_id,
                             expected,
@@ -1811,11 +1819,21 @@ pub fn recover_with_expected_timeline(
         )));
     }
 
+    // The log reached every checkpoint before the database file did, so one that ends before the
+    // checkpoint is an older copy, which lacks the commits after it.
+    if let Some((sb, _)) = superblock
+        && prev_lsn < sb.checkpoint_lsn
+        && (first_frame_lsn.is_some() || wal_gen < sb.log_generation)
+    {
+        return Err(older_log(wal_gen, prev_lsn, sb.checkpoint_lsn));
+    }
+
     // Step 3.1: Replay committed FpiPage and PageDelta ops in strict monotonic LSN order.
     // `in_flight_pages` tracks the exact reconstructed 8 KiB page image across FPI -> Delta chains
     // so repeated crashes mid-replay ALWAYS restart cleanly from the first-touch FPI base!
     let mut in_flight_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>> = HashMap::new();
     let mut replayed_pages = 0u64;
+    let has_accounts = superblock.is_some_and(|(sb, _)| sb.has_accounts);
     for op in committed_ops {
         match op {
             CommittedPageOp::Fpi {
@@ -1824,7 +1842,14 @@ pub fn recover_with_expected_timeline(
                 let can_skip = db_checkpoint_lsn.is_some_and(|db_cp| lsn <= db_cp)
                     && existing_page_is_up_to_date(page_store, page_id, lsn);
                 if !can_skip {
-                    page_store.write_page(page_id, &page)?;
+                    if page_id == 0 && has_accounts {
+                        // The mark is not part of a transaction, so an image can be without it.
+                        let mut page0 = page.clone();
+                        Superblock::mark_accounts(&mut page0);
+                        page_store.write_page(0, &page0)?;
+                    } else {
+                        page_store.write_page(page_id, &page)?;
+                    }
                     replayed_pages += 1;
                 }
                 in_flight_pages.insert(page_id, page);
@@ -2665,7 +2690,11 @@ pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     }
 
     for target in missing.into_iter().rev() {
-        match fs::create_dir(target) {
+        let mut builder = fs::DirBuilder::new();
+        // They hold what all accounts wrote.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if !fs::metadata(target).is_ok_and(|m| m.is_dir()) {
