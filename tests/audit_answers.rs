@@ -195,6 +195,7 @@ answers! {
     index_only_rows
     json_table
     json_values
+    negated_numbers
     stored_times
     times_as_numbers
     times_in_choices

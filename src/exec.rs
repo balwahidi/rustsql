@@ -16805,7 +16805,20 @@ fn apply_to_operand<'a>(
             match convert::numeric_operand(value, ctx, expr.span)? {
                 // As in MySQL, the opposite of a time is a `DOUBLE`.
                 number if is_time => Ok(EvalValue::Float(-eval_as_f64(&number).unwrap_or(0.0))),
-                // Beyond `BIGINT` on either side the result is a `DECIMAL`, as in MySQL.
+                // Beyond `BIGINT` on either side the opposite of a constant is a `DECIMAL`, as in
+                // MySQL, and any other is an error.
+                EvalValue::Int(n) if n == i128::from(i64::MIN) && scan::varies(operand) => {
+                    Err(SqlError::unsigned_out_of_range(
+                        "BIGINT value is out of range",
+                        Some(expr.span),
+                    ))
+                }
+                EvalValue::UInt(u) if u > 1 << 63 && scan::varies(operand) => {
+                    Err(SqlError::unsigned_out_of_range(
+                        "BIGINT value is out of range",
+                        Some(expr.span),
+                    ))
+                }
                 EvalValue::Int(n) => n
                     .checked_neg()
                     .map(|v| match i64::try_from(v) {
