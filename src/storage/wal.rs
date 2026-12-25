@@ -130,10 +130,21 @@ pub fn encode_page_delta(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<
         run_count += 1;
     };
 
-    for block in (0..PAGE_SIZE).step_by(BLOCK) {
-        if prev[block..block + BLOCK] == next[block..block + BLOCK] {
+    let (prev_blocks, next_blocks) = (prev.as_chunks::<BLOCK>().0, next.as_chunks::<BLOCK>().0);
+    for (number, (before, after)) in prev_blocks.iter().zip(next_blocks).enumerate() {
+        // Without a call or a branch for each part of the block: most blocks are equal.
+        let words = before
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .zip(after.as_chunks::<WORD>().0);
+        if words.fold(0, |all, (a, b)| {
+            all | (u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b))
+        }) == 0
+        {
             continue;
         }
+        let block = number * BLOCK;
         for at in (block..block + BLOCK).step_by(WORD) {
             let word = |page: &[u8; PAGE_SIZE]| {
                 u64::from_le_bytes(page[at..at + WORD].try_into().expect("eight bytes"))

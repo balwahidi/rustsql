@@ -361,9 +361,12 @@ impl PageVersions {
     }
 }
 
-/// Hashes a page id for the sparse slot table of read views (one multiply instead of SipHash).
+/// Hashes a page id (one multiply instead of SipHash).
 #[derive(Default)]
-struct PageIdHasher(u64);
+pub struct PageIdHasher(u64);
+
+pub type PageMap<T> = HashMap<u32, T, BuildHasherDefault<PageIdHasher>>;
+pub type PageSet = HashSet<u32, BuildHasherDefault<PageIdHasher>>;
 
 impl Hasher for PageIdHasher {
     fn finish(&self) -> u64 {
@@ -386,7 +389,7 @@ enum PageSlots {
     /// Direct-indexed table for the main cache; bounded by `total_pages`.
     Dense(Vec<u32>),
     /// Read views touch few pages, so opening one must not cost memory per database page.
-    Sparse(HashMap<u32, u32, BuildHasherDefault<PageIdHasher>>),
+    Sparse(PageMap<u32>),
 }
 
 impl PageSlots {
