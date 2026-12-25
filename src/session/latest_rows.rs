@@ -188,7 +188,7 @@ impl Session {
                 &single_table_scope(schema, alias, ctx),
                 columns,
                 assignments,
-                &row,
+                row,
                 &mut new_row,
                 row_num,
                 ctx,

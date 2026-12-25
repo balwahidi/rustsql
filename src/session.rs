@@ -34683,7 +34683,7 @@ fn exec_update_concurrent(
                             &scope,
                             &target_cols,
                             &stmt.assignments,
-                            &old_row,
+                            old_row,
                             &mut new_row,
                             i + 1,
                             ctx,
