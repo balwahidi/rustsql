@@ -431,6 +431,7 @@ pub(super) fn rounded(
 pub(super) struct InItems<'e> {
     pub(super) items: &'e [Expr<'e>],
     is_converted: OnceCell<bool>,
+    is_converted_beside: OnceCell<bool>,
     are_numbers: OnceCell<bool>,
     are_alike: OnceCell<bool>,
     has_column: OnceCell<bool>,
@@ -442,6 +443,7 @@ impl<'e> InItems<'e> {
         Self {
             items,
             is_converted: OnceCell::new(),
+            is_converted_beside: OnceCell::new(),
             are_numbers: OnceCell::new(),
             are_alike: OnceCell::new(),
             has_column: OnceCell::new(),
@@ -454,6 +456,33 @@ impl<'e> InItems<'e> {
         *self.is_converted.get_or_init(|| {
             self.items.len() == 1 || are_of_one_kind(&self.items.iter().collect::<Vec<_>>())
         })
+    }
+
+    /// Whether a date or time column reads the list as values of its type, which it does not with a
+    /// list of constants of which one is no such value.
+    pub(super) fn is_converted_beside(&self, column: ColumnType) -> bool {
+        if !matches!(
+            column,
+            ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+        ) {
+            return true;
+        }
+        *self.is_converted_beside.get_or_init(|| {
+            self.items.len() == 1
+                || !self.items.iter().all(is_constant)
+                || self.is_converted()
+                    && (self.items.iter()).all(|item| convert::is_literal_of(column, item))
+        })
+    }
+
+    /// [`Self::is_converted_beside`] for a value of the column.
+    pub(super) fn is_converted_beside_value(&self, stored: &EvalValue<'_>) -> bool {
+        match stored {
+            EvalValue::Time(_) => self.is_converted_beside(ColumnType::Time),
+            EvalValue::Date(_) => self.is_converted_beside(ColumnType::Date),
+            EvalValue::DateTime(_) => self.is_converted_beside(ColumnType::DateTime),
+            _ => true,
+        }
     }
 
     /// Whether all are numbers, which become dates next to a `DATE` column.
@@ -531,7 +560,7 @@ pub(super) fn is_constant_query(query: &QueryBody<'_>) -> bool {
 
 /// Whether the value of an expression is the same for every row. Parameters are not constants
 /// here: they take the type of what they are compared with.
-fn is_constant(expr: &Expr<'_>) -> bool {
+pub(super) fn is_constant(expr: &Expr<'_>) -> bool {
     match &expr.kind {
         ExprKind::IntLit(_) | ExprKind::DecLit(_) | ExprKind::StrLit(_) => return true,
         ExprKind::Column { .. } => return false,
