@@ -2352,6 +2352,10 @@ pub fn time_as_text<'a>(
     if is_parameter(expr) && matches!(value, EvalValue::DateTime(_) | EvalValue::Time(_)) {
         return EvalValue::Text(Cow::Owned(temporal_text(&value, 0)));
     }
+    // A subquery gives the number of a `BIT`.
+    if let EvalValue::Bit { value, .. } = value {
+        return EvalValue::UInt(value);
+    }
     as_string_operand(expr, value, scope, None, store, None, ctx, params)
 }
 
@@ -6703,16 +6707,7 @@ pub fn eval_scalar_expr_with_store(
                 Some(&mut sq),
             )?;
             let ev = if times_as_text {
-                as_string_operand(
-                    expr,
-                    ev,
-                    None,
-                    None,
-                    Some((&*sq.store, None, 0)),
-                    None,
-                    ctx,
-                    params,
-                )
+                time_as_text(expr, ev, None, Some(&*sq.store), ctx, params)
             } else {
                 ev
             };
@@ -6722,7 +6717,7 @@ pub fn eval_scalar_expr_with_store(
             validate_expr(expr, None, None, ctx, params, context, false)?;
             let ev = eval_expr_inner(expr, None, EvalSource::None, None, ctx, params, context)?;
             let ev = if times_as_text {
-                as_string_operand(expr, ev, None, None, None, None, ctx, params)
+                time_as_text(expr, ev, None, None, ctx, params)
             } else {
                 ev
             };

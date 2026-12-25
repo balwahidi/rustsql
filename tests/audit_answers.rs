@@ -187,6 +187,7 @@ answers! {
     binary_numbers
     binary_strings
     bit_literals
+    bits_of_subqueries
     collated_numbers
     collations
     collations_of_derived_columns
