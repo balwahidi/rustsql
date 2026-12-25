@@ -343,7 +343,7 @@ impl PersistentStore {
                     log::write(
                         LogLevel::Warn,
                         &format!(
-                            "table '{name}' has {} rows with the primary key of another row, which an older version told apart; they were kept, but the primary key is not used to find rows until the keys differ and the server is started again",
+                            "table '{name}' has {} rows with the primary key of another row, which an older version told apart, or with one that is too long; they were kept, but the primary key is not used to find rows until these keys are changed and the server is started again",
                             repeated.len()
                         ),
                     );
@@ -449,20 +449,35 @@ impl PersistentStore {
         entry: &CatalogEntry,
     ) -> Result<(u32, Vec<RowMark>), StorageError> {
         let mut keys = Vec::new();
+        let mut too_long = Vec::new();
         self.each_batch(overlay, entry, |_, rows| {
             for (row_id, row) in rows {
-                let key = encode_raw_pk(&entry.schema, &row)?
-                    .ok_or_else(|| corrupt(0, "a row has no primary key"))?;
-                keys.push((key, row_id));
+                match encode_raw_pk(&entry.schema, &row) {
+                    Ok(key) => {
+                        let key = key.ok_or_else(|| corrupt(0, "a row has no primary key"))?;
+                        keys.push((key, row_id));
+                    }
+                    // The server has to start, see `repeated_keys`.
+                    Err(StorageError::KeyTooLarge { .. }) => {
+                        let mark = repeated_keys::mark(&entry.schema, &row)?;
+                        too_long.push((mark, row_id));
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             Ok(())
         })?;
         let mut pager = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-        let (keys, repeated) = repeated_keys::separate(entry, keys, |row_id| {
+        let (mut keys, mut repeated) = repeated_keys::separate(entry, keys, |row_id| {
             let bytes = BTree::get(&mut pager, entry.root_page_id, row_id)?
                 .ok_or_else(|| corrupt(entry.root_page_id, "a row is gone"))?;
             decode_row_for_schema(&bytes, &entry.schema)
         })?;
+        for (mark, row_id) in too_long {
+            keys.push((repeated_keys::marked(Vec::new(), &mark), row_id));
+            repeated.push(mark);
+        }
+        keys.sort_unstable();
         let mut root = BTree::create(&mut pager)?;
         let mut hint = None;
         for (key, row_id) in &keys {
@@ -803,6 +818,69 @@ mod tests {
             let found = run(&mut session, "SELECT d FROM t WHERE k = 'a'");
             assert_eq!(found, ["Text(\"other\")"]);
         }
+    }
+
+    /// An older version allowed longer columns in a key, and made shorter keys of some characters.
+    #[test]
+    fn rows_whose_primary_key_became_too_long_are_kept() {
+        let dir = TempDir::new("too_long");
+        let mut session = Session::open(&dir.0).unwrap();
+        run(
+            &mut session,
+            "CREATE TABLE t (a VARCHAR(200), b VARCHAR(200), c VARCHAR(200), n INT, PRIMARY KEY (a, b, c),
+             KEY n (n)) COLLATE utf8mb4_bin",
+        );
+        let long = "\u{FDFA}".repeat(170);
+        let rows = [
+            format!("('{long}', '{long}', '{long}', 1)"),
+            format!("('{long}', '{long}', '{long}x', 2)"),
+            "('a', 'b', 'c', 3)".to_owned(),
+        ];
+        for row in &rows {
+            run(&mut session, &format!("INSERT INTO t VALUES {row}"));
+        }
+        drop(session);
+        let mut store = PersistentStore::open(&dir.0).unwrap();
+        store.key_revisions.text = 0;
+        let mut overlay = store.begin_overlay().unwrap();
+        let entries = Arc::make_mut(&mut overlay.staged_entries);
+        for column in &mut entries.get_mut("t").unwrap().schema.columns[..3] {
+            column.col_type = ColumnType::Varchar(1000);
+            column.collation = Collation::Utf8mb40900AiCi;
+        }
+        mark_old_keys(entries, store.key_revisions);
+        overlay.catalog_dirty = true;
+        store.persist_catalog_in_tx(&mut overlay).unwrap();
+        store.commit_overlay_owned(overlay).unwrap();
+        drop(store);
+
+        let key = Collation::Utf8mb40900AiCi.sort_key(&long).len();
+        assert!(3 * key > MAX_KEY_BYTES, "{key}");
+        // They stay the same with every start.
+        for _ in 0..2 {
+            assert_eq!(check(&dir.0), (None, 2));
+        }
+        let mut session = Session::open(&dir.0).unwrap();
+        let found = format!("SELECT n FROM t WHERE a = '{long}' AND b = '{long}' AND c = '{long}'");
+        assert_eq!(run(&mut session, &found), ["Int(1)"]);
+        assert_eq!(
+            run(&mut session, "SELECT n FROM t WHERE a = 'A'"),
+            ["Int(3)"]
+        );
+        let again = format!("INSERT INTO t VALUES {}", rows[0]);
+        assert_eq!(session.execute_one(&again).unwrap_err().errno, 1062);
+        run(&mut session, "UPDATE t SET n = 5 WHERE n = 1");
+        assert_eq!(run(&mut session, &found), ["Int(5)"]);
+        run(
+            &mut session,
+            "UPDATE t SET c = 'short', b = 'b' WHERE n = 5",
+        );
+        run(&mut session, "DELETE FROM t WHERE n = 2");
+        drop(session);
+        assert_eq!(check(&dir.0), (None, 0));
+        let mut session = Session::open(&dir.0).unwrap();
+        let found = "SELECT n FROM t WHERE c = 'SHORT' OR n = 3 ORDER BY n";
+        assert_eq!(run(&mut session, found), ["Int(3)", "Int(5)"]);
     }
 
     /// What `CHECK TABLE` says, and how many rows still repeat a primary key after a start.

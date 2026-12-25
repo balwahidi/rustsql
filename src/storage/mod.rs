@@ -255,14 +255,16 @@ pub fn select_layout_mode(schema: &TableSchema) -> TableLayoutMode {
 
 /// Encodes a table's primary key value(s) into raw B+ tree key bytes (enforcing `MAX_KEY_BYTES`).
 pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u8>>, StorageError> {
-    let pk_cols = schema.pk_cols();
-    if pk_cols.is_empty() {
+    if schema.pk_cols().is_empty() {
         return Ok(None);
     }
-    if pk_cols.len() == 1 {
-        let pk_col = pk_cols[0];
-        let key = encode_raw_pk_val(&schema.columns[pk_col], &row[pk_col])?;
-        return repeated_keys::own_key(schema, row, key).map(Some);
+    repeated_keys::own_key(schema, row, encode_pk_cols(schema, row)).map(Some)
+}
+
+fn encode_pk_cols(schema: &TableSchema, row: &[Value]) -> Result<Vec<u8>, StorageError> {
+    let pk_cols = schema.pk_cols();
+    if let &[pk_col] = pk_cols {
+        return encode_raw_pk_val(&schema.columns[pk_col], &row[pk_col]);
     }
     let (bytes, has_null) = encode_index_prefix(row, &schema.columns, pk_cols)?;
     if has_null {
@@ -277,7 +279,7 @@ pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u
             max: MAX_KEY_BYTES,
         });
     }
-    repeated_keys::own_key(schema, row, bytes).map(Some)
+    Ok(bytes)
 }
 
 /// Encodes a single typed primary key `Value` into raw B+ tree key bytes.

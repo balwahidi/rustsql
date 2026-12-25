@@ -4,6 +4,9 @@
 //! The first of them has its key, and each other one the key with a hash of its text behind it. The
 //! schema has the hashes ([`TableExtra::repeated_rows`]), so every row still has a key of its own.
 //!
+//! A text can also have a longer key than in an older version, too long for a page. Such a row has
+//! only a zero and its hash for a key, and is among the others in the schema.
+//!
 //! The hashes stay until the next start, which looks for such rows again. Until then a row that has
 //! been deleted can be stored again like before, next to the one that it is equal to.
 //!
@@ -11,7 +14,7 @@
 
 use sha2::{Digest, Sha256};
 
-use super::format::encode_index_col;
+use super::format::{MAX_KEY_BYTES, encode_index_col};
 use super::{CatalogEntry, StorageError};
 use crate::catalog::{RowMark, TableSchema};
 use crate::types::Value;
@@ -23,22 +26,33 @@ const REPEATED: u8 = 0;
 pub(super) fn own_key(
     schema: &TableSchema,
     row: &[Value],
-    mut key: Vec<u8>,
+    key: Result<Vec<u8>, StorageError>,
 ) -> Result<Vec<u8>, StorageError> {
     let marks = schema.repeated_rows();
-    if !marks.is_empty() {
-        let mark = mark(schema, row)?;
-        if marks.binary_search(&mark).is_ok() {
-            key.push(REPEATED);
-            key.extend_from_slice(&mark);
-        }
+    if marks.is_empty() || !matches!(key, Ok(_) | Err(StorageError::KeyTooLarge { .. })) {
+        return key;
     }
-    Ok(key)
+    let mark = mark(schema, row)?;
+    if marks.binary_search(&mark).is_err() {
+        return key;
+    }
+    Ok(marked(key.unwrap_or_default(), &mark))
+}
+
+/// The key of a row with a mark, where `key` is empty if it is too long.
+pub(super) fn marked(mut key: Vec<u8>, mark: &RowMark) -> Vec<u8> {
+    // Too long only with the mark.
+    if key.len() + 1 + mark.len() > MAX_KEY_BYTES {
+        key.clear();
+    }
+    key.push(REPEATED);
+    key.extend_from_slice(mark);
+    key
 }
 
 /// Tells rows apart whose primary keys do not have the same bytes. It does not depend on the types of
 /// the columns, so that `ALTER TABLE` can change them.
-fn mark(schema: &TableSchema, row: &[Value]) -> Result<RowMark, StorageError> {
+pub(super) fn mark(schema: &TableSchema, row: &[Value]) -> Result<RowMark, StorageError> {
     let mut exact = Vec::new();
     for &col in schema.pk_cols() {
         if let Value::Text(text) = &row[col] {
@@ -72,8 +86,7 @@ pub(super) fn separate(
         }
     }
     for (i, mark) in &marks {
-        keys[*i].0.push(REPEATED);
-        keys[*i].0.extend_from_slice(mark);
+        keys[*i].0 = marked(std::mem::take(&mut keys[*i].0), mark);
     }
     if !marks.is_empty() {
         keys.sort_unstable();
