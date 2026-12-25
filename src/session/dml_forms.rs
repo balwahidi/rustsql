@@ -85,14 +85,12 @@ impl Session {
         self.sql_prepared.remove(&key);
         let sql = match source {
             PrepareSource::Text(text) => text.to_string(),
-            PrepareSource::Variable(var) => {
-                match self.user_vars.borrow().get(&var.to_ascii_lowercase()) {
-                    None | Some(Value::Null) => "NULL".to_owned(),
-                    Some(Value::Text(text)) => text.clone(),
-                    Some(Value::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-                    Some(other) => other.to_string(),
-                }
-            }
+            PrepareSource::Variable(var) => match self.user_vars.borrow().get(var) {
+                None | Some(Value::Null) => "NULL".to_owned(),
+                Some(Value::Text(text)) => text.clone(),
+                Some(Value::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+                Some(other) => other.to_string(),
+            },
         };
         match parse_statement_with_param_count(&sql, &self.config)?.0 {
             Statement::Prepare { .. }
@@ -162,10 +160,13 @@ impl Session {
             let vars = self.user_vars.borrow();
             using
                 .iter()
-                .map(|var| {
-                    vars.get(&var.to_ascii_lowercase())
-                        .cloned()
-                        .unwrap_or(Value::Null)
+                .map(|var| match vars.get(var) {
+                    // A parameter that a string is bound to is text.
+                    Some(Value::Bytes(bytes)) => match std::str::from_utf8(bytes) {
+                        Ok(text) => Value::Text(text.to_owned()),
+                        Err(_) => Value::Bytes(bytes.clone()),
+                    },
+                    value => value.cloned().unwrap_or(Value::Null),
                 })
                 .collect()
         };

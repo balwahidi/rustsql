@@ -43,8 +43,8 @@ impl Parsed {
 
 fn full_year(year: u32, digits: usize) -> u32 {
     match digits {
-        1 | 2 if year < 70 => year + 2000,
-        1 | 2 => year + 1900,
+        2 if year < 70 => year + 2000,
+        2 => year + 1900,
         _ => year,
     }
 }
@@ -103,7 +103,7 @@ pub fn parse_datetime(s: &str) -> Option<Parsed> {
         at: 0,
     };
     let run = c.b.iter().take_while(|b| b.is_ascii_digit()).count();
-    let packed = run >= 6
+    let packed = run >= 5
         && (run == c.b.len() || c.b[run] == b'.' || (c.b[run] == b'T' && (run == 8 || run == 6)));
     let mut p = Parsed::default();
     if packed {
@@ -175,8 +175,10 @@ pub fn parse_datetime(s: &str) -> Option<Parsed> {
 /// date and the time.
 pub fn parse_date_with_time(s: &str) -> Option<Parsed> {
     let s = s.trim();
-    let packed = s.bytes().take_while(u8::is_ascii_digit).count() >= 12;
-    if s.len() < 12 || !(packed || s.contains([' ', 'T'])) {
+    // A `T` is only read after digits without punctuation: `2024-01-02T03:04:05` is no time.
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let packed = digits >= 12 || matches!(digits, 6 | 8) && s[digits..].starts_with('T');
+    if s.len() < 12 || !(packed || s.contains(' ')) {
         return None;
     }
     parse_datetime(s).filter(|p| p.has_time)
@@ -263,8 +265,13 @@ pub fn parse_time(s: &str) -> Option<ParsedTime> {
         b: s.as_bytes(),
         at: usize::from(neg),
     };
+    // A colon without digits after it ends the time.
+    let more = |c: &Cursor<'_>| {
+        c.peek() == Some(b':') && c.b.get(c.at + 1).is_some_and(u8::is_ascii_digit)
+    };
     let (first, len) = c.digits(9);
-    if len == 0 {
+    // `:10` is ten minutes.
+    if len == 0 && !more(&c) {
         return None;
     }
     let (mut h, mut m, mut sec) = (0u64, 0u32, 0u32);
@@ -278,13 +285,13 @@ pub fn parse_time(s: &str) -> Option<ParsedTime> {
     } else {
         c.at = after_first;
     }
-    if c.peek() == Some(b':') {
+    if more(&c) {
         if !days {
             h = u64::from(first);
         }
         c.at += 1;
         m = c.digits(2).0;
-        if c.peek() == Some(b':') {
+        if more(&c) {
             c.at += 1;
             sec = c.digits(2).0;
         }

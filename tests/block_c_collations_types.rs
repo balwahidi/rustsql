@@ -299,21 +299,22 @@ fn run_collation_sql_suite(session: &mut Session) {
     );
     assert_eq!(sch, vec![vec![Value::Text("utf8mb4_0900_ai_ci".into())]]);
 
-    assert_eq!(query_rows(session, "SHOW COLLATION").len(), 7);
-    assert_eq!(query_rows(session, "SHOW CHARACTER SET").len(), 2);
+    // Every collation and character set that the server accepts, as MySQL 8.4 lists its own.
+    assert_eq!(query_rows(session, "SHOW COLLATION").len(), 16);
+    assert_eq!(query_rows(session, "SHOW CHARACTER SET").len(), 5);
     assert_eq!(
         query_scalar(
             session,
             "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLLATIONS"
         ),
-        Value::BigInt(7)
+        Value::BigInt(16)
     );
     assert_eq!(
         query_scalar(
             session,
             "SELECT COUNT(*) FROM INFORMATION_SCHEMA.CHARACTER_SETS"
         ),
-        Value::BigInt(2)
+        Value::BigInt(5)
     );
 
     // Non-binary text PK preserves original casing via RowId layout!
@@ -852,7 +853,7 @@ fn remaining_mysql84_types_end_to_end() {
         assert_err_code(
             &mut s,
             "INSERT INTO all_types (tm) VALUES ('839:00:00')",
-            1264,
+            1292,
         );
         assert_err_code(
             &mut s,
@@ -2046,14 +2047,14 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
         1690,
     );
 
-    // [B-12]: DATE '0001-01-01' -> YEAR out of range; '900:00:00' -> TIME 1264
+    // [B-12]: DATE '0001-01-01' -> YEAR out of range; '900:00:00' -> TIME 1292
     exec_ok(&mut s, "CREATE TABLE yr_tm (y YEAR, t TIME)");
     assert_err_code(
         &mut s,
         "INSERT INTO yr_tm (y) VALUES (CAST('0001-01-01' AS DATE))",
         1264,
     );
-    assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('900:00:00')", 1264);
+    assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('900:00:00')", 1292);
     assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('12:60:00')", 1292);
 
     // [A-6]: Greek tonos+dialytika ('ΐ' U+0390, 'ΰ' U+03B0) distinct from dialytika-only under as_cs
@@ -2062,7 +2063,7 @@ fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
         std::cmp::Ordering::Equal
     );
     assert_eq!(
-        Collation::Utf8mb40900AsCs.cmp_str("ΐ", "ι\u{0301}\u{0308}"),
+        Collation::Utf8mb40900AsCs.cmp_str("ΐ", "ι\u{0308}\u{0301}"),
         std::cmp::Ordering::Equal
     );
     assert_ne!(

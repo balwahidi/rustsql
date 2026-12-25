@@ -1509,8 +1509,7 @@ fn block_b3_pr7_devin_review_regressions() {
         Value::float((1.0_f64 + 1.0_f64) + 10_000_000_000_000_000.0_f64)
     );
 
-    // 2. Sliding Decimal SUM does NOT hide an intermediate overflow via regrouping:
-    //    (9e37 + 9e37) - 9e37 overflows i128 left-to-right -> must report 1264!
+    // 2. A sliding sum of DECIMAL(38,0) is a DECIMAL(60,0), so it can exceed 38 digits.
     exec_ok(
         &mut w,
         "CREATE TABLE dec_ovf (id INT PRIMARY KEY, x DECIMAL(38, 0))",
@@ -1522,11 +1521,16 @@ fn block_b3_pr7_devin_review_regressions() {
          (2, 90000000000000000000000000000000000000), \
          (3, -90000000000000000000000000000000000000)",
     );
-    assert_err_code(
+    let sums = query_rows(
         &mut w,
-        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
+        "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
          FROM dec_ovf ORDER BY id",
-        1264,
+    );
+    let sums: Vec<String> = sums.iter().map(|row| row[0].to_string()).collect();
+    let nines = "90000000000000000000000000000000000000";
+    assert_eq!(
+        sums,
+        [nines, "180000000000000000000000000000000000000", nines]
     );
 
     // 3. CASE mixing DECIMAL and DOUBLE is a DOUBLE in every row, so MIN/MAX compare doubles.

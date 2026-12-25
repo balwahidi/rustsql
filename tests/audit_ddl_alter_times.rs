@@ -130,6 +130,7 @@ fn values_change_type_as_from_column_to_column() {
                 "18446744073709551615",
             ),
             ("DECIMAL(5,2)", "1.50", "JSON", "1.5"),
+            ("DECIMAL(5,2)", "2", "JSON", "2.0"),
             ("BIT(10)", "700", "VARCHAR(10)", "700"),
             ("INT(5) ZEROFILL", "42", "VARCHAR(10)", "00042"),
             ("ENUM('x','y')", "'y'", "INT", "2"),

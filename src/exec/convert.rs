@@ -126,12 +126,22 @@ pub(super) fn numeric_text<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>>
     }
 }
 
-/// Whether an operand is `0x35`, or `(SELECT 0x35)`, which MySQL replaces with it.
+/// Whether an operand is `0x35` or `b'1'`, or `(SELECT 0x35)`, which MySQL replaces with it.
 pub(super) fn is_hex_literal(expr: &Expr<'_>) -> bool {
     match &expr.kind {
-        ExprKind::HexLit(_) => true,
+        ExprKind::HexLit(_) | ExprKind::BitLit(_) => true,
         ExprKind::UnaryPos(operand) => is_hex_literal(operand),
         ExprKind::ScalarSubquery(query) => hex_literal_of(query).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether a literal, see [`is_hex_literal`], is `b'1'`.
+pub(super) fn is_bit_literal(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::BitLit(_) => true,
+        ExprKind::UnaryPos(operand) => is_bit_literal(operand),
+        ExprKind::ScalarSubquery(query) => hex_literal_of(query).is_some_and(is_bit_literal),
         _ => false,
     }
 }
@@ -148,7 +158,7 @@ pub(super) fn hex_literal_of<'q, 'e>(query: &'q QueryBody<'e>) -> Option<&'q Exp
                 && stmt.having.is_none()
                 && stmt.limit.is_none() =>
         {
-            matches!(expr.kind, ExprKind::HexLit(_)).then_some(expr)
+            super::functions::is_number_literal(expr).then_some(expr)
         }
         _ => None,
     }
@@ -179,7 +189,12 @@ pub(super) fn is_plain_number(value: &EvalValue<'_>) -> bool {
 pub(super) fn literal_number<'a>(expr: &Expr<'_>, value: EvalValue<'a>) -> EvalValue<'a> {
     match value {
         EvalValue::Bytes(bytes) if is_hex_literal(expr) => {
-            EvalValue::UInt(super::bytes_to_u64_be(&bytes).unwrap_or(0))
+            let number = super::bytes_to_u64_be(&bytes).unwrap_or(0);
+            // `b'1'` is signed.
+            match i64::try_from(number) {
+                Ok(n) if is_bit_literal(expr) => EvalValue::Int(n.into()),
+                _ => EvalValue::UInt(number),
+            }
         }
         other => other,
     }
@@ -339,7 +354,7 @@ enum Reading {
 
 fn moment(parts: [u32; 6], year_digits: usize, micros: u32, reading: Reading) -> Option<i64> {
     let [mut year, month, day, hour, minute, second] = parts;
-    if year_digits <= 2 {
+    if year_digits == 2 {
         year += if year < 70 { 2000 } else { 1900 };
     }
     if year > 9999 || hour > 23 || minute > 59 || second > 59 {
@@ -408,7 +423,7 @@ fn read_moment(raw: &str, reading: Reading) -> Option<Moment> {
     let year_digits;
     let mut has_time = false;
     let mut micros = 0;
-    if matches!(at, 6 | 8 | 12 | 14) && matches!(b.get(at), None | Some(b'.')) {
+    if matches!(at, 5 | 6 | 8 | 12 | 14) && matches!(b.get(at), None | Some(b'.')) {
         // YYMMDD, YYYYMMDD, and either followed by hhmmss.
         year_digits = if at.is_multiple_of(8) || at == 14 {
             4
@@ -418,11 +433,13 @@ fn read_moment(raw: &str, reading: Reading) -> Option<Moment> {
         parts[0] = number_at(b, 0, year_digits);
         let mut from = year_digits;
         for part in parts.iter_mut().skip(1) {
-            if from + 2 > at {
+            // `70101` is the first of October.
+            let len = if at == 5 && from == 4 { 1 } else { 2 };
+            if from + len > at {
                 break;
             }
-            *part = number_at(b, from, 2);
-            from += 2;
+            *part = number_at(b, from, len);
+            from += len;
         }
         has_time = at >= 12;
         if b.get(at) == Some(&b'.') && has_time {
@@ -553,9 +570,9 @@ pub(super) fn time_of_number(value: f64) -> Option<i64> {
     Some(if value < 0.0 { -micros } else { micros })
 }
 
-/// A `TIME` next to a date is that time of today.
-fn today(time: i64, ctx: EvalCtx<'_>) -> i64 {
-    ctx.now_utc_us - ctx.now_utc_us.rem_euclid(MICROS_PER_DAY) + time
+/// The start of this day. A `TIME` next to a date is that time of today.
+pub(super) fn today(ctx: EvalCtx<'_>) -> i64 {
+    ctx.now_utc_us - ctx.now_utc_us.rem_euclid(MICROS_PER_DAY)
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +675,7 @@ fn full_year(n: f64) -> f64 {
 }
 
 /// The string a value is next to a date or time.
-fn text_next_to_temporal<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
+pub(super) fn text_next_to_temporal<'v>(value: &'v EvalValue<'_>) -> Option<Cow<'v, str>> {
     match value {
         EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
             Some(Cow::Borrowed(label.as_ref()))
@@ -681,7 +698,7 @@ fn exact_moment(number: &EvalValue<'_>) -> Option<i64> {
 fn moment_from(number: &EvalValue<'_>, reading: Reading) -> Option<i64> {
     let n = double(number)?;
     let whole = match number {
-        EvalValue::Decimal(d) => d.unscaled() / 10i128.pow(u32::from(d.scale())),
+        EvalValue::Decimal(d) => d.to_i128_truncated(),
         EvalValue::Float(_) | EvalValue::Float32(_) => n.trunc() as i128,
         v => exact_integer(v).unwrap_or(0),
     };
@@ -717,7 +734,7 @@ fn moment_other(
         ));
     }
     if let EvalValue::Time(time) = other {
-        return Ok(Some(micros.cmp(&today(*time, ctx))));
+        return Ok(Some(micros.cmp(&(today(ctx) + *time))));
     }
     if double(other).is_none() {
         return Ok(None);
@@ -831,8 +848,8 @@ pub(super) fn mixed_order(
     Ok(numbers(l, r))
 }
 
-/// A value in numeric context: a string is read as `DOUBLE`, a date or time as the number that its
-/// digits spell. Other values are returned as they are.
+/// A value in numeric context: a string and the index of an `ENUM` or `SET` are a `DOUBLE`, a date
+/// or time is the number that its digits spell. Other values are returned as they are.
 #[inline]
 pub(super) fn numeric_operand<'a>(
     value: EvalValue<'a>,
@@ -848,12 +865,14 @@ pub(super) fn numeric_operand<'a>(
             EvalValue::Float(double_of_text(&text, ctx, span)?)
         }
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => temporal_number(&value),
+        EvalValue::Enum { idx, .. } => EvalValue::Float(idx.into()),
+        EvalValue::Set { bits, .. } => EvalValue::Float(bits as f64),
         other => other,
     })
 }
 
 /// `2024-01-02 03:04:05` as the number `20240102030405`, with its fraction.
-fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
+pub(super) fn temporal_number(value: &EvalValue<'_>) -> EvalValue<'static> {
     let text = match value {
         EvalValue::Date(days) => format_date(*days),
         EvalValue::DateTime(micros) => format_datetime(*micros),
@@ -887,7 +906,9 @@ pub(super) fn for_time_column<'a>(
         (EvalValue::Time(_), ColumnType::Year) => {
             return time_for_number_column(value, ColumnType::BigInt);
         }
-        (EvalValue::Text(text), ColumnType::Date | ColumnType::Time) => text.len() > 10,
+        (EvalValue::Text(text), ColumnType::Date) => text.len() > 10,
+        // Only a longer text can be a date with a time. Leading spaces do not count.
+        (EvalValue::Text(text), ColumnType::Time) => text.trim_start().len() > 10,
         (EvalValue::Int(n), ColumnType::Date) => *n > 99_999_999,
         (EvalValue::UInt(n), ColumnType::Date) => *n > 99_999_999,
         (EvalValue::Decimal(_) | EvalValue::Float(_), ColumnType::Date) => true,
@@ -1272,7 +1293,7 @@ pub(super) fn between_operands<'a>(
             (BetweenAs::Numbers, EvalValue::Set { bits, .. }) => EvalValue::UInt(bits),
             (BetweenAs::Numbers, value) => numeric_operand(value, ctx, span)?,
             (BetweenAs::Moments, value @ (EvalValue::Date(_) | EvalValue::DateTime(_))) => value,
-            (BetweenAs::Moments, EvalValue::Time(time)) => EvalValue::DateTime(today(time, ctx)),
+            (BetweenAs::Moments, EvalValue::Time(time)) => EvalValue::DateTime(today(ctx) + time),
             (BetweenAs::Moments, value) => {
                 let text = text_next_to_temporal(&value).unwrap_or_default();
                 let moment = compared_moment(&text);
@@ -1289,6 +1310,26 @@ pub(super) fn between_operands<'a>(
         };
     }
     Ok(())
+}
+
+/// A string constant in a `BETWEEN` whose target is a column with this date: the column reads it as
+/// a date also if the operands are compared as numbers because of the other bound.
+pub(super) fn read_as_date(constant: &mut EvalValue<'_>, date: &EvalValue<'_>) {
+    if !is_string(constant) {
+        return;
+    }
+    let Some(micros) = stored_moment(constant) else {
+        return;
+    };
+    match date {
+        EvalValue::DateTime(_) => *constant = EvalValue::DateTime(micros),
+        EvalValue::Date(_) if micros % MICROS_PER_DAY == 0 => {
+            if let Ok(days) = i32::try_from(micros / MICROS_PER_DAY) {
+                *constant = EvalValue::Date(days);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether a column of this type reads the constants of a `BETWEEN` as values of its own type.
@@ -1318,9 +1359,8 @@ pub(super) fn stored_moment(value: &EvalValue<'_>) -> Option<i64> {
         EvalValue::Int(n) => (*n, 0),
         EvalValue::UInt(n) => (i128::from(*n), 0),
         EvalValue::Decimal(d) => {
-            let unit = 10i128.pow(u32::from(d.scale()));
-            let fraction = (d.unscaled() % unit) as f64 / unit as f64;
-            (d.unscaled() / unit, (fraction.abs() * 1e6).round() as u32)
+            let micros = (d.fraction().abs() * 1e6).round() as u32;
+            (d.to_i128_truncated(), micros)
         }
         EvalValue::Float(f) if f.is_finite() => {
             (f.trunc() as i128, (f.fract().abs() * 1e6).round() as u32)

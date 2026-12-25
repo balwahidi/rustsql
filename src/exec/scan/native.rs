@@ -162,10 +162,6 @@ impl Compiler<'_> {
                     in_characters: matches!(call.func, ScalarFunc::CharLength),
                 }),
             (ScalarFunc::Abs, [arg]) => Some(IntNode::Abs(Box::new(self.int_node(arg)?))),
-            (ScalarFunc::Mod, [left, right]) => {
-                let operands = (self.int_node(left)?, self.int_node(right)?);
-                Some(IntNode::Arith(BinaryOp::Mod, Box::new(operands)))
-            }
             _ => None,
         }
     }
@@ -311,7 +307,7 @@ fn rounded(d: DecimalVal, digits: i32) -> Option<DecimalVal> {
     if d.has_hidden() || dropped == 0 || dropped > 18 {
         return None;
     }
-    let number = i64::try_from(d.unscaled()).ok()?;
+    let number = i64::try_from(d.small()?).ok()?;
     let unit = 10i64.pow(dropped.into());
     let (mut whole, rest) = (number / unit, number % unit);
     if rest.unsigned_abs() * 2 >= unit.unsigned_abs() {

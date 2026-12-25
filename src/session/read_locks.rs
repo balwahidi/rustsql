@@ -103,23 +103,21 @@ pub(super) fn read_and_lock<R>(
     }
 }
 
-type UserVars = RefCell<HashMap<String, Value>>;
-
 /// What a statement leaves in the session besides its result.
 pub(super) struct StateBefore {
-    user_vars: Option<HashMap<String, Value>>,
+    user_vars: Option<UserVars>,
     warnings: usize,
 }
 
 impl StateBefore {
-    pub(super) fn of(config: &SessionConfig, user_vars: Option<&UserVars>) -> Self {
+    pub(super) fn of(config: &SessionConfig, user_vars: Option<&RefCell<UserVars>>) -> Self {
         Self {
             user_vars: user_vars.map(|vars| vars.borrow().clone()),
             warnings: config.functions.warning_count(),
         }
     }
 
-    pub(super) fn restore(&self, config: &SessionConfig, user_vars: Option<&UserVars>) {
+    pub(super) fn restore(&self, config: &SessionConfig, user_vars: Option<&RefCell<UserVars>>) {
         if let (Some(vars), Some(before)) = (user_vars, &self.user_vars) {
             vars.borrow_mut().clone_from(before);
         }

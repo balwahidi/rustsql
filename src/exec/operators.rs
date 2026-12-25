@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use super::{EvalCtx, EvalValue, TriBool, convert, eval_truth, eval_value_to_string};
-use crate::ast::{Expr, ExprKind};
+use crate::ast::Expr;
 use crate::collation::{Coercibility, Collation, DerivedCollation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::types::{ColumnType, DecimalVal, parse_date_str, parse_datetime_str, parse_time_str};
@@ -110,7 +110,7 @@ impl Operator {
     /// Whether operands of which `binary` says that they are binary strings are taken byte by
     /// byte. A hexadecimal literal is a number unless the other operand is a binary string.
     fn takes_bytes(self, exprs: &[Expr<'_>], binary: impl Fn(usize) -> bool) -> bool {
-        let is_literal = |i: usize| matches!(exprs[i].kind, ExprKind::HexLit(_));
+        let is_literal = |i: usize| super::functions::is_number_literal(&exprs[i]);
         match self {
             Self::BitAnd | Self::BitOr | Self::BitXor => {
                 binary(0) && binary(1) && !(is_literal(0) && is_literal(1))
@@ -173,7 +173,10 @@ impl Operator {
             | Self::ShiftLeft
             | Self::ShiftRight => (ColumnType::BigIntUnsigned, not_null),
             Self::IntDivide => {
-                let unsigned = args.iter().any(|&(t, _)| super::is_unsigned_type(t));
+                let unsigned = args
+                    .iter()
+                    .zip(exprs)
+                    .any(|(&(t, _), e)| super::decimal_type::is_unsigned(e, t));
                 let out = if unsigned {
                     ColumnType::BigIntUnsigned
                 } else {
@@ -377,7 +380,7 @@ fn bits(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<u64, SqlE
         EvalValue::Set { bits, .. } => *bits,
         EvalValue::Float(f) => (f.round_ties_even() as i64) as u64,
         EvalValue::Float32(f) => (f.round_ties_even() as i64) as u64,
-        EvalValue::Decimal(d) => signed(round_decimal(*d)),
+        EvalValue::Decimal(d) => d.to_bits(),
         EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
             signed(temporal_number(value))
         }
@@ -409,17 +412,6 @@ fn bits(value: &EvalValue<'_>, ctx: EvalCtx<'_>, span: Span) -> Result<u64, SqlE
             signed(n)
         }
     })
-}
-
-/// Half away from zero.
-fn round_decimal(d: DecimalVal) -> i128 {
-    let scale = 10i128.pow(u32::from(d.scale()));
-    let (whole, rest) = (d.unscaled() / scale, d.unscaled() % scale);
-    if rest.unsigned_abs() >= (scale.unsigned_abs()).div_ceil(2) && d.scale() > 0 {
-        whole + rest.signum()
-    } else {
-        whole
-    }
 }
 
 fn shift(value: u64, by: u64, left: bool) -> u64 {
@@ -467,7 +459,7 @@ fn int_divide(
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<EvalValue<'static>, SqlError> {
-    let unsigned = matches!(left, EvalValue::UInt(_)) || matches!(right, EvalValue::UInt(_));
+    let unsigned = left.is_unsigned() || right.is_unsigned();
     let range_error = || {
         let kind = if unsigned {
             "BIGINT UNSIGNED"
@@ -489,17 +481,11 @@ fn int_divide(
         q as i128
     } else {
         let (a, b) = (as_decimal(left, ctx, span)?, as_decimal(right, ctx, span)?);
-        if b.unscaled() == 0 {
-            return Ok(EvalValue::Null);
+        match a.div_whole(b) {
+            Ok(Some(quotient)) => quotient.to_i128_truncated(),
+            Ok(None) => return Ok(EvalValue::Null),
+            Err(_) => return Err(range_error()),
         }
-        let scale = a.scale().max(b.scale());
-        let align = |d: DecimalVal| {
-            10i128
-                .checked_pow(u32::from(scale - d.scale()))
-                .and_then(|f| d.unscaled().checked_mul(f))
-                .ok_or_else(range_error)
-        };
-        align(a)?.checked_div(align(b)?).ok_or_else(range_error)?
     };
     if unsigned {
         u64::try_from(quotient)

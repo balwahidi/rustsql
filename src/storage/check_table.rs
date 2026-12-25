@@ -4,6 +4,7 @@
 use ring::digest::{Context, SHA256};
 
 use super::*;
+use crate::catalog::OLD_PRIMARY;
 use crate::fulltext::FtKvWriter;
 
 /// The entries of an index in any order: their number and the sum of their hashes. Two indexes
@@ -86,21 +87,22 @@ impl FtKvWriter for Words {
     }
 }
 
-/// Returns the index that does not hold what the rows ask for, if there is one. The keys of
-/// `skipped` indexes are not looked at.
+/// Returns the index that does not hold what the rows ask for, if there is one. The `skipped`
+/// indexes, by position or [`OLD_PRIMARY`], are not looked at.
 fn compare_indexes<P: PageAccess + ?Sized>(
     pager: &mut P,
     entry: &CatalogEntry,
-    skipped: &dyn Fn(&IndexDef) -> bool,
+    skipped: &[usize],
     visited: &mut dyn FnMut() -> Result<(), StorageError>,
 ) -> Result<Option<String>, StorageError> {
     let schema = &entry.schema;
     let has_row_ids = entry.layout_mode == TableLayoutMode::RowId;
-    let has_pk_map = entry.pk_index_root_page != INVALID_PAGE_ID;
+    let has_pk_map = entry.pk_index_root_page != INVALID_PAGE_ID && !skipped.contains(&OLD_PRIMARY);
     let mut pk_map = Entries::default();
     let mut indexes: Vec<(&IndexDef, Words)> = (schema.indexes.iter())
-        .filter(|&index| !skipped(index))
-        .map(|index| (index, Words::default()))
+        .enumerate()
+        .filter(|(position, _)| !skipped.contains(position))
+        .map(|(_, index)| (index, Words::default()))
         .collect();
     let visit = |primary_key: &[u8], bytes: &[u8]| {
         visited()?;
@@ -116,8 +118,8 @@ fn compare_indexes<P: PageAccess + ?Sized>(
         }
         for (index, words) in &mut indexes {
             if index.is_fulltext() {
-                let accents = fulltext::ignores_accents(schema, index);
-                fulltext::insert_doc(words, index, accents, primary_key, &row)?;
+                let collation = fulltext::word_collation(schema, index);
+                fulltext::insert_doc(words, index, collation, primary_key, &row)?;
             } else {
                 let (key, _, _) = build_secondary_index_key_for_def(
                     entry.layout_mode,
@@ -184,17 +186,15 @@ impl PersistentStore {
             }
             Ok(())
         };
-        compare_indexes(&mut pager, &entry, &|_| false, &mut visited)
+        compare_indexes(&mut pager, &entry, &[], &mut visited)
     }
 
     /// Compares the indexes of every table with its rows, after [`Self::verify_integrity`]. Keys
     /// that an older build computed are left out: they are made again at the next start.
     pub(crate) fn compare_all_indexes(&mut self) -> Result<(), StorageError> {
-        let old_keys = self.has_old_index_keys();
         for (key, entry) in self.entries.iter() {
-            let skipped = |index: &IndexDef| old_keys && is_computed(&entry.schema, index);
-            if let Some(problem) =
-                compare_indexes(&mut self.pager, entry, &skipped, &mut || Ok(()))?
+            let skipped = entry.schema.old_keys();
+            if let Some(problem) = compare_indexes(&mut self.pager, entry, skipped, &mut || Ok(()))?
             {
                 let table = format_storage_key_for_stats(key);
                 return Err(StorageError::CorruptPage {

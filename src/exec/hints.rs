@@ -1,22 +1,15 @@
 //! `USE`, `FORCE` and `IGNORE INDEX` of a table: which keys the planner may not use.
 
+use super::BoundTable;
 use super::stored_exprs::{index_prints_times, index_varies};
-use super::{BoundTable, QueryStore};
 use crate::ast::{IndexHintKind, IndexHintScope, TableRef};
-use crate::catalog::{IndexDef, TableSchema};
 use crate::error::{ErrorCategory, SqlError};
-use crate::storage::is_computed;
 
 /// The primary key in [`BoundTable::banned_access`] and [`BoundTable::banned_order`].
 pub(super) const PRIMARY: usize = usize::MAX;
 
-pub(super) fn apply(
-    bt: &mut BoundTable,
-    tref: &TableRef<'_>,
-    store: &QueryStore<'_>,
-) -> Result<(), SqlError> {
+pub(super) fn apply(bt: &mut BoundTable, tref: &TableRef<'_>) -> Result<(), SqlError> {
     ban_varying(bt);
-    ban_old_keys(bt, store);
     let hints = &tref.index_hints;
     if hints.is_empty() {
         return Ok(());
@@ -85,26 +78,18 @@ pub(super) fn apply(
     Ok(())
 }
 
-/// Bans the indexes that do not hold the values this session computes.
+/// Bans the indexes that do not hold the values this session computes, and those that do not find all
+/// rows.
 pub(super) fn ban_varying(bt: &mut BoundTable) {
-    ban(bt, &|schema, index| {
-        index_varies(schema, index) || index_prints_times(schema, index)
-    });
-}
-
-/// On a replica, bans the indexes whose keys an older build computed, until those that its primary
-/// builds again have arrived.
-fn ban_old_keys(bt: &mut BoundTable, store: &QueryStore<'_>) {
-    if let QueryStore::Persistent { store, .. } = store
-        && store.has_old_index_keys()
-    {
-        ban(bt, &is_computed);
+    if !bt.schema.has_usable_pk() {
+        bt.banned_access.push(PRIMARY);
+        bt.banned_order.push(PRIMARY);
     }
-}
-
-fn ban(bt: &mut BoundTable, is_banned: &dyn Fn(&TableSchema, &IndexDef) -> bool) {
     for (position, index) in bt.schema.indexes.iter().enumerate() {
-        if is_banned(&bt.schema, index) {
+        if index_varies(&bt.schema, index)
+            || index_prints_times(&bt.schema, index)
+            || bt.schema.old_keys().contains(&position)
+        {
             bt.banned_access.push(position);
             bt.banned_order.push(position);
         }

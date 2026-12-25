@@ -48,14 +48,12 @@ pub(super) fn state(
         });
     }
     Some(match v {
-        EvalValue::Bytes(b) if !matches!(arg.kind, ExprKind::HexLit(_) | ExprKind::BitLit(..)) => {
-            Stat::ByteBits(b.to_vec())
-        }
+        EvalValue::Bytes(b) if !functions::is_number_literal(arg) => Stat::ByteBits(b.to_vec()),
         EvalValue::Bytes(b) => Stat::Bits(b.iter().fold(0, |acc, &b| acc << 8 | u64::from(b))),
         EvalValue::Int(n) => Stat::Bits(*n as u64),
         EvalValue::UInt(n) => Stat::Bits(*n),
         EvalValue::Bit { value, .. } => Stat::Bits(*value),
-        EvalValue::Decimal(d) => Stat::Bits(d.to_i128_rounded() as u64),
+        EvalValue::Decimal(d) => Stat::Bits(d.to_bits()),
         v => Stat::Bits(functions::double_of(arg, v, ctx).round_ties_even() as i128 as u64),
     })
 }
@@ -175,6 +173,7 @@ pub(super) fn over_frames(
     inputs: &[Vec<EvalValue<'static>>],
     bounds: &[Option<(usize, usize)>],
     width: Option<u32>,
+    scope: Option<&QueryScope>,
     ctx: EvalCtx<'_>,
 ) -> Result<Vec<Value>, SqlError> {
     let span = args.first().map_or(Span::new(0, 0, 1, 1), |a| a.span);
@@ -220,6 +219,7 @@ pub(super) fn over_frames(
     }
     // A document of every frame: the work is the size of the result, as in MySQL.
     let object = func == AggFunc::JsonObjectAgg;
+    let binary_type = json_value::BinaryType::of(&args[usize::from(object)], scope);
     let mut values = Vec::with_capacity(inputs.len());
     for row in inputs {
         values.push(if object {
@@ -228,10 +228,13 @@ pub(super) fn over_frames(
             }
             (
                 eval_value_to_string(&row[0]),
-                eval_to_json_value(&row[1], args[1].span)?,
+                json_value::of_typed(&row[1], binary_type, args[1].span)?,
             )
         } else {
-            (String::new(), eval_to_json_value(&row[0], span)?)
+            (
+                String::new(),
+                json_value::of_typed(&row[0], binary_type, span)?,
+            )
         });
     }
     let mut work = 0usize;

@@ -3582,7 +3582,7 @@ struct RawTxFrame {
 
 enum StandbySessionError {
     Transient(String),
-    /// Goes away once the primary is upgraded.
+    /// Goes away once the other side is upgraded.
     OtherBuild(String),
     Fatal(String),
 }

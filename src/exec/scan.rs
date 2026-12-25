@@ -1050,10 +1050,14 @@ enum Node<'e> {
         fsp: u8,
         is_binary: bool,
     },
+    /// A date and time with this many fraction digits as a number.
+    TimeNumber(Box<Node<'e>>, u8),
+    /// The integers of a `ZEROFILL` column as strings with this many digits.
+    ZeroFilled(Box<Node<'e>>, u8),
     /// An operand whose string is read as a number.
     Number(&'e Expr<'e>, Box<Node<'e>>),
     /// An `IF` or `CASE` whose number depends on the chosen branch.
-    InterpretedNumber(&'e Expr<'e>),
+    InterpretedNumber(&'e Expr<'e>, choices::Use),
     Interpreted(&'e Expr<'e>),
 }
 
@@ -1105,6 +1109,18 @@ impl<'r> functions::CompiledArgs<'r> for RowArgs<'r, '_, '_, '_> {
         self.env.outer
     }
 
+    fn zerofill(&self, i: usize) -> Option<u8> {
+        match self.call.args[i] {
+            Node::Column(column) => zerofill::of_column(self.env.scope, column),
+            _ => zerofill::width(
+                &self.call.exprs[i],
+                Some(self.env.scope),
+                None,
+                self.env.outer,
+            ),
+        }
+    }
+
     fn result_type(&self, first: usize, digits: Digits) -> Result<CommonType, SqlError> {
         let Env {
             scope,
@@ -1140,7 +1156,12 @@ enum IntNode {
     },
     Abs(Box<IntNode>),
     /// `+`, `-`, `*` or `%`.
-    Arith(BinaryOp, Box<(IntNode, IntNode)>),
+    Arith {
+        op: BinaryOp,
+        operands: Box<(IntNode, IntNode)>,
+        /// Whether a result below zero is an error, which the general form reports.
+        unsigned: bool,
+    },
 }
 
 /// A value that an [`IntNode`] cannot work with: an overflow, a large unsigned number or something
@@ -1148,6 +1169,16 @@ enum IntNode {
 struct NotInt;
 
 impl IntNode {
+    /// Whether the result is a `BIGINT UNSIGNED`. A column with a value that is one is [`NotInt`].
+    const fn is_unsigned(&self) -> bool {
+        match self {
+            Self::DatePart(part, _) => matches!(part, DatePart::Year),
+            Self::Abs(operand) => operand.is_unsigned(),
+            Self::Arith { unsigned, .. } => *unsigned,
+            _ => false,
+        }
+    }
+
     fn eval(&self, row: &RowRef<'_>) -> Result<Option<i64>, NotInt> {
         match self {
             Self::Const(n) => Ok(Some(*n)),
@@ -1170,7 +1201,11 @@ impl IntNode {
                 Some(n) => n.checked_abs().map(Some).ok_or(NotInt),
                 None => Ok(None),
             },
-            Self::Arith(op, operands) => {
+            Self::Arith {
+                op,
+                operands,
+                unsigned,
+            } => {
                 let (Some(l), Some(r)) = (operands.0.eval(row)?, operands.1.eval(row)?) else {
                     return Ok(None);
                 };
@@ -1182,7 +1217,10 @@ impl IntNode {
                     BinaryOp::Mod => l.checked_rem(r),
                     _ => None,
                 };
-                result.map(Some).ok_or(NotInt)
+                result
+                    .filter(|&n| n >= 0 || !unsigned)
+                    .map(Some)
+                    .ok_or(NotInt)
             }
         }
     }
@@ -1380,9 +1418,13 @@ impl<'e> Node<'e> {
                     _ => eval_modulo(left, right, env.ctx, *span),
                 }
             }
-            Self::Unary(expr, operand, node) => {
-                apply_to_operand(expr, operand, node.eval(row, env)?, env.ctx)
-            }
+            Self::Unary(expr, operand, node) => apply_to_operand(
+                expr,
+                operand,
+                node.eval(row, env)?,
+                Some(env.scope),
+                env.ctx,
+            ),
             Self::Case {
                 whens,
                 otherwise,
@@ -1402,6 +1444,7 @@ impl<'e> Node<'e> {
                 Ok(result.convert(value))
             }
             Self::Int(int, general) => match int.eval(row) {
+                Ok(Some(n)) if int.is_unsigned() => Ok(EvalValue::UInt(n as u64)),
                 Ok(Some(n)) => Ok(EvalValue::Int(n.into())),
                 Ok(None) => Ok(EvalValue::Null),
                 Err(NotInt) => general.eval(row, env),
@@ -1440,15 +1483,17 @@ impl<'e> Node<'e> {
                 fsp,
                 is_binary,
             } => Ok(time_as_text(node.eval(row, env)?, *fsp, *is_binary)),
+            Self::TimeNumber(node, fsp) => Ok(exact_time::number(node.eval(row, env)?, *fsp)),
+            Self::ZeroFilled(node, width) => Ok(zerofill::fill(node.eval(row, env)?, *width)),
             Self::Number(expr, node) => Ok(convert::operand_number(expr, node.eval(row, env)?)),
             Self::Bool(pred) => Ok(match pred.eval(row, env)? {
                 TriBool::True => EvalValue::Bool(true),
                 TriBool::False => EvalValue::Bool(false),
                 TriBool::Unknown => EvalValue::Null,
             }),
-            Self::InterpretedNumber(expr) => {
+            Self::InterpretedNumber(expr, what_for) => {
                 choices::Row::of_group(Some(env.scope), row.decoded()?, env.ctx, env.params)
-                    .number(expr, None)
+                    .number_for(*what_for, expr, None)
             }
             Self::Interpreted(expr) => eval_expr_with_upsert(
                 expr,
@@ -1626,8 +1671,8 @@ impl Pred<'_> {
     }
 }
 
-/// The node of an operand that is computed with, where a hexadecimal literal is a number.
-fn numeric_node<'e>(expr: &'e Expr<'e>, node: Node<'e>) -> Node<'e> {
+/// The node of a value whose string may be a number of its own, see [`convert::own_number`].
+fn own_number_node<'e>(expr: &'e Expr<'e>, node: Node<'e>) -> Node<'e> {
     match node {
         Node::Const(value) => Node::Const(convert::operand_number(expr, value)),
         node if convert::is_own_number(expr) => Node::Number(expr, Box::new(node)),
@@ -1693,7 +1738,7 @@ pub(super) fn for_each_operand<'e>(expr: &'e Expr<'e>, f: &mut dyn FnMut(&'e Exp
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
-        | ExprKind::BitLit(..)
+        | ExprKind::BitLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -1804,6 +1849,29 @@ fn is_string_type(col: ColumnType) -> bool {
 }
 
 /// Whether `test` holds for `expr` or anything in it, not counting subqueries.
+pub(super) fn varies(expr: &Expr<'_>) -> bool {
+    expr_any(expr, &|kind| {
+        matches!(
+            kind,
+            ExprKind::Column { .. }
+                | ExprKind::UserVar(_)
+                | ExprKind::AssignUserVar { .. }
+                | ExprKind::Aggregate { .. }
+                | ExprKind::GroupConcat { .. }
+                | ExprKind::Window { .. }
+                | ExprKind::ScalarSubquery(_)
+                | ExprKind::Exists { .. }
+                | ExprKind::InSubquery { .. }
+                | ExprKind::QuantifiedSubquery { .. }
+                | ExprKind::DefaultVal
+                | ExprKind::SelectRef(_)
+                // Needs the index, not only the row.
+                | ExprKind::MatchAgainst { .. }
+        ) || matches!(kind, ExprKind::FuncCall { name, args }
+            if functions::is_volatile(name, args.len()))
+    })
+}
+
 pub(super) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) -> bool {
     let mut found = test(&expr.kind);
     if !found {
@@ -1966,27 +2034,7 @@ impl<'c> Compiler<'c> {
 
     /// The value of an expression that is the same for every row.
     fn constant(&self, expr: &Expr<'_>) -> Option<EvalValue<'static>> {
-        let varies = expr_any(expr, &|kind| {
-            matches!(
-                kind,
-                ExprKind::Column { .. }
-                    | ExprKind::UserVar(_)
-                    | ExprKind::AssignUserVar { .. }
-                    | ExprKind::Aggregate { .. }
-                    | ExprKind::GroupConcat { .. }
-                    | ExprKind::Window { .. }
-                    | ExprKind::ScalarSubquery(_)
-                    | ExprKind::Exists { .. }
-                    | ExprKind::InSubquery { .. }
-                    | ExprKind::QuantifiedSubquery { .. }
-                    | ExprKind::DefaultVal
-                    | ExprKind::SelectRef(_)
-                    // Needs the index, not only the row.
-                    | ExprKind::MatchAgainst { .. }
-            ) || matches!(kind, ExprKind::FuncCall { name, args }
-                if functions::is_volatile(name, args.len()))
-        });
-        if varies {
+        if varies(expr) {
             return None;
         }
         eval_expr_with_upsert(
@@ -2009,12 +2057,18 @@ impl<'c> Compiler<'c> {
         Node::Interpreted(expr)
     }
 
-    /// The node of an operand that is computed with. `is_general` leaves out the form for integers.
-    fn number_node<'e>(&self, expr: &'e Expr<'e>, is_general: bool) -> Option<Node<'e>> {
+    /// The node of an expression where a number is expected. `is_general` leaves out the form for
+    /// integers.
+    fn number_node<'e>(
+        &self,
+        expr: &'e Expr<'e>,
+        what_for: choices::Use,
+        is_general: bool,
+    ) -> Option<Node<'e>> {
         if self.depends_on_use(expr) {
             return self.needs_only_the_row(expr).then(|| {
                 self.interprets.set(true);
-                Node::InterpretedNumber(expr)
+                Node::InterpretedNumber(expr, what_for)
             });
         }
         let node = if is_general {
@@ -2022,7 +2076,10 @@ impl<'c> Compiler<'c> {
         } else {
             self.node(expr)?
         };
-        Some(numeric_node(expr, node))
+        Some(match what_for {
+            choices::Use::Compute => self.numeric_node(expr, node),
+            choices::Use::Read => own_number_node(expr, node),
+        })
     }
 
     /// Whether an expression gives another number than its value does.
@@ -2117,8 +2174,12 @@ impl<'c> Compiler<'c> {
                 right,
                 ..
             } => {
-                let operands = (self.int_node(left)?, self.int_node(right)?);
-                Some(IntNode::Arith(*op, Box::new(operands)))
+                let (left, right) = (self.int_node(left)?, self.int_node(right)?);
+                Some(IntNode::Arith {
+                    op: *op,
+                    unsigned: left.is_unsigned() || *op != BinaryOp::Mod && right.is_unsigned(),
+                    operands: Box::new((left, right)),
+                })
             }
             Node::Call(call) => {
                 if let Some(int) = self.int_call(call) {
@@ -2220,8 +2281,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Arith {
                 op: *op,
-                left: Box::new(self.number_node(left, true)?),
-                right: Box::new(self.number_node(right, true)?),
+                left: Box::new(self.number_node(left, choices::Use::Compute, true)?),
+                right: Box::new(self.number_node(right, choices::Use::Compute, true)?),
                 span: expr.span,
             }),
             ExprKind::Binary {
@@ -2230,8 +2291,8 @@ impl<'c> Compiler<'c> {
                 right,
             } => Some(Node::Divide {
                 op: *op,
-                left: Box::new(self.number_node(left, false)?),
-                right: Box::new(self.number_node(right, false)?),
+                left: Box::new(self.number_node(left, choices::Use::Compute, false)?),
+                right: Box::new(self.number_node(right, choices::Use::Compute, false)?),
                 span: expr.span,
             }),
             ExprKind::Collate { expr: operand, .. }
@@ -2271,13 +2332,13 @@ impl<'c> Compiler<'c> {
                 if Operator::from_name(name).is_some_and(Operator::is_compiled)
                     && matches!(args.len(), 1 | 2)
                     // What a hexadecimal literal is depends on the other operand.
-                    && !args.iter().any(|a| matches!(a.kind, ExprKind::HexLit(_))) =>
+                    && !args.iter().any(functions::is_number_literal) =>
             {
                 Some(Node::Operator {
                     op: Operator::from_name(name)?,
                     args: args
                         .iter()
-                        .map(|a| self.number_node(a, true))
+                        .map(|a| self.number_node(a, choices::Use::Compute, true))
                         .collect::<Option<_>>()?,
                     span: expr.span,
                 })
@@ -2314,7 +2375,10 @@ impl<'c> Compiler<'c> {
                         .iter()
                         .map(|(when, then)| {
                             let when = if can_be_json(when) {
-                                Pred::BranchTruth(self.number_node(when, false)?, when.span)
+                                Pred::BranchTruth(
+                                    self.number_node(when, choices::Use::Read, false)?,
+                                    when.span,
+                                )
                             } else {
                                 self.pred(when)?
                             };
@@ -2359,6 +2423,12 @@ impl<'c> Compiler<'c> {
 
     /// `node`, which computes `expr`, for a place that reads a string, see [`as_string_operand`].
     fn string_operand<'e>(&self, expr: &Expr<'_>, node: Node<'e>, is_binary: bool) -> Node<'e> {
+        if let Some(width) = zerofill::width(expr, Some(self.env.scope), None, self.env.outer) {
+            return match node {
+                Node::Const(value) => Node::Const(zerofill::fill(value, width)),
+                node => Node::ZeroFilled(Box::new(node), width),
+            };
+        }
         let is_other_column = matches!(
             self.column_type(&node),
             Some(t) if !matches!(t, ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time)
@@ -2392,6 +2462,41 @@ impl<'c> Compiler<'c> {
         }
     }
 
+    /// `node`, which computes `expr`, as an operand of arithmetic or of a sum.
+    fn numeric_node<'e>(&self, expr: &'e Expr<'e>, node: Node<'e>) -> Node<'e> {
+        let is_number = match &node {
+            Node::Column(_) => self.column_type(&node).is_some_and(|t| {
+                !matches!(
+                    t,
+                    ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+                )
+            }),
+            Node::Arith { .. } | Node::Divide { .. } | Node::Int(..) => true,
+            _ => false,
+        };
+        if is_number {
+            return node;
+        }
+        let outer = self.env.outer.map(OuterScope::Ctx);
+        let fsp = infer_expr_temporal_fsp(
+            expr,
+            Some(self.env.scope),
+            None,
+            None,
+            outer.as_ref(),
+            None,
+            Some(self.env.ctx),
+            self.env.params,
+            0,
+        );
+        match own_number_node(expr, node) {
+            Node::Const(value) => Node::Const(exact_time::number(value, fsp)),
+            // Without digits, the value is the same number later.
+            node if fsp == 0 => node,
+            node => Node::TimeNumber(Box::new(node), fsp),
+        }
+    }
+
     /// `node`, which computes the branch `expr` of a `CASE` or the like with this result.
     fn branch<'e>(&self, expr: &Expr<'_>, node: Node<'e>, result: CommonType) -> Node<'e> {
         match result {
@@ -2412,7 +2517,7 @@ impl<'c> Compiler<'c> {
             .map(|(i, e)| {
                 let is_number = computes || i == 0 && matches!(func, ScalarFunc::If);
                 match is_number && self.depends_on_use(e) {
-                    true => self.number_node(e, false),
+                    true => self.number_node(e, choices::Use::Read, false),
                     false => self.node(e),
                 }
             })
@@ -2434,7 +2539,10 @@ impl<'c> Compiler<'c> {
             return None;
         }
         if self.depends_on_use(expr) {
-            return Some(Pred::Truth(self.number_node(expr, false)?, expr.span));
+            return Some(Pred::Truth(
+                self.number_node(expr, choices::Use::Read, false)?,
+                expr.span,
+            ));
         }
         if let Some(value) = self.constant(expr) {
             let value = convert::operand_number(expr, value);
@@ -2718,7 +2826,7 @@ impl<'c> Compiler<'c> {
             // `node` calls back for the kinds above, so none of them may end up here.
             _ => match self.node(expr)? {
                 Node::Interpreted(_) => Some(self.interpreted_pred(expr)),
-                node => Some(Pred::Truth(numeric_node(expr, node), expr.span)),
+                node => Some(Pred::Truth(own_number_node(expr, node), expr.span)),
             },
         }
     }
@@ -3085,7 +3193,7 @@ impl<'e> GroupPlan<'e> {
                         if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::Stat(_))
                             && compiler.depends_on_use(arg)
                         {
-                            let node = compiler.number_node(arg, false)?;
+                            let node = compiler.number_node(arg, choices::Use::Compute, false)?;
                             return Some(Aggregate {
                                 func: *func,
                                 distinct: *distinct,
@@ -3094,13 +3202,10 @@ impl<'e> GroupPlan<'e> {
                                 expr,
                             });
                         }
-                        let node = compiler.node(arg)?;
-                        let node = match func {
-                            AggFunc::Sum | AggFunc::Avg if convert::is_own_number(arg) => {
-                                numeric_node(arg, node)
-                            }
-                            _ => node,
-                        };
+                        let mut node = compiler.node(arg)?;
+                        if matches!(func, AggFunc::Sum | AggFunc::Avg) {
+                            node = compiler.numeric_node(arg, node);
+                        }
                         (Some(node), collation.collation)
                     }
                     _ => return None,
@@ -3200,6 +3305,32 @@ fn append_int(n: i128, out: &mut Vec<u8>) {
     out.extend_from_slice(&n.to_be_bytes()[16 - len..]);
 }
 
+/// Appends the digits before the point like [`append_int`], and those after it like
+/// [`append_fraction`].
+fn append_long(number: DecimalVal, out: &mut Vec<u8>) {
+    const ZERO: u8 = 0x80;
+    let (whole, words) = number.floor_and_digits();
+    if let Some(n) = whole.small() {
+        append_int(n, out);
+    } else {
+        let mut bytes = whole.to_wide_bytes();
+        bytes.reverse();
+        let sign = if whole.is_negative() { 0xFF } else { 0 };
+        let digits = &bytes[bytes.iter().take_while(|&&b| b == sign).count()..];
+        let len = digits.len() as u8;
+        out.push(if whole.is_negative() {
+            ZERO - 1 - len
+        } else {
+            ZERO + len
+        });
+        out.extend_from_slice(digits);
+    }
+    for (i, word) in words.iter().enumerate() {
+        let more = i + 1 < words.len();
+        out.extend_from_slice(&(word << 1 | u32::from(more)).to_be_bytes());
+    }
+}
+
 /// Appends the digits after the point, `fraction` of `10^scale`: nine at a time, each time with a
 /// bit that says whether there are others than zeros to follow.
 fn append_fraction(mut fraction: u128, scale: u8, out: &mut Vec<u8>) {
@@ -3277,7 +3408,11 @@ pub(super) fn append_key(
             // Quotients are compared as they are shown.
             let d = d.rounded();
             let scale = d.scale();
-            let (whole, fraction) = match (i64::try_from(d.unscaled()), scale) {
+            let Some(n) = d.small().filter(|_| scale <= 38) else {
+                append_long(d, out);
+                return true;
+            };
+            let (whole, fraction) = match (i64::try_from(n), scale) {
                 (Ok(n), 0..=18) => {
                     let unit = 10i64.pow(u32::from(scale));
                     let (whole, fraction) = (n.div_euclid(unit), n.rem_euclid(unit));
@@ -3285,7 +3420,6 @@ pub(super) fn append_key(
                 }
                 _ => {
                     let unit = pow10_i128(scale);
-                    let n = d.unscaled();
                     (n.div_euclid(unit), n.rem_euclid(unit).unsigned_abs())
                 }
             };
@@ -3504,10 +3638,10 @@ impl<'p, 'e> Groups<'p, 'e> {
             match acc {
                 Accumulator::Count(n) => *n += 1,
                 Accumulator::Sum(sum) => {
-                    sum.add_eval(&value, "SUM", env.ctx, aggregate.expr.span)?;
+                    sum.add_eval(&value, env.ctx, aggregate.expr.span)?;
                 }
                 Accumulator::Avg(sum, n) => {
-                    if sum.add_eval(&value, "AVG", env.ctx, aggregate.expr.span)? {
+                    if sum.add_eval(&value, env.ctx, aggregate.expr.span)? {
                         *n += 1;
                     }
                 }

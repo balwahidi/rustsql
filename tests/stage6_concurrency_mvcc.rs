@@ -214,7 +214,7 @@ fn query_single_i32(sess: &mut Session, sql: &str) -> i32 {
         Value::Int(v) => v,
         Value::BigInt(v) => v as i32,
         // `SUM` of integers is `DECIMAL`.
-        Value::Decimal(d) if d.scale() == 0 => d.unscaled() as i32,
+        Value::Decimal(d) if d.scale() == 0 => d.to_i128_exact().unwrap() as i32,
         ref other => panic!("expected int value for {sql}, got {other:?}"),
     }
 }

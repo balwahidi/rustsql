@@ -23,7 +23,7 @@ const INDEX_KEY_REVISION: usize = CATALOG_SECTIONS + 2;
 const FITS: u8 = 0;
 const NEWER_PROTOCOL: u8 = 1;
 const NEWER_CATALOG: u8 = 2;
-const OLDER_INDEX_KEYS: u8 = 3;
+const OTHER_INDEX_KEYS: u8 = 3;
 
 /// Listens before the primary, and makes it look like another build. Returns the port.
 fn play_other_builds(primary: u16, build: Arc<AtomicU8>) -> u16 {
@@ -41,7 +41,7 @@ fn play_other_builds(primary: u16, build: Arc<AtomicU8>) -> u16 {
             match build.load(Ordering::SeqCst) {
                 NEWER_PROTOCOL => hello[PROTOCOL] += 1,
                 NEWER_CATALOG => hello[CATALOG_SECTIONS + 1] |= 0x40,
-                OLDER_INDEX_KEYS => hello[INDEX_KEY_REVISION] -= 1,
+                OTHER_INDEX_KEYS => hello[INDEX_KEY_REVISION] += 1,
                 _ => {}
             }
             replica.write_all(&header).unwrap();
@@ -177,8 +177,8 @@ fn a_replica_of_another_build_says_which_side_to_upgrade_and_goes_on_later() {
             ],
         ),
         (
-            OLDER_INDEX_KEYS,
-            ["indexes on expressions", "upgrade the primary"],
+            OTHER_INDEX_KEYS,
+            ["indexes on expressions", "upgrade the replica"],
         ),
     ] {
         build.store(other, Ordering::SeqCst);

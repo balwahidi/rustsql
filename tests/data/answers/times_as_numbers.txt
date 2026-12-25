@@ -1,0 +1,45 @@
+# Times and texts as numbers, and numbers read from texts.
+SET timestamp = 1704164645.5
+CREATE TABLE n(id INT PRIMARY KEY AUTO_INCREMENT, i INT, de DECIMAL(5,2), f DOUBLE, y YEAR, b TINYINT, bu BIGINT UNSIGNED)
+INSERT INTO n(i) VALUES('12x')
+! 1265 01000 Data truncated for column 'i' at row 1
+INSERT INTO n(i) VALUES('x')
+! 1366 HY000 Incorrect integer value: 'x' for column 'i' at row 1
+INSERT INTO n(i) VALUES('')
+! 1366 HY000 Incorrect integer value: '' for column 'i' at row 1
+INSERT INTO n(i) VALUES(' 12 ')
+INSERT INTO n(i) VALUES('12 x')
+! 1265 01000 Data truncated for column 'i' at row 1
+INSERT INTO n(i) VALUES('1.5x')
+! 1265 01000 Data truncated for column 'i' at row 1
+INSERT INTO n(i) VALUES('1e2x')
+! 1265 01000 Data truncated for column 'i' at row 1
+INSERT INTO n(i) VALUES('.5')
+INSERT INTO n(i) VALUES('-')
+! 1366 HY000 Incorrect integer value: '-' for column 'i' at row 1
+INSERT INTO n(i) VALUES('99999999999999999999')
+! 1264 22003 Out of range value for column 'i' at row 1
+INSERT INTO n(de) VALUES('12x')
+! 1366 HY000 Incorrect decimal value: '12x' for column 'de' at row 1
+INSERT INTO n(de) VALUES('x')
+! 1366 HY000 Incorrect decimal value: 'x' for column 'de' at row 1
+INSERT INTO n(de) VALUES('')
+! 1366 HY000 Incorrect decimal value: '' for column 'de' at row 1
+INSERT INTO n(f) VALUES('12x')
+! 1265 01000 Data truncated for column 'f' at row 1
+INSERT INTO n(f) VALUES('x')
+! 1265 01000 Data truncated for column 'f' at row 1
+INSERT INTO n(f) VALUES('')
+! 1265 01000 Data truncated for column 'f' at row 1
+SELECT * FROM n
+= 1 | 12 | NULL | NULL | NULL | NULL | NULL
+= 2 | 1 | NULL | NULL | NULL | NULL | NULL
+CREATE TABLE tt(t2 TIME(2), d3 DATETIME(3), d0 DATETIME, t0 TIME, da DATE)
+INSERT INTO tt VALUES('10:11:12.5','2024-01-02 03:04:05.5','2024-01-02 03:04:05','10:11:12','2024-01-02')
+SELECT SUM(t2), AVG(t2), SUM(d3), MAX(t2)+0, SUM(t0), AVG(t0), SUM(da), AVG(da), MIN(d3)+0 FROM tt
+= 101112.50 | 101112.500000 | 20240102030405.500 | 101112.50 | 101112 | 101112.0000 | 20240102 | 20240102.0000 | 20240102030405.500
+SELECT CAST(t2 AS DECIMAL(20,6)), CAST(t2 AS SIGNED), CAST(t2 AS DOUBLE), GREATEST(t2,1), COALESCE(t2,0)+0, IF(1,t2,t0)+0, IFNULL(t2,1)+0 FROM tt
+= 101112.500000 | 101113 | 101112.5 | 10:11:12.50 | 10 | 101112.50 | 10
+SELECT (SELECT t2 FROM tt)+0, x+0 FROM (SELECT t2 x FROM tt) q
+= 101112.50 | 101112.50
+CREATE TABLE ttc AS SELECT t2+0 a, d3*1 b, -t2 c, SUM(t2) OVER () d, AVG(d3) OVER () e FROM tt

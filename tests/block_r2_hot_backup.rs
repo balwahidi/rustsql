@@ -100,7 +100,7 @@ fn query_i64(session: &mut Session, sql: &str) -> i64 {
         Value::Int(n) => i64::from(*n),
         Value::BigInt(n) => *n,
         Value::Decimal(d) if d.scale() == 0 => {
-            i64::try_from(d.unscaled()).expect("decimal fits i64")
+            i64::try_from(d.to_i128_exact().unwrap()).expect("decimal fits i64")
         }
         other => panic!("expected integer for `{sql}`, got {other:?}"),
     }

@@ -182,6 +182,8 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     reject_duplicates: bool,
+    /// Whether [`JsonValue::to_canonical_string`] wrote the text.
+    written: bool,
 }
 
 impl<'a> JsonParser<'a> {
@@ -191,6 +193,7 @@ impl<'a> JsonParser<'a> {
             bytes: src.as_bytes(),
             pos: 0,
             reject_duplicates: false,
+            written: false,
         }
     }
 
@@ -435,6 +438,13 @@ impl<'a> JsonParser<'a> {
         if !f.is_finite() {
             return Err(self.err("Number too big.", span));
         }
+        if self.written
+            && !raw.contains(['e', 'E'])
+            && was_decimal(raw, f)
+            && let Ok(d) = DecimalVal::parse_str(raw)
+        {
+            return Ok(JsonValue::Decimal(d));
+        }
         Ok(JsonValue::Double(normalize_f64(f)))
     }
 
@@ -512,12 +522,14 @@ fn parse_json_inner(
     raw: &str,
     span: Option<Span>,
     reject_duplicates: bool,
+    written: bool,
 ) -> Result<JsonValue, SqlError> {
     let mut parser = JsonParser {
         src: raw,
         bytes: raw.as_bytes(),
         pos: 0,
         reject_duplicates,
+        written,
     };
     let val = parser.parse_value(0, span)?;
     parser.skip_ws();
@@ -532,12 +544,32 @@ fn parse_json_inner(
 
 /// Strictly parses RFC 8259 JSON text, rejecting trailing characters and excess depth.
 pub fn parse_json(raw: &str, span: Option<Span>) -> Result<JsonValue, SqlError> {
-    parse_json_inner(raw, span, false)
+    parse_json_inner(raw, span, false, false)
+}
+
+/// Reads the text of a value of type `JSON`. In text that was written for a document, a number that
+/// is not written like a `DOUBLE` is a `DECIMAL`: `1.50`, or one with more digits than a `DOUBLE`
+/// has. A `DECIMAL` that a `DOUBLE` would be written like is read as one.
+pub fn parse_document(text: &str, span: Option<Span>) -> Result<JsonValue, SqlError> {
+    parse_json_inner(text, span, false, true)
+}
+
+/// Whether the number `raw` without an exponent, which is `f` as a `DOUBLE`, was a `DECIMAL`.
+fn was_decimal(raw: &str, f: f64) -> bool {
+    let digits = raw
+        .trim_start_matches(['-', '0', '.'])
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .count();
+    if digits <= 15 {
+        return raw.ends_with('0') && !raw.ends_with(".0");
+    }
+    JsonValue::Double(f).to_canonical_string() != raw
 }
 
 /// Strictly parses RFC 8259 JSON text while rejecting duplicate keys in every object.
 pub fn parse_json_no_duplicates(raw: &str) -> Result<JsonValue, String> {
-    parse_json_inner(raw, None, true).map_err(|e| e.message)
+    parse_json_inner(raw, None, true, false).map_err(|e| e.message)
 }
 
 /// Parses a single JSON string literal (starting and ending with `"`), returning the unescaped string.
@@ -730,7 +762,7 @@ pub fn json_compare(a: &JsonValue, b: &JsonValue) -> Ordering {
 
 /// Compares two canonical JSON strings using MySQL 8.4 JSON ordering semantics.
 pub fn json_compare_str(a: &str, b: &str) -> Ordering {
-    match (parse_json(a, None), parse_json(b, None)) {
+    match (parse_document(a, None), parse_document(b, None)) {
         (Ok(va), Ok(vb)) => json_compare(&va, &vb),
         _ => a.cmp(b),
     }
@@ -867,6 +899,7 @@ impl<'a> PathParser<'a> {
             bytes: self.bytes,
             pos: self.pos,
             reject_duplicates: false,
+            written: false,
         };
         let s = jp.parse_string(span).map_err(|_| self.err(span))?;
         self.pos = jp.pos;
