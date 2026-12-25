@@ -67,6 +67,9 @@ Transactions:
 - `ALTER TABLE` while a trigger of another session writes to the table could damage it, and sessions went on with the old definition of a table, a view or a trigger.
 - A dump of a table whose indexes on expressions came from connections with different collations gave them all the first one: a unique index then refused rows on import, or let equal ones in.
 - `import` of a file with a `DELIMITER` line removed the blanks at the ends of all its lines, also inside strings, and a line of a text that starts with the word `delimiter`; a script with `--continue-on-error` ran the end of a trigger with a `DECLARE ... HANDLER ... BEGIN` as statements of their own.
+- A write in a transaction finishes however many tables other sessions create and drop meanwhile.
+- `KILL QUERY` on a connection that runs nothing no longer hits its next statement, and it never stops a `COMMIT` or `ROLLBACK`.
+- `INSERT ... SELECT` with user variables into a table with triggers computes them before the triggers where MySQL does, and no longer reports 1052 for columns that are not ambiguous.
 
 Results. Several thousand expressions and random queries were compared with MySQL 8.4.10; among the errors found and fixed:
 - `UPDATE` and `DELETE` with `key = 'A' COLLATE utf8mb4_bin` changed rows with other letter cases.
