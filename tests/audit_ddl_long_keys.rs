@@ -674,3 +674,163 @@ fn a_shortened_key_does_not_widen_a_range() {
         }
     });
 }
+
+/// The end of a shortened key says nothing about the order of the texts, so neither the order nor the
+/// first rows of a `LIMIT` come from an index then.
+#[test]
+fn a_shortened_key_does_not_change_an_order() {
+    let long = |start: &str, end: &str| format!("{start}{}{end}", "\u{FDFA}".repeat(50));
+    let mut texts: Vec<String> = ["", "a", "ab", "b", "z"].map(str::to_owned).to_vec();
+    for start in ["", "a", "b"] {
+        // The first one is shorter than the others, which have a shortened key.
+        texts.push(format!("{start}{}", "\u{FDFA}".repeat(7)));
+        texts.push(format!("{start}{}zz", "\u{FDFA}".repeat(7)));
+        for end in ["", "a", "b", "c", "d", "e", "f"] {
+            texts.push(long(start, end));
+        }
+    }
+    let count = texts.len();
+    let statements = [
+        "SELECT n FROM t ORDER BY v",
+        "SELECT n FROM t ORDER BY v DESC",
+        "SELECT n, v FROM t ORDER BY v LIMIT 4",
+        "SELECT n FROM t ORDER BY v DESC LIMIT 7, 5",
+        "SELECT n FROM t WHERE v > 'a' ORDER BY v LIMIT 5",
+        "SELECT n FROM t WHERE v BETWEEN 'a' AND 'b' ORDER BY v DESC LIMIT 5",
+        "SELECT n FROM t WHERE v > 'a' ORDER BY v",
+        "SELECT n FROM t WHERE g = 1 ORDER BY v LIMIT 5",
+        "SELECT MIN(v), MAX(v) FROM t WHERE v > 'b'",
+        "SELECT MAX(v) FROM t WHERE v < 'b'",
+        "SELECT MIN(v) FROM t WHERE g = 1 AND v > 'ab'",
+        "SELECT DISTINCT v FROM t ORDER BY v LIMIT 9",
+        "SELECT v, COUNT(*) FROM t GROUP BY v ORDER BY v DESC LIMIT 9",
+        "SELECT x.n FROM t x JOIN plain y ON x.n = y.n ORDER BY x.v LIMIT 9",
+        "SELECT x.n FROM t x LEFT JOIN plain y ON x.n = y.n ORDER BY x.v DESC LIMIT 9",
+        "SELECT o.n, (SELECT i.n FROM t i WHERE i.v > o.v ORDER BY i.v LIMIT 1) FROM plain o \
+         ORDER BY o.n",
+        "SELECT n, ROW_NUMBER() OVER (ORDER BY v) FROM t ORDER BY n",
+        "SELECT n FROM t ORDER BY v LIMIT 9 FOR UPDATE",
+    ];
+    let compare = |s: &mut Session| {
+        for sql in statements {
+            let of = |table: &str, v: &str| {
+                sql.replace("FROM t ", &format!("FROM {table} "))
+                    .replace("BY v", &format!("BY {v}"))
+                    .replace("WHERE v", &format!("WHERE {v}"))
+            };
+            let expected = rows(s, &of("plain", "v"));
+            for (table, v) in [("p", "v"), ("k", "v"), ("g", "v"), ("e", "LOWER(v)")] {
+                // With `GROUP BY LOWER(v)` there is no `v` to select.
+                if table != "e" || !sql.contains("GROUP BY") && !sql.contains("DISTINCT") {
+                    assert_eq!(rows(s, &of(table, v)), expected, "{}", of(table, v));
+                }
+            }
+        }
+    };
+    on_each_backend("long_order", |s| {
+        let columns = "n INT, g INT, v VARCHAR(60) COLLATE utf8mb4_0900_ai_ci";
+        for (table, key) in [
+            ("p", ", PRIMARY KEY (v)"),
+            ("k", ", PRIMARY KEY (n), KEY (v)"),
+            ("g", ", KEY (g, v), KEY (v, n)"),
+            ("e", ", KEY ((LOWER(v)))"),
+            ("plain", ""),
+        ] {
+            run(s, &format!("CREATE TABLE {table} ({columns}{key})"));
+            for i in 0..count {
+                // Not in the order of the texts.
+                let n = i * 7 % count;
+                let sql = format!("INSERT INTO {table} VALUES ({n}, {n} % 2, '{}')", texts[n]);
+                run(s, &sql);
+            }
+        }
+        // As MySQL 8.4 gives them.
+        let in_order = [
+            0, 1, 2, 14, 15, 16, 17, 18, 19, 20, 21, 22, 3, 23, 24, 25, 26, 27, 28, 29, 30, 31, 4,
+            5, 6, 7, 8, 9, 10, 11, 12, 13,
+        ];
+        let lines = |numbers: &[i32]| {
+            let numbers: Vec<String> = numbers.iter().map(i32::to_string).collect();
+            numbers.join(";")
+        };
+        for table in ["p", "k", "g", "plain"] {
+            let sql = format!("SELECT n FROM {table} ORDER BY v");
+            assert_eq!(rows(s, &sql), lines(&in_order), "{table}");
+            let sql = format!("SELECT n FROM {table} ORDER BY v LIMIT 14, 8");
+            assert_eq!(rows(s, &sql), lines(&in_order[14..22]), "{table}");
+        }
+        compare(s);
+        // With changes that only this transaction sees.
+        run(s, "BEGIN");
+        for table in ["p", "k", "g", "e", "plain"] {
+            run(s, &format!("DELETE FROM {table} WHERE n % 5 = 0"));
+            run(s, &format!("UPDATE {table} SET g = 1 - g WHERE n % 3 = 0"));
+        }
+        compare(s);
+        for order in ["v LIMIT 5", "v DESC LIMIT 5"] {
+            for table in ["p", "k", "g", "plain"] {
+                run(s, &format!("UPDATE {table} SET g = 7 ORDER BY {order}"));
+                run(s, &format!("DELETE FROM {table} ORDER BY {order}"));
+            }
+        }
+        let all = |table| format!("SELECT n, g FROM {table} ORDER BY n");
+        let expected = rows(s, &all("plain"));
+        for table in ["p", "k", "g"] {
+            assert_eq!(rows(s, &all(table)), expected, "{table}");
+        }
+        run(s, "ROLLBACK");
+    });
+}
+
+/// Texts of usual length keep the order of the index, so that a `LIMIT` reads a few pages only.
+#[test]
+fn usual_texts_are_read_in_the_order_of_their_index() {
+    let dir = TempDir::new("long_usual");
+    let catalog = shared(&dir);
+    let s = &mut session(&catalog);
+    let v = "v VARCHAR(60) COLLATE utf8mb4_0900_ai_ci";
+    run(
+        s,
+        &format!("CREATE TABLE k (n INT PRIMARY KEY, g INT, {v}, KEY (v), KEY (g, v))"),
+    );
+    run(
+        s,
+        &format!("CREATE TABLE p ({v} PRIMARY KEY, n INT, x VARCHAR(200))"),
+    );
+    for from in (0..6000).step_by(500) {
+        let name = |n: i32| format!("Zoë {:05} of the café", n * 7 % 6000);
+        let of_k: Vec<String> = (from..from + 500)
+            .map(|n| format!("({n}, {}, '{}')", n % 3, name(n)))
+            .collect();
+        run(s, &format!("INSERT INTO k VALUES {}", of_k.join(", ")));
+        let of_p: Vec<String> = (from..from + 500)
+            .map(|n| format!("('{}', {n}, REPEAT('x', 200))", name(n)))
+            .collect();
+        run(s, &format!("INSERT INTO p VALUES {}", of_p.join(", ")));
+    }
+    let mut pages = |sql: &str| {
+        let read = || {
+            let pager = catalog.pager_metrics().unwrap();
+            pager.cache_hits + pager.cache_misses
+        };
+        let before = read();
+        let found = rows(s, sql);
+        assert!(!found.is_empty());
+        read() - before
+    };
+    let all = pages("SELECT n FROM p ORDER BY x, v");
+    for sql in [
+        "SELECT n FROM k ORDER BY v LIMIT 5",
+        "SELECT n FROM k ORDER BY v DESC LIMIT 5",
+        "SELECT n FROM k WHERE v > 'Zoe 03' ORDER BY v LIMIT 5",
+        "SELECT n FROM k WHERE g = 1 ORDER BY v LIMIT 5",
+        "SELECT MIN(v), MAX(v) FROM k",
+        "SELECT DISTINCT v FROM k ORDER BY v LIMIT 5",
+        "SELECT n FROM p ORDER BY v LIMIT 5",
+        "SELECT n FROM p ORDER BY v LIMIT 5 FOR UPDATE",
+        "SELECT p.n FROM p JOIN k ON p.n = k.n ORDER BY p.v LIMIT 5",
+    ] {
+        let few = pages(sql);
+        assert!(few * 4 < all, "{sql}: {few} of {all} pages");
+    }
+}

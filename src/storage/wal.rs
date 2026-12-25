@@ -985,8 +985,12 @@ enum FrameParse {
 }
 
 /// Refuses a data directory whose database was in use but whose log is gone: the commits since the
-/// last checkpoint were only there. A crash while the directory was being created can leave a new
-/// database without its log. With an archive the log's numbering goes on from the archive.
+/// last checkpoint were only there. A WAL archive does not replace it: it gets a log when that is
+/// complete, and nothing else says whether the lost one had commits, not even after a clean stop. An
+/// empty log is how the operator gives them up.
+///
+/// A crash while the directory was being created can leave a new database without its log. The
+/// settings of an archive and the accounts are written after the log.
 ///
 /// Refuses the remains of a restore, too, that was cut before it moved the first file into `dir`:
 /// a start would make a new, empty database there.
@@ -1007,9 +1011,10 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
             stage.to_string_lossy()
         )));
     }
-    if dir.join(WAL_FILE_NAME).exists() || dir.join(WAL_ARCHIVE_CONFIG_FILE).exists() {
+    if dir.join(WAL_FILE_NAME).exists() {
         return Ok(());
     }
+    let is_archived = dir.join(WAL_ARCHIVE_CONFIG_FILE).exists();
     let mut page0 = [0u8; PAGE_SIZE];
     let superblock = File::open(&db)
         .and_then(|mut file| file.read_exact(&mut page0))
@@ -1018,12 +1023,18 @@ pub(crate) fn check_log_present(dir: &Path) -> Result<(), StorageError> {
     let Some((superblock, _)) = superblock else {
         return Ok(()); // no database yet, or a damaged one, which its own checks report
     };
-    // The accounts file is first written after the log.
-    if superblock.checkpoint_lsn == 0 && !dir.join("rustsql.auth").exists() {
+    if superblock.checkpoint_lsn == 0 && !is_archived && !dir.join("rustsql.auth").exists() {
         return Ok(());
     }
+    let remedy = if super::standby::read_standby_marker(dir).is_ok_and(|marker| marker.is_some()) {
+        "set the replica up again with `rustsql replica-init` from a backup of its primary"
+    } else if is_archived {
+        "restore a backup and replay the WAL archive into a new directory (`rustsql restore --backup-dir <DIR> --target-dir <DIR> --wal-archive <DIR>`), which brings back every commit that the archive has"
+    } else {
+        "restore the directory from a backup"
+    };
     Err(StorageError::CorruptWal(format!(
-        "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or restore the directory from a backup. To give those commits up, create an empty {WAL_FILE_NAME}",
+        "{WAL_FILE_NAME} is missing in '{}': it held the commits since the last checkpoint. Put it back, or {remedy}. To give those commits up and open the database as of its last checkpoint, create an empty {WAL_FILE_NAME}",
         dir.display()
     )))
 }

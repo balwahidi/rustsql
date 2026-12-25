@@ -8,7 +8,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 
 ### Upgrading
 - Expressions with `LOCATE`, `INSTR`, `POSITION`, `LIKE`, `IF`/`CASE` and times now give MySQL's results. Indexes on expressions and `VIRTUAL` columns made by an older version are therefore built again once, at the first start (or when a replica is promoted). That start takes longer on large tables, and older versions cannot open the database afterwards. Databases without such indexes are not changed.
-- Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose keys in a primary key or a unique index have become equal are all kept, and the log has a warning for each such table; so are rows whose primary key is now too long. Another index whose keys are now too long is dropped, a unique one too, and the log has an error for it. **Look at the log after the first start.** A dump of a table with equal keys cannot be imported until they are changed.
+- Text keys are built again at the same time, because collations now sort all characters as MySQL does. This takes time on large databases and starts over after a crash. Take a backup first: older versions cannot open the database afterwards. Rows whose keys in a primary key or a unique index have become equal are all kept, and the log has a warning for each such table; so are rows whose primary key is now too long. Another index whose keys are now too long is dropped, a unique one too, and the log has an error for it. **Look at the log after the first start.** A dump of a table with equal keys cannot be imported until they are changed. `rustsql dump` names these rows, and keys that can be longer than 3,072 bytes, in warnings on stderr.
 - **Foreign keys** need a unique key in the parent table (6125), unless `restrict_fk_on_non_standard_key` is 0, and get an index of their own. `REFERENCES` behind a single column no longer makes a foreign key, as in MySQL; those that exist stay.
 - `INSERT ... VALUES` without a list of columns no longer computes the default of an `INVISIBLE` column.
 - `STORED` generated columns keep the values that the older version computed until the row is updated.
@@ -18,7 +18,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 - **Accounts:** an account that relied on `GRANT OPTION` alone to give away rights it does not hold, or that wrote to tables whose rows its statements read without having `SELECT` on them, now gets an error as in MySQL.
 - A log that is older than the database or the WAL archive is refused.
 - **`group_concat_max_len` is 1,024 bytes by default, as in MySQL (it was 64 MiB).** Longer results of `GROUP_CONCAT` are cut with a warning, which is an error in a strict `INSERT` or `UPDATE`. Set the variable if you need more.
-- A database without its log is refused, unless the log is not needed or a WAL archive is configured. Restore a backup instead of copying `rustsql.db` alone.
+- A database without its log (`rustsql.wal`) is refused, also after a clean stop and with a WAL archive. Restore a backup instead of copying `rustsql.db` alone.
 
 ### Added
 - **Replication, point-in-time recovery and hot backup:** asynchronous replicas (`--replica-of`, `replica-init`, `replica-promote`), a WAL archive with `restore --target-time | --target-lsn | --target-tx`, and `BACKUP DATABASE TO` while the server runs.
@@ -48,6 +48,7 @@ All notable milestones in RustSQL's staged development are recorded here. Releas
 Durability:
 - A database of an older version starts although a primary key of a `TEXT` or of several long columns gets longer than a page allows. Before, the first start failed, and every one after it.
 - The server starts after a power failure that left the last commit half written in the log. That commit was never confirmed; it is dropped with a warning. Before, the server refused to start. Damage followed by a later commit is still refused.
+- A disk that is full at a checkpoint no longer stops all writes until a restart. The checkpoint is tried again, and writes go on as long as there is room for the log.
 - An older copy of the log beside the database is refused. Before, the commits in between were lost without a word.
 - The log is replaced in one step, so that a crash at that moment cannot lose it. An interrupted restore is refused instead of opened.
 - A broken foreign key in the data no longer stops every backup of the server; it is reported.
@@ -78,6 +79,7 @@ Results. Several thousand expressions and random queries were compared with MySQ
 - Settings that are out of range are cut to it with a warning.
 - `STR_TO_DATE` takes a whole word for the name of a month or day (`'4 Maybe'` is no date).
 - `LOAD DATA LOCAL` treats bad values like `IGNORE`, and a failed `LOAD DATA` leaves user variables as they are.
+- `ORDER BY` through an index, and `LIMIT` after it, among texts of characters that weigh as much as many others (`㌀`, `ﷺ`).
 - `LIMIT` with `ORDER BY` on some indexes, binary keys of nine bytes, and `TIMESTAMP` values of rows that are not committed yet.
 - Types and labels of nested set operations, `ROLLUP`, `LAG` and `LEAD`; aggregates of an outer query; `YEAR` in prepared statements; results for `latin1` clients; string functions over binary strings.
 - `ALTER TABLE` in a session whose `time_zone` is not UTC moved values by the offset of the zone when a column became a `TIMESTAMP` or stopped being one, when a `TIMESTAMP` column with a default was added, and in `STORED` columns computed from one. Rows changed that way by an older version keep the wrong time.

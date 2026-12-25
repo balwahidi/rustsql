@@ -3,10 +3,15 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rustsql::storage::format::{PAGE_SIZE, stamp_page_checksum};
 use rustsql::storage::{PersistentStore, PersistentStoreConfig};
-use rustsql::{Catalog, LoopbackServer, QueryOutput, ServerConfig, Session, SessionConfig};
+use rustsql::{
+    Catalog, LoopbackServer, PitrRestoreOptions, QueryOutput, ServerConfig, Session, SessionConfig,
+    backup_data_dir_with_wal_archive, export_logical_sql_from_dir, promote_replica_offline,
+    restore_backup_pitr, seed_replica_from_backup, verify_wal_archive_for,
+};
 
 mod dml_support;
 #[path = "support/wire.rs"]
@@ -279,4 +284,211 @@ fn the_mark_is_there_from_the_first_start() {
         assert!(message.contains("rustsql.auth is missing"), "{message}");
     }
     assert_eq!(rows(&killed, None), 1);
+}
+
+/// The database and the log in `from`, and the settings of its archive, as a kill leaves them.
+fn copy_files(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for name in [DB, LOG, "rustsql.archive.json"] {
+        if from.join(name).exists() {
+            fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+    }
+}
+
+/// The archive gets a log only when that is complete, so it does not say whether a lost one had
+/// commits, and the database opened without them. An empty log gives them up.
+#[test]
+fn a_missing_log_is_refused_with_an_archive_too() {
+    let tmp = TempDir::new("no_log_archive");
+    let dir = tmp.0.join("data");
+    let archive = tmp.0.join("archive");
+    let backup = tmp.0.join("backup");
+    insert(&dir, Some(&archive), 1);
+    let never_checkpointed = tmp.0.join("never_checkpointed");
+    copy_files(&dir, &never_checkpointed);
+    backup_data_dir_with_wal_archive(&dir, &backup, Some(&archive)).unwrap();
+    let old_db = fs::read(dir.join(DB)).unwrap();
+    insert(&dir, Some(&archive), 2);
+    checkpoint(&dir, Some(&archive));
+    // The archive has everything here, but only a log without commits proves it.
+    let clean = tmp.0.join("clean");
+    copy_files(&dir, &clean);
+    // The archive is behind.
+    insert(&dir, Some(&archive), 3);
+    let killed = tmp.0.join("killed");
+    copy_files(&dir, &killed);
+    // The archive is ahead.
+    let old = tmp.0.join("old");
+    copy_files(&dir, &old);
+    fs::write(old.join(DB), old_db).unwrap();
+
+    for dir in [&never_checkpointed, &clean, &killed, &old] {
+        fs::remove_file(dir.join(LOG)).unwrap();
+        for part in [
+            "rustsql.wal is missing",
+            "--wal-archive",
+            "create an empty rustsql.wal",
+        ] {
+            refused(dir, Some(&archive), part);
+            // Its settings name the archive as well.
+            refused(dir, None, part);
+        }
+        let message = export_logical_sql_from_dir(dir).unwrap_err().to_string();
+        assert!(message.contains("rustsql.wal is missing"), "{message}");
+        assert!(!dir.join(LOG).exists());
+    }
+
+    // What the message says: the backup and the archive have all but the lost log.
+    let restored = tmp.0.join("restored");
+    let latest = PitrRestoreOptions::latest();
+    restore_backup_pitr(&backup, &archive, &restored, &latest).unwrap();
+    assert_eq!(rows(&restored, None), 2);
+
+    fs::write(old.join(LOG), b"").unwrap();
+    refused(
+        &old,
+        Some(&archive),
+        "rustsql.db is older than its WAL archive",
+    );
+    fs::write(killed.join(LOG), b"").unwrap();
+    assert_eq!(rows(&killed, Some(&archive)), 2);
+    insert(&killed, Some(&archive), 4);
+    checkpoint(&killed, Some(&archive));
+    assert_eq!(rows(&killed, Some(&archive)), 3);
+    let report = verify_wal_archive_for(&archive, &killed).unwrap();
+    assert!(report.verified);
+    let restored = tmp.0.join("restored_again");
+    restore_backup_pitr(&backup, &archive, &restored, &latest).unwrap();
+    assert_eq!(rows(&restored, None), 3);
+}
+
+/// A crash can end the creation of a database before its log is there. Nothing is lost then.
+#[test]
+fn a_new_database_without_a_log_opens_with_an_archive() {
+    let tmp = TempDir::new("new_archive");
+    let dir = tmp.0.join("data");
+    let archive = tmp.0.join("archive");
+    fs::create_dir_all(&dir).unwrap();
+    let page = rustsql::storage::format::Superblock::new_empty().encode_page();
+    fs::write(dir.join(DB), page).unwrap();
+    insert(&dir, Some(&archive), 1);
+    checkpoint(&dir, Some(&archive));
+    assert_eq!(rows(&dir, Some(&archive)), 1);
+}
+
+/// A replica without its log lacks commits that it confirmed. It must not become the primary like
+/// that; given up, they come again from the primary.
+#[test]
+fn a_replica_without_its_log_is_refused() {
+    let tmp = TempDir::new("no_log_replica");
+    let [data, backup, replica] = ["data", "backup", "replica"].map(|name| tmp.0.join(name));
+    let config = ServerConfig::new(0, "root", "root", "app")
+        .with_data_dir(&data)
+        .with_replication_port(0);
+    let primary = LoopbackServer::bind(config).unwrap();
+    let port = primary.replication_port().unwrap();
+    let mut root = Login::new("root", "root").connect(primary.port()).unwrap();
+    root.ok("CREATE TABLE app.t (id INT PRIMARY KEY)");
+    root.ok("INSERT INTO app.t VALUES (1)");
+    primary.hot_backup(&backup).unwrap();
+    seed_replica_from_backup(&backup, &replica).unwrap();
+    root.ok("INSERT INTO app.t VALUES (2)");
+
+    let start = || {
+        let config = ServerConfig::new(0, "root", "root", "app")
+            .with_data_dir(&replica)
+            .with_replica_of(format!("127.0.0.1:{port}"), "root", "root");
+        LoopbackServer::bind(config).map_err(|err| err.to_string())
+    };
+    let catch_up = |count: &str| {
+        let server = start().unwrap();
+        let mut client = Login::new("root", "root").connect(server.port()).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while client.cell("SELECT COUNT(*) FROM app.t") != count {
+            assert!(Instant::now() < end, "the replica does not catch up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    catch_up("2");
+
+    fs::remove_file(replica.join(LOG)).unwrap();
+    let db = fs::read(replica.join(DB)).unwrap();
+    for message in [
+        start().err().expect("refused"),
+        promote_replica_offline(&replica).unwrap_err().to_string(),
+    ] {
+        assert!(message.contains("rustsql.wal is missing"), "{message}");
+        assert!(message.contains("replica-init"), "{message}");
+    }
+    assert!(!replica.join(LOG).exists());
+    assert!(fs::read(replica.join(DB)).unwrap() == db, "it was changed");
+
+    root.ok("INSERT INTO app.t VALUES (3)");
+    fs::write(replica.join(LOG), b"").unwrap();
+    catch_up("3");
+}
+
+/// A replica can have the commits that its primary gave up. It says so instead of going on with
+/// other commits that have the same numbers.
+#[test]
+fn a_replica_notices_that_its_primary_gave_commits_up() {
+    let tmp = TempDir::new("no_log_primary");
+    let [data, backup, replica, killed] =
+        ["data", "backup", "replica", "killed"].map(|name| tmp.0.join(name));
+    let primary = |dir: &Path| {
+        let config = ServerConfig::new(0, "root", "root", "app")
+            .with_data_dir(dir)
+            .with_new_accounts(true)
+            .with_replication_port(0);
+        LoopbackServer::bind(config).unwrap()
+    };
+    let standby = |port: u16| {
+        let config = ServerConfig::new(0, "root", "root", "app")
+            .with_data_dir(&replica)
+            .with_replica_of(format!("127.0.0.1:{port}"), "root", "root");
+        LoopbackServer::bind(config).unwrap()
+    };
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    {
+        let server = primary(&data);
+        let mut root = Login::new("root", "root").connect(server.port()).unwrap();
+        root.ok("CREATE TABLE app.t (id INT PRIMARY KEY)");
+    }
+    checkpoint(&data, None);
+    {
+        let server = primary(&data);
+        let mut root = Login::new("root", "root").connect(server.port()).unwrap();
+        server.hot_backup(&backup).unwrap();
+        seed_replica_from_backup(&backup, &replica).unwrap();
+        root.ok("INSERT INTO app.t VALUES (1)");
+        root.ok("INSERT INTO app.t VALUES (2)");
+        let copy = standby(server.replication_port().unwrap());
+        let mut client = Login::new("root", "root").connect(copy.port()).unwrap();
+        wait("the replica catches up", &mut || {
+            client.cell("SELECT COUNT(*) FROM app.t") == "2"
+        });
+        copy_files(&data, &killed);
+    }
+
+    fs::write(killed.join(LOG), b"").unwrap();
+    let server = primary(&killed);
+    let mut root = Login::new("root", "root").connect(server.port()).unwrap();
+    assert_eq!(root.cell("SELECT COUNT(*) FROM app.t"), "0");
+    for id in 10..16 {
+        root.ok(&format!("INSERT INTO app.t VALUES ({id})"));
+    }
+    let copy = standby(server.replication_port().unwrap());
+    wait("the replica reports it", &mut || {
+        let status = copy.replica_controller().status();
+        (status.last_error.as_ref()).is_some_and(|error| error.contains("HistoryDiverged"))
+    });
+    let mut client = Login::new("root", "root").connect(copy.port()).unwrap();
+    assert_eq!(client.cell("SELECT GROUP_CONCAT(id) FROM app.t"), "1,2");
 }

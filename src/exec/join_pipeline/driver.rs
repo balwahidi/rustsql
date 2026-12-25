@@ -130,6 +130,10 @@ impl<'e, 's> Driver<'e, 's> {
                         .clamp(missing, missing.max(self.read))
                         .min(BATCH_ROWS as u64);
                     let found = cursor.next_rows(env.store, Some(entries), Some(&may_match))?;
+                    if found.misplaced {
+                        env.misplaced = true;
+                        return Err(SqlError::type_error("rows out of order", None));
+                    }
                     self.read += found.read;
                     let have_passed = filter
                         .as_ref()

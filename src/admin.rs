@@ -1,6 +1,7 @@
 mod backup_sort;
 mod delimiter;
 mod private_files;
+mod refused_rows;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -7332,6 +7333,12 @@ fn topological_table_order(
 /// Exports the entire logical database (all databases and tables in FK parent-before-child
 /// topological order, secondary/unique indexes, and deterministic `INSERT` rows) as pure SQL text.
 pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
+    export_with_warnings(catalog).map(|(sql, _)| sql)
+}
+
+/// [`export_logical_sql`], and a warning for each key and row that an import would refuse.
+fn export_with_warnings(catalog: &mut Catalog) -> Result<(String, Vec<String>), SqlError> {
+    let mut warnings = Vec::new();
     let eff_default = catalog.effective_default_db().to_owned();
     let databases = catalog.databases();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
@@ -7408,6 +7415,8 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
         let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();
+        let full_name = format!("{}.{}", quote_ident(table_db), quote_ident(&schema.name));
+        warnings.extend(refused_rows::warnings(&full_name, schema, &rows)?);
         if !rows.is_empty() {
             let write_cols: Vec<usize> = schema
                 .columns
@@ -7558,13 +7567,20 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
     }
 
-    Ok(out)
+    Ok((out, warnings))
 }
 
 /// Read-only logical SQL export directly from a persistent data directory.
 pub fn export_logical_sql_from_dir(data_dir: impl AsRef<Path>) -> Result<String, SqlError> {
+    export_logical_sql_with_warnings(data_dir).map(|(sql, _)| sql)
+}
+
+/// [`export_logical_sql_from_dir`], and a warning for each key and row that an import would refuse.
+pub fn export_logical_sql_with_warnings(
+    data_dir: impl AsRef<Path>,
+) -> Result<(String, Vec<String>), SqlError> {
     let (mut catalog, _) = open_readonly_catalog(data_dir)?;
-    export_logical_sql(&mut catalog)
+    export_with_warnings(&mut catalog)
 }
 
 /// Lightweight token emitted by the unsupported-clause import pre-scanner with exact 1-based line.
