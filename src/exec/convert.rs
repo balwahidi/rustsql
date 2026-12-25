@@ -212,11 +212,12 @@ pub(super) fn is_read_quietly(expr: &Expr<'_>) -> bool {
             .iter()
             .any(|quiet| name.eq_ignore_ascii_case(quiet)),
         ExprKind::ScalarSubquery(query) => match &**query {
-            QueryBody::Select(stmt) => matches!(
+            // Without a table MySQL puts what is selected in place of the subquery.
+            QueryBody::Select(stmt) if stmt.from.is_none() => matches!(
                 stmt.projection.as_slice(),
                 [SelectProjectionItem::Expr { expr, .. }] if is_read_quietly(expr)
             ),
-            QueryBody::Union(_) => false,
+            _ => true,
         },
         _ => false,
     }

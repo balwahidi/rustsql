@@ -2684,7 +2684,8 @@ impl<'c> Compiler<'c> {
                         .needs_only_the_row(expr)
                         .then(|| self.interpreted_pred(expr));
                 }
-                let is_computed = is_computed([&value, &low, &high]);
+                // The columns of a derived table are of no known kind here.
+                let is_computed = mixed.is_none() || is_computed([&value, &low, &high]);
                 let pred = match (
                     self.int_range(BinaryOp::GtEq, &value, &low),
                     self.int_range(BinaryOp::LtEq, &value, &high),
@@ -2876,7 +2877,10 @@ impl<'c> Compiler<'c> {
             convert::time_as_text(value);
         }
         // Only what is written in the statement is a constant to the comparison.
-        if matches!(expr.kind, ExprKind::ScalarSubquery(_)) {
+        // To a year, a column of an outer query is a number like any other.
+        if matches!(expr.kind, ExprKind::ScalarSubquery(_))
+            || col_type == ColumnType::Year && expr_reads_columns(expr)
+        {
             return;
         }
         if col_type.is_number() || matches!(col_type, ColumnType::Year | ColumnType::Bit(_)) {

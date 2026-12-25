@@ -390,7 +390,23 @@ pub(super) fn null_rule(stmt: &Statement<'_>, strict_mode: bool) -> NullRule {
         stores_default: loose && !strict_mode,
         warns_once,
         kept: false,
+        fails_in_upsert: matches!(
+            stmt,
+            Statement::Insert(insert) if matches!(insert.source, InsertSource::Query(_))
+        ),
     }
+}
+
+/// [`coerce_dml`] for a value that `ON DUPLICATE KEY UPDATE` assigns.
+pub(super) fn coerce_assigned(
+    value: EvalValue<'_>,
+    column: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+    ctx: EvalCtx<'_>,
+) -> Result<Value, SqlError> {
+    let _rule = matches!(value, EvalValue::Null).then(|| ctx.config.functions.assign_nulls());
+    coerce_dml(value, column, row_num, strict_mode, ctx)
 }
 
 /// Applies the statement's rule to the `NULL`s that are still in `NOT NULL` columns after the

@@ -3813,6 +3813,8 @@ enum CachedInFamily {
 struct CachedInSet {
     /// Whether the values are not constants, so that a `TIME` next to a string is its text.
     are_of_rows: bool,
+    /// Whether MySQL looks a string up in them as a number: they are the same for every row outside.
+    is_looked_up: bool,
     is_empty: bool,
     has_null: bool,
     family: Option<CachedInFamily>,
@@ -3820,6 +3822,13 @@ struct CachedInSet {
     collation: Collation,
     set: BTreeSet<GroupKey>,
     values: Vec<Value>,
+}
+
+impl CachedInSet {
+    /// A string is an error as a `DECIMAL`.
+    fn can_look_up(&self) -> bool {
+        self.are_of_rows && !self.values.iter().any(|v| matches!(v, Value::Decimal(_)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -11211,7 +11220,16 @@ fn infer_expr_type(
             Ok((ColumnType::VarBinary(bytes.len() as u32), true))
         }
         ExprKind::Collate { expr: e, .. } => {
-            infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)
+            let (col, not_null) =
+                infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
+            // Of anything else it is the text.
+            let is_text = col.is_text_like() && !matches!(col, ColumnType::Enum | ColumnType::Set);
+            let col = if is_text {
+                col
+            } else {
+                ColumnType::Varchar(255)
+            };
+            Ok((col, not_null))
         }
         ExprKind::ConvertUsing {
             expr: e,
@@ -13216,6 +13234,7 @@ fn build_cached_in_set(
     }
     CachedInSet {
         are_of_rows: false,
+        is_looked_up: false,
         is_empty,
         has_null,
         family,
@@ -13244,8 +13263,10 @@ fn eval_in_set(
         // Non-empty result set containing only NULLs.
         return Ok(TriBool::Unknown);
     }
+    // A write that would fail for the string does not then.
+    let is_quiet = cached.is_looked_up && ctx.config.functions.strict_writes();
     if let EvalValue::Text(text) = lhs
-        && negated
+        && (negated || is_quiet)
         && cached.family == Some(CachedInFamily::Numeric)
     {
         // MySQL looks the number up in a table of the results, without a warning.
@@ -13508,6 +13529,52 @@ fn literal_set(query: &QueryBody<'_>, beside: &EvalValue<'_>) -> Option<CachedIn
     ))
 }
 
+/// The values of `query` that `lhs` is compared with, and their collation. A number is compared with
+/// what each part of a `UNION` selects, so that an `ENUM` keeps its number.
+fn values_beside(
+    lhs: &EvalValue<'_>,
+    query: &QueryBody<'_>,
+    span: Span,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer: Option<&OuterCtx<'_>>,
+    sq: &mut SubqueryExecCtx<'_, '_>,
+) -> Result<(Vec<Vec<Value>>, DerivedCollation), SqlError> {
+    let mut run = |query: &QueryBody<'_>| {
+        execute_query_body_inner(
+            sq.store,
+            query,
+            ctx,
+            params,
+            outer,
+            sq.ctes,
+            sq.depth + 1,
+            false,
+        )
+    };
+    let result = run(query)?;
+    if result.columns.len() != 1 {
+        return Err(SqlError::subquery_operand_columns(1, Some(span)));
+    }
+    let collation = result.derived_collations.first().copied();
+    let mut rows = result.rows;
+    if let QueryBody::Union(chain) = query
+        && convert::is_plain_number(lhs)
+        && result.columns[0].col_type.is_text_like()
+        && chain.ctes.is_empty()
+        && chain.limit.is_none()
+        && (chain.branches.iter()).all(|branch| branch.op == SetOpKind::Union)
+    {
+        let parts = std::iter::once(&*chain.first).chain(chain.branches.iter().map(|b| &b.body));
+        rows = Vec::new();
+        for part in parts {
+            rows.extend(run(part)?.rows);
+        }
+    }
+    let collation = collation.unwrap_or_else(DerivedCollation::ignorable);
+    Ok((rows, collation))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_in_subquery(
     lhs: &EvalValue<'_>,
@@ -13551,6 +13618,7 @@ fn eval_in_subquery(
         );
         let mut rebuilt = rebuilt;
         rebuilt.are_of_rows = cached.are_of_rows;
+        rebuilt.is_looked_up = cached.is_looked_up;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_in_set(lhs, &rebuilt, negated, ctx, expr_span);
@@ -13580,35 +13648,12 @@ fn eval_in_subquery(
     )?;
     let (rows, rhs_coll) = match found {
         Some(found) => (found.rows, found.collation),
-        None => {
-            let QueryRows {
-                columns,
-                derived_collations,
-                rows,
-                ..
-            } = execute_query_body_inner(
-                sq.store,
-                query,
-                ctx,
-                params,
-                eff_outer,
-                sq.ctes,
-                sq.depth + 1,
-                false,
-            )?;
-            if columns.len() != 1 {
-                return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
-            }
-            let rhs_coll = derived_collations
-                .first()
-                .copied()
-                .unwrap_or_else(DerivedCollation::ignorable);
-            (rows, rhs_coll)
-        }
+        None => values_beside(lhs, query, expr_span, ctx, params, eff_outer, sq)?,
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.is_looked_up = is_uncorrelated && in_set.can_look_up();
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -13727,6 +13772,7 @@ fn eval_quantified_subquery(
             resolved,
         );
         rebuilt.are_of_rows = cached.are_of_rows;
+        rebuilt.is_looked_up = cached.is_looked_up;
         rebuilt.is_empty = cached.is_empty;
         rebuilt.has_null = cached.has_null;
         return eval_quantified_set(lhs, op, quantifier, &rebuilt, expr_span, ctx);
@@ -13756,35 +13802,12 @@ fn eval_quantified_subquery(
     )?;
     let (rows, rhs_coll) = match found {
         Some(found) => (found.rows, found.collation),
-        None => {
-            let QueryRows {
-                columns,
-                derived_collations,
-                rows,
-                ..
-            } = execute_query_body_inner(
-                sq.store,
-                query,
-                ctx,
-                params,
-                eff_outer,
-                sq.ctes,
-                sq.depth + 1,
-                false,
-            )?;
-            if columns.len() != 1 {
-                return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
-            }
-            let rhs_coll = derived_collations
-                .first()
-                .copied()
-                .unwrap_or_else(DerivedCollation::ignorable);
-            (rows, rhs_coll)
-        }
+        None => values_beside(lhs, query, expr_span, ctx, params, eff_outer, sq)?,
     };
     let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
     let mut in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     in_set.are_of_rows = !constants::is_constant_query(query);
+    in_set.is_looked_up = is_uncorrelated && in_set.can_look_up();
     if is_uncorrelated && ctx.config.functions.volatile_calls() == calls {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -16800,6 +16823,13 @@ fn apply_to_operand<'a>(
                 Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&value))))
             }
         }
+        ExprKind::Collate { .. } => Ok(match value {
+            EvalValue::Null
+            | EvalValue::Text(_)
+            | EvalValue::Bytes(_)
+            | EvalValue::RawStringBytes(_) => value,
+            value => EvalValue::Text(Cow::Owned(eval_value_to_string(&value))),
+        }),
         ExprKind::UnaryPos(_) => Ok(value),
         ExprKind::UnaryNeg(_) => {
             let value = convert::operand_number(operand, value);
@@ -37536,7 +37566,12 @@ pub(crate) fn infer_functional_index_expr_type(
             ExprKind::Collate { expr: e, collation } => {
                 let t = infer(e, schema)?;
                 Ok(Inferred {
-                    ty: t.ty,
+                    ty: match t.ty {
+                        InferType::Concrete(col) if !col.is_text_like() => {
+                            InferType::Concrete(ColumnType::Text)
+                        }
+                        ty => ty,
+                    },
                     coll: DerivedCollation {
                         collation: *collation,
                         coercibility: Coercibility::Explicit,

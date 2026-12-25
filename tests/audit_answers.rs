@@ -182,9 +182,11 @@ macro_rules! answers {
 
 answers! {
     aggregate_numbers
+    between_in_derived_tables
     binary_numbers
     binary_strings
     bit_literals
+    collated_numbers
     collations
     created_decimals
     created_types
@@ -195,12 +197,15 @@ answers! {
     index_only_rows
     json_table
     json_values
+    keys_in_rollup_having
     negated_numbers
     nulls_for_required
+    nulls_in_upserts
     plus_signs
     replaced_rows
     respelled_parents
     stored_times
+    subquery_values
     times_as_numbers
     times_in_choices
     unsigned_numbers

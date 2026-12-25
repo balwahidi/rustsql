@@ -424,7 +424,9 @@ impl Shapes<'_> {
                 found.next()?.1.clone()
             }
             ExprKind::UnaryPos(inner) => self.of(inner),
-            ExprKind::Collate { expr: inner, .. } => Some(self.of(inner)?.computed()),
+            ExprKind::Collate { expr: inner, .. } => {
+                Some(Shape::new(Kind::Text, self.text_of(inner)?))
+            }
             ExprKind::UnaryNeg(inner) => {
                 let shape = self.of(inner)?;
                 match shape.kind {

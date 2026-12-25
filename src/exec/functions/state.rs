@@ -174,6 +174,8 @@ pub(crate) struct NullRule {
     pub(crate) warns_once: bool,
     /// See [`SessionFunctions::keep_nulls`].
     pub(crate) kept: bool,
+    /// See [`SessionFunctions::assign_nulls`].
+    pub(crate) fails_in_upsert: bool,
 }
 
 pub(crate) struct KeptNulls {
@@ -452,6 +454,20 @@ impl SessionFunctions {
         KeptNulls {
             functions: self.clone(),
             before: self.set_null_rule(NullRule { kept: true, ..rule }),
+        }
+    }
+
+    /// Until the result is dropped, `NULL` does what it does in the assignments of an upsert: they
+    /// fail also without strict mode if the rows come from a query.
+    pub(crate) fn assign_nulls(&self) -> KeptNulls {
+        let rule = self.null_rule();
+        let stores_default = rule.stores_default && !rule.fails_in_upsert;
+        KeptNulls {
+            functions: self.clone(),
+            before: self.set_null_rule(NullRule {
+                stores_default,
+                ..rule
+            }),
         }
     }
 

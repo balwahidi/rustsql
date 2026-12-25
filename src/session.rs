@@ -28264,7 +28264,7 @@ fn compute_upsert_updated_row(
             match crate::exec::to_store(&assign.value, eval_val) {
                 // An `AUTO_INCREMENT` column takes `NULL` in an insert, and only new rows a number.
                 EvalValue::Null if column.auto_increment => make_zero_int_for_col(column.col_type),
-                value => coerce_dml(value, column, row_num, strict_mode, ctx)?,
+                value => dml_syntax::coerce_assigned(value, column, row_num, strict_mode, ctx)?,
             }
         };
         updated_row[col_idx] = coerced;
@@ -42463,6 +42463,33 @@ impl Session {
         Ok(out)
     }
 
+    /// Runs the `BEFORE UPDATE` triggers on a row. Gives the row as they leave it and, for each
+    /// column, whether none of them has set it.
+    fn fire_row_update(
+        &mut self,
+        target_db: &str,
+        triggers: &[TriggerDef],
+        schema: &Arc<TableSchema>,
+        old_row: &[Value],
+        new_row: Vec<Value>,
+    ) -> Result<(Vec<Value>, Vec<bool>), SqlError> {
+        let untouched = vec![true; new_row.len()];
+        let (new_row, untouched) = self.fire_triggers_with_omitted(
+            target_db,
+            triggers,
+            schema,
+            TriggerTiming::Before,
+            TriggerEvent::Update,
+            Some(old_row.to_vec()),
+            Some(new_row),
+            Some(untouched),
+        )?;
+        Ok((
+            new_row.expect("UPDATE trigger keeps new_row"),
+            untouched.expect("the triggers keep what they were given"),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fire_triggers_with_omitted(
         &mut self,
@@ -44476,18 +44503,17 @@ impl Session {
                                 !trigs.before_update.is_empty(),
                             )?;
                             if !trigs.before_update.is_empty() {
-                                upd_row = sess
-                                    .fire_triggers(
-                                        &target_db,
-                                        &trigs.before_update,
-                                        &schema,
-                                        TriggerTiming::Before,
-                                        TriggerEvent::Update,
-                                        Some(old_row.clone()),
-                                        Some(upd_row),
-                                    )?
-                                    .expect("UPDATE trigger keeps new_row");
-                                if let Some(err) = null_from_trigger(&schema, &upd_row, |_| true) {
+                                let (changed, untouched) = sess.fire_row_update(
+                                    &target_db,
+                                    &trigs.before_update,
+                                    &schema,
+                                    &old_row,
+                                    upd_row,
+                                )?;
+                                upd_row = changed;
+                                if let Some(err) =
+                                    null_from_trigger(&schema, &upd_row, |idx| !untouched[idx])
+                                {
                                     let ignore = eff_stmt.mode == InsertMode::Ignore;
                                     match AfterNull::of(err, ignore, sess) {
                                         AfterNull::Stop => {
@@ -44498,6 +44524,7 @@ impl Session {
                                     }
                                 }
                                 let ctx = sess.make_eval_ctx();
+                                let _rule = ctx.config.functions.assign_nulls();
                                 dml_syntax::settle_nulls(&schema, &mut upd_row, ctx, |_| false)?;
                             }
                             if eff_stmt.mode == InsertMode::Ignore {
@@ -45033,20 +45060,17 @@ impl Session {
                         params,
                     )?;
                     if !trigs.before_update.is_empty() {
-                        let given = new_row.clone();
-                        new_row = sess
-                            .fire_triggers(
-                                &target_db,
-                                &trigs.before_update,
-                                &schema,
-                                TriggerTiming::Before,
-                                TriggerEvent::Update,
-                                Some(old_row.clone()),
-                                Some(new_row),
-                            )?
-                            .expect("UPDATE trigger keeps new_row");
-                        let had_value = |idx: usize| !matches!(given[idx], Value::Null);
-                        if let Some(err) = null_from_trigger(&schema, &new_row, had_value) {
+                        let (changed, untouched) = sess.fire_row_update(
+                            &target_db,
+                            &trigs.before_update,
+                            &schema,
+                            &old_row,
+                            new_row,
+                        )?;
+                        new_row = changed;
+                        if let Some(err) =
+                            null_from_trigger(&schema, &new_row, |idx| !untouched[idx])
+                        {
                             match AfterNull::of(err, eff_stmt.ignore, sess) {
                                 AfterNull::Stop => return Ok(ignored_rows::STOPPED),
                                 AfterNull::Fail(err) => return Err(err),
@@ -45974,20 +45998,17 @@ impl Session {
                         })
                         .clone();
                     if !trigs.before_update.is_empty() {
-                        let given = new_row.clone();
-                        new_row = sess
-                            .fire_triggers(
-                                &tdb,
-                                &trigs.before_update,
-                                &schema,
-                                TriggerTiming::Before,
-                                TriggerEvent::Update,
-                                Some(old_row.clone()),
-                                Some(new_row),
-                            )?
-                            .expect("UPDATE trigger keeps new_row");
-                        let had_value = |idx: usize| !matches!(given[idx], Value::Null);
-                        if let Some(err) = null_from_trigger(&schema, &new_row, had_value) {
+                        let (changed, untouched) = sess.fire_row_update(
+                            &tdb,
+                            &trigs.before_update,
+                            &schema,
+                            &old_row,
+                            new_row,
+                        )?;
+                        new_row = changed;
+                        if let Some(err) =
+                            null_from_trigger(&schema, &new_row, |idx| !untouched[idx])
+                        {
                             match AfterNull::of(err, stmt.ignore, sess) {
                                 AfterNull::Stop => return Ok(ignored_rows::STOPPED),
                                 AfterNull::Fail(err) => return Err(err),
