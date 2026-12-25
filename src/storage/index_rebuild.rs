@@ -261,7 +261,7 @@ fn infer_key_types(schema: &mut TableSchema) {
             inferred_type,
             collation,
         } = part
-            && let Ok(found) = crate::exec::index_expr_type(schema, expr_sql)
+            && let Ok(found) = crate::exec::index_expr_type(schema, expr_sql, *collation)
         {
             (*inferred_type, *collation) = found;
         }

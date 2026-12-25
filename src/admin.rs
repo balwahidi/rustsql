@@ -1,5 +1,6 @@
 mod backup_sort;
 mod delimiter;
+mod key_collation;
 mod private_files;
 mod refused_rows;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2758,7 +2759,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     name.as_ref(),
                     key_parts,
                     *kind,
-                    false,
+                    &SessionConfig::default(),
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -7412,8 +7413,20 @@ fn export_with_warnings(catalog: &mut Catalog) -> Result<(String, Vec<String>), 
 
         let next_ai = catalog.get_table_next_auto_inc(table_key);
         out.push('\n');
+        let key_collation = key_collation::of_connection(schema)?;
+        if let Some(collation) = key_collation {
+            let _ = writeln!(
+                out,
+                "SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION;\n\
+                 SET COLLATION_CONNECTION={};",
+                collation.name()
+            );
+        }
         out.push_str(&schema.render_create_table_ddl_with_auto_inc(next_ai));
         out.push_str(";\n");
+        if key_collation.is_some() {
+            out.push_str("SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION;\n");
+        }
 
         let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();

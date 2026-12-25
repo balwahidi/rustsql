@@ -33,7 +33,8 @@ thread_local! {
     static CACHE: RefCell<Cache> = RefCell::default();
 }
 
-fn config() -> Rc<SessionConfig> {
+/// The settings that stored expressions are computed with.
+pub(super) fn config() -> Rc<SessionConfig> {
     CACHE.with_borrow_mut(|cache| {
         let config = cache.config.get_or_insert_with(|| {
             Rc::new(SessionConfig {
@@ -137,7 +138,7 @@ fn eval_for_write(
     (value, functions.take_warnings())
 }
 
-fn context(config: &SessionConfig) -> EvalCtx<'_> {
+pub(super) fn context(config: &SessionConfig) -> EvalCtx<'_> {
     EvalCtx {
         config,
         autocommit: true,
@@ -161,13 +162,38 @@ fn is_strict(config: &SessionConfig) -> bool {
     config.strict_mode && !config.functions.ignores_errors()
 }
 
-/// The type and collation that the keys of an index on `expr_sql` have.
+/// The type and collation that the keys of an index on `expr_sql` have after a change of the table,
+/// where they had `collation` before. As in MySQL, a text that no column gives its collation has
+/// that of the connection that created the index.
 pub(crate) fn index_expr_type(
     schema: &TableSchema,
     expr_sql: &str,
+    collation: Collation,
 ) -> Result<(ColumnType, Collation), SqlError> {
-    let expr = crate::parser::parse_expr_standalone(expr_sql, &SessionConfig::default())?;
-    infer_functional_index_expr_type(schema, &expr)
+    let _guard = stmt_env::enter(StmtEnv {
+        stored_expression: true,
+        ..stmt_env::get()
+    });
+    let connection = match collation {
+        Collation::Binary => &config().collation_connection,
+        collation => collation.name(),
+    };
+    infer_functional_index_expr_type(schema, &*parsed(expr_sql)?, connection)
+}
+
+/// The collation that the text `expr` has on a connection with the collation `connection`.
+pub(super) fn key_collation(
+    schema: &TableSchema,
+    expr: &Expr<'_>,
+    connection: &str,
+) -> Result<Collation, SqlError> {
+    let config = SessionConfig {
+        collation_connection: connection.to_owned(),
+        ..SessionConfig::default()
+    };
+    let ctx = context(&config);
+    let found = infer_expr_collation(expr, Some(&scope_of(schema)), None, ctx)?;
+    Ok(text_collation(found, ctx).compares)
 }
 
 /// Evaluates a functional index expression against a table row and coerces to `inferred_type`.

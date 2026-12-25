@@ -142,7 +142,7 @@ use crate::exec::{
     eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
     eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
     execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
-    expr_has_subquery, freeze_view_definition_wildcards, ignored_default,
+    expr_has_subquery, freeze_view_definition_wildcards, ignored_default, index_expr_type,
     infer_functional_index_expr_type, infer_view_columns, materialize_ctes_for_select,
     materialize_virtual_columns_storage, omitted_default, plan_dml_row_ranges,
     preview_generated_columns, project_locked_rows, queried_value, retain_matching_rows,
@@ -21397,7 +21397,7 @@ pub(crate) fn validate_index_key_parts(
     name: Option<&Ident<'_>>,
     key_parts_ast: &[IndexKeyPartAst<'_>],
     kind: IndexKind,
-    no_backslash_escapes: bool,
+    config: &SessionConfig,
 ) -> Result<(Vec<IndexKeyPart>, Vec<usize>), SqlError> {
     let name = name.map_or("functional_index", |n| n.name.as_ref());
     let mut parts = Vec::with_capacity(key_parts_ast.len());
@@ -21483,9 +21483,12 @@ pub(crate) fn validate_index_key_parts(
                     Some(schema),
                     &DeterministicExprContext::FunctionalIndex(name),
                 )?;
-                let (inferred_type, collation) = infer_functional_index_expr_type(schema, expr)?;
-                let canonical_sql =
-                    canonicalize_check_constraint_sql(expr_sql.as_ref(), no_backslash_escapes);
+                let (inferred_type, collation) =
+                    infer_functional_index_expr_type(schema, expr, &config.collation_connection)?;
+                let canonical_sql = canonicalize_check_constraint_sql(
+                    expr_sql.as_ref(),
+                    config.no_backslash_escapes,
+                );
                 parts.push(IndexKeyPart::Expr {
                     expr_sql: canonical_sql,
                     inferred_type,
@@ -22268,7 +22271,7 @@ fn validate_create_table_local(
             tidx.name.as_ref(),
             &tidx.key_parts,
             tidx.kind,
-            ctx.config.no_backslash_escapes,
+            ctx.config,
         );
         let (key_parts, col_indices, idx_name) =
             named_index_parts(&schema, tidx.name.as_ref(), parts)?;
@@ -22388,13 +22391,7 @@ fn build_index_def_for_alter(
     span: Span,
     config: &SessionConfig,
 ) -> Result<IndexDef, SqlError> {
-    let parts = validate_index_key_parts(
-        schema,
-        name,
-        key_parts_ast,
-        kind,
-        config.no_backslash_escapes,
-    );
+    let parts = validate_index_key_parts(schema, name, key_parts_ast, kind, config);
     let (key_parts, cols, idx_name) = named_index_parts(schema, name, parts)?;
     let mut index = IndexDef {
         name: idx_name,
@@ -23105,9 +23102,8 @@ pub(crate) fn plan_modify_or_change_column(
                         Some(&new_schema),
                         &DeterministicExprContext::FunctionalIndex(&idx.name),
                     )?;
-                    let (new_ty, new_coll) = infer_functional_index_expr_type(&new_schema, &expr)?;
-                    *inferred_type = new_ty;
-                    *collation = new_coll;
+                    (*inferred_type, *collation) =
+                        index_expr_type(&new_schema, expr_sql, *collation)?;
                 }
             }
         }

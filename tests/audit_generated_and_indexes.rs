@@ -5,7 +5,8 @@
 
 use std::fmt::Write as _;
 
-use rustsql::{LoopbackServer, ServerConfig};
+use rustsql::admin::{export_logical_sql_from_dir, import_logical_sql};
+use rustsql::{LoopbackServer, ServerConfig, Session};
 
 #[path = "support/wire.rs"]
 mod wire;
@@ -82,6 +83,7 @@ macro_rules! answers {
 
 answers! {
     clipped_generated_values
+    functional_index_collations
     json_in_columns
     tables_from_generated_columns
 }
@@ -124,4 +126,42 @@ fn a_search_in_an_old_snapshot_gives_times_in_the_zone_of_the_session() {
         found(&mut reader, "MATCH(t) AGAINST('quick')"),
         ["= 1 | 2024-01-02 02:00:00 | 2"]
     );
+}
+
+/// `CREATE TABLE` does not show the collation that the text of an index took from the connection.
+#[test]
+fn a_dump_keeps_the_collation_of_an_expression_in_an_index() {
+    let dir = TempDir::new("dump_of_an_expression_index");
+    let mut session = Session::open(dir.path()).unwrap();
+    let mut run = |sql: &str| session.execute_one(sql).map_err(|err| err.errno);
+    let table = |name: &str| {
+        format!(
+            "CREATE TABLE {name}(id INT PRIMARY KEY, j JSON, UNIQUE KEY k((CAST(j->>'$.n' AS CHAR(30)))))"
+        )
+    };
+    run(&table("tells_case")).unwrap();
+    run("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci").unwrap();
+    run(&table("ignores_case")).unwrap();
+    for name in ["tells_case", "ignores_case"] {
+        run(&format!(
+            "INSERT INTO {name} VALUES (1, '{{\"n\":\"James\"}}')"
+        ))
+        .unwrap();
+    }
+    drop(session);
+    let dump = export_logical_sql_from_dir(dir.path()).unwrap();
+    for connection in ["utf8mb4_bin", "utf8mb4_0900_ai_ci", "utf8mb4_general_ci"] {
+        let mut copy = Session::new();
+        copy.execute_one(&format!("SET NAMES utf8mb4 COLLATE {connection}"))
+            .unwrap();
+        import_logical_sql(&mut copy, &dump).unwrap();
+        let mut insert = |name: &str| {
+            let sql = format!("INSERT INTO {name} VALUES (2, '{{\"n\":\"james\"}}')");
+            copy.execute_one(&sql).map(drop).map_err(|err| err.errno)
+        };
+        assert_eq!(insert("tells_case"), Ok(()), "{connection}");
+        assert_eq!(insert("ignores_case"), Err(1062), "{connection}");
+        let found = copy.execute_one("SELECT @@collation_connection").unwrap();
+        assert!(format!("{found:?}").contains(connection), "{found:?}");
+    }
 }
