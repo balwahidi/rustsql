@@ -54,10 +54,15 @@ pub(super) fn append_key(
 }
 
 /// The number of a key that [`append_key`] wrote.
+#[inline]
 pub(super) fn read_key(key: &[u8], precision: u8, scale: u8) -> Result<DecimalVal, StorageError> {
     if precision <= NARROW {
         return Ok(DecimalVal::new(super::decode_i128_key(key)?, scale));
     }
+    read_wide_key(key, scale)
+}
+
+fn read_wide_key(key: &[u8], scale: u8) -> Result<DecimalVal, StorageError> {
     <[u8; WIDE_BYTES]>::try_from(key)
         .ok()
         .and_then(|mut bytes| {

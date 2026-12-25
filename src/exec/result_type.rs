@@ -111,6 +111,11 @@ impl CommonType {
     }
 
     pub(super) fn convert(self, value: EvalValue<'_>) -> EvalValue<'_> {
+        if let (Self::Decimal(scale, _), EvalValue::Decimal(d)) = (self, &value)
+            && d.shown_scale() >= scale
+        {
+            return value;
+        }
         match (self, value) {
             (Self::Text(collation), value) => as_text_result(value, collation),
             // `IF` and `CASE` keep the bits of a `BIT` branch.
