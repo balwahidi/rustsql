@@ -3857,8 +3857,23 @@ pub fn encode_raw_row_text_cells(
                 write_mysql_lenenc_bytes(dst, &stack[..len]);
             }
             VALUE_TAG_DATETIME => {
-                let us = i64::from_le_bytes(slice.try_into().expect("8 bytes"));
-                crate::exec::append_datetime(dst, us, columns[col_idx].temporal_fsp);
+                let us = i64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                let (y, m, d, hh, mm, ss, micros) = crate::types::datetime_to_ymdhms_us(us);
+                use std::io::Write;
+                let mut stack = [0u8; 32];
+                let mut cur = std::io::Cursor::new(&mut stack[..]);
+                if micros == 0 {
+                    let _ = write!(cur, "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}");
+                } else {
+                    let _ = write!(
+                        cur,
+                        "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{micros:06}"
+                    );
+                }
+                let len = cur.position() as usize;
+                write_mysql_lenenc_bytes(dst, &stack[..len]);
             }
             VALUE_TAG_TEXT | VALUE_TAG_JSON => {
                 if std::str::from_utf8(slice).is_err() {
