@@ -828,6 +828,19 @@ impl LoopbackServer {
                     store.ensure_bootstrap_admin(&config.user, &config.password)?;
                     store
                 } else {
+                    // The rows are there, so accounts may have been too. A database that the
+                    // command line made has none, so this is no reason to refuse the start.
+                    if !standby_mode && catalog.lock().table_names().next().is_some() {
+                        log::write(
+                            LogLevel::Warn,
+                            &format!(
+                                "the database has tables but no rustsql.auth: only the account \
+                                 '{}' of the command line exists; if there were others, stop the \
+                                 server and restore the file from a backup",
+                                config.user
+                            ),
+                        );
+                    }
                     let store =
                         AccountStore::open_or_init(auth_path, &config.user, &config.password)?;
                     if standby_mode {

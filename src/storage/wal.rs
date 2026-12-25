@@ -2634,7 +2634,11 @@ pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
     }
 
     for target in missing.into_iter().rev() {
-        match fs::create_dir(target) {
+        let mut builder = fs::DirBuilder::new();
+        // They hold what all accounts wrote.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if !fs::metadata(target).is_ok_and(|m| m.is_dir()) {

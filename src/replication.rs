@@ -1003,7 +1003,7 @@ fn check_primary_build(hello: &[u8], pos: &mut usize) -> Result<(), StandbySessi
     let (primary, version) = read().map_err(|e| StandbySessionError::Transient(e.to_string()))?;
     match BuildFormat::OWN.refuses(&primary) {
         None => Ok(()),
-        Some(why) => Err(StandbySessionError::Fatal(format!(
+        Some(why) => Err(StandbySessionError::OtherBuild(format!(
             "the primary (RustSQL {version}) and this replica (RustSQL {}) are different builds: {why}",
             env!("CARGO_PKG_VERSION")
         ))),
@@ -2349,6 +2349,11 @@ impl ReplicaController {
         Ok(report)
     }
 
+    fn last_error(&self) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.last_error.clone()
+    }
+
     fn set_last_error(&self, msg: Option<String>) {
         self.state
             .lock()
@@ -2405,6 +2410,15 @@ impl ReplicaController {
                     eprintln!("replication: stopped: {msg}");
                     self.set_last_error(Some(msg));
                     break;
+                }
+                Err(StandbySessionError::OtherBuild(msg)) => {
+                    if self.last_error().as_ref() != Some(&msg) {
+                        eprintln!("replication: cannot follow the primary yet: {msg}");
+                        self.set_last_error(Some(msg));
+                    }
+                    if self.sleep_interruptible(Duration::from_millis(BACKOFF_MAX_MS)) {
+                        break;
+                    }
                 }
                 Err(StandbySessionError::Transient(msg)) => {
                     self.set_last_error(Some(msg));
@@ -2531,7 +2545,7 @@ impl ReplicaController {
                 true => "primary",
                 false => "replica",
             };
-            return Err(StandbySessionError::Fatal(format!(
+            return Err(StandbySessionError::OtherBuild(format!(
                 "the primary and this replica are different builds of RustSQL: replication \
                  protocol {ver} on the primary, {REPL_PROTO_VERSION} here; upgrade the {older}"
             )));
@@ -3568,6 +3582,8 @@ struct RawTxFrame {
 
 enum StandbySessionError {
     Transient(String),
+    /// Goes away once the other side is upgraded.
+    OtherBuild(String),
     Fatal(String),
 }
 

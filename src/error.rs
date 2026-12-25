@@ -133,8 +133,18 @@ impl SqlError {
             ErrorCategory::TypeError,
             1210,
             "HY000",
-            "Incorrect arguments to LIMIT",
+            "Incorrect arguments to mysqld_stmt_execute",
             span,
+        )
+    }
+
+    pub fn negative_limit(span: Span) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1690,
+            "22003",
+            "signed integer value is out of range in 'mysqld_stmt_execute'",
+            Some(span),
         )
     }
 
@@ -828,6 +838,26 @@ impl SqlError {
             1153,
             "08S01",
             format!("Got a packet bigger than 'max_allowed_packet' bytes ({max_bytes})"),
+            None,
+        )
+    }
+
+    pub fn packets_out_of_order() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1156,
+            "08S01",
+            "Got packets out of order",
+            None,
+        )
+    }
+
+    pub fn corrupted_compressed_packet() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1157,
+            "08S01",
+            "Couldn't uncompress communication packet",
             None,
         )
     }

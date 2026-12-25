@@ -136,6 +136,7 @@ use crate::exec::{
     expr_references_column, fill_added_column, fill_default_exprs, next_number, rename_table,
     resolve_constraint,
 };
+use crate::exec::{describe_count, describe_query_values, describe_value};
 use crate::parser::{
     enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
     parse_trigger_body_standalone, parse_view_body, set_statement_height, statement_height,
@@ -2060,6 +2061,8 @@ pub struct Session {
     handshake_collation: Option<u8>,
     /// Protocol version and cipher of an encrypted connection.
     tls: Option<(String, String)>,
+    /// Whether the packets to and from the client are compressed.
+    compressed: bool,
     // Block M1: active trigger recursion stack and `NEW`/`OLD` pseudo-row context.
     trigger_stack: TriggerExecStack,
     active_trigger_ctx: Option<TriggerRowCtx>,
@@ -2195,6 +2198,7 @@ impl Session {
             tx_options: Default::default(),
             handshake_collation: None,
             tls: None,
+            compressed: false,
             trigger_stack: TriggerExecStack::default(),
             active_trigger_ctx: None,
             temp: None,
@@ -2252,6 +2256,7 @@ impl Session {
             tx_options: Default::default(),
             handshake_collation: None,
             tls: None,
+            compressed: false,
             trigger_stack: TriggerExecStack::default(),
             active_trigger_ctx: None,
             temp: None,
@@ -2339,6 +2344,7 @@ impl Session {
             tx_options: Default::default(),
             handshake_collation: None,
             tls: None,
+            compressed: false,
             trigger_stack: TriggerExecStack::default(),
             active_trigger_ctx: None,
             temp: None,
@@ -5052,12 +5058,13 @@ impl Session {
                     }
                     Err(e) => return Err(e),
                 };
-                let expected_cols = if ins.columns.is_empty() {
-                    schema.visible_columns().count()
+                let mut columns: Vec<&ColumnDef> = Vec::new();
+                if ins.columns.is_empty() {
+                    columns.extend(schema.visible_columns().map(|(_, column)| column));
                 } else {
                     let mut seen: HashSet<usize> = HashSet::with_capacity(ins.columns.len());
                     for col_ident in &ins.columns {
-                        let (idx, _) =
+                        let (idx, column) =
                             schema.find_column(col_ident.name.as_ref()).ok_or_else(|| {
                                 SqlError::unknown_column(
                                     col_ident.name.as_ref(),
@@ -5071,9 +5078,10 @@ impl Session {
                                 Some(col_ident.span),
                             ));
                         }
+                        columns.push(column);
                     }
-                    ins.columns.len()
-                };
+                }
+                let expected_cols = columns.len();
                 match &ins.source {
                     InsertSource::Values(rows) => {
                         let mut ctx = self.make_eval_ctx();
@@ -5082,7 +5090,8 @@ impl Session {
                             if row_exprs.len() != expected_cols {
                                 return Err(SqlError::column_count_mismatch(r_idx + 1));
                             }
-                            for expr in row_exprs {
+                            for (expr, column) in row_exprs.iter().zip(&columns) {
+                                describe_value(&self.config.functions, column, expr);
                                 if !matches!(expr.kind, ExprKind::DefaultVal)
                                     && !expr_has_subquery(expr)
                                 {
@@ -5103,6 +5112,7 @@ impl Session {
                         if query_cols.len() != expected_cols {
                             return Err(SqlError::column_count_mismatch(1));
                         }
+                        describe_query_values(&self.config.functions, &columns, query);
                     }
                 }
                 if !ins.on_duplicate.is_empty() {
@@ -5164,13 +5174,16 @@ impl Session {
                                 Some(tbl.span),
                             ));
                         }
-                        if schema.find_column(assign.column.name.as_ref()).is_none() {
-                            return Err(SqlError::unknown_column(
-                                assign.column.name.as_ref(),
-                                "field list",
-                                Some(assign.column.span),
-                            ));
-                        }
+                        let (_, column) = schema
+                            .find_column(assign.column.name.as_ref())
+                            .ok_or_else(|| {
+                                SqlError::unknown_column(
+                                    assign.column.name.as_ref(),
+                                    "field list",
+                                    Some(assign.column.span),
+                                )
+                            })?;
+                        describe_value(&self.config.functions, column, &assign.value);
                         if !matches!(assign.value.kind, ExprKind::DefaultVal)
                             && !expr_has_subquery(&assign.value)
                         {
@@ -5222,6 +5235,7 @@ impl Session {
                     }
                 }
                 if let Some(lim) = upd.limit {
+                    describe_count(&self.config.functions, lim);
                     lim.check_bound(dummy_params.len())?;
                 }
                 Ok(Vec::new())
@@ -5304,6 +5318,7 @@ impl Session {
                     }
                 }
                 if let Some(lim) = del.limit {
+                    describe_count(&self.config.functions, lim);
                     lim.check_bound(dummy_params.len())?;
                 }
                 Ok(Vec::new())
@@ -6052,10 +6067,24 @@ impl Session {
         self.tls = tls;
     }
 
-    /// `Ssl_cipher` and `Ssl_version`, empty on a connection without TLS.
-    fn add_tls_status(&self, rows: &mut Vec<(&'static str, String)>) {
+    pub(crate) fn set_compressed(&mut self, compressed: bool) {
+        self.compressed = compressed;
+    }
+
+    /// `Ssl_cipher` and `Ssl_version`, empty on a connection without TLS, and `Compression`.
+    fn add_connection_status(&self, rows: &mut Vec<(&'static str, String)>) {
         let (version, cipher) = self.tls.clone().unwrap_or_default();
-        for (name, value) in [("Ssl_cipher", cipher), ("Ssl_version", version)] {
+        let (compression, algorithm, level) = match self.compressed {
+            true => ("ON", "zlib", "6"),
+            false => ("OFF", "", "0"),
+        };
+        for (name, value) in [
+            ("Compression", compression.to_owned()),
+            ("Compression_algorithm", algorithm.to_owned()),
+            ("Compression_level", level.to_owned()),
+            ("Ssl_cipher", cipher),
+            ("Ssl_version", version),
+        ] {
             let at = rows.partition_point(|(other, _)| *other < name);
             rows.insert(at, (name, value));
         }
@@ -8465,7 +8494,7 @@ impl Session {
             shared_cat,
             owned_cat,
         );
-        self.add_tls_status(&mut rows);
+        self.add_connection_status(&mut rows);
         if let Some(pat) = like {
             let pat_lc = pat.to_ascii_lowercase();
             rows.retain(|(name, _)| sql_like_match(&name.to_ascii_lowercase(), &pat_lc, '\\'));
@@ -28056,6 +28085,7 @@ fn validate_upsert_assignments(
                 Some(assign.value.span),
             ));
         }
+        describe_value(&ctx.config.functions, col_def, &assign.value);
         // Those with a subquery are checked by `prepare_upsert`.
         if !matches!(assign.value.kind, ExprKind::DefaultVal) && !expr_has_subquery(&assign.value) {
             let params = &upsert_names::with_source_row(ctx, 1, params);
@@ -38033,6 +38063,7 @@ fn resolve_multi_update_targets(
             ));
         }
         let target_col = &scope.tables[slot_idx].schema.columns[col_idx];
+        describe_value(&ctx.config.functions, target_col, &assign.value);
         if target_col.is_generated() && !matches!(assign.value.kind, ExprKind::DefaultVal) {
             return Err(SqlError::generated_col_value_not_allowed(
                 &target_col.name,
