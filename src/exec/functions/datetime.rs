@@ -641,12 +641,10 @@ fn format_kinds(format: &str) -> (bool, bool, bool) {
     while let Some(c) = chars.next() {
         if c == '%' {
             match chars.next() {
-                Some('H' | 'h' | 'I' | 'i' | 'k' | 'l' | 'p' | 'r' | 'S' | 's' | 'T') => {
-                    time = true
-                }
+                Some('H' | 'h' | 'I' | 'i' | 'k' | 'l' | 'r' | 'S' | 's' | 'T') => time = true,
                 Some('f') => (time, micro) = (true, true),
                 // A day alone does not make a date of a time: it adds its hours.
-                Some('d' | 'D' | 'e' | '.' | '@' | '#' | '%') | None => {}
+                Some('p' | 'd' | 'D' | 'e' | '.' | '@' | '#' | '%') | None => {}
                 Some(_) => date = true,
             }
         }
@@ -677,7 +675,7 @@ fn is_space(c: char) -> bool {
 /// The text that `STR_TO_DATE` has not read yet.
 struct Rest<'t>(&'t str);
 
-impl Rest<'_> {
+impl<'t> Rest<'t> {
     /// Leaves out the characters that `skipped` holds for.
     fn skip(&mut self, skipped: impl Fn(char) -> bool) {
         self.0 = self.0.trim_start_matches(skipped);
@@ -841,17 +839,18 @@ impl DateFormat {
         }
         let text = eval_value_text(value);
         let warn = |code, message| ctx.config.functions.warn(code, message);
-        let refused = || {
-            let message = format!("Incorrect datetime value: '{text}' for function str_to_date");
+        let refused = |(kind, text)| {
+            let message = format!("Incorrect {kind} value: '{text}' for function str_to_date");
             warn(1411, message);
             EvalValue::Null
         };
-        let Some(read) = str_to_date(&text, &self.parts) else {
-            return refused();
+        let read = match str_to_date(&text, &self.parts) {
+            Ok(read) => read,
+            Err(what) => return refused(what),
         };
         let (at_once, later) = self.refuses_zeros(&read.p);
         if at_once {
-            return refused();
+            return refused(("datetime", &*text));
         }
         if read.truncated {
             let kind = match (self.date, self.time) {
@@ -862,7 +861,7 @@ impl DateFormat {
             warn(1292, format!("Truncated incorrect {kind} value: '{text}'"));
         }
         if later {
-            return refused();
+            return refused(("datetime", &*text));
         }
         let p = read.p;
         if !self.date && self.time {
@@ -873,7 +872,7 @@ impl DateFormat {
         let moment = if self.time {
             p.micros().map(EvalValue::DateTime)
         } else {
-            // What was read has at most 12 months and 31 days.
+            // What was read has at most 12 months and 99 days.
             ymd_to_days(p.year as i32, p.month as u8, p.day as u8).map(EvalValue::Date)
         };
         match moment {
@@ -893,118 +892,182 @@ impl DateFormat {
     }
 }
 
-fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
-    let mut rest = Rest(text);
-    let mut r = Read::default();
-    let (mut pm, mut twelve, mut yearday) = (None, false, None);
-    let (mut weekday, mut week, mut week_year) = (None, None, None);
-    let (mut sunday_week, mut strict_week) = (true, false);
-    for part in format {
-        rest.skip_spaces();
-        if rest.0.is_empty() {
-            break;
-        }
-        let specifier = match *part {
-            FormatPart::Literal(c) if rest.starts_with(c) => continue,
-            FormatPart::Literal(_) => return None,
-            FormatPart::Specifier(c) => c,
-        };
-        match specifier {
-            'Y' => {
-                let (n, len) = rest.number(4)?;
-                r.p.year = if len <= 2 {
-                    n + if n < 70 { 2000 } else { 1900 }
-                } else {
-                    n
-                };
-            }
-            'y' => {
-                let n = rest.number(2)?.0;
-                r.p.year = n + if n < 70 { 2000 } else { 1900 };
-            }
-            'm' | 'c' => r.p.month = rest.number(2)?.0,
-            'M' => r.p.month = rest.name(&MONTHS, usize::MAX)? + 1,
-            'b' => r.p.month = rest.short_name(&SHORT_MONTHS, &MONTHS)? + 1,
-            'd' | 'e' => r.p.day = rest.number(2)?.0,
-            'D' => {
-                r.p.day = rest.number(2)?.0;
-                let mut left = rest.0.chars();
-                left.by_ref().take(2).for_each(drop);
-                rest.0 = left.as_str();
-            }
-            'H' | 'k' => r.p.hour = rest.number(2)?.0,
-            'h' | 'I' | 'l' => {
-                r.p.hour = rest.number(2)?.0;
-                twelve = true;
-            }
-            'i' => r.p.minute = rest.number(2)?.0,
-            'S' | 's' => r.p.second = rest.number(2)?.0,
-            'f' => {
-                let (n, len) = rest.number(6)?;
-                r.p.micro = n * 10u32.pow(6 - len as u32);
-            }
-            'p' => pm = Some(rest.half_of_day()?),
-            spec @ ('r' | 'T') => {
-                r.p.hour = rest.number(2)?.0;
-                for slot in [&mut r.p.minute, &mut r.p.second] {
-                    if rest.starts_with(':') {
-                        *slot = rest.number(2)?.0;
-                    }
-                }
-                if spec == 'r' {
-                    twelve = true;
-                    rest.skip_spaces();
-                    pm = rest.half_of_day();
-                }
-            }
-            'a' => weekday = Some(rest.short_name(&SHORT_DAYS, &DAYS)?),
-            'W' => weekday = Some(rest.name(&DAYS, usize::MAX)?),
-            'w' => {
-                let n = rest.number(1)?.0;
-                if n > 6 {
-                    return None;
-                }
-                weekday = Some((n + 6) % 7);
-            }
-            'j' => yearday = Some(rest.number(3)?.0),
-            spec @ ('U' | 'u' | 'V' | 'v') => {
-                let n = rest.number(2)?.0;
-                sunday_week = matches!(spec, 'U' | 'V');
-                strict_week = matches!(spec, 'V' | 'v');
-                if n > 53 || (strict_week && n == 0) {
-                    return None;
-                }
-                week = Some(n);
-            }
-            spec @ ('X' | 'x') => {
-                week_year = Some((rest.number(4)?.0, spec == 'X'));
-            }
-            '.' => rest.skip(|c| c.is_ascii_punctuation()),
-            '@' => rest.skip(|c| c.is_ascii_alphabetic()),
-            '#' => rest.skip(|c| c.is_ascii_digit()),
-            _ => return None,
-        }
+/// The days from 1970 to the first day of a year, which can be 0.
+fn first_day(year: u32) -> Option<i64> {
+    match year {
+        0 => Some(1 - EPOCH_DAY),
+        _ => ymd_to_days(year as i32, 1, 1).map(i64::from),
     }
+}
+
+/// `%r` and `%T`
+const TIME_OF_12_HOURS: [FormatPart; 6] = [
+    FormatPart::Specifier('I'),
+    FormatPart::Literal(':'),
+    FormatPart::Specifier('i'),
+    FormatPart::Literal(':'),
+    FormatPart::Specifier('S'),
+    FormatPart::Specifier('p'),
+];
+const TIME_OF_24_HOURS: [FormatPart; 5] = [
+    FormatPart::Specifier('H'),
+    FormatPart::Literal(':'),
+    FormatPart::Specifier('i'),
+    FormatPart::Literal(':'),
+    FormatPart::Specifier('S'),
+];
+
+/// What the parts of a `STR_TO_DATE` format gave so far.
+#[derive(Default)]
+struct Fields<'t> {
+    p: Parsed,
+    /// Whether the hour is one of 12, and one of the afternoon.
+    twelve: bool,
+    pm: bool,
+    yearday: Option<u32>,
+    weekday: Option<u32>,
+    week: Option<u32>,
+    week_year: Option<(u32, bool)>,
+    /// Whether weeks start on Sunday, and belong to one year each.
+    sunday_week: bool,
+    strict_week: bool,
+    /// The text that `%r` or `%T` refused.
+    no_time: Option<&'t str>,
+}
+
+impl<'t> Fields<'t> {
+    fn read(&mut self, rest: &mut Rest<'t>, format: &[FormatPart]) -> Option<()> {
+        for part in format {
+            rest.skip_spaces();
+            if rest.0.is_empty() {
+                break;
+            }
+            let specifier = match *part {
+                FormatPart::Literal(c) if rest.starts_with(c) => continue,
+                FormatPart::Literal(_) => return None,
+                FormatPart::Specifier(c) => c,
+            };
+            match specifier {
+                'Y' => {
+                    let (n, len) = rest.number(4)?;
+                    self.p.year = if len <= 2 {
+                        n + if n < 70 { 2000 } else { 1900 }
+                    } else {
+                        n
+                    };
+                }
+                'y' => {
+                    let n = rest.number(2)?.0;
+                    self.p.year = n + if n < 70 { 2000 } else { 1900 };
+                }
+                'm' | 'c' => self.p.month = rest.number(2)?.0,
+                'M' => self.p.month = rest.name(&MONTHS, usize::MAX)? + 1,
+                'b' => self.p.month = rest.short_name(&SHORT_MONTHS, &MONTHS)? + 1,
+                'd' | 'e' => self.p.day = rest.number(2)?.0,
+                'D' => {
+                    self.p.day = rest.number(2)?.0;
+                    let mut left = rest.0.chars();
+                    left.by_ref().take(2).for_each(drop);
+                    rest.0 = left.as_str();
+                }
+                'H' | 'k' => self.p.hour = rest.number(2)?.0,
+                'h' | 'I' | 'l' => {
+                    self.p.hour = rest.number(2)?.0;
+                    self.twelve = true;
+                }
+                'i' => self.p.minute = rest.number(2)?.0,
+                'S' | 's' => self.p.second = rest.number(2)?.0,
+                'f' => {
+                    let (n, len) = rest.number(6)?;
+                    self.p.micro = n * 10u32.pow(6 - len as u32);
+                }
+                'p' if self.twelve => self.pm |= rest.half_of_day()?,
+                'r' => self.read_time(rest, &TIME_OF_12_HOURS)?,
+                'T' => self.read_time(rest, &TIME_OF_24_HOURS)?,
+                'a' => self.weekday = Some(rest.short_name(&SHORT_DAYS, &DAYS)?),
+                'W' => self.weekday = Some(rest.name(&DAYS, usize::MAX)?),
+                'w' => {
+                    let n = rest.number(1)?.0;
+                    if n > 6 {
+                        return None;
+                    }
+                    self.weekday = Some((n + 6) % 7);
+                }
+                'j' => self.yearday = Some(rest.number(3)?.0),
+                spec @ ('U' | 'u' | 'V' | 'v') => {
+                    let n = rest.number(2)?.0;
+                    self.sunday_week = matches!(spec, 'U' | 'V');
+                    self.strict_week = matches!(spec, 'V' | 'v');
+                    if n > 53 || (self.strict_week && n == 0) {
+                        return None;
+                    }
+                    self.week = Some(n);
+                }
+                spec @ ('X' | 'x') => {
+                    self.week_year = Some((rest.number(4)?.0, spec == 'X'));
+                }
+                '.' => rest.skip(|c| c.is_ascii_punctuation()),
+                '@' => rest.skip(|c| c.is_ascii_alphabetic()),
+                '#' => rest.skip(|c| c.is_ascii_digit()),
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Reads a time, which counts as a format of its own.
+    fn read_time(&mut self, rest: &mut Rest<'t>, format: &[FormatPart]) -> Option<()> {
+        let start = rest.0;
+        let mut time = Fields {
+            p: self.p,
+            ..Fields::default()
+        };
+        let read = time.read(rest, format).and_then(|()| time.settle_hour());
+        if read.is_none() {
+            self.no_time = Some(start);
+        }
+        self.p = time.p;
+        read
+    }
+
+    fn settle_hour(&mut self) -> Option<()> {
+        if self.twelve {
+            if !(1..=12).contains(&self.p.hour) {
+                return None;
+            }
+            self.p.hour = self.p.hour % 12 + if self.pm { 12 } else { 0 };
+        }
+        Some(())
+    }
+}
+
+/// Reads `text`. An error is the kind of value that was wanted and the text that is none.
+fn str_to_date<'t>(text: &'t str, format: &[FormatPart]) -> Result<Read, (&'static str, &'t str)> {
+    let mut rest = Rest(text);
+    let mut fields = Fields::default();
+    let read = fields.read(&mut rest, format);
+    read.and_then(|()| finish(&mut fields, rest))
+        .ok_or_else(|| {
+            fields
+                .no_time
+                .map_or(("datetime", text), |text| ("time", text))
+        })
+}
+
+/// The date and time of what was read, `rest` being left over.
+fn finish(fields: &mut Fields<'_>, mut rest: Rest<'_>) -> Option<Read> {
+    fields.settle_hour()?;
+    let mut r = Read {
+        p: fields.p,
+        truncated: false,
+    };
+    let (weekday, week, week_year) = (fields.weekday, fields.week, fields.week_year);
+    let (sunday_week, strict_week) = (fields.sunday_week, fields.strict_week);
     rest.skip_spaces();
     r.truncated = !rest.0.is_empty();
-    if twelve {
-        if !(1..=12).contains(&r.p.hour) {
-            return None;
-        }
-        r.p.hour %= 12;
-    }
-    if pm == Some(true) {
-        if r.p.hour > 12 {
-            return None;
-        }
-        r.p.hour = r.p.hour % 12 + 12;
-    }
     let mut days = None;
-    if let Some(n) = yearday {
-        if n == 0 {
-            return None;
-        }
-        days = Some(i64::from(ymd_to_days(r.p.year as i32, 1, 1)?) + i64::from(n) - 1);
+    if let Some(n) = fields.yearday.filter(|&n| n > 0) {
+        days = Some(first_day(r.p.year)? + i64::from(n) - 1);
     }
     if let (Some(week), Some(weekday)) = (week, weekday) {
         // `%V` and `%v` need the matching year, `%U` and `%u` must not have one.
@@ -1013,7 +1076,7 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
             None if !strict_week => r.p.year,
             _ => return None,
         };
-        let first = i64::from(ymd_to_days(year as i32, 1, 1)?);
+        let first = first_day(year)?;
         // The first day of week 1, and the offset of the day within a week.
         let (start_day, offset) = if sunday_week {
             ((weekday_of(first) + 1) % 7, (i64::from(weekday) + 1) % 7)
@@ -1030,22 +1093,25 @@ fn str_to_date(text: &str, format: &[FormatPart]) -> Option<Read> {
         days = Some(first + first_week + (i64::from(week) - 1) * 7 + offset);
     }
     if let Some(days) = days {
-        let date = date_parts(days);
-        (r.p.year, r.p.month, r.p.day) = (date.year, date.month, date.day);
+        (r.p.year, r.p.month, r.p.day) = match days + EPOCH_DAY {
+            ..=0 => return None,
+            // MySQL has no dates for the days of year 0.
+            1..=365 => (0, 0, 0),
+            _ => {
+                let date = date_parts(days);
+                (date.year, date.month, date.day)
+            }
+        };
     }
-    if r.p.year > 9999
-        || r.p.month > 12
-        || r.p.day > 31
-        || r.p.hour > 23
-        || r.p.minute > 59
-        || r.p.second > 59
-    {
+    if r.p.year > 9999 || r.p.month > 12 || r.p.hour > 23 || r.p.minute > 59 || r.p.second > 59 {
         return None;
     }
-    // A full date must be one of the calendar; zero parts stay as they are.
+    // A full date must be one of the calendar; without a month or in a time, any day will do.
     if r.p.month > 0
         && r.p.day > 0
-        && u32::from(days_in_month(r.p.year as i32, r.p.month as u8)) < r.p.day
+        && (u32::from(days_in_month(r.p.year as i32, r.p.month as u8)) < r.p.day
+            // Year 0 is no leap year.
+            || (r.p.year, r.p.month, r.p.day) == (0, 2, 29))
     {
         return None;
     }

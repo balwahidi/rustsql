@@ -238,3 +238,110 @@ SELECT id, STR_TO_DATE(v, '%b %d %Y') FROM n
 = 10 | 2020-10-10
 SELECT COUNT(*) FROM n WHERE STR_TO_DATE(v, '%b %d %Y') >= '2020-01-01'
 = 3
+SET sql_mode = ''
+SELECT STR_TO_DATE('0000 0', '%Y %j')
+= 0000-00-00
+SELECT STR_TO_DATE('0000 1', '%Y %j')
+= 0000-00-00
+SELECT STR_TO_DATE('0000 365', '%Y %j')
+= 0000-00-00
+SELECT STR_TO_DATE('0000 366', '%Y %j')
+= 0001-01-01
+SELECT STR_TO_DATE('0000 999', '%Y %j')
+= 0002-09-26
+SELECT STR_TO_DATE('2024 0', '%Y %j')
+= 2024-00-00
+SELECT STR_TO_DATE('2024 366', '%Y %j')
+= 2024-12-31
+SELECT STR_TO_DATE('9999 366', '%Y %j')
+= NULL
+SELECT STR_TO_DATE('0000 0 Sun', '%Y %U %a')
+= NULL
+SELECT STR_TO_DATE('0000 0 Sun', '%Y %u %a')
+= 0000-00-00
+SELECT STR_TO_DATE('0000 1 Mon', '%X %V %a')
+= 0000-00-00
+SELECT STR_TO_DATE('0000 53 Sat', '%x %v %a')
+= 0001-01-06
+SELECT STR_TO_DATE('0001 0 Sun', '%Y %U %a')
+= 0000-00-00
+SELECT STR_TO_DATE('9999 53 Sat', '%Y %U %a')
+= NULL
+SELECT STR_TO_DATE('5 10:20', '%d %H:%i')
+= 130:20:00
+SELECT STR_TO_DATE('0 10:20', '%d %H:%i')
+= 10:20:00
+SELECT STR_TO_DATE('31 23:59', '%e %H:%i')
+= 767:59:00
+SELECT STR_TO_DATE('32 21:10', '%d %H:%i')
+= 789:10:00
+SELECT STR_TO_DATE('99 23:59:59', '%d %T')
+= 2399:59:59
+SHOW WARNINGS
+SELECT STR_TO_DATE('32 1 2020', '%d %m %Y')
+= NULL
+SELECT STR_TO_DATE('9 PM', '%H %p')
+= NULL
+SELECT STR_TO_DATE('9 PM', '%h %p')
+= 21:00:00
+SELECT STR_TO_DATE('PM', '%p')
+= NULL
+SELECT STR_TO_DATE('aug 1', '%b %d %p')
+= 0000-08-01
+SELECT STR_TO_DATE('aug 1 AM', '%b %d %p')
+= NULL
+SELECT STR_TO_DATE('1:2:3 PM', '%T %p')
+= NULL
+SHOW WARNINGS
+= Warning | 1411 | Incorrect datetime value: '1:2:3 PM' for function str_to_date
+SELECT STR_TO_DATE('4 1:2:3 PM', '%h %r')
+= NULL
+SHOW WARNINGS
+= Warning | 1411 | Incorrect datetime value: '4 1:2:3 PM' for function str_to_date
+SELECT STR_TO_DATE('1:', '%r')
+= 01:00:00
+SHOW WARNINGS
+SELECT STR_TO_DATE('1:', '%T')
+= 01:00:00
+SHOW WARNINGS
+SELECT STR_TO_DATE('1 2 3', '%r')
+= NULL
+SHOW WARNINGS
+= Warning | 1411 | Incorrect time value: '1 2 3' for function str_to_date
+SELECT STR_TO_DATE('5 1 2 3', '%d %T')
+= NULL
+SHOW WARNINGS
+= Warning | 1411 | Incorrect time value: '1 2 3' for function str_to_date
+SELECT STR_TO_DATE('13:2:3 AM', '%r')
+= NULL
+SHOW WARNINGS
+= Warning | 1411 | Incorrect time value: '13:2:3 AM' for function str_to_date
+SELECT STR_TO_DATE('1:2:3 x', '%r')
+= NULL
+SHOW WARNINGS
+= Warning | 1411 | Incorrect time value: '1:2:3 x' for function str_to_date
+SELECT STR_TO_DATE('1 : 2 : 3  PM', '%r')
+= 13:02:03
+SHOW WARNINGS
+SELECT STR_TO_DATE('1:2:3 PM 4', '%r %h')
+= 04:02:03
+SHOW WARNINGS
+SELECT STR_TO_DATE('12:1:1 AM', '%r')
+= 00:01:01
+SHOW WARNINGS
+SELECT STR_TO_DATE('24:0:0', '%T')
+= NULL
+SHOW WARNINGS
+= Warning | 1411 | Incorrect datetime value: '24:0:0' for function str_to_date
+SELECT STR_TO_DATE('0 2 29', '%Y %m %d')
+= 2000-02-29
+SELECT STR_TO_DATE('0000 2 29', '%Y %m %d')
+= NULL
+SELECT STR_TO_DATE('0004 2 29', '%Y %m %d')
+= 0004-02-29
+SELECT STR_TO_DATE('0000 feb 29', '%Y %b %d')
+= NULL
+SELECT STR_TO_DATE('32 2024', '%d %Y')
+= 2024-00-32
+SELECT STR_TO_DATE('99', '%d')
+= 0000-00-99
