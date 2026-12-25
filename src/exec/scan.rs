@@ -1897,6 +1897,15 @@ pub(super) fn expr_any(expr: &Expr<'_>, test: &dyn Fn(&ExprKind<'_>) -> bool) ->
     found
 }
 
+/// Whether `test` holds for `expr` or a part of it. Subqueries are not looked into.
+pub(crate) fn any_part(expr: &Expr<'_>, test: &dyn Fn(&Expr<'_>) -> bool) -> bool {
+    let mut found = test(expr);
+    if !found {
+        for_each_operand(expr, &mut |e| found = found || any_part(e, test));
+    }
+    found
+}
+
 /// Compiles expressions of one statement, and notes how many columns of the row they read.
 pub(super) struct Compiler<'c> {
     env: Env<'c>,

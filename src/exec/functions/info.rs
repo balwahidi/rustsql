@@ -59,14 +59,16 @@ fn name_type() -> Result<ResultType, SqlError> {
 
 fn user(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {
     let config = call.ctx.config;
-    let user = match config.functions.client_host() {
-        Some(host) => format!(
-            "{}@{host}",
-            config.current_user.as_deref().unwrap_or("root")
-        ),
-        None => config.current_user_display(),
+    let (user, host) = match &config.invoker {
+        Some((user, host)) => (user, host),
+        None => (&config.current_user, &config.current_host),
     };
-    Ok(string_value(false, user.into_bytes()))
+    let user = user.as_deref().unwrap_or("root");
+    let shown = match config.functions.client_host() {
+        Some(host) => format!("{user}@{host}"),
+        None => format!("{user}@{host}"),
+    };
+    Ok(string_value(false, shown.into_bytes()))
 }
 
 fn benchmark(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<EvalValue<'static>, SqlError> {

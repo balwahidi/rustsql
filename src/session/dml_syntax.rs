@@ -91,7 +91,8 @@ fn literal(value: Value, span: Span) -> Expr<'static> {
 
 impl Session {
     /// Replaces every `VALUES` expression of `stmt` that holds a subquery with its value, read
-    /// before the insert starts, as the rows of `INSERT ... SELECT` are. `None` if there is none.
+    /// before the insert starts, as the rows of `INSERT ... SELECT` are. `None` if there is none, or
+    /// if triggers can change what they read: user variables.
     pub(super) fn bind_insert_subqueries(
         &mut self,
         stmt: &InsertStmt<'_>,
@@ -105,6 +106,13 @@ impl Session {
         }
         if let Some(at) = (rows.iter()).position(|row| row.len() != rows[0].len()) {
             return Err(SqlError::column_count_mismatch(at + 1));
+        }
+        if rows.iter().flatten().any(trigger_rows::reads_user_vars)
+            && !self.is_temporary(&stmt.table)
+            && (self.resolve_dml_target_and_triggers(&stmt.table)?)
+                .is_some_and(|target| target.triggers.has_insert())
+        {
+            return Ok(None);
         }
         let target = self.row_target(stmt)?;
         let mut bound = Vec::with_capacity(rows.len());
@@ -134,7 +142,7 @@ impl Session {
     }
 
     /// The row `row` of a `VALUES` list with the values of its subqueries.
-    fn bind_row(
+    pub(super) fn bind_row(
         &mut self,
         target: Option<&RowTarget>,
         row: &[Expr<'_>],
@@ -236,12 +244,12 @@ impl Session {
 }
 
 /// The table that a `VALUES` row is for.
-struct RowTarget {
-    db: String,
-    schema: TableSchema,
-    columns: Vec<usize>,
+pub(super) struct RowTarget {
+    pub(super) db: String,
+    pub(super) schema: TableSchema,
+    pub(super) columns: Vec<usize>,
     /// Whether a `BEFORE` trigger still replaces the `NULL`s that the columns refuse.
-    has_trigger: bool,
+    pub(super) has_trigger: bool,
 }
 
 impl Session {

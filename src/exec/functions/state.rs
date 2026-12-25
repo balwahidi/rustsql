@@ -62,6 +62,8 @@ impl Rand {
 struct Data {
     /// Statements run inside statements.
     depth: u32,
+    /// The UTC time of the outermost statement, once something has read it.
+    clock: Option<i64>,
     row_count: i64,
     found_rows: u64,
     keep_found_rows: bool,
@@ -266,6 +268,7 @@ impl SessionFunctions {
         let mut data = self.data();
         data.depth += 1;
         if data.depth == 1 {
+            data.clock = None;
             data.previous_insert_id = last_insert_id;
             data.last_insert_id = None;
             data.warnings.clear();
@@ -287,6 +290,15 @@ impl SessionFunctions {
             data.is_stopped = false;
             data.next_row_error = None;
         }
+    }
+
+    /// The UTC time in microseconds that the statement runs at, also for the triggers it fires.
+    pub(crate) fn clock_us(&self) -> i64 {
+        let mut data = self.data();
+        if data.depth == 0 {
+            return crate::types::current_utc_datetime_us_precise();
+        }
+        *(data.clock).get_or_insert_with(crate::types::current_utc_datetime_us_precise)
     }
 
     /// `None` while an outer statement still runs.

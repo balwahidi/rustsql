@@ -358,7 +358,7 @@ impl SessionConfig {
             .and_then(|t| t.parse::<f64>().ok());
         let utc = match set {
             Some(secs) => (secs * 1e6).round() as i64,
-            None => crate::types::current_utc_datetime_us_precise(),
+            None => self.functions.clock_us(),
         };
         utc + self.tz_offset_us()
     }

@@ -185,6 +185,17 @@ impl Session {
         Ok(())
     }
 
+    /// Makes an `AUTO_INCREMENT` value that the new `row` is still to get `NULL`: no other row can
+    /// have it, so the keys with that column find none that is in the way.
+    pub(super) fn leave_out_new_id(&self, schema: &TableSchema, row: &mut [Value]) {
+        if let Some(column) = schema.auto_increment_index()
+            && row[column].as_u64() == Some(0)
+            && !self.config.no_auto_value_on_zero
+        {
+            row[column] = Value::Null;
+        }
+    }
+
     /// Gives the new `row`, which another one is in the way of, the `AUTO_INCREMENT` value that it
     /// would have got: the assignments can read it.
     pub(super) fn make_upsert_id(

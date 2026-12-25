@@ -27,6 +27,7 @@ mod ordered;
 pub(crate) mod other_tables;
 mod outer_aggregates;
 mod param_types;
+mod parts;
 pub(crate) mod read_log;
 mod result_type;
 mod rollup;
@@ -60,7 +61,9 @@ use self::unique_rows::{TotalRows, UniqueRows, column_collations, distinct_rows,
 pub(crate) use functions::json::RAISE as JSON_VALUE_RAISE;
 pub(crate) use functions::{NullRule, StatementOutcome, zlib_pack, zlib_unpack};
 pub use functions::{SessionFunctions, UserLocks};
-pub(crate) use scan::expr_is_volatile;
+pub(crate) use parts::has_part;
+use parts::query_has_part;
+pub(crate) use scan::{any_part, expr_is_volatile};
 pub(crate) use upsert_subquery::{UpsertScopes, VALUES_ROW};
 
 use std::borrow::Cow;
@@ -8469,158 +8472,16 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
     }
 }
 
-fn table_ref_has_user_var_assign(tref: &TableRef<'_>) -> bool {
-    match &tref.source {
-        TableSource::Named { .. } => false,
-        TableSource::Derived(q) => query_body_has_user_var_assign(q),
-    }
-}
-
-fn select_stmt_has_user_var_assign(stmt: &SelectStmt<'_>) -> bool {
-    stmt.ctes
-        .iter()
-        .any(|cte| query_body_has_user_var_assign(&cte.query))
-        || stmt
-            .from
-            .as_ref()
-            .is_some_and(table_ref_has_user_var_assign)
-        || stmt.joins.iter().any(|j| {
-            table_ref_has_user_var_assign(&j.table)
-                || j.on.as_ref().is_some_and(expr_has_user_var_assign)
-        })
-        || stmt.projection.iter().any(|item| match item {
-            SelectProjectionItem::Wildcard { .. } => false,
-            SelectProjectionItem::Expr { expr, .. } => expr_has_user_var_assign(expr),
-        })
-        || stmt
-            .where_clause
-            .as_ref()
-            .is_some_and(expr_has_user_var_assign)
-        || stmt.group_by.iter().any(expr_has_user_var_assign)
-        || stmt.having.as_ref().is_some_and(expr_has_user_var_assign)
-        || stmt
-            .order_by
-            .iter()
-            .any(|ob| expr_has_user_var_assign(&ob.expr))
+fn is_user_var_assign(kind: &ExprKind<'_>) -> bool {
+    matches!(kind, ExprKind::AssignUserVar { .. })
 }
 
 fn query_body_has_user_var_assign(body: &QueryBody<'_>) -> bool {
-    match body {
-        QueryBody::Select(s) => select_stmt_has_user_var_assign(s),
-        QueryBody::Union(u) => {
-            u.ctes
-                .iter()
-                .any(|cte| query_body_has_user_var_assign(&cte.query))
-                || query_body_has_user_var_assign(&u.first)
-                || u.branches
-                    .iter()
-                    .any(|b| query_body_has_user_var_assign(&b.body))
-                || u.order_by
-                    .iter()
-                    .any(|ob| expr_has_user_var_assign(&ob.expr))
-        }
-    }
+    query_has_part(body, &is_user_var_assign)
 }
 
 pub(crate) fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
-    match &expr.kind {
-        ExprKind::AssignUserVar { .. } => true,
-        ExprKind::NullLit
-        | ExprKind::BoolLit(_)
-        | ExprKind::IntLit(_)
-        | ExprKind::DecLit(_)
-        | ExprKind::StrLit(_)
-        | ExprKind::HexLit(_)
-        | ExprKind::BitLit(_)
-        | ExprKind::Placeholder(_)
-        | ExprKind::Column { .. }
-        | ExprKind::SysVar { .. }
-        | ExprKind::UserVar(_)
-        | ExprKind::CurrentUser
-        | ExprKind::SelectRef(_)
-        | ExprKind::ConnectionId
-        | ExprKind::DefaultVal => false,
-        ExprKind::MatchAgainst { query, .. } => expr_has_user_var_assign(query),
-        ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
-            query_body_has_user_var_assign(q)
-        }
-        ExprKind::InSubquery {
-            expr: e, query: q, ..
-        }
-        | ExprKind::QuantifiedSubquery {
-            expr: e, query: q, ..
-        } => expr_has_user_var_assign(e) || query_body_has_user_var_assign(q),
-        ExprKind::UnaryPos(e)
-        | ExprKind::UnaryNeg(e)
-        | ExprKind::UnaryBinary(e)
-        | ExprKind::Collate { expr: e, .. }
-        | ExprKind::ConvertUsing { expr: e, .. }
-        | ExprKind::Not(e)
-        | ExprKind::IsNull { expr: e, .. }
-        | ExprKind::Cast { expr: e, .. } => expr_has_user_var_assign(e),
-        ExprKind::Binary { left, right, .. } => {
-            expr_has_user_var_assign(left) || expr_has_user_var_assign(right)
-        }
-        ExprKind::DateAddSub { base, amount, .. } => {
-            expr_has_user_var_assign(base) || expr_has_user_var_assign(amount)
-        }
-        ExprKind::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_user_var_assign(expr)
-                || expr_has_user_var_assign(low)
-                || expr_has_user_var_assign(high)
-        }
-        ExprKind::InList { expr, list, .. } => {
-            expr_has_user_var_assign(expr) || list.iter().any(expr_has_user_var_assign)
-        }
-        ExprKind::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_has_user_var_assign(expr)
-                || expr_has_user_var_assign(pattern)
-                || escape.as_deref().is_some_and(expr_has_user_var_assign)
-        }
-        ExprKind::Regexp { expr, pattern, .. } => {
-            expr_has_user_var_assign(expr) || expr_has_user_var_assign(pattern)
-        }
-        ExprKind::Case {
-            operand,
-            when_clauses,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(expr_has_user_var_assign)
-                || when_clauses
-                    .iter()
-                    .any(|(c, r)| expr_has_user_var_assign(c) || expr_has_user_var_assign(r))
-                || else_expr.as_deref().is_some_and(expr_has_user_var_assign)
-        }
-        ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_user_var_assign),
-        ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_user_var_assign),
-        ExprKind::GroupConcat {
-            exprs, order_by, ..
-        } => {
-            exprs.iter().any(expr_has_user_var_assign)
-                || order_by.iter().any(|ob| expr_has_user_var_assign(&ob.expr))
-        }
-        ExprKind::Window { args, over, .. } => {
-            args.iter().any(expr_has_user_var_assign)
-                || over.partition_by.iter().any(expr_has_user_var_assign)
-                || over
-                    .order_by
-                    .iter()
-                    .any(|ob| expr_has_user_var_assign(&ob.expr))
-                || over.frame.as_ref().is_some_and(|f| {
-                    f.offset_exprs()
-                        .into_iter()
-                        .flatten()
-                        .any(expr_has_user_var_assign)
-                })
-        }
-    }
+    has_part(expr, &is_user_var_assign)
 }
 
 fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {

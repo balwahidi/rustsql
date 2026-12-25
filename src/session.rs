@@ -95,11 +95,13 @@ mod row_faults;
 mod scan_order;
 use read_locks::{ReadLocks, StateBefore};
 mod semijoins;
+use trigger_rows::NewRows;
 use trigger_rules::TriggerPart;
 mod table_charset;
 mod temp_tables;
 mod trigger_access;
 mod trigger_locks;
+mod trigger_rows;
 mod trigger_rules;
 mod unnamed_columns;
 mod upsert_names;
@@ -877,6 +879,9 @@ pub struct SessionConfig {
     pub isolation_level: IsolationLevel,
     // Stage 7 + Block N2: authenticated account identity, peer/TLS metadata, and query budget.
     pub current_user: Option<String>,
+    /// The user and host of the client while a trigger runs, which has those of its definer.
+    #[doc(hidden)]
+    pub invoker: Option<(Option<String>, String)>,
     pub current_host: String,
     pub peer_host: String,
     pub tls_active: bool,
@@ -970,6 +975,7 @@ impl Default for SessionConfig {
             isolation_level: IsolationLevel::RepeatableRead,
             // Stage 7 + Block N2:
             current_user: None,
+            invoker: None,
             current_host: DEFAULT_ACCOUNT_HOST.to_owned(),
             peer_host: DEFAULT_ACCOUNT_HOST.to_owned(),
             tls_active: false,
@@ -41755,6 +41761,10 @@ impl Session {
 
         let prev_user = self.config.current_user.clone();
         let prev_host = self.config.current_host.clone();
+        let prev_invoker = self.config.invoker.clone();
+        if prev_invoker.is_none() {
+            self.config.invoker = Some((prev_user.clone(), prev_host.clone()));
+        }
         let prev_db = self.config.database.clone();
         let prev_modes = self.config.saved_sql_modes();
         let prev_collation = self.config.collation_connection.clone();
@@ -41827,6 +41837,7 @@ impl Session {
         self.trigger_stack.depth -= 1;
         self.config.current_user = prev_user;
         self.config.current_host = prev_host;
+        self.config.invoker = prev_invoker;
         self.config.database = prev_db;
         self.config.restore_sql_modes(prev_modes);
         self.config.collation_connection = prev_collation;
@@ -43369,84 +43380,24 @@ impl Session {
             let layout_mode = resolved.layout_mode;
 
             let mut query_memory = crate::memory::charge();
-            let raw_rows: Vec<Vec<Value>> = if let Some((col_count, rows)) = pre_materialized {
+            let mut new_rows = if let Some((col_count, rows)) = pre_materialized {
                 if !rows.is_empty() && col_count != target_indices.len() {
                     return Err(SqlError::column_count_mismatch(1));
                 }
-                rows
+                NewRows::Given(rows.into_iter())
             } else {
                 match &eff_stmt.source {
-                    InsertSource::Values(expr_rows) => {
-                        let mut out = Vec::with_capacity(expr_rows.len());
-                        for (r_idx, exprs) in expr_rows.iter().enumerate() {
-                            if exprs.len() != target_indices.len() {
-                                return Err(SqlError::column_count_mismatch(r_idx + 1));
+                    InsertSource::Values(rows) => {
+                        sess.check_new_rows(rows, &schema, &target_indices, params)?;
+                        let target = rows.iter().flatten().any(expr_has_subquery).then(|| {
+                            dml_syntax::RowTarget {
+                                db: target_db.clone(),
+                                schema: (*schema).clone(),
+                                columns: target_indices.clone(),
+                                has_trigger: !trigs.before_insert.is_empty(),
                             }
-                        }
-                        for (r_idx, exprs) in expr_rows.iter().enumerate() {
-                            for (&cidx, e) in target_indices.iter().zip(exprs.iter()) {
-                                if schema.columns[cidx].is_generated()
-                                    && !matches!(e.kind, ExprKind::DefaultVal)
-                                {
-                                    return Err(SqlError::generated_col_value_not_allowed(
-                                        &schema.columns[cidx].name,
-                                        &schema.name,
-                                        Some(e.span),
-                                    ));
-                                }
-                            }
-                            let evaluated = (|| {
-                                if dml_syntax::row_reads_columns(&schema, &target_indices, exprs) {
-                                    let kept = (!trigs.before_insert.is_empty())
-                                        .then(|| sess.config.functions.keep_nulls());
-                                    let row = dml_syntax::eval_row_reading_columns(
-                                        &schema,
-                                        &target_indices,
-                                        exprs,
-                                        r_idx + 1,
-                                        sess.make_eval_ctx(),
-                                        params,
-                                        None,
-                                    )?;
-                                    drop(kept);
-                                    return Ok(row.into_iter().map(eval_val_to_value).collect());
-                                }
-                                let mut r = Vec::with_capacity(exprs.len());
-                                for (&cidx, e) in target_indices.iter().zip(exprs.iter()) {
-                                    if schema.columns[cidx].is_generated() {
-                                        r.push(Value::Null);
-                                    } else if matches!(e.kind, ExprKind::DefaultVal) {
-                                        let ctx = sess.make_eval_ctx();
-                                        let ev = resolve_insert_default_eval_value(
-                                            &schema,
-                                            cidx,
-                                            &[],
-                                            ctx,
-                                        )?;
-                                        r.push(eval_val_to_value(ev));
-                                    } else {
-                                        r.push(sess.eval_expr_standalone(
-                                            e,
-                                            params,
-                                            "field list",
-                                            stores_times_as_text(&schema.columns[cidx]),
-                                        )?);
-                                    }
-                                }
-                                Ok::<Vec<Value>, SqlError>(r)
-                            })();
-                            match evaluated {
-                                Ok(row) => out.push(row),
-                                Err(err) if out.is_empty() || new_rows::is_found_first(&err) => {
-                                    return Err(err);
-                                }
-                                Err(err) => {
-                                    sess.config.functions.set_next_row_error(err);
-                                    break;
-                                }
-                            }
-                        }
-                        out
+                        });
+                        NewRows::Values(rows.iter(), target)
                     }
                     InsertSource::Query(query) => {
                         if let Some(col) = target_indices
@@ -43460,17 +43411,8 @@ impl Session {
                                 Some(eff_stmt.table.span()),
                             ));
                         }
-                        let QueryOutput::Rows { columns, mut rows } =
-                            sess.read_and_lock(|sess| sess.exec_latest_query_body(query, params))?
-                        else {
-                            unreachable!("QueryBody always returns Rows");
-                        };
-                        if !rows.is_empty() && columns.len() != target_indices.len() {
-                            return Err(SqlError::column_count_mismatch(1));
-                        }
-                        assign_query_rows(&mut rows, &columns, query, &schema, &target_indices);
-                        query_memory.rows(&rows)?;
-                        rows
+                        let targets = &target_indices;
+                        sess.query_new_rows(query, params, &schema, targets, &mut query_memory)?
                     }
                 }
             };
@@ -43479,7 +43421,7 @@ impl Session {
             let mut upsert = (!eff_stmt.on_duplicate.is_empty())
                 .then(|| sess.prepare_upsert(&target_db, &schema, eff_stmt, params))
                 .transpose()?;
-            if raw_rows.is_empty() {
+            if new_rows.len() == 0 {
                 sess.last_ok_insert_id = 0;
                 return Ok(InsertOutcome {
                     output: QueryOutput::Exec {
@@ -43500,10 +43442,22 @@ impl Session {
                 let mut ok_insert_id = 0u64;
                 let mut warnings = Vec::new();
                 let mut is_stopped = false;
-                let mut records = raw_rows.len() as u64;
+                let mut records = new_rows.len() as u64;
                 let rows_before = sess.config.functions.take_rows_before();
                 let with_defaults = unnamed_columns::with_defaults_of(&schema, eff_stmt);
-                for (idx, mut vals) in raw_rows.into_iter().enumerate() {
+                let keeps_nulls = !trigs.before_insert.is_empty();
+                for idx in 0..new_rows.len() {
+                    let row_num = rows_before + idx + 1;
+                    let targets = &target_indices;
+                    let next = sess.next_new_row(
+                        &mut new_rows,
+                        &schema,
+                        targets,
+                        params,
+                        row_num,
+                        keeps_nulls,
+                    )?;
+                    let mut vals = next.expect("the rows were counted");
                     if let Some(input) = &mut load_input {
                         let row = std::mem::take(&mut input.rows[idx]);
                         let mut ctx = sess.make_eval_ctx();
@@ -43512,13 +43466,7 @@ impl Session {
                         }
                         ctx.now_utc_us = input.now_utc_us;
                         ctx.dml_target_db = Some(&input.plan.target_db);
-                        apply_load_assignments(
-                            input.stmt,
-                            input.plan,
-                            &mut vals,
-                            rows_before + idx + 1,
-                            ctx,
-                        )?;
+                        apply_load_assignments(input.stmt, input.plan, &mut vals, row_num, ctx)?;
                     }
                     let ai_col = schema.auto_increment_index();
                     let (mut new_row, mut omitted_no_default) = sess
@@ -43526,7 +43474,7 @@ impl Session {
                             &with_defaults,
                             &target_indices,
                             vals,
-                            rows_before + idx + 1,
+                            row_num,
                         )?;
                     if !trigs.before_insert.is_empty() {
                         // A given `NULL` counts as omitted here, to see whether a trigger sets it.
@@ -43625,6 +43573,7 @@ impl Session {
                         return Err(e);
                     }
                     if eff_stmt.mode == InsertMode::Replace {
+                        sess.leave_out_new_id(&schema, &mut probe_row);
                         let mut conflicts = sess.probe_insert_conflicts_in_active_tx(
                             &storage_key,
                             table_id,
@@ -43723,8 +43672,9 @@ impl Session {
                             &storage_key,
                             &schema,
                             &mut probe_row,
-                            rows_before + idx + 1,
+                            row_num,
                         )?;
+                        sess.leave_out_new_id(&schema, &mut probe_row);
                         let conflicts = sess.probe_insert_conflicts_in_active_tx(
                             &storage_key,
                             table_id,
@@ -43746,13 +43696,13 @@ impl Session {
                                 &storage_key,
                                 &schema,
                                 &mut probe_row,
-                                rows_before + idx + 1,
+                                row_num,
                             )?;
                             let mut upd_row = sess.upserted_row(
                                 upsert.as_mut().expect("an upsert has assignments"),
                                 &old_row,
                                 &probe_row,
-                                rows_before + idx + 1,
+                                row_num,
                                 params,
                                 !trigs.before_update.is_empty(),
                             )?;
@@ -44017,6 +43967,10 @@ impl Session {
                 }
                 if let Some(first_id) = first_auto_id {
                     sess.last_insert_id = first_id;
+                }
+                // MySQL shows an id that was given only for `VALUES` if there are triggers.
+                if first_auto_id.is_none() && matches!(eff_stmt.source, InsertSource::Query(_)) {
+                    ok_insert_id = 0;
                 }
                 sess.last_ok_insert_id = ok_insert_id;
                 sess.config.functions.set_records(records);
