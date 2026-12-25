@@ -1550,5 +1550,47 @@ fn constants_are_rounded_to_the_digits_of_time_columns() {
         ("UPDATE b SET id = id + 10 WHERE t0 = 23.5", "OK 1"),
         ("DELETE FROM b WHERE dt0 <= 20240229100022.5", "OK 2"),
         ("SELECT id FROM b ORDER BY id", "3;5;6;12"),
+        (
+            "SET @d = 20240229.5, @e = 20240229.4, @f = 20240229.5e0, @g = 240229.5",
+            "OK 0",
+        ),
+        ("PREPARE s FROM 'SELECT id FROM a WHERE d = ?'", "OK 0"),
+        ("EXECUTE s USING @d", "1"),
+        ("EXECUTE s USING @f", "1"),
+        ("EXECUTE s USING @g", "1"),
+        (
+            "PREPARE s FROM 'SELECT id FROM a WHERE d < ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @d", "3"),
+        ("EXECUTE s USING @g", "3"),
+        (
+            "PREPARE s FROM 'SELECT id FROM a WHERE d >= ? ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @d", "1;2;4;5"),
+        ("EXECUTE s USING @g", "1;2;4;5"),
+        ("PREPARE s FROM 'SELECT id FROM a WHERE d IN (?)'", "OK 0"),
+        ("EXECUTE s USING @d", "1"),
+        ("EXECUTE s USING @f", "1"),
+        ("EXECUTE s USING @g", "1"),
+        (
+            "PREPARE s FROM 'SELECT id FROM a WHERE d IN (?, ?)'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @d, @e", "1"),
+        ("EXECUTE s USING @f, @d", "1"),
+        ("EXECUTE s USING @g, @g", "1"),
+        (
+            "PREPARE s FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @d, @e", "2;3;4;5"),
+        (
+            "PREPARE s FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ?'",
+            "OK 0",
+        ),
+        ("EXECUTE s USING @d, @e", "1"),
+        ("EXECUTE s USING @g, @g", "1"),
     ]);
 }

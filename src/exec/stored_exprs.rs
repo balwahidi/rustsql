@@ -150,7 +150,7 @@ fn context(config: &SessionConfig) -> EvalCtx<'_> {
         user_vars: None,
         dml_target_db: None,
         live_database: None,
-        database_collation: Collation::Utf8mb40900AiCi,
+        database_collation: Collation::Utf8mb40900AiCi.into(),
         spill_arena: None,
         trigger_rows: None,
         text_rows: None,

@@ -20,6 +20,7 @@ mod gtid;
 mod hash;
 mod info;
 pub(crate) mod json;
+mod latin1;
 mod locks;
 mod misc;
 mod numeric;
@@ -29,7 +30,9 @@ mod string;
 mod xml;
 
 pub(crate) use codec::{zlib_pack, zlib_unpack};
+pub(super) use latin1::{is_latin1, latin1_differs, latin1_in_case};
 pub use locks::UserLocks;
+pub(super) use misc::CONVERT_LOSSY;
 pub use state::SessionFunctions;
 pub(crate) use state::{NullRule, StatementOutcome};
 pub(super) use string::{encode_base64, over_max_packet};
@@ -150,7 +153,7 @@ pub(super) enum CollationRule {
 pub(super) fn result_collation(
     f: &Function,
     argc: usize,
-    connection: Collation,
+    connection: DerivedCollation,
     mut arg: impl FnMut(usize) -> Result<DerivedCollation, SqlError>,
 ) -> Result<DerivedCollation, SqlError> {
     let CollationRule::Text(uses) = f.collation else {
@@ -167,7 +170,7 @@ pub(super) fn result_collation(
         }
     }
     Ok(if all.coercibility == Coercibility::Ignorable {
-        DerivedCollation::new(connection, Coercibility::Coercible)
+        connection
     } else {
         all
     })

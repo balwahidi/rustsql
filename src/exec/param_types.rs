@@ -91,12 +91,17 @@ enum Place {
     High,
     /// An item of an `IN` list.
     Item,
+    /// All of an `IN` list, which is compared as with `=`.
+    OnlyItem,
 }
 
 impl Place {
     /// Whether the parameter is all that the column is compared with.
     fn is_alone(self) -> bool {
-        matches!(self, Self::Equality | Self::NullSafe | Self::Order)
+        matches!(
+            self,
+            Self::Equality | Self::NullSafe | Self::Order | Self::OnlyItem
+        )
     }
 }
 
@@ -154,6 +159,7 @@ fn end_of_month_before(value: &Value) -> Option<i64> {
 ///
 /// - Next to a `YEAR` one or two digits are no year, and a string of zeros is the year 0.
 /// - Next to a `DATE` a number keeps its time, and a day after the end of its month stands there.
+///   Eight digits or less have no time, which only `IN` sees for a fraction.
 /// - Next to a `TIME` a number that is no time matches nothing.
 /// - Next to an integer a whole `DOUBLE` is that integer, as in the statement.
 fn compared_value(column: ColumnType, place: Place, value: &Value) -> Option<Value> {
@@ -181,7 +187,7 @@ fn compared_value(column: ColumnType, place: Place, value: &Value) -> Option<Val
             if let Some(end) = end_of_month_before(value) {
                 return match place {
                     Place::Item => None,
-                    Place::Equality | Place::NullSafe => Some(Value::BigInt(0)),
+                    Place::Equality | Place::NullSafe | Place::OnlyItem => Some(Value::BigInt(0)),
                     _ => Some(Value::DateTime(end)),
                 };
             }
@@ -194,7 +200,9 @@ fn compared_value(column: ColumnType, place: Place, value: &Value) -> Option<Val
             }
             // A number of eight digits or less has no time.
             let value = match column {
-                ColumnType::Date if n < 1e8 => return None,
+                ColumnType::Date if n < 1e8 && !matches!(place, Place::Item | Place::OnlyItem) => {
+                    return None;
+                }
                 _ if n < 1e8 => EvalValue::Int(n as i128),
                 _ => value_to_eval(value),
             };
@@ -578,7 +586,7 @@ impl Context<'_, '_> {
             }
             ExprKind::InList { expr, list, .. } => {
                 let place = match list.len() {
-                    1 => Place::Equality,
+                    1 => Place::OnlyItem,
                     _ => Place::Item,
                 };
                 self.compare(expr, list, place);

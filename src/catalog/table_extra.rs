@@ -76,6 +76,11 @@ pub struct IndexExtra {
     /// Bit `n`: key part `n` was declared `DESC`. The entries are kept in ascending order.
     pub descending: u64,
     pub using: Option<IndexAlgorithm>,
+    /// The planner does not use the index.
+    pub invisible: bool,
+    /// Made for a foreign key without an index of its own. Another index that serves as well
+    /// replaces it.
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

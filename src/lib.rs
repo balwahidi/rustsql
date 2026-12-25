@@ -50,11 +50,12 @@ pub use admin::{
     TableDigest, TableStatusSummary, UnsupportedClause, archive_live_wal_snapshot, backup_data_dir,
     backup_data_dir_with_report, backup_data_dir_with_wal_archive, check_import_sql,
     compute_table_digests, disable_wal_archiving, doctor_report, doctor_report_with_backup,
-    export_logical_sql, export_logical_sql_from_dir, hot_backup_shared_catalog, import_logical_sql,
-    integrity_check, open_locked_readonly_catalog, open_readonly_catalog, parse_pitr_timestamp_utc,
-    preview_alter, preview_alter_data_dir, prune_wal_archive_dir, redact_secrets, restore_backup,
-    restore_backup_pitr, seed_replica_from_backup, status_report, verify_backup,
-    verify_foreign_keys, verify_wal_archive_dir, verify_wal_archive_for, write_private_file,
+    export_logical_sql, export_logical_sql_from_dir, export_logical_sql_with_warnings,
+    hot_backup_shared_catalog, import_logical_sql, integrity_check, open_locked_readonly_catalog,
+    open_readonly_catalog, parse_pitr_timestamp_utc, preview_alter, preview_alter_data_dir,
+    prune_wal_archive_dir, redact_secrets, restore_backup, restore_backup_pitr,
+    seed_replica_from_backup, status_report, verify_backup, verify_foreign_keys,
+    verify_wal_archive_dir, verify_wal_archive_for, write_private_file,
 };
 pub use auth::{
     AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, AUTH_FILE_VERSION_V3, Account,

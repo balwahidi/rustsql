@@ -163,6 +163,25 @@ impl<'a> Shape<'a> {
     }
 }
 
+/// The collation that `new` gives a column of `table`.
+pub(super) fn collation_of(new: &ColumnDefAst<'_>, table: &TableSchema) -> Collation {
+    Shape::new(new, table).collation
+}
+
+/// Whether `new` stores or compares the values of `column` in another way.
+pub(super) fn changes_values(
+    column: &ColumnDef,
+    new: &ColumnDefAst<'_>,
+    table: &TableSchema,
+) -> bool {
+    !Shape::of(column).stays(&Shape::new(new, table), true)
+}
+
+pub(super) fn renames_foreign_key_column() -> SqlError {
+    let reason = "Columns participating in a foreign key are renamed";
+    refused("ALGORITHM=COPY", Some(reason), "ALGORITHM=INPLACE")
+}
+
 /// Whether MySQL copies the bytes of a `VARCHAR` as they are, which cuts them where the usual way
 /// to store a string finds them too long.
 pub(super) fn copies_varchar(from: &ColumnDef, to: &ColumnDef) -> bool {
@@ -253,8 +272,14 @@ impl Work {
                         })
                     });
                 }
-                AlterTableAction::DropIndex(_)
-                | AlterTableAction::RenameIndex { .. }
+                AlterTableAction::DropIndex(name) => {
+                    work.beyond_definition = true;
+                    if name.name.eq_ignore_ascii_case("PRIMARY") {
+                        work.primary_key_goes = !adds_primary_key;
+                    }
+                }
+                AlterTableAction::RenameIndex { .. }
+                | AlterTableAction::SetIndexVisibility { .. }
                 | AlterTableAction::DropForeignKey(_) => work.beyond_definition = true,
                 AlterTableAction::AddForeignKey(_) => {
                     work.in_place();
@@ -383,7 +408,7 @@ impl Work {
                 (ColumnType::Enum, ColumnType::Enum) | (ColumnType::Set, ColumnType::Set) => true,
                 (a, b) => a == b,
             };
-        if !same || not_null != old.not_null && !schema.pk_cols().contains(&index) || new.unique {
+        if !same || not_null != old.not_null && !schema.in_primary_key(index) || new.unique {
             self.in_place();
         }
         Ok(())
@@ -511,53 +536,34 @@ impl Session {
             kind: stmt.kind,
             unique: stmt.unique,
             span: stmt.name.span,
-            extra: IndexExtra::default(),
+            extra: stmt.extra.clone(),
         };
-        self.alter_index(&stmt.table, action, (stmt.algorithm, stmt.lock), |s| {
-            s.exec_create_index_stmt(stmt)
-        })
+        self.alter_index(&stmt.table, action, (stmt.algorithm, stmt.lock))
     }
 
     pub(super) fn drop_index(&mut self, stmt: &DropIndexStmt<'_>) -> Result<QueryOutput, SqlError> {
         let action = AlterTableAction::DropIndex(stmt.name.clone());
-        self.alter_index(&stmt.table, action, (stmt.algorithm, stmt.lock), |s| {
-            s.exec_drop_index_stmt(stmt)
-        })
+        self.alter_index(&stmt.table, action, (stmt.algorithm, stmt.lock))
     }
 
-    /// `run` is `CREATE INDEX` or `DROP INDEX`, whose rows count as affected with `ALGORITHM=COPY`.
+    /// `CREATE INDEX` and `DROP INDEX` are other ways to write an `ALTER TABLE`.
     fn alter_index(
         &mut self,
         table: &QualifiedTable<'_>,
         action: AlterTableAction<'_>,
         (algorithm, lock): (AlterAlgorithm, AlterLock),
-        run: impl FnOnce(&mut Self) -> Result<QueryOutput, SqlError>,
     ) -> Result<QueryOutput, SqlError> {
-        let mut copies = false;
-        if (algorithm, lock) != (AlterAlgorithm::Default, AlterLock::Default)
-            && let Ok((_, _, schema)) = self.lookup_table_schema(table, false)
-        {
-            let actions = [
-                action,
-                AlterTableAction::Option(AlterOption::Algorithm(algorithm)),
-                AlterTableAction::Option(AlterOption::Lock(lock)),
-            ];
-            copies = Work::of(&schema, &actions, &self.config)?.check(&actions)?;
+        let mut actions = vec![action];
+        if algorithm != AlterAlgorithm::Default {
+            actions.push(AlterTableAction::Option(AlterOption::Algorithm(algorithm)));
         }
-        let output = run(self)?;
-        let rows = if copies {
-            self.lookup_table_schema_count_and_stats(table)?.1
-        } else {
-            0
-        };
-        self.last_info = Some(format!("Records: {rows}  Duplicates: 0  Warnings: 0"));
-        if !copies {
-            return Ok(output);
+        if lock != AlterLock::Default {
+            actions.push(AlterTableAction::Option(AlterOption::Lock(lock)));
         }
-        Ok(QueryOutput::Exec {
-            matched_rows: rows,
-            changed_rows: rows,
-            affected_rows: rows,
+        self.exec_alter_table_stmt(&AlterTableStmt {
+            table: table.clone(),
+            actions,
+            warnings: Vec::new(),
         })
     }
 }
@@ -613,7 +619,9 @@ fn is_indexed(schema: &TableSchema, index: usize, actions: &[AlterTableAction<'_
             .iter()
             .any(|key| key.columns.contains(&index) && !goes(&key.name))
         || actions.iter().any(|action| match action {
-            AlterTableAction::AddPrimaryKey { columns, .. } => columns.iter().any(names),
+            AlterTableAction::AddPrimaryKey { columns, .. } => {
+                columns.iter().any(|part| names(&part.name))
+            }
             AlterTableAction::AddIndex { key_parts, .. } => key_parts
                 .iter()
                 .any(|part| matches!(part, IndexKeyPartAst::Column { ident, .. } if names(ident))),

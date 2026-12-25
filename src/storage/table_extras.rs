@@ -35,8 +35,13 @@ pub(super) fn encode(out: &mut Vec<u8>, entries: &BTreeMap<String, CatalogEntry>
         put_text(out, key);
         put_text(out, &extra.comment);
         put_text(out, extra.charset.unwrap_or(""));
-        out.extend_from_slice(&(extra.indexes.len() as u32).to_le_bytes());
-        for (name, index) in &extra.indexes {
+        // The other attributes have a section of their own.
+        let is_extended = |(_, index): &&(String, IndexExtra)| {
+            !index.comment.is_empty() || index.descending != 0 || index.using.is_some()
+        };
+        let indexes: Vec<_> = extra.indexes.iter().filter(is_extended).collect();
+        out.extend_from_slice(&(indexes.len() as u32).to_le_bytes());
+        for (name, index) in indexes {
             put_text(out, name);
             put_text(out, &index.comment);
             out.extend_from_slice(&index.descending.to_le_bytes());
@@ -108,6 +113,7 @@ pub(super) fn decode(
                 comment,
                 descending,
                 using,
+                ..IndexExtra::default()
             };
             extra.indexes.push((name, index));
         }

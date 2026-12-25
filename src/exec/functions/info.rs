@@ -42,17 +42,15 @@ fn described(call: &mut Call<'_, '_, '_, '_, '_>) -> Result<(&'static str, i128)
         )
         && !matches!(arg.kind, ExprKind::NullLit)
     {
-        collation = DerivedCollation::new(
-            session_connection_collation(call.ctx),
-            Coercibility::Coercible,
-        );
+        collation =
+            DerivedCollation::named(connection_collation(call.ctx), Coercibility::Coercible);
     }
     let coercibility = match arg.kind {
         ExprKind::NullLit => 6,
         ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => 2,
         _ => collation.coercibility.level().into(),
     };
-    Ok((collation.collation.name(), coercibility))
+    Ok((collation.as_named().name(), coercibility))
 }
 
 fn name_type() -> Result<ResultType, SqlError> {

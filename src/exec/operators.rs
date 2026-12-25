@@ -126,6 +126,7 @@ impl Operator {
             let DerivedCollation {
                 collation,
                 coercibility,
+                ..
             } = operands[i];
             collation == Collation::Binary && coercibility.is_string()
         })

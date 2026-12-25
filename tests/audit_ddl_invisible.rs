@@ -1,6 +1,4 @@
-//! `INVISIBLE` columns. Every expected value was read from MySQL 8.4, except that an `INSERT`
-//! without a column list gives an invisible column its `DEFAULT (expr)` or `CURRENT_TIMESTAMP`,
-//! where MySQL 8.4.10 leaves `NULL` or 0 in it.
+//! `INVISIBLE` columns. Every expected value was read from MySQL 8.4.
 
 mod ddl_support;
 
@@ -72,7 +70,101 @@ fn a_star_and_an_insert_without_columns_leave_them_out() {
              CURRENT_TIMESTAMP INVISIBLE, g INT AS (id * 2) INVISIBLE)",
         );
         run(s, "INSERT INTO d VALUES (1)");
-        assert_eq!(rows(s, "SELECT id, e, t IS NULL, g FROM d"), "1,3,0,2");
+        assert_eq!(rows(s, "SELECT id, e, t IS NULL, g FROM d"), "1,NULL,1,2");
+    });
+}
+
+#[test]
+fn values_without_column_names_do_not_compute_their_defaults() {
+    on_each_backend("inv_computed", |s| {
+        run(
+            s,
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT DEFAULT (5) INVISIBLE, l INT DEFAULT 6 \
+             INVISIBLE, nn INT NOT NULL DEFAULT (7) INVISIBLE, ns VARCHAR(9) NOT NULL DEFAULT \
+             ('q') INVISIBLE, ts DATETIME DEFAULT CURRENT_TIMESTAMP INVISIBLE, c INT DEFAULT \
+             (id + 1) INVISIBLE)",
+        );
+        let left = "NULL,6,0,,1,NULL";
+        let computed = |id: u32| format!("5,6,7,q,0,{}", id + 1);
+        for (id, sql, expected) in [
+            (1, "INSERT INTO t VALUES (1)", left.to_owned()),
+            (2, "INSERT INTO t (id) VALUES (2)", computed(2)),
+            (3, "INSERT INTO t SELECT 3", computed(3)),
+            (4, "INSERT INTO t SET id = 4", computed(4)),
+            (
+                5,
+                "INSERT INTO t VALUES (5) ON DUPLICATE KEY UPDATE n = 1",
+                left.to_owned(),
+            ),
+            (6, "REPLACE INTO t VALUES (6)", left.to_owned()),
+            (7, "REPLACE INTO t SELECT 7", computed(7)),
+            (8, "INSERT INTO t VALUES ROW(8)", left.to_owned()),
+            (9, "INSERT IGNORE INTO t VALUES (9)", left.to_owned()),
+            (11, "INSERT INTO t VALUES (10), (11)", left.to_owned()),
+            (2, "REPLACE INTO t VALUES (2)", left.to_owned()),
+        ] {
+            run(s, sql);
+            assert_eq!(
+                rows(
+                    s,
+                    &format!("SELECT n, l, nn, ns, ts IS NULL, c FROM t WHERE id = {id}")
+                ),
+                expected,
+                "{sql}"
+            );
+        }
+        run(
+            s,
+            "INSERT INTO t VALUES (2) ON DUPLICATE KEY UPDATE n = DEFAULT, l = 1",
+        );
+        assert_eq!(rows(s, "SELECT n, l FROM t WHERE id = 2"), "5,1");
+
+        run(
+            s,
+            "CREATE TABLE e (id INT, e ENUM('x','y') NOT NULL DEFAULT ('y') INVISIBLE, j JSON \
+             DEFAULT (JSON_ARRAY(1)) INVISIBLE, b BLOB NOT NULL DEFAULT ('z') INVISIBLE, d \
+             DECIMAL(5,2) NOT NULL DEFAULT (1.5) INVISIBLE, i BIT(3) NOT NULL DEFAULT (5) \
+             INVISIBLE, y YEAR NOT NULL DEFAULT (2020) INVISIBLE, s SET('a','b') NOT NULL DEFAULT \
+             ('b') INVISIBLE, f BINARY(3) NOT NULL DEFAULT ('abc') INVISIBLE, t TIME NOT NULL \
+             DEFAULT ('10:00:00') INVISIBLE)",
+        );
+        run(s, "INSERT INTO e VALUES (1)");
+        assert_eq!(
+            rows(s, "SELECT e, j, HEX(b), d, i + 0, y, s, HEX(f), t FROM e"),
+            "x,NULL,,0.00,0,0000,,000000,00:00:00"
+        );
+
+        run(
+            s,
+            "CREATE TABLE r (id INT, n INT DEFAULT (5) INVISIBLE, seen INT)",
+        );
+        run(
+            s,
+            "CREATE TRIGGER rb BEFORE INSERT ON r FOR EACH ROW SET NEW.seen = NEW.n",
+        );
+        run(s, "INSERT INTO r VALUES (1, 0)");
+        run(s, "INSERT INTO r (id) VALUES (2)");
+        assert_eq!(
+            rows(s, "SELECT id, n, seen FROM r ORDER BY id"),
+            "1,NULL,NULL;2,5,5"
+        );
+    });
+}
+
+/// MySQL leaves the zero date in these columns, which does not exist here.
+#[test]
+fn a_date_that_cannot_be_null_keeps_its_default() {
+    on_each_backend("inv_dates", |s| {
+        run(
+            s,
+            "CREATE TABLE t (id INT, d DATE NOT NULL DEFAULT (CURRENT_DATE) INVISIBLE, t \
+             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP INVISIBLE)",
+        );
+        run(s, "INSERT INTO t VALUES (1)");
+        assert_eq!(
+            rows(s, "SELECT d > '2020-01-01', t > '2020-01-01' FROM t"),
+            "1,1"
+        );
     });
 }
 

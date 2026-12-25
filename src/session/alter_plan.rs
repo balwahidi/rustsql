@@ -1,6 +1,8 @@
 //! The order in which the actions of one `ALTER TABLE` are applied, and what they may not do.
 
 use super::alter_copy::Work;
+use super::key_list::plan_foreign_key_indexes;
+use super::primary_key::plan_primary_key;
 use super::*;
 use crate::ast::CheckConstraintAst;
 use crate::stmt_env;
@@ -51,7 +53,7 @@ fn phase(schema: &TableSchema, action: &AlterTableAction<'_>) -> u8 {
         AlterTableAction::AlterColumnDefault { .. }
         | AlterTableAction::AlterCheck { .. }
         | AlterTableAction::SetColumnVisibility { .. } => 9,
-        AlterTableAction::RenameIndex { .. } => 10,
+        AlterTableAction::RenameIndex { .. } | AlterTableAction::SetIndexVisibility { .. } => 10,
         AlterTableAction::AddPrimaryKey { .. } | AlterTableAction::AddIndex { .. } => 11,
         AlterTableAction::AddForeignKey(_) | AlterTableAction::AddCheck(_) => 12,
         AlterTableAction::RenameTable(_) => 14,
@@ -113,7 +115,7 @@ fn check_visible_after(
     Err(no_visible_column())
 }
 
-fn wrong_auto_key(span: Span) -> SqlError {
+pub(crate) fn wrong_auto_key(span: Span) -> SqlError {
     SqlError::new(
         ErrorCategory::Constraint,
         1075,
@@ -145,7 +147,7 @@ fn split_added_columns<'a>(
                 || column.unique
                 || actions.iter().any(|a| match a {
                     AlterTableAction::AddPrimaryKey { columns, .. } => {
-                        columns.first().is_some_and(|c| same(c, name))
+                        columns.first().is_some_and(|c| same(&c.name, name))
                     }
                     AlterTableAction::AddIndex { key_parts, .. } => {
                         matches!(key_parts.first(), Some(IndexKeyPartAst::Column { ident, .. })
@@ -173,15 +175,18 @@ fn split_added_columns<'a>(
                     unique: true,
                     kind: IndexKind::BTree,
                     span: column.name.span,
-                    extra: crate::catalog::IndexExtra::default(),
+                    extra: IndexExtra::default(),
                 });
             }
         }
         if column.primary_key {
             split.push(AlterTableAction::AddPrimaryKey {
-                columns: vec![column.name.clone()],
+                columns: vec![PrimaryKeyPart {
+                    name: column.name.clone(),
+                    prefix_len: None,
+                }],
                 span: column.name.span,
-                extra: crate::catalog::IndexExtra::default(),
+                extra: IndexExtra::default(),
             });
         }
     }
@@ -360,7 +365,10 @@ fn plan_constraints<'a>(schema: &TableSchema, actions: &mut Vec<AlterTableAction
     for action in actions.iter_mut() {
         match action {
             AlterTableAction::AddCheck(check) => name_it(check),
-            AlterTableAction::AddForeignKey(key) if key.name.is_none() => {
+            // One with an error stays as it is written, for the message.
+            AlterTableAction::AddForeignKey(key)
+                if key.name.is_none() && check_foreign_key_columns(key).is_ok() =>
+            {
                 key.name = Some(ident(format!("{key_prefix}{key_number}")));
                 key_number += 1;
             }
@@ -514,11 +522,14 @@ pub(crate) fn plan_alter<'a>(
         .iter()
         .map(|action| resolve_constraint(schema, action))
         .collect::<Result<Vec<_>, _>>()?;
+    let resolved = plan_primary_key(schema, resolved);
     let actions = resolved.as_slice();
     let copies = Work::of(schema, actions, config)?.check(actions)?;
     check_visible_after(schema, actions)?;
     check_dependencies(schema, actions)?;
+    check_index_visibility(schema, actions)?;
     let mut actions = split_added_columns(schema, actions)?;
+    plan_foreign_key_indexes(schema, &mut actions);
     plan_constraints(schema, &mut actions);
     drop_readers_first(schema, &mut actions);
     let moves = order_added_columns(schema, &mut actions);
