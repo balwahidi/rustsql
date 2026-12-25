@@ -32628,6 +32628,8 @@ fn where_fully_covered_by_single_col(
     };
     let schema = &scope.tables[0].schema;
     let col_type = schema.columns[target_col].col_type;
+    // A range over the keys has no end where the key of the value is shortened, see `can_bound`.
+    let is_exact_bound = |bound: BoundConst| matches!(bound, BoundConst::Exact(value) if can_bound(&schema.columns[target_col], &value));
     let mut terms = Vec::new();
     flatten_and_terms(w, &mut terms);
     for term in &terms {
@@ -32696,10 +32698,7 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !matches!(
-                    classify_bound_const(col_type, &ev, ctx, val_expr.span)?,
-                    BoundConst::Exact(_)
-                ) {
+                if !is_exact_bound(classify_bound_const(col_type, &ev, ctx, val_expr.span)?) {
                     return Ok(false);
                 }
             }
@@ -32767,13 +32766,9 @@ fn where_fully_covered_by_single_col(
                     params,
                     "where clause",
                 )?;
-                if !matches!(
-                    classify_bound_const(col_type, &lo_ev, ctx, low.span)?,
-                    BoundConst::Exact(_)
-                ) || !matches!(
-                    classify_bound_const(col_type, &hi_ev, ctx, high.span)?,
-                    BoundConst::Exact(_)
-                ) {
+                if !is_exact_bound(classify_bound_const(col_type, &lo_ev, ctx, low.span)?)
+                    || !is_exact_bound(classify_bound_const(col_type, &hi_ev, ctx, high.span)?)
+                {
                     return Ok(false);
                 }
             }
@@ -32991,6 +32986,11 @@ fn where_fully_covered_by_expr_key(
     let Some(target_key) = canonical_expr_key_from_sql(target_expr_sql, table_name) else {
         return Ok(false);
     };
+    let is_no_bound = |bound: BoundConst| match bound {
+        BoundConst::NonIndexable => true,
+        BoundConst::Exact(value) => !text_key::can_bound(idx_type, idx_coll, &value, None),
+        _ => false,
+    };
     let mut terms = Vec::new();
     flatten_and_terms(w, &mut terms);
     for term in &terms {
@@ -33030,10 +33030,7 @@ fn where_fully_covered_by_expr_key(
                     params,
                     "where clause",
                 )?;
-                if matches!(
-                    classify_bound_const(idx_type, &ev, ctx, val_expr.span)?,
-                    BoundConst::NonIndexable
-                ) {
+                if is_no_bound(classify_bound_const(idx_type, &ev, ctx, val_expr.span)?) {
                     return Ok(false);
                 }
             }
@@ -33076,13 +33073,9 @@ fn where_fully_covered_by_expr_key(
                     params,
                     "where clause",
                 )?;
-                if matches!(
-                    classify_bound_const(idx_type, &lo_ev, ctx, low.span)?,
-                    BoundConst::NonIndexable
-                ) || matches!(
-                    classify_bound_const(idx_type, &hi_ev, ctx, high.span)?,
-                    BoundConst::NonIndexable
-                ) {
+                if is_no_bound(classify_bound_const(idx_type, &lo_ev, ctx, low.span)?)
+                    || is_no_bound(classify_bound_const(idx_type, &hi_ev, ctx, high.span)?)
+                {
                     return Ok(false);
                 }
             }
@@ -33109,10 +33102,7 @@ fn where_fully_covered_by_expr_key(
                         params,
                         "where clause",
                     )?;
-                    if matches!(
-                        classify_bound_const(idx_type, &iv, ctx, item.span)?,
-                        BoundConst::NonIndexable
-                    ) {
+                    if is_no_bound(classify_bound_const(idx_type, &iv, ctx, item.span)?) {
                         return Ok(false);
                     }
                 }
