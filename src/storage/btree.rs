@@ -3194,8 +3194,16 @@ impl BTree {
             match end {
                 LeafEnd::Stop => break,
                 LeafEnd::Seek { slot, target } => {
+                    let (count, _, _) = leaf_layout(pager.read_page(cur)?, cur)?;
+                    // Is the target inside this leaf? It can be, after an overflow entry.
+                    let here = if reverse {
+                        compare_slot(pager, cur, 0, &target)?.is_lt()
+                    } else {
+                        compare_slot(pager, cur, count - 1, &target)?.is_ge()
+                    };
                     let neighbour = if reverse { prev_leaf } else { next_leaf };
-                    if let Some(key) = ShortKey::new(&target)
+                    if !here
+                        && let Some(key) = ShortKey::new(&target)
                         && neighbour != INVALID_PAGE_ID
                     {
                         // Cheaper than the way down from the root, when it is not far.
@@ -3211,13 +3219,6 @@ impl BTree {
                             continue;
                         }
                     }
-                    let (count, _, _) = leaf_layout(pager.read_page(cur)?, cur)?;
-                    // Is the target inside this leaf?
-                    let here = if reverse {
-                        compare_slot(pager, cur, 0, &target)?.is_lt()
-                    } else {
-                        compare_slot(pager, cur, count - 1, &target)?.is_ge()
-                    };
                     let leaf = if here {
                         cur
                     } else {
@@ -4266,6 +4267,109 @@ mod scan_ordered_tests {
                 }
             }
         }
+    }
+
+    /// Scans with a jump after some of the entries, near and far, and compares every key visited.
+    fn random_jumps(pager: &mut Pager, root: u32, keys: &BTreeSet<Vec<u8>>, seed: u64) {
+        let mut rng = Rng(seed);
+        let sorted: Vec<&Vec<u8>> = keys.iter().collect();
+        if sorted.is_empty() {
+            return;
+        }
+        for round in 0..400 {
+            let reverse = round % 2 == 1;
+            let mut bound = || {
+                (rng.below(3) == 0).then(|| sorted[rng.below(sorted.len() as u64) as usize].clone())
+            };
+            let (lower, upper) = (bound(), bound());
+            let bounds = ScanBounds {
+                lower: lower.as_deref(),
+                lower_inclusive: rng.below(2) == 0,
+                upper: upper.as_deref(),
+                upper_inclusive: rng.below(2) == 0,
+            };
+            let in_bounds = |k: &&&Vec<u8>| bounds.above_lower(k) && bounds.below_upper(k);
+            let wanted: Vec<&Vec<u8>> = sorted.iter().filter(in_bounds).copied().collect();
+            let farthest = [2, 12, 90, 900][rng.below(4) as usize];
+            // Where the model stands: the entries of `wanted` that are not passed yet.
+            let (mut lo, mut hi) = (0, wanted.len());
+            BTree::scan_ordered(pager, root, bounds, reverse, 0, None, |key, _| {
+                assert!(lo < hi, "nothing is left, but {key:?} came");
+                let at = if reverse { hi - 1 } else { lo };
+                assert!(
+                    key == wanted[at].as_slice(),
+                    "round {round}: got {key:?}, not {:?}",
+                    wanted[at]
+                );
+                (lo, hi) = if reverse { (lo, at) } else { (at + 1, hi) };
+                if rng.below(4) == 0 {
+                    return Ok(ScanStep::Next);
+                }
+                // A key that is there, its start, or one behind it.
+                let near = sorted.partition_point(|k| k.as_slice() < key);
+                let step = rng.below(farthest) as usize;
+                let to = if reverse {
+                    near.saturating_sub(step)
+                } else {
+                    (near + 1 + step).min(sorted.len() - 1)
+                };
+                let mut target = sorted[to].clone();
+                match rng.below(3) {
+                    0 => target.truncate(8),
+                    1 => target.push(0),
+                    _ => {}
+                }
+                if reverse && target.as_slice() <= key {
+                    let below = wanted.partition_point(|k| **k < target);
+                    hi = hi.min(below.max(lo));
+                } else if !reverse && target.as_slice() > key {
+                    let below = wanted.partition_point(|k| **k < target);
+                    lo = lo.max(below.min(hi));
+                } else {
+                    return Ok(ScanStep::Next);
+                }
+                Ok(ScanStep::Seek(target))
+            })
+            .unwrap();
+            assert!(lo == hi, "round {round}: {} entries were left out", hi - lo);
+        }
+    }
+
+    #[test]
+    fn jumps_leave_out_nothing() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 4096).unwrap();
+        let mut rng = Rng(29);
+        let mut order: Vec<u64> = (0..3000).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        // Every 13th key is so long that the end of it is on overflow pages.
+        let key = |n: u64| {
+            let mut key = key_of(n);
+            if n.is_multiple_of(13) {
+                key.resize(2500, b'z');
+            }
+            key
+        };
+        let mut root = BTree::create(&mut pager).unwrap();
+        let mut keys = BTreeSet::new();
+        for n in order {
+            let (key, value) = (key(n), value_of(n));
+            root = BTree::insert(&mut pager, root, &key, &value, false)
+                .unwrap()
+                .0;
+            keys.insert(key);
+        }
+        random_jumps(&mut pager, root, &keys, 31);
+        for n in (0..200)
+            .chain(900..1900)
+            .chain((1900..2500).filter(|n| n % 9 != 0))
+        {
+            root = BTree::delete(&mut pager, root, &key(n)).unwrap().0;
+            keys.remove(&key(n));
+        }
+        BTree::verify_integrity(&mut pager, root).unwrap();
+        random_jumps(&mut pager, root, &keys, 37);
     }
 
     #[test]
