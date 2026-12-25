@@ -1659,7 +1659,8 @@ fn m1_r1_ignore_upsert_warnings_auto_inc_and_load_data() {
 #[test]
 fn m1_r1_view_checks_omitted_1364_nested_upsert_signal_and_defaults() {
     for_all_backends("r1_misc", |s, _| {
-        // #7: WITH CHECK OPTION runs AFTER AUTO_INCREMENT allocation and supports subquery predicates.
+        // #7: WITH CHECK OPTION runs BEFORE AUTO_INCREMENT allocation, where the id is still 0, and
+        // supports subquery predicates.
         exec_ok(s, "CREATE TABLE allowed (id INT PRIMARY KEY)");
         exec_ok(s, "INSERT INTO allowed VALUES (1), (2), (5)");
         exec_ok(
@@ -1680,7 +1681,12 @@ fn m1_r1_view_checks_omitted_1364_nested_upsert_signal_and_defaults() {
         );
         exec_ok(
             s,
-            "CREATE VIEW v_ai AS SELECT id, v FROM items WHERE id > 0 AND v > 0 WITH CHECK OPTION",
+            "CREATE VIEW v_made AS SELECT id, v FROM items WHERE id > 0 WITH CHECK OPTION",
+        );
+        assert_err_code(s, "INSERT INTO v_made (v) VALUES (10)", 1369);
+        exec_ok(
+            s,
+            "CREATE VIEW v_ai AS SELECT id, v FROM items WHERE id >= 0 AND v > 0 WITH CHECK OPTION",
         );
         exec_ok(
             s,

@@ -2410,7 +2410,7 @@ fn handle_com_query(
                 }
                 let info = session.last_info();
                 let last_insert_id = session.last_ok_insert_id();
-                let warnings = u16::try_from(session.last_warnings().len()).unwrap_or(u16::MAX);
+                let warnings = session.reported_warnings();
                 next_seq = write_packet_in_place(out_buf, next_seq, |buf| {
                     encode_ok_packet_into(
                         buf,
@@ -3416,8 +3416,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             let status = session_status_flags(&session);
                             let info = session.last_info();
                             let last_insert_id = session.last_ok_insert_id();
-                            let warnings =
-                                u16::try_from(session.last_warnings().len()).unwrap_or(u16::MAX);
+                            let warnings = session.reported_warnings();
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
                                 encode_ok_packet_into(
                                     buf,

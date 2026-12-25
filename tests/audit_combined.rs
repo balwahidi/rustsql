@@ -355,7 +355,7 @@ fn triggers_check_the_definers_access_to_new_and_old() {
 
 // Audit row 20.
 #[test]
-fn update_with_triggers_sees_its_own_cascades() {
+fn update_with_triggers_does_not_cascade_to_its_own_table() {
     on_both_catalogs(|sc| {
         let mut a = session(sc);
         all(
@@ -366,12 +366,17 @@ fn update_with_triggers_sees_its_own_cascades() {
                 "CREATE TRIGGER bu BEFORE UPDATE ON n FOR EACH ROW SET NEW.v = OLD.v + 1",
                 "INSERT INTO n VALUES (1, NULL, 0)",
                 "INSERT INTO n VALUES (2, 1, 0)",
-                "UPDATE n SET id = id + 10",
             ],
+        );
+        // InnoDB never cascades to the table that the statement changes.
+        assert_eq!(errno(&mut a, "UPDATE n SET id = id + 10"), 1451);
+        all(
+            &mut a,
+            &["UPDATE n SET parent = IF(id = 2, NULL, 2) ORDER BY id DESC"],
         );
         assert_eq!(
             rows(&mut a, "SELECT id, parent, v FROM n ORDER BY id"),
-            ["11,NULL,1", "12,11,1"]
+            ["1,2,1", "2,NULL,1"]
         );
     });
 }

@@ -1237,40 +1237,22 @@ impl SqlError {
         )
     }
 
-    pub fn cannot_add_or_update_child_row(
-        child_table: &str,
-        fk_name: &str,
-        child_col: &str,
-        parent_table: &str,
-        parent_col: &str,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1452,
-            "23000",
-            format!(
-                "Cannot add or update a child row: a foreign key constraint fails (`{child_table}`, CONSTRAINT `{fk_name}` FOREIGN KEY (`{child_col}`) REFERENCES `{parent_table}` (`{parent_col}`))"
-            ),
-            None,
-        )
+    /// `constraint` tells the table and its foreign key.
+    pub fn no_referenced_row(constraint: &str) -> Self {
+        let message = "Cannot add or update a child row: a foreign key constraint fails";
+        let message = format!("{message} ({constraint})");
+        Self::new(ErrorCategory::Constraint, 1452, "23000", message, None)
     }
 
-    pub fn cannot_delete_or_update_parent_row(
-        child_table: &str,
-        fk_name: &str,
-        child_col: &str,
-        parent_table: &str,
-        parent_col: &str,
-    ) -> Self {
-        Self::new(
-            ErrorCategory::Constraint,
-            1451,
-            "23000",
-            format!(
-                "Cannot delete or update a parent row: a foreign key constraint fails (`{child_table}`, CONSTRAINT `{fk_name}` FOREIGN KEY (`{child_col}`) REFERENCES `{parent_table}` (`{parent_col}`))"
-            ),
-            None,
-        )
+    pub fn row_is_referenced(constraint: &str) -> Self {
+        let message = "Cannot delete or update a parent row: a foreign key constraint fails";
+        let message = format!("{message} ({constraint})");
+        Self::new(ErrorCategory::Constraint, 1451, "23000", message, None)
+    }
+
+    pub fn fk_depth_exceeded() -> Self {
+        let message = "Foreign key cascade delete/update exceeds max depth of 15.";
+        Self::new(ErrorCategory::Constraint, 3008, "HY000", message, None)
     }
 
     // Block B5: JSON, BLOB/VARBINARY, CHECK constraints, extended FKs, Views, and ORM DDL errors.

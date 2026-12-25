@@ -35,6 +35,8 @@ use crate::types::{
     format_time_fsp, lob_type_name,
 };
 
+mod foreign_key_text;
+mod key_order;
 mod table_extra;
 pub use table_extra::{
     IndexAlgorithm, IndexExtra, TableExtra, charset_has, legacy_charset, legacy_collation,
@@ -539,6 +541,11 @@ pub enum OnDeleteAction {
 }
 
 impl OnDeleteAction {
+    /// Whether a change of the parent changes its children, where it is not refused.
+    pub(crate) fn changes_children(self) -> bool {
+        matches!(self, Self::Cascade | Self::SetNull)
+    }
+
     pub fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             1 => Some(Self::Restrict),
@@ -1591,10 +1598,7 @@ impl TableSchema {
             lines.push(format!("  PRIMARY KEY {parts}"));
         }
         if include_secondary_indexes {
-            // MySQL lists unique keys first and full-text keys last.
-            let mut indexes: Vec<&IndexDef> = self.indexes.iter().collect();
-            indexes.sort_by_key(|i| (i.is_fulltext(), !i.unique));
-            for idx in indexes {
+            for idx in self.key_order().into_iter().map(|i| &self.indexes[i]) {
                 let kind = if idx.is_fulltext() {
                     "FULLTEXT KEY"
                 } else if idx.unique {

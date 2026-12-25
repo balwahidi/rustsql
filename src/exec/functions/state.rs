@@ -63,6 +63,8 @@ struct Data {
     row_count: i64,
     found_rows: u64,
     keep_found_rows: bool,
+    is_stopped: bool,
+    next_row_error: Option<SqlError>,
     previous_insert_id: u64,
     last_insert_id: Option<u64>,
     warnings: Vec<(u16, String)>,
@@ -237,6 +239,8 @@ impl SessionFunctions {
             data.null_rule = NullRule::default();
             data.seeded.clear();
             data.keep_found_rows = false;
+            data.is_stopped = false;
+            data.next_row_error = None;
         }
     }
 
@@ -292,6 +296,25 @@ impl SessionFunctions {
     /// not count.
     pub(crate) fn keep_found_rows(&self) {
         self.data().keep_found_rows = true;
+    }
+
+    /// The row of an `INSERT` after those that it got as values could not be evaluated.
+    pub(crate) fn set_next_row_error(&self, err: SqlError) {
+        self.data().next_row_error = Some(err);
+    }
+
+    pub(crate) fn take_next_row_error(&self) -> Option<SqlError> {
+        self.data().next_row_error.take()
+    }
+
+    /// The statement has ended before its end. MySQL then sends neither its info text nor the
+    /// number of its warnings.
+    pub(crate) fn stop(&self) {
+        self.data().is_stopped = true;
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.data().is_stopped
     }
 
     /// For `SQL_CALC_FOUND_ROWS`, whose count is not the number of rows it returns.
