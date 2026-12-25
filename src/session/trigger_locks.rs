@@ -1,11 +1,63 @@
-//! `LOCK TABLES t WRITE` also locks what the triggers of `t` use, so that a statement that fires
-//! them can run.
+//! The tables that the triggers of a statement or of a locked table use. As in MySQL, they are
+//! locked before the statement runs: once it does, it holds other locks and must not wait.
 
 use super::*;
 
 /// The table locks a statement needs, by table and by view.
 type Tables = BTreeMap<TableLockKey, (TableLockMode, String)>;
 type Views = BTreeMap<TableLockKey, (bool, String)>;
+
+const ALL_EVENTS: [TriggerEvent; 3] = [
+    TriggerEvent::Insert,
+    TriggerEvent::Update,
+    TriggerEvent::Delete,
+];
+
+/// The events that fire triggers of the tables that a statement changes.
+pub(super) fn events_of(stmt: &Statement<'_>) -> &'static [TriggerEvent] {
+    match stmt {
+        Statement::Insert(insert) if insert.mode == InsertMode::Replace => {
+            &[TriggerEvent::Insert, TriggerEvent::Delete]
+        }
+        Statement::Insert(insert) if !insert.on_duplicate.is_empty() => {
+            &[TriggerEvent::Insert, TriggerEvent::Update]
+        }
+        Statement::Insert(_) => &[TriggerEvent::Insert],
+        Statement::Update(_) | Statement::MultiUpdate(_) => &[TriggerEvent::Update],
+        Statement::Delete(_) | Statement::MultiDelete(_) => &[TriggerEvent::Delete],
+        _ => &[],
+    }
+}
+
+/// What the triggers of some tables use.
+#[derive(Default)]
+struct Used {
+    tables: Tables,
+    views: Views,
+    names: lock_alias::LockedNames,
+    /// The tables that their statements change, with the events of these changes.
+    changed: Vec<(TableLockKey, TriggerEvent)>,
+}
+
+impl Used {
+    fn add(&mut self, tables: Tables, views: Views) {
+        for (key, (mode, display)) in tables {
+            Session::merge_table_lock_req(&mut self.tables, key, mode, display);
+        }
+        for (key, (write, display)) in views {
+            (self.views.entry(key))
+                .and_modify(|(old, _)| *old |= write)
+                .or_insert((write, display));
+        }
+    }
+}
+
+fn written(tables: &Tables, events: &[TriggerEvent]) -> Vec<(TableLockKey, TriggerEvent)> {
+    (tables.iter())
+        .filter(|(_, (mode, _))| mode.is_write())
+        .flat_map(|(key, _)| events.iter().map(|event| (key.clone(), *event)))
+        .collect()
+}
 
 /// The expressions that a trigger evaluates itself, and the statements it runs.
 fn parts_of<'t, 'a>(
@@ -43,44 +95,152 @@ fn parts_of<'t, 'a>(
 }
 
 impl Session {
-    /// Adds the tables and views that the triggers of the tables locked for writing use, and those
-    /// that the triggers of these use. As in MySQL, a statement may name them as the triggers do.
+    /// Adds what the triggers of the tables locked for writing use, and what the triggers of these
+    /// use. A statement may name these tables and views as the triggers do.
     pub(super) fn add_trigger_locks(
-        &mut self,
+        &self,
         tables: &mut Tables,
         views: &mut Views,
         names: &mut lock_alias::LockedNames,
-    ) -> Result<(), SqlError> {
-        let mut done: BTreeSet<TableLockKey> = BTreeSet::new();
-        while let Some(key) = (tables.iter())
-            .find(|(key, (mode, _))| mode.is_write() && !done.contains(*key))
-            .map(|(key, _)| key.clone())
-        {
-            let triggers = self.with_catalog(|cat| cat.table_triggers_ordered(&key.0, &key.1));
-            for trigger in triggers {
-                let database = self.config.database.replace(key.0.clone());
-                let modes = self.config.saved_sql_modes();
-                self.config.set_stored_sql_modes(&trigger.sql_mode);
-                let used = self.locks_of_trigger(&trigger, names);
-                self.config.restore_sql_modes(modes);
-                self.config.database = database;
-                let (more_tables, more_views) = used?;
-                for (used, (mode, display)) in more_tables {
-                    let mode = match mode.is_write() {
-                        true => TableLockMode::TableWrite,
-                        false => TableLockMode::TableRead,
-                    };
-                    Self::merge_table_lock_req(tables, used, mode, display);
-                }
-                for (used, (write, display)) in more_views {
-                    (views.entry(used))
-                        .and_modify(|(old, _)| *old |= write)
-                        .or_insert((write, display));
-                }
-            }
-            done.insert(key);
+    ) {
+        let used = self.used_by_triggers(written(tables, &ALL_EVENTS));
+        for (key, mut more) in used.names {
+            names.entry(key).or_default().append(&mut more);
         }
+        Self::add_used(tables, views, used.tables, used.views);
+    }
+
+    /// Adds what the triggers use that a statement with these events fires.
+    pub(super) fn add_trigger_locks_of(
+        &mut self,
+        events: &[TriggerEvent],
+        tables: &mut Tables,
+        views: &mut Views,
+    ) {
+        self.trigger_stack.used_tables.clear();
+        if events.is_empty() {
+            return;
+        }
+        let mut fires = written(tables, events);
+        fires
+            .retain(|((db, table), _)| self.with_names(|cat, _| cat.table_has_triggers(db, table)));
+        for change in fires {
+            let used = self.used_after(change);
+            self.trigger_stack
+                .used_tables
+                .extend(used.0.keys().chain(used.1.keys()).cloned());
+            Self::add_used(tables, views, used.0.clone(), used.1.clone());
+        }
+    }
+
+    /// What the triggers of one change use. It is remembered until a definition changes.
+    fn used_after(&mut self, change: (TableLockKey, TriggerEvent)) -> Arc<(Tables, Views)> {
+        // A temporary table hides the table that a trigger names, and only this session sees it.
+        let version = match &self.catalog {
+            CatalogBackend::Shared(sc) if self.temp.is_none() => Some(sc.schema_version()),
+            _ => None,
+        };
+        if let Some(version) = version {
+            self.schema_cache.keep_only(version);
+            if let Some(used) = self.schema_cache.used_by_triggers.get(&change) {
+                return Arc::clone(used);
+            }
+        }
+        let used = self.used_by_triggers(vec![change.clone()]);
+        let used = Arc::new((used.tables, used.views));
+        if version.is_some() {
+            (self.schema_cache.used_by_triggers).insert(change, Arc::clone(&used));
+        }
+        used
+    }
+
+    fn add_used(tables: &mut Tables, views: &mut Views, more: Tables, more_views: Views) {
+        for (key, (mode, display)) in more {
+            Self::merge_table_lock_req(tables, key, mode, display);
+        }
+        for (key, (write, display)) in more_views {
+            (views.entry(key))
+                .and_modify(|(old, _)| *old |= write)
+                .or_insert((write, display));
+        }
+    }
+
+    fn used_by_triggers(&self, mut changed: Vec<(TableLockKey, TriggerEvent)>) -> Used {
+        let mut used = Used::default();
+        let mut done = HashSet::new();
+        while let Some((key, event)) = changed.pop() {
+            let triggers = self.with_names(|cat, _| match cat.table_has_triggers(&key.0, &key.1) {
+                true => cat.table_triggers_ordered(&key.0, &key.1),
+                false => Vec::new(),
+            });
+            for trigger in triggers.iter().filter(|trigger| trigger.event == event) {
+                // A trigger that cannot be read or uses something invalid fails when it fires.
+                let _ = self.add_used_by(trigger, &key.0, &mut used);
+            }
+            done.insert((key, event));
+            changed.extend(
+                std::mem::take(&mut used.changed)
+                    .into_iter()
+                    .filter(|change| !done.contains(change)),
+            );
+        }
+        used
+    }
+
+    fn add_used_by(&self, trigger: &TriggerDef, db: &str, used: &mut Used) -> Result<(), SqlError> {
+        let mut config = self.config.clone();
+        config.set_stored_sql_modes(&trigger.sql_mode);
+        let body = parse_trigger_body_standalone(&trigger.body_sql, &config)?;
+        let (mut exprs, mut changes) = (Vec::new(), Vec::new());
+        parts_of(&body, &mut exprs, &mut changes);
+        for change in changes {
+            let (mut tables, views) = self.plan_named_table_locks_in(change, Some(db))?;
+            used.changed.extend(written(&tables, events_of(change)));
+            self.add_foreign_key_locks(change, &mut tables);
+            used.add(tables, views);
+            lock_alias::add_names_of(change, db, &mut used.names);
+        }
+        let mut read = Vec::new();
+        for expr in exprs {
+            collect_expr_table_refs(expr, &mut read);
+        }
+        let (mut tables, mut views) = (Tables::new(), Views::new());
+        for (schema, table) in read {
+            let db = schema.unwrap_or(db);
+            self.resolve_lock_ref_expanding_views(
+                Some(db),
+                table,
+                TableLockMode::StmtRead,
+                &mut tables,
+                &mut views,
+                &mut HashMap::new(),
+                0,
+                false,
+                None,
+            )?;
+            (used
+                .names
+                .entry((db.to_ascii_lowercase(), table.to_owned())))
+            .or_default()
+            .push((table.to_owned(), false));
+        }
+        used.add(tables, views);
         Ok(())
+    }
+
+    /// Adds the tables that foreign keys make a statement read or change.
+    pub(super) fn add_foreign_key_locks(&self, stmt: &Statement<'_>, tables: &mut Tables) {
+        let (checks_parents, deletes, updates) = match stmt {
+            Statement::Insert(insert) => (
+                true,
+                insert.mode == InsertMode::Replace,
+                !insert.on_duplicate.is_empty(),
+            ),
+            Statement::Update(_) | Statement::MultiUpdate(_) => (true, false, true),
+            Statement::Delete(_) | Statement::MultiDelete(_) => (false, true, false),
+            _ => return,
+        };
+        self.expand_fk_locks_for_writes(tables, checks_parents, deletes, updates);
     }
 
     /// Adds the names that the locked views use for their tables, which a statement may use too.
@@ -92,53 +252,6 @@ impl Session {
                 lock_alias::add_names_in_query(&body, &view_db, *write, names);
             }
         }
-    }
-
-    fn locks_of_trigger(
-        &self,
-        trigger: &TriggerDef,
-        names: &mut lock_alias::LockedNames,
-    ) -> Result<(Tables, Views), SqlError> {
-        let body = parse_trigger_body_standalone(&trigger.body_sql, &self.config)?;
-        let (mut exprs, mut changes) = (Vec::new(), Vec::new());
-        parts_of(&body, &mut exprs, &mut changes);
-        let session_db = self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE);
-        let (mut tables, mut views) = (Tables::new(), Views::new());
-        for change in changes {
-            let (more_tables, more_views) = self.plan_stmt_table_locks(change)?;
-            for (key, (mode, display)) in more_tables {
-                Self::merge_table_lock_req(&mut tables, key, mode, display);
-            }
-            for (key, (write, display)) in more_views {
-                (views.entry(key))
-                    .and_modify(|(old, _)| *old |= write)
-                    .or_insert((write, display));
-            }
-            lock_alias::add_names_of(change, session_db, names);
-        }
-        let mut read = Vec::new();
-        for expr in exprs {
-            collect_expr_table_refs(expr, &mut read);
-        }
-        let mut visited = HashMap::new();
-        for (db, table) in read {
-            let db = db.unwrap_or(session_db);
-            self.resolve_lock_ref_expanding_views(
-                Some(db),
-                table,
-                TableLockMode::StmtRead,
-                &mut tables,
-                &mut views,
-                &mut visited,
-                0,
-                false,
-                None,
-            )?;
-            (names.entry((db.to_ascii_lowercase(), table.to_owned())))
-                .or_default()
-                .push((table.to_owned(), false));
-        }
-        Ok((tables, views))
     }
 
     /// Whether an `UPDATE` of several tables may change `table` through `column`, which it names

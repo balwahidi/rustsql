@@ -1729,8 +1729,10 @@ fn round1_audit_lock_tables_privs_readonly_fk_views_and_ddl_deadlocks() {
     b.expect_err("SELECT * FROM v1 FOR UPDATE", 1205);
     a.exec_ok("UNLOCK TABLES");
 
-    // 5. LOCK TABLES v1 READ, v1 WRITE upgrades t1 to WRITE (blocks reader b with 1205).
-    a.exec_ok("LOCK TABLES v1 READ, v1 WRITE");
+    // 5. A name can be locked only once (1066), but a view READ and its table WRITE lock t1 for
+    // writing (blocks reader b with 1205).
+    a.expect_err("LOCK TABLES v1 READ, v1 WRITE", 1066);
+    a.exec_ok("LOCK TABLES v1 READ, t1 WRITE");
     a.exec_ok("INSERT INTO t1 VALUES (3, 'via-upgrade')");
     b.expect_err("SELECT * FROM t1", 1205);
     a.exec_ok("UNLOCK TABLES");

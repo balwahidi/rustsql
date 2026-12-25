@@ -264,6 +264,7 @@ impl Session {
         if !is_same_definition(&meta.schema, &file.plan().schema) {
             return Err(SqlError::table_definition_changed());
         }
+        load_rows::check_no_new_trigger(sc, &mut self.schema_cache, insert, &self.config)?;
         let unique = |index: &IndexDef| index.unique && !index.is_fulltext();
         let target = Target {
             unique: (0..meta.schema.indexes.len())

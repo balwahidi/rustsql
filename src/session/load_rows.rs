@@ -239,6 +239,23 @@ impl<'a, 'sql> FileRows<'a, 'sql> {
     }
 }
 
+/// Fails if a trigger was created since `LOAD DATA` found that `insert` fires none. The file is not
+/// read again.
+pub(super) fn check_no_new_trigger(
+    sc: &SharedCatalog,
+    cache: &mut SessionSchemaCache,
+    insert: &InsertStmt<'_>,
+    config: &SessionConfig,
+) -> Result<(), SqlError> {
+    let fires = |triggers: &TableTriggers| {
+        triggers.has_insert() || insert.mode == InsertMode::Replace && triggers.has_delete()
+    };
+    match cache.get_or_load(sc, &insert.table, config) {
+        Ok(meta) if fires(&meta.triggers) => Err(SqlError::table_definition_changed()),
+        _ => Ok(()),
+    }
+}
+
 impl Session {
     /// Loads the rows that `source` contains.
     pub(super) fn execute_load(
@@ -345,6 +362,10 @@ impl Session {
                 (stmt.table.schema_name(), stmt.table.table_name()),
             ];
             self.run_in_trigger_atomic_boundary(&names, |session| {
+                if !fires_triggers && let CatalogBackend::Shared(sc) = &session.catalog {
+                    let cache = &mut session.schema_cache;
+                    check_no_new_trigger(sc, cache, &insert, &session.config)?;
+                }
                 let mut outcome = LoadOutcome::default();
                 let mut chunk = first;
                 while !chunk.rows.is_empty() {

@@ -5139,6 +5139,18 @@ impl SharedCatalog {
         Ok(res.needs_checkpoint)
     }
 
+    /// Commits a change of a definition, if there is a log to write it to, and raises the schema
+    /// version. The version goes last: what a session reads before the commit is shown is old, and
+    /// it would keep that for as long as the version stays the same.
+    pub(crate) fn commit_schema_change(
+        &self,
+        ticket: Option<StagedCommitTicket>,
+    ) -> Result<bool, SqlError> {
+        let committed = ticket.map(|ticket| self.commit_staged_ticket_no_checkpoint(ticket));
+        self.bump_schema_version();
+        Ok(committed.transpose()?.unwrap_or(false))
+    }
+
     /// Completes a staged commit through `WalCoordinator` WITHOUT holding `SharedCatalog::lock()`
     /// or `WriteGate` during `wal.sync_data()`, enabling full multi-writer group-commit batching.
     pub fn commit_staged_ticket(&self, ticket: StagedCommitTicket) -> Result<(), StorageError> {

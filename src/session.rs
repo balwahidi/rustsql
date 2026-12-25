@@ -80,6 +80,7 @@ pub(crate) use alter_plan::{
 };
 mod key_text;
 mod lock_alias;
+mod lock_tables;
 mod read_locks;
 use crate::exec::read_log;
 mod info_rows;
@@ -1258,6 +1259,8 @@ struct TriggerExecStack {
     active_tables: Vec<(String, String)>,
     /// The tables that the statement reads, whose triggers may not change them either.
     read_tables: Vec<(String, String)>,
+    /// The tables and views that the triggers use which the statement fires, as far as known.
+    used_tables: Vec<(String, String)>,
     depth: usize,
     active_omitted: Option<Vec<bool>>,
     /// One of the statements that led to the running trigger fails on bad values.
@@ -1510,9 +1513,18 @@ struct SessionSchemaCache {
     version: u64,
     tables: HashMap<(String, String), CachedTableMeta>,
     metadata_lock_names: HashMap<(String, TableAccess), Arc<Vec<String>>>,
+    used_by_triggers: HashMap<(TableLockKey, TriggerEvent), Arc<PlannedTableLocks>>,
 }
 
 impl SessionSchemaCache {
+    /// Forgets what is not of this schema version.
+    fn keep_only(&mut self, version: u64) {
+        if self.version != version {
+            self.invalidate();
+            self.version = version;
+        }
+    }
+
     /// Metadata locks for a statement that accesses `tables`, valid for `self.version`.
     fn metadata_lock_names(
         &mut self,
@@ -1523,10 +1535,7 @@ impl SessionSchemaCache {
         config: &SessionConfig,
     ) -> Arc<Vec<String>> {
         let version = sc.schema_version();
-        if self.version != version {
-            self.invalidate();
-            self.version = version;
-        }
+        self.keep_only(version);
         let mut all: Option<Arc<Vec<String>>> = None;
         for &(db, table) in tables {
             let Some(db) = db.or(session_db) else {
@@ -1587,11 +1596,7 @@ impl SessionSchemaCache {
                 Some(target.span()),
             ));
         }
-        let ver = sc.schema_version();
-        if self.version != ver {
-            self.invalidate();
-            self.version = ver;
-        }
+        self.keep_only(sc.schema_version());
         let cache_key = (req_db.to_ascii_lowercase(), target.table_name().to_owned());
         if let Some(cached) = self.tables.get(&cache_key) {
             return Ok(cached.clone());
@@ -1679,6 +1684,7 @@ impl SessionSchemaCache {
     fn invalidate(&mut self) {
         self.tables.clear();
         self.metadata_lock_names.clear();
+        self.used_by_triggers.clear();
         self.version = 0;
     }
 }
@@ -1748,9 +1754,20 @@ impl ConcurrentTx {
         std::mem::take(&mut self.lock_wait_us)
     }
 
+    /// Whether it has read and changed nothing so far.
+    fn is_unused(&self) -> bool {
+        self.metadata_locks.is_empty() && self.read_view.is_none() && self.written_tables.is_empty()
+    }
+
     fn ensure_schema_read(&mut self, sc: &SharedCatalog) {
         if self.schema_read_guard.is_none() {
-            self.schema_read_guard = Some(sc.schema_lock().read());
+            // A statement may be waiting for the rows that this transaction has locked, and it
+            // holds `L0` meanwhile. DDL that waits for that statement has to let this one through.
+            let lock = sc.schema_lock();
+            self.schema_read_guard = Some(match self.written_tables.is_empty() {
+                true => lock.read(),
+                false => lock.read_before_writers(),
+            });
         }
     }
 
@@ -1879,7 +1896,8 @@ enum SavepointSnapshot {
         has_writes: bool,
     },
     Persistent(OverlaySavepoint),
-    Concurrent(WriteBufferSavepoint),
+    /// The buffered writes, and whether the transaction had not used any table yet.
+    Concurrent(WriteBufferSavepoint, bool),
 }
 
 fn capture_savepoint_snapshot(state: &ActiveTxState) -> SavepointSnapshot {
@@ -1893,7 +1911,7 @@ fn capture_savepoint_snapshot(state: &ActiveTxState) -> SavepointSnapshot {
             SavepointSnapshot::Persistent(overlay.capture_savepoint())
         }
         ActiveTxState::Concurrent(ctx) => {
-            SavepointSnapshot::Concurrent(ctx.write_buf.capture_savepoint())
+            SavepointSnapshot::Concurrent(ctx.write_buf.capture_savepoint(), ctx.is_unused())
         }
     }
 }
@@ -1931,8 +1949,9 @@ struct ExplicitTableLockGuard {
     held_base_tables: Vec<TableLockKey>,
     /// Locked base tables `(db_lower, exact_table_name) -> is_write`.
     modes: HashMap<TableLockKey, bool>,
-    /// Locked view names `(db_lower, exact_view_name) -> is_write`.
-    view_modes: HashMap<TableLockKey, bool>,
+    /// Locked views `(db_lower, exact_view_name)`. Whether one can be written depends on the locks of
+    /// the tables behind it.
+    views: HashSet<TableLockKey>,
     /// The names each of them was locked under.
     names: lock_alias::LockedNames,
 }
@@ -2096,6 +2115,8 @@ pub struct Session {
     compressed: bool,
     // Block M1: active trigger recursion stack and `NEW`/`OLD` pseudo-row context.
     trigger_stack: TriggerExecStack,
+    /// The schema version by which the running write was planned, until it holds `L0`.
+    planned_with: Option<u64>,
     active_trigger_ctx: Option<TriggerRowCtx>,
     /// The tables of `CREATE TEMPORARY TABLE`.
     temp: Option<Arc<temp_tables::TempTables>>,
@@ -2234,6 +2255,7 @@ impl Session {
             tls: None,
             compressed: false,
             trigger_stack: TriggerExecStack::default(),
+            planned_with: None,
             active_trigger_ctx: None,
             temp: None,
             only_temporary: None,
@@ -2293,6 +2315,7 @@ impl Session {
             tls: None,
             compressed: false,
             trigger_stack: TriggerExecStack::default(),
+            planned_with: None,
             active_trigger_ctx: None,
             temp: None,
             only_temporary: None,
@@ -2382,6 +2405,7 @@ impl Session {
             tls: None,
             compressed: false,
             trigger_stack: TriggerExecStack::default(),
+            planned_with: None,
             active_trigger_ctx: None,
             temp: None,
             only_temporary: None,
@@ -3235,6 +3259,7 @@ impl Session {
         let _stmt_table_locks = match self.acquire_stmt_table_locks(stmt) {
             Ok(g) => g,
             Err(err) => {
+                self.table_locks_failed(&err);
                 self.last_info = None;
                 self.record_error_warning(&err);
                 return Err(err);
@@ -3460,7 +3485,8 @@ impl Session {
                 this.check_cancelled_no_lock()?;
                 reject_unsupported_nested_locks(&cached.stmt)?;
                 this.check_stmt_privileges(&cached.stmt)?;
-                let _stmt_table_locks = this.acquire_stmt_table_locks(&cached.stmt)?;
+                let _stmt_table_locks = (this.acquire_stmt_table_locks(&cached.stmt))
+                    .inspect_err(|err| this.table_locks_failed(err))?;
                 let Statement::Select(ref s) = *cached.stmt else {
                     return Err(SqlError::unsupported("unexpected cached statement", None));
                 };
@@ -3543,7 +3569,8 @@ impl Session {
                         .and_then(|()| this.check_stmt_privileges(&stmt))?;
                     this.with_stmt_env(client_rules::flags(&stmt), |this| {
                         this.apply_tx_rules(&stmt)?;
-                        let _stmt_table_locks = this.acquire_stmt_table_locks(&stmt)?;
+                        let _stmt_table_locks = (this.acquire_stmt_table_locks(&stmt))
+                            .inspect_err(|err| this.table_locks_failed(err))?;
                         this.exec_query_stmt_inner(QueryRef::Select(s), params, true)
                     })
                 } else {
@@ -6301,6 +6328,7 @@ impl Session {
         } {
             Ok(g) => g,
             Err(err) => {
+                self.table_locks_failed(&err);
                 self.last_info = None;
                 self.record_error_warning(&err);
                 return Err(err);
@@ -6383,9 +6411,11 @@ impl Session {
             Statement::ShowCharset { like } => Ok(info_rows::show_charset(like.as_deref())),
             Statement::CreateIndex(ci) => self.create_index(ci),
             Statement::DropIndex(di) => self.drop_index(di),
-            Statement::Insert(i) => self.exec_insert_stmt(i, params),
+            Statement::Insert(i) => {
+                self.with_current_definitions(stmt, |s| s.exec_insert_stmt(i, params))
+            }
             Statement::Update(u) => {
-                let res = self.exec_update_stmt(u, params);
+                let res = self.with_current_definitions(stmt, |s| s.exec_update_stmt(u, params));
                 if let Ok(QueryOutput::Exec {
                     matched_rows,
                     changed_rows,
@@ -6400,9 +6430,11 @@ impl Session {
                 res
             }
             Statement::MultiUpdate(mu) => {
-                let res = self.multi_table_change(stmt, |s| {
-                    let of_tables = s.multi_update_of_tables(mu, params)?;
-                    s.exec_multi_update_stmt(of_tables.as_ref().unwrap_or(mu), params)
+                let res = self.with_current_definitions(stmt, |s| {
+                    s.multi_table_change(stmt, |s| {
+                        let of_tables = s.multi_update_of_tables(mu, params)?;
+                        s.exec_multi_update_stmt(of_tables.as_ref().unwrap_or(mu), params)
+                    })
                 });
                 if let Ok(QueryOutput::Exec {
                     matched_rows,
@@ -6417,10 +6449,14 @@ impl Session {
                 }
                 res
             }
-            Statement::Delete(d) => self.exec_delete_stmt(d, params),
-            Statement::MultiDelete(md) => self.multi_table_change(stmt, |s| {
-                let of_tables = s.multi_delete_of_tables(md, params)?;
-                s.exec_multi_delete_stmt(of_tables.as_ref().unwrap_or(md), params)
+            Statement::Delete(d) => {
+                self.with_current_definitions(stmt, |s| s.exec_delete_stmt(d, params))
+            }
+            Statement::MultiDelete(md) => self.with_current_definitions(stmt, |s| {
+                s.multi_table_change(stmt, |s| {
+                    let of_tables = s.multi_delete_of_tables(md, params)?;
+                    s.exec_multi_delete_stmt(of_tables.as_ref().unwrap_or(md), params)
+                })
             }),
             Statement::Set(s) => self.exec_set(s, params),
             Statement::ShowWarnings => unreachable!(),
@@ -6535,6 +6571,7 @@ impl Session {
 
         if result.is_ok() {
             _stmt_table_locks.retain_writes(self.active_tx.as_mut());
+            self.follow_renames(stmt, &mut _stmt_table_locks);
         }
         drop(_stmt_table_locks);
         if self.explicit_table_locks.is_none()
@@ -6660,11 +6697,19 @@ impl Session {
                 };
                 overlay.restore_savepoint(ov_sp);
             }
-            SavepointSnapshot::Concurrent(wb_sp) => {
+            SavepointSnapshot::Concurrent(wb_sp, was_unused) => {
                 let ActiveTxState::Concurrent(ctx) = &mut tx.state else {
                     unreachable!("Concurrent savepoint implies Concurrent tx state");
                 };
                 ctx.write_buf.restore_savepoint(wb_sp);
+                // As in MySQL, it gives its locks back only if it had none at the savepoint.
+                if *was_unused && let CatalogBackend::Shared(sc) = &self.catalog {
+                    let mut unused = ConcurrentTx::new(sc);
+                    unused.seen_commit = ctx.seen_commit;
+                    // The savepoints belong to this buffer.
+                    std::mem::swap(&mut unused.write_buf, &mut ctx.write_buf);
+                    **ctx = unused;
+                }
             }
         }
         tx.savepoints.truncate(idx + 1);
@@ -9442,11 +9487,27 @@ impl Session {
         Ok((tables, views))
     }
 
+    /// The locks that a statement needs for the tables it names, directly or through views, and for
+    /// those that foreign keys reach.
     fn plan_stmt_table_locks(&self, stmt: &Statement<'_>) -> Result<PlannedTableLocks, SqlError> {
+        let (mut tables, views) = self.plan_named_table_locks(stmt)?;
+        self.add_foreign_key_locks(stmt, &mut tables);
+        Ok((tables, views))
+    }
+
+    fn plan_named_table_locks(&self, stmt: &Statement<'_>) -> Result<PlannedTableLocks, SqlError> {
+        self.plan_named_table_locks_in(stmt, self.config.database.as_deref())
+    }
+
+    /// The locks for the tables that `stmt` names, if `db` is the current database.
+    fn plan_named_table_locks_in(
+        &self,
+        stmt: &Statement<'_>,
+        db: Option<&str>,
+    ) -> Result<PlannedTableLocks, SqlError> {
         let mut tables: BTreeMap<TableLockKey, (TableLockMode, String)> = BTreeMap::new();
         let mut views: BTreeMap<TableLockKey, (bool, String)> = BTreeMap::new();
         let mut visited_views: HashMap<TableLockKey, u8> = HashMap::new();
-        let db = self.config.database.as_deref();
         // Definitions of temporary tables are changed elsewhere, so these name other tables.
         let skip_temporary = !matches!(
             stmt,
@@ -9606,12 +9667,6 @@ impl Session {
                         &mut visited_views,
                     )?;
                 }
-                self.expand_fk_locks_for_writes(
-                    &mut tables,
-                    true,
-                    matches!(ins.mode, InsertMode::Replace),
-                    !ins.on_duplicate.is_empty(),
-                );
             }
             Statement::Update(u) => {
                 add_qtable(
@@ -9643,7 +9698,6 @@ impl Session {
                         &mut visited_views,
                     )?;
                 }
-                self.expand_fk_locks_for_writes(&mut tables, true, false, true);
             }
             Statement::MultiUpdate(mu) => {
                 let mut named = Vec::new();
@@ -9713,7 +9767,6 @@ impl Session {
                         &mut visited_views,
                     )?;
                 }
-                self.expand_fk_locks_for_writes(&mut tables, true, false, true);
             }
             Statement::Delete(d) => {
                 add_qtable(
@@ -9742,7 +9795,6 @@ impl Session {
                         &mut visited_views,
                     )?;
                 }
-                self.expand_fk_locks_for_writes(&mut tables, false, true, false);
             }
             Statement::MultiDelete(md) => {
                 let mut named = Vec::new();
@@ -9811,7 +9863,6 @@ impl Session {
                         &mut visited_views,
                     )?;
                 }
-                self.expand_fk_locks_for_writes(&mut tables, false, true, false);
             }
             Statement::LoadData(ld) => {
                 return self.plan_load_data_table_locks(ld);
@@ -9842,9 +9893,11 @@ impl Session {
                     add_qtable(self, t, mode, &mut tables, &mut views, &mut visited_views)?;
                 }
             }
-            Statement::ShowCreateTable(t)
-            | Statement::DescribeTable { table: t, .. }
-            | Statement::ShowIndexes { table: t } => {
+            // As in MySQL, what only describes a table does not wait for the lock of another session.
+            // `SHOW CREATE TABLE` alone needs the table to be among those of `LOCK TABLES`.
+            Statement::DescribeTable { .. } | Statement::ShowIndexes { .. } => {}
+            Statement::ShowCreateTable(_) if self.explicit_table_locks.is_none() => {}
+            Statement::ShowCreateTable(t) => {
                 add_qtable(
                     self,
                     t,
@@ -9935,6 +9988,9 @@ impl Session {
                 )?;
                 for act in &a.actions {
                     match act {
+                        // The new name needs no lock under `LOCK TABLES`: nobody could have it.
+                        AlterTableAction::RenameTable(_) if self.explicit_table_locks.is_some() => {
+                        }
                         AlterTableAction::RenameTable(new_tbl) => {
                             add_qtable(
                                 self,
@@ -9957,6 +10013,25 @@ impl Session {
                             )?;
                         }
                         _ => {}
+                    }
+                }
+            }
+            Statement::RenameTables(pairs) if self.explicit_table_locks.is_some() => {
+                for (i, (src, _)) in pairs.iter().enumerate() {
+                    // A name that this statement itself gives a table has no lock yet.
+                    let is_new = (pairs[..i].iter()).any(|(_, new)| {
+                        new.table_name() == src.table_name()
+                            && (new.schema_name().or(db)) == (src.schema_name().or(db))
+                    });
+                    if !is_new {
+                        add_qtable(
+                            self,
+                            src,
+                            TableLockMode::TableWrite,
+                            &mut tables,
+                            &mut views,
+                            &mut visited_views,
+                        )?;
                     }
                 }
             }
@@ -10000,6 +10075,13 @@ impl Session {
                     &mut visited_views,
                 )?;
             }
+            Statement::DropDatabase { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::AlterDatabase { .. }
+                if self.explicit_table_locks.is_some() =>
+            {
+                return Err(SqlError::lock_or_active_transaction());
+            }
             Statement::DropDatabase { name, .. } => {
                 self.plan_drop_database_locks(name.name.as_ref(), &mut tables, &mut views);
             }
@@ -10026,11 +10108,7 @@ impl Session {
             }
             Statement::CreateView(cv) => {
                 if self.explicit_table_locks.is_some() {
-                    let eff_db = cv.name.schema_name().or(db).unwrap_or(DEFAULT_DATABASE);
-                    return Err(SqlError::table_not_locked(&format!(
-                        "{eff_db}.{}",
-                        cv.name.table_name()
-                    )));
+                    return Err(SqlError::lock_or_active_transaction());
                 }
                 let eff_db = cv.name.schema_name().or(db).unwrap_or(DEFAULT_DATABASE);
                 let name = cv.name.table_name();
@@ -10053,17 +10131,13 @@ impl Session {
                 }
             }
             Statement::DropView { views: vlist, .. } => {
+                if self.explicit_table_locks.is_some() {
+                    return Err(SqlError::lock_or_active_transaction());
+                }
                 for v in vlist {
                     let eff_db = v.schema_name().or(db).unwrap_or(DEFAULT_DATABASE);
                     let key = (eff_db.to_ascii_lowercase(), v.table_name().to_owned());
                     let display = format!("{eff_db}.{}", v.table_name());
-                    if let Some(ref explicit) = self.explicit_table_locks {
-                        match explicit.view_modes.get(&key) {
-                            None => return Err(SqlError::table_not_locked(&display)),
-                            Some(false) => return Err(SqlError::table_locked_read_only(&display)),
-                            Some(true) => {}
-                        }
-                    }
                     views.insert(key, (true, display));
                 }
             }
@@ -10189,27 +10263,21 @@ impl Session {
         tables: &BTreeMap<TableLockKey, (TableLockMode, String)>,
         views: &BTreeMap<TableLockKey, (bool, String)>,
     ) -> Result<(), SqlError> {
-        if let Some(ref explicit) = self.explicit_table_locks {
-            for (vkey, (need_write, display)) in views {
-                match explicit.view_modes.get(vkey) {
-                    None => return Err(SqlError::table_not_locked(display)),
-                    Some(false) if *need_write => {
-                        return Err(SqlError::table_locked_read_only(display));
-                    }
-                    Some(_) => {}
-                }
-            }
-            for (tkey, (mode, display)) in tables {
-                match explicit.modes.get(tkey) {
-                    None => return Err(SqlError::table_not_locked(display)),
-                    Some(false) if mode.is_write() => {
-                        return Err(SqlError::table_locked_read_only(display));
-                    }
-                    Some(_) => {}
-                }
-            }
+        let Some(explicit) = &self.explicit_table_locks else {
+            return Ok(());
+        };
+        // As in MySQL, a name that is not locked at all is reported before a `READ` lock.
+        let missing = (views.keys())
+            .find(|key| !explicit.views.contains(key))
+            .or_else(|| tables.keys().find(|key| !explicit.modes.contains_key(key)));
+        if let Some((_, name)) = missing {
+            return Err(SqlError::table_not_locked(name));
         }
-        Ok(())
+        let mut written = tables.iter().filter(|(_, (mode, _))| mode.is_write());
+        match written.find(|(key, _)| !explicit.modes[key]) {
+            Some(((_, name), _)) => Err(SqlError::table_locked_read_only(name)),
+            None => Ok(()),
+        }
     }
 
     fn acquire_planned_table_locks(
@@ -10293,43 +10361,12 @@ impl Session {
             return Ok(StmtTableLockGuard::empty(self.table_lock_owner_id));
         };
         let sc = sc_ref.clone();
-        // Preserve pre-commit validation for invalid `CREATE TABLE` inside an open `BEGIN`.
-        if self.active_tx.is_some()
-            && let Statement::CreateTable(ct) = stmt
-        {
-            let target_db_for_coll = ct
-                .table
-                .schema_name()
-                .or(self.config.database.as_deref())
-                .unwrap_or(DEFAULT_DATABASE);
-            let db_coll = self.with_catalog(|cat| cat.database_collation(target_db_for_coll));
-            let deadline = self.compute_deadline();
-            let ctx = EvalCtx {
-                config: &self.config,
-                autocommit: self.autocommit,
-                cancel_flag: self.cancel_flag.as_deref(),
-                deadline,
-                last_insert_id: self.last_insert_id,
-                now_utc_us: self.config.now_us(),
-                active_views: &[],
-                string_wire_params: &[],
-                user_vars: Some(&self.user_vars),
-                dml_target_db: None,
-                live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
-                database_collation: db_coll,
-                spill_arena: None,
-                trigger_rows: None,
-                text_rows: None,
-            };
-            let ct = table_charset::with_database_charset(ct, db_coll);
-            let _ = validate_create_table_local(&ct, db_coll.compares, ctx)?;
-        }
         // DDL commits implicitly, so it never waits while holding this session's own locks.
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
         }
         if self.explicit_table_locks.is_some() {
-            return Ok(StmtTableLockGuard::empty(self.table_lock_owner_id));
+            return self.lock_new_names(stmt, sc.table_lock_mgr());
         }
         let mgr = Arc::clone(sc.table_lock_mgr());
         let deadline = Instant::now() + self.table_lock_timeout();
@@ -10369,147 +10406,52 @@ impl Session {
     }
 
     fn acquire_stmt_table_locks(
-        &self,
+        &mut self,
         stmt: &Statement<'_>,
     ) -> Result<StmtTableLockGuard, SqlError> {
-        let (tables, views) = self.plan_stmt_table_locks(stmt)?;
-        // What a trigger uses was locked under the names it has there.
-        if let Some(explicit) = &self.explicit_table_locks
-            && self.trigger_stack.depth == 0
+        let (mut tables, mut views) = self.plan_named_table_locks(stmt)?;
+        if self.trigger_stack.depth == 0 {
+            let events = trigger_locks::events_of(stmt);
+            self.add_trigger_locks_of(events, &mut tables, &mut views);
+        }
+        self.add_foreign_key_locks(stmt, &mut tables);
+        if self.trigger_stack.depth == 0
+            && let Some(explicit) = &self.explicit_table_locks
         {
             let db = self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE);
-            lock_alias::check_locked_names(stmt, &explicit.names, db, &|db, table| {
+            let named = lock_alias::check_locked_names(stmt, &explicit.names, db, &|db, table| {
                 self.is_temporary_name(db, table)
-            })?;
+            });
+            if let Err(err) = named {
+                // As below, what is not locked at all goes first.
+                let not_locked = |err: &SqlError| err.errno == 1100;
+                return Err(match self.validate_explicit_lock_modes(&tables, &views) {
+                    Err(other) if not_locked(&other) && !not_locked(&err) => other,
+                    _ => err,
+                });
+            }
         }
         self.acquire_planned_table_locks(tables, views)
     }
 
     fn acquire_load_data_table_lock(
-        &self,
+        &mut self,
         stmt: &LoadDataStmt<'_>,
     ) -> Result<StmtTableLockGuard, SqlError> {
-        let (tables, views) = self.plan_load_data_table_locks(stmt)?;
+        let (mut tables, mut views) = self.plan_load_data_table_locks(stmt)?;
+        let events: &[_] = match stmt.duplicate_mode {
+            LoadDataDuplicateMode::Replace => &[TriggerEvent::Insert, TriggerEvent::Delete],
+            _ => &[TriggerEvent::Insert],
+        };
+        self.add_trigger_locks_of(events, &mut tables, &mut views);
         self.acquire_planned_table_locks(tables, views)
     }
 
-    fn exec_lock_tables(&mut self, items: &[TableLockItem<'_>]) -> Result<QueryOutput, SqlError> {
-        // MySQL 8.4 parity: LOCK TABLES implicitly commits any active transaction first and
-        // releases any previously held explicit table locks before acquiring the new set.
-        if self.active_tx.is_some() {
-            self.commit_active_tx()?;
+    /// A deadlock ends the transaction, as in MySQL.
+    fn table_locks_failed(&mut self, err: &SqlError) {
+        if err.category == ErrorCategory::Deadlock {
+            self.active_tx = None;
         }
-        self.release_explicit_table_locks();
-
-        let mut base_tables: BTreeMap<TableLockKey, (TableLockMode, String)> = BTreeMap::new();
-        let mut view_entries: BTreeMap<TableLockKey, (bool, String)> = BTreeMap::new();
-        let mut visited_views: HashMap<TableLockKey, u8> = HashMap::new();
-        let mut names = lock_alias::LockedNames::new();
-        for item in items.iter().filter(|item| !self.is_temporary(&item.table)) {
-            let mode = if item.write {
-                TableLockMode::TableWrite
-            } else {
-                TableLockMode::TableRead
-            };
-            let req_db = item.table.schema_name().or(self.config.database.as_deref());
-            let name = item.table.table_name();
-            let alias = item.alias.as_ref().map_or(name, |a| a.name.as_ref());
-            let db = req_db.unwrap_or(DEFAULT_DATABASE).to_ascii_lowercase();
-            names
-                .entry((db, name.to_owned()))
-                .or_default()
-                .push((alias.to_owned(), item.write));
-            self.resolve_lock_ref_expanding_views(
-                req_db,
-                item.table.table_name(),
-                mode,
-                &mut base_tables,
-                &mut view_entries,
-                &mut visited_views,
-                0,
-                true,
-                Some(item.table.span()),
-            )?;
-        }
-
-        // As in MySQL, the tables that foreign keys reach are locked with these. A statement
-        // cannot name them, so they get no name below.
-        let named: BTreeSet<TableLockKey> = base_tables.keys().cloned().collect();
-        self.add_trigger_locks(&mut base_tables, &mut view_entries, &mut names)?;
-        self.add_names_in_views(&view_entries, &mut names);
-        self.expand_fk_locks_for_writes(&mut base_tables, true, true, true);
-        for (key, (mode, _)) in &mut base_tables {
-            if !named.contains(key) {
-                names.entry(key.clone()).or_default();
-            }
-            *mode = match *mode {
-                TableLockMode::StmtRead => TableLockMode::TableRead,
-                TableLockMode::StmtWrite => TableLockMode::TableWrite,
-                other => other,
-            };
-        }
-
-        // `BTreeMap` iteration guarantees canonical `(db_lower, exact_table_name)` acquisition order.
-        let reqs: Vec<_> = base_tables
-            .iter()
-            .map(|(k, (m, _))| (k.clone(), *m))
-            .chain(view_entries.iter().map(|(k, (write, _))| {
-                (
-                    k.clone(),
-                    if *write {
-                        TableLockMode::TableWrite
-                    } else {
-                        TableLockMode::TableRead
-                    },
-                )
-            }))
-            .collect();
-        let modes: HashMap<TableLockKey, bool> = base_tables
-            .iter()
-            .map(|(k, (m, _))| (k.clone(), *m == TableLockMode::TableWrite))
-            .collect();
-        let view_modes: HashMap<TableLockKey, bool> =
-            view_entries.into_iter().map(|(k, (w, _))| (k, w)).collect();
-
-        let (mgr, held_base_tables) = match &self.catalog {
-            CatalogBackend::Shared(sc) => {
-                let mgr = Arc::clone(sc.table_lock_mgr());
-                let held = mgr.acquire_sorted(
-                    self.table_lock_owner_id,
-                    &reqs,
-                    self.table_lock_timeout(),
-                    self.cancel_flag.as_deref(),
-                )?;
-                (Some(mgr), held)
-            }
-            CatalogBackend::Owned(_) => (None, Vec::new()),
-        };
-
-        self.explicit_table_locks = Some(ExplicitTableLockGuard {
-            mgr,
-            owner_id: self.table_lock_owner_id,
-            held_base_tables,
-            modes,
-            view_modes,
-            names,
-        });
-        Ok(QueryOutput::Exec {
-            matched_rows: 0,
-            changed_rows: 0,
-            affected_rows: 0,
-        })
-    }
-
-    fn exec_unlock_tables(&mut self) -> Result<QueryOutput, SqlError> {
-        if self.explicit_table_locks.is_some() && self.active_tx.is_some() {
-            self.commit_active_tx()?;
-        }
-        self.release_explicit_table_locks();
-        Ok(QueryOutput::Exec {
-            matched_rows: 0,
-            changed_rows: 0,
-            affected_rows: 0,
-        })
     }
 
     fn infer_view_columns_in_session(
@@ -11998,13 +11940,7 @@ impl Session {
                 if initial_auto_inc > 1 {
                     sc.observe_auto_inc(created_table_id, initial_auto_inc - 1);
                 }
-                sc.bump_schema_version();
-                let needs_cp = if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket_no_checkpoint(ticket)
-                        .map_err(SqlError::from)?
-                } else {
-                    false
-                };
+                let needs_cp = sc.commit_schema_change(maybe_ticket)?;
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -12716,13 +12652,7 @@ impl Session {
                         None
                     }
                 };
-                sc.bump_schema_version();
-                let needs_cp = if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket_no_checkpoint(ticket)
-                        .map_err(SqlError::from)?
-                } else {
-                    false
-                };
+                let needs_cp = sc.commit_schema_change(maybe_ticket)?;
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -12859,15 +12789,7 @@ impl Session {
                         (true, None)
                     }
                 };
-                if changed {
-                    sc.bump_schema_version();
-                }
-                let needs_cp = if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket_no_checkpoint(ticket)
-                        .map_err(SqlError::from)?
-                } else {
-                    false
-                };
+                let needs_cp = changed && sc.commit_schema_change(maybe_ticket)?;
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -13160,13 +13082,7 @@ impl Session {
                         (stale, None)
                     }
                 };
-                sc.bump_schema_version();
-                let needs_cp = if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket_no_checkpoint(ticket)
-                        .map_err(SqlError::from)?
-                } else {
-                    false
-                };
+                let needs_cp = sc.commit_schema_change(maybe_ticket)?;
                 let stale_refs: Vec<&str> = stale_keys.iter().map(String::as_str).collect();
                 if !stale_refs.is_empty() {
                     sc.invalidate_cached_table_stats(&stale_refs);
@@ -13400,13 +13316,7 @@ impl Session {
                         sc.observe_auto_inc(tid, next_ai - 1);
                     }
                 }
-                sc.bump_schema_version();
-                let needs_cp = if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket_no_checkpoint(ticket)
-                        .map_err(SqlError::from)?
-                } else {
-                    false
-                };
+                let needs_cp = sc.commit_schema_change(maybe_ticket)?;
                 if let Some(ref ok) = old_key {
                     sc.invalidate_cached_table_stats(&[ok.as_str(), final_key.as_str()]);
                 } else {
@@ -13462,6 +13372,42 @@ impl Session {
             changed_rows: affected,
             affected_rows: affected,
         })
+    }
+
+    /// Runs a write that looks up its table, the triggers and the views before it holds `L0`, and
+    /// runs it again if DDL came in between.
+    fn with_current_definitions<R>(
+        &mut self,
+        stmt: &Statement<'_>,
+        mut run: impl FnMut(&mut Self) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return run(self);
+        };
+        let sc = sc.clone();
+        // Without a transaction, an INSERT holds `L0` before it evaluates a subquery.
+        let evaluates_first = match stmt {
+            Statement::Insert(insert) => {
+                self.active_tx.is_some() && dml_syntax::reads_before_insert(insert)
+            }
+            Statement::MultiUpdate(_) | Statement::MultiDelete(_) => true,
+            _ => false,
+        };
+        let before = evaluates_first.then(|| StateBefore::of(&self.config, Some(&self.user_vars)));
+        loop {
+            self.planned_with = Some(sc.schema_version());
+            let result = run(self);
+            self.planned_with = None;
+            match result {
+                Err(err) if err.is_outdated_plan() => {
+                    self.check_cancelled_no_lock()?;
+                    if let Some(before) = &before {
+                        before.restore(&self.config, Some(&self.user_vars));
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 
     fn exec_insert_stmt(
@@ -13614,6 +13560,10 @@ impl Session {
                 access,
                 reads,
                 |tx, sc, schema_cache, ctx| {
+                    // Only `LOAD DATA` finds out before that there are none.
+                    if skip_triggers && tx.statement_pins == 0 {
+                        load_rows::check_no_new_trigger(sc, schema_cache, stmt, ctx.config)?;
+                    }
                     let given = if reads { given.clone() } else { given.take() };
                     exec_insert_concurrent(
                         tx,
@@ -13780,7 +13730,8 @@ impl Session {
             {
                 return Err(SqlError::local_infile_disabled());
             }
-            let mut table_lock = this.acquire_load_data_table_lock(stmt)?;
+            let mut table_lock = (this.acquire_load_data_table_lock(stmt))
+                .inspect_err(|err| this.table_locks_failed(err))?;
             let plan = this.validate_load_data_plan(stmt)?;
             let result = this.with_load_deadline(deadline, |s| s.execute_load(stmt, file, &plan));
             if result.is_ok() {
@@ -14940,6 +14891,11 @@ impl Session {
             unreachable!("exec_shared_dml requires SharedCatalog");
         };
         let sc = sc_ref.clone();
+        let planned_with = self.planned_with.take();
+        let check_plan = |sc: &SharedCatalog| match planned_with {
+            Some(version) if version != sc.schema_version() => Err(SqlError::outdated_plan()),
+            _ => Ok(()),
+        };
         // Stage 7:
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
@@ -14985,6 +14941,7 @@ impl Session {
         if self.active_tx.is_none() && self.autocommit {
             let mut tx = ConcurrentTx::new_autocommit(&sc);
             tx.ensure_schema_read(&sc);
+            check_plan(&sc)?;
             tx.mark_writer();
             tx.write_buf.begin_statement();
             let res = run(&mut tx, &mut self.schema_cache);
@@ -15029,6 +14986,7 @@ impl Session {
                 ctx,
             )?;
             drop(names);
+            check_plan(&sc).inspect_err(|_| tx.end_table_access())?;
             if !sources.is_empty() {
                 let names = self.schema_cache.metadata_lock_names(
                     &sc,
@@ -41189,15 +41147,7 @@ impl Session {
                         (ins, None)
                     }
                 };
-                if inserted {
-                    sc.bump_schema_version();
-                }
-                let needs_cp = if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket_no_checkpoint(ticket)
-                        .map_err(SqlError::from)?
-                } else {
-                    false
-                };
+                let needs_cp = inserted && sc.commit_schema_change(maybe_ticket)?;
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -41331,15 +41281,7 @@ impl Session {
                         (false, None)
                     }
                 };
-                if was_removed {
-                    sc.bump_schema_version();
-                }
-                let needs_cp = if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket_no_checkpoint(ticket)
-                        .map_err(SqlError::from)?
-                } else {
-                    false
-                };
+                let needs_cp = was_removed && sc.commit_schema_change(maybe_ticket)?;
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -41558,7 +41500,8 @@ impl Session {
         Ok(())
     }
 
-    /// Takes the metadata locks of `targets` and `L0` for a statement that fires triggers.
+    /// Takes the metadata locks of `targets` and `L0` for a statement that fires triggers. What the
+    /// triggers use is locked with them, so that a trigger need not wait while DDL waits for `L0`.
     fn pin_trigger_statement(&mut self, targets: &[(Option<&str>, &str)]) -> Result<(), SqlError> {
         let CatalogBackend::Shared(sc) = &self.catalog else {
             return Ok(());
@@ -41571,25 +41514,69 @@ impl Session {
         else {
             return Ok(());
         };
-        tx.end_table_access();
-        let names = self.schema_cache.metadata_lock_names(
-            &sc,
-            targets,
-            self.config.database.as_deref(),
-            TableAccess::Cascading,
-            &self.config,
-        );
+        let used = (self.trigger_stack.used_tables.iter())
+            .map(|(db, table)| (Some(db.as_str()), table.as_str()));
+        let targets = Vec::from_iter(targets.iter().copied().chain(used));
         let cancel = self.cancel_flag.as_deref();
-        tx.metadata_locks.lock(&names, &|| match cancel {
-            Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(SqlError::query_interrupted())
+        loop {
+            tx.end_table_access();
+            let names = self.schema_cache.metadata_lock_names(
+                &sc,
+                &targets,
+                self.config.database.as_deref(),
+                TableAccess::Cascading,
+                &self.config,
+            );
+            tx.metadata_locks.lock(&names, &|| match cancel {
+                Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
+                    Err(SqlError::query_interrupted())
+                }
+                _ => Ok(()),
+            })?;
+            tx.ensure_schema_read(&sc);
+            // A statement that already holds `L0` cannot see a change here. Otherwise DDL may have
+            // ended between finding the names and locking them.
+            if tx.statement_pins > 0 || self.schema_cache.version == sc.schema_version() {
+                break;
             }
-            _ => Ok(()),
-        })?;
-        tx.ensure_schema_read(&sc);
+        }
+        if let Some(version) = self.planned_with.take()
+            && version != sc.schema_version()
+        {
+            tx.end_table_access();
+            return Err(SqlError::outdated_plan());
+        }
         tx.statement_pins += 1;
         tx.mark_writer();
         Ok(())
+    }
+
+    /// Runs a write to `table`, which was found as `found`, as one unit. It looks the table up again
+    /// once nobody can change its definition any more. `read` are other tables that it names.
+    fn run_on_trigger_target<R>(
+        &mut self,
+        table: &QualifiedTable<'_>,
+        read: &[(Option<&str>, &str)],
+        found: ResolvedDmlTriggerTarget,
+        f: impl FnOnce(&mut Self, ResolvedDmlTriggerTarget) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        let (db, name) = (found.db.clone(), found.schema.name.clone());
+        let mut targets = read.to_vec();
+        targets.extend([
+            (Some(db.as_str()), name.as_str()),
+            (table.schema_name(), table.table_name()),
+        ]);
+        self.run_in_trigger_atomic_boundary(&targets, |sess| {
+            let target = match &sess.catalog {
+                CatalogBackend::Owned(_) => found,
+                CatalogBackend::Shared(_) => (sess.resolve_dml_target_and_triggers(table)?)
+                    .ok_or_else(|| {
+                        let span = Some(table.span());
+                        SqlError::unknown_table_in(&db, table.table_name(), span)
+                    })?,
+            };
+            f(sess, target)
+        })
     }
 
     /// Runs a statement that fires triggers as one unit. `targets` are the tables it names: the
@@ -41657,7 +41644,7 @@ impl Session {
                 && let CatalogBackend::Shared(sc) = &self.catalog
             {
                 let mark = match &saved_sp {
-                    Some(SavepointSnapshot::Concurrent(sp)) => Some(sp.mark()),
+                    Some(SavepointSnapshot::Concurrent(sp, _)) => Some(sp.mark()),
                     _ => None,
                 };
                 if let Err(err) = removed_keys::lock_removed_entries(tx, sc, mark) {
@@ -43351,41 +43338,36 @@ impl Session {
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
         mut load_input: Option<LoadTriggerInput<'_, '_>>,
-        resolved: ResolvedDmlTriggerTarget,
+        found: ResolvedDmlTriggerTarget,
     ) -> Result<InsertOutcome, SqlError> {
-        let mut owned_stmt: Option<InsertStmt<'static>> = None;
-        let view_checks: Vec<(String, String, Expr<'static>)> = if let Some(ref chain) =
-            resolved.view_chain
-        {
-            let uf = self.make_basic_user_filter();
-            check_view_insert(Some(uf), chain, stmt)?;
-            // A trigger may set a required column that the view lacks: checked below.
-            let is_strict = self.config.strict_mode && resolved.triggers.before_insert.is_empty();
-            let rewritten = rewrite_insert_for_view(stmt, chain, is_strict)?;
-            owned_stmt = Some(rewritten);
-            chain.view_checks.clone()
-        } else {
-            Vec::new()
-        };
-        let eff_stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
-        let target_indices = resolve_insert_column_indices(&resolved.schema, eff_stmt)?;
-        let shown = Vec::from_iter(resolved.hidden_rows());
+        let read = upsert_rows::tables_of_assignments(&stmt.on_duplicate);
+        self.run_on_trigger_target(&stmt.table, &read, found, |sess, resolved| {
+            let mut owned_stmt: Option<InsertStmt<'static>> = None;
+            let view_checks: Vec<(String, String, Expr<'static>)> =
+                if let Some(ref chain) = resolved.view_chain {
+                    let uf = sess.make_basic_user_filter();
+                    check_view_insert(Some(uf), chain, stmt)?;
+                    // A trigger may set a required column that the view lacks: checked below.
+                    let is_strict =
+                        sess.config.strict_mode && resolved.triggers.before_insert.is_empty();
+                    owned_stmt = Some(rewrite_insert_for_view(stmt, chain, is_strict)?);
+                    chain.view_checks.clone()
+                } else {
+                    Vec::new()
+                };
+            let eff_stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+            let target_indices = resolve_insert_column_indices(&resolved.schema, eff_stmt)?;
+            let shown = Vec::from_iter(resolved.hidden_rows());
 
-        let db_ci = resolved.db.to_ascii_lowercase();
-        let tname = resolved.schema.name.clone();
-        let schema = Arc::clone(&resolved.schema);
-        let trigs = Arc::clone(&resolved.triggers);
-        let storage_key = resolved.storage_key.clone();
-        let target_db = resolved.db.clone();
-        let table_id = resolved.table_id;
-        let layout_mode = resolved.layout_mode;
+            let db_ci = resolved.db.to_ascii_lowercase();
+            let tname = resolved.schema.name.clone();
+            let schema = Arc::clone(&resolved.schema);
+            let trigs = Arc::clone(&resolved.triggers);
+            let storage_key = resolved.storage_key.clone();
+            let target_db = resolved.db.clone();
+            let table_id = resolved.table_id;
+            let layout_mode = resolved.layout_mode;
 
-        let mut targets = upsert_rows::tables_of_assignments(&stmt.on_duplicate);
-        targets.extend([
-            (Some(target_db.as_str()), tname.as_str()),
-            (stmt.table.schema_name(), stmt.table.table_name()),
-        ]);
-        self.run_in_trigger_atomic_boundary(&targets, |sess| {
             let mut query_memory = crate::memory::charge();
             let raw_rows: Vec<Vec<Value>> = if let Some((col_count, rows)) = pre_materialized {
                 if !rows.is_empty() && col_count != target_indices.len() {
@@ -44067,7 +44049,7 @@ impl Session {
                         overlay.restore_savepoint(&ov_sp);
                     }
                 }
-                SavepointSnapshot::Concurrent(wb_sp) => {
+                SavepointSnapshot::Concurrent(wb_sp, _) => {
                     if let ActiveTxState::Concurrent(ref mut ctx) = tx.state {
                         ctx.write_buf.restore_savepoint(&wb_sp);
                     }
@@ -44215,22 +44197,18 @@ impl Session {
         &mut self,
         stmt: &UpdateStmt<'_>,
         params: &[Value],
-        resolved: ResolvedDmlTriggerTarget,
+        found: ResolvedDmlTriggerTarget,
     ) -> Result<QueryOutput, SqlError> {
-        let db_ci = resolved.db.to_ascii_lowercase();
-        let tname = resolved.schema.name.clone();
-        let schema = Arc::clone(&resolved.schema);
-        let trigs = Arc::clone(&resolved.triggers);
-        let storage_key = resolved.storage_key.clone();
-        let target_db = resolved.db.clone();
-        let table_id = resolved.table_id;
-        let layout_mode = resolved.layout_mode;
+        self.run_on_trigger_target(&stmt.table, &[], found, |sess, resolved| {
+            let db_ci = resolved.db.to_ascii_lowercase();
+            let tname = resolved.schema.name.clone();
+            let schema = Arc::clone(&resolved.schema);
+            let trigs = Arc::clone(&resolved.triggers);
+            let storage_key = resolved.storage_key.clone();
+            let target_db = resolved.db.clone();
+            let table_id = resolved.table_id;
+            let layout_mode = resolved.layout_mode;
 
-        let targets = [
-            (Some(target_db.as_str()), tname.as_str()),
-            (stmt.table.schema_name(), stmt.table.table_name()),
-        ];
-        self.run_in_trigger_atomic_boundary(&targets, |sess| {
             let mut owned_stmt: Option<UpdateStmt<'static>> = None;
             let view_checks: Vec<(String, String, Expr<'static>)> =
                 if let Some(ref chain) = resolved.view_chain {
@@ -44400,22 +44378,18 @@ impl Session {
         &mut self,
         stmt: &DeleteStmt<'_>,
         params: &[Value],
-        resolved: ResolvedDmlTriggerTarget,
+        found: ResolvedDmlTriggerTarget,
     ) -> Result<QueryOutput, SqlError> {
-        let db_ci = resolved.db.to_ascii_lowercase();
-        let tname = resolved.schema.name.clone();
-        let schema = Arc::clone(&resolved.schema);
-        let trigs = Arc::clone(&resolved.triggers);
-        let storage_key = resolved.storage_key.clone();
-        let target_db = resolved.db.clone();
-        let table_id = resolved.table_id;
-        let layout_mode = resolved.layout_mode;
+        self.run_on_trigger_target(&stmt.table, &[], found, |sess, resolved| {
+            let db_ci = resolved.db.to_ascii_lowercase();
+            let tname = resolved.schema.name.clone();
+            let schema = Arc::clone(&resolved.schema);
+            let trigs = Arc::clone(&resolved.triggers);
+            let storage_key = resolved.storage_key.clone();
+            let target_db = resolved.db.clone();
+            let table_id = resolved.table_id;
+            let layout_mode = resolved.layout_mode;
 
-        let targets = [
-            (Some(target_db.as_str()), tname.as_str()),
-            (stmt.table.schema_name(), stmt.table.table_name()),
-        ];
-        self.run_in_trigger_atomic_boundary(&targets, |sess| {
             let mut owned_stmt: Option<DeleteStmt<'static>> = None;
             if let Some(ref chain) = resolved.view_chain {
                 let uf = sess.make_basic_user_filter();

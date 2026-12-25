@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{InsertSource, QueryBody, Statement, TableRef, TableSource};
+use crate::ast::{
+    CteDef, InsertSource, JoinClause, QueryBody, SelectStmt, SetOpQuery, Statement, TableRef,
+    TableSource,
+};
 use crate::error::SqlError;
 
 /// The names each table `(database, table)` was locked under, and whether for writing.
@@ -55,9 +58,9 @@ pub(super) fn add_names_in_query(
     write: bool,
     locked: &mut LockedNames,
 ) {
-    let mut refs = Vec::new();
-    from_query(body, &mut refs);
-    for (schema, table, alias, _) in refs {
+    let mut names = Names::default();
+    names.add_query(body);
+    for (schema, table, alias, _) in names.tables {
         let db = schema.unwrap_or(view_db).to_ascii_lowercase();
         (locked.entry((db, table.to_owned())))
             .or_default()
@@ -65,96 +68,100 @@ pub(super) fn add_names_in_query(
     }
 }
 
-/// The database, table and name of each table in a `FROM` clause or `DML` target, and whether the
+/// A table in a `FROM` clause or a `DML` target: its database, name and alias, and whether the
 /// statement changes it.
-fn names_in<'a>(stmt: &'a Statement<'_>) -> Vec<(Option<&'a str>, &'a str, &'a str, bool)> {
-    let mut refs: Vec<(Option<&str>, &str, &str, bool)> = Vec::new();
-    let mut ctes = HashSet::new();
+type Named<'a> = (Option<&'a str>, &'a str, &'a str, bool);
+
+#[derive(Default)]
+struct Names<'a> {
+    tables: Vec<Named<'a>>,
+    /// The names of common table expressions, which are no tables.
+    ctes: HashSet<&'a str>,
+}
+
+fn names_in<'a>(stmt: &'a Statement<'_>) -> Vec<Named<'a>> {
+    let mut names = Names::default();
     match stmt {
-        Statement::Select(s) => {
-            ctes.extend(s.ctes.iter().map(|c| c.name.name.as_ref()));
-            for table in s.from.iter().chain(s.joins.iter().map(|j| &j.table)) {
-                from_table(table, false, &mut refs);
-            }
-        }
-        Statement::Union(u) => {
-            ctes.extend(u.ctes.iter().map(|c| c.name.name.as_ref()));
-            from_query(&u.first, &mut refs);
-            for branch in &u.branches {
-                from_query(&branch.body, &mut refs);
-            }
-        }
+        Statement::Select(s) => names.add_select(s),
+        Statement::Union(u) => names.add_union(u),
+        Statement::Explain { body, .. } => names.add_query(body),
         Statement::Insert(s) => {
             let name = s.table.table_name();
-            refs.push((s.table.schema_name(), name, name, true));
+            (names.tables).push((s.table.schema_name(), name, name, true));
             if let InsertSource::Query(query) = &s.source {
-                from_query(query, &mut refs);
+                names.add_query(query);
             }
         }
         Statement::Update(s) => {
             let name = s.table.table_name();
             let alias = s.alias.as_ref().map_or(name, |a| a.name.as_ref());
-            refs.push((s.table.schema_name(), name, alias, true));
+            (names.tables).push((s.table.schema_name(), name, alias, true));
         }
         Statement::Delete(s) => {
             let name = s.table.table_name();
-            refs.push((s.table.schema_name(), name, name, true));
+            (names.tables).push((s.table.schema_name(), name, name, true));
         }
         Statement::MultiUpdate(s) => {
-            for table in std::iter::once(&s.from).chain(s.joins.iter().map(|j| &j.table)) {
-                from_table(table, false, &mut refs);
-            }
-            for r in &mut refs {
-                r.3 = s
-                    .assignments
-                    .iter()
-                    .any(|a| a.table.as_ref().is_some_and(|t| t.name == r.2));
+            names.add_from(&s.from, &s.joins);
+            for table in &mut names.tables {
+                table.3 = (s.assignments.iter())
+                    .any(|a| a.table.as_ref().is_some_and(|t| t.name == table.2));
             }
         }
         Statement::MultiDelete(s) => {
-            for table in std::iter::once(&s.from).chain(s.joins.iter().map(|j| &j.table)) {
-                from_table(table, false, &mut refs);
-            }
-            for r in &mut refs {
-                r.3 = s.targets.iter().any(|t| t.name.name == r.2);
+            names.add_from(&s.from, &s.joins);
+            for table in &mut names.tables {
+                table.3 = s.targets.iter().any(|t| t.name.name == table.2);
             }
         }
         _ => {}
     }
-    refs.retain(|(schema, table, ..)| schema.is_some() || !ctes.contains(table));
-    refs
+    let Names { mut tables, ctes } = names;
+    tables.retain(|(schema, table, ..)| schema.is_some() || !ctes.contains(table));
+    tables
 }
 
-fn from_table<'a>(
-    table: &'a TableRef<'_>,
-    write: bool,
-    refs: &mut Vec<(Option<&'a str>, &'a str, &'a str, bool)>,
-) {
-    match &table.source {
-        TableSource::Named { schema, name } => {
-            let name = name.name.as_ref();
-            let alias = table.alias.as_ref().map_or(name, |a| a.name.as_ref());
-            refs.push((schema.as_ref().map(|s| s.name.as_ref()), name, alias, write));
+impl<'a> Names<'a> {
+    fn add_from(&mut self, from: &'a TableRef<'_>, joins: &'a [JoinClause<'_>]) {
+        for table in std::iter::once(from).chain(joins.iter().map(|j| &j.table)) {
+            match &table.source {
+                TableSource::Named { schema, name } => {
+                    let name = name.name.as_ref();
+                    let alias = table.alias.as_ref().map_or(name, |a| a.name.as_ref());
+                    let schema = schema.as_ref().map(|s| s.name.as_ref());
+                    self.tables.push((schema, name, alias, false));
+                }
+                TableSource::Derived(body) => self.add_query(body),
+            }
         }
-        TableSource::Derived(body) => from_query(body, refs),
     }
-}
 
-fn from_query<'a>(
-    body: &'a QueryBody<'_>,
-    refs: &mut Vec<(Option<&'a str>, &'a str, &'a str, bool)>,
-) {
-    match body {
-        QueryBody::Select(s) => {
-            for table in s.from.iter().chain(s.joins.iter().map(|j| &j.table)) {
-                from_table(table, false, refs);
-            }
+    fn add_ctes(&mut self, ctes: &'a [CteDef<'_>]) {
+        for cte in ctes {
+            self.ctes.insert(cte.name.name.as_ref());
+            self.add_query(&cte.query);
         }
-        QueryBody::Union(u) => {
-            from_query(&u.first, refs);
-            for branch in &u.branches {
-                from_query(&branch.body, refs);
-            }
+    }
+
+    fn add_select(&mut self, s: &'a SelectStmt<'_>) {
+        self.add_ctes(&s.ctes);
+        if let Some(from) = &s.from {
+            self.add_from(from, &s.joins);
+        }
+    }
+
+    fn add_union(&mut self, u: &'a SetOpQuery<'_>) {
+        self.add_ctes(&u.ctes);
+        self.add_query(&u.first);
+        for branch in &u.branches {
+            self.add_query(&branch.body);
+        }
+    }
+
+    fn add_query(&mut self, body: &'a QueryBody<'_>) {
+        match body {
+            QueryBody::Select(s) => self.add_select(s),
+            QueryBody::Union(u) => self.add_union(u),
         }
     }
 }

@@ -256,6 +256,18 @@ impl SqlError {
         )
     }
 
+    /// A command that is not allowed under `LOCK TABLES`.
+    pub fn lock_or_active_transaction() -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1192,
+            "HY000",
+            "Can't execute the given command because you have active locked tables or an active \
+             transaction",
+            None,
+        )
+    }
+
     pub fn non_unique_table_alias(alias: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::DuplicateTable,
@@ -626,7 +638,7 @@ impl SqlError {
             ErrorCategory::Auth,
             3159,
             "HY000",
-            "Connections using insecure transport are prohibited while --tls-require-client-cert is ON.",
+            "Connections using insecure transport are prohibited while --require_secure_transport=ON.",
             None,
         )
     }
@@ -915,6 +927,24 @@ impl SqlError {
     }
 
     /// A consistent read cannot reach back before a DDL statement on the table.
+    /// A definition changed after a statement was planned. The session plans it again, so no client
+    /// sees this error.
+    pub(crate) fn outdated_plan() -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            Self::OUTDATED_PLAN,
+            "HY000",
+            "The definition of a table has changed",
+            None,
+        )
+    }
+
+    const OUTDATED_PLAN: u16 = 1615;
+
+    pub(crate) fn is_outdated_plan(&self) -> bool {
+        self.errno == Self::OUTDATED_PLAN
+    }
+
     pub fn table_definition_changed() -> Self {
         Self::new(
             ErrorCategory::Unsupported,
