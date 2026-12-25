@@ -2449,9 +2449,7 @@ fn handle_com_query(
         }
     }
 
-    cancel_guard.set_idle();
-    cancel_guard.set_db(session.config().database.clone());
-    cancel_guard.clear();
+    cancel_guard.end_command(session.config().database.clone());
     keep_open
 }
 
@@ -2977,6 +2975,9 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         if cancel_guard.is_killed() {
             break;
         }
+        if cancel_guard.is_in_command() {
+            cancel_guard.end_command(session.config().database.clone());
+        }
         let mut idle_start = Instant::now();
         let mut received = pkt_reader.received;
         let at_start = received;
@@ -2987,6 +2988,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             let eff_max_pkt = ctx.runtime_config.max_allowed_packet();
             match pkt_reader.read_packet(&mut conn, eff_max_pkt, 0) {
                 Ok(Some(pkt)) => {
+                    cancel_guard.begin_command();
                     let bytes_in = (pkt.1.len() + 4) as u64;
                     ctx.observability.record_bytes_in(bytes_in);
                     session.record_bytes_received(bytes_in);
@@ -3362,9 +3364,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         errno,
                         ctx.connection_id,
                     );
-                    cancel_guard.set_idle();
-                    cancel_guard.set_db(session.config().database.clone());
-                    cancel_guard.clear();
+                    cancel_guard.end_command(session.config().database.clone());
                     if cancel_guard.is_killed() && matches!(&exec_res, Err(e) if e.errno == 1317) {
                         break;
                     }
@@ -3490,8 +3490,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 session.record_session_simple_command(SimpleCommand::ResetConnection);
                 session.reset_connection();
                 prepared_stmts.clear();
-                cancel_guard.set_db(session.config().database.clone());
-                cancel_guard.clear();
+                cancel_guard.end_command(session.config().database.clone());
                 let status = session_status_flags(&session);
                 write_packet_in_place(&mut out_buf, reply_seq, |buf| {
                     encode_ok_packet_into(buf, 0, 0, status, 0, None, lenenc_ok_info);

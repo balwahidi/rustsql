@@ -1,5 +1,7 @@
 //! Cuts a text of several statements at the `;` between them, without parsing it.
 
+use std::ops::Range;
+
 use super::{MYSQL_EXEC_COMMENT_VERSION, parse_exec_comment_version};
 use crate::session::SessionConfig;
 
@@ -73,6 +75,18 @@ pub fn split_statements(script: &str, quotes: impl Into<QuoteRules>) -> Vec<&str
         remaining = rest;
     }
     out
+}
+
+/// Where the strings and quoted names of `text` are, in order.
+pub(crate) fn quoted_parts(text: &str, quotes: QuoteRules) -> Vec<Range<usize>> {
+    let mut scan = Scanner::new(text, quotes);
+    let mut parts = Vec::new();
+    while let Some(piece) = scan.next_piece() {
+        if piece == Piece::Quoted {
+            parts.push(scan.piece_start..scan.pos);
+        }
+    }
+    parts
 }
 
 fn take_next_statement_inner(
@@ -182,6 +196,9 @@ impl Body {
                 self.blocks.push(Block::Begin);
                 self.in_statement = false;
             }
+        } else if is("DECLARE") && is_first {
+            // The statement of a handler starts after its conditions.
+            self.in_statement = !scan.skip_handler_conditions();
         } else if is("THEN") || is("ELSE") {
             self.in_statement = !matches!(top, Some(Block::If | Block::Case));
         } else if is("LOOP") {
@@ -221,6 +238,8 @@ struct Scanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    /// Of the last piece.
+    piece_start: usize,
     quotes: QuoteRules,
     in_exec_comment: bool,
     has_content: bool,
@@ -237,6 +256,7 @@ impl<'a> Scanner<'a> {
             text,
             bytes: text.as_bytes(),
             pos: 0,
+            piece_start: 0,
             quotes,
             in_exec_comment: false,
             has_content: false,
@@ -252,6 +272,7 @@ impl<'a> Scanner<'a> {
             return Some(Piece::Symbol(b));
         }
         self.has_content = true;
+        self.piece_start = self.pos;
         if matches!(b, b'\'' | b'"' | b'`') {
             self.skip_quoted(b);
             return Some(Piece::Quoted);
@@ -280,6 +301,32 @@ impl<'a> Scanner<'a> {
     fn take_word(&mut self, keyword: &str) -> bool {
         matches!(self.next_piece(), Some(Piece::Word(word))
             if word.eq_ignore_ascii_case(keyword.as_bytes()))
+    }
+
+    /// Reads the rest of `DECLARE ... HANDLER FOR condition, ...`, if there is one.
+    fn skip_handler_conditions(&mut self) -> bool {
+        let mut ahead = self.clone();
+        let Some(Piece::Word(_)) = ahead.next_piece() else {
+            return false;
+        };
+        if !(ahead.take_word("HANDLER") && ahead.take_word("FOR")) {
+            return false;
+        }
+        loop {
+            if ahead.next_is("SQLSTATE") {
+                ahead.next_piece();
+                if ahead.next_is("VALUE") {
+                    ahead.next_piece();
+                }
+            } else if ahead.next_is("NOT") {
+                ahead.next_piece();
+            }
+            ahead.next_piece();
+            *self = ahead.clone();
+            if ahead.next_piece() != Some(Piece::Symbol(b',')) {
+                return true;
+            }
+        }
     }
 
     fn skip_while(&mut self, is_part: impl Fn(u8) -> bool) {

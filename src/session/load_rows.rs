@@ -361,7 +361,7 @@ impl Session {
                 (Some(plan.target_db.as_str()), plan.schema.name.as_str()),
                 (stmt.table.schema_name(), stmt.table.table_name()),
             ];
-            self.run_in_trigger_atomic_boundary(&names, |session| {
+            self.run_in_trigger_atomic_boundary(&names, &[], |session| {
                 if !fires_triggers && let CatalogBackend::Shared(sc) = &session.catalog {
                     let cache = &mut session.schema_cache;
                     check_no_new_trigger(sc, cache, &insert, &session.config)?;

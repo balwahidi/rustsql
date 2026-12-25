@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1624,6 +1624,104 @@ fn tls_end_to_end_trusted_ca_succeeds_and_untrusted_ca_fails() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Waits until the connection runs a query.
+fn wait_for_query(client: &mut Stage7Client, connection_id: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let id = Some(connection_id.to_string());
+    loop {
+        let reply = client.query("SHOW PROCESSLIST");
+        let TextReply::Rows { rows, .. } = &reply else {
+            panic!("{reply:?}");
+        };
+        if (rows.iter()).any(|row| row[0] == id && row[4].as_deref() == Some("Query")) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the query did not start");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// MySQL 8.4.10 ignores a `KILL QUERY` for a connection that runs nothing. It must not hit the next
+/// statement, least of all one that ends the transaction.
+#[test]
+fn kill_query_does_nothing_to_an_idle_connection() {
+    let server = LoopbackServer::bind(ServerConfig::new(0, "lab", "secret-7", "appdb")).unwrap();
+    let connect =
+        || Stage7Client::connect_plain(server.port(), "lab", "secret-7", "appdb", true).unwrap();
+    let (mut idle, mut killer) = (connect(), connect());
+    let is_ok = |reply: &TextReply| !matches!(reply, TextReply::Err { .. });
+    let create = "CREATE TABLE t (id INT PRIMARY KEY)";
+    assert!(is_ok(&idle.query(create)));
+    let kill = format!("KILL QUERY {}", idle.greeting.connection_id);
+    let PrepareReply::Ok { stmt_id, .. } = idle.prepare("SELECT COUNT(*) FROM t") else {
+        panic!("not prepared");
+    };
+
+    for (sql, is_kept) in [
+        ("ROLLBACK", false),
+        ("COMMIT", true),
+        ("ROLLBACK TO SAVEPOINT s", false),
+        ("INSERT INTO t VALUES (2)", true),
+        ("SELECT * FROM t", true),
+        ("SET @a = 1", true),
+        ("BEGIN", true),
+    ] {
+        for before in [
+            "DELETE FROM t",
+            "BEGIN",
+            "SAVEPOINT s",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            assert!(is_ok(&idle.query(before)), "{before}");
+        }
+        assert!(is_ok(&killer.query(&kill)));
+        let reply = idle.query(sql);
+        assert!(is_ok(&reply), "{sql}: {reply:?}");
+        assert!(is_ok(&killer.query(&kill)));
+        let reply = idle.execute(stmt_id, &[], true);
+        let BinReply::Rows { rows, .. } = reply else {
+            panic!("{sql}: {reply:?}");
+        };
+        let count = 1 + i64::from(sql.starts_with("INSERT"));
+        assert_eq!(
+            rows,
+            [[BinVal::BigInt(if is_kept { count } else { 0 })]],
+            "{sql}"
+        );
+        assert!(is_ok(&idle.query("COMMIT")));
+    }
+
+    // The same for a KILL QUERY that comes when a statement has just ended.
+    let stop = Arc::new(AtomicBool::new(false));
+    let killing = thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            let mut kills = 0;
+            while !stop.load(Ordering::Relaxed) {
+                assert!(is_ok(&killer.query(&kill)));
+                kills += 1;
+            }
+            kills
+        }
+    });
+    for _ in 0..300 {
+        // This one may be interrupted.
+        idle.query("INSERT INTO t VALUES (3)");
+        for sql in [
+            "BEGIN",
+            "SAVEPOINT s",
+            "ROLLBACK TO SAVEPOINT s",
+            "SET @a = 1",
+            "ROLLBACK",
+        ] {
+            let reply = idle.query(sql);
+            assert!(is_ok(&reply), "{sql}: {reply:?}");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(killing.join().unwrap() > 0);
+}
+
 #[test]
 fn kill_query_and_max_execution_time_cancel_long_queries_cleanly() {
     let server = LoopbackServer::bind(ServerConfig::new(0, "lab", "secret-7", "appdb")).unwrap();
@@ -1680,8 +1778,8 @@ fn kill_query_and_max_execution_time_cancel_long_queries_cleanly() {
         (reply, follow_up)
     });
 
-    // Give the victim thread a brief head start to enter the join loop, then issue KILL QUERY.
-    thread::sleep(Duration::from_millis(15));
+    // A KILL QUERY does nothing before the query is there.
+    wait_for_query(&mut setup, victim_conn_id);
     let killer_reply = setup.query(&format!("KILL QUERY {victim_conn_id}"));
     assert!(
         matches!(killer_reply, TextReply::Ok { .. }),

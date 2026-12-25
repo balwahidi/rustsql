@@ -396,12 +396,7 @@ impl Session {
             let mut rows: Vec<StagedInsertRow> = Vec::with_capacity(chunk.rows.len());
             for (i, values) in chunk.rows.drain(..).enumerate() {
                 let number = chunk.rows_before + i as u64 + 1;
-                let values = values.into_iter().map(|value| {
-                    Ok(match value {
-                        Value::Bytes(bytes) => EvalValue::Bytes(Cow::Owned(bytes.into_vec())),
-                        value => sql_value_to_eval_value(value),
-                    })
-                });
+                let values = (values.into_iter()).map(|value| Ok(sql_value_to_eval_value(value)));
                 let row = stage_one_insert_row(
                     schema,
                     target.layout_mode,

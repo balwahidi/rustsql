@@ -19,7 +19,7 @@ pub(crate) fn has_part(expr: &Expr<'_>, test: Test<'_>) -> bool {
 }
 
 /// Whether `test` holds for anything in `query`.
-pub(super) fn query_has_part(query: &QueryBody<'_>, test: Test<'_>) -> bool {
+pub(crate) fn query_has_part(query: &QueryBody<'_>, test: Test<'_>) -> bool {
     match query {
         QueryBody::Select(select) => select_has_part(select, test),
         QueryBody::Union(union) => {
@@ -50,4 +50,25 @@ fn select_has_part(select: &SelectStmt<'_>, test: Test<'_>) -> bool {
         || select.group_by.iter().any(of_expr)
         || select.having.as_ref().is_some_and(of_expr)
         || select.order_by.iter().any(|item| of_expr(&item.expr))
+}
+
+/// Whether `test` holds for anything in `query` that is not in a derived table or a `WITH` table.
+pub(super) fn has_part_outside_derived(query: &QueryBody<'_>, test: Test<'_>) -> bool {
+    match query {
+        QueryBody::Select(select) => {
+            let of_item = |item: &SelectProjectionItem<'_>| matches!(item, SelectProjectionItem::Expr { expr, .. } if has_part(expr, test));
+            select.projection.iter().any(of_item)
+                || (select.joins.iter().filter_map(|join| join.on.as_ref()))
+                    .chain(&select.where_clause)
+                    .chain(&select.group_by)
+                    .chain(&select.having)
+                    .chain(select.order_by.iter().map(|item| &item.expr))
+                    .any(|expr| has_part(expr, test))
+        }
+        QueryBody::Union(union) => {
+            has_part_outside_derived(&union.first, test)
+                || (union.branches.iter())
+                    .any(|branch| has_part_outside_derived(&branch.body, test))
+        }
+    }
 }

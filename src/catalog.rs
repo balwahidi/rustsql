@@ -1689,6 +1689,19 @@ impl TableSchema {
         self.render_create_table_ddl_with_auto_inc(None)
     }
 
+    /// An index other than the primary key, as `CREATE TABLE` and `ALTER TABLE ... ADD` name it.
+    pub(crate) fn index_ddl(&self, index: &IndexDef) -> String {
+        let kind = if index.is_fulltext() {
+            "FULLTEXT KEY"
+        } else if index.unique {
+            "UNIQUE KEY"
+        } else {
+            "KEY"
+        };
+        let parts = self.index_key_sql(index);
+        format!("{kind} {} {parts}", quote_ident(&index.name))
+    }
+
     /// Renders a valid `CREATE TABLE` DDL statement, optionally including an explicit
     /// `AUTO_INCREMENT=<n>` table option when the table has an `AUTO_INCREMENT` column and `n > 1`.
     pub fn render_create_table_ddl_with_auto_inc(&self, next_auto_inc: Option<u64>) -> String {
@@ -1794,15 +1807,7 @@ impl TableSchema {
             if idx.is_primary() {
                 continue;
             }
-            let kind = if idx.is_fulltext() {
-                "FULLTEXT KEY"
-            } else if idx.unique {
-                "UNIQUE KEY"
-            } else {
-                "KEY"
-            };
-            let parts = self.index_key_sql(idx);
-            lines.push(format!("  {kind} {} {parts}", quote_ident(&idx.name)));
+            lines.push(format!("  {}", self.index_ddl(idx)));
         }
         let mut foreign_keys: Vec<&ForeignKeyDef> = self.foreign_keys.iter().collect();
         foreign_keys.sort_by_cached_key(|fk| fk.name.to_lowercase());

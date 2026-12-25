@@ -104,13 +104,11 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
+                let _schema_read = read_schema(self.active_tx.as_ref(), &sc);
                 let mut tx = match self.active_tx.as_mut().map(|t| &mut t.state) {
                     Some(ActiveTxState::Concurrent(tx)) => Some(tx.as_mut()),
                     _ => None,
                 };
-                let needs_schema_read =
-                    (tx.as_ref()).is_none_or(|tx| tx.schema_read_guard.is_none());
-                let _schema_read = needs_schema_read.then(|| sc.schema_lock().read());
                 let latest = IsolationLevel::ReadCommitted;
                 let mut read = open_statement_read(&sc, tx.as_deref_mut(), latest, false);
                 read.run(

@@ -65,11 +65,18 @@ Transactions:
 - A transaction that gets a lock from one that is committing sees all of that commit.
 - `LOCK TABLES` and single statements lock what the triggers and views of their tables use before anything runs, a deadlock between table locks is found at once (1213), and a locked table that is renamed keeps its lock.
 - `ALTER TABLE` while a trigger of another session writes to the table could damage it, and sessions went on with the old definition of a table, a view or a trigger.
+- A dump of a table whose indexes on expressions came from connections with different collations gave them all the first one: a unique index then refused rows on import, or let equal ones in.
+- `import` of a file with a `DELIMITER` line removed the blanks at the ends of all its lines, also inside strings, and a line of a text that starts with the word `delimiter`; a script with `--continue-on-error` ran the end of a trigger with a `DECLARE ... HANDLER ... BEGIN` as statements of their own.
+- A write in a transaction finishes however many tables other sessions create and drop meanwhile.
+- `KILL QUERY` on a connection that runs nothing no longer hits its next statement, and it never stops a `COMMIT` or `ROLLBACK`.
+- `INSERT ... SELECT` with user variables into a table with triggers computes them before the triggers where MySQL does, and no longer reports 1052 for columns that are not ambiguous.
 
 Results. Several thousand expressions and random queries were compared with MySQL 8.4.10; among the errors found and fixed:
 - `UPDATE` and `DELETE` with `key = 'A' COLLATE utf8mb4_bin` changed rows with other letter cases.
 - Expressions over the columns of an outer query used the connection's collation instead of the column's.
 - `NOT IN` and `NOT BETWEEN` over values of different types, comparisons of binary strings, `ENUM`, `SET`, `TIME` and `BIT`, and `COALESCE`, `IF` and `CASE` over a number and a date.
+- An `INSERT` of a binary string into a numeric column stored the number of its bytes if the table has triggers or a subquery gave the string: `'12'` became 12594. `INSERT ... SELECT 0x41` was refused.
+- A subquery that reads a variable which the query assigns, as in `SELECT @n := a, (SELECT COUNT(*) FROM t WHERE b < @n)`, ran only once.
 - `SELECT @n := @n + 1 ... ORDER BY` numbers the rows in the order of the result.
 - `utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_cs`, `utf8mb4_unicode_ci` and `utf8mb4_general_ci` compare and sort all characters with the weights of MySQL 8.4.10.
 - Indexes on expressions with a `DECIMAL` cut digits off, so that a condition on the expression lost rows and unique indexes reported duplicates that were none.

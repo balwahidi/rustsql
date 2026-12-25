@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use crate::error::{Span, SqlError};
 
 mod split;
+pub(crate) use split::quoted_parts;
 pub use split::{QuoteRules, split_statements, take_next_statement, take_next_statement_for_exec};
 
 /// Token kinds emitted by the streaming SQL lexer.

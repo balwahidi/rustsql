@@ -2,6 +2,7 @@
 //! per-global / per-database / per-table privilege bitmasks, atomic `rustsql.auth` persistence,
 //! and connection-level query cancellation (`CancelRegistry`).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
@@ -9,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 pub use crate::ast::RequireTls;
@@ -61,18 +62,18 @@ pub const DEFAULT_ACCOUNT_HOST: &str = "127.0.0.1";
 pub struct ClientCertInfo {
     pub issuer: String,
     pub subject: String,
-    /// The same as OpenSSL writes them; see [`append_openssl_value`].
-    openssl_issuer: Option<String>,
-    openssl_subject: Option<String>,
+    /// The same names in the [`OTHER_FORMS`].
+    other_issuers: Vec<String>,
+    other_subjects: Vec<String>,
 }
 
 impl ClientCertInfo {
     fn is_issued_by(&self, name: &str) -> bool {
-        self.issuer == name || self.openssl_issuer.as_deref() == Some(name)
+        self.issuer == name || self.other_issuers.iter().any(|other| other == name)
     }
 
     fn is_for(&self, name: &str) -> bool {
-        self.subject == name || self.openssl_subject.as_deref() == Some(name)
+        self.subject == name || self.other_subjects.iter().any(|other| other == name)
     }
 }
 
@@ -206,6 +207,40 @@ fn decode_oid_subid(bytes: &[u8], pos: &mut usize) -> Option<u128> {
     }
 }
 
+/// How a distinguished name is written. No name looks in one form like another name in another form.
+#[derive(Clone, Copy)]
+enum NameForm {
+    /// With the attribute names of OpenSSL, and the values as [`append_dn_attr_value`] writes them.
+    Own,
+    /// Like OpenSSL's `X509_NAME_oneline`; see [`append_openssl_value`].
+    OpenSsl,
+    /// As older versions wrote it: they knew fewer attribute names and used the numbers.
+    Numbers,
+}
+
+/// The forms besides [`NameForm::Own`] in which `REQUIRE` may give a name.
+const OTHER_FORMS: [NameForm; 2] = [NameForm::OpenSsl, NameForm::Numbers];
+
+impl NameForm {
+    /// The name of an attribute with this dotted number.
+    fn attribute(self, number: String) -> String {
+        const ALWAYS_NAMED: [&str; 7] = ["C", "ST", "L", "O", "OU", "CN", "emailAddress"];
+        match x509_attribute_name(&number) {
+            Some(name) if !matches!(self, Self::Numbers) || ALWAYS_NAMED.contains(&name) => {
+                name.to_owned()
+            }
+            _ => number,
+        }
+    }
+
+    fn append_value(self, tag: u8, value: &[u8], out: &mut String) -> Option<()> {
+        match self {
+            Self::Own | Self::Numbers => append_dn_attr_value(tag, value, out),
+            Self::OpenSsl => append_openssl_value(value, out),
+        }
+    }
+}
+
 /// The name that OpenSSL has for an attribute of a distinguished name, by its dotted number.
 fn x509_attribute_name(oid: &str) -> Option<&'static str> {
     Some(match oid {
@@ -259,8 +294,7 @@ fn format_der_oid(oid: &[u8]) -> Option<String> {
     while pos < oid.len() {
         parts.push(decode_oid_subid(oid, &mut pos)?.to_string());
     }
-    let number = parts.join(".");
-    Some(x509_attribute_name(&number).map_or(number, str::to_owned))
+    Some(parts.join("."))
 }
 
 fn decode_x509_attr_value(tag: u8, val: &[u8]) -> Option<String> {
@@ -310,7 +344,7 @@ fn append_dn_attr_value(tag: u8, value: &[u8], out: &mut String) -> Option<()> {
 /// `/` and `+`, but not before `=` or another backslash. `None` if a backslash of the value could
 /// be taken for one that is added, here or in our own form: `/O=a\/CN=b` is both one attribute and
 /// two.
-fn append_openssl_value(_tag: u8, value: &[u8], out: &mut String) -> Option<()> {
+fn append_openssl_value(value: &[u8], out: &mut String) -> Option<()> {
     let mut bytes = value.iter().copied().peekable();
     while let Some(byte) = bytes.next() {
         match byte {
@@ -329,11 +363,8 @@ fn append_openssl_value(_tag: u8, value: &[u8], out: &mut String) -> Option<()> 
     Some(())
 }
 
-/// The name in slash notation; `append_value` writes the value of an attribute, given with its tag.
-fn parse_x509_name_slash(
-    name_der: &[u8],
-    append_value: impl Fn(u8, &[u8], &mut String) -> Option<()>,
-) -> Option<String> {
+/// The name in slash notation.
+fn parse_x509_name_slash(name_der: &[u8], form: NameForm) -> Option<String> {
     let mut pos = 0usize;
     let mut out = String::new();
     while pos < name_der.len() {
@@ -357,12 +388,12 @@ fn parse_x509_name_slash(
             if apos != atv_val.len() {
                 return None;
             }
-            let key = format_der_oid(oid_val)?;
+            let key = form.attribute(format_der_oid(oid_val)?);
             out.push(if first_in_rdn { '/' } else { '+' });
             first_in_rdn = false;
             out.push_str(&key);
             out.push('=');
-            append_value(str_tag, str_val, &mut out)?;
+            form.append_value(str_tag, str_val, &mut out)?;
         }
     }
     if out.is_empty() { None } else { Some(out) }
@@ -465,15 +496,18 @@ pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
         return None;
     }
 
+    let other_forms = |name| {
+        Vec::from_iter((OTHER_FORMS.iter()).filter_map(|form| parse_x509_name_slash(name, *form)))
+    };
     Some(ClientCertInfo {
-        issuer: parse_x509_name_slash(issuer_der, append_dn_attr_value)?,
+        issuer: parse_x509_name_slash(issuer_der, NameForm::Own)?,
         // A certificate can name its holder in the alternative names alone.
         subject: match subject_der {
             [] => String::new(),
-            name => parse_x509_name_slash(name, append_dn_attr_value)?,
+            name => parse_x509_name_slash(name, NameForm::Own)?,
         },
-        openssl_issuer: parse_x509_name_slash(issuer_der, append_openssl_value),
-        openssl_subject: parse_x509_name_slash(subject_der, append_openssl_value),
+        other_issuers: other_forms(issuer_der),
+        other_subjects: other_forms(subject_der),
     })
 }
 
@@ -1689,6 +1723,8 @@ pub fn sanitize_sql_for_processlist_with_mode(
 
 struct CancelEntry {
     flag: Arc<AtomicBool>,
+    /// Waiting for the next command: there is nothing that `KILL QUERY` could interrupt.
+    is_waiting: bool,
     kill_conn_flag: Arc<AtomicBool>,
     peer_tcp: Option<TcpStream>,
     username: String,
@@ -1714,6 +1750,25 @@ impl fmt::Debug for CancelEntry {
     }
 }
 
+impl CancelEntry {
+    /// Sets what `SHOW PROCESSLIST` shows.
+    fn show_command(&mut self, command: &str, state: &str, info: Option<String>) {
+        self.command.clear();
+        self.command.push_str(command);
+        self.state.clear();
+        self.state.push_str(state);
+        self.info = info;
+        self.state_since = Instant::now();
+    }
+
+    /// `KILL QUERY`. As in MySQL, nothing happens to a connection that runs no command.
+    fn interrupt_command(&self) {
+        if !self.is_waiting {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Thread-safe registry mapping active `connection_id`s to their cancellation flags, disconnect
 /// handles, and live `SHOW PROCESSLIST` metadata.
 #[derive(Debug, Default, Clone)]
@@ -1730,6 +1785,8 @@ pub struct CancelGuard {
     connection_id: u32,
     flag: Arc<AtomicBool>,
     kill_conn_flag: Arc<AtomicBool>,
+    /// Whether a command runs, which only the thread of the connection changes.
+    in_command: Cell<bool>,
 }
 
 impl CancelGuard {
@@ -1741,10 +1798,32 @@ impl CancelGuard {
         self.kill_conn_flag.load(Ordering::Acquire)
     }
 
-    pub fn clear(&self) {
-        if !self.is_killed() {
-            self.flag.store(false, Ordering::Release);
+    /// The next command has arrived. From now on `KILL QUERY` interrupts it.
+    pub fn begin_command(&self) {
+        self.in_command.set(true);
+        let mut entries = (self.registry.inner.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&self.connection_id) {
+            entry.is_waiting = false;
         }
+    }
+
+    /// The command is over, and the current database is `db`. A `KILL QUERY` that comes from now
+    /// on, or that came too late to interrupt it, does not hit the next command.
+    pub fn end_command(&self, db: Option<String>) {
+        self.in_command.set(false);
+        let mut entries = (self.registry.inner.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&self.connection_id) {
+            entry.show_command("Sleep", "", None);
+            entry.db = db;
+            entry.is_waiting = true;
+            if !self.is_killed() {
+                entry.flag.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_in_command(&self) -> bool {
+        self.in_command.get()
     }
 
     pub fn set_command(&self, command: &str, state: &str, info: Option<&str>) {
@@ -1768,17 +1847,8 @@ impl CancelGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get_mut(&self.connection_id) {
-            entry.command.clear();
-            entry.command.push_str(command);
-            entry.state.clear();
-            entry.state.push_str(state);
-            entry.info = sanitized;
-            entry.state_since = Instant::now();
+            entry.show_command(command, state, sanitized);
         }
-    }
-
-    pub fn set_idle(&self) {
-        self.set_command("Sleep", "", None);
     }
 
     pub fn set_db(&self, db: Option<String>) {
@@ -1849,6 +1919,7 @@ impl CancelRegistry {
             connection_id,
             CancelEntry {
                 flag: Arc::clone(&flag),
+                is_waiting: false,
                 kill_conn_flag: Arc::clone(&kill_conn_flag),
                 peer_tcp,
                 username: username.into(),
@@ -1866,6 +1937,7 @@ impl CancelRegistry {
             connection_id,
             flag,
             kill_conn_flag,
+            in_command: Cell::new(true),
         }
     }
 
@@ -1923,9 +1995,6 @@ impl CancelRegistry {
         }
     }
 
-    /// Signals query cancellation (`KILL QUERY <id>`) enforcing exact `(user, account_host)`
-    /// ownership or SUPER/admin privilege. Returns `1094 / HY000` if missing, or `1095 / HY000`
-    /// if not owner of thread.
     /// Whether the client of a connection has closed it. Only the thread that serves the
     /// connection may ask, while it isn't reading: the socket is briefly made non-blocking.
     pub(crate) fn client_gone(&self, connection_id: u32) -> bool {
@@ -1955,6 +2024,9 @@ impl CancelRegistry {
         Some((entry.username.clone(), entry.account_host.clone()))
     }
 
+    /// Signals query cancellation (`KILL QUERY <id>`) enforcing exact `(user, account_host)`
+    /// ownership or SUPER/admin privilege. Returns `1094 / HY000` if missing, or `1095 / HY000`
+    /// if not owner of thread.
     pub fn cancel_query(
         &self,
         target_conn_id: u32,
@@ -1975,7 +2047,7 @@ impl CancelRegistry {
         {
             return Err(SqlError::not_thread_owner(target_conn_id));
         }
-        entry.flag.store(true, Ordering::Release);
+        entry.interrupt_command();
         Ok(())
     }
 
@@ -2070,7 +2142,7 @@ impl CancelRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get(&target_conn_id) {
-            entry.flag.store(true, Ordering::Release);
+            entry.interrupt_command();
             true
         } else {
             false
@@ -2830,22 +2902,67 @@ mod tests {
         assert!(!named.satisfied_by(true, Some(&parsed)));
     }
 
+    /// Whether an account that requires `name` lets in who has this certificate, whose issuer and
+    /// subject are the same.
+    fn lets_in(cert: &[u8], name: &str) -> bool {
+        let of_cert = parse_x509_cert_dn_info(cert).unwrap();
+        let [issuer, subject] = [(Some(name), None), (None, Some(name))].map(|(i, s)| {
+            RequireTls::X509 {
+                issuer: i.map(str::to_owned),
+                subject: s.map(str::to_owned),
+            }
+            .satisfied_by(true, Some(&of_cert))
+        });
+        assert_eq!(issuer, subject, "{name}");
+        subject
+    }
+
+    /// Before RustSQL knew the names of these attributes, accounts were made with their numbers.
+    #[test]
+    fn names_of_certificates_may_be_required_with_numbers_as_before() {
+        let domain_component = &[0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x19][..];
+        let email = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01][..];
+        let cert_of = |parts: &[(&[u8], &str)]| {
+            let name: Vec<u8> = (parts.iter())
+                .flat_map(|(oid, value)| der_tlv(0x31, &der_atv(oid, 0x0C, value.as_bytes())))
+                .collect();
+            der_cert_with_names(Some(2), &name, &name, 0, &[])
+        };
+        let cert = cert_of(&[
+            (domain_component, "a/b=ü"),
+            (&[0x55, 0x04, 0x05], "77"),
+            (&[0x55, 0x04, 0x0A], "o"),
+            (email, "x@y"),
+            (&[0x55, 0x04, 0x03], "app"),
+        ]);
+        for name in [
+            r"/0.9.2342.19200300.100.1.25=a\/b\=ü/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+            r"/DC=a\/b\=ü/serialNumber=77/O=o/emailAddress=x@y/CN=app",
+            r"/DC=a\/b=\xC3\xBC/serialNumber=77/O=o/emailAddress=x@y/CN=app",
+        ] {
+            assert!(lets_in(&cert, name), "{name}");
+        }
+        for name in [
+            // No version has written these.
+            r"/0.9.2342.19200300.100.1.25=a\/b=\xC3\xBC/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+            r"/DC=a\/b\=ü/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+            r"/0.9.2342.19200300.100.1.25=a\/b\=ü/2.5.4.5=77/2.5.4.10=o/emailAddress=x@y/2.5.4.3=app",
+            r"/0.9.2342.19200300.100.1.25=a\/b\=ü/2.5.4.5=78/O=o/emailAddress=x@y/CN=app",
+            r"/2.5.4.5=77/O=o/emailAddress=x@y/CN=app",
+        ] {
+            assert!(!lets_in(&cert, name), "{name}");
+        }
+        // A value cannot pass for the number of an attribute.
+        let common_name = cert_of(&[(&[0x55, 0x04, 0x03], "app/2.5.4.5=77")]);
+        assert!(!lets_in(&common_name, "/CN=app/2.5.4.5=77"));
+        assert!(!lets_in(&common_name, "/CN=app/serialNumber=77"));
+        assert!(lets_in(&common_name, r"/CN=app\/2.5.4.5\=77"));
+    }
+
     /// MySQL 8.4.10 compares with what OpenSSL's `X509_NAME_oneline` writes, which is also what
     /// `openssl x509 -subject -nameopt compat` shows. The expected names come from there.
     #[test]
     fn names_of_certificates_may_be_required_as_openssl_writes_them() {
-        let require = |cert: &[u8], name: &str| {
-            let of_cert = parse_x509_cert_dn_info(cert).unwrap();
-            let [issuer, subject] = [(Some(name), None), (None, Some(name))].map(|(i, s)| {
-                RequireTls::X509 {
-                    issuer: i.map(str::to_owned),
-                    subject: s.map(str::to_owned),
-                }
-                .satisfied_by(true, Some(&of_cert))
-            });
-            assert_eq!(issuer, subject, "{name}");
-            subject
-        };
         let bmp: Vec<u8> = "Mü Ā".encode_utf16().flat_map(u16::to_be_bytes).collect();
         for (tag, value, openssl, ours) in [
             (0x0C, "Müller".as_bytes(), r"M\xC3\xBCller", "Müller"),
@@ -2859,11 +2976,11 @@ mod tests {
             name.extend(der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x03], 0x0C, b"app")));
             let cert = der_cert_with_names(Some(2), &name, &name, 0, &[]);
             for value in [openssl, ours] {
-                assert!(require(&cert, &format!("/O={value}/CN=app")), "{value}");
+                assert!(lets_in(&cert, &format!("/O={value}/CN=app")), "{value}");
             }
-            assert!(!require(&cert, "/O=Muller/CN=app"));
-            assert!(!require(&cert, "/O=a/b+c/CN=app"));
-            assert!(!require(&cert, r"/O=M\xc3\xbcller/CN=app"));
+            assert!(!lets_in(&cert, "/O=Muller/CN=app"));
+            assert!(!lets_in(&cert, "/O=a/b+c/CN=app"));
+            assert!(!lets_in(&cert, r"/O=M\xc3\xbcller/CN=app"));
         }
 
         // These would look like other names: O=a/CN=app, O=ü, O=a=b and O=\xC3 with a byte more.
@@ -2876,9 +2993,43 @@ mod tests {
             let mut name = der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x0A], 0x0C, value));
             name.extend(der_tlv(0x31, &der_atv(&[0x55, 0x04, 0x03], 0x0C, b"app")));
             let cert = der_cert_with_names(Some(2), &name, &name, 0, &[]);
-            assert!(!require(&cert, openssl), "{openssl}");
-            assert!(require(&cert, ours), "{ours}");
+            assert!(!lets_in(&cert, openssl), "{openssl}");
+            assert!(lets_in(&cert, ours), "{ours}");
         }
+    }
+
+    #[test]
+    fn kill_query_interrupts_one_command_and_nothing_between_two() {
+        let registry = CancelRegistry::new();
+        let guard = registry.register(7, "app");
+        let kill = || {
+            (registry.cancel_query(7, Some("app"), DEFAULT_ACCOUNT_HOST, false)).unwrap();
+            assert!(registry.cancel_direct(7));
+            guard.flag().load(Ordering::Acquire)
+        };
+        // Whoever does not say when a command begins and ends can always be interrupted.
+        assert!(kill());
+        guard.end_command(None);
+        assert!(
+            !guard.flag().load(Ordering::Acquire),
+            "it was for the last command"
+        );
+        assert!(!kill());
+        guard.begin_command();
+        assert!(!guard.flag().load(Ordering::Acquire));
+        assert!(kill());
+        guard.set_command("Query", "executing", Some("SELECT 1"));
+        assert!(
+            guard.flag().load(Ordering::Acquire),
+            "it came while the command began"
+        );
+        guard.end_command(Some("app".to_owned()));
+        assert!(!kill());
+
+        // The end of the connection is not forgotten.
+        (registry.kill_connection(7, 8, None, "", true)).unwrap();
+        guard.end_command(None);
+        assert!(guard.is_killed() && guard.flag().load(Ordering::Acquire));
     }
 
     /// The time of a login must not tell which names exist or how their passwords are stored.

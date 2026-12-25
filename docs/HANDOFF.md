@@ -12,7 +12,7 @@ be fetched from them.
 
 ## State of the tests
 
-The full suite passes on Linux: 1,558 tests in 116 binaries, none ignored, debug build, 2026-12-25.
+The full suite passes on Linux: 1,575 tests in 116 binaries, none ignored, debug build, 2026-12-25.
 `review_fresh_ipv6_bootstrap_login` checks nothing on a machine without IPv6, and says so. macOS and
 Windows have not been run since the merges, and neither has a release build of the tests.
 
@@ -107,6 +107,17 @@ report and notes on how the code works are in `docs/audit/`.
   columns of older databases are then built again once, when the database is first opened for writing or
   a replica is promoted. The revision is catalog section `0x0040`, which exists only in databases with
   such an index; older builds refuse to open these from then on. `STORED` columns keep their old values.
+
+- **Values around triggers.** `src/session/buffered_rows.rs` decides which values of an
+  `INSERT ... SELECT` are computed before the first trigger, as in MySQL: if the target is read, with
+  `SQL_BUFFER_RESULT`, `DISTINCT`, a join with `ORDER BY`, `GROUP BY` without an index for it,
+  `ORDER BY RAND()` and most windows. Where that depends on MySQL's plan they are computed first.
+  Values that read no row follow the triggers.
+- **Outdated plans.** A write whose definitions changed before it held its locks runs again with all
+  locks taken first (`run_with_locked_definitions`), and starts over only if the plan of its own
+  tables changed. A statement never takes `L0` twice; use `read_schema`.
+- **`KILL QUERY`.** It does nothing between `CancelGuard::end_command` and `begin_command`, and the
+  statements in `ignores_kill_query` always run.
 
 ## Known problems
 
@@ -216,6 +227,18 @@ Found by the random comparisons (`tools/compare`) and left as they are:
 - A `BIGINT UNSIGNED` id can be 18446744073709551615; MySQL stops one before it with error 1467.
 - The number of decimals of `IF`, `CASE`, `UNION` and parameters; the last digit of `VAR_SAMP` and
   `STDDEV_POP` over a frame.
+
+- User variables in an `INSERT ... SELECT` into a table with triggers: joins with `ORDER BY` whose
+  plan MySQL reads row by row, `SQL_BUFFER_RESULT` with a subquery that reads a variable the query
+  assigns, and `@v` before a subquery whose derived table assigns it (first row only). Variables
+  assigned in `WHERE`, `ON` or `HAVING` are not applied row by row.
+- After some `REPLACE` statements with triggers the next `AUTO_INCREMENT` value is one lower than in
+  MySQL. `LOCK TABLES ... WRITE` does not wait for a transaction whose trigger used the table, and
+  `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` locks child tables of tables that it only reads.
+
+- `FIELD`, `GREATEST`, `LEAST` and `NULLIF` over a user variable and a column of another collation fail
+  with 1267 where MySQL takes one of the two. `KILL QUERY` does not interrupt an insert that waits for
+  the uncommitted duplicate of another transaction; it ends with 1205.
 
 ## Not a problem
 

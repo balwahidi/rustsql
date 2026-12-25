@@ -107,6 +107,390 @@ fn a_row_is_computed_after_the_triggers_of_the_rows_before() {
     );
 }
 
+/// Gives what `INSERT INTO t (id, a) SELECT <select>` has stored in the rows after the first 20 as
+/// `id-20=a`. Every new row adds 100 to `@w`.
+fn follows(session: &mut Session, select: &str) -> Result<String, rustsql::SqlError> {
+    run(
+        session,
+        &[
+            "DROP TRIGGER IF EXISTS tr",
+            "DELETE FROM t",
+            "INSERT INTO t VALUES (1, 1), (2, 2), (4, 4)",
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET @w = IFNULL(@w, 0) + 100",
+            "SET @w = NULL",
+        ],
+    );
+    session.execute_one(&format!("INSERT INTO t (id, a) SELECT {select}"))?;
+    let stored = rows(
+        session,
+        "SELECT CONCAT(id - 20, '=', IFNULL(a, 'NULL')) FROM t WHERE id > 20 ORDER BY id",
+    );
+    Ok(stored
+        .iter()
+        .map(|row| row[0].to_string())
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn session_with_queried_tables() -> Session {
+    let config = SessionConfig {
+        database: Some("app".to_owned()),
+        ..SessionConfig::default()
+    };
+    let mut session = Session::with_shared_catalog(config, SharedCatalog::new());
+    run(
+        &mut session,
+        &[
+            "SET sql_mode = 'STRICT_TRANS_TABLES'",
+            "CREATE TABLE q (id INT PRIMARY KEY, a INT, k INT, KEY (k))",
+            "INSERT INTO q VALUES (1, 1, 1), (2, 4, 1), (4, 3, 2), (5, 2, 3)",
+            "CREATE TABLE r (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO r VALUES (1, 2), (2, 1), (4, 5), (5, 0)",
+            "CREATE VIEW vq AS SELECT * FROM q",
+            "CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(60))",
+            "CREATE VIEW vt AS SELECT * FROM t",
+        ],
+    );
+    session
+}
+
+/// A subquery that assigns a user variable, or reads one that the query assigns, runs again for each
+/// row, in turn with the other parts of the value and with the triggers.
+#[test]
+fn a_subquery_that_assigns_runs_for_each_row() {
+    let mut s = session_with_queried_tables();
+    for (select, expected) in [
+        (
+            "q.id + 20, (SELECT COUNT(*) FROM r WHERE (@w := r.id)) + IFNULL(@w, 0) FROM q",
+            "1=9 2=9 4=9 5=9",
+        ),
+        (
+            "q.id + 20, IFNULL(@w, 0) + (SELECT COUNT(*) FROM r WHERE (@w := r.id)) FROM q",
+            "1=4 2=109 4=109 5=109",
+        ),
+        (
+            "q.id + 20, (SELECT COUNT(*) FROM (SELECT @w := r.id FROM r) d) + IFNULL(@w, 0) FROM q",
+            "1=9 2=109 4=209 5=309",
+        ),
+        (
+            "q.id + 20, CONCAT(@w := q.id, ':', (SELECT COUNT(*) FROM r WHERE r.id < @w)) FROM q",
+            "1=1:0 2=2:1 4=4:2 5=5:3",
+        ),
+        (
+            "q.id + 20, CONCAT((SELECT COUNT(*) FROM r WHERE r.id < IFNULL(@w, 3)), ':', @w := q.id) FROM q",
+            "1=2:1 2=4:2 4=4:4 5=4:5",
+        ),
+    ] {
+        let stored = follows(&mut s, select).unwrap_or_else(|e| panic!("{select}: {e}"));
+        assert_eq!(stored, expected, "{select}");
+    }
+}
+
+/// MySQL has the values that depend on the rows of a query in a temporary table before the first
+/// trigger runs, if the rows go through one.
+#[test]
+fn a_value_in_a_temporary_table_does_not_follow_the_triggers() {
+    let mut s = session_with_queried_tables();
+    for (select, expected) in [
+        // One row after the other.
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q",
+            "1=0:1 2=100:2 4=200:4 5=300:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q ORDER BY q.a LIMIT 3",
+            "1=0:1 4=200:4 5=100:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q JOIN r ON r.id = q.id",
+            "1=0:1 2=100:2 4=200:4 5=300:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM vq q ORDER BY q.a DESC",
+            "1=300:1 2=0:2 4=100:4 5=200:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM (SELECT DISTINCT id FROM q) q",
+            "1=0:1 2=100:2 4=200:4 5=300:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q GROUP BY q.id ORDER BY q.a",
+            "1=0:1 2=300:2 4=200:4 5=100:5",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(CONCAT(IFNULL(@w, 0), ':', q.k), ':', MAX(q.a)) FROM q GROUP BY q.k",
+            "1=0:1:4 4=100:2:3 5=200:3:2",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(CONCAT(IFNULL(@w, 0), ':', q.k), ':', MAX(q.a)) FROM vq q GROUP BY q.k, q.id",
+            "1=0:1:1 2=100:1:4 4=200:2:3 5=300:3:2",
+        ),
+        (
+            "q.id + 20, CONCAT(CONCAT(IFNULL(@w, 0), ':', q.id), ':', ROW_NUMBER() OVER (ORDER BY q.id)) FROM q",
+            "1=0:1:1 2=100:2:2 4=200:4:3 5=300:5:4",
+        ),
+        // The table that is written is read.
+        (
+            "t.id + 20, CONCAT(IFNULL(@w, 0), ':', t.id) FROM t",
+            "1=0:1 2=0:2 4=0:4",
+        ),
+        (
+            "v.id + 20, CONCAT(IFNULL(@w, 0), ':', v.id) FROM vt v",
+            "1=0:1 2=0:2 4=0:4",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q WHERE q.id NOT IN (SELECT id + 7 FROM t)",
+            "1=0:1 2=0:2 4=0:4 5=0:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q ORDER BY q.id + (SELECT MAX(id) FROM t)",
+            "1=0:1 2=0:2 4=0:4 5=0:5",
+        ),
+        (
+            "d.id + 20, CONCAT(IFNULL(@w, 0), ':', d.id) FROM (SELECT MAX(id) AS id FROM t GROUP BY id) d",
+            "1=0:1 2=0:2 4=0:4",
+        ),
+        (
+            "q.id + 20, CONCAT(q.id, ':', (SELECT COUNT(*) FROM t), ':', IFNULL(@w, 0)) FROM q",
+            "1=1:3:0 2=2:3:0 4=4:3:0 5=5:3:0",
+        ),
+        // Other temporary tables.
+        (
+            "SQL_BUFFER_RESULT q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q",
+            "1=0:1 2=0:2 4=0:4 5=0:5",
+        ),
+        (
+            "DISTINCT q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q",
+            "1=0:1 2=0:2 4=0:4 5=0:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q JOIN r ON r.id = q.id ORDER BY r.a",
+            "1=0:1 2=0:2 4=0:4 5=0:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q WHERE q.id IN (SELECT a FROM r) ORDER BY q.a",
+            "1=0:1 2=0:2 5=0:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q ORDER BY RAND(1)",
+            "1=0:1 2=0:2 4=0:4 5=0:5",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', q.id) FROM q GROUP BY q.k + 0",
+            "1=0:1 4=0:4 5=0:5",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(CONCAT(IFNULL(@w, 0), ':', q.k), ':', MAX(q.a)) FROM q GROUP BY q.a",
+            "1=0:1:1 2=0:1:4 4=0:2:3 5=0:3:2",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(CONCAT(IFNULL(@w, 0), ':', q.k), ':', MAX(q.a)) FROM q GROUP BY q.id, q.k",
+            "1=0:1:1 2=0:1:4 4=0:2:3 5=0:3:2",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(CONCAT(IFNULL(@w, 0), ':', q.k), ':', MAX(q.a)) FROM q GROUP BY q.k ORDER BY MAX(q.a)",
+            "1=0:1:4 4=0:2:3 5=0:3:2",
+        ),
+        (
+            "q.id + 20, CONCAT(CONCAT(IFNULL(@w, 0), ':', q.id), ':', SUM(q.a) OVER ()) FROM q",
+            "1=0:1:10 2=0:2:10 4=0:4:10 5=0:5:10",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', RANK() OVER (ORDER BY q.a)) FROM q ORDER BY q.id",
+            "1=0:1 2=0:4 4=0:3 5=0:2",
+        ),
+        // These hold aggregates and windows, too.
+        (
+            "DISTINCT MIN(q.id) + 20, CONCAT(IFNULL(@w, 0), ':', COUNT(*)) FROM q GROUP BY q.k + 0",
+            "1=0:2 4=0:1 5=0:1",
+        ),
+        (
+            "DISTINCT q.id + 20, CONCAT(IFNULL(@w, 0), ':', ROW_NUMBER() OVER ()) FROM q",
+            "1=0:1 2=0:2 4=0:3 5=0:4",
+        ),
+        (
+            "SQL_BUFFER_RESULT q.id + 20, CONCAT(IFNULL(@w, 0), ':', COUNT(*) OVER ()) FROM q",
+            "1=0:4 2=0:4 4=0:4 5=0:4",
+        ),
+        (
+            "t.id + 20, CONCAT(IFNULL(@w, 0), ':', RANK() OVER (ORDER BY t.id)) FROM t",
+            "1=0:1 2=0:2 4=0:3",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(IFNULL(@w, 0), ':', COUNT(*) OVER ()) FROM q GROUP BY q.k ORDER BY MIN(q.a)",
+            "1=0:3 4=0:3 5=0:3",
+        ),
+        // What does not depend on the row is not in them.
+        ("t.id + 20, IFNULL(@w, 0) FROM t", "1=0 2=100 4=200"),
+        (
+            "SQL_BUFFER_RESULT q.id + 20, @w FROM q",
+            "1=NULL 2=100 4=200 5=300",
+        ),
+        (
+            "DISTINCT q.id + 20, IFNULL(@w, 0) + (SELECT MAX(id) FROM r) FROM q",
+            "1=5 2=105 4=205 5=305",
+        ),
+        (
+            "q.id + 20, (SELECT IFNULL(@w, 0)) FROM q GROUP BY q.k + 0",
+            "1=0 4=100 5=200",
+        ),
+        (
+            "MIN(q.id) + 20, CONCAT(IFNULL(@w, 0), ':', MAX(q.a)) FROM q GROUP BY q.k + 0",
+            "1=0:4 4=100:3 5=200:2",
+        ),
+        (
+            "SQL_BUFFER_RESULT q.id + 20, ROW_COUNT() * 0 + IFNULL(@w, 0) FROM q",
+            "1=0 2=100 4=200 5=300",
+        ),
+        // But this counts as if it did.
+        (
+            "SQL_BUFFER_RESULT q.id + 20, IFNULL(@w, 0) + LENGTH(UUID()) FROM q",
+            "1=36 2=36 4=36 5=36",
+        ),
+        (
+            "SQL_BUFFER_RESULT q.id + 20, (SELECT MAX(id) + IFNULL(@w, 0) FROM r) FROM q",
+            "1=5 2=5 4=5 5=5",
+        ),
+        (
+            "SQL_BUFFER_RESULT q.id + 20 + 0 * (@w := IFNULL(@w, 0) + 1), @w FROM q",
+            "1=1 2=2 4=3 5=4",
+        ),
+        // Outside its select list a subquery reads a variable once.
+        (
+            "q.id + 20, (SELECT COUNT(*) FROM r WHERE r.id <= q.id + IFNULL(@w, 0)) FROM q",
+            "1=1 2=2 4=3 5=4",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, 0), ':', EXISTS (SELECT 1 FROM r WHERE r.id = q.id AND @w IS NULL)) FROM q",
+            "1=0:1 2=100:1 4=200:1 5=300:1",
+        ),
+        (
+            "q.id + 20, (SELECT MAX(x) FROM (SELECT id + IFNULL(@w, 0) AS x FROM r) d) FROM q",
+            "1=5 2=5 4=5 5=5",
+        ),
+        (
+            "q.id + 20, (SELECT MAX(r.id) + IFNULL(@w, 0) FROM r WHERE r.id <= q.id) FROM q",
+            "1=1 2=102 4=204 5=305",
+        ),
+        (
+            "q.id + 20, (SELECT MAX(id) FROM r HAVING MAX(id) > IFNULL(@w, 0)) FROM q",
+            "1=5 2=NULL 4=NULL 5=NULL",
+        ),
+    ] {
+        let stored = follows(&mut s, select).unwrap_or_else(|e| panic!("{select}: {e}"));
+        assert_eq!(stored, expected, "{select}");
+    }
+}
+
+/// A query has the names and positions of its own select list, whatever its values need.
+#[test]
+fn a_late_value_adds_no_names_to_its_query() {
+    let mut s = session_with_queried_tables();
+    let named = "q.id + 20 a, IFNULL(@w, 0) + q.a FROM q ORDER BY a DESC";
+    assert_eq!(follows(&mut s, named).unwrap(), "1=301 2=204 4=103 5=2");
+    run(
+        &mut s,
+        &[
+            "CREATE TABLE wide (id INT PRIMARY KEY, a INT, b INT)",
+            "CREATE TRIGGER tw AFTER INSERT ON wide FOR EACH ROW SET @w = IFNULL(@w, 0) + 100",
+            "SET @w = NULL",
+            "INSERT INTO wide SELECT x.*, IFNULL(@w, 0) + x.id, x.* FROM (SELECT id FROM q) x",
+        ],
+    );
+    assert_eq!(numbers(&mut s, "SELECT a FROM wide"), [1, 102, 204, 305]);
+    let having = "q.id + 20, IFNULL(@w, 0) + q.a FROM q HAVING `IFNULL(@w, 0) + q.a` > 1";
+    assert_eq!(follows(&mut s, having).unwrap(), "2=4 4=3 5=2");
+    for (select, errno, message) in [
+        (
+            "q.id + 20, IFNULL(@w, 0) + q.a FROM q HAVING q.a > 1",
+            1054,
+            "Unknown column 'q.a' in 'having clause'",
+        ),
+        (
+            "q.id + 20, IFNULL(@w, 0) + q.a FROM q HAVING a > 1",
+            1054,
+            "Unknown column 'a' in 'having clause'",
+        ),
+        (
+            "q.id + 20, IFNULL(@w, 0) + q.a FROM q ORDER BY 3",
+            1054,
+            "Unknown column '3' in 'order clause'",
+        ),
+        (
+            "q.id + 20, IFNULL(@w, 0) + q.a FROM q GROUP BY 3",
+            1054,
+            "Unknown column '3' in 'group statement'",
+        ),
+        (
+            "d.*, IFNULL(@w, 0) + d.id FROM (SELECT id + 20 AS id FROM q) d ORDER BY 3",
+            1054,
+            "Unknown column '3' in 'order clause'",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w), q.a) FROM q WHERE q.id > 9",
+            1582,
+            "Incorrect parameter count in the call to native function 'IFNULL'",
+        ),
+        (
+            "q.id + 20, CONCAT(IFNULL(@w, (SELECT nix FROM r)), q.a) FROM q WHERE q.id > 9",
+            1054,
+            "Unknown column 'nix' in 'field list'",
+        ),
+    ] {
+        let err = follows(&mut s, select).unwrap_err();
+        assert_eq!((err.errno, &*err.message), (errno, message), "{select}");
+        assert_eq!(rows(&mut s, "SELECT @w"), [[Value::Null]], "{select}");
+    }
+}
+
+/// What a late value reads of the row has the type of the column.
+#[test]
+fn a_late_value_reads_typed_columns() {
+    let mut s = session_with_queried_tables();
+    run(
+        &mut s,
+        &[
+            "CREATE TABLE x (id INT PRIMARY KEY, z INT(6) ZEROFILL, e ENUM('x', 'b', 'c'),
+             tm TIME(3), d DATE, b BIT(9), f FLOAT, n DECIMAL(9, 3))",
+            "INSERT INTO x VALUES
+             (21, 42, 'b', '10:11:12.5', '2020-02-03', b'101000001', 0.1, 2.5),
+             (22, 7, 'c', '-1:00:00', '1999-12-31', b'10', 0.3, -0.125)",
+        ],
+    );
+    for (select, expected) in [
+        (
+            "id, CONCAT_WS('/', @w, z, e, e + 0, tm, tm + 0, d) FROM x",
+            "1=000042/b/2/10:11:12.500/101112.500/2020-02-03 \
+             2=100/000007/c/3/-01:00:00.000/-10000.000/1999-12-31",
+        ),
+        (
+            "id, CONCAT_WS('/', @w, HEX(b), b + 0, f, f + 0, n) FROM x",
+            "1=141/321/0.1/0.10000000149011612/2.500 2=100/2/2/0.3/0.30000001192092896/-0.125",
+        ),
+        ("id, IF(@w IS NULL, z, z) FROM x", "1=42 2=7"),
+        (
+            "id, (SELECT CONCAT_WS('/', @w, z, e, e + 0, tm, d, f)) FROM x",
+            "1=000042/b/2/10:11:12.500/2020-02-03/0.1 2=100/000007/c/3/-01:00:00.000/1999-12-31/0.3",
+        ),
+        (
+            "id, (SELECT CONCAT_WS('/', @w, x.z, y.tm) FROM x AS y WHERE y.e = x.e) FROM x",
+            "1=000042/10:11:12.500 2=100/000007/-01:00:00.000",
+        ),
+    ] {
+        let stored = follows(&mut s, select).unwrap_or_else(|e| panic!("{select}: {e}"));
+        assert_eq!(stored, expected, "{select}");
+    }
+    run(
+        &mut s,
+        &[
+            "CREATE TABLE years (y YEAR)",
+            "CREATE TRIGGER ty AFTER INSERT ON years FOR EACH ROW SET @w = 1",
+        ],
+    );
+    let err = s.execute_one("INSERT INTO years SELECT IF(@w IS NULL, d, d) FROM x");
+    assert_eq!(err.unwrap_err().errno, 1265);
+}
+
 /// Mistakes that do not depend on the values are found before a trigger runs, others only when
 /// their row is reached.
 #[test]

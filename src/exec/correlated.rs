@@ -651,6 +651,7 @@ impl CorrelatedQuery {
             json_table: None,
             outfile: None,
             calc_found_rows: false,
+            buffer_result: false,
             into_before_lock: false,
             lock_of: Vec::new(),
             having: None,
